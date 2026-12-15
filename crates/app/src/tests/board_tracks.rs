@@ -305,8 +305,11 @@ fn circular_copper_paints_native_tracks() {
     };
     assert!(arc_visible(&h), "the arc is painted as a curve");
     let end = hold_drag(&mut h, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 });
-    assert!(h.state().views.active.board.draft.is_none(), "unsupported footprint drag never creates a transform draft");
-    assert!(arc_visible(&h), "a refused footprint gesture does not blank the canvas");
+    assert!(h.state().views.active.board.draft.is_some(), "a footprint moves on a board with an arc");
+    assert!(arc_visible(&h), "the arc stays in place while a footprint is dragged");
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.board.draft.is_none());
     h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run();
     h.state_mut().views.active.board.selection.clear();
@@ -1161,6 +1164,39 @@ fn unfinished_routes_cancel_and_finish_from_the_keyboard() {
     let routed = tracks(&h);
     assert_eq!(routed.len(), 1, "Backspace removed the last vertex: {routed:?}");
     assert_eq!(routed[0].width_nm, 500_000);
+}
+
+/// Ctrl+/ switches the sections that follow between 45° and 90° corners, within one route too, and
+/// `/` then swaps the horizontal and the vertical leg. The routing menu and Router Settings show and
+/// change the same choice.
+#[test]
+fn right_angle_corners_are_a_choice_while_routing() {
+    use pcbcraft_engine::board::route::Posture;
+    let mut h = routable();
+    click(&mut h, "Layout");
+    click(&mut h, "Route tracks on the active copper layer");
+    let start = Point { x_nm: 2_540_000, y_nm: 2_540_000 };
+    let at = |x: i64, y: i64| Point { x_nm: start.x_nm + x * 1_270_000, y_nm: start.y_nm + y * 1_270_000 };
+    click_route(&mut h, start);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::Slash);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.corners, Posture::Orthogonal);
+    click_route(&mut h, at(4, 2));
+    h.key_press(Key::Slash);
+    h.run();
+    click_route(&mut h, at(6, 4));
+    right_click_route(&mut h, at(6, 4));
+    click(&mut h, "90° corners");
+    assert_eq!(h.state().views.active.board.tracks.corners, Posture::Diagonal);
+    click_route(&mut h, at(9, 3));
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    let routed = tracks(&h);
+    let has = |a: Point, b: Point| routed.iter().any(|track| [(track.start, track.end), (track.end, track.start)].contains(&(a, b)));
+    assert!(has(start, at(4, 0)) && has(at(4, 0), at(4, 2)) && has(at(4, 2), at(4, 4)), "horizontal first, then vertical first: {routed:?}");
+    assert!(has(at(4, 4), at(6, 4)), "{routed:?}");
+    assert!(routed.iter().any(|track| (track.start.x_nm - track.end.x_nm).abs() == (track.start.y_nm - track.end.y_nm).abs()), "{routed:?}");
 }
 
 /// While a route, a copper line or a zone outline is being drawn, Backspace still removes its
@@ -5683,6 +5719,7 @@ fn modify_menu_tidies_reference_text_in_one_undo_step() {
     enabled(&mut h, MENU);
     input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
     assert_eq!(enabled(&mut h, TIDY), Some(true));
+    assert_eq!(enabled(&mut h, "toolbar:Modify:menu:Swap Parts"), Some(false), "a swap needs two parts");
     input(&mut h, "ui.click", json!({"window":0,"target":{"handle":TIDY}}));
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1, "one edit");
@@ -5691,6 +5728,92 @@ fn modify_menu_tidies_reference_text_in_one_undo_step() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Modify › Swap Parts exchanges the places of the two selected footprints in one undo step.
+#[test]
+fn modify_menu_swaps_two_parts() {
+    let mut h = routable();
+    let places = |h: &Harness<'_, PcbApp>| -> Vec<_> {
+        let project = h.state().session.project().unwrap();
+        project.boards().next().unwrap().footprints().map(|f| (f.id.clone(), f.position)).collect()
+    };
+    let before = places(&h);
+    h.state_mut().views.active.board.selection = before.iter().take(2).map(|(id, _)| id.clone()).collect();
+    h.run();
+    let revision = h.state().session.revision();
+    click(&mut h, "Modify menu");
+    click(&mut h, "Swap Parts");
+    assert_eq!(h.state().message, None);
+    let after = places(&h);
+    assert_eq!((after[0].1, after[1].1), (before[1].1, before[0].1));
+    assert_eq!(h.state().session.revision(), revision + 1);
+}
+
+/// Select matching… on one 0.6/0.3 mm via finds exactly the vias of that size, and one Properties
+/// edit then resizes them in one undo step.
+#[test]
+fn select_matching_finds_every_via_of_one_size() {
+    let mut h = routable();
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let sizes = [(600_000, 300_000), (600_000, 300_000), (600_000, 200_000), (800_000, 300_000)];
+    for (index, (diameter, drill)) in (0_i64..).zip(sizes) {
+        let revision = h.state().session.revision();
+        let at = p(1_270_000 + index * 2_540_000, 5_080_000);
+        h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":at,"via_diameter_nm":diameter,"via_drill_nm":drill,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    let same: BTreeSet<_> = {
+        let project = h.state().session.project().unwrap();
+        let board = project.boards().next().unwrap();
+        board.vias().iter().filter(|via| (via.diameter_nm, via.drill_nm) == sizes[0]).map(|via| via.id).collect()
+    };
+    assert_eq!(same.len(), 2);
+    let revision = h.state().session.revision();
+    right_click_route(&mut h, p(1_270_000, 5_080_000));
+    click(&mut h, "Select matching…");
+    assert!(h.query_by_label("2 vias match.").is_some());
+    assert!(h.query_by_label("This copper is not on one net.").is_some());
+    h.get_by_label_contains("Drill: ").click();
+    h.run();
+    assert!(h.query_by_label("3 vias match.").is_some(), "the count follows the choices");
+    h.get_by_label_contains("Drill: ").click();
+    h.run();
+    click(&mut h, "Select");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.board.tracks.selected, same);
+    assert_eq!(h.state().session.revision(), revision, "selecting changes nothing");
+}
+
+/// Locked matches follow the selection filter: counted apart, and left out of the selection.
+#[test]
+fn select_matching_counts_locked_and_hidden_objects_apart() {
+    let mut h = routable();
+    let layers = ["Top", "Bottom"].map(|name| layer_named(&h, name));
+    for (index, layer) in (0_i64..).zip([&layers[0], &layers[0], &layers[1]]) {
+        let revision = h.state().session.revision();
+        let y_nm = 5_080_000 + index * 1_270_000;
+        let points = [Point { x_nm: 1_270_000, y_nm }, Point { x_nm: 6_350_000, y_nm }];
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":points,"expected_revision":revision}));
+    }
+    let drawn = tracks(&h);
+    let locked = drawn.iter().find(|track| track.start.y_nm == 6_350_000).unwrap().id;
+    let free = drawn.iter().find(|track| track.start.y_nm == 5_080_000).unwrap().id;
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::SET_COPPER_LOCKED, &json!({"board":board,"tracks":[locked],"locked":true,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.state_mut().views.active.filters.include_locked = false;
+    h.state_mut().views.active.board.hidden_layers.insert(layers[1].clone());
+    h.run();
+    right_click_route(&mut h, Point { x_nm: 2_540_000, y_nm: 5_080_000 });
+    click(&mut h, "Select matching…");
+    for line in ["3 tracks match.", "1 hidden, not selected.", "1 locked, not selected."] {
+        assert!(h.query_by_label(line).is_some(), "{line}");
+    }
+    click(&mut h, "Select");
+    assert_eq!(h.state().views.active.board.tracks.selected, BTreeSet::from([free]));
 }
 
 /// Modify › Merge Tracks joins a selected straight run into one segment through the shared

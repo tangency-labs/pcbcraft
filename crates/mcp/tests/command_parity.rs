@@ -532,6 +532,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("part_instances.inspect_groups", Read, json!({"part_instance":part})),
             ("project.export_netlist", Payload("netlist"), json!({})),
             ("project.rename", Edit, json!({"name":"Renamed project"})),
+            ("project.set_page_references", Edit, json!({"show":true,"limit":3,"expected_revision":null})),
             ("schematic.align_symbols", Edit, json!({"symbols":[a, b, isolated],"axis":"y","at_nm":5_080_000,"expected_revision":null})),
             ("schematic.check_no_connects", Read, json!({})),
             ("schematic.copy", Payload("clipboard"), json!({"items":symbols,"expected_revision":null})),
@@ -550,6 +551,7 @@ fn schematic_cases(coverage: &mut Coverage) {
                 Read,
                 json!({"bounds":{"min":{"x_nm":-5_080_000,"y_nm":-5_080_000},"max":{"x_nm":5_080_000,"y_nm":12_700_000}},"limit":3}),
             ),
+            ("schematic.label_pins", Payload("pin_labels"), json!({"symbol":a,"style":"local","dry_run":true,"expected_revision":null})),
             ("schematic.mirror_symbol", EditWith(&["net_changes"]), json!({"symbol":a,"axis":"horizontal","expected_revision":null})),
             ("schematic.move_items", EditWith(&["net_changes"]), json!({"items":symbols,"dx_nm":0,"dy_nm":5_080_000,"expected_revision":null})),
             ("schematic.move_symbol", EditReport("net_changes"), json!({"symbol":a,"x_nm":0,"y_nm":5_080_000,"expected_revision":null})),
@@ -745,6 +747,13 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             (
+                "pcb.check_capability",
+                Payload("capability_check"),
+                json!({"profile":{"format":"pcbcraft-fabrication-profile/1","id":"00000000-0000-0000-0000-000000000007","revision":1,"name":"Any",
+                    "version_date":"2026-12-13","provenance":{"document":"Synthetic"},"units":{"length":"nm","ratio":"1"},
+                    "constraints":{"holes":{"min_finished_plated_hole_nm":200_000}}}}),
+            ),
+            (
                 "pcb.import_artwork",
                 Payload("artwork_import"),
                 json!({
@@ -786,6 +795,7 @@ fn board_cases(coverage: &mut Coverage) {
             ),
             ("pcb.set_board_setup", Edit, json!({"setup":setup,"expected_revision":null})),
             ("pcb.route_rules", Payload("route_rules"), json!({"layer":copper,"at":a})),
+            ("pcb.find_matching_objects", Payload("matching_objects"), json!({"object":track,"properties":["layer","width"]})),
             (
                 "pcb.route_radius", Payload("radius_route"),
                 json!({"board":board,"layer":copper,"start":{"x_nm":12_000_000,"y_nm":12_000_000},
@@ -905,7 +915,16 @@ fn placement_cases(coverage: &mut Coverage) {
     let state = seed(&mut s, "pcb.place_assigned_footprint", json!({"component":other,"x_nm":5_000_000,"y_nm":3_000_000}));
     let footprints: Vec<_> = state["project"]["board"]["footprints"].as_array().unwrap().iter().map(|footprint| &footprint["id"]).collect();
     let align = json!({"footprints":footprints,"mode":"top","expected_revision":null});
-    coverage.run(&s, &[("pcb.align_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), align)]);
+    let swap = json!({"footprints":footprints,"expected_revision":null});
+    coverage.run(
+        &s,
+        &[
+            ("pcb.align_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), align),
+            ("pcb.swap_footprints", EditWith(&["dragged_tracks", "courtyard_overlaps"]), swap),
+        ],
+    );
+    let circle = json!({"footprints":footprints,"center":{"x_nm":0,"y_nm":0},"radius_nm":20_000_000,"facing":"center","expected_revision":null});
+    coverage.run(&s, &[("pcb.arrange_on_circle", EditWith(&["dragged_tracks", "courtyard_overlaps", "placement"]), circle)]);
 
     // Two footprints stacked at one point put each reference over the other's pads and
     // reference, so tidying them moves at least one reference.
@@ -955,6 +974,8 @@ fn assembly_cases(coverage: &mut Coverage) {
             ("project.set_model_storage", Revision, json!({"default":"embed","expected_revision":null})),
             ("project.bom", Payload("rows"), json!({"variant":variant})),
             ("project.export_bom", Payload("file"), json!({"variant":variant,"format":"csv"})),
+            ("project.check_bom", Payload("findings"), json!({"variant":variant})),
+            ("project.compare_bom", Payload("changes"), json!({"variant":variant})),
         ],
     );
 }
@@ -1143,6 +1164,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
     ("no authored differential pair in the board fixture; crates/mcp/src/tests.rs compares a pair route over both dispatchers", &["pcb.route_pair"]),
     (
+        "no board fixture with two routable nets on separate pads; crates/app/src/live_control.rs checks that bundle routes run on the copper worker",
+        &["pcb.route_bundle"],
+    ),
+    (
         "desktop defers matching-group edits to its own edit worker; this harness does not compare that path",
         &["matching_groups.create", "matching_groups.remove", "matching_groups.update"],
     ),
@@ -1161,7 +1186,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ),
     ("requires each adapter's own reviewed annotation plan", &["annotate.apply"]),
     ("no paired pin-table input and diagnostic expectations", &["library.preview_pin_table"]),
-    ("no paired fixture with a net spanning sheets", &["nets.sheet_overview"]),
+    ("no paired fixture with a net spanning sheets", &["nets.sheet_overview", "project.page_references"]),
     ("no paired multi-component field update with per-component readback", &["part.set_fields"]),
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
     ("headless-only commands: omitted from live discovery and refused by live editors", &["library.check", "project.import_kicad_schematic"]),
@@ -1201,6 +1226,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.fanout_pads",
             "pcb.feature_catalog",
             "pcb.inspect_layer_groups",
+            "pcb.inspect_model_states",
             "pcb.inspect_region",
             "pcb.inspect_zone_fill",
             "pcb.measure_routes",

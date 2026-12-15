@@ -799,8 +799,18 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
         documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
         decode_documents(&documents).unwrap_err()
     };
-    assert!(relabelled(&saved, "pcbcraft-board/85").contains("code drawings require board format pcbcraft-board/91"));
-    assert!(relabelled(&empty, "pcbcraft-board/91").contains("code drawings require board format pcbcraft-board/91"));
+    assert!(relabelled(&saved, "pcbcraft-board/85").contains("code drawings require board format pcbcraft-board/91 or pcbcraft-board/92"));
+    let mut limited = Session::default();
+    limited.open_snapshot(s.snapshot().unwrap());
+    let runs = json!([{"classes":[null, null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000}]);
+    let limited_board = limited.project().unwrap().board_target().unwrap().board;
+    let rules =
+        json!({"board":limited_board,"rules":crate::board::rules::Values::default(),"parallel_runs":runs,"expected_revision":limited.revision()});
+    limited.apply(crate::SET_RULES, &rules).unwrap();
+    let both = encode_documents(limited.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&both[&path]).unwrap()["format"], "pcbcraft-board/92", "a limit carries the code");
+    assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
+    assert!(relabelled(&empty, "pcbcraft-board/91").contains("code drawings require board format pcbcraft-board/91 or pcbcraft-board/92"));
     // A saved centre at the end of the integer range is refused before the bounds are added to it.
     for (axis, value) in [("x_nm", i64::MIN), ("y_nm", i64::MAX)] {
         let mut documents = saved.clone();
@@ -918,4 +928,34 @@ fn a_code_that_grows_past_the_coordinate_limit_keeps_its_original_ink_and_gerber
     assert_eq!(view.resolved_code(authored, Some(centre)).as_ref(), authored);
     assert_eq!(view.drawing_code_ink(&drawing), drawing.code_ink());
     assert_eq!(top_silkscreen(view), original);
+}
+
+/// A code decides the board format whether it is saved before or after a drawing with arcs.
+#[test]
+fn a_code_beside_an_arc_saves_in_either_order() {
+    let mut s = session(true, false);
+    let layer = edge(&s);
+    let p = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    s.apply(
+        ADD_DRAWING,
+        &json!({"layer":layer,"points":[p(5_000_000, 0),p(0, 5_000_000)],"arcs":[{"edge":0,"center":p(0, 0),"direction":"clockwise"}],
+            "closed":false,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    add_code(&mut s, "A1");
+    let mut first = BTreeSet::new();
+    for _ in 0..2 {
+        let mut project = (*s.snapshot().unwrap()).clone();
+        let items = &mut std::sync::Arc::make_mut(&mut project.board).drawings.as_mut().unwrap().items;
+        let [one, two] = &mut items[..] else { panic!("two drawings") };
+        std::mem::swap(&mut one.id, &mut two.id);
+        items.sort_by_key(|drawing| drawing.id);
+        first.insert(items[0].code.is_some());
+        s.open_snapshot(std::sync::Arc::new(project));
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let board: Value = serde_json::from_slice(&saved[&crate::persistence::test_board_path(&saved)]).unwrap();
+        assert_eq!(board["format"], "pcbcraft-board/91");
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    }
+    assert_eq!(first.len(), 2, "both orders were saved");
 }

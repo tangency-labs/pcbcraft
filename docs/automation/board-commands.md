@@ -128,9 +128,8 @@ to clear that purpose. A pad or via can carry both purposes. The face is relativ
 to the board, not the footprint's orientation.
 
 Each change is one undo step, and repeating the same mark does not advance the
-revision. A marked pad must be a real land, not a legacy placeholder. Like other
-`pcb.*` edits, `pcb.set_test_point` is currently refused on boards with stored
-circular copper (`arcs`) or stored straight via teardrops (`teardrops`). Inspection
+revision. A marked pad must be a real land, not a legacy placeholder. `pcb.set_test_point`
+is currently refused on boards with stored straight via teardrops (`teardrops`). Inspection
 includes `test_point` on marked pads and vias, and native save/reopen preserves
 it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
 or generate a fixture report. On a board with relations, changing test-point marks
@@ -144,8 +143,7 @@ Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
 `protection` of `open`, `tented_top`, `tented_bottom`, `tented`, `plugged`,
 `filled`, `filled_capped` or `null`, and either `vias` or `board_default: true`.
 It is one undo step, a repeat does not advance the revision, and locked vias
-accept it. Like other `pcb.*` edits it is refused on boards with stored `arcs` or
-`teardrops`. See [via protection](../pcb/via-protection.md) for the mask openings,
+accept it. It is refused on boards with stored `teardrops`. See [via protection](../pcb/via-protection.md) for the mask openings,
 the `-Via-Protection.csv` fabrication schedule and storage.
 
 ## Saved board defaults
@@ -295,7 +293,9 @@ one Undo step, and none alters
 connectivity or copper. See the
 [native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
 To route both tracks of a saved pair, pass its UUID to `pcb.route_pair`; see
-[Differential pairs](../pcb/route-planning.md#differential-pairs).
+[Differential pairs](../pcb/route-planning.md#differential-pairs). To route up to 32 nets next
+to each other along one centerline, use `pcb.route_bundle`; see
+[Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 
 ## Explicit net-class rules
 
@@ -372,7 +372,9 @@ field is still refused. Saved records never contain them.
 
 ## Footprint moves and dragged tracks
 
-`pcb.set_footprint_transform`, `pcb.place_near_pad` and `pcb.align_footprints` carry the ends of tracks
+`pcb.set_footprint_transform`, `pcb.place_near_pad`, `pcb.align_footprints`,
+`pcb.swap_footprints` and
+[`pcb.arrange_on_circle`](../pcb/arrange-on-circle.md#through-mcp) carry the ends of tracks
 that sit on a moved pad on the track's layer; the rest of each track stretches
 (see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
 Their result names those tracks in `dragged_tracks`, taken from the same pass
@@ -421,11 +423,12 @@ changes nothing reports `count: 0`.
 With the default `inspect: true`, `dragged_tracks` and `courtyard_overlaps` are
 added beside the project inspection. With `inspect: false` the result is only
 `revision`, `dragged_tracks` and `courtyard_overlaps`, plus `placement` for
-`pcb.place_near_pad`. Undo restores the tracks with the footprints in one step.
+`pcb.place_near_pad` and `pcb.arrange_on_circle`. Undo restores the tracks with
+the footprints in one step.
 
-For `pcb.set_footprint_transform` and `pcb.align_footprints`, `dry_run: true`
-plans the move and refuses it exactly as the edit would (a
-stale revision, a locked footprint or a new short), then returns `revision`,
+For `pcb.set_footprint_transform`, `pcb.align_footprints`, `pcb.swap_footprints` and
+`pcb.arrange_on_circle`, `dry_run: true` plans the move and refuses it exactly as
+the edit would (a stale revision, a locked footprint or a new short), then returns `revision`,
 `"dry_run": true`, `dragged_tracks` and `courtyard_overlaps` without the
 project inspection. The project, revision and Undo/Redo do not change.
 
