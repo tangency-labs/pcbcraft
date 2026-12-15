@@ -192,12 +192,14 @@ fn the_distance_uses_pad_stack_overrides() {
         let board = view(&session);
         let footprint = board.footprints().find(|footprint| footprint.component == ids[1]).unwrap();
         let pad = footprint.pads.iter().find(|pad| *pad.number == *"1").unwrap();
-        (footprint.id.clone(), pad.default_copper_land().unwrap().size_nm.0)
+        let size = pad.default_copper_land().unwrap().size_nm;
+        (footprint.id.clone(), size)
     };
-    // A 4 mm square, wider than the shared land, centred on the pad.
-    assert!(width < 4_000_000);
+    // 0.2 mm wider than the shared land and centred on it, still clear of the part's other pad.
+    let (width, height) = width;
+    let wider = width + 200_000;
     let mut pad = view(&session).pad_properties(&footprint, "1").unwrap().effective.clone();
-    let geometry = LandGeometry { width_nm: 4_000_000, height_nm: 4_000_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+    let geometry = LandGeometry { width_nm: wider, height_nm: height, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
     let land = OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } };
     pad.pad_stack = Some(Box::new(PadStack {
         copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
@@ -205,7 +207,7 @@ fn the_distance_uses_pad_stack_overrides() {
     }));
     apply(&mut session, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"1","properties":pad})).unwrap();
     let row = rows(&mut session).remove(0);
-    assert_eq!(row["distance_nm"], json!(8_000_000 - width / 2 - 2_000_000), "{row}");
+    assert_eq!(row["distance_nm"], json!(8_000_000 - width / 2 - wider / 2), "{row}");
 }
 
 /// Copying a capacitor together with its part copies the tie between the copies; a capacitor
