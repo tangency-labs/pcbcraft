@@ -20,7 +20,9 @@ fabrication data. The machining schedules write their pilot coordinates the
 same way.
 
 Tool diameters are written to three decimal places (0.001 mm), rounded from
-integer nanometres with halves going up. The non-plated tool size is the
+integer nanometres with halves going up. Holes and slots whose sizes round to the
+same written diameter, such as 3.2 mm and 0.126 in (3.2004 mm), share one tool,
+so a file never declares the same size twice. The non-plated tool size is the
 finished diameter, with no plating allowance. A non-plated diameter that rounds
 to zero stops export instead of writing a zero-size tool. This is a file
 precision limit, not a fabrication rule.

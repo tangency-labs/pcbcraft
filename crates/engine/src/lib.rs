@@ -2531,6 +2531,15 @@ const SYMBOL_X: Param =
     Param { required: true, name: "x_nm", summary: "Symbol center X in nanometers, increasing right", kind: ParamKind::Coordinate };
 const SYMBOL_Y: Param =
     Param { required: true, name: "y_nm", summary: "Symbol center Y in nanometers, increasing down", kind: ParamKind::Coordinate };
+/// Placement coordinates for the commands whose reply carries `off_sheet` (see `attach_off_sheet`).
+const PLACE_X: Param = Param {
+    summary: "Symbol center X in nanometers, increasing right. Absolute: (0, 0) is not the paper corner; see page.at_nm in inspect_project",
+    ..SYMBOL_X
+};
+const PLACE_Y: Param = Param {
+    summary: "Symbol center Y in nanometers, increasing down. A placement off the paper succeeds and the reply carries off_sheet",
+    ..SYMBOL_Y
+};
 
 const HIERARCHY_OBJECT: Param =
     Param { required: true, name: "id", summary: "Sheet-symbol or label ID from inspection", kind: ParamKind::HierarchyId };
@@ -2681,7 +2690,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::movement::MOVE_ITEMS,
         title: "Move PCB items",
-        summary: "Move selected board items atomically. Can preserve direct pad, track and via contacts. On boards with circular copper, footprint selections and contact-preserving moves are refused.",
+        summary: "Move selected board items atomically. Can preserve direct pad, track and via contacts. On boards with circular tracks, contact-preserving moves are refused, and so is a footprint with a circular track end on one of its pads.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -3190,7 +3199,7 @@ const CATALOG: &[Command] = &[
         id: PLACE_RESISTOR,
         title: "Place Resistor",
         summary: "Compatibility command for the starter library's 1k resistor. Use schematic.place_symbol for new calls. Undoable.",
-        params: &[SYMBOL_X, SYMBOL_Y, EXPECTED_REVISION, AUTO_HEAL],
+        params: &[PLACE_X, PLACE_Y, EXPECTED_REVISION, AUTO_HEAL],
     },
     Command {
         id: PLACE_SYMBOL,
@@ -3214,8 +3223,8 @@ const CATALOG: &[Command] = &[
             Param { required: false, name: "unit", summary: "Unit ID; defaults to the first native unit", kind: ParamKind::LibrarySource },
             Param { required: false, name: "rotation", summary: "Counterclockwise degrees; defaults to 0", kind: ParamKind::Rotation },
             Param { required: false, name: "value", summary: "Initial editable component Value; defaults to the definition", kind: ParamKind::Text },
-            SYMBOL_X,
-            SYMBOL_Y,
+            PLACE_X,
+            PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
         ],
@@ -3249,8 +3258,8 @@ const CATALOG: &[Command] = &[
             Param { required: true, name: "component", summary: "Existing part instance ID from schematic inspection", kind: ParamKind::Text },
             Param { required: true, name: "unit", summary: "Unplaced unit ID from the pinned symbol definition", kind: ParamKind::LibrarySource },
             Param { required: false, name: "rotation", summary: "Counterclockwise degrees; defaults to 0", kind: ParamKind::Rotation },
-            SYMBOL_X,
-            SYMBOL_Y,
+            PLACE_X,
+            PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
         ],
@@ -4165,6 +4174,7 @@ const CATALOG: &[Command] = &[
     part_instances::commands::COMMANDS[1],
     part_instances::fields::COMMAND,
     part_instances::table::COMMAND,
+    board::model_states::COMMAND,
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
@@ -4553,7 +4563,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::arc::SET_ARCS,
         title: "Store Circular Tracks",
-        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, zone refill, fabrication, arc transforms, item moves and board clipboard account for arcs. Route planning (pcb.plan_route), route rules (pcb.route_rules) and validated pcb.add_tracks account for arcs; other straight-only copper edits still refuse arc boards. One undo step; dry_run returns the full before/after lists without changes.",
+        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, zone refill, fabrication, arc transforms, item moves and board clipboard account for arcs. Other board edits also run beside arcs. Track merge, unroute, pair routing, the voltage-drop context and teardrop edits refuse boards with arcs. One undo step; dry_run returns the full before/after lists without changes.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
@@ -6800,6 +6810,10 @@ pub struct Project {
     asset_payloads: Arc<persistence::assets::Payloads>,
     /// Link or Embed for pinned 3D model records: the project default and per-model choices.
     model_storage: Arc<part_instances::model_storage::ModelStorage>,
+    /// Embedded model asset paths the open found but did not adopt, because their bytes differ
+    /// from every embedded record that names them. Model states report these as `hash_mismatch`
+    /// until the project is opened again; nothing saves them.
+    rejected_model_assets: Arc<std::collections::BTreeSet<String>>,
     /// Disposable technical graphics, keyed to immutable board and component allocations.
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
@@ -7139,8 +7153,7 @@ impl Project {
                 sheet.connectivity = Arc::default();
             }
             next.reconcile_nets(Some(self))?;
-            Session::finalize_relations(Some(self), &mut next, revision, &board::relations::RelationInput::default(), false)?
-                .require_no_decisions()?;
+            Session::finalize_relations(Some(self), &mut next, revision, &board::relations::RelationInput::default())?.require_no_decisions()?;
         }
         Ok(next)
     }
@@ -7302,6 +7315,8 @@ pub struct Session {
     /// The revision an edit published and its warnings for models it newly pins in Embed
     /// without their bytes; never part of a document or history snapshot.
     model_notices: (u64, Vec<Value>),
+    /// STEP verdicts of model bytes by SHA-256, shared with model state jobs; derived data only.
+    model_reads: board::model_states::ReadCache,
 }
 
 impl Default for Session {
@@ -7333,6 +7348,7 @@ impl Default for Session {
             net_names_lost: Vec::new(),
             model_refusals: std::sync::Mutex::new(Vec::new()),
             model_notices: (0, Vec::new()),
+            model_reads: Default::default(),
         }
     }
 }
@@ -7739,6 +7755,7 @@ impl Session {
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
+            | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::impedance::ESTIMATE_IMPEDANCE
@@ -7978,6 +7995,9 @@ impl Session {
     /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
     /// An edit that leaves a named net connected but without any label or power symbol adds
     /// `net_names_lost`.
+    /// `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
+    /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
+    /// sheet they addressed; the placement is kept.
     /// Authorized symbol-field dry runs, annotation and split previews, and track dry runs return proposals or diffs without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -7995,6 +8015,7 @@ impl Session {
         self.net_names_lost.clear();
         let mut reply = self.route_execute(id, params, inspect)?;
         self.attach_net_names_lost(&mut reply);
+        self.attach_off_sheet(id, params, &mut reply);
         Ok(reply)
     }
 
@@ -8263,6 +8284,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.placement_report_query(params);
         }
+        // Returns its own report; running it through apply too would read every model twice.
+        if id == board::model_states::INSPECT_MODEL_STATES {
+            return self.inspect_model_states(params);
+        }
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;
             return self.measure_routes_query(params);
@@ -8494,10 +8519,14 @@ impl Session {
     /// project inspection. Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
+    /// As in `execute`, `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
+    /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
+    /// sheet they addressed; the placement is kept.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.net_names_lost.clear();
         let mut reply = self.route_without_inspection(id, params)?;
         self.attach_net_names_lost(&mut reply);
+        self.attach_off_sheet(id, params, &mut reply);
         Ok(reply)
     }
 
@@ -8895,12 +8924,10 @@ impl Session {
     /// reads package definitions with their orientation statements, the board's silkscreen
     /// settings, and placements with their references and positions), and block matching reads
     /// only accepted parts, pins, nets and baseline references, so they can run regardless
-    /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
-    /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
-    /// and status, arc transforms, explicit item moves and board clipboard support circular tracks
-    /// the same way. Route planning, route-rule contacts, pair routes and `pcb.add_tracks` treat circular arcs
-    /// as fixed copper; the copper job validates the route against the exact arc geometry. All
-    /// still refuse active teardrops. Track merge and unroute refuse active
+    /// of copper geometry. On a board with circular tracks only the commands named by
+    /// [`board::arc::lacks_support`] are refused; every other command runs there, and its own checks
+    /// must see the arcs. Copper commands other than the copper edits refuse active teardrops.
+    /// Track merge and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
     /// the writer because a configured run can leave copper out. The Specctra export writes no
     /// routed copper and reports arcs and teardrops among what it leaves out, so it runs on any
@@ -8925,6 +8952,8 @@ impl Session {
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
+                    // Reads model bytes only, never copper, so arcs and teardrops never block it.
+                    | board::model_states::INSPECT_MODEL_STATES
                     | board::via_nets::INSPECT_VIA_CONTACTS
                     | board::circular_guide::INSPECT_GUIDES
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
@@ -8934,52 +8963,7 @@ impl Session {
                     // Adds board drawings only, and refuses outlines on teardrop boards itself.
                     | board::artwork_import::IMPORT_ARTWORK
             );
-        if check_copper_geometry
-            && !matches!(
-                id,
-                board::arc::SET_ARCS
-                    | board::reference_check::CHECK
-                    | board::plane_zone::PREVIEW_PLANE_ZONE
-                    | board::plane_zone::APPLY_PLANE_ZONE
-                    | board::arc::TRANSFORM_ARCS
-                    | board::round_corners::ROUND_CORNERS
-                    | CHECK_DESIGN
-                    | REFILL_ZONES
-                    | UNFILL_ZONES
-                    | board::fill::INSPECT_FILL
-                    | board::power::TRACK_CAPACITY
-                    | board::power::VOLTAGE_DROP
-                    | board::clipboard::COPY
-                    | board::clipboard::CUT
-                    | board::clipboard::PASTE
-                    | board::clipboard::DELETE
-                    | board::movement::MOVE_ITEMS
-                    | board::route_quality::ROUTE_QUALITY
-                    | board::placement_report::PLACEMENT_REPORT
-                    | board::region::INSPECT_REGION
-                    | board::matching_objects::FIND_MATCHING
-                    | board::route_length::MEASURE_ROUTES
-                    | board::route::PLAN_ROUTE
-                    | board::class_rules::ROUTE_RULES
-                    | board::circular_guide::INSPECT_GUIDES
-                    | board::circular_guide::ROUTE_GUIDE
-                    | board::radius_route::ROUTE_RADIUS
-                    | ROUTE_PAIR
-                    | ADD_TRACKS
-                    | ADD_VIA
-                    | ADD_VIA_ARRAY
-                    | MOVE_TRACKS
-                    | RESHAPE_TRACKS
-                    | REPLACE_TRACK_PATH
-                    | SET_TRACK_WIDTH
-                    | SET_VIA_SIZE
-                    | SET_VIA_NET
-                    | DELETE_TRACKS
-                    | board::matching_groups::report::REPORT
-                    | board::route_length::MEASURE_SIGNAL_PATH
-                    // Preparation refuses rules that could affect copper and accepts the others.
-                    | SET_RULES
-            )
+        if board::arc::lacks_support(id)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -9062,6 +9046,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
+                | board::model_states::INSPECT_MODEL_STATES
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
                 | board::impedance::ESTIMATE_IMPEDANCE
@@ -9288,6 +9273,7 @@ impl Session {
                     named_graph: Arc::default(),
                     asset_payloads: Arc::default(),
                     model_storage: Arc::default(),
+                    rejected_model_assets: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     via_contacts: Arc::default(),
@@ -9642,6 +9628,9 @@ impl Session {
             }
             board::placement_report::PLACEMENT_REPORT => {
                 self.placement_report_query(params)?;
+            }
+            board::model_states::INSPECT_MODEL_STATES => {
+                self.inspect_model_states(params)?;
             }
             board::route_length::MEASURE_ROUTES => {
                 self.measure_routes_query(params)?;
@@ -10242,23 +10231,11 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_from_snapshot_with_contacts(
-            source,
-            revision,
-            defer_net_reconciliation,
-            relation_stage,
-            project,
-            reconcile,
-            refuse,
-            None,
-            false,
-        )
+        Self::prepare_change_from_snapshot_with_contacts(source, revision, defer_net_reconciliation, relation_stage, project, reconcile, refuse, None)
     }
 
     /// Variant of [`Self::prepare_change_from_snapshot`] that passes precomputed final copper
     /// contacts from a budgeted `CopperEditJob` into relation island checking.
-    /// `allow_unchanged_arcs` accepts other edits beside an unchanged set of circular arcs; only
-    /// a copper job whose candidate passed its arc-aware checks may set it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_change_from_snapshot_with_contacts(
         source: Option<&Arc<Project>>,
@@ -10269,17 +10246,9 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
         contacts: Option<board::relations::islands::Contacts<'_>>,
-        allow_unchanged_arcs: bool,
     ) -> Result<(Project, u64), CommandError> {
         use board::relations::{RelationInput, RelationStage};
-        let (mut project, highest) = Self::prepare_core_from_snapshot_with_arc_policy(
-            source,
-            defer_net_reconciliation,
-            relation_stage,
-            project,
-            allow_unchanged_arcs,
-            reconcile,
-        )?;
+        let (mut project, highest) = Self::prepare_core_from_snapshot(source, defer_net_reconciliation, project, reconcile)?;
         let outer = relation_stage == RelationStage::Outer;
         if outer {
             let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
@@ -10289,7 +10258,6 @@ impl Session {
                 (revision + 1).max(highest),
                 &RelationInput::default(),
                 contacts,
-                allow_unchanged_arcs,
                 false,
             )?)?;
         }
@@ -10338,12 +10306,11 @@ impl Session {
         project: &mut Project,
         revision: u64,
         input: &board::relations::RelationInput,
-        allow_unchanged_arcs: bool,
     ) -> Result<board::relations::Disclosure, CommandError> {
-        Self::finalize_relations_with_contacts(previous, project, revision, input, None, allow_unchanged_arcs, false)
+        Self::finalize_relations_with_contacts(previous, project, revision, input, None, false)
     }
 
-    /// Finalize relation verification, locked-track checks, and arc/teardrop guards on a
+    /// Finalize relation verification, locked-track checks, and the teardrop guard on a
     /// prepared snapshot, optionally reusing precomputed copper-contact islands from a
     /// budgeted edit job instead of rebuilding them on the commit thread.
     pub(crate) fn finalize_relations_with_contacts(
@@ -10352,7 +10319,6 @@ impl Session {
         revision: u64,
         input: &board::relations::RelationInput,
         contacts: Option<board::relations::islands::Contacts<'_>>,
-        allow_unchanged_arcs: bool,
         allow_regeneration: bool,
     ) -> Result<board::relations::Disclosure, CommandError> {
         use board::relations;
@@ -10366,14 +10332,6 @@ impl Session {
             && let Some(previous) = previous
         {
             board::track::protect_locked(previous, project)?;
-            if !allow_unchanged_arcs
-                && !previous.board.arcs.is_empty()
-                && !Arc::ptr_eq(&previous.board, &project.board)
-                && previous.board.arcs == project.board.arcs
-                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
-            {
-                return Err(relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null));
-            }
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
@@ -10386,31 +10344,19 @@ impl Session {
         Ok(disclosure)
     }
 
-    /// Shared pre-relation preparation and reconciliation against an immutable previous snapshot,
-    /// with an explicit unchanged-arc policy. The candidate may not regenerate teardrops. Only
-    /// the already-validated arc-aware move, clipboard and route paths may allow other edits
-    /// alongside an unchanged set of arcs.
-    fn prepare_core_from_snapshot_with_arc_policy(
+    /// Shared pre-relation preparation and reconciliation against an immutable previous snapshot.
+    /// The candidate may not regenerate teardrops.
+    fn prepare_core_from_snapshot(
         previous: Option<&Arc<Project>>,
         defer_net_reconciliation: bool,
-        relation_stage: board::relations::RelationStage,
         project: Project,
-        allow_unchanged_arcs: bool,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
         #[cfg(test)]
         annotation::tests::count_work(|work| work.preparations += 1);
         #[cfg(test)]
         pin_functions::FULL_PREPARATIONS.set(pin_functions::FULL_PREPARATIONS.get() + 1);
-        Self::prepare_change_with_reconcile(
-            previous.map(Arc::as_ref),
-            defer_net_reconciliation,
-            relation_stage,
-            project,
-            allow_unchanged_arcs,
-            false,
-            reconcile,
-        )
+        Self::prepare_change_with_reconcile(previous.map(Arc::as_ref), defer_net_reconciliation, project, false, reconcile)
     }
 
     /// Validate a private candidate against its source up through net reconciliation, without
@@ -10420,32 +10366,20 @@ impl Session {
     pub(crate) fn prepare_change_before_regeneration(
         source: Option<&Project>,
         defer_net_reconciliation: bool,
-        relation_stage: board::relations::RelationStage,
         project: Project,
         allow_regeneration: bool,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_with_reconcile(
-            source,
-            defer_net_reconciliation,
-            relation_stage,
-            project,
-            false,
-            allow_regeneration,
-            Project::reconcile_nets,
-        )
+        Self::prepare_change_with_reconcile(source, defer_net_reconciliation, project, allow_regeneration, Project::reconcile_nets)
     }
 
     /// Shared preparation up through the command's net reconciliation rule.
     fn prepare_change_with_reconcile(
         source: Option<&Project>,
         defer_net_reconciliation: bool,
-        relation_stage: board::relations::RelationStage,
         mut project: Project,
-        allow_unchanged_arcs: bool,
         allow_regeneration: bool,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
-        use board::relations::{self, RelationStage};
         phase_timing::timed("pin_bounds", || {
             if !source.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
                 for (index, sheet) in project.sheets.iter().enumerate() {
@@ -10472,18 +10406,6 @@ impl Session {
                 Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
             }
             board::track::protect_locked(previous, &project)?;
-            if !allow_unchanged_arcs
-                && !previous.board.arcs.is_empty()
-                && !Arc::ptr_eq(&previous.board, &project.board)
-                && previous.board.arcs == project.board.arcs
-                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
-            {
-                return Err(if relation_stage == RelationStage::Outer && (previous.board.relations.is_some() || project.board.relations.is_some()) {
-                    relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null)
-                } else {
-                    CommandError::Unavailable(board::arc::UNSUPPORTED.into())
-                });
-            }
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
@@ -10587,18 +10509,7 @@ impl Session {
     /// Stage 1 has no placement outputs. Reconcile native state, finalize reference rows, and
     /// check the exact candidate before any edit or approval can publish it.
     fn prepare_with(&self, project: Project, input: &board::relations::RelationInput) -> Result<board::relations::Prepared, CommandError> {
-        self.prepare_with_arc_policy(project, input, false)
-    }
-
-    /// Reconcile native state, finalize reference rows, and check the exact candidate with an
-    /// explicit unchanged-arc policy for already-validated move and clipboard paths.
-    fn prepare_with_arc_policy(
-        &self,
-        project: Project,
-        input: &board::relations::RelationInput,
-        allow_unchanged_arcs: bool,
-    ) -> Result<board::relations::Prepared, CommandError> {
-        self.prepare_with_arc_policy_and_reconcile(project, input, allow_unchanged_arcs, Project::reconcile_nets)
+        self.prepare_with_reconcile(project, input, Project::reconcile_nets)
     }
 
     /// Variant of [`Self::prepare_with`] that runs a caller-supplied net reconciliation step
@@ -10609,39 +10520,18 @@ impl Session {
         input: &board::relations::RelationInput,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<board::relations::Prepared, CommandError> {
-        self.prepare_with_arc_policy_and_reconcile(project, input, false, reconcile)
-    }
-
-    /// Shared preparation with both an unchanged-arc policy and a caller-supplied net
-    /// reconciliation step.
-    fn prepare_with_arc_policy_and_reconcile(
-        &self,
-        project: Project,
-        input: &board::relations::RelationInput,
-        allow_unchanged_arcs: bool,
-        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
-    ) -> Result<board::relations::Prepared, CommandError> {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
         let (mut project, highest) = phase_timing::timed("core", || {
-            Self::prepare_core_from_snapshot_with_arc_policy(
-                self.project.as_ref(),
-                self.defer_net_reconciliation,
-                self.relation_stage,
-                project,
-                allow_unchanged_arcs,
-                reconcile,
-            )
+            Self::prepare_core_from_snapshot(self.project.as_ref(), self.defer_net_reconciliation, project, reconcile)
         })?;
         self.embed_new_model_pins(&mut project);
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if outer {
-            phase_timing::timed("relations", || {
-                Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input, allow_unchanged_arcs)
-            })?
+            phase_timing::timed("relations", || Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input))?
         } else {
             relations::Disclosure::default()
         };
@@ -10663,8 +10553,8 @@ impl Session {
         Ok(relations::Prepared { snapshot: project, highest, digest, disclosure })
     }
 
-    /// The compatibility guard still rejects all other board changes when it cannot revalidate
-    /// existing arc or teardrop geometry. Reference intent, the dimension follow setting and
+    /// The teardrop guard rejects all other board changes, because it cannot revalidate
+    /// existing teardrop geometry. Reference intent, the dimension follow setting and
     /// parallel run limits do not affect physical copper, so compare the complete candidate with
     /// only those fields temporarily restored to their old values. Saving a first limit also
     /// writes board defaults; they count as unchanged while they equal the built-in ones.
@@ -10713,7 +10603,7 @@ impl Session {
     /// A preview's private session captures one prepared candidate; ordinary callers publish
     /// without acquiring or accepting approval.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
-        self.change_with_options(project, [], false)
+        self.change_with_native_poses(project, [])
     }
 
     /// Prepare a candidate with caller-supplied anchor relocations without publishing it.
@@ -10765,43 +10655,19 @@ impl Session {
         Ok(())
     }
 
-    /// Carry validated native pose selections (including unchanged align anchors) to
-    /// review only. Direct and Raw commands retain the ordinary preparation path.
+    /// Shared publication and preview capture. Carry validated native pose selections (including
+    /// unchanged align anchors) to review only. Direct and Raw commands retain the ordinary
+    /// preparation path.
     fn change_with_native_poses(&mut self, project: Project, poses: impl IntoIterator<Item = u64>) -> Result<(), CommandError> {
-        self.change_with_options(project, poses, false)
-    }
-
-    /// Publish a clipboard candidate that has already validated arc geometry and its effects.
-    /// Unrelated callers still use `change` and reject edits alongside unchanged arcs.
-    fn change_with_checked_arcs(&mut self, project: Project) -> Result<(), CommandError> {
-        self.change_with_options(project, [], true)
-    }
-
-    /// Publish a move candidate that has already validated arc geometry and carries explicit
-    /// native pose selections to relation review when present.
-    fn change_with_checked_arcs_and_poses(&mut self, project: Project, poses: impl IntoIterator<Item = u64>) -> Result<(), CommandError> {
-        self.change_with_options(project, poses, true)
-    }
-
-    /// Shared publication / preview capture path supporting optional native pose selections and
-    /// validated unchanged-arc edits.
-    fn change_with_options(
-        &mut self,
-        project: Project,
-        poses: impl IntoIterator<Item = u64>,
-        allow_unchanged_arcs: bool,
-    ) -> Result<(), CommandError> {
         if let Some((mut input, prior)) = self.relation_capture.take() {
             if prior.is_some() {
                 return Err(CommandError::InvalidParams("preview intent attempted more than one publication".into()));
             }
             input.explicit_poses.extend(poses);
-            let prepared = self.prepare_with_arc_policy(project, &input, allow_unchanged_arcs)?;
+            let prepared = self.prepare_with(project, &input)?;
             self.relation_capture = Some((input, Some(prepared)));
         } else {
-            let prepared = phase_timing::timed("prepare", || {
-                self.prepare_with_arc_policy(project, &board::relations::RelationInput::default(), allow_unchanged_arcs)
-            })?;
+            let prepared = phase_timing::timed("prepare", || self.prepare_with(project, &board::relations::RelationInput::default()))?;
             prepared.disclosure.require_no_decisions()?;
             phase_timing::timed("publish", || self.publish(prepared));
         }
