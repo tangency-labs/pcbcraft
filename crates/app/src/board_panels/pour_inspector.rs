@@ -4,7 +4,7 @@
 //! (the same source of truth used by `pcb.inspect_zone_fill`) without mutating board documents,
 //! revision, undo history or selection state.
 use crate::{board_appearance, board_net_choice::net_choices, editor_view::ViewId};
-use egui::{Color32, Id, Key, Modifiers, Rect, Ui};
+use egui::{Color32, Event, Id, Key, Modifiers, Rect, Ui};
 use pcbcraft_chrome::{controls, pour_inspector as chrome, shell, workspace};
 use pcbcraft_engine::board::{
     fill::{Fill, ZoneMetrics, summarize_fill},
@@ -235,10 +235,8 @@ impl State {
         }
         let fill_state = self.refresh(view, revision, appearance);
         if enabled && !self.collapsed && !self.rows.is_empty() && !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx()) {
-            if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
-                self.step(true);
-            } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
-                self.step(false);
+            for forward in ui.input_mut(consume_vertical_steps) {
+                self.step(forward);
             }
         }
 
@@ -327,6 +325,23 @@ impl State {
         self.rect = rect;
         rect
     }
+}
+
+/// Remove every Pour Inspector-owned vertical arrow press from `input` in event order and return
+/// its step direction (`true` for Down, `false` for Up). Unrelated events, Ctrl/Cmd chords, and
+/// key releases stay in `input.events`.
+fn consume_vertical_steps(input: &mut egui::InputState) -> Vec<bool> {
+    let mut steps = Vec::new();
+    input.events.retain(|event| {
+        if let Event::Key { key: key @ (Key::ArrowDown | Key::ArrowUp), pressed: true, modifiers, .. } = *event
+            && modifiers.matches_logically(Modifiers::NONE)
+        {
+            steps.push(key == Key::ArrowDown);
+            return false;
+        }
+        true
+    });
+    steps
 }
 
 impl crate::PcbApp {
@@ -644,6 +659,74 @@ mod tests {
         // Verify the selected footprint did not move while stepping pours with Up/Down.
         assert_eq!(fp_pos(&h), fp_pos_before);
 
+        // Raw single-frame batches: mixed-direction (Down+Up, Up+Down) and multi-press
+        // same-direction (Down+Down, Up+Up) must all be consumed in event order without leaking
+        // any press to `board_nudge` or coalescing multiple presses into one step.
+        let assert_unchanged = |h: &Harness<'_, PcbApp>| {
+            assert_eq!(fp_pos(h), fp_pos_before);
+            assert_eq!(h.state().session.revision(), revision);
+            assert_eq!(h.state().session.available("edit.undo"), undo_before);
+            assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
+            assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
+        };
+        let send_batch = |h: &mut Harness<'_, PcbApp>, keys: &[(Key, bool)]| {
+            for &(key, pressed) in keys {
+                h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+            }
+            h.run();
+        };
+
+        // Reset highlight to None so Down+Up (None -> A -> B) and Up+Down (None -> B -> A)
+        // produce distinct ordered final rows.
+        h.state_mut().views.active.board.pour_inspector.set_open(false);
+        h.run();
+        h.state_mut().views.active.board.pour_inspector.set_open(true);
+        h.hover_at(canvas_point);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), None);
+
+        // Single-frame Down+Up rollover: None -> Pour A -> Pour B, with zero board mutation.
+        send_batch(&mut h, &[(Key::ArrowDown, true), (Key::ArrowUp, true), (Key::ArrowDown, false), (Key::ArrowUp, false)]);
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
+        assert_eq!(painted_pour_highlights(&h), highlights_b);
+        assert_unchanged(&h);
+
+        // Reset highlight to None, then single-frame Up+Down: None -> Pour B -> Pour A.
+        h.state_mut().views.active.board.pour_inspector.set_open(false);
+        h.run();
+        h.state_mut().views.active.board.pour_inspector.set_open(true);
+        h.hover_at(canvas_point);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), None);
+
+        send_batch(&mut h, &[(Key::ArrowUp, true), (Key::ArrowUp, false), (Key::ArrowDown, true), (Key::ArrowDown, false)]);
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+        assert_eq!(painted_pour_highlights(&h), highlights_a);
+        assert_unchanged(&h);
+
+        // Single-frame Down+Down from Pour A: A -> B -> A (not coalesced into a single step to B).
+        send_batch(&mut h, &[(Key::ArrowDown, true), (Key::ArrowDown, false), (Key::ArrowDown, true), (Key::ArrowDown, false)]);
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+        assert_eq!(painted_pour_highlights(&h), highlights_a);
+        assert_unchanged(&h);
+
+        // Single-frame Down+Down from None: None -> A -> B (not coalesced into a single step to A).
+        h.state_mut().views.active.board.pour_inspector.set_open(false);
+        h.run();
+        h.state_mut().views.active.board.pour_inspector.set_open(true);
+        h.hover_at(canvas_point);
+        h.run();
+        send_batch(&mut h, &[(Key::ArrowDown, true), (Key::ArrowDown, false), (Key::ArrowDown, true), (Key::ArrowDown, false)]);
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
+        assert_eq!(painted_pour_highlights(&h), highlights_b);
+        assert_unchanged(&h);
+
+        // Single-frame Up+Up from Pour B: B -> A -> B (not coalesced into a single step to A).
+        send_batch(&mut h, &[(Key::ArrowUp, true), (Key::ArrowUp, false), (Key::ArrowUp, true), (Key::ArrowUp, false)]);
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_b, layer: top }));
+        assert_eq!(painted_pour_highlights(&h), highlights_b);
+        assert_unchanged(&h);
+
         // Modal Parts Catalog disables Pour Inspector rows (including accessible state) and stops
         // Up/Down stepping even while `Dialog::None`.
         let ctx = h.ctx.clone();
@@ -868,5 +951,35 @@ mod tests {
         assert_eq!(h.state().views.active.board.hidden_layers, hidden_before);
         assert_eq!(h.state().session.revision(), revision);
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
+    }
+
+    /// `consume_vertical_steps` removes every inspector-owned vertical press (including repeats)
+    /// in event order while preserving releases, Ctrl/Cmd chords, horizontal arrows and non-key
+    /// events.
+    #[test]
+    fn consume_vertical_steps_preserves_releases_and_unrelated_events() {
+        let key_event = |key, pressed, repeat, modifiers| Event::Key { key, physical_key: None, pressed, repeat, modifiers };
+        let mut input = egui::InputState::default();
+        input.events = vec![
+            key_event(Key::ArrowDown, true, false, Modifiers::NONE),
+            key_event(Key::ArrowDown, false, false, Modifiers::NONE),
+            key_event(Key::ArrowLeft, true, false, Modifiers::NONE),
+            key_event(Key::ArrowUp, true, false, Modifiers::CTRL),
+            key_event(Key::ArrowUp, true, true, Modifiers::NONE),
+            key_event(Key::ArrowUp, false, false, Modifiers::NONE),
+            Event::Text("keep".to_owned()),
+        ];
+        let steps = consume_vertical_steps(&mut input);
+        assert_eq!(steps, vec![true, false]);
+        assert_eq!(
+            input.events,
+            vec![
+                key_event(Key::ArrowDown, false, false, Modifiers::NONE),
+                key_event(Key::ArrowLeft, true, false, Modifiers::NONE),
+                key_event(Key::ArrowUp, true, false, Modifiers::CTRL),
+                key_event(Key::ArrowUp, false, false, Modifiers::NONE),
+                Event::Text("keep".to_owned()),
+            ]
+        );
     }
 }
