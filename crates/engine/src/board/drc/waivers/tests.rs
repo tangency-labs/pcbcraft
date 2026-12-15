@@ -20,6 +20,8 @@ fn board() -> (Session, [String; 3]) {
     (s, vias)
 }
 
+/// The synchronous design check's report. Panics unless jobs stepped with a budget of 1 and of
+/// 4096 produce exactly the same report.
 fn report(s: &Session) -> Value {
     let report = s.check_design(&json!({})).unwrap();
     for budget in [1, 4096] {
@@ -36,6 +38,8 @@ fn finding(report: &Value, kind: &str, item: &str) -> Value {
     found.unwrap_or_else(|| panic!("no {kind} on {item}: {report:#}")).clone()
 }
 
+/// Waive `finding` on the board through the command and return the new waiver's UUID. A refused
+/// command returns its error unchanged.
 fn waive(s: &mut Session, finding: &Value, reason: &str) -> Result<String, CommandError> {
     let board = view(s).target.board;
     let known: BTreeSet<_> = s.project().unwrap().board.waivers.iter().map(|waiver| waiver.id).collect();
@@ -84,6 +88,14 @@ fn a_waived_finding_leaves_the_count_and_survives_reopen() {
         let mut edited = saved.clone();
         edited.insert(crate::persistence::test_board_path(&saved), text.replacen(from, to, 1).into_bytes());
         assert!(decode_documents(&edited).unwrap_err().contains(refused), "{to}");
+    }
+    // An empty list is refused under the waiver format and under every other one.
+    for format in ["pcbcraft-board/95", "pcbcraft-board/88"] {
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        (value["format"], value["waivers"]) = (json!(format), json!([]));
+        let mut edited = saved.clone();
+        edited.insert(crate::persistence::test_board_path(&saved), serde_json::to_vec(&value).unwrap());
+        assert!(decode_documents(&edited).unwrap_err().contains("waivers require board format"), "{format}");
     }
 
     s.apply("edit.undo", &json!({})).unwrap();
@@ -157,7 +169,7 @@ fn unmeasured_findings_are_matched_by_position_and_one_at_a_time() {
     let overlap = waiver(Kind::CourtyardOverlap, None);
     assert_eq!(overlap.covers(&violation(Kind::CourtyardOverlap, TOLERANCE_NM, None)), Ok(()));
     assert_eq!(overlap.covers(&violation(Kind::CourtyardOverlap, TOLERANCE_NM + 1, None)), Err(Stale::Moved));
-    let spokes = |value| Some(Measure { value, limit: 2 });
+    let spokes = |value| Some(Measure { value, limit: 2, gap_limit: None, layer: None });
     let thermal = waiver(Kind::ThermalSpokes, spokes(1));
     assert_eq!(thermal.covers(&violation(Kind::ThermalSpokes, 5 * MM, spokes(1))), Ok(()));
     assert_eq!(thermal.covers(&violation(Kind::ThermalSpokes, 0, spokes(0))), Err(Stale::Worse), "a spoke is never rounding");
@@ -166,7 +178,7 @@ fn unmeasured_findings_are_matched_by_position_and_one_at_a_time() {
     assert!(applied.take(violation(Kind::CourtyardOverlap, 0, None)).is_none());
     assert!(applied.take(violation(Kind::CourtyardOverlap, 0, None)).is_some(), "a second finding counts");
 
-    assert!(violation(Kind::Clearance, 0, Some(Measure { value: 1, limit: 2 })).can_be_waived());
+    assert!(violation(Kind::Clearance, 0, Some(Measure { value: 1, limit: 2, gap_limit: None, layer: None })).can_be_waived());
     assert!(!violation(Kind::Clearance, 0, None).can_be_waived(), "zone copper spacing has no value to compare");
     assert!(!violation(Kind::UnsupportedGeometry, 0, None).can_be_waived());
 }
@@ -217,4 +229,61 @@ fn a_waiver_keeps_the_pad_override_marker_across_a_reopen() {
     let board = view(&s).target.board;
     s.apply(REMOVE_WAIVER, &json!({"board":board,"waiver":id,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), flagged);
+}
+
+/// Of two waivers between the same objects, a finding takes the one that accepted the smallest
+/// miss, so the more lenient one is left for the worse finding, whatever their ID order.
+#[test]
+fn the_tightest_covering_waiver_is_used() {
+    let at = Point { x_nm: 0, y_nm: 0 };
+    let items = vec!["footprint-1:1".to_owned()];
+    let measure = |value| Some(Measure { value, limit: 100_000, gap_limit: None, layer: None });
+    let waiver = |id, value| Waiver {
+        id: Uuid::from_u128(id),
+        kind: Kind::AnnularRing,
+        items: items.clone(),
+        measure: measure(value),
+        at,
+        reason: "Accepted".into(),
+    };
+    let finding =
+        |value| Violation { kind: Kind::AnnularRing, message: String::new(), at, items: items.clone(), nets: Vec::new(), measure: measure(value) };
+    // The lenient waiver comes first in ID order.
+    let mut applied = Applied { open: vec![(waiver(1, 50_000), None), (waiver(2, 75_000), None)], waived: Vec::new() };
+    assert!(applied.take(finding(75_000)).is_none());
+    assert!(applied.take(finding(50_000)).is_none(), "the lenient waiver is left for the worse finding");
+    assert!(applied.open.is_empty());
+    assert_eq!(applied.waived.iter().map(|waived| waived.waiver.as_u128()).collect::<Vec<_>>(), [2, 1]);
+}
+
+/// A parallel run waiver stops applying when the gap limit changes, also when the allowed length
+/// and the measured length stay the same.
+#[test]
+fn a_parallel_run_waiver_follows_its_gap_limit() {
+    let at = Point { x_nm: 0, y_nm: 0 };
+    let measure = |gap| Some(Measure { value: 10 * MM, limit: 5 * MM, gap_limit: Some(gap), layer: None });
+    let items = vec!["a".to_owned(), "b".to_owned()];
+    let waiver =
+        Waiver { id: Uuid::from_u128(1), kind: Kind::ParallelRun, items: items.clone(), measure: measure(300_000), at, reason: "Accepted".into() };
+    let finding =
+        |gap| Violation { kind: Kind::ParallelRun, message: String::new(), at, items: items.clone(), nets: Vec::new(), measure: measure(gap) };
+    assert_eq!(waiver.covers(&finding(300_000)), Ok(()));
+    assert_eq!(waiver.covers(&finding(400_000)), Err(Stale::LimitChanged));
+}
+
+/// A thermal spoke waiver accepts the finding on its own zone layer only, so the same pad starved
+/// on another layer of a multi-layer zone still counts.
+#[test]
+fn a_thermal_waiver_keeps_to_its_layer() {
+    let at = Point { x_nm: 0, y_nm: 0 };
+    let [inner, outer] = [Uuid::from_u128(10), Uuid::from_u128(11)];
+    let measure = |layer| Some(Measure { value: 1, limit: 2, gap_limit: None, layer: Some(layer) });
+    let items = vec!["footprint-1:1".to_owned(), Uuid::from_u128(20).to_string()];
+    let waiver =
+        Waiver { id: Uuid::from_u128(1), kind: Kind::ThermalSpokes, items: sorted(&items), measure: measure(inner), at, reason: "Accepted".into() };
+    let finding =
+        |layer| Violation { kind: Kind::ThermalSpokes, message: String::new(), at, items: items.clone(), nets: Vec::new(), measure: measure(layer) };
+    let mut applied = Applied { open: vec![(waiver, None)], waived: Vec::new() };
+    assert!(applied.take(finding(outer)).is_some(), "another layer's finding counts");
+    assert!(applied.take(finding(inner)).is_none());
 }

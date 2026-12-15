@@ -37,12 +37,20 @@ const TOLERANCE_NM: i64 = 100;
 pub struct Measure {
     pub value: i64,
     pub limit: i64,
+    /// For `parallel_run`, the gap below which the nets count as running side by side. A
+    /// waiver stops applying when it changes, as when `limit` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gap_limit: Option<i64>,
+    /// For `thermal_spokes`, the zone layer the spokes were counted on. A multi-layer zone
+    /// reports a pad once per layer, and a waiver accepts the finding on its own layer only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<Uuid>,
 }
 
 impl Measure {
     /// Round a measured length; contact and overlap may be negative.
     pub(in crate::board) fn new(value_nm: f64, limit_nm: i64) -> Self {
-        Self { value: value_nm.round() as i64, limit: limit_nm }
+        Self { value: value_nm.round() as i64, limit: limit_nm, gap_limit: None, layer: None }
     }
 
     /// How far the value is from the limit, whichever side of it is allowed.
@@ -181,10 +189,17 @@ fn can_be_waived(kind: Kind, measure: Option<Measure>) -> bool {
     kind.can_be_waived() && (measure.is_some() || !kind.is_measured())
 }
 
+/// Whether a waiver can store this many object names. A finding that names more, such as a
+/// large copper island, cannot be accepted.
+fn storable(items: &[String]) -> bool {
+    (1..=MAX_ITEMS).contains(&items.len())
+}
+
 impl Violation {
-    /// Whether `pcb.waive_finding` accepts this finding.
+    /// Whether `pcb.waive_finding` accepts this finding: a kind that can be waived, with its
+    /// measured value when the kind has one, and 1 to the most objects a waiver stores.
     pub fn can_be_waived(&self) -> bool {
-        !self.items.is_empty() && can_be_waived(self.kind, self.measure)
+        storable(&self.items) && can_be_waived(self.kind, self.measure)
     }
 }
 
@@ -196,16 +211,17 @@ fn sorted(items: &[String]) -> Vec<String> {
 }
 
 impl Waiver {
-    /// Whether this waiver is about `finding`, whatever it measures.
-    fn names(&self, kind: Kind, items: &[String]) -> bool {
-        self.kind == kind && self.items == items
+    /// Whether this waiver is about a finding of `kind` between `items` (sorted) on `layer`,
+    /// whatever it measures. Only `thermal_spokes` findings have a layer.
+    fn names(&self, kind: Kind, items: &[String], layer: Option<Uuid>) -> bool {
+        self.kind == kind && self.items == items && self.measure.and_then(|measure| measure.layer) == layer
     }
 
     /// Whether the waiver covers the finding as it is now, or why not.
     fn covers(&self, finding: &Violation) -> Result<(), Stale> {
         let slack = if self.kind == Kind::ThermalSpokes { 0 } else { TOLERANCE_NM };
         match (self.measure, finding.measure) {
-            (Some(accepted), Some(now)) if accepted.limit != now.limit => Err(Stale::LimitChanged),
+            (Some(accepted), Some(now)) if accepted.limit != now.limit || accepted.gap_limit != now.gap_limit => Err(Stale::LimitChanged),
             (Some(accepted), Some(now)) if now.miss() > accepted.miss().saturating_add(slack) => Err(Stale::Worse),
             (Some(_), Some(_)) => Ok(()),
             (None, None) => {
@@ -273,22 +289,28 @@ impl Applied {
     }
 
     /// Take the finding when a waiver covers it, else return it to be counted. A waiver about
-    /// the same objects that does not cover it remembers why.
+    /// the same objects that does not cover it remembers why. Of several covering waivers the
+    /// one that accepted the smallest miss is used, so a more lenient one stays for a worse
+    /// finding between the same objects; on a tie the first in ID order is used.
     pub(super) fn take(&mut self, finding: Violation) -> Option<Violation> {
         if self.open.is_empty() || !finding.can_be_waived() {
             return Some(finding);
         }
         let items = sorted(&finding.items);
-        let mut covering = None;
-        for (index, (waiver, stale)) in self.open.iter_mut().enumerate().filter(|(_, (waiver, _))| waiver.names(finding.kind, &items)) {
+        let layer = finding.measure.and_then(|measure| measure.layer);
+        let mut covering: Option<(usize, i64)> = None;
+        for (index, (waiver, stale)) in self.open.iter_mut().enumerate().filter(|(_, (waiver, _))| waiver.names(finding.kind, &items, layer)) {
             match waiver.covers(&finding) {
                 Ok(()) => {
-                    covering = Some(index);
-                    break;
+                    let miss = waiver.measure.map_or(0, Measure::miss);
+                    if covering.is_none_or(|(_, least)| miss < least) {
+                        covering = Some((index, miss));
+                    }
                 }
                 Err(reason) => *stale = Some(stale.map_or(reason, |known| known.min(reason))),
             }
         }
+        let covering = covering.map(|(index, _)| index);
         let Some(index) = covering else { return Some(finding) };
         let (waiver, _) = self.open.remove(index);
         self.waived.push(Waived { waiver: waiver.id, reason: waiver.reason, finding });
@@ -342,7 +364,9 @@ impl<'a> Objects<'a> {
         Self { board, ids }
     }
 
-    /// Whether the board still has this object. A name of another form is taken as present.
+    /// Whether the board still has this object. A footprint's pad, numbered hole (`npth:K`) or
+    /// slot (`np_slot:K`, `slot:K`) must still be in its definition; K counts from 1. A name of
+    /// another form, or a footprint whose definition is not loaded, is taken as present.
     fn has(&self, item: &str) -> bool {
         if let Ok(id) = Uuid::parse_str(item) {
             return self.ids.contains(&id);
@@ -351,9 +375,17 @@ impl<'a> Objects<'a> {
         let Some(footprint) = id.parse().ok().and_then(|id: u64| self.board.footprints().iter().find(|footprint| footprint.id == id)) else {
             return false;
         };
-        part.is_empty()
-            || part.contains(':')
-            || self.board.definition_for(footprint).is_none_or(|definition| definition.pads.iter().any(|pad| pad.number == part))
+        if part.is_empty() {
+            return true;
+        }
+        let Some(definition) = self.board.definition_for(footprint) else { return true };
+        let indexed = |count: usize, index: &str| index.parse::<usize>().is_ok_and(|index| (1..=count).contains(&index));
+        match part.split_once(':') {
+            Some(("npth", index)) => indexed(definition.non_plated_holes.len(), index),
+            Some(("np_slot" | "slot", index)) => indexed(definition.mechanical_slots.len(), index),
+            Some(_) => true,
+            None => definition.pads.iter().any(|pad| pad.number == part),
+        }
     }
 }
 
@@ -370,6 +402,7 @@ struct Finding {
 /// The accepted `finding` parameter: one entry of a report's `violations`, passed back whole.
 pub(crate) fn finding_schema() -> Value {
     let length = json!({"type":"integer"});
+    let uuid = json!({"type":"string","format":"uuid"});
     let kinds: Vec<_> = Kind::ALL.iter().filter(|kind| kind.can_be_waived()).collect();
     json!({"type":"object","required":["kind","items","at"],"additionalProperties":true,
         "description":"One entry of the violations list of pcb.check_design, unchanged",
@@ -377,7 +410,7 @@ pub(crate) fn finding_schema() -> Value {
             "kind":{"enum":kinds},
             "items":{"type":"array","minItems":1,"maxItems":MAX_ITEMS,"items":{"type":"string","minLength":1,"maxLength":MAX_ITEM_LEN}},
             "at":{"type":"object","required":["x_nm","y_nm"],"additionalProperties":false,"properties":{"x_nm":length,"y_nm":length}},
-            "measure":{"type":"object","required":["value","limit"],"additionalProperties":false,"properties":{"value":length,"limit":length}}
+            "measure":{"type":"object","required":["value","limit"],"additionalProperties":false,"properties":{"value":length,"limit":length,"gap_limit":length,"layer":uuid}}
     }})
 }
 
@@ -385,7 +418,7 @@ pub(crate) fn finding_schema() -> Value {
 pub(crate) fn valid_finding(value: &Value) -> bool {
     value.is_object()
         && serde_json::from_value::<Finding>(value.clone())
-            .is_ok_and(|finding| can_be_waived(finding.kind, finding.measure) && !finding.items.is_empty())
+            .is_ok_and(|finding| can_be_waived(finding.kind, finding.measure) && storable(&finding.items))
 }
 
 impl Session {
@@ -436,6 +469,9 @@ impl Session {
         self.replace_waivers(waivers)
     }
 
+    /// Publish `waivers` as the board's list. An unchanged list returns without a new revision
+    /// or undo step; a changed one goes through `self.change`, which adds one undo step
+    /// and advances the revision.
     fn replace_waivers(&mut self, waivers: Vec<Waiver>) -> Result<(), CommandError> {
         let project = self.open_project()?;
         if *project.board.waivers == waivers {

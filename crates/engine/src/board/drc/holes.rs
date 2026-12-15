@@ -434,19 +434,19 @@ mod tests {
         };
         let copper = Contour::from_arc(ArcGeometry::from_track(&arc).unwrap());
         let hole = Contour::capsule(at(10_500_000, 0), at(10_500_000, 0), 150_000.);
-        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure { value: 0, limit: 0 }, ("arc", &copper), ("hole", &hole)).at;
+        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure::new(0., 0), ("arc", &copper), ("hole", &hole)).at;
         // Drill edge at 10.35 mm, copper edge at 10.1 mm.
         assert_eq!(marker, at(10_225_000, 0));
         let slot = Contour::capsule(at(10_500_000, -1_000_000), at(10_500_000, 1_000_000), 150_000.);
-        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure { value: 0, limit: 0 }, ("hole", &slot), ("arc", &copper)).at;
+        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure::new(0., 0), ("hole", &slot), ("arc", &copper)).at;
         assert!((marker.x_nm - 10_225_000).abs() <= 2 && marker.y_nm.abs() <= 2, "{marker:?}");
         // A slot centred on the arc's centre: the gap is between (0, 9) and (0, 10) mm.
         let slot = Contour::capsule(at(0, -9_000_000), at(0, 9_000_000), 150_000.);
-        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure { value: 0, limit: 0 }, ("hole", &slot), ("arc", &copper)).at;
+        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure::new(0., 0), ("hole", &slot), ("arc", &copper)).at;
         assert_eq!(marker, at(0, 9_525_000));
         // A slot crossing the sweep's chord: the gap is about 0.316 mm beyond its (5, 8) mm end.
         let slot = Contour::capsule(at(-5_000_000, 8_000_000), at(5_000_000, 8_000_000), 150_000.);
-        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure { value: 0, limit: 0 }, ("hole", &slot), ("arc", &copper)).at;
+        let marker = violation(Kind::HoleToCopper, String::new(), super::super::Measure::new(0., 0), ("hole", &slot), ("arc", &copper)).at;
         assert!((marker.x_nm - 5_163_245).abs() <= 2 && (marker.y_nm - 8_261_191).abs() <= 2, "{marker:?}");
     }
 }

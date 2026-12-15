@@ -784,11 +784,12 @@ making the last hatched zone solid returns the board to the format its other rec
 
 Boards with [waived findings](../pcb/waivers.md) use `pcbcraft-board/95` and a `waivers` array in
 UUID order. Each record has its `id`, the finding's `kind`, the sorted `items` it names, the
-accepted `measure` (`value` and `limit` in nanometres, or numbers of spokes for `thermal_spokes`),
+accepted `measure` (`value` and `limit` in nanometres, or numbers of spokes for `thermal_spokes`;
+`parallel_run` adds the `gap_limit` in nanometres and `thermal_spokes` the zone `layer` UUID),
 the position `at` and the `reason`. `measure` is omitted for kinds that measure nothing. A record
 may name objects that are no longer on the board; the design check reports it as stale. Format 95
 accepts every format 94 record, each optional, hatched zones, pair members, parallel run limits and QR codes included, and
-requires a waiver. Every other header refuses the array. The writer checks for waivers first. Builds whose newest
+requires a nonempty array. Every other header refuses the array, even an empty one. The writer checks for waivers first. Builds whose newest
 board format is 94 or lower report such a board as saved by a newer release, and removing the last
 waiver returns the board to the format its other records need.
 
@@ -1169,7 +1170,7 @@ A board that also has [via stitch groups](#via-stitch-groups) saves under
 without requiring them. A board where a dimension stores a slanted relation
 witness uses `pcbcraft-board/87`, which accepts every format 86 record, via
 stitch groups and drawing arcs included, each optional. The writer picks by
-feature precedence: a [hatched zone](#hatched-zones) first, then a
+feature precedence: [waivers](#waivers) first, then a [hatched zone](#hatched-zones), then a
 [matching-group pair member or skew limit](#matching-group-pair-members), then a
 [parallel run limit](#parallel-run-limits), then the
 [Keep layout setting](#dimension-follow-setting), then a

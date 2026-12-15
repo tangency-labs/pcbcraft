@@ -273,7 +273,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind in report order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 31] = [
         Self::ZoneNetUnavailable,
         Self::ZoneDisconnected,
         Self::ThermalSpokes,
@@ -302,6 +302,8 @@ impl Kind {
         Self::SilkscreenUnavailable,
         Self::MaskSliver,
         Self::MaskSliverUnavailable,
+        Self::ParallelRun,
+        Self::ParallelRunUnavailable,
         Self::RuleArea,
     ];
 }

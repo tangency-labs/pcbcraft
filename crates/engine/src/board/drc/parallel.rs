@@ -293,7 +293,7 @@ impl ParallelCheck {
             at,
             items: items.into_iter().collect(),
             nets: nets.into(),
-            measure: Some(super::Measure::new(length, limit.length.round() as i64)),
+            measure: Some(super::Measure { gap_limit: Some(limit.gap.round() as i64), ..super::Measure::new(length, limit.length.round() as i64) }),
         })
     }
 }

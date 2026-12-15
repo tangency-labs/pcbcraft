@@ -1940,7 +1940,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let pair_member_format = board.format == PAIR_MEMBER_BOARD_FORMAT;
     let hatch_format = board.format == HATCHED_ZONE_BOARD_FORMAT;
     let waiver_format = board.format == WAIVER_BOARD_FORMAT;
-    if waiver_format != board.waivers.as_ref().is_some_and(|waivers| !waivers.is_empty()) {
+    // Only the waiver format has the field at all, and there it holds at least one waiver.
+    if waiver_format != board.waivers.is_some() || board.waivers.as_ref().is_some_and(Vec::is_empty) {
         return Err(format!("board.json: waivers require board format {WAIVER_BOARD_FORMAT}, and that format requires one."));
     }
     let path_member_vocabulary =

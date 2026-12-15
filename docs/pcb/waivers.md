@@ -15,12 +15,14 @@ each, and waivers are [saved with the board](../formats/native-project-storage.m
 ## When a waiver stops applying
 
 A waiver accepts the finding as it was: its kind, the objects it names, the measured value and the
-limit. The finding counts again, and the waiver moves to **Stale waivers**, when:
+limit, and for thermal spokes the zone layer. The waiver moves to **Stale waivers** when it no
+longer covers a finding. A finding that is still on the board then counts again; one that is gone
+leaves only the stale waiver, with the status `resolved` or `object_missing`:
 
 | Status | Meaning |
 | --- | --- |
 | `worse` | The value is further from the limit than was accepted. |
-| `limit_changed` | The rule now has another limit. |
+| `limit_changed` | The rule now has another limit. For a parallel run, either the length or the gap. |
 | `moved` | A finding without a measured value, such as a courtyard overlap, is in another place. |
 | `object_missing` | An object it names is no longer on the board. |
 | `resolved` | The board no longer has the finding. |
@@ -30,7 +32,10 @@ Differences up to 0.0001 mm are rounding. A result closer to the limit stays wai
 finding that has a stale waiver for the same objects replaces that waiver and offers its reason
 again.
 
-One waiver covers one finding: a second finding of the same kind between the same objects counts. A
+One waiver covers one finding: a second finding of the same kind between the same objects counts.
+When several waivers cover a finding, the one that accepted the smallest miss is used, so a more
+lenient one stays for a worse finding. A finding that names more than 256 objects cannot be
+waived. A
 short or an unconnected via island names all copper of its island, so adding copper there makes it
 count again. Silkscreen clearance reports the first place where a drawing and a mask opening are too
 close, so its value is that of the first place.
@@ -56,6 +61,7 @@ Rules, areas and electrical rule check findings cannot be waived.
 lists them in `waived`, with the `waiver` UUID, the `reason` and the `finding`, and lists stale
 waivers in `stale_waivers` with their `status`. Both are omitted when empty. Findings that compare a
 value with a limit have a `measure` with `value` and `limit` in nanometres, or numbers of spokes for
-`thermal_spokes`.
+`thermal_spokes`. A `parallel_run` measure also has the `gap_limit`, and a `thermal_spokes` measure
+the zone `layer`.
 
 The checks that run while moving, placing or routing ignore waivers.

@@ -716,7 +716,12 @@ fn starved_thermals<'a>(view: BoardView<'_>, (zone, layer): (&Zone, Uuid), pads:
                 ),
                 at: pad.object.at,
                 items: vec![pad.object.name.clone()],
-                measure: Some(super::drc::waivers::Measure { value: found as i64, limit: MIN_THERMAL_SPOKES as i64 }),
+                measure: Some(super::drc::waivers::Measure {
+                    value: found as i64,
+                    limit: MIN_THERMAL_SPOKES as i64,
+                    gap_limit: None,
+                    layer: Some(layer),
+                }),
             });
         }
     }

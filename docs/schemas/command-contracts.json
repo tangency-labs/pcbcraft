@@ -28556,12 +28556,20 @@
                   "courtyard_overlap",
                   "silkscreen_clearance",
                   "mask_sliver",
+                  "parallel_run",
                   "rule_area"
                 ]
               },
               "measure": {
                 "additionalProperties": false,
                 "properties": {
+                  "gap_limit": {
+                    "type": "integer"
+                  },
+                  "layer": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
                   "limit": {
                     "type": "integer"
                   },
