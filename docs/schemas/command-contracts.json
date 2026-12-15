@@ -38847,7 +38847,8 @@
             "enum": [
               "browser",
               "layers",
-              "visibility_filters"
+              "visibility_filters",
+              "models"
             ],
             "type": "string"
           },

@@ -4246,3 +4246,53 @@ pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
     assert!(listed["handles"].as_array().unwrap().iter().any(|t| t["name"] == format!("{PREFIX}:clear") && t["enabled"] == false));
     click_handle(h, &format!("{PREFIX}:review"));
 }
+
+/// The 3D workspace's Models card checks the board through its live target: the check runs on
+/// the background queue, the card lists each footprint without a usable body, and an edit marks
+/// the result stale until the next check. The card collapses through the window command.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn models_card_checks_the_board_through_its_live_target() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    crate::tests::resistor_with_board_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    {
+        let app = h.state_mut();
+        let symbol = app.session.project().unwrap().symbols()[0].id();
+        let params = json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &params).unwrap();
+        app.place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        app.live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        app.automation.observing = true;
+    }
+    h.run();
+    let handle = pcbcraft_chrome::render_workspace::CHECK_MODELS_HANDLE;
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":handle})).unwrap();
+    assert!(handles.to_string().contains(handle), "{handles}");
+    assert!(h.query_by_label_contains("Check models").is_some());
+
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+    finish(&mut h);
+    for _ in 0..200 {
+        if h.query_by_label("R1  unbound").is_some() {
+            break;
+        }
+        tick(&mut h);
+    }
+    assert!(h.query_by_label("R1  unbound").is_some(), "the check did not list the footprint");
+    assert!(h.query_by_label_contains("Check again").is_some());
+    assert!(h.query_by_label_contains("changed since").is_none());
+
+    let app = h.state_mut();
+    app.session
+        .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0,"expected_revision":app.session.revision()}))
+        .unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("changed since").is_some(), "an edit did not mark the result stale");
+
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_render_card", &json!({"view":view,"card":"models","collapsed":true})).unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("Check again").is_none(), "the collapsed card still shows its body");
+}

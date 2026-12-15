@@ -1327,7 +1327,12 @@ mod live {
             summary: "Collapse or expand a card in the addressed 3D Render pane.",
             params: &[
                 VIEW,
-                Param { name: "card", summary: "Render pane card", required: true, kind: Kind::Choice(&["browser", "layers", "visibility_filters"]) },
+                Param {
+                    name: "card",
+                    summary: "Render pane card",
+                    required: true,
+                    kind: Kind::Choice(&["browser", "layers", "visibility_filters", "models"]),
+                },
                 Param { name: "collapsed", summary: "Whether the card is collapsed", required: true, kind: Kind::Bool },
             ],
         },

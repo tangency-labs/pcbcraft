@@ -7,6 +7,8 @@ mod copper;
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
+mod models;
+#[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 mod pours;
@@ -20,6 +22,8 @@ pub mod snapshot;
 mod surfaces;
 #[cfg(not(target_arch = "wasm32"))]
 mod thumbnail;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use models::Models;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) use native::wait_for_preview;
 #[cfg(not(target_arch = "wasm32"))]
