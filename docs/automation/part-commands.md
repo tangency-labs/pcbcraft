@@ -8,7 +8,7 @@ returns native dependency documents. It never fetches or substitutes definitions
 example, resistance `100 mΩ` produces
 `{"type":"quantity","value":"0.1","unit":"Ohm"}`. Both operations are read-only
 and work without an open project. `library.compare_parts` shows two loaded
-candidates of one category side by side against optional typed `requirements`
+candidates side by side, of one category or of different ones, against optional typed `requirements`
 and `present` fields that must have a value;
 see [native library sources](../libraries/native-library-sources.md#part-definitions-and-categories).
 [The native contracts](../libraries/part-schema.md)
@@ -116,8 +116,8 @@ that joins those nets), then retry package completion.
 `part.set_fields` edits several physical components as one revision-checked undo
 step, for a component table or an agent. `edits` holds one row per
 `component-…` ID, so a multi-unit part is one row and all its units show the
-result. Each row takes optional `reference`, `value`, `tolerance`, `fields` and
-`footprint`; what a row omits is kept. `tolerance` is percent text such as
+result. Each row takes optional `reference`, `value`, `tolerance`, `fields`,
+`alternates` and `footprint`; what a row omits is kept. `tolerance` is percent text such as
 `1%`, `0.1 %` or `±5%` for a library part whose category declares
 [`pcbcraft:tolerance`](../libraries/part-schema.md#standard-tolerance-field).
 It is stored as an at-most requirement (`1%` as the ratio `0.01`), so an
@@ -132,6 +132,8 @@ part fixes a different tolerance, refuses the row. Percent text in
 `manufacturer`, `manufacturer_part_number` or a UUID) to `{name, value}`, or to
 `null` to remove that field and its saved appearance on every placed unit.
 Fields a row does not name keep their content.
+`alternates` is the whole ranked list of [alternate parts](#alternate-parts) and
+replaces the stored one; an empty list clears it.
 `footprint` takes the `library`, `definition`, `definition_revision`, `mapping`
 and optional `unconnected_pads` of `pcb.assign_footprint` and follows its rules,
 so changing a placed package still needs a reviewed board update. Reference,
@@ -140,7 +142,8 @@ unique in the complete result, so two parts can swap references in one edit. A
 refused row refuses the whole edit; its message starts with the row's component
 ID. The reply is `{revision, changes}`: each change names `component`, its
 `reference` before the edit, `field` (`reference`, `value`,
-`pcbcraft:tolerance` with percent text, a field ID or `footprint`) and `old` and `new`, null when absent. `dry_run: true` validates the
+`pcbcraft:tolerance` with percent text, a field ID, `alternates` or `footprint`) and `old` and `new`, null when absent
+(`alternates` lists are `[]` when empty). `dry_run: true` validates the
 same edit and returns the same list without changing the revision, history or
 saved files. Both modes check the native save limits. If the change report would
 exceed the 16 MiB live reply limit, the editor refuses the request before
@@ -152,7 +155,26 @@ references per repeated sheet occurrence are not part of this command.
 `part.inspect_fields` reads the same rows without changing anything, also in a
 read-only session. The reply is `{revision, components}` in project order, one entry
 per physical component: `component`, `reference`, `value` (as the symbol inspector
-shows it), `tolerance` (percent text, only when the part states one), `units` (placed schematic units), `fields` (field ID to `{name, value}`)
+shows it), `tolerance` (percent text, only when the part states one), `units` (placed schematic units), `fields` (field ID to `{name, value}`),
+`alternates` (only when the part lists some)
 and `footprint` (`library`, `definition`, `definition_revision` and the definition's
 `name`, or null when no package is assigned). The editor's component table shows these
 rows.
+
+### Alternate parts
+
+A component's first choice is its **Manufacturer** and **Manufacturer part number**
+fields. The symbol, footprint and every output other than the BOM use only that
+choice. `alternates` adds approved substitutes in order of preference, so a buyer
+can order the next one when the first is out of stock. Each entry is
+`{manufacturer, mpn, note}`: `manufacturer` and `mpn` are required, `note` is
+optional. Text is trimmed, and a blank note is left out. A list holds at most 16
+entries. A blank manufacturer or part number, a control character, text over 2048
+characters or the same manufacturer and part number twice (compared without case)
+refuses the row. To give a group of components the same list, send one row per
+component in the same edit: it is one undo step. Reordering the list changes the
+[BOM columns](../manufacturing/bom-and-placement.md#columns) and nothing on the
+board. Project inspection lists `alternates` on each component that has them.
+Saves keep the order and notes, under
+[`pcbcraft-project/76`](../formats/native-project-storage.md#alternate-part-records).
+This command does not check that an alternate fits the same footprint and pin map.

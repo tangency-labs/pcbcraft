@@ -1772,6 +1772,8 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while command(&mut h, "ui.at", json!({"window":0,"handle":witness})).is_err() {
         assert!(Instant::now() < deadline, "Matching witness did not appear");
+        // The unfolded group can open below the card's visible body; scroll it into view.
+        let _ = command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":section},"delta_x":0,"delta_y":-60}));
         tick(&mut h);
     }
     h.get_by_label("Copper groups include modeled pad, track, via or arc copper.");
@@ -2286,6 +2288,107 @@ fn named_board_defaults_edit_optional_hole_rules() {
         h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
     }
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The optional solder mask sliver field publishes a named handle beside the drill-spacing
+/// rows, applies through the shared command, and an emptied field leaves it unchecked (#1217).
+#[test]
+fn named_board_defaults_edit_mask_sliver_rule() {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, persistence::encode_documents};
+
+    let mut h = ready_board();
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let builtin = format!("{scope}:builtin");
+    click_handle(&mut h, &builtin);
+    command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":builtin},"delta_x":0,"delta_y":-2000})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let sliver = format!("{scope}:min_mask_sliver_nm");
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":sliver})).unwrap();
+    assert!(targets["handles"].as_array().unwrap().iter().any(|row| row["name"] == sliver.as_str()), "{targets}");
+    replace_named_text(&mut h, &sliver, "0.1 mm");
+    click_handle(&mut h, "button:Apply board defaults");
+    let mask = || h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().solder_mask.min_mask_sliver_nm;
+    assert_eq!(mask(), Some(100_000));
+
+    click_handle(&mut h, &sliver);
+    for (key, modifiers) in [("A", json!({"command":true})), ("Backspace", json!({}))] {
+        command(&mut h, "ui.key", json!({"window":0,"key":key,"modifiers":modifiers})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+    }
+    h.run();
+    click_handle(&mut h, "button:Apply board defaults");
+    assert_eq!(h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().solder_mask.min_mask_sliver_nm, None);
+    click_handle(&mut h, "button:Cancel");
+    for _ in 0..2 {
+        h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A parallel run limit is added, edited, applied and removed through named controls, and an
+/// unreadable gap stops Apply (#1372).
+#[test]
+fn named_board_defaults_edit_parallel_run_limits() {
+    use pcbcraft_engine::INITIALIZE_BOARD_SETUP;
+
+    let mut h = ready_board();
+    let view = h.state().views.active.id().0;
+    let session = &mut h.state_mut().session;
+    session
+        .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let board = session.project().unwrap().board_target().unwrap();
+    h.run();
+    click_handle(&mut h, &format!("board_layers:{view}:setup"));
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    let scope = format!("board_rules:{view}:{}", board.board);
+    let builtin = format!("{scope}:builtin");
+    click_handle(&mut h, &builtin);
+    command(&mut h, "ui.scroll", json!({"window":0,"target":{"handle":builtin},"delta_x":0,"delta_y":-4000})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    click_handle(&mut h, &format!("{scope}:parallel_runs:add"));
+    h.run();
+    let limit = format!("{scope}:parallel_runs:0");
+    click_handle(&mut h, &format!("{limit}:layers"));
+    click_handle(&mut h, &format!("{limit}:layers:neighboring"));
+    replace_named_text(&mut h, &format!("{limit}:gap"), "wide");
+    let apply = |h: &mut Harness<'_, PcbApp>| command(h, "ui.at", json!({"window":0,"handle":"button:Apply board defaults"}));
+    assert!(apply(&mut h).unwrap_err().contains("disabled"));
+    replace_named_text(&mut h, &format!("{limit}:gap"), "0.4 mm");
+    replace_named_text(&mut h, &format!("{limit}:length"), "15 mm");
+    click_handle(&mut h, "button:Apply board defaults");
+    let saved = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().board_view(board).unwrap().effective_rules().parallel_runs;
+    assert_eq!(json!(saved(&h)), json!([{"classes":[null,null],"layers":"neighboring","gap_nm":400_000,"length_nm":15_000_000}]));
+    click_handle(&mut h, &format!("{limit}:remove"));
+    click_handle(&mut h, "button:Apply board defaults");
+    assert!(saved(&h).is_empty());
+
+    // A class made in the same window can be named at once, and the unsaved limit stays.
+    click_handle(&mut h, &format!("{scope}:parallel_runs:add"));
+    h.run();
+    replace_named_text(&mut h, &format!("{limit}:length"), "7 mm");
+    click_handle(&mut h, "board_setup:page:net_classes");
+    click_handle(&mut h, &format!("net_classes:{view}:class:new"));
+    replace_named_text(&mut h, &format!("net_classes:{view}:definition:new:name"), "Clocks");
+    click_handle(&mut h, "button:Save class");
+    let class = h.state().session.project().unwrap().net_classes().definitions[0].id;
+    click_handle(&mut h, "board_setup:page:board_defaults");
+    click_handle(&mut h, &format!("{limit}:class:0"));
+    click_handle(&mut h, &format!("{limit}:class:0:{class}"));
+    click_handle(&mut h, "button:Apply board defaults");
+    assert_eq!((saved(&h)[0].classes, saved(&h)[0].length_nm), ([Some(class), None], 7_000_000));
 }
 
 /// Rule page handles distinguish editable class fields, assignment targets and voltage owners.
@@ -3115,6 +3218,74 @@ fn named_copper_properties_follow_the_current_selection() {
     }
 }
 
+/// A selected circular arc shows its geometry read-only and edits width and layer through named
+/// Properties targets, each as one undoable `pcb.set_arc_tracks` edit, in both themes.
+#[test]
+fn named_arc_properties_edit_width_and_layer() {
+    use pcbcraft_engine::{
+        INITIALIZE_BOARD_SETUP,
+        board::{arc::SET_ARCS, setup::LayerPurpose},
+    };
+
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let session = &mut h.state_mut().session;
+        session
+            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+            .unwrap();
+        let board = session.project().unwrap().boards().next().unwrap();
+        let copper: Vec<_> = board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+        let (top, bottom) = (copper[0], copper[1]);
+        let target = session.project().unwrap().board_target().unwrap().board;
+        let id = uuid::Uuid::from_u128(1);
+        session
+            .apply(
+                SET_ARCS,
+                &json!({"board":target,"arcs":[{"id":id,"layer":top,"width_nm":250_000,"center":{"x_nm":0,"y_nm":20_000_000},
+                "start":{"x_nm":2_540_000,"y_nm":20_000_000},"end":{"x_nm":0,"y_nm":22_540_000},"direction":"clockwise"}],
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let arc = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().arc_tracks()[0].clone();
+        let original = arc(&h);
+        let view = h.state().views.active.id().0;
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.state_mut().views.active.board.tracks.selected = [id].into();
+        h.run();
+        let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("copper_properties:{view}:")})).unwrap();
+        let names: Vec<_> = targets["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+        let width_handle = names.iter().find(|name| name.ends_with(":arc_width")).expect("arc width target").to_string();
+        let scope = width_handle.strip_suffix(":arc_width").unwrap().to_owned();
+        assert!(names.contains(&format!("{scope}:arc_layer").as_str()), "{names:?}");
+        assert!(!names.iter().any(|name| name.ends_with(":lock")), "arcs have no lock control: {names:?}");
+
+        let revision = h.state().session.revision();
+        click_handle(&mut h, &width_handle);
+        command(&mut h, "ui.text", json!({"window":0,"text":"0.4 mm"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        h.run();
+        assert_eq!(h.state().message, None);
+        assert_eq!(arc(&h).width_nm, 400_000);
+        assert_eq!(h.state().session.revision(), revision + 1);
+
+        click_handle(&mut h, &format!("{scope}:arc_layer"));
+        click_handle(&mut h, &format!("{scope}:arc_layer:{bottom}"));
+        assert_eq!(h.state().message, None);
+        let edited = arc(&h);
+        assert_eq!((edited.layer, edited.width_nm), (bottom, 400_000));
+        assert_eq!((edited.center, edited.start, edited.end, edited.direction), (original.center, original.start, original.end, original.direction));
+        assert_eq!(h.state().session.revision(), revision + 2);
+        h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(arc(&h).layer, top);
+        h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(arc(&h).width_nm, 250_000);
+    }
+}
+
 /// Via protection is chosen through named Properties targets in both themes, reaches the
 /// engine as one undo step through `pcb.set_via_protection`, and stays editable on locked vias.
 #[test]
@@ -3780,7 +3951,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Light);
     let themed = pcbcraft_chrome::Tokens::get();
     assert_ne!(themed.panel, plain.panel);
-    assert_eq!(themed.canvas, themed.backdrop, "the schematic canvas takes the theme's backdrop");
+    assert_ne!(themed.canvas, themed.backdrop, "the schematic draws on an opaque sheet apart from the theme's backdrop");
     let followed = pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), false);
     assert!(!followed.dark);
     assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *followed, "a light theme gets its own light board canvas");

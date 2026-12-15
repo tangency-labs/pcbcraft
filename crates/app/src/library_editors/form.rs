@@ -6,6 +6,9 @@ use pcbcraft_chrome::{automation, controls};
 /// Shown below the reference offset fields when the default pad clearance trims the reference.
 pub(super) const REFERENCE_CLIPPED: &str = "This reference may violate the default pad clearance";
 
+/// Shown below Fill when None is chosen for artwork whose stroke is zero, which Apply refuses.
+pub(super) const UNFILLED_NEEDS_STROKE: &str = "Set a stroke above 0 mm to remove the fill";
+
 #[derive(Debug)]
 pub(super) struct Draft {
     pub(super) revision: u64,
@@ -87,8 +90,11 @@ impl Draft {
         // as a substitute for a category-selection workflow.
         if self.kind == Kind::Symbol {
             hidden.push("category");
+            // `default_fields` shows these grouped by field.
+            hidden.push("defaults");
         }
         if self.kind == Kind::Footprint {
+            // Footprint artwork offers only the fills it can hold; see `footprint_fill`.
             hidden.push("fill");
         }
         if self.kind == Kind::Footprint && self.object.is_none() {
@@ -195,6 +201,12 @@ impl Draft {
         }
         let old_shape = self.value["pad"]["shape"].clone();
         fields(ui, &mut self.value, &mut self.numbers, "", expanded, &hidden, scope);
+        if let Some(defaults) = self.value.pointer_mut("/symbol_settings/defaults") {
+            default_fields(ui, defaults, &mut self.numbers, expanded, scope);
+        }
+        if self.kind == Kind::Footprint {
+            self.footprint_fill(ui, scope);
+        }
         if pad && self.value["pad"]["shape"] != old_shape {
             self.value["pad"]["corner_radius_nm"] = json!(if self.value["pad"]["shape"] == "rounded_rectangle" {
                 self.value["pad"]["width_nm"].as_i64().unwrap_or(600_000).min(self.value["pad"]["height_nm"].as_i64().unwrap_or(600_000)) / 4
@@ -223,6 +235,41 @@ impl Draft {
                         fields.insert(key.into(), value);
                     }
                 }
+            }
+        }
+    }
+
+    /// Show Fill for footprint artwork that can carry one: a closed silkscreen rectangle, circle
+    /// or polyline. Artwork that is already filled shows it too, so a fill that its layer or shape
+    /// no longer allows can be cleared; Apply refuses such a fill with the reason. The choice is
+    /// published as `{scope}:field:artwork.graphic.fill`, with `:none` and `:solid` options,
+    /// matching the generic field handles. Choosing None for artwork without a stroke shows
+    /// [`UNFILLED_NEEDS_STROKE`], since nothing of it would be left to draw. Other selections
+    /// show nothing.
+    fn footprint_fill(&mut self, ui: &mut Ui, scope: &str) {
+        let Some(artwork) =
+            self.value.get("artwork").and_then(|artwork| serde_json::from_value::<pcbcraft_engine::board::definition::Artwork>(artwork.clone()).ok())
+        else {
+            return;
+        };
+        if !artwork.can_fill() && !artwork.filled() {
+            return;
+        }
+        let Some(Value::String(fill)) = self.value["artwork"]["graphic"].get_mut("fill") else { return };
+        let options = ["none", "solid"].map(|option| (option, display(option)));
+        properties::named_choice(
+            ui,
+            "Fill",
+            egui::Id::unique(".artwork.graphic.fill"),
+            fill,
+            &options,
+            &format!("{scope}:field:artwork.graphic.fill"),
+        );
+        if fill == "none" {
+            // Read the stroke as typed; text that is not a length has its own error on Apply.
+            let mut stroke = self.value["artwork"]["graphic"]["stroke_nm"].clone();
+            if resolve(&mut stroke, &self.numbers, ".artwork.graphic.stroke_nm").is_ok() && stroke == 0 {
+                controls::warning(ui, "library:fill-needs-stroke", UNFILLED_NEEDS_STROKE);
             }
         }
     }
@@ -256,6 +303,14 @@ impl Draft {
     /// Parse all typed lengths once at Apply; native schema validation then checks the transaction.
     pub(super) fn action(&self) -> Result<Action, String> {
         let mut value = self.value.clone();
+        // These rows share labels between fields, so an error also names the field.
+        if let Some(defaults) = value.pointer_mut("/symbol_settings/defaults") {
+            for (id, title) in default_field_titles(defaults) {
+                if let Some(layout) = defaults.pointer_mut(&format!("/field_layout/{id}")) {
+                    resolve(layout, &self.numbers, &format!("{FIELD_LAYOUT}.{id}")).map_err(|error| format!("{title}: {error}"))?;
+                }
+            }
+        }
         resolve(&mut value, &self.numbers, "")?;
         if value["type"] == "pin" && value["name"].as_str().is_some_and(|name| name.trim().is_empty()) {
             value["name"] = Value::Null;
@@ -373,6 +428,48 @@ impl Draft {
         enter && (x_resp.lost_focus() || y_resp.lost_focus())
     }
 }
+/// Draft path of the default text appearances, keyed by field identity.
+const FIELD_LAYOUT: &str = ".symbol_settings.defaults.field_layout";
+/// Draft path of the default optional fields, keyed by field identity.
+const DEFAULT_FIELDS: &str = ".symbol_settings.defaults.metadata.fields";
+
+/// Identity and heading of every field that the symbol `defaults` give a value or a text
+/// appearance: Reference and Value first, then the optional fields in their stored order. An
+/// optional field is headed by its name, or "Unnamed field" while that is empty.
+fn default_field_titles(defaults: &Value) -> Vec<(String, String)> {
+    let optional = defaults["metadata"]["fields"].as_object();
+    let mut titles = [("reference", "Reference"), ("value", "Value")]
+        .into_iter()
+        .filter(|(id, _)| defaults["field_layout"].get(id).is_some())
+        .map(|(id, title)| (id.to_owned(), title.to_owned()))
+        .collect::<Vec<_>>();
+    titles.extend(optional.into_iter().flatten().map(|(id, field)| {
+        let name = field["name"].as_str().unwrap_or_default().trim();
+        (id.clone(), if name.is_empty() { "Unnamed field" } else { name }.to_owned())
+    }));
+    titles
+}
+
+/// Show a symbol's default attributes, then one headed group per default field with its name
+/// and value (optional fields only) and its text appearance. Labels inside a group leave out the
+/// field, which the heading names. Draft paths and live handles stay those of the stored record.
+fn default_fields(ui: &mut Ui, defaults: &mut Value, numbers: &mut BTreeMap<String, (String, String)>, expanded: bool, scope: &str) {
+    if let Some(attributes) = defaults.pointer_mut("/metadata/attributes") {
+        fields(ui, attributes, numbers, ".symbol_settings.defaults.metadata.attributes", expanded, &[], scope);
+    }
+    for (id, title) in default_field_titles(defaults) {
+        ui.push_id(("default_field", &id), |ui| {
+            properties::section(ui, &title);
+            if let Some(field) = defaults.pointer_mut(&format!("/metadata/fields/{id}")) {
+                fields(ui, field, numbers, &format!("{DEFAULT_FIELDS}.{id}"), expanded, &[], scope);
+            }
+            if let Some(layout) = defaults.pointer_mut(&format!("/field_layout/{id}")) {
+                fields(ui, layout, numbers, &format!("{FIELD_LAYOUT}.{id}"), expanded, &[], scope);
+            }
+        });
+    }
+}
+
 /// Edit exact names and types in the existing one-transaction primitive draft.
 /// Omit an empty list so legacy pin primitives retain their representation.
 fn alternate_fields(ui: &mut Ui, value: &mut Value, scope: &str) {
@@ -430,12 +527,17 @@ pub(super) fn title(draft: &Draft) -> String {
     }
 }
 /// Labels follow geometry semantics; explicit units remain beside length input.
+/// Default field rows name only the setting, since their group's heading names the field.
 fn label(path: &str) -> String {
+    if let Some((_, setting)) = [FIELD_LAYOUT, DEFAULT_FIELDS].iter().find_map(|group| path.strip_prefix(group)?.strip_prefix('.')?.split_once('.')) {
+        return label(setting.strip_prefix("offset.").unwrap_or(setting));
+    }
     let path = path.trim_start_matches('.');
     if let Some(axis) = path.strip_prefix("footprint_reference.offset.") {
         return if axis == "x_nm" { "Reference X offset (mm)" } else { "Reference Y offset (mm)" }.into();
     }
     match path {
+        "symbol_settings.behavior.terminal" => return "Power pin".into(),
         "symbol_settings.defaults.metadata.attributes.do_not_populate" => return "Do not populate".into(),
         "symbol_settings.defaults.metadata.attributes.exclude_from_board" => return "Exclude from board".into(),
         "symbol_settings.defaults.metadata.attributes.exclude_from_bom" => return "Exclude from bill of materials".into(),
@@ -683,7 +785,7 @@ fn format_mdeg(mdeg: i64) -> String {
 }
 
 /// Parse a non-negative degree value in `[0, 360)` with up to three decimal places into whole millidegrees.
-fn parse_mdeg(text: &str) -> Result<i64, &'static str> {
+pub(crate) fn parse_mdeg(text: &str) -> Result<i64, &'static str> {
     const RANGE_ERR: &str = "must be at least 0° and less than 360°.";
     let text = text.trim();
     let text = text.strip_suffix('°').unwrap_or(text).trim();
@@ -740,6 +842,82 @@ mod category_tests {
         session.execute(0, draft.action().unwrap()).unwrap();
         assert_eq!(session.snapshot().category, symbol.category);
         assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-symbol/5");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod default_field_tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use pcbcraft_engine::{
+        library::Defaults,
+        schematic::{
+            Point,
+            fields::{Field, Layout},
+        },
+    };
+
+    const NOTE: &str = "00000000-0000-4000-8000-000000000001";
+
+    /// A symbol with placed Reference and Value text and one optional field with an appearance.
+    fn symbol() -> Item {
+        let mut defaults = Defaults::default();
+        defaults.metadata.fields.insert(NOTE.into(), Field { name: "Tolerance".into(), value: "1%".into() });
+        for (id, y_nm) in [("reference", -2_540_000), ("value", 2_540_000), (NOTE, 5_080_000)] {
+            defaults.field_layout.insert(id.into(), Layout { offset: Some(Point { x_nm: 0, y_nm }), ..Default::default() });
+        }
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        item.defaults = Some(defaults);
+        item
+    }
+
+    /// Each default field has its own heading, and no row label repeats the stored path.
+    #[test]
+    fn default_fields_are_grouped_under_their_names() {
+        let draft = Draft::new(&symbol(), None, 0);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(280., 1400.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, false, false, "test_definition"), draft);
+        h.run();
+        for heading in ["Reference", "Tolerance"] {
+            h.get_by_label(heading);
+        }
+        assert_eq!(h.query_all_by_label("Show name").count(), 3);
+        assert_eq!(h.query_all_by_label("Visible").count(), 3);
+        assert!(h.query_by_label_contains("Symbol settings").is_none());
+        assert!(!h.state().dirty());
+        h.query_all_by_label("Show name").nth(2).unwrap().click();
+        h.run();
+        let layout = &h.state().value()["symbol_settings"]["defaults"]["field_layout"];
+        assert_eq!((&layout["reference"]["show_name"], &layout[NOTE]["show_name"]), (&json!(false), &json!(true)));
+    }
+
+    /// Rows in different groups share a label, so a refused value names its field.
+    #[test]
+    fn a_refused_appearance_value_names_its_field() {
+        let mut draft = Draft::new(&symbol(), None, 0);
+        draft.numbers.insert(format!("{FIELD_LAYOUT}.{NOTE}.height_nm"), ("1.27".into(), "tall".into()));
+        let error = draft.action().unwrap_err();
+        assert!(error.starts_with("Tolerance: Height (mm)"), "{error}");
+    }
+
+    /// Showing and applying a symbol without defaults keeps it without defaults, and a pin
+    /// draft gains no symbol settings.
+    #[test]
+    fn absent_defaults_stay_absent() {
+        let item = Item::new(Kind::Symbol).unwrap();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(280., 900.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, false, false, "test_definition"), Draft::new(&item, None, 0));
+        h.run();
+        assert!(!h.state().dirty());
+        assert!(
+            matches!(h.state().action().unwrap(), Action::Metadata { symbol_settings: Some(settings), .. } if settings.defaults == item.defaults)
+        );
+        for &object in item.objects.keys() {
+            Draft::new(&item, Some(object), 0).action().unwrap();
+        }
     }
 }
 
@@ -990,5 +1168,89 @@ mod assembly_label_form_tests {
         draft.value["assembly_label"] = json!({"position": defaults.position});
         session.execute(session.revision(), draft.action().unwrap()).unwrap();
         assert_eq!(session.snapshot().assembly_label.unwrap().position, Some(Point { x_nm: 100_000_000, y_nm: 0 }));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod fill_form_tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use pcbcraft_engine::{
+        authoring::{Action, Primitive},
+        board::definition::{Artwork, GraphicPurpose},
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Point,
+    };
+
+    /// A footprint draft holding one outlined pin-1 triangle, with the Properties form for it.
+    fn triangle_form(purpose: GraphicPurpose, closed: bool) -> (Session, Harness<'static, Draft>) {
+        styled_triangle_form(purpose, closed, 120_000, Fill::None)
+    }
+
+    /// Like [`triangle_form`], with an explicit stroke width and fill.
+    fn styled_triangle_form(purpose: GraphicPurpose, closed: bool, stroke_nm: i64, fill: Fill) -> (Session, Harness<'static, Draft>) {
+        let mut session = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let points = vec![
+            Point { x_nm: -1_700_000, y_nm: -1_500_000 },
+            Point { x_nm: -1_100_000, y_nm: -1_500_000 },
+            Point { x_nm: -1_700_000, y_nm: -900_000 },
+        ];
+        let graphic = Graphic { geometry: Geometry::Polyline { points, closed }, stroke_nm, fill };
+        session.execute(session.revision(), Action::Insert { primitive: Primitive::Artwork { artwork: Artwork::new(purpose, graphic) } }).unwrap();
+        let id = *session.snapshot().objects.keys().next_back().unwrap();
+        let draft = Draft::new(&session.snapshot(), Some(id), session.revision());
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900., 700.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_definition"), draft);
+        h.run();
+        (session, h)
+    }
+
+    /// Closed silkscreen artwork shows Fill; choosing Solid and applying fills it and exports
+    /// footprint format 23. Closed fabrication artwork and an open silkscreen polyline show no Fill.
+    #[test]
+    fn footprint_artwork_form_offers_fill_for_closed_silkscreen_only() {
+        let (mut session, mut h) = triangle_form(GraphicPurpose::Silkscreen, true);
+        h.get_by_role_and_label(egui::Role::ComboBox, "Fill").click();
+        h.run();
+        h.get_by_label("Solid").click();
+        h.run();
+        assert_eq!(h.state().value["artwork"]["graphic"]["fill"], "solid");
+        session.execute(session.revision(), h.state().action().unwrap()).unwrap();
+        let Primitive::Artwork { artwork } = session.snapshot().objects.values().next_back().unwrap().clone() else { panic!("expected artwork") };
+        assert_eq!(artwork.graphic.fill, Fill::Solid);
+        assert_eq!(session.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/23");
+
+        for (purpose, closed) in [(GraphicPurpose::Fabrication, true), (GraphicPurpose::Silkscreen, false)] {
+            let (_, h) = triangle_form(purpose, closed);
+            assert!(h.query_by_role_and_label(egui::Role::ComboBox, "Fill").is_none(), "{purpose:?} closed={closed}");
+        }
+    }
+
+    /// A solid mark without a stroke cannot simply lose its fill: choosing None asks for a stroke
+    /// beside the control and Apply names the same requirement, until a positive width is typed.
+    /// A mark that has a stroke keeps it and shows no warning.
+    #[test]
+    fn clearing_a_fill_without_a_stroke_asks_for_one() {
+        let (mut session, mut h) = styled_triangle_form(GraphicPurpose::Silkscreen, true, 0, Fill::Solid);
+        assert!(h.query_by_label(UNFILLED_NEEDS_STROKE).is_none());
+        h.state_mut().value["artwork"]["graphic"]["fill"] = json!("none");
+        h.run();
+        h.get_by_label(UNFILLED_NEEDS_STROKE);
+        let error = session.execute(session.revision(), h.state().action().unwrap()).unwrap_err();
+        assert!(error.contains("needs a stroke width above zero"), "{error}");
+
+        h.state_mut().numbers.insert(".artwork.graphic.stroke_nm".into(), ("0".into(), "0.12".into()));
+        h.run();
+        assert!(h.query_by_label(UNFILLED_NEEDS_STROKE).is_none());
+        session.execute(session.revision(), h.state().action().unwrap()).unwrap();
+        let Primitive::Artwork { artwork } = session.snapshot().objects.values().next_back().unwrap().clone() else { panic!("expected artwork") };
+        assert_eq!((artwork.graphic.fill, artwork.graphic.stroke_nm), (Fill::None, 120_000));
+
+        let (_, mut h) = styled_triangle_form(GraphicPurpose::Silkscreen, true, 120_000, Fill::Solid);
+        h.state_mut().value["artwork"]["graphic"]["fill"] = json!("none");
+        h.run();
+        assert!(h.query_by_label(UNFILLED_NEEDS_STROKE).is_none());
     }
 }

@@ -37,6 +37,9 @@ impl PcbApp {
         let mut color_pick = None;
         let mut net_color_pick = None;
         let mut setup_open = false;
+        let mut preset_action = None;
+        let filters = self.views.active.filters;
+        let preset_layers = ordered_layers(target);
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
         let (browser, collapse) = if self.browser.open {
@@ -127,14 +130,18 @@ impl PcbApp {
                     }
                 });
             },
-            // The dimming mode heads the scrolling list: the compact toolbar holds two rows.
+            // Dimming and view presets head the scrolling list: the compact toolbar holds two rows.
             |ui| {
-                pcbcraft_chrome::controls::named_checkbox(
-                    ui,
-                    &mut dim_inactive,
-                    "Dim inactive layers",
-                    format!("board_layers:{}:dim_inactive", view_id.0),
-                );
+                ui.horizontal(|ui| {
+                    pcbcraft_chrome::controls::named_checkbox(
+                        ui,
+                        &mut dim_inactive,
+                        "Dim inactive layers",
+                        format!("board_layers:{}:dim_inactive", view_id.0),
+                    );
+                    preset_action =
+                        crate::board_view_presets::menu_button(ui, view_id, &self.view_presets, state, filters, &preset_layers, &self.keymap);
+                });
                 layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
             },
         );
@@ -167,6 +174,9 @@ impl PcbApp {
                 if let Some(layer) = color_pick {
                     self.begin_layer_color(view_id, layer);
                     self.repaint_editors(ui.ctx());
+                }
+                if let Some(action) = preset_action {
+                    self.view_preset_action(view_id, action);
                 }
                 if setup_open {
                     self.begin_board_setup(view_id);
@@ -268,18 +278,36 @@ impl PcbApp {
                             });
                             return;
                         }
+                        if let Some(code) = &drawing.code {
+                            ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
+                                copper_edit = crate::board_code::properties_form(ui, target, &drawing, code, unit, revision);
+                            });
+                            return;
+                        }
                         let layer_name = target
                             .layers()
                             .into_iter()
                             .find(|layer| layer.id == drawing.layer)
                             .map_or_else(|| "Drawing".to_owned(), |layer| layer.name);
-                        egui::Grid::new("board_drawing_properties").num_columns(2).show(ui, |ui| {
-                            property(ui, "Layer", &layer_name);
-                            property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
-                            property(ui, "Vertices", &drawing.points.len().to_string());
-                        });
-                        ui.add_space(6.0);
                         let can_open = settings_enabled && !state.editing_footprint() && input.is_some();
+                        egui::ScrollArea::vertical()
+                            .id_salt(("drawing_properties", view_id))
+                            .max_height(pcbcraft_chrome::properties::form_body_height(area))
+                            .show(ui, |ui| {
+                                egui::Grid::new("board_drawing_properties").num_columns(2).show(ui, |ui| {
+                                    property(ui, "Layer", &layer_name);
+                                    property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
+                                    property(ui, "Vertices", &drawing.points.len().to_string());
+                                    if drawing.closed && drawing.arcs.is_empty() {
+                                        // The dimension rows come last, so disabling here leaves the read-only rows above as they are.
+                                        if !can_open {
+                                            ui.disable();
+                                        }
+                                        copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision);
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
                         let button =
                             pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));
                         if button.clicked()
@@ -486,6 +514,9 @@ impl PcbApp {
         }
         if net_rules {
             self.begin_net_rules();
+        }
+        if let Some(action) = preset_action {
+            self.view_preset_action(view_id, action);
         }
         if setup_open {
             self.begin_board_setup(view_id);

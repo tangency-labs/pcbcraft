@@ -17,7 +17,7 @@ use pcbcraft_engine::{
     board::{
         drc,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
-        reference_check,
+        model_states, reference_check,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -35,20 +35,26 @@ use pcbcraft_mcp::{
 };
 use serde_json::{Value, json};
 
+#[cfg(test)]
+use crate::Dialog;
 use crate::{
-    Dialog, PcbApp,
+    PcbApp,
     board_drc::jobs::{self, Work},
     ui_automation::Owner,
-    window_commands,
 };
 
 mod connection_file;
 #[cfg(test)]
 mod logic_only_tests;
 #[cfg(test)]
+mod model_states_tests;
+#[cfg(test)]
 mod reference_tests;
 #[cfg(test)]
 mod setup_upload_tests;
+pub(super) use crate::live_editor::LiveEditor;
+#[cfg(test)]
+pub(crate) use crate::live_editor::{WINDOW_CATALOG_BUILDS, live_catalog_revision};
 #[cfg(windows)]
 pub(crate) use connection_file::restrict_to_user;
 
@@ -240,9 +246,16 @@ pub(super) struct Request {
     generation: u64,
     authority: Arc<RequestAuthority>,
     timing: Option<Arc<Mutex<LiveRequestTiming>>>,
+    /// Warnings the editor adds to a successful answer.
+    warnings: Vec<Value>,
 }
 
 impl Request {
+    /// Add `warnings` to the successful answer.
+    pub(super) fn warn(&mut self, warnings: &[Value]) {
+        self.warnings.extend_from_slice(warnings);
+    }
+
     /// Update the request's live timing state when opt-in timing is active.
     fn with_timing(&self, update: impl FnOnce(&mut LiveRequestTiming)) {
         if let Some(timing) = &self.timing {
@@ -316,11 +329,12 @@ impl Request {
 
     /// Send the editor's answer. A failure keeps its message in `error` and adds its stable
     /// `code` and `details`. A peer that has already given up is ignored.
-    pub(super) fn answer(self, result: Result<Value, Failure>) {
+    pub(super) fn answer(mut self, result: Result<Value, Failure>) {
+        let warnings = std::mem::take(&mut self.warnings);
         let response = if self.timing.is_some() {
             let started = Instant::now();
             let response = match result {
-                Ok(result) => success_reply(&self.body, result),
+                Ok(result) => with_warnings(success_reply(&self.body, result), warnings),
                 Err(failure) => failed_reply(&failure),
             };
             self.with_timing(|timing| {
@@ -329,7 +343,7 @@ impl Request {
             response
         } else {
             match result {
-                Ok(result) => success_reply(&self.body, result),
+                Ok(result) => with_warnings(success_reply(&self.body, result), warnings),
                 Err(failure) => failed_reply(&failure),
             }
         };
@@ -345,7 +359,10 @@ impl Request {
     /// A request as an authenticated peer sends it, with the receiver its answer goes to.
     pub(super) fn local(body: Value, deadline: Instant, generation: u64) -> (Self, Receiver<Value>) {
         let (reply, response) = mpsc::sync_channel(1);
-        (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()), timing: None }, response)
+        (
+            Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()), timing: None, warnings: Vec::new() },
+            response,
+        )
     }
 }
 
@@ -390,6 +407,7 @@ impl Waits {
 enum CheckKind {
     Design,
     Reference,
+    Models,
 }
 
 impl CheckKind {
@@ -401,6 +419,7 @@ impl CheckKind {
         match body["params"]["command"].as_str()? {
             pcbcraft_engine::CHECK_DESIGN => Some(Self::Design),
             reference_check::CHECK => Some(Self::Reference),
+            model_states::INSPECT_MODEL_STATES => Some(Self::Models),
             _ => None,
         }
     }
@@ -410,6 +429,7 @@ impl CheckKind {
         match self {
             Self::Design => pcbcraft_engine::CHECK_DESIGN,
             Self::Reference => reference_check::CHECK,
+            Self::Models => model_states::INSPECT_MODEL_STATES,
         }
     }
 
@@ -418,6 +438,7 @@ impl CheckKind {
         match self {
             Self::Design => "Design check",
             Self::Reference => "Reference copper check",
+            Self::Models => "Model state check",
         }
     }
 
@@ -429,6 +450,7 @@ impl CheckKind {
                 session.design_check_job(params).map(|job| RemoteCheckJob::Design(Box::new(job)))
             }
             Self::Reference => session.reference_check_job(params).map(|job| RemoteCheckJob::Reference(Box::new(job))),
+            Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
         }
     }
 }
@@ -637,11 +659,13 @@ impl PendingCheck {
 enum RemoteCheckJob {
     Design(Box<drc::CheckJob>),
     Reference(Box<reference_check::Job>),
+    Models(Box<model_states::Job>),
 }
 
 enum RemoteCheckReport {
     Design(Box<drc::Report>),
     Reference(reference_check::Report),
+    Models(model_states::Report),
 }
 
 impl RemoteCheckReport {
@@ -650,6 +674,7 @@ impl RemoteCheckReport {
         match self {
             Self::Design(report) => json!({"revision":source.revision(),"design_check":report.as_ref()}),
             Self::Reference(report) => report.reply(source),
+            Self::Models(report) => report.reply(source),
         }
     }
 }
@@ -663,6 +688,7 @@ impl Work for RemoteCheckJob {
         match self {
             Self::Design(job) => Work::source(job.as_ref()),
             Self::Reference(job) => Work::source(job.as_ref()),
+            Self::Models(job) => Work::source(job.as_ref()),
         }
     }
 
@@ -671,6 +697,7 @@ impl Work for RemoteCheckJob {
         match self {
             Self::Design(job) => Work::progress(job.as_ref()),
             Self::Reference(job) => Work::progress(job.as_ref()),
+            Self::Models(job) => Work::progress(job.as_ref()),
         }
     }
 
@@ -679,6 +706,7 @@ impl Work for RemoteCheckJob {
         match self {
             Self::Design(job) => Work::step(job.as_mut(), budget),
             Self::Reference(job) => Work::step(job.as_mut(), budget),
+            Self::Models(job) => Work::step(job.as_mut(), budget),
         }
     }
 
@@ -687,6 +715,7 @@ impl Work for RemoteCheckJob {
         match self {
             Self::Design(job) => Work::take_output(job.as_mut()).map(|report| report.map(|report| RemoteCheckReport::Design(Box::new(report)))),
             Self::Reference(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Reference)),
+            Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
         }
     }
 
@@ -695,6 +724,7 @@ impl Work for RemoteCheckJob {
         match self {
             Self::Design(job) => Work::cancellation(job.as_ref()),
             Self::Reference(job) => Work::cancellation(job.as_ref()),
+            Self::Models(job) => Work::cancellation(job.as_ref()),
         }
     }
 }
@@ -928,6 +958,17 @@ fn obsolete(valid: bool, message: &str, revision: u64) -> Failure {
     } else {
         Failure::new(ErrorCode::Cancelled, message)
     }
+}
+
+/// Add the editor's `warnings` to a successful reply, after any it already has.
+fn with_warnings(mut reply: Value, warnings: Vec<Value>) -> Value {
+    if !warnings.is_empty() {
+        match reply["warnings"].as_array_mut() {
+            Some(list) => list.extend(warnings),
+            None => reply["warnings"] = Value::Array(warnings),
+        }
+    }
+    reply
 }
 
 impl PcbApp {
@@ -1208,7 +1249,7 @@ impl PcbApp {
             }
         }
         if let Some(completion) = self.remote_copper.queue.poll()
-            && let Some((request, chat, _)) = self.remote_copper.request.take()
+            && let Some((mut request, chat, _)) = self.remote_copper.request.take()
         {
             let timed = request.timing.is_some();
             request.with_timing(|t| {
@@ -1268,6 +1309,7 @@ impl PcbApp {
                     self.assistant.note(format!("Edited: {title}. Undo reverts it."));
                 }
                 self.repaint_editors(ctx);
+                request.warn(self.session.model_notices());
             }
             request.answer(result);
         }
@@ -1670,8 +1712,9 @@ impl PcbApp {
     }
 
     /// Run one chat request through the live dispatcher and answer it. An expired request is
-    /// dropped unrun: its caller has already given up.
-    fn run_chat_request(&mut self, ctx: &egui::Context, request: Request) {
+    /// dropped unrun: its caller has already given up. An edit that leaves a named net
+    /// unlabelled shows its `net_names_lost` status warning, as an editor edit does.
+    fn run_chat_request(&mut self, ctx: &egui::Context, mut request: Request) {
         if request.expired() {
             return;
         }
@@ -1702,158 +1745,11 @@ impl PcbApp {
             self.message = None;
             self.file_notice = Some(format!("{title} by the Assistant"));
             self.assistant.note(format!("Edited: {title}. Undo reverts it."));
+            self.note_reply_net_names_lost(result.as_ref().unwrap_or(&Value::Null));
+            request.warn(self.session.model_notices());
         }
         self.answer_or_hold(request, result, true);
         self.repaint_editors(ctx);
-    }
-}
-
-/// The window and UI input commands every open editor offers, described like engine commands.
-fn described_window_commands() -> Vec<Value> {
-    #[cfg(test)]
-    WINDOW_CATALOG_BUILDS.with(|builds| builds.set(builds.get() + 1));
-    let mut commands = window_commands::window_catalog();
-    commands.extend(crate::ui_automation::catalog());
-    commands
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How often this thread described the editor's window commands, for any purpose (a whole
-    /// discovery or the one-time [`live_catalog_revision`]), for tests that check a cached
-    /// catalog is reused rather than rebuilt.
-    pub(crate) static WINDOW_CATALOG_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The [`catalog_revision`](pcbcraft_engine::command_api::catalog_revision) of the live catalog
-/// every open editor offers. The window and UI catalogs are fixed for the process, so it is
-/// computed (one catalog build) the first time it is asked for and reused after that.
-pub(crate) fn live_catalog_revision() -> &'static str {
-    static REVISION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    REVISION.get_or_init(|| pcbcraft_engine::command_api::catalog_revision(&pcbcraft_mcp::live::live_catalog(described_window_commands())))
-}
-
-/// The open editor as the live connection sees it, for one request on the editor thread.
-pub(super) struct LiveEditor<'a> {
-    pub(super) app: &'a mut PcbApp,
-    pub(super) ctx: &'a egui::Context,
-}
-
-impl LiveEditor<'_> {
-    /// The dialog, file job or project action that holds `command`, as the GUI disables its
-    /// controls. `file.abandon` is how a client releases a stalled file job, so nothing holds it;
-    /// the library item deletion and pin remap reviews let their own command act on their dialog.
-    fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
-        if matches!(command, "file.abandon" | crate::kicad_import_ui::CLOSE_REPORT) {
-            return None;
-        }
-        let app = &*self.app;
-        let item_delete_review = matches!(&app.dialog, Dialog::DeleteLibraryItem(draft) if draft.command() == command);
-        let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
-        // Reading the displayed ERC report exempts only its dialog, not a pending file or project action.
-        let erc_report = command == pcbcraft_engine::erc::REPORT && matches!(app.dialog, Dialog::NoConnects(_));
-        app.editor_blocker(item_delete_review || pin_remap_review || erc_report)
-    }
-
-    /// Why the editor cannot run `command` now, in the order the GUI would stop it, with the
-    /// dialog, file job or project action when that is what holds it. `None` lets it run.
-    fn refuse(&self, command: &str) -> Option<(String, Option<crate::dialog_report::Blocker>)> {
-        let app = &*self.app;
-        if app.automation.busy() {
-            return Some(("Wait for the queued UI input to complete, or cancel it, before running another command".into(), None));
-        }
-        if let Some(reason) = app.library_sources.command_refusal(command) {
-            return Some((reason.into(), None));
-        }
-        // Footprint apply is a PCB command, not a member of the `library.*` family.
-        if command == APPLY_FOOTPRINT_REVISION && (app.library_sources.mutating() || app.library_sources.installing()) {
-            return Some(("Finish the current library folder operation before changing its sources or editors".into(), None));
-        }
-        if app.library_editors.publisher.busy()
-            && matches!(command, pcbcraft_engine::library::sources::LOAD | pcbcraft_engine::library::sources::REMOVE | "app.library_source")
-        {
-            return Some(("Finish the current publication before changing library sources".into(), None));
-        }
-        if app.views.editing_text() {
-            return Some((format!("Finish the current text edit before running `{command}`"), None));
-        }
-        if let Some(blocker) = self.modal_blocker(command) {
-            return Some((blocker.message(command), Some(blocker)));
-        }
-        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_panel") {
-            return Some((format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"), None));
-        }
-        if pcbcraft_engine::replaces_project(command) && app.files.dirty(&app.session) {
-            return Some(("The open project has unsaved changes. Save or discard them in the editor before replacing the project.".to_owned(), None));
-        }
-        None
-    }
-}
-
-impl Editor for LiveEditor<'_> {
-    /// Removal revokes every addressed board-view worker through the shared command path.
-    fn zone_unfill(&mut self, params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
-        Some(self.app.queue_zone_unfill(self.ctx, params))
-    }
-    /// Refill returns source-qualified pending state while the existing bounded worker runs.
-    fn zone_refill(&mut self, params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
-        Some(self.app.queue_zone_refill(self.ctx, params))
-    }
-    /// UI actions retain normal dialog and text-field interaction rather than bypassing them
-    /// through project commands. The queue validates native focus and endpoint ownership.
-    /// UI handler refusals read as unavailable, apart from parameters the catalog refuses.
-    fn ui_command(&mut self, id: &str, params: &Value) -> Result<Value, Failure> {
-        crate::ui_automation::check_command(id, params)?;
-        self.app.automation_command(self.ctx, id, params).map_err(Failure::from)
-    }
-    /// Finish a local color Undo or Redo inside the request that moved the history cursor.
-    fn restore_local_history(&mut self) {
-        self.app.restore_local_history();
-        self.app.repaint_editors(self.ctx);
-    }
-    fn session(&mut self) -> &mut Session {
-        &mut self.app.session
-    }
-
-    /// Hold commands while an inline edit, dialog, file operation or project close owns the editor, as the
-    /// GUI disables its controls. Catalog mode/panel commands can use its own modal controls,
-    /// including closing the catalog through the same panel command that opened it.
-    /// New Project waits for unsaved changes to be saved or
-    /// discarded in the editor, which is where the GUI asks.
-    fn refusal(&self, command: &str) -> Option<String> {
-        self.refuse(command).map(|(reason, _)| reason)
-    }
-
-    /// Carry the dialog, file job or project action that refused `command` in `details`
-    /// (`blocker`, plus `dialog` for a dialog). Earlier refusals keep empty details.
-    fn refusal_failure(&self, command: &str) -> Option<Failure> {
-        let (reason, blocker) = self.refuse(command)?;
-        let failure = Failure::new(ErrorCode::Unavailable, reason);
-        Some(match blocker {
-            Some(blocker) => failure.with_details(blocker.details()),
-            None => failure,
-        })
-    }
-
-    fn window_commands(&self) -> Vec<Value> {
-        described_window_commands()
-    }
-
-    /// The window and UI catalogs are fixed for the process, so the live catalog's revision is
-    /// computed once and a conditional discovery of an unchanged revision builds nothing.
-    fn catalog_revision(&self) -> Option<String> {
-        Some(live_catalog_revision().to_owned())
-    }
-
-    fn inspect(&self) -> Value {
-        window_commands::inspect_editor(self.app)
-    }
-
-    /// An unknown id or parameters the window catalog refuses fail with their own codes;
-    /// a handler's refusal reads as unavailable.
-    fn run_window_command(&mut self, id: &str, params: &Value) -> Result<(), Failure> {
-        window_commands::check_command(id, params)?;
-        self.app.run_window_command(self.ctx, id, params).map_err(Failure::from)
     }
 }
 
@@ -2168,6 +2064,7 @@ fn serve_peer(
         generation: authenticated_generation,
         authority: authority.clone(),
         timing: request_timing.clone(),
+        warnings: Vec::new(),
     }) {
         drop(rejected);
         authority.finish_setup_upload();
@@ -2324,6 +2221,7 @@ mod tests {
                 generation: 0,
                 authority,
                 timing: None,
+                warnings: Vec::new(),
             };
             let result = request.dispatch(app, &ctx);
             request.answer(result);
@@ -2495,6 +2393,7 @@ impl PcbApp {
             generation: live.current(),
             authority: authority.clone(),
             timing: None,
+            warnings: Vec::new(),
         };
         self.run_live_request(ctx, request);
         (replies, move || authority.cancel())
@@ -2523,6 +2422,7 @@ mod checker_tests {
                     generation: app.live_control.as_ref().unwrap().current(),
                     authority: Arc::new(RequestAuthority::default()),
                     timing: None,
+                    warnings: Vec::new(),
                 },
                 receive,
             )
@@ -2600,6 +2500,7 @@ mod copper_tests {
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: authority.clone(),
                 timing: None,
+                warnings: Vec::new(),
             },
             receive,
             authority,
@@ -2701,6 +2602,112 @@ mod copper_tests {
         assert!(batches > TRACKS / 256);
         assert_eq!(result["result"], json!({"revision":revision+1}));
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), TRACKS);
+    }
+
+    /// The copper fixture with a demo library whose resistor revision 2 pins a model record
+    /// that forbids redistribution, so Embed cannot copy its bytes.
+    fn restricted_model_app() -> (PcbApp, egui::Context) {
+        use pcbcraft_engine::library::{
+            parts::{BOUND_PART_FORMAT, ModelRecord},
+            sources::LOAD,
+        };
+        let (mut app, ctx, _) = fixture();
+        let original: Value = serde_json::from_str(include_str!("../../../examples/native-parts/parts/resistor.json")).unwrap();
+        let mut footprint: Value = serde_json::from_str(include_str!("../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+        footprint["revision"] = json!(2);
+        let mut newer = original.clone();
+        newer["format"] = json!(BOUND_PART_FORMAT);
+        newer["revision"] = json!(2);
+        newer["packages"]["0603"]["footprint"]["revision"] = json!(2);
+        newer["packages"]["0603"]["model"] = json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-body","revision":1},
+            "alignment":{"rotation_mdeg":{"x":0,"y":0,"z":90000}}});
+        let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"parts-demo","id":"resistor-body",
+            "revision":1,"name":"resistor-body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+            "redistribution":"not_allowed","geometry":{"kind":"step","sha256":"ab".repeat(32),"size_bytes":10}}))
+        .unwrap();
+        let documents = json!({
+            "library.json":include_str!("../../../examples/native-parts/library.json"),
+            "symbols/resistor.json":include_str!("../../../examples/native-parts/symbols/resistor.json"),
+            "footprints/resistor-0603.json":include_str!("../../../examples/native-parts/footprints/resistor-0603.json"),
+            "footprints/resistor-0603-r2.json":footprint.to_string(),
+            "categories/resistor.json":include_str!("../../../examples/native-parts/categories/resistor.json"),
+            "parts/resistor.json":original.to_string(),
+            "parts/resistor-r2.json":newer.to_string(),
+            "models/resistor-body.json":record.encode().unwrap(),
+        });
+        app.session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        (app, ctx)
+    }
+
+    /// A deferred footprint revision that pins a model it cannot embed answers with the same
+    /// `model_not_embedded` warning as a synchronous edit, with inspection off.
+    #[test]
+    fn deferred_footprint_revision_reply_carries_model_warnings() {
+        use pcbcraft_engine::{
+            PLACE_ASSIGNED_FOOTPRINT,
+            library::{
+                parts::Reference,
+                sources::{PREVIEW_FOOTPRINT_REVISION, part_digest},
+            },
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx) = restricted_model_app();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        app.session
+            .apply(
+                PLACE_PART,
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,
+                "package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let part = app.session.project().unwrap().components().next().unwrap().id();
+        app.session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":part,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let board = app.session.project().unwrap().board_target().unwrap().board;
+        let report = app.session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":board,"part_instance":part})).unwrap();
+        let body = json!({"method":"engine.execute","params":{"command":APPLY_FOOTPRINT_REVISION,"inspect":false,"params":{
+            "board":board,"part_instance":part,"expected_revision":app.session.revision(),"acceptance":report["acceptance"],
+            "mapping":{"1":"1","2":"2"}}}});
+        assert!(app.defer_copper(&body));
+        let (r, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, r, false);
+        let answer = (0..64)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("the footprint revision finishes within 64 worker batches");
+        assert_eq!(answer["result"]["revision"], json!(app.session.revision()), "{answer}");
+        let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {answer}"));
+        assert_eq!(warnings.len(), 1, "{answer}");
+        assert_eq!(warnings[0]["code"], "model_not_embedded");
+        assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
+    }
+
+    /// An Assistant edit run on the editor thread that pins a model it cannot embed answers with
+    /// the same `model_not_embedded` warning as live MCP, with inspection off.
+    #[test]
+    fn assistant_edit_reply_carries_model_warnings() {
+        use pcbcraft_engine::{
+            library::{parts::Reference, sources::part_digest},
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx) = restricted_model_app();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 2 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        let body = json!({"method":"engine.execute","params":{"command":PLACE_PART,"inspect":false,"params":{
+            "library":"parts-demo","definition":"resistor","definition_revision":2,"definition_digest":digest,
+            "package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}}});
+        let (r, reply, _) = request(&app, body);
+        app.run_chat_request(&ctx, r);
+        let answer = reply.try_recv().unwrap();
+        assert_eq!(answer["result"]["revision"], json!(app.session.revision()), "{answer}");
+        let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {answer}"));
+        assert_eq!(warnings.len(), 1, "{answer}");
+        assert_eq!(warnings[0]["code"], "model_not_embedded");
+        assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
     }
 
     /// Matching-group edits, dry runs included, run their board size check on the edit worker
@@ -3343,6 +3350,19 @@ mod copper_tests {
         authority.cancel();
         assert!(!authority.cancelled());
         assert!(!authority.grant_commit(Instant::now() + Duration::from_secs(10)));
+    }
+
+    /// Live `pcb.route_pair` and `pcb.route_bundle` previews and applies are copper jobs, so the
+    /// tracks are planned and validated on the copper worker and the editor thread only publishes
+    /// them.
+    #[test]
+    fn route_pair_and_bundle_previews_and_applies_run_on_the_copper_worker() {
+        for command in [pcbcraft_engine::ROUTE_PAIR, pcbcraft_engine::ROUTE_BUNDLE] {
+            for dry_run in [true, false] {
+                let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
+                assert!(is_copper_job(&body), "{command}, dry_run {dry_run}");
+            }
+        }
     }
 
     /// Numeric-radius authoring uses deferred live copper publication and retains its report
@@ -4241,6 +4261,7 @@ mod package_completion_tests {
                 generation: app.live_control.as_ref().unwrap().current(),
                 authority: authority.clone(),
                 timing: None,
+                warnings: Vec::new(),
             },
             receive,
             authority,

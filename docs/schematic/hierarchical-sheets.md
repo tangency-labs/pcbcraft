@@ -26,6 +26,7 @@ by child sheets without opening each child first. A global label row is derived
 connectivity, listed apart from authored sheet pins; nothing is added or renamed. The list is read-only and follows edits, Undo and
 reopening. Matching local names alone do not join sheets. The overview omits
 nets that stay on one sheet.
+[Page references](page-references.md) print the other pages beside the labels themselves.
 Agents read the same list with `nets.sheet_overview`. Each entry names a sheet
 occurrence; while repeated instances are refused, every sheet has exactly one. See
 [named nets and power symbols](net-labels.md) for local/global names and supplies.
@@ -33,9 +34,14 @@ occurrence; while repeated instances are refused, every sheet has exactly one. S
 Names are case-sensitive and unique within a child. Label properties (**E** while
 hovering, or **Properties…** in its context menu) update the parent pin's name
 and direction without changing its identity. Input, bidirectional and passive
-pins occupy the left edge; output and tri-state pins occupy the right. Direction
-does not yet enforce electrical rules. Up to 64 labels fit on a sheet, with stable
-slots so removing one does not move neighboring pins.
+pins occupy the left edge; output and tri-state pins occupy the right. **Analyze → ERC**
+(`schematic.run_erc`) reports hierarchical labels on sheets that have no parent sheet-symbol
+placement (`unmatched_hierarchical_label`). Because parent sheet pins are derived directly from
+the placed child sheet's labels, deleting a child label removes its derived parent pin and
+leaves no error; removing a sheet symbol leaves the child sheet intact and ERC flags each
+remaining hierarchical label on that unparented sheet. Direction compatibility is not yet
+checked. Up to 64 labels fit on a sheet, with stable slots so removing one does not move
+neighboring pins.
 
 Click a sheet pin, on its stub or its name, to select it; a click on the pin's end,
 or just outside the outline beside it, starts a wire as it does at a symbol pin.
@@ -167,8 +173,9 @@ into its parent sheet without editing anything. Give it the child `sheet` UUID
 (and optionally `expected_revision`). The reply lists:
 
 - the child symbols with their part instances and designators, plus the wires,
-  junctions, net labels, free text notes (`texts`, omitted when empty) and
-  no-connect markers that would move back onto the parent sheet with their IDs
+  junctions, net labels, free text notes (`texts`, omitted when empty), lines and
+  rectangles (`graphics`, omitted when empty) and no-connect markers that would
+  move back onto the parent sheet with their IDs
   unchanged;
 - `removed_ports`: the child sheet's hierarchical labels and matching sheet pins
   on the parent that will be removed and reconnected;
@@ -187,7 +194,8 @@ into its parent sheet without editing anything. Give it the child `sheet` UUID
   distinct anchors), the offset is `(0, 0)` and every object keeps its
   coordinates. Otherwise—including when preexisting coincident anchors were
   split across parent and child—child objects shift right of the parent's
-  rightmost checked anchor with a 4-grid-step margin;
+  rightmost checked anchor with a 4-grid-step margin. Lines and rectangles move by
+  the same offset but never cause one;
 - `local_label_conflicts`: names shared by separate nets that would join on the
   parent sheet, including groups with no component terminals. The check covers
   local and global net labels, power symbols, and the parent's retained
@@ -246,8 +254,8 @@ where the merge started.
 
 `schematic.merge_sheet` applies the same plan with `sheet` and
 `expected_revision` as one undo step. Child symbols, part instances, wires,
-junctions, net labels and free text notes move onto the parent sheet with their
-IDs preserved; notes keep their text unchanged, and the merge is refused, naming
+junctions, net labels, free text notes, lines and rectangles move onto the parent
+sheet with their IDs preserved; notes keep their text unchanged, and the merge is refused, naming
 the parameter, when a moved note would show different text on the parent sheet
 because of a `@sheet` reference it types or reaches through a `@project` or
 sheet parameter value. The merge does not move buses or bus entries: a child

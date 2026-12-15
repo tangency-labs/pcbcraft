@@ -7,8 +7,12 @@ use crate::{
 use serde_json::Value;
 use std::sync::Arc;
 
+pub mod circle;
+
 /// Align or distribute the addressed footprints by their bounds or at a set pitch, in one undo step.
 pub const ALIGN_FOOTPRINTS: &str = "pcb.align_footprints";
+/// Exchange the position, rotation and side of two placed footprints.
+pub const SWAP_FOOTPRINTS: &str = "pcb.swap_footprints";
 /// Largest distance between two valid placement origins along one axis.
 pub(crate) const MAX_FOOTPRINT_PITCH_NM: i64 = 2 * MAX_CENTER_NM;
 /// The alignment modes, as MCP clients name them.
@@ -335,7 +339,7 @@ impl Session {
     /// the native footprint poses the request selects, carried to relation review (see
     /// `change_with_native_poses`). A dry run is refused exactly as the edit would be and
     /// publishes nothing, not even into a relation preview; `None` does nothing.
-    fn commit_planned_move(&mut self, next: Option<Project>, poses: Vec<u64>, params: &Value) -> Result<(), CommandError> {
+    pub(crate) fn commit_planned_move(&mut self, next: Option<Project>, poses: Vec<u64>, params: &Value) -> Result<(), CommandError> {
         let Some(next) = next else { return Ok(()) };
         if is_dry_run(params) { self.prepare_change(next).map(drop) } else { self.change_with_native_poses(next, poses) }
     }
@@ -360,6 +364,58 @@ impl Session {
             .filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-"))
             .collect();
         Ok(PlannedMove { next: Some(next), moved, poses, dragged })
+    }
+}
+
+impl Session {
+    /// Exchange the position, rotation and side of the two `footprints` in one undo step. Track
+    /// ends on their pads follow them as in [`Self::set_footprint_transform`], with the same
+    /// refusals; parts placed alike change nothing. `dry_run: true` plans and refuses the same way
+    /// but publishes nothing.
+    pub(crate) fn swap_footprints(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
+        let planned = self.swapped_footprints(params)?;
+        self.commit_planned_move(planned.next, planned.poses, params)?;
+        Ok(planned.dragged)
+    }
+
+    /// Plan [`Self::swap_footprints`] without publishing it. Parts that follow either one to keep
+    /// a driving dimension move with it (see `relations::follow`). Refuses a request that
+    /// doesn't name two different footprints of the board, or names a locked one.
+    pub(crate) fn swapped_footprints(&self, params: &Value) -> Result<PlannedMove, CommandError> {
+        self.check_revision(params)?;
+        let project = self.open_project()?;
+        let ids: Option<Vec<u64>> = params["footprints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|id| id.as_str().and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
+            .collect();
+        let [first, second] = ids.as_deref().unwrap_or_default() else {
+            return Err(CommandError::InvalidParams("select exactly two footprints to swap".into()));
+        };
+        if first == second {
+            return Err(CommandError::InvalidParams("select two different footprints to swap".into()));
+        }
+        project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        require_unlocked_placements(project, [project.board.placement(*first), project.board.placement(*second)])?;
+        let index =
+            |id: &u64| project.board.footprints.binary_search_by_key(id, |f| f.id).map_err(|_| CommandError::NotFound("unknown footprint ID".into()));
+        let (first_index, second_index) = (index(first)?, index(second)?);
+        let pose = |footprint: &Footprint| (footprint.x_nm, footprint.y_nm, footprint.rotation, footprint.bottom);
+        let (first_pose, second_pose) = (pose(&project.board.footprints[first_index]), pose(&project.board.footprints[second_index]));
+        if first_pose == second_pose {
+            return Ok(PlannedMove::unchanged(project));
+        }
+        let mut next = project.clone();
+        let board = Arc::make_mut(&mut next.board);
+        for (index, pose) in [(first_index, second_pose), (second_index, first_pose)] {
+            let footprint = &mut board.footprints[index];
+            (footprint.x_nm, footprint.y_nm, footprint.rotation, footprint.bottom) = pose;
+        }
+        let followers = super::relations::follow(project, &mut next, &std::collections::BTreeSet::from([*first, *second]))?;
+        let moved = [*first, *second].into_iter().chain(followers).map(|id| format!("footprint-{id}")).collect();
+        let dragged = super::track::carry_copper(project, &mut next, &moved)?;
+        Ok(PlannedMove { next: Some(next), moved, poses: vec![*first, *second], dragged })
     }
 }
 
@@ -390,7 +446,7 @@ impl PlannedMove {
 
 /// What a footprint move reports beside its revision: the dragged tracks and the courtyard
 /// overlaps that involve a moved footprint, both bounded in the reply, and for
-/// `pcb.place_near_pad` the chosen placement.
+/// `pcb.place_near_pad` and `pcb.arrange_on_circle` the chosen places.
 pub(crate) struct MoveFeedback {
     pub(crate) dragged: DraggedTracks,
     pub(crate) courtyards: super::drc::CourtyardOverlaps,
@@ -412,7 +468,7 @@ impl MoveFeedback {
         Self { courtyards: super::drc::CourtyardOverlaps { board: dragged.board, ..courtyards }, dragged, placement: None }
     }
 
-    /// Attach the `pcb.place_near_pad` placement report; `None` leaves the reply without one.
+    /// Attach the report of the chosen places; `None` leaves the reply without one.
     pub(crate) fn with_placement(self, placement: Option<Value>) -> Self {
         Self { placement, ..self }
     }
@@ -436,7 +492,8 @@ pub fn is_dry_run(params: &Value) -> bool {
     params["dry_run"].as_bool() == Some(true)
 }
 
-/// Plan and apply only the requested footprint translations to a private candidate.
+/// Plan and apply only the requested footprint translations to a private candidate, with the
+/// parts that follow them to keep driving dimensions (see `relations::follow`).
 /// The caller must validate carried copper and contacts before adopting it.
 pub(super) fn alignment_candidate(project: &Project, params: &Value) -> Result<Option<(Project, std::collections::BTreeSet<String>)>, CommandError> {
     let mode = params["mode"].as_str().and_then(AlignMode::parse).ok_or_else(|| CommandError::InvalidParams("unknown alignment mode".into()))?;
@@ -498,6 +555,9 @@ pub(super) fn alignment_candidate(project: &Project, params: &Value) -> Result<O
     if deltas.iter().all(|delta| *delta == (0, 0)) {
         return Ok(None);
     }
+    // The selected parts and the fixed reference stay where the alignment puts them.
+    let fixed: std::collections::BTreeSet<u64> =
+        ids.iter().copied().chain(reference.and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-"))).collect();
     let mut next = project.clone();
     let board = Arc::make_mut(&mut next.board);
     let mut moved_ids = std::collections::BTreeSet::new();
@@ -514,6 +574,7 @@ pub(super) fn alignment_candidate(project: &Project, params: &Value) -> Result<O
             return Err(CommandError::InvalidParams("the alignment would move a footprint outside the coordinate range".into()));
         }
     }
+    moved_ids.extend(super::relations::follow(project, &mut next, &fixed)?.into_iter().map(|id| format!("footprint-{id}")));
     Ok(Some((next, moved_ids)))
 }
 
@@ -532,7 +593,8 @@ impl Session {
     }
 
     /// Plan [`Self::set_footprint_transform`] without publishing it: the unprepared candidate, or
-    /// `None` for an unchanged transform, the footprint that would move and the tracks whose ends
+    /// `None` for an unchanged transform, the footprints that would move (the part and the parts
+    /// that follow it to keep its dimensions, see `relations::follow`) and the tracks whose ends
     /// would follow. Refuses as
     /// `set_footprint_transform`.
     pub(crate) fn transformed_footprint(&self, params: &Value) -> Result<PlannedMove, CommandError> {
@@ -564,7 +626,8 @@ impl Session {
         require_unlocked_placements(project, [Some(current)])?;
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).footprints[index] = footprint;
-        let moved = std::collections::BTreeSet::from([format!("footprint-{}", current.id)]);
+        let followers = super::relations::follow(project, &mut next, &std::collections::BTreeSet::from([current.id]))?;
+        let moved = std::iter::once(current.id).chain(followers).map(|id| format!("footprint-{id}")).collect();
         let dragged = super::track::carry_copper(project, &mut next, &moved)?;
         Ok(PlannedMove { next: Some(next), moved, poses: vec![current.id], dragged })
     }

@@ -17,7 +17,7 @@ use pcbcraft_engine::{
     board::{
         arc::{ArcTrack, Direction, geometry::ArcGeometry},
         class_rules::Applied,
-        route::{Mode, NarrowedLeg, ViaMove},
+        route::{Mode, NarrowedLeg, Posture, ViaMove},
         setup::{LayerPurpose, Side},
         track::replacements::Replacement,
         track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, DEFAULT_WIDTH_NM, MAX_PATH_POINTS, Track, Via},
@@ -287,12 +287,13 @@ pub(super) struct State {
     pub(super) width_nm: i64,
     pub(super) via_diameter_nm: i64,
     pub(super) via_drill_nm: i64,
-    /// Selected track and via IDs; the two kinds never share an ID.
+    /// Selected straight track, circular arc and via IDs; the engine keeps these kinds' IDs distinct.
     pub(super) selected: BTreeSet<Uuid>,
     pub(super) delete_requested: bool,
     pub(super) finish_requested: bool,
     pub(super) backspace_requested: bool,
     pub(super) posture_requested: bool,
+    pub(super) corners_requested: bool,
     pub(super) next_section_requested: bool,
     /// Hovering the status-bar Place next section button keeps the preview visible with tail sections dimmed.
     pub(super) next_section_hovered: bool,
@@ -301,7 +302,7 @@ pub(super) struct State {
     pub(super) via_requested: bool,
     /// PgUp/PgDn mid-route: drop a via and continue on that side's copper.
     pub(super) via_side_requested: Option<Side>,
-    /// M with copper selected and no footprint selected: move the selected tracks and vias.
+    /// M with copper selected and no footprint selected: move the selected tracks, arcs and vias.
     pub(super) move_requested: bool,
     /// U: select every track and via joined by copper to the hovered or selected copper.
     pub(super) connected_requested: bool,
@@ -318,6 +319,11 @@ pub(super) struct State {
     committed_move: Option<(i64, i64)>,
     /// Leave each vertex on a 45° diagonal first, then run straight. Toggled with `/`.
     diagonal_first: bool,
+    /// Whether new sections bend at 45° or at 90°. It may change within a route: the sections
+    /// already placed stay as they are.
+    pub(super) corners: Posture,
+    /// The key that switches `corners`, as the routing menu shows it.
+    pub(super) corners_key: String,
     draft: Option<Draft>,
     committed: Option<Committed>,
 }
@@ -358,6 +364,7 @@ impl Default for State {
             finish_requested: false,
             backspace_requested: false,
             posture_requested: false,
+            corners_requested: false,
             next_section_requested: false,
             next_section_hovered: false,
             next_section_menu_hovered: false,
@@ -372,6 +379,8 @@ impl Default for State {
             committed_paths: Vec::new(),
             committed_move: None,
             diagonal_first: false,
+            corners: Posture::default(),
+            corners_key: String::new(),
             draft: None,
             committed: None,
         }
@@ -392,6 +401,7 @@ pub(super) struct Interaction {
 pub(super) struct KeyRequests {
     delete: bool,
     posture: bool,
+    corners: bool,
     backspace: bool,
     finish: bool,
     next_section: bool,
@@ -408,6 +418,7 @@ impl State {
         KeyRequests {
             delete: std::mem::take(&mut self.delete_requested),
             posture: std::mem::take(&mut self.posture_requested),
+            corners: std::mem::take(&mut self.corners_requested),
             backspace: std::mem::take(&mut self.backspace_requested),
             finish: std::mem::take(&mut self.finish_requested),
             next_section: std::mem::take(&mut self.next_section_requested),
@@ -417,6 +428,20 @@ impl State {
             select_connected: std::mem::take(&mut self.connected_requested),
             drag_segment: std::mem::take(&mut self.drag_segment_requested),
         }
+    }
+
+    /// How the next planned section bends: at 45° or 90°, and which leg comes first.
+    fn bend(&self) -> planning::Bend {
+        planning::Bend { posture: self.corners, flipped: self.diagonal_first }
+    }
+
+    /// Change between 45° and 90° corners for the sections that follow. Returns the new choice.
+    pub(super) fn switch_corners(&mut self) -> Posture {
+        self.corners = match self.corners {
+            Posture::Diagonal => Posture::Orthogonal,
+            Posture::Orthogonal => Posture::Diagonal,
+        };
+        self.corners
     }
 
     /// Change this view's routing policy before fixing vertices. Existing plans and prepared
@@ -879,6 +904,8 @@ fn selected_copper_is_selectable<T>(
 }
 
 /// Visible copper at a point, using paint order within each group and the active track layer first.
+/// Circular arcs are picked along their swept centerline at their copper width and follow the
+/// Tracks filter; within a layer group they come after the straight tracks.
 pub(super) fn copper_choices(
     pointer: Pos2,
     camera: &Camera,
@@ -901,13 +928,27 @@ pub(super) fn copper_choices(
             })
             .map(|track| track.id)
     };
+    let arc_hits = move |on_active| {
+        view.arc_tracks()
+            .iter()
+            .rev()
+            .filter(move |arc| {
+                (Some(arc.layer) == active) == on_active
+                    && kinds.tracks
+                    && !hidden.contains(&arc.layer.to_string())
+                    && hit_arc(pointer, camera, rect, arc)
+            })
+            .map(|arc| arc.id)
+    };
     view.vias()
         .iter()
         .rev()
         .filter(move |via| kinds.via(via) && hit_via(pointer, camera, rect, via))
         .map(|via| via.id)
         .chain(track_hits(true))
+        .chain(arc_hits(true))
         .chain(track_hits(false))
+        .chain(arc_hits(false))
 }
 
 /// Select the first visible copper candidate using the same order as keyboard cycling.
@@ -923,11 +964,11 @@ pub(super) fn copper_at(
     copper_choices(pointer, camera, rect, view, hidden, kinds, active).next()
 }
 
-/// Every track and via sharing a copper island with any of `seeds`.
+/// Every track, circular arc and via sharing a copper island with any of `seeds`.
 fn connected(view: BoardView<'_>, seeds: &BTreeSet<Uuid>) -> Result<BTreeSet<Uuid>, String> {
     let copper = view.copper()?;
-    let islands: BTreeSet<_> = seeds.iter().filter_map(|id| copper.tracks.get(id).or_else(|| copper.vias.get(id))).copied().collect();
-    Ok(copper.tracks.iter().chain(&copper.vias).filter(|(_, island)| islands.contains(island)).map(|(id, _)| *id).collect())
+    let islands: BTreeSet<_> = seeds.iter().filter_map(|id| copper.island_for(id)).collect();
+    Ok(copper.tracks.iter().chain(&copper.vias).chain(&copper.arcs).filter(|(_, island)| islands.contains(island)).map(|(id, _)| *id).collect())
 }
 
 /// Whether the standalone Via tool can edit the board and has two copper layers.
@@ -936,14 +977,15 @@ pub(super) fn can_place_via(view: BoardView<'_>) -> bool {
         && view.setup().is_some_and(|setup| setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).count() >= 2)
 }
 
-/// Snap to the nearest pad center, track end or via on any copper layer within reach of the
-/// pointer, otherwise to this view's grid. Used to place vias and to measure.
+/// Snap to the nearest pad center, track end, circular arc end or midpoint, or via on any copper
+/// layer within reach of the pointer, otherwise to this view's grid. Used to place vias and to measure.
 pub(super) fn copper_target(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>) -> Point {
     view.footprints()
         .flat_map(|footprint| footprint.pads)
         .filter(|pad| matches!(pad.copper_layers, Some(CopperLayers::Resolved { .. })))
         .map(|pad| pad.center)
         .chain(view.tracks().iter().flat_map(|track| [track.start, track.end]))
+        .chain(view.arc_tracks().iter().flat_map(arc_snap_points))
         .chain(view.vias().iter().map(|via| via.at))
         .filter_map(|point| {
             let distance = camera.screen(point, rect).distance(pointer);
@@ -989,8 +1031,9 @@ fn grid_target(pointer: Pos2, camera: &Camera, rect: Rect, snap_to_grid: bool) -
     if snap_to_grid && camera.screen(grid, rect).distance(pointer) <= GRID_SNAP_PX { grid } else { camera.unsnapped(pointer, rect) }
 }
 
-/// Resolve the click target for a route. Nearby pads and track ends on its layer and through
-/// vias keep their exact positions. A new route can also start along the body of a track.
+/// Resolve the click target for a route. Nearby pads, track ends, circular arc ends and
+/// midpoints on its layer and through vias keep their exact positions. A new route can also
+/// start along the body of a straight track.
 /// Free points use a nearby grid point unless Ctrl is held.
 fn route_target(
     pointer: Pos2,
@@ -1012,9 +1055,11 @@ fn route_target(
         (over || distance <= SNAP_PX).then_some((if over { 0. } else { distance }, center, RouteContact::Pad(pad.net)))
     });
     let tracks = view.tracks().iter().filter(|track| Some(track.layer) == layer);
+    let arcs = view.arc_tracks().iter().filter(|arc| Some(arc.layer) == layer).flat_map(|arc| arc_snap_points(arc).map(|point| (point, arc.id)));
     let ends = tracks
         .clone()
         .flat_map(|track| [(track.start, track.id), (track.end, track.id)])
+        .chain(arcs)
         .chain(view.vias().iter().map(|via| (via.at, via.id)))
         .filter_map(|(point, id)| {
             let distance = camera.screen(point, rect).distance(pointer);
@@ -1076,6 +1121,84 @@ fn hit_via(pointer: Pos2, camera: &Camera, rect: Rect, via: &Via) -> bool {
     camera.screen(via.at, rect).distance(pointer) <= (width_px(camera, rect, via.diameter_nm) / 2.).max(PICK_PX)
 }
 
+/// Whether the pointer lies on a circular arc's painted copper, measured in board space against
+/// the swept centerline with the same minimum pick width as a straight track. Invalid records never hit.
+fn hit_arc(pointer: Pos2, camera: &Camera, rect: Rect, arc: &ArcTrack) -> bool {
+    let Ok(geometry) = ArcGeometry::from_track(arc) else { return false };
+    let at = camera.unsnapped(pointer, rect);
+    // Screen points per millimetre; a vanishing scale makes the minimum pick reach the whole view.
+    let px_per_mm = f64::from(width_px(camera, rect, 1_000_000)).max(f64::MIN_POSITIVE);
+    let reach = geometry.half_width().max(f64::from(PICK_PX) / px_per_mm * 1e6);
+    geometry.distance_to_point((at.x_nm as f64, at.y_nm as f64)) <= reach
+}
+
+/// The snap points of a circular arc: its two authored ends and its centerline midpoint.
+/// An arc whose geometry does not resolve offers only its authored ends.
+pub(super) fn arc_snap_points(arc: &ArcTrack) -> impl Iterator<Item = Point> {
+    let midpoint = ArcGeometry::from_track(arc).ok().map(|geometry| geometry.midpoint());
+    [arc.start, arc.end].into_iter().chain(midpoint)
+}
+
+/// Whether a selection box picks a circular arc by its exact copper: `crossing` needs one
+/// contact with the box, otherwise the box must contain the whole arc. Never true for an arc
+/// whose geometry does not resolve.
+pub(super) fn arc_in_box(arc: &ArcTrack, camera: &Camera, rect: Rect, window: Rect, crossing: bool) -> bool {
+    let Ok(geometry) = ArcGeometry::from_track(arc) else { return false };
+    let [left, top, right, bottom] = geometry.bounds();
+    let screen = |x: f64, y: f64| camera.screen(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }, rect);
+    let bounds = Rect::from_two_pos(screen(left, top), screen(right, bottom));
+    if !crossing {
+        return window.contains_rect(bounds);
+    }
+    if !window.intersects(bounds) {
+        return false;
+    }
+    let corners = [window.left_top(), window.right_top(), window.right_bottom(), window.left_bottom()].map(|corner| camera.unsnapped(corner, rect));
+    // Copper that meets the box either crosses its edge or lies wholly inside it.
+    window.contains(camera.screen(arc.start, rect)) || (0..4).any(|i| geometry.touches_segment_radius(corners[i], corners[(i + 1) % 4], 0.))
+}
+
+/// The point a canvas Rotate turns selected circular arcs about: the centre of their combined
+/// copper bounds, rounded to the nanometre. `None` when no listed arc resolves.
+pub(super) fn arc_rotation_anchor<'a>(arcs: impl IntoIterator<Item = &'a ArcTrack>) -> Option<Point> {
+    let bounds = arcs
+        .into_iter()
+        .filter_map(|arc| ArcGeometry::from_track(arc).ok())
+        .map(|geometry| geometry.bounds())
+        .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
+    Some(Point { x_nm: ((bounds[0] + bounds[2]) / 2.).round() as i64, y_nm: ((bounds[1] + bounds[3]) / 2.).round() as i64 })
+}
+
+/// The canvas Rotate/Flip of a copper selection that contains circular arcs. `None` when no arc
+/// is selected, leaving the request to the footprint handler. An arcs-only selection rotates by
+/// `rotation` degrees counterclockwise (a multiple of 90) about [`arc_rotation_anchor`] through
+/// `pcb.transform_arc_tracks`, as one revision-checked edit. Flip, and a selection that also
+/// holds straight tracks or vias, or graphics or zones (`others`), are refused with a notice
+/// because no engine command turns them together.
+pub(super) fn arc_turn(
+    view: BoardView<'_>,
+    selected: &BTreeSet<Uuid>,
+    others: bool,
+    rotation: u16,
+    flipping: bool,
+    source: ViewInput,
+) -> Option<Result<Command, &'static str>> {
+    let arcs: Vec<_> = view.arc_tracks().iter().filter(|arc| selected.contains(&arc.id)).collect();
+    if arcs.is_empty() {
+        return None;
+    }
+    if flipping {
+        return Some(Err("Flip moves footprints to the other side; circular tracks can't be flipped yet."));
+    }
+    if others || arcs.len() != selected.len() {
+        return Some(Err("Rotate turns circular tracks only when nothing else is selected: no straight tracks, vias, graphics or zones."));
+    }
+    let anchor = arc_rotation_anchor(arcs.iter().copied())?;
+    let ids: Vec<_> = arcs.iter().map(|arc| arc.id).collect();
+    let params = json!({"arcs":ids,"anchor":anchor,"rotation":rotation % 360,"expected_revision":source.revision});
+    Some(Ok(Command::new(source, pcbcraft_engine::board::arc::TRANSFORM_ARCS, params)))
+}
+
 /// A board length in screen points at this view's zoom.
 fn width_px(camera: &Camera, rect: Rect, width_nm: i64) -> f32 {
     (camera.screen(Point { x_nm: width_nm, y_nm: 0 }, rect) - camera.screen(Point { x_nm: 0, y_nm: 0 }, rect)).length()
@@ -1117,6 +1240,7 @@ enum RouteAction {
     Back,
     Via,
     Posture,
+    Corners,
     Cancel,
     Highlight,
     Walkaround,
@@ -1152,6 +1276,7 @@ fn route_menu(
     draft: Option<&Draft>,
     via: bool,
     mode: Mode,
+    (corners, corners_key): (Posture, &str),
     merge_same_net: bool,
     next_section_hovered: &mut bool,
 ) -> Option<RouteAction> {
@@ -1180,6 +1305,9 @@ fn route_menu(
     }
     if MenuItem::new("Flip track posture").tool_icon(ToolIcon::Track).shortcut("/").show(ui) {
         return Some(RouteAction::Posture);
+    }
+    if MenuItem::new("90° corners").toggle(corners == Posture::Orthogonal).shortcut(corners_key).show(ui) {
+        return Some(RouteAction::Corners);
     }
     menu::separator(ui);
     let can_change = draft.is_none_or(|draft| draft.points.len() == 1);
@@ -1215,8 +1343,9 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
 /// frame and ignored while input is disabled. `over_pad` gives actual pad copper priority for picks.
 /// Selection and connected copper selection honor `kinds`; routing uses the full board geometry.
 /// The route popup owns input through dismissal and uses its opening point for via placement.
-/// Arc-bearing boards support ordinary straight-track/via selection, routing and edits;
-/// command-specific guards retain restrictions on unsupported circular transformations.
+/// Circular arcs are selected like tracks. Straight tracks and vias keep their ordinary commands
+/// beside arcs; a selection holding an arc is deleted with the mixed `pcb.delete_items` and moved
+/// rigidly with `pcb.move_items`. Drag Track (D) reshapes straight tracks only.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interact(
     ui: &mut Ui,
@@ -1257,6 +1386,7 @@ pub(super) fn interact(
     let rect = response.rect;
     let tracks = view.tracks();
     let vias = view.vias();
+    let arcs = view.arc_tracks();
     let vias_visible =
         kinds.vias && view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()));
     let selectable = |id: &Uuid| {
@@ -1267,8 +1397,12 @@ pub(super) fn interact(
             |track| track.id,
             |track| kinds.track(track) && !hidden.contains(&track.layer.to_string()),
         ) || selected_copper_is_selectable(id, vias, vias_visible, |via| via.id, |via| kinds.via(via))
+            || selected_copper_is_selectable(id, arcs, kinds.tracks, |arc| arc.id, |arc| !hidden.contains(&arc.layer.to_string()))
     };
     state.selected.retain(selectable);
+    // The straight-track commands refuse arc IDs, so a selection holding one uses the mixed board
+    // commands. Picks below can change the selection, so this is asked again at each use.
+    let holds_arc = |selected: &BTreeSet<Uuid>| arcs.iter().any(|arc| selected.contains(&arc.id));
     let stale_route = state.draft.as_ref().is_some_and(|draft| Some(draft.source) != source || Some(draft.layer.as_str()) != active);
     let route_available = !state.tool || can_route(view, active, hidden);
     if state.tool && (!enabled || source.is_none() || stale_route || !route_available) && response.context_menu_opened() {
@@ -1289,7 +1423,7 @@ pub(super) fn interact(
     }
     // Key requests apply to this frame only. Taking them before the disabled-input return keeps
     // a Delete pressed while another gesture owned input from deleting on a later frame.
-    let KeyRequests { delete, posture, backspace, finish, next_section, via, via_side, move_copper, select_connected, drag_segment } =
+    let KeyRequests { delete, posture, corners, backspace, finish, next_section, via, via_side, move_copper, select_connected, drag_segment } =
         state.take_key_requests();
     if state.preparation.committing() || state.planning.committing() {
         let shift_held = ui.input(|input| {
@@ -1329,6 +1463,15 @@ pub(super) fn interact(
         if state.moving.take().is_none() && state.segment.take().is_none() {
             state.via_tool = false;
         }
+        out.consumed = true;
+        return out;
+    }
+    if delete && holds_arc(&state.selected) {
+        // `pcb.delete_tracks` covers straight tracks and vias only; the mixed delete also removes arcs.
+        let items = copper_items(&state.selected, vias, arcs);
+        out.command =
+            Some(Command::new(source, pcbcraft_engine::board::clipboard::DELETE, json!({"items":items,"expected_revision":source.revision})));
+        state.selected.clear();
         out.consumed = true;
         return out;
     }
@@ -1391,6 +1534,7 @@ pub(super) fn interact(
                 state.draft.as_ref(),
                 paired_layer(view, layer, hidden).is_some(),
                 state.mode,
+                (state.corners, &state.corners_key),
                 state.merge_same_net,
                 &mut state.next_section_menu_hovered,
             )
@@ -1447,6 +1591,9 @@ pub(super) fn interact(
         if posture || action == Some(RouteAction::Posture) {
             state.diagonal_first = !state.diagonal_first;
         }
+        if corners || action == Some(RouteAction::Corners) {
+            state.switch_corners();
+        }
         if (backspace || action == Some(RouteAction::Back))
             && let Some(draft) = &mut state.draft
         {
@@ -1482,7 +1629,7 @@ pub(super) fn interact(
                         draft,
                         view.target,
                         at,
-                        state.diagonal_first,
+                        state.bend(),
                         sizes,
                         Some(planning::Action::NextSection { finish_if_single: contact.is_some() }),
                     );
@@ -1491,7 +1638,7 @@ pub(super) fn interact(
                     }
                 }
             } else if let Some(draft) = &state.draft {
-                if state.planning.request_next_section_on_current(draft, sizes, state.diagonal_first, state.last_preview) {
+                if state.planning.request_next_section_on_current(draft, sizes, state.bend(), state.last_preview) {
                     if finish {
                         state.planning.finish_pending_vertex();
                     }
@@ -1511,6 +1658,7 @@ pub(super) fn interact(
             let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, false);
             let (at, contact) = state.snap_target(candidate, pointer, camera, rect, &layer);
             state.preview_target = Some((at, contact.is_some()));
+            let bend = state.bend();
             let Some(draft) = &mut state.draft else { return out };
             if let Some(policy) = &draft.via_rules {
                 match policy.via_sizes(state.via_diameter_override, state.via_drill_override) {
@@ -1528,7 +1676,7 @@ pub(super) fn interact(
                 draft,
                 view.target,
                 at,
-                state.diagonal_first,
+                bend,
                 (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                 Some(planning::Action::Via(next)),
             );
@@ -1550,7 +1698,7 @@ pub(super) fn interact(
                     draft,
                     view.target,
                     at,
-                    state.diagonal_first,
+                    state.bend(),
                     (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                     Some(planning::Action::Vertex { finish: true }),
                 );
@@ -1568,7 +1716,7 @@ pub(super) fn interact(
                         &draft,
                         view.target,
                         head,
-                        state.diagonal_first,
+                        state.bend(),
                         (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                         Some(planning::Action::Vertex { finish: true }),
                     );
@@ -1598,7 +1746,7 @@ pub(super) fn interact(
                         &draft,
                         view.target,
                         at,
-                        state.diagonal_first,
+                        state.bend(),
                         (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                         Some(planning::Action::NextSection { finish_if_single: contact.is_some() }),
                     );
@@ -1607,7 +1755,7 @@ pub(super) fn interact(
                         &draft,
                         view.target,
                         at,
-                        state.diagonal_first,
+                        state.bend(),
                         (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
                         Some(planning::Action::Vertex { finish: contact.is_some() || response.double_clicked() }),
                     );
@@ -1651,6 +1799,11 @@ pub(super) fn interact(
     } else {
         held_pick.filter(|(_, id)| tracks.binary_search_by_key(id, |track| track.id).is_ok())
     };
+    if drag_segment && track_pick.is_some_and(|(_, id)| arcs.iter().any(|arc| arc.id == id)) {
+        out.error = Some(crate::board_canvas::ARC_DRAG_NOTICE.into());
+        out.consumed = true;
+        return out;
+    }
     if let Some((origin, track)) = track_pick {
         let grouped = state.selected.len() > 1 && state.selected.contains(&track);
         let selected_tracks = grouped && state.selected.iter().all(|id| tracks.binary_search_by_key(id, |t| t.id).is_ok());
@@ -1889,17 +2042,25 @@ pub(super) fn interact(
                 .find(|via| state.selected.contains(&via.id))
                 .map(|via| via.at)
                 .or_else(|| tracks.iter().find(|track| state.selected.contains(&track.id)).map(|track| track.start))
+                .or_else(|| arcs.iter().find(|arc| state.selected.contains(&arc.id)).map(|arc| arc.start))
                 .unwrap_or(Point { x_nm: 0, y_nm: 0 })
         });
         state.moving = Some(MoveDraft { source, anchor, offset: (0, 0), drag: false });
-        state.contact = contact_preview(tracks, vias, &state.selected);
+        state.contact = if holds_arc(&state.selected) { None } else { contact_preview(tracks, vias, &state.selected) };
     }
     if let Some((origin, id)) = held_pick.filter(|_| state.moving.is_none()) {
         if !state.selected.contains(&id) {
             state.selected = BTreeSet::from([id]);
         }
         state.moving = Some(MoveDraft { source, anchor: camera.snap(origin, rect), offset: (0, 0), drag: true });
-        state.contact = contact_preview(tracks, vias, &state.selected);
+        state.contact = if holds_arc(&state.selected) { None } else { contact_preview(tracks, vias, &state.selected) };
+    }
+    if state.moving.as_ref().is_some_and(|moving| moving.offset == (0, 0)) && detaches_via_track(view, &state.selected, None) {
+        state.moving = None;
+        state.contact = None;
+        out.error = Some(crate::board_canvas::ARC_VIA_NOTICE.into());
+        out.consumed = true;
+        return out;
     }
     if let Some(moving) = &mut state.moving {
         out.consumed = true;
@@ -1914,7 +2075,13 @@ pub(super) fn interact(
             state.moving = None;
             if completed && response.contains_pointer() && moving.offset != (0, 0) {
                 state.committed_move = Some(moving.offset);
-                out.command = Some(copper_move(&state.selected, tracks, vias, moving.source, moving.offset));
+                out.command = Some(if !holds_arc(&state.selected) {
+                    copper_move(&state.selected, tracks, vias, moving.source, moving.offset)
+                } else {
+                    let items = copper_items(&state.selected, vias, arcs);
+                    let params = json!({"items":items,"dx_nm":moving.offset.0,"dy_nm":moving.offset.1,"expected_revision":moving.source.revision});
+                    Command::new(moving.source, pcbcraft_engine::board::movement::MOVE_ITEMS, params)
+                });
             }
         }
         return out;
@@ -1964,6 +2131,22 @@ fn copper_move(selected: &BTreeSet<Uuid>, tracks: &[Track], vias: &[Via], source
     Command::new(source, pcbcraft_engine::MOVE_TRACKS, params)
 }
 
+/// Split a copper selection into tracks, vias and circular arcs for the mixed board commands.
+/// IDs that match no via or arc stay tracks, so the engine refuses a stale ID instead of dropping it.
+fn copper_items(selected: &BTreeSet<Uuid>, vias: &[Via], arcs: &[ArcTrack]) -> pcbcraft_engine::board::clipboard::BoardSelection {
+    let mut items = pcbcraft_engine::board::clipboard::BoardSelection::default();
+    for id in selected {
+        if vias.binary_search_by_key(id, |via| via.id).is_ok() {
+            items.vias.insert(*id);
+        } else if arcs.binary_search_by_key(id, |arc| arc.id).is_ok() {
+            items.arcs.insert(*id);
+        } else {
+            items.tracks.insert(*id);
+        }
+    }
+    items
+}
+
 /// Original centres of the selected vias. Unselected track ends at these points follow a copper
 /// move, matching the contact-preserving commit chosen by [`copper_move`].
 pub(super) fn via_anchors(selected: &BTreeSet<Uuid>, vias: &[Via]) -> BTreeSet<(i64, i64)> {
@@ -1985,6 +2168,46 @@ pub(super) fn holds_track_end(anchors: &BTreeSet<(i64, i64)>, tracks: &[Track], 
             .iter()
             .filter(|track| !moving.contains(&track.id))
             .any(|track| anchors.contains(&(track.start.x_nm, track.start.y_nm)) || anchors.contains(&(track.end.x_nm, track.end.y_nm)))
+}
+
+/// Whether moving `moving` copper on a board with circular arcs would detach an unselected track
+/// or arc from a moved via: one that ends on the via's centre, or one the via touches anywhere
+/// along it and no longer touches after the move `by`. Without `by`, as when a drag begins, any
+/// touch counts. `moving` holds the IDs of all moved copper, arcs too. The contact-preserving
+/// move refuses such boards, so callers refuse the gesture with
+/// [`crate::board_canvas::ARC_VIA_NOTICE`] instead of detaching that copper.
+pub(super) fn detaches_via_track(board: BoardView<'_>, moving: &BTreeSet<Uuid>, by: Option<Point>) -> bool {
+    if board.arc_tracks().is_empty() {
+        return false;
+    }
+    let vias: Vec<&Via> = board.vias().iter().filter(|via| moving.contains(&via.id)).collect();
+    let anchors = via_anchors(moving, board.vias());
+    let ends_on_via = |ends: [Point; 2]| ends.iter().any(|end| anchors.contains(&(end.x_nm, end.y_nm)));
+    // `touches` tests one via position and radius against the copper left behind.
+    let loses = |touches: &dyn Fn(Point, f64) -> bool| {
+        vias.iter().any(|via| {
+            let radius = via.diameter_nm as f64 / 2.;
+            touches(via.at, radius)
+                && by
+                    .is_none_or(|by| !touches(Point { x_nm: via.at.x_nm.saturating_add(by.x_nm), y_nm: via.at.y_nm.saturating_add(by.y_nm) }, radius))
+        })
+    };
+    board.tracks().iter().filter(|track| !moving.contains(&track.id)).any(|track| {
+        ends_on_via([track.start, track.end])
+            || loses(&|at, radius| segment_distance_nm(at, track.start, track.end) <= radius + track.width_nm as f64 / 2.)
+    }) || board.arc_tracks().iter().filter(|arc| !moving.contains(&arc.id)).any(|arc| {
+        ends_on_via([arc.start, arc.end])
+            || ArcGeometry::from_track(arc).is_ok_and(|geometry| loses(&|at, radius| geometry.touches_segment_radius(at, at, radius)))
+    })
+}
+
+/// Distance in nanometres from `point` to the nearest point of the segment from `a` to `b`.
+fn segment_distance_nm(point: Point, a: Point, b: Point) -> f64 {
+    let delta = |from: Point, to: Point| ((to.x_nm - from.x_nm) as f64, (to.y_nm - from.y_nm) as f64);
+    let ((x, y), (u, v)) = (delta(a, point), delta(a, b));
+    let length = u * u + v * v;
+    let along = if length > 0. { ((x * u + y * v) / length).clamp(0., 1.) } else { 0. };
+    (x - along * u).hypot(y - along * v)
 }
 
 /// Resolve the layer's personal or default color, falling back to board ink for unknown IDs.
@@ -2103,8 +2326,9 @@ pub(super) enum Pass {
     Active,
 }
 
-/// Paint visible tracks with round ends at their physical width and draw the active layer above
-/// other layers. Selected segments rise above ordinary tracks so overlapping hits can be seen.
+/// Paint visible tracks and circular arcs with round ends at their physical width and draw the
+/// active layer above other layers. Selected segments and arcs rise above ordinary tracks, take
+/// the selection tint, and follow a pending move of the selection.
 /// Via rings remain above track copper. A route committed this frame is
 /// painted where it will land, and `carried` tracks (stretched by a footprint move preview)
 /// are painted at their carried ends. Net focus takes precedence over selection tinting,
@@ -2167,7 +2391,7 @@ pub(super) fn paint(
         .tracks()
         .iter()
         .map(|track| (track.layer, state.selected.contains(&track.id), Ok(track)))
-        .chain(view.arc_tracks().iter().map(|arc| (arc.layer, false, Err(arc))))
+        .chain(view.arc_tracks().iter().map(|arc| (arc.layer, state.selected.contains(&arc.id), Err(arc))))
         .filter(|(layer, selected, stroke)| !hidden.contains(&layer.to_string()) && upper(*layer, *selected, stroke) == (pass == Pass::Active))
         .collect();
     if drag_active {
@@ -2195,7 +2419,14 @@ pub(super) fn paint(
         let track = match stroke {
             Ok(track) => track,
             Err(arc) => {
-                paint_arc(&painter, camera, rect, arc, pcbcraft_chrome::board::copper_emphasis(color, emphasized), labels);
+                // Selected arcs share the straight tracks' selection tint and follow a move preview.
+                let ink = if selected && emphasized.is_none() {
+                    pcbcraft_chrome::board::selected_copper(color, pcbcraft_chrome::canvas_scheme::active().selection)
+                } else {
+                    pcbcraft_chrome::board::copper_emphasis(color, emphasized)
+                };
+                let shifted = shift.filter(|_| selected).and_then(|(dx, dy)| arc.translated(dx, dy).ok());
+                paint_arc(&painter, camera, rect, shifted.as_ref().unwrap_or(arc), ink, labels);
                 continue;
             }
         };
@@ -2336,14 +2567,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             state.preview_target = Some((at, contact.is_some()));
             state.last_preview = Some((at, contact.is_some()));
             if let Some(draft) = &state.draft {
-                state.planning.request(
-                    draft,
-                    view.target,
-                    at,
-                    state.diagonal_first,
-                    (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-                    None,
-                );
+                state.planning.request(draft, view.target, at, state.bend(), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), None);
             }
         } else if !state.planning.committing() {
             return;
@@ -2599,6 +2823,30 @@ mod tests {
             assert!(end - start < 0.001);
         }
         assert!(visible_arc_ranges(center, 1_000_000., FRAC_PI_2, PI, rect).is_empty());
+    }
+
+    /// At high zoom a small crossing box still meets the curve itself, and nothing beside it.
+    #[test]
+    fn a_small_box_on_a_large_zoomed_arc_picks_it() {
+        const RADIUS: f64 = 100_000_000.;
+        let arc: ArcTrack = serde_json::from_value(json!({"id":Uuid::from_u128(1),"layer":Uuid::from_u128(2),"width_nm":100_000,
+            "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":100_000_000,"y_nm":0},"end":{"x_nm":0,"y_nm":-100_000_000},"direction":"clockwise"}))
+        .unwrap();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.));
+        let at = |radius: f64| {
+            let angle = 1.58_f64;
+            Point { x_nm: (radius * angle.cos()) as i64, y_nm: (radius * angle.sin()) as i64 }
+        };
+        let mut camera = Camera::default();
+        camera.center_on(at(RADIUS));
+        camera.set_zoom(128.);
+        let boxed = |radius: f64, crossing: bool| {
+            arc_in_box(&arc, &camera, rect, Rect::from_center_size(camera.screen(at(radius), rect), egui::vec2(10., 10.)), crossing)
+        };
+        assert!(boxed(RADIUS, true));
+        assert!(!boxed(RADIUS, false), "a window box must contain the whole arc");
+        assert!(!boxed(RADIUS * 0.99, true) && !boxed(RADIUS * 1.01, true));
+        assert!(arc_in_box(&arc, &camera, rect, Rect::EVERYTHING, false));
     }
 
     /// The frame keeper must not probe a disabled kind or scan an enabled kind's sorted slice.

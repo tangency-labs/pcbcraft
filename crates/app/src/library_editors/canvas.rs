@@ -19,6 +19,7 @@ fn mounting_land(pad: &foot::RectPad) -> Option<pcbcraft_engine::board::view::Pa
 mod paths;
 #[cfg(test)]
 mod resize_pin_tests;
+mod selection_halo;
 mod shape_handles;
 use paths::DefinitionPath;
 
@@ -799,7 +800,8 @@ impl Document {
         active: bool,
         keymap: &crate::keymap::Keymap,
     ) {
-        let item = self.session.snapshot();
+        let highlight = self.pin_highlight.clone();
+        let item = highlight.as_ref().and_then(|highlight| highlight.other_unit.clone()).unwrap_or_else(|| self.session.snapshot());
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
         let revision = self.session.revision();
         if self.user_artwork_paths.as_ref().is_none_or(|(cached, _)| *cached != revision) {
@@ -813,7 +815,8 @@ impl Document {
         // to selection, so the bar steps the zoom and fits.
         let cards = [&covered[..], &self.host_cards].concat();
         let bar = pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(area, &cards), false);
-        let covered = [covered[0], covered[1], bar.rect];
+        let dialog = highlight.as_ref().filter(|highlight| highlight.viewport == ui.ctx().viewport_id()).map(|highlight| highlight.dialog);
+        let covered: Vec<Rect> = covered.into_iter().chain([bar.rect]).chain(dialog).collect();
         self.navigation_bar = Some(bar);
         let response = ui.interact(area, ui.scope_id().with("library_canvas"), egui::Sense::click_and_drag());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Library canvas"));
@@ -850,6 +853,17 @@ impl Document {
         }));
         let extents = extents.chain(self.reference_images.extents(&item));
         self.camera.navigate_definition(&response, area, extents, over, navigation);
+        if let Some(pin) = highlight.as_ref().and_then(|highlight| item.objects.get(&highlight.object)) {
+            let whole = bounds(pin, &self.camera, Rect::ZERO);
+            self.camera.reveal_bounds(whole);
+            // A pin longer than the canvas shows at least the end that connects.
+            if let Primitive::Pin { at, .. } = pin
+                && !self.camera.shows(bounds(pin, &self.camera, Rect::ZERO))
+            {
+                let end = self.camera.screen(*at, Rect::ZERO);
+                self.camera.reveal_bounds(Rect::from_min_max(end, end));
+            }
+        }
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { pcbcraft_chrome::canvas_scheme::active().background });
         self.reference_images.paint(&item, &painter, &self.camera, area);
@@ -1243,6 +1257,8 @@ impl Document {
                 }
                 if resized_in_place == Some(id) {
                     Some((Some(id), &preview[0], true))
+                } else if let Some(highlight) = &highlight {
+                    Some((Some(id), primitive, highlight.object == id))
                 } else if let Some(pin) = moved_pins.get(&id).filter(|_| resized_in_place.is_some()) {
                     Some((Some(id), pin, self.selection.contains(&id)))
                 } else if preview.is_empty() || path_preview != Some(id) && !replaced.contains(&id) {
@@ -1288,7 +1304,9 @@ impl Document {
                 None => path_preview.is_some(),
             };
             if vertices && let Some(path) = DefinitionPath::of(primitive) {
-                board::vertex_handles(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)), handle_color(item.kind));
+                let outline = path.outline();
+                let points: Vec<_> = outline.points.iter().map(|point| self.camera.screen(*point, area)).collect();
+                board::path_handles(&painter, &points, outline.closed, handle_color(item.kind));
             }
         }
         if let Some(snap) = path_alignment {
@@ -1618,6 +1636,54 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
         Place::Text => Primitive::Text { at: end, text: "Text".into(), align: TextAlign::Start },
     })
 }
+/// A pin the open Pin table points at. The canvas marks it instead of the selection, which stays
+/// as it is, and pans to keep it clear of the dialog.
+#[derive(Clone, Debug)]
+pub(super) struct PinHighlight {
+    object: u64,
+    /// The document with the pin's unit shown, when that is not the active unit.
+    other_unit: Option<std::sync::Arc<Item>>,
+    /// Where the dialog is drawn, and the window it is drawn in.
+    dialog: Rect,
+    viewport: egui::ViewportId,
+}
+
+impl PinHighlight {
+    /// Point at pin `object` of `unit` in `item`, which the dialog at `dialog` covers. A view of
+    /// another unit made by `previous` is kept while it still applies; the caller drops `previous`
+    /// when the document changes. `None` when the unit has no such object.
+    pub(super) fn new(
+        item: &std::sync::Arc<Item>,
+        unit: &str,
+        object: u64,
+        dialog: Rect,
+        viewport: egui::ViewportId,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        let other_unit = if unit == item.unit {
+            None
+        } else {
+            let kept = previous.and_then(|previous| previous.other_unit.clone()).filter(|shown| shown.unit == unit);
+            Some(kept.or_else(|| {
+                let mut shown = (**item).clone();
+                shown.show_unit(unit).then(|| shown.into())
+            })?)
+        };
+        other_unit.as_ref().unwrap_or(item).objects.contains_key(&object).then_some(Self { object, other_unit, dialog, viewport })
+    }
+
+    /// The other unit the canvas shows for the pin, if it is not in the active one.
+    #[cfg(test)]
+    pub(super) fn shown_unit(&self) -> Option<&str> {
+        self.other_unit.as_ref().map(|item| item.unit.as_str())
+    }
+
+    /// The pin and the rectangle kept clear of it, which decide what the canvas shows.
+    pub(super) fn place(&self) -> (u64, Rect) {
+        (self.object, self.dialog)
+    }
+}
+
 /// Project primitive bounds through the active definition camera.
 fn bounds(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect) -> Rect {
     points(primitive).into_iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(camera.screen(point, area))))
@@ -1637,10 +1703,11 @@ fn release_modifiers(input: &egui::InputState) -> egui::Modifiers {
         .unwrap_or(input.modifiers)
 }
 
-/// Paint visible fills in order, then the ordinary geometry and lettering, and finally
-/// courtyard artwork. Move and placement previews participate in the same fill order.
-/// Paint `shown` primitives in layer order: filled graphics, then outlines, then courtyards, then
-/// previews. `footprint` draws selection boxes in the canvas scheme rather than the interface
+/// Paint `shown` primitives in layer order: filled graphics, then outlines and lettering, then
+/// courtyards, then previews. Move and placement previews participate in the same fill order.
+/// Selected drawings get a halo under their ink and a tint inside rectangles and circles. For
+/// unfilled drawings both go straight above the fills, so they never cover pads, pins or
+/// lettering. `footprint` draws the selection in the canvas scheme rather than the interface
 /// palette.
 fn paint_shown_primitives(
     painter: &egui::Painter,
@@ -1655,10 +1722,23 @@ fn paint_shown_primitives(
     }));
     let courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;
     let filled = |primitive: &Primitive| matches!(primitive, Primitive::Graphic { graphic } if graphic.fill != Fill::None);
+    let accent = handle_color(if footprint { Kind::Footprint } else { Kind::Symbol });
+    for (_, primitive, selected) in shown.iter().filter(|(_, primitive, _)| filled(primitive)) {
+        if *selected {
+            selection_halo::paint_halo(painter, primitive, camera, area, accent);
+        }
+        paint(painter, primitive, camera, area, *selected, &fills, footprint);
+        if *selected {
+            selection_halo::paint_tint(painter, primitive, camera, area, accent);
+        }
+    }
+    for (_, primitive, _) in shown.iter().filter(|(_, primitive, selected)| *selected && !filled(primitive)) {
+        selection_halo::paint_tint(painter, primitive, camera, area, accent);
+        selection_halo::paint_halo(painter, primitive, camera, area, accent);
+    }
     for (_, primitive, selected) in shown
         .iter()
-        .filter(|(_, primitive, _)| filled(primitive))
-        .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && !filled(primitive) && !courtyard(primitive)))
+        .filter(|(id, primitive, _)| id.is_some() && !filled(primitive) && !courtyard(primitive))
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && courtyard(primitive)))
         .chain(shown.iter().filter(|(id, primitive, _)| id.is_none() && !filled(primitive)))
     {
@@ -1744,7 +1824,16 @@ fn paint(
                 GraphicPurpose::Fabrication => scheme.fabrication.front,
                 GraphicPurpose::Courtyard => scheme.courtyard.front,
             };
-            crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, scheme.background);
+            if artwork.filled() {
+                // Filled silkscreen may be concave, so paint its triangles as Layout does.
+                for path in artwork.graphic.paths() {
+                    let triangles = artwork.fill_triangles(&path);
+                    let points: Vec<_> = path.into_iter().map(&at).collect();
+                    board::GraphicDrawing::paint_physical(painter, &points, &triangles, true, artwork.graphic.stroke_nm as f32 * scale, ink);
+                }
+            } else {
+                crate::definition_graphics::paint(painter, &artwork.graphic, at, scale, ink, scheme.background);
+            }
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {
@@ -2049,6 +2138,30 @@ mod tests {
         );
     }
 
+    /// The tint and halo of a selected unfilled rectangle are painted before a pad inside it, even
+    /// when the pad comes first in the drawing order, so the pad keeps its own colour.
+    #[test]
+    fn the_selection_tint_stays_below_pads() {
+        let pad = Item::new(Kind::Footprint).unwrap().objects[&1].clone();
+        assert!(matches!(pad, Primitive::Pad { .. }));
+        let reach = 20_000_000;
+        let around = Primitive::Rectangle { min: Point { x_nm: -reach, y_nm: -reach }, max: Point { x_nm: reach, y_nm: reach } };
+        let camera = crate::canvas_camera::Camera::default();
+        let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
+        let ctx = egui::Context::default();
+        let paint = |shown: &[(Option<u64>, &Primitive, bool)]| -> Vec<egui::Shape> {
+            let mut output = ctx.run_ui(Default::default(), |ui| paint_shown_primitives(ui.painter(), shown, &camera, area, true));
+            output.textures_delta.clear();
+            output.shapes.into_iter().map(|clipped| clipped.shape).collect()
+        };
+        let alone = paint(&[(Some(1), &pad, false)]);
+        let shapes = paint(&[(Some(1), &pad, false), (Some(2), &around, true)]);
+        let fill = handle_color(Kind::Footprint).gamma_multiply(0.12);
+        let tint = shapes.iter().position(|shape| matches!(shape, egui::Shape::Path(path) if path.closed && path.fill == fill)).expect("tint");
+        let first = shapes.iter().position(|shape| *shape == alone[0]).expect("pad");
+        assert!(tint < first, "tint at {tint}, pad at {first}");
+    }
+
     /// An omitted mounting land leaves the finished drill inside the editor's physical bounds.
     #[test]
     fn pad_stack_bounds_include_drill_without_mounting_copper() {
@@ -2168,7 +2281,7 @@ mod tests {
         let mut h =
             egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
         h.run();
-        let accent = Tokens::get().accent;
+        let accent = Tokens::drawing().accent;
         let labels = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
             painted(h)
                 .iter()
@@ -2331,11 +2444,11 @@ mod tests {
         h.run();
         let area = h.get_by_label("Library canvas").rect();
         let pos = h.state().library_editors.documents[&id].camera.screen(max, area);
-        let tokens = Tokens::get();
+        let tokens = Tokens::drawing();
         let shapes = painted(&h);
         let handle = shapes
             .iter()
-            .position(|shape| matches!(shape, egui::Shape::Rect(r) if r.fill == tokens.accent && r.rect.center().distance(pos) < 0.1))
+            .position(|shape| matches!(shape, egui::Shape::Rect(r) if r.stroke.color == tokens.accent && r.rect.center().distance(pos) < 0.1))
             .expect("selected corner handle");
         let cover = shapes.iter().rposition(|shape| ink_fill(shape, tokens.canvas_ink)).expect("covering fill");
         assert!(handle > cover, "corner handle painted at {handle}, covering fill painted later at {cover}");

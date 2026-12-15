@@ -90,11 +90,12 @@ in the browser.
 
 | Area | What works | Guide |
 | --- | --- | --- |
-| Schematics | Place and edit symbols, draw and reshape orthogonal wires, mark unused pins, name nets with labels and power symbols, flat or hierarchical sheets, run an on-demand ERC report | [Editor guide](docs/editor-guide.md) |
-| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, draw copper zones with derived pours, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
+| Schematics | Place parts from the Parts Catalog, draw and reshape orthogonal wires, buses and bus entries, mark unused pins, name nets with labels and power symbols, add text notes, lines and rectangles, use flat or hierarchical sheets and run an on-demand ERC report | [Editor guide](docs/editor-guide.md) |
+| PCB layout | Assign pinned footprints, review changes before applying them, draw a Board Outline, move, rotate and flip footprints, place tracks and through vias, route around fixed copper, [route differential pairs over MCP](docs/pcb/route-planning.md#differential-pairs), round track corners into arcs, draw copper zones with derived pours, add QR codes on silkscreen, import SVG or DXF artwork and outlines, highlight nets | [Layout guide](docs/pcb-layout-workflow.md) |
 | Checks | DRC for shorts, copper clearance, track width, via annular rings, unrouted connections, board edges and courtyard overlap | [Check the board](docs/pcb-layout-workflow.md#check-the-board) |
-| Outputs | Gerber X2 copper (including poured zones), mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files with straight slots; optional Gerber X3 assembly layers, all in one archive; a BOM and placement CSV from **Analyze → Reports → BOM** | [Manufacturing](docs/capabilities/manufacturing.md) |
-| Views | Schematic and PCB panes side by side, or several desktop windows on one project session | [Quickstart](docs/quickstart.md) |
+| Simulation | A desktop Simulation workspace on the schematic: DC operating point, DC sweep, AC response and transient analyses, with probes on the drawn circuit and bundled source, diode and transistor models | [Simulation](docs/schematic/simulation.md) |
+| Outputs | Gerber X2 copper (including poured zones), mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files with straight slots; optional Gerber X3 assembly layers and an IPC-D-356A test netlist, all in one archive; Specctra DSN export for external autorouters; vector PDF assembly drawings; a BOM and placement CSV from **Analyze → Reports → BOM**, with assembly variants from **Analyze → Reports → Variants** | [Manufacturing](docs/capabilities/manufacturing.md) |
+| Views | Workspace tabs in the title bar, with panes in columns, rows or a grid, or several desktop windows on one project session | [Quickstart](docs/quickstart.md) |
 | 3D preview | Board substrate, pads, round through holes and selected copper layers in the desktop 3D render workspace | [3D preview](docs/pcb-layout-workflow.md#preview-the-board-in-3d) |
 | Libraries | Browse built-in, project-pinned and registered native libraries; author symbols and footprints, with plated and non-plated slots and separate pad mask and paste openings, and publish revisions on desktop | [Libraries](docs/capabilities/libraries.md) |
 | Projects | Git-friendly project folder or a shareable `.pc` archive; KiCad 6 to 10 schematic import, and desktop and CLI KiCad project import | [Projects](docs/capabilities/projects.md) |
@@ -104,8 +105,10 @@ in the browser.
 
 - Full ERC and DRC coverage, the remaining copper-zone output, advanced routing, and
   assembled 3D models and STEP export remain in development.
-- Arbitrary pad shapes, slot contours in the Outline Gerber, assembly variants and
-  assembly drawings are not yet supported.
+- The Outline Gerber carries the board outline only, not slot contours.
+- Specctra DSN export skips pads with curved edges outside the basic shapes, openings or several
+  copper regions.
+- Schematic PDF output is an engine API only, with no export action in the editor or over MCP yet.
 - The current checks and exporters do not establish manufacturing readiness.
 
 The [capability inventory](docs/capabilities.md) separates available features from
@@ -117,18 +120,29 @@ the longer-term direction, including familiar KiCad controls and links with Soli
 
 ### Place a part and wire it
 
-A resistor is placed on the dual LED schematic, then the Wire tool joins it to the COL_B net and the ground rail.
+A 10k resistor is chosen in the Parts Catalog and placed on the dual LED schematic, then the Wire tool joins it to the COL_B net and the ground rail.
 
 <p align="center">
-  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/schematic-place-and-wire-still.webp" /><img src="docs/media/readme/schematic-place-and-wire.webp" width="100%" alt="Placing a resistor R5 on the dual LED schematic and drawing two wires with the Wire tool." /></picture>
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/schematic-place-and-wire-still.webp" /><img src="docs/media/readme/schematic-place-and-wire.webp" width="100%" alt="Choosing a resistor in the Parts Catalog, placing it as R5 on the dual LED schematic and drawing two wires with the Wire tool." /></picture>
 </p>
 
 ### Route a track
 
-On the dual LED board, the Track tool routes the open COL_B connection from J2 to Q2 and the unrouted count drops to zero.
+On the dual LED board, the Track tool routes the open COL_B connection on the bottom layer from J2 to the via beside Q2, and Unrouted drops from 1 to 0.
 
 <p align="center">
-  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/pcb-route-track-still.webp" /><img src="docs/media/readme/pcb-route-track.webp" width="100%" alt="Routing a track with the Track tool from connector J2 to transistor Q2 on the dual LED board." /></picture>
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/pcb-route-track-still.webp" /><img src="docs/media/readme/pcb-route-track.webp" width="100%" alt="Routing a bottom-layer track with the Track tool from connector J2 to the via beside transistor Q2 on the dual LED board." /></picture>
+</p>
+
+### Simulate a multivibrator
+
+This demo uses a separate two-transistor multivibrator built with modeled transistors and a
+simulation voltage source. During transient playback at 1×, current markers flow along the
+branches, the probe readouts update, and the cursor sweeps the collector waveform as Q1 and Q2
+take turns.
+
+<p align="center">
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/simulation-transient-still.webp" /><img src="docs/media/readme/simulation-transient.webp" width="100%" alt="The Simulation workspace playing back a 6 ms transient result of an astable multivibrator beside its settings panel: current markers flow along the wires, fastest through the conducting collector branch, two collector voltage readouts change, and a cursor sweeps the square-wave collector voltage in the Waveforms pane." /></picture>
 </p>
 
 ### An agent edits through MCP
@@ -152,10 +166,12 @@ uses, so a person and an agent edit one project model.
 | `crates/app` | Desktop and browser composition, canvas tools |
 | `crates/chrome` | Shared presentation primitives |
 | `crates/mcp` | Tool discovery and dispatch over the engine: a restricted live adapter and a separate headless session |
+| `crates/simulation` | Schematic circuit simulation and result mapping |
 | `crates/craft-control` | Bounded framing and authenticated local transport |
 | `crates/craft-agents` | Coding agents and model endpoints for the Assistant chat |
 | `crates/storage` | Native folder and archive I/O and publication |
 | `crates/geometry` · `crates/units` | Regions, solids and STEP behind a kernel-neutral API; units |
+| `crates/text` | Document text formatting and variable-token recognition |
 | `crates/board-solid` | Read-only board substrate geometry and the STEP assembly writer |
 | `crates/kicad` · `crates/altium-ascii` | KiCad schematic reader; read-only Altium ASCII schematic reader |
 | `crates/appimage` | Packs and launches the Linux AppImage |
@@ -165,12 +181,9 @@ The [code map in CONTRIBUTING.md](CONTRIBUTING.md#build-and-find-your-way-around
 
 ## Get started
 
-**Download a build:** the scheduled PCBcraft Nightly workflow builds desktop packages from `main`
-and updates the rolling [Nightly prerelease](https://github.com/tangency-labs/pcbcraft/releases/tag/nightly)
-after package checks pass ([release notes](docs/releasing.md)).
-
-**Build from source** with **Rust 1.95 or later**. From the repository root, build the desktop app
-and its companion CLI, then launch the editor:
+For a release or Nightly build, see [Download](#download). To **build from source**, use
+**Rust 1.95 or later**. From the repository root, build the desktop app and its companion CLI,
+then launch the editor:
 
 ```sh
 cargo build --locked -p pcbcraft -p pcbcraft-cli
