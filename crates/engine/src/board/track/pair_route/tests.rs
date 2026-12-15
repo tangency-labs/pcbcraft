@@ -123,6 +123,13 @@ fn route(s: &mut Session, mut params: Value) -> Result<Value, String> {
     s.execute(ROUTE_PAIR, &params).map_err(|error| error.to_string())
 }
 
+/// Where a track meets the pad at `address` on the top copper layer.
+fn pad_center(s: &Session, address: &Value) -> Point {
+    let layer = copper_layers(s)[0];
+    let footprint = view(s).footprints().find(|footprint| footprint.id == address["footprint"]).unwrap();
+    footprint.pads.into_iter().find(|pad| pad.number == address["pad"]).and_then(|pad| pad.contact_on(layer)).unwrap()
+}
+
 /// A member's track vertices from the report.
 fn points(report: &Value, member: &str) -> Vec<Point> {
     serde_json::from_value(report["route_pair"][member]["points"].clone()).unwrap()
@@ -221,6 +228,33 @@ fn refuses_a_gap_below_the_clearance_between_the_nets() {
     let error = route(&mut f.s, params).unwrap_err();
     assert!(error.contains("gap_nm 150000 is below the 200000 nm clearance"), "{error}");
     assert_eq!(f.s.revision(), revision);
+}
+
+/// Start pads closer together than the tracks' clearance allows beside them: the tracks leave the pads
+/// straight and converge next to the coupled run, which starts a little beyond them, instead of
+/// passing the partner's pad on a diagonal. The board then passes DRC.
+#[test]
+fn tracks_leave_close_pads_straight_and_converge_farther_out() {
+    let mut f = fixture();
+    let negative = view(&f.s).footprints().find(|footprint| footprint.position == p(5 * MM, 7 * MM)).unwrap().id;
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":negative,"x_nm":5 * MM,"y_nm":5_762_000,"rotation":0}));
+    let pads: Vec<Point> = f.start.iter().map(|address| pad_center(&f.s, address)).collect();
+    let (x, y) = (pads[0].x_nm, (pads[0].y_nm + pads[1].y_nm) / 2);
+    let mut req = request(&f, &[p(x + 600_000, y), p(x + 8 * MM, y)]);
+    req["width_nm"] = json!(250_000);
+    // The pads themselves now lie closer than the clearance, which the tracks add nothing to.
+    let clearance = |f: &Fixture| {
+        let report = view(&f.s).check_design(crate::board::drc::Rules::default());
+        let found = report.violations.iter().filter(|violation| violation.kind == crate::board::drc::Kind::Clearance);
+        found.map(|violation| violation.message.clone()).collect::<Vec<_>>()
+    };
+    let before = clearance(&f);
+    let reply = route(&mut f.s, req).unwrap();
+    for (member, pad) in ["positive", "negative"].into_iter().zip(&pads) {
+        let track = points(&reply, member);
+        assert_eq!((track[0], track[1].y_nm), (*pad, pad.y_nm), "{member} leaves its pad straight: {track:?}");
+    }
+    assert_eq!(clearance(&f), before);
 }
 
 /// Foreign copper on the way is refused and named, with the board unchanged.

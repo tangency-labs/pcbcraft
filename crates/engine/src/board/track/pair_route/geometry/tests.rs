@@ -98,6 +98,9 @@ fn fans_join_their_track_with_the_smallest_turn() {
     assert_eq!(fan(p(0, 0), p(500, 500), east), Some(vec![p(0, 0), p(500, 500)]));
     assert_eq!(fan(p(7, 7), p(7, 7), east), Some(vec![p(7, 7)]));
     assert_eq!(fan(p(2_000_000, 0), p(0, 0), east), None);
+    // The other order follows, for a fan that the first would take too close to other copper.
+    assert_eq!(fans(p(0, 0), p(1_475_000, 800_000), east)[1], vec![p(0, 0), p(675_000, 0), p(1_475_000, 800_000)]);
+    assert_eq!(fans(p(0, 0), p(500, 500), east).len(), 1);
 }
 
 /// `along` stays on the 45° grid and never moves less than asked: an axis step is exact, a
