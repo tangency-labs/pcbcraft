@@ -180,9 +180,17 @@ pub(crate) fn legible(color: Color32, background: Color32, ratio: f64) -> Color3
 /// the recipe needs.
 fn derive(id: &str, text: &str) -> Option<CanvasScheme> {
     let theme: Value = serde_json::from_str(text).ok()?;
+    derive_from(id, &theme, false)
+}
+
+/// The canvas scheme for theme `id` from its parsed file `theme`, with the [`GENERIC`] recipe or
+/// SolidCraft 95's. With `lenient`, a colour the theme lacks is its `text_dim`, else its `text`,
+/// except the canvas background; otherwise a missing colour gives `None`.
+fn derive_from(id: &str, theme: &Value, lenient: bool) -> Option<CanvasScheme> {
     let recipe = if id == "solidcraft-95" { &SOLIDCRAFT_95 } else { &GENERIC };
-    let get = |key: &str| pick(&theme, key);
-    let background = get(recipe.background)?;
+    let get = |key: &str| pick(theme, key).or_else(|| lenient.then(|| pick(theme, "text_dim").or_else(|| pick(theme, "text"))).flatten());
+    // The canvas itself never falls back to another colour.
+    let background = pick(theme, recipe.background)?;
     let mark = |key: &str, ratio: f64| -> Option<Color32> {
         let color = get(key)?;
         Some(if recipe.adjust { legible(color, background, ratio) } else { color })
@@ -250,6 +258,39 @@ fn one_bit(mut scheme: CanvasScheme) -> CanvasScheme {
     scheme.route_preview = grey(0.3);
     scheme.collision = grey(0.15);
     scheme
+}
+
+std::thread_local! {
+    /// Schemes derived for imported themes, with the theme they came from, so a canvas drawn every
+    /// frame derives each one once.
+    static IMPORTED: std::cell::RefCell<Vec<(Value, CanvasScheme)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// At most this many imported theme schemes are kept; the oldest goes first.
+const IMPORTED_KEPT: usize = 16;
+
+/// The canvas scheme matching an imported interface theme, derived with the [`GENERIC`] recipe
+/// as the built-in themes' schemes are, its ID and name the theme's. A colour the recipe needs and
+/// the theme lacks is taken from its dimmed text. `None` when the theme has no 3D viewport colour
+/// to use as the canvas.
+pub fn imported(theme: &crate::theme::ThemeFile) -> Option<CanvasScheme> {
+    let value = serde_json::json!({
+        "name": theme.name,
+        "base": if theme.base.is_dark() { "dark" } else { "light" },
+        "colors": theme.colors,
+        "icon_palette": theme.icon_palette,
+    });
+    IMPORTED.with_borrow_mut(|kept| {
+        if let Some((_, scheme)) = kept.iter().find(|(from, _)| *from == value) {
+            return Some(scheme.clone());
+        }
+        let scheme = derive_from(&theme.id, &value, true)?;
+        if kept.len() >= IMPORTED_KEPT {
+            kept.remove(0);
+        }
+        kept.push((value, scheme.clone()));
+        Some(scheme)
+    })
 }
 
 /// The theme-matched schemes in [`THEMES`] that the pinned toolkit ships, sorted by name. A theme

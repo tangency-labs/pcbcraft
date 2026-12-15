@@ -546,14 +546,21 @@ impl Preferences {
     /// The scheme the canvases draw with for an interface that is `dark`: the chosen one, or the
     /// built-in one that follows the interface: the scheme matching the interface theme in use,
     /// else Classic for a dark interface and Light for a light one.
-    pub fn resolved_canvas_scheme(&self, dark: bool) -> &CanvasScheme {
-        self.active_canvas_scheme().unwrap_or_else(|| self.followed_canvas_scheme(dark))
+    pub fn resolved_canvas_scheme(&self, dark: bool) -> std::borrow::Cow<'_, CanvasScheme> {
+        self.active_canvas_scheme().map_or_else(|| self.followed_canvas_scheme(dark), std::borrow::Cow::Borrowed)
     }
 
     /// The scheme "Follow interface theme" gives for an interface that is `dark`: the one
-    /// matching the interface theme in use, else Classic for dark and Light for light.
-    pub fn followed_canvas_scheme(&self, dark: bool) -> &'static CanvasScheme {
-        canvas_scheme::follow_theme(self.active_theme_file().map(|file| file.id.as_str()), dark)
+    /// matching the interface theme in use, derived from it for an imported theme (see
+    /// [`pcbcraft_chrome::canvas_scheme_themes::imported`]), else Classic for dark and Light for
+    /// light.
+    pub fn followed_canvas_scheme(&self, dark: bool) -> std::borrow::Cow<'static, CanvasScheme> {
+        let file = self.active_theme_file();
+        let imported = file.filter(|file| self.custom_themes.iter().any(|custom| custom.id == file.id));
+        match imported.and_then(pcbcraft_chrome::canvas_scheme_themes::imported) {
+            Some(scheme) => std::borrow::Cow::Owned(scheme),
+            None => std::borrow::Cow::Borrowed(canvas_scheme::follow_theme(file.map(|file| file.id.as_str()), dark)),
+        }
     }
 
     /// Whether the scheme in use is one the person saved or imported, whose colours can change.
@@ -1388,7 +1395,7 @@ fn canvas_scheme_row(ui: &mut Ui, data: &mut PageData<'_>) {
     let preferences = &mut *data.preferences;
     let keywords = ["pcb colors", "pcb colours", "scheme", "color", "colour", "canvas", "layer", "copper", "palette", "import", "board"];
     let picked = settings::wide_row(ui, "Color scheme", &keywords, |ui| {
-        let choices = canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, preferences.followed_canvas_scheme(dark));
+        let choices = canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, &preferences.followed_canvas_scheme(dark));
         canvas_scheme_picker::show(ui, &choices, preferences.canvas_scheme_id())
     });
     let result = match picked.flatten() {
@@ -1445,7 +1452,7 @@ fn canvas_scheme_colors(ui: &mut Ui, data: &mut PageData<'_>) {
         settings::hint(ui, "Save keeps a copy of the scheme in use under a new name, whose colors can then be changed. Export writes it to a file.");
         return;
     }
-    let scheme = preferences.resolved_canvas_scheme(dark).clone();
+    let scheme = preferences.resolved_canvas_scheme(dark).into_owned();
     let mut changes = Vec::new();
     let mut edit = |ui: &mut Ui, key: String, label: &str, color: egui::Color32| {
         settings::row_with_keywords(ui, label, &["pcb colors", "scheme", "color", "colour", "layer"], |ui| {
@@ -2159,7 +2166,7 @@ mod tests {
         assert_ne!(nord.panel, plain.panel, "the chrome follows the theme");
         assert_ne!(nord.canvas, plain.canvas, "the schematic canvas follows the theme");
         // As the frame does: Follow takes the scheme matching the theme.
-        pcbcraft_chrome::canvas_scheme::apply(Some(preferences.resolved_canvas_scheme(true)));
+        pcbcraft_chrome::canvas_scheme::apply(Some(&preferences.resolved_canvas_scheme(true)));
         assert_eq!(pcbcraft_chrome::canvas_scheme::active().id, "nord", "Nord gets its own board canvas");
         preferences.import_theme(BENCH).unwrap();
         cancel(&window.kept, &mut preferences);
@@ -2385,7 +2392,14 @@ mod tests {
         preferences.select_canvas_scheme(canvas_scheme::FOLLOW).unwrap();
         // Every built-in theme has a scheme; an imported one falls back to its base's.
         preferences.import_theme(BENCH).unwrap();
-        assert_eq!(preferences.resolved_canvas_scheme(false), canvas_scheme::light());
+        assert_eq!(*preferences.resolved_canvas_scheme(false), *canvas_scheme::light());
+        // An imported theme with a 3D viewport gets a canvas derived from it, as a built-in one
+        // does; a colour it lacks comes from its dimmed text.
+        const MOSS: &str = r##"{"format":"solidcraft-theme/1","name":"Moss","base":"dark","colors":{"viewport_bottom":"#1f211a","text":"#e8e6d8","text_dim":"#a0a090","accent":"#d0a040"}}"##;
+        preferences.import_theme(MOSS).unwrap();
+        let scheme = preferences.resolved_canvas_scheme(true);
+        assert_eq!((scheme.name.as_str(), scheme.dark, scheme.background), ("Moss", true, egui::Color32::from_rgb(0x1f, 0x21, 0x1a)));
+        assert_ne!(scheme.copper_front, scheme.background);
     }
 
     /// A file kept after its Preferences window closed is not used, and one that would replace
