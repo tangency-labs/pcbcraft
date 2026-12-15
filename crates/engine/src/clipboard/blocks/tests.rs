@@ -461,6 +461,11 @@ fn flat_block_rejects_invalid_item_and_stale_revision() {
         ("revision", json!(0), "invalid reusable block document"),
         ("id", json!(Uuid::nil()), "invalid block identity"),
         ("root_sheet", json!(Uuid::nil()), "invalid block identity"),
+        ("source_pages", json!({"total":65,"numbers":[2]}), "invalid reusable block source pages"),
+        ("source_pages", json!({"total":1,"numbers":[2]}), "invalid reusable block source pages"),
+        ("source_pages", json!({"total":2,"numbers":[0]}), "invalid reusable block source pages"),
+        ("source_pages", json!({"total":2,"numbers":[1,2]}), "invalid reusable block source pages"),
+        ("source_pages", json!({"total":2,"numbers":[2],"extra":1}), "invalid reusable block document"),
         ("name", json!("  One part  "), "block name is not canonical"),
         ("kind", json!("reusable_block"), "invalid reusable block document"),
         ("cut_sheets", json!(true), "invalid reusable block document"),
@@ -479,8 +484,20 @@ fn flat_block_rejects_invalid_item_and_stale_revision() {
     }
 
     // Raw positional array form and duplicate document keys must be rejected by strict decoding.
-    let positional =
-        json!([item["format"], item["id"], item["revision"], item["name"], item["root_sheet"], item["anchor"], item["documents"]]).to_string();
+    let positional = json!([
+        item["format"],
+        item["id"],
+        item["revision"],
+        item["name"],
+        item["root_sheet"],
+        item["anchor"],
+        item["source_pages"],
+        item["documents"]
+    ])
+    .to_string();
+    assert_eq!(item["source_pages"], json!({"total":2,"numbers":[2]}));
+    let duplicate_pages = text.replacen("\"source_pages\":", "\"source_pages\":{\"total\":2,\"numbers\":[2]},\"source_pages\":", 1);
+    item.as_object_mut().unwrap().remove("source_pages");
     assert!(text.contains("\"project.json\":"));
     let duplicate_docs = text.replacen("\"documents\":{", "\"documents\":{\"project.json\":\"{}\",", 1);
     assert_ne!(duplicate_docs, text);
@@ -488,6 +505,8 @@ fn flat_block_rejects_invalid_item_and_stale_revision() {
     unwrapped["root_sheet"] = json!(sheet.id());
     for (raw, message) in [
         (positional, "invalid reusable block document"),
+        (item.to_string(), "invalid reusable block document"),
+        (duplicate_pages, "invalid reusable block document"),
         (duplicate_docs, "invalid reusable block document"),
         (unwrapped.to_string(), "containing sheet symbol"),
     ] {
@@ -1180,6 +1199,151 @@ fn addressed_root_keeps_real_page_pairs() {
     }
     target.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&before, &target.snapshot().unwrap());
+}
+
+/// Select only the first marker and its terminal. The unrelated IO port
+/// optionally forces a container without changing the source net.
+fn capture_one_marker(source: &mut Session, sheet: SheetTarget, exposed: bool) -> String {
+    let view = source.project().unwrap().for_sheet(sheet).unwrap();
+    let mut args = json!({
+        "name":"One marker", "sheet":sheet.id(), "expected_revision":source.revision(),
+        "items":{"symbols":[view.symbols()[0].id()],"wires":[view.wires()[0].id()],"net_labels":[view.net_labels()[0].object_id()]}
+    });
+    if exposed {
+        args["objects"] = json!([format!("label-{}", view.labels[0].id)]);
+    }
+    source.execute(CAPTURE, &args).unwrap()["block"].as_str().unwrap().to_owned()
+}
+
+/// An intended direct join must survive preview and commit even when the
+/// portable selection itself has a different page number or count.
+fn check_direct_join(target: &mut Session, sheet: SheetTarget, text: &str, alias: &str) {
+    let before = target.snapshot().unwrap();
+    let revision = target.revision();
+    let history = (target.undo.len(), target.redo.len());
+    let mut params = json!({"sheet":sheet.id(),"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":true});
+    let preview = target.execute(INSERT, &params).unwrap();
+    assert_eq!(preview["block_preview"]["counts"]["sheets"], 0);
+    assert_eq!(preview["block_preview"]["labels"][0]["name"], alias);
+    assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+    assert_eq!(target.revision(), revision);
+    assert_eq!((target.undo.len(), target.redo.len()), history);
+    params["dry_run"] = json!(false);
+    target.execute(INSERT, &params).unwrap();
+    let view = target.project().unwrap().for_sheet(sheet).unwrap();
+    assert_eq!(view.net_labels().last().unwrap().name, alias);
+    let graph = view.electrical_connectivity();
+    let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+    assert_eq!(net(0), net(view.symbols().len() - 1));
+    target.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &target.snapshot().unwrap());
+}
+
+/// Same project, same insertion sheet. Adding a wrapper must not redirect
+/// the copied P1 pin to an unrelated host P2 pin, even on another root.
+#[test]
+fn host_binding_precedes_whole_sheet_and_exposed_capture() {
+    for exposed in [false, true] {
+        for alias in ["P${#}", "${TITLE}"] {
+            let mut session = bus_context("");
+            let sheet = session.project().unwrap().sheet_target();
+            apply(&mut session, crate::parameters::SET, json!({"scope":"sheet","sheet":sheet.id(),"name":"Title","value":"P${#}"}));
+            wired_marker(&mut session, sheet, 0, alias, "global");
+            let host = if exposed {
+                apply(&mut session, hierarchy::ADD_LABEL, json!({"sheet":sheet.id(),"name":"IO","direction":"input","x_nm":0,"y_nm":16*GRID_NM}));
+                sheet
+            } else {
+                apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Other"}));
+                session.project().unwrap().sheets().find(|s| s.name == "Other").unwrap().target
+            };
+            wired_marker(&mut session, host, 24 * GRID_NM, "P1", "global");
+            wired_marker(&mut session, host, 48 * GRID_NM, "P2", "global");
+            let before = session.snapshot().unwrap();
+            let graph = before.electrical_connectivity();
+            let net = |s, i: usize| graph.net_index_for(before.for_sheet(s).unwrap().symbols()[i].terminals()[1]).unwrap();
+            assert_eq!(net(sheet, 0), net(host, usize::from(exposed)));
+            assert_ne!(net(sheet, 0), net(host, usize::from(exposed) + 1));
+            let text = if exposed { capture_one_marker(&mut session, sheet, true) } else { saved_block(&mut session, sheet) };
+            let envelope: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(envelope["source_pages"], json!({"total":before.sheets.len(),"numbers":[0,1]}));
+            assert_name_refusal_on(&mut session, sheet, &text, 0, "would join an existing net");
+            let flat = capture_one_marker(&mut session, sheet, false);
+            check_direct_join(&mut session, sheet, &flat, alias);
+        }
+    }
+}
+
+/// A page-two selection has only one page in the file but its original
+/// electrical name is P2. Repeating the flat copy is an intended join.
+#[test]
+fn direct_reinsertion_matches_the_actual_source_page_and_total() {
+    for alias in ["P${#}", "P${##}", "${TITLE}"] {
+        let mut session = bus_context("");
+        let root = session.project().unwrap().sheet_target();
+        apply(&mut session, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Panel","x_nm":0,"y_nm":0}));
+        let panel = session.project().unwrap().sheets().find(|s| s.name == "Panel").unwrap().target;
+        apply(&mut session, crate::parameters::SET, json!({"scope":"sheet","sheet":panel.id(),"name":"Title","value":"P${#}"}));
+        wired_marker(&mut session, panel, 0, alias, "global");
+        let text = capture_one_marker(&mut session, panel, false);
+        let envelope: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(envelope["source_pages"], json!({"total":2,"numbers":[2]}));
+        check_direct_join(&mut session, panel, &text, alias);
+    }
+}
+
+/// The automatic child changes the count from one to two. A host global
+/// contacts the power terminal across sheets, but a host local alone cannot.
+#[test]
+fn power_alias_uses_the_original_count_and_actual_contact_scope() {
+    let mut source = bus_context("");
+    let root = source.project().unwrap().sheet_target();
+    let gnd = source.libraries.latest_symbol("power", "gnd").unwrap();
+    apply(
+        &mut source,
+        crate::PLACE_SYMBOL,
+        json!({
+            "sheet":root.id(),"library":"power","definition":"gnd","definition_revision":gnd.revision(),
+            "definition_digest":crate::library::sources::symbol_digest(&gnd).unwrap(),"value":"P${##}","x_nm":0,"y_nm":0
+        }),
+    );
+    let text = saved_block(&mut source, root);
+    for style in ["global", "local"] {
+        let mut target = bus_context("");
+        let sheet = target.project().unwrap().sheet_target();
+        wired_marker(&mut target, sheet, 0, "P2", style);
+        if style == "global" {
+            assert_name_refusal_on(&mut target, sheet, &text, 0, "would join an existing net");
+        } else {
+            let before = target.snapshot().unwrap();
+            let mut args = json!({"sheet":sheet.id(),"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true});
+            assert_eq!(target.execute(INSERT, &args).unwrap()["block_preview"]["counts"]["sheets"], 1);
+            assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            args["dry_run"] = json!(false);
+            target.execute(INSERT, &args).unwrap();
+            let after = target.snapshot().unwrap();
+            let graph = after.electrical_connectivity();
+            assert_ne!(
+                graph.net_index_for(after.symbols()[0].terminals()[1]).unwrap(),
+                graph.net_index_for(after.sheets[1].symbols[0].terminals()[0]).unwrap()
+            );
+            target.apply("edit.undo", &Value::Null).unwrap();
+            crate::assert_same_content(&before, &target.snapshot().unwrap());
+        }
+    }
+}
+
+/// An omitted reference cannot be recovered from the portable documents.
+#[test]
+fn capture_refuses_electrical_references_to_omitted_parts() {
+    let mut source = bus_context("");
+    let sheet = source.project().unwrap().sheet_target();
+    wired_marker(&mut source, sheet, 0, "${R1:REFERENCE}", "global");
+    let label = source.project().unwrap().net_labels()[0].object_id();
+    assert_capture_group_refusal(
+        &mut source,
+        json!({"name":"Missing part","sheet":sheet.id(),"items":{"symbols":[],"wires":[],"net_labels":[label]}}),
+    );
+    capture_one_marker(&mut source, sheet, false);
 }
 
 /// The first child may join Filter. A second child must not attach to an
@@ -2447,7 +2611,7 @@ fn selected_sheet_symbol_keeps_root_parameter_bindings() {
             args["name"] = json!("Root parameters");
             let block = source.execute(CAPTURE, &args).unwrap();
             let text = block["block"].as_str().unwrap();
-            let (_, _, _, fragment) = BlockDocument::decode(text).unwrap();
+            let (_, _, _, CapturedBlock { fragment, .. }) = BlockDocument::decode(text).unwrap();
             let saved = fragment.project.sheets.iter().find(|s| s.sheet_id == root.id()).unwrap();
             assert_eq!(saved.parameters, view.sheets[view.sheet_index].parameters);
             let mut target = bus_context("");
@@ -2798,7 +2962,7 @@ fn capture_strips_and_decode_rejects_footprint_body_model_source_paths() {
     let sheet = part_source.project().unwrap().sheet_target();
     let text = saved_block(&mut part_source, sheet);
     assert!(!text.contains("source_path") && !text.contains("/home/alice"));
-    let (_, _, _, fragment) = BlockDocument::decode(&text).unwrap();
+    let (_, _, _, CapturedBlock { fragment, .. }) = BlockDocument::decode(&text).unwrap();
     let part = fragment.project.components[&comp_id].part.as_ref().unwrap();
     assert!(part.resolved.footprints["0603"].imported_body_models.is_empty());
     let original = part_source.project().unwrap().components[&comp_id].part.as_ref().unwrap();

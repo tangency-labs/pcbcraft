@@ -31,7 +31,15 @@ struct BlockDocument {
     name: String,
     root_sheet: Uuid,
     anchor: Point,
+    source_pages: SourcePages,
     documents: BTreeMap<String, String>,
+}
+
+/// Keep the original page bindings attached to a standalone fragment, not to
+/// the general clipboard or to sheets in the destination project.
+struct CapturedBlock {
+    fragment: Fragment,
+    source_pages: SourcePages,
 }
 
 /// Reject duplicate document paths rather than silently taking the last entry.
@@ -75,12 +83,12 @@ impl<'de> Deserialize<'de> for BlockDocument {
                 f.write_str("a .pcblock JSON object")
             }
 
-            /// Read the `.pcblock` envelope JSON object, accepting exactly the seven fields
-            /// `"format"`, `"id"`, `"revision"`, `"name"`, `"root_sheet"`, `"anchor"`, and
+            /// Read the `.pcblock` envelope JSON object, accepting exactly the eight fields
+            /// `"format"`, `"id"`, `"revision"`, `"name"`, `"root_sheet"`, `"anchor"`, `"source_pages"`, and
             /// `"documents"` (each once, with `"documents"` checked for duplicate paths).
             /// Returns a deserialization error if any key or value fails to deserialize, if a
             /// field is unknown or duplicated (`"unknown or duplicate reusable block field"`), or
-            /// if any of the seven required fields is absent.
+            /// if any of the eight required fields is absent.
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 use serde::de::Error as _;
                 let mut format = None;
@@ -89,6 +97,7 @@ impl<'de> Deserialize<'de> for BlockDocument {
                 let mut name = None;
                 let mut root_sheet = None;
                 let mut anchor = None;
+                let mut source_pages = None;
                 let mut documents = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -98,6 +107,7 @@ impl<'de> Deserialize<'de> for BlockDocument {
                         "name" if name.is_none() => name = Some(map.next_value()?),
                         "root_sheet" if root_sheet.is_none() => root_sheet = Some(map.next_value()?),
                         "anchor" if anchor.is_none() => anchor = Some(map.next_value()?),
+                        "source_pages" if source_pages.is_none() => source_pages = Some(map.next_value()?),
                         "documents" if documents.is_none() => documents = Some(map.next_value::<UniqueDocuments>()?.0),
                         _ => return Err(A::Error::custom("unknown or duplicate reusable block field")),
                     }
@@ -109,6 +119,7 @@ impl<'de> Deserialize<'de> for BlockDocument {
                     name: name.ok_or_else(|| A::Error::missing_field("name"))?,
                     root_sheet: root_sheet.ok_or_else(|| A::Error::missing_field("root_sheet"))?,
                     anchor: anchor.ok_or_else(|| A::Error::missing_field("anchor"))?,
+                    source_pages: source_pages.ok_or_else(|| A::Error::missing_field("source_pages"))?,
                     documents: documents.ok_or_else(|| A::Error::missing_field("documents"))?,
                 })
             }
@@ -226,7 +237,7 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
 
 /// Capture the selected content or an entire closed sheet subtree without a board owner.
 /// Reject partial packages rather than duplicating a subset of their placed units.
-fn capture(project: &Project, params: &Value) -> Result<Fragment, CommandError> {
+fn capture(project: &Project, params: &Value) -> Result<CapturedBlock, CommandError> {
     let mut fragment = if let Some(items) = params.get("items") {
         let items = Selection::parse(items).ok_or_else(|| invalid("invalid block selection"))?;
         let objects = hierarchy_objects(params.get("objects")).ok_or_else(|| invalid("invalid block hierarchy selection"))?;
@@ -254,13 +265,14 @@ fn capture(project: &Project, params: &Value) -> Result<Fragment, CommandError> 
     if wrapped {
         wrap(&mut fragment)?;
     }
-    check_capture_groups(project, &fragment.project, wrapped)?;
-    Ok(fragment)
+    let source_pages = check_capture_groups(project, &fragment.project, wrapped)?;
+    Ok(CapturedBlock { fragment, source_pages })
 }
 
 impl BlockDocument {
     /// Encode the block as bounded UTF-8 `.pcblock` JSON, with no source path or board state.
-    fn encode(name: String, mut fragment: Fragment) -> Result<String, CommandError> {
+    fn encode(name: String, block: CapturedBlock) -> Result<String, CommandError> {
+        let CapturedBlock { mut fragment, source_pages } = block;
         let id = crate::fresh_id()?;
         let project = Arc::make_mut(&mut fragment.project);
         project.id = id;
@@ -281,6 +293,7 @@ impl BlockDocument {
             name,
             root_sheet: fragment.project.sheet_target().id(),
             anchor: fragment.anchor,
+            source_pages,
             documents,
         };
         let text = serde_json::to_string(&block).map_err(invalid)?;
@@ -291,7 +304,7 @@ impl BlockDocument {
     }
 
     /// Validate the `.pcblock` envelope and embedded native documents before any placement or ID allocation.
-    fn decode(text: &str) -> Result<(Uuid, NonZeroU32, String, Fragment), CommandError> {
+    fn decode(text: &str) -> Result<(Uuid, NonZeroU32, String, CapturedBlock), CommandError> {
         if text.len() > super::MAX_BYTES {
             return Err(invalid("block exceeds the 8 MiB limit"));
         }
@@ -331,7 +344,8 @@ impl BlockDocument {
         }
         let fragment = Fragment { project: Arc::new(root), anchor: block.anchor, cut_sheets: false };
         fragment.validate_scope(fragment.has_hierarchy())?;
-        Ok((block.id, block.revision, block.name, fragment))
+        block.source_pages.validate(&fragment.project)?;
+        Ok((block.id, block.revision, block.name, CapturedBlock { fragment, source_pages: block.source_pages }))
     }
 }
 
@@ -737,27 +751,66 @@ fn retain_selection_context(source: &Project, selected: &mut Project) {
     root.parameters = source.sheets[source.sheet_index].parameters.clone();
 }
 
-/// Check only retained markers, but resolve them first on their actual source
-/// pages. Omitting siblings or adding an empty container can renumber any page
-/// or change the total. An insertion cannot reconstruct these discarded inputs.
-fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> Result<(), CommandError> {
+/// Original Browser pages in the block's Browser order. Removing unselected
+/// sheets preserves relative order. Zero denotes only the empty container,
+/// never a substitute for a missing source page.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SourcePages {
+    total: usize,
+    numbers: Vec<u8>,
+}
+
+impl SourcePages {
+    /// Check the complete mapping before placement. A synthetic root has no
+    /// electrical markers and exactly one child with a real source page.
+    fn validate(&self, root: &Project) -> Result<(), CommandError> {
+        if !(1..=crate::sheets::MAX_SHEETS).contains(&self.total)
+            || self.numbers.len() != root.sheets.len()
+            || self.numbers.windows(2).any(|w| w[0] >= w[1])
+            || self.numbers.last().is_none_or(|&n| n == 0 || usize::from(n) > self.total)
+            || self.numbers[0] == 0
+                && (root.sheet_symbols().len() != 1
+                    || !root.symbols().is_empty()
+                    || !root.net_labels().is_empty()
+                    || !root.hierarchical_labels().is_empty())
+        {
+            return Err(invalid("invalid reusable block source pages"));
+        }
+        Ok(())
+    }
+}
+
+/// Compare retained groups before and after capture. Remember the actual
+/// source pages: the group check alone permits a lone P1 to become P2, and
+/// the block cannot say whether those names will contact the eventual host.
+fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> Result<SourcePages, CommandError> {
     let missing = || invalid("missing captured block sheet or marker");
     let original = source.page_order();
     let order = envelope.page_order();
+    let mut pages = SourcePages { total: original.len(), numbers: Vec::with_capacity(order.len()) };
     let mut globals = CopiedGroups::default();
     for (index, &target) in order.iter().enumerate() {
         if wrapped && target == envelope.sheet_target() {
-            continue; // Only the synthetic container has no source sheet.
+            pages.numbers.push(0);
+            continue;
         }
         let before = source.for_sheet(target).ok_or_else(missing)?;
         let number = original.iter().position(|&t| t == target).ok_or_else(missing)? + 1;
+        pages.numbers.push(u8::try_from(number).map_err(|_| missing())?);
         let mut copy = envelope.for_sheet(target).ok_or_else(missing)?;
         // Project variables are caller-supplied. Sheet values must come from
         // the actual envelope, not a temporary repair of discarded metadata.
         copy.parameters = source.parameters.clone();
         let mut local = CopiedGroups::default();
         let mut marker = |name: &str, global: bool| -> Result<(), CommandError> {
-            let old = before.resolved_net_name_on_page(name, Some((number, original.len())));
+            let page = Some((number, original.len()));
+            let old = before.resolved_net_name_on_page(name, page);
+            // Numeric context cannot recover a reference to an omitted part.
+            // Never embed its value or mistake the resulting literal for an origin.
+            if old != copy.resolved_net_name_on_page(name, page) {
+                return Err(invalid("capture would lose a copied electrical group binding; include referenced parts or use literal net names"));
+            }
             let new = copy.resolved_net_name_on_page(name, Some((index + 1, order.len())));
             local.record(&old, &new)?;
             if global {
@@ -783,7 +836,7 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
             }
         }
     }
-    Ok(())
+    Ok(pages)
 }
 
 /// A global or power marker can reach existing globals on any sheet, but local
@@ -819,7 +872,7 @@ impl HostContacts {
 /// an already renamed child. Only project variables are supplied by the caller;
 /// the envelope name is not a project name. An empty sheet parameter map means
 /// the captured sheet used its defaults, not the destination's overrides.
-fn check_copied_groups(source: &Project, destination: &Project, next: &Project) -> Result<(), CommandError> {
+fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination: &Project, next: &Project) -> Result<(), CommandError> {
     let mut template = source.clone();
     template.name.clone_from(&destination.name);
     template.parameters = destination.parameters.clone();
@@ -833,7 +886,7 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
     // in storage order. wrap preserves this order even for a non-first root.
     let root = source.sheet_index;
     let sources = std::iter::once(root).chain((0..source.sheets.len()).filter(|&i| i != root));
-    let original_order = source.page_order();
+    let envelope_order = source.page_order();
     let order = next.page_order();
     let page = |target| order.iter().position(|&t| t == target).map(|i| i + 1).ok_or_else(mismatch);
     let mut globals = CopiedGroups::default();
@@ -850,22 +903,25 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
         if labels.len() != before.net_labels().len() {
             return Err(mismatch());
         }
-        // Keep each number with its own total, including at the root. The
-        // addressed page is the intended flat context, not the saved context:
-        // page 1 of 1 may become 2 of 2, but it was never page 2 of 1.
+        // Look up by sheet identity, not storage or remapper position. Neither
+        // the addressed page nor the synthetic document is the original context.
+        let slot = envelope_order.iter().position(|&t| t == before.sheet_target()).ok_or_else(mismatch)?;
+        let original_number = usize::from(*source_pages.numbers.get(slot).ok_or_else(mismatch)?);
+        if original_number == 0 {
+            continue; // Validated empty container; its real child is checked separately.
+        }
+        let original = (original_number, source_pages.total);
         let number = page(after.sheet_target())?;
         let flat_number = if offset == 0 { page(destination.sheet_target())? } else { number - usize::from(wrapped) };
         let flat = (flat_number, order.len() - usize::from(wrapped));
-        let captured_number = original_order.iter().position(|&t| t == before.sheet_target()).ok_or_else(mismatch)? + 1;
-        let original = (captured_number, original_order.len());
         let mut local = CopiedGroups::default();
         let mut local_origins = CopiedGroups::default();
         let mut bound_root = None;
         let mut marker = |old: &str, new: &str, global: bool| -> Result<(), CommandError> {
-            let saved = before.resolved_net_name_on_page(old, Some(original));
+            let origin = before.resolved_net_name_on_page(old, Some(original));
             let intended = before.resolved_net_name_on_page(old, Some(flat));
             let placed = after.resolved_net_name_on_page(new, Some((number, order.len())));
-            local_origins.record(&saved, &placed)?;
+            local_origins.record(&origin, &placed)?;
             local.record(&intended, &placed)?;
             // Like build_net_topology, include the selection root in the same
             // global map as every child, even when the root lands on the host.
@@ -888,13 +944,13 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
                 }
                 // A whole group can move together, but a fresh child name or
                 // page must not bind it to a different existing net.
-                if saved != placed {
+                if origin != placed {
                     let existing = host.get_or_insert_with(|| HostContacts::collect(destination));
                     if existing.globals.contains(placed.as_ref()) || (on_parent && existing.parent.contains(placed.as_ref())) {
                         return Err(invalid("renaming a copied electrical group would join an existing net; use literal net names"));
                     }
                 }
-                global_origins.record(&saved, &placed)?;
+                global_origins.record(&origin, &placed)?;
                 globals.record(&intended, &placed)?;
             }
             Ok(())
@@ -948,7 +1004,8 @@ impl Session {
         let destination = self.open_project()?;
         let destination =
             destination.for_sheet(destination.resolve_sheet(params["sheet"].as_str())?).ok_or_else(|| invalid("missing destination sheet"))?;
-        let (id, version, name, mut fragment) = BlockDocument::decode(params["text"].as_str().ok_or_else(|| invalid("block text is required"))?)?;
+        let (id, version, name, block) = BlockDocument::decode(params["text"].as_str().ok_or_else(|| invalid("block text is required"))?)?;
+        let CapturedBlock { mut fragment, source_pages } = block;
         reuse_pinned_footprints(&mut fragment, &destination)?;
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
         let source = Arc::clone(&fragment.project);
@@ -960,7 +1017,7 @@ impl Session {
         if destination.electrical_names_change(&next) {
             return Err(invalid("inserting this block would change an existing electrical name; use a literal net name"));
         }
-        check_copied_groups(&source, &destination, &next)?;
+        check_copied_groups(&source, &source_pages, &destination, &next)?;
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;

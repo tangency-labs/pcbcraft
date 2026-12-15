@@ -14,6 +14,12 @@ bounded to 8 MiB) containing:
 - `name`: canonical display name
 - `root_sheet`: root sheet UUID inside the embedded native documents
 - `anchor`: integer-nanometre placement anchor (`x_nm`, `y_nm`)
+- `source_pages`: the original page count `total` (1–64) and `numbers`, one
+  original page number per embedded sheet in the block's Browser order.
+  Numbers increase strictly from 1 through `total`, allowing gaps for omitted
+  sheets. Only a synthetic container can have page 0. For example, a selection
+  from page 3 of 5 that exposes a port records `{"total":5,"numbers":[0,3]}`.
+  This field is required: a file without it cannot establish the original pages.
 - `documents`: native schematic-only project documents, including pinned symbol,
   part, footprint and package-assignment definitions needed offline
 
@@ -63,9 +69,10 @@ and package choice.
 - Adding a container or leaving out other sheets can change the page number
   `${#}` or page count `${##}`. Capture compares the retained markers on their
   original pages with the block's pages. If this would break a connection or
-  join separate groups, capture refuses the block. For example, a global
-  `P${#}` must not switch from `P1` to `P2` when the container becomes page 1.
-  Use literal names for connections that must stay fixed.
+  join separate groups, capture refuses the block. It also refuses a selection
+  if omitting a referenced component changes a retained electrical name even
+  on its original page. Include that component or use a literal net name.
+  Capture never saves the omitted component's value to restore the reference.
 - Capturing never mutates the source project, revision or undo history, and is
   available in `--read-only` headless sessions.
 
@@ -126,14 +133,19 @@ allocating IDs or modifying project state:
   within each copied descendant: a local `P${#}` must not join a separate
   global `P3` just because a later insertion puts the child on page 3.
   Project parameters still come from the destination. The selection root
-  uses the addressed page, but its connections are checked against its saved
-  page number and count together. For example, two locals `P${#}` and
+  uses the addressed page, but its connections are checked against its
+  **pre-capture** page number and count together. For example, two locals `P${#}` and
   `P${##}` can move together from page 1 of 1 to page 2 of 2. A local `P${#}`
   cannot leave a copied `P1` anchor to join `P2` instead.
 - An automatic rename must not connect a copied global or power terminal to
   an unrelated existing net. If a child `Filter` uses `${TITLE}` as a global,
   renaming it `Filter copy 1` is refused when that would join a host global
   of that name. A literal `Filter` still joins the intended host global.
+  The same rule covers page changes. A global `P${#}` captured from page 1
+  must not join an existing `P2` just because an exposed port or a whole-sheet
+  capture put it on page 2 of the file. Conversely, a direct selection from
+  page 2 can rejoin `P2` on that same page even though the file has only one
+  page. Local labels and ports on other sheets do not create global contacts.
 - Preview and insertion also refuse a block if it changes the resolved name
   of an existing local or global label, hierarchical port or power terminal
   on any sheet, including earlier copies. For example, adding `R3` can turn
