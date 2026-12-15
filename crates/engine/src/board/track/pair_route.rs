@@ -798,8 +798,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             .filter(|_| near)
             .and_then(|radius| geometry::rounded_escape(at, reach_nm, coupled_end, onward, radius, least_radius_nm))
             .filter(|(points, _)| stays_off(land.as_ref(), points, half_width_nm));
+        // The rounded copper is checked, not its sharp corners: an arc keeps farther from copper
+        // outside a corner than the corner does.
         if let Some((points, radius)) = rounded
-            && usable(&points)?
+            && usable(&geometry::rounded_path(&points, radius))?
         {
             let bends = points[1..points.len() - 1].iter().map(|corner| (*corner, radius)).collect();
             return Ok((points, bends));

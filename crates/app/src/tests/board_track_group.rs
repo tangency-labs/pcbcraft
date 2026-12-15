@@ -172,6 +172,27 @@ fn a_refused_vertex_keeps_the_route_so_far() {
     assert!(group(&h).fixed_centerline().0.len() > fixed.len(), "a valid click still extends the route");
 }
 
+/// Enter pressed while a clicked vertex still waits for its dry run finishes the route once the
+/// vertex is fixed, instead of being dropped with the wait.
+#[test]
+fn enter_while_a_click_waits_finishes_after_it() {
+    let mut h = armed();
+    pick_left(&mut h);
+    let revision = h.state().session.revision();
+    let pos = at(&h, p(0, -2_540_000));
+    // Stepped by hand: `run` would keep repainting until the dry run answered.
+    h.hover_at(pos);
+    h.run_steps(1);
+    h.drag_at(pos);
+    h.run_steps(1);
+    h.drop_at(pos);
+    h.run_steps(1);
+    assert!(group(&h).fixed_centerline().1, "the click still waits for its dry run");
+    h.key_press(Key::Enter);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+}
+
 /// An accepted pick clears only the group's own earlier refusal, never another status message.
 #[test]
 fn a_pick_keeps_a_message_that_the_group_did_not_show() {
@@ -182,6 +203,28 @@ fn a_pick_keeps_a_message_that_the_group_did_not_show() {
     click_board(&mut h, pad);
     assert_eq!(group(&h).progress(), (1, false));
     assert_eq!(h.state().message.as_deref(), Some("Save failed."), "another tool's message stays");
+}
+
+/// The group's own refusal stays its own when the tool is armed again: the next accepted pick
+/// still clears it.
+#[test]
+fn a_refusal_from_before_rearming_is_cleared_by_the_next_pick() {
+    let mut h = armed();
+    click_board(&mut h, p(0, -5_080_000));
+    let refusal = h.state().message.clone();
+    assert!(refusal.as_deref().is_some_and(|message| message.starts_with("Click the pads")), "{refusal:?}");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    if !group(&h).tool {
+        // The key toggled the tool off; arm it again.
+        h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+        h.run();
+    }
+    assert!(group(&h).tool);
+    assert_eq!(h.state().message, refusal, "arming again leaves the message to the next pick");
+    let pad = pad_center(&h, &footprint_at(&h, 0), "1");
+    click_board(&mut h, pad);
+    assert_eq!((group(&h).progress(), h.state().message.clone()), ((1, false), None));
 }
 
 /// The radius keys round the bends of every track, the sideways key keeps the direction of the route,

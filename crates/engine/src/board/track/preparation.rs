@@ -1316,6 +1316,8 @@ impl CopperEditJob {
         let (Some(radius_nm), Some(created), Some(sharp)) = (radius_nm, self.created.as_mut(), candidate.as_ref()) else { return Ok(candidate) };
         if !sharp.board.teardrops.is_empty() {
             if !round_corners::route::has_corner(sharp, &created.tracks) {
+                // Nothing to round: the reply still reports no arcs and no reduced corners.
+                created.corners = Some(round_corners::route::RouteCorners::default());
                 return Ok(candidate);
             }
             return Err(CommandError::Unavailable(teardrop::UNSUPPORTED.into()));

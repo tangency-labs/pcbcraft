@@ -202,10 +202,10 @@ impl BundleTool {
         self.edited = [false; 3];
     }
 
-    /// Drop the tool, its draft and preview. Size choices remain.
+    /// Drop the tool, its draft and preview. Size choices remain, and so does `notice`: the host
+    /// may still show that refusal, and the next accepted pick clears it only while it does.
     pub(super) fn cancel(&mut self) {
         self.tool = false;
-        self.notice = None;
         self.drop_draft();
     }
 
@@ -785,14 +785,14 @@ pub(super) fn interact(
     if action.is_none() && (menu_open || response.secondary_clicked()) {
         return out;
     }
-    // A click waiting for its dry run owns input: Backspace drops it, and a double-click while it
-    // waits finishes the route once it is fixed.
+    // A click waiting for its dry run owns input: Backspace drops it, and a double-click, Enter,
+    // End or the menu's Finish while it waits finishes the route once it is fixed.
     if let Some(pending) = &mut state.bundle.pending {
         if keys.backspace || action == Some(BundleAction::Back) {
             state.bundle.pending = None;
             state.preparation.cancel();
         } else {
-            pending.1 |= response.double_clicked();
+            pending.1 |= response.double_clicked() || keys.finish || action == Some(BundleAction::Finish);
             settle_click(state, view.target.board, &mut out);
             if state.bundle.pending.is_some() {
                 ui.ctx().request_repaint();
