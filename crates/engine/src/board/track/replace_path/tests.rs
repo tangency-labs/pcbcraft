@@ -313,6 +313,41 @@ fn a_probe_over_many_segments_resumes_across_steps() {
     assert!(check.contacts.is_empty(), "the diagonal never touches the run");
 }
 
+/// In a pair replacement each run keeps only the contacts its own old tracks touched: a spur on
+/// the first track is lost when only the second track's new path reaches it, naming the spur,
+/// and kept when the first track's own new path still touches it.
+#[test]
+fn each_run_of_a_pair_replacement_keeps_only_its_own_contacts() {
+    const MM: i64 = 1_000_000;
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    let at = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    route(&mut s, front, &[at(0, 0), at(6 * MM, 0)]).unwrap();
+    route(&mut s, front, &[at(0, 2 * MM), at(6 * MM, 2 * MM)]).unwrap();
+    // A spur whose end lies within the first track's copper, just off its centre line.
+    route(&mut s, front, &[at(3 * MM, -100_000), at(3 * MM, -MM)]).unwrap();
+    let id = |s: &Session, start: Point| view(s).tracks().iter().find(|t| t.start == start).unwrap().id;
+    let (first, second, spur) = (id(&s, at(0, 0)), id(&s, at(0, 2 * MM)), id(&s, at(3 * MM, -100_000)));
+    let project = s.snapshot().unwrap();
+    let board = view(&s);
+    let lands = lands_from_footprints(board.footprints());
+    // The second track's new path dips down onto the spur's end in both cases.
+    let dip = [at(0, 2 * MM), at(3 * MM, 2 * MM), at(3 * MM, 0), at(6 * MM, 2 * MM)];
+    let check = |first_path: &[Point]| -> Result<(), String> {
+        let mut tracks = project.board.tracks.clone();
+        let params = json!({"runs":[{"tracks":[first],"points":first_path},{"tracks":[second],"points":dip}]});
+        let mut check = super::replace(&project, &mut tracks, &params, &mut BTreeSet::new()).map_err(|error| error.to_string())?.contacts;
+        while !check.step(board, &lands, usize::MAX).map_err(|error| error.to_string())? {}
+        Ok(())
+    };
+    let around = [at(0, 0), at(MM, 0), at(MM, MM), at(5 * MM, MM), at(5 * MM, 0), at(6 * MM, 0)];
+    let error = check(&around).unwrap_err();
+    assert!(error.contains(&format!("track {spur}")), "{error}");
+    assert_eq!(check(&[at(0, 0), at(6 * MM, 0)]), Ok(()));
+}
+
 /// A bare two-layer board with one two-segment run on front copper, returning the run's IDs
 /// in path order and the front layer.
 fn bare_run() -> (Session, Vec<Uuid>, Uuid) {

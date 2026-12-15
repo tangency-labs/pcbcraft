@@ -95,14 +95,14 @@ fn resolve_run(tracks: &[Track], ids: &[Uuid]) -> Result<Run, CommandError> {
 /// A pair length tuning passes `runs` instead of `tracks` and `points`: two or more runs, each
 /// `{"tracks", "points"}`, replaced in order in the same edit so they are one undo step. This
 /// key is internal: the public command's schema does not accept it. The runs must keep one layer
-/// and width, which one contact check covers; their reports are listed under `runs`. `tracks`
+/// and width, which one contact check covers, each run keeping only the contacts its own old
+/// tracks touched; their reports are listed under `runs`. `tracks`
 /// is re-sorted by UUID after each run, since [`resolve_run`] looks tracks up by binary search.
 pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value, added: &mut BTreeSet<Uuid>) -> Result<Replaced, CommandError> {
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let Some(runs) = params.get("runs") else {
         let run = replace_run(project, tracks, params, dry_run, added)?;
-        let old: Vec<&Track> = run.old.iter().collect();
-        let contacts = ContactCheck::new(&old, run.run_layer, &[run.points.as_slice()], run.layer, run.width_nm);
+        let contacts = ContactCheck::new(&[(run.old.as_slice(), run.points.as_slice())], run.run_layer, run.layer, run.width_nm);
         return Ok(Replaced { report: json!({"replace_track_path": run.report}), origins: run.origins, contacts });
     };
     let runs: Vec<Value> = serde_json::from_value(runs.clone()).map_err(|_| CommandError::InvalidParams("`runs` must be a list of runs".into()))?;
@@ -119,9 +119,8 @@ pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value
     if done.iter().any(|run| (run.run_layer, run.layer, run.width_nm) != (first.run_layer, first.layer, first.width_nm)) {
         return Err(CommandError::InvalidParams("the runs must share one layer and width".into()));
     }
-    let old: Vec<&Track> = done.iter().flat_map(|run| &run.old).collect();
-    let paths: Vec<&[Point]> = done.iter().map(|run| run.points.as_slice()).collect();
-    let contacts = ContactCheck::new(&old, first.run_layer, &paths, first.layer, first.width_nm);
+    let pairs: Vec<(&[Track], &[Point])> = done.iter().map(|run| (run.old.as_slice(), run.points.as_slice())).collect();
+    let contacts = ContactCheck::new(&pairs, first.run_layer, first.layer, first.width_nm);
     let mut origins: Option<BTreeMap<Uuid, Uuid>> = None;
     for run in &mut done {
         if let Some(map) = run.origins.take() {
@@ -236,6 +235,9 @@ fn authored_net(project: &Project, run: &[Uuid]) -> Result<Option<Uuid>, Command
 struct Contact {
     /// How a refusal names it, such as `pad 2 of footprint-7` or `via <uuid>`.
     name: String,
+    /// The run whose old tracks touched it, by index into the replaced runs; only that run's new
+    /// path can keep it.
+    run: usize,
     /// `None` for a through via, which meets every copper layer.
     layers: Option<Vec<Uuid>>,
     shape: PadContour,
@@ -250,15 +252,17 @@ fn boxes_meet(a: [f64; 4], b: [f64; 4]) -> bool {
 /// Round-ended outlines of straight segments of one width, with a bounds index over them.
 struct Segments {
     shapes: Vec<PadContour>,
+    /// The run each shape belongs to, by index into the replaced runs.
+    runs: Vec<usize>,
     index: Tree,
 }
 
 impl Segments {
-    /// Index the capsules of `segments`, each with its own half width.
-    fn new(segments: impl Iterator<Item = (Point, Point, f64)>) -> Self {
-        let shapes: Vec<PadContour> = segments.map(|(a, b, half)| PadContour::capsule(a, b, half)).collect();
+    /// Index the capsules of `segments`, each with its own half width and the run it belongs to.
+    fn new(segments: impl Iterator<Item = (Point, Point, f64, usize)>) -> Self {
+        let (shapes, runs): (Vec<PadContour>, Vec<usize>) = segments.map(|(a, b, half, run)| (PadContour::capsule(a, b, half), run)).unzip();
         let index = Tree::new(shapes.iter().map(PadContour::bounds).collect());
-        Self { shapes, index }
+        Self { shapes, runs, index }
     }
 
     /// The box around every segment, or `None` without segments.
@@ -323,21 +327,28 @@ pub(super) struct ContactCheck {
     /// The item whose candidate segments are still being tested, if any.
     probe: Option<Probe>,
     contacts: Vec<Contact>,
-    touched_pads: BTreeSet<(String, String)>,
-    kept: BTreeSet<String>,
+    /// Each touched pad and the run that touched it first.
+    touched_pads: BTreeMap<(String, String), usize>,
+    /// The kept contacts by run and name, so a pad split into layer groups is kept by any group.
+    kept: BTreeSet<(usize, String)>,
 }
 
 impl ContactCheck {
-    /// Prepare the check for the run `old` on `run_layer` and the new paths through `paths` on
-    /// `layer` at `width_nm`: one path for an ordinary replacement, one per run when a pair is
-    /// replaced together, in which case a contact counts as kept when any new path touches it.
-    /// Builds only the two segment indexes; no board item is scanned yet.
-    fn new(old: &[&Track], run_layer: Uuid, paths: &[&[Point]], layer: Uuid, width_nm: i64) -> Self {
-        let old_segments = Segments::new(old.iter().map(|t| (t.start, t.end, t.width_nm as f64 / 2.)));
+    /// Prepare the check for `runs`, each its old tracks on `run_layer` and its new path on
+    /// `layer` at `width_nm`: one run for an ordinary replacement, one per track when a pair is
+    /// replaced together. A contact belongs to the run whose old track touched it first in the
+    /// scan and counts as kept only when that run's own new path touches it, so one track's new
+    /// path never stands in for the other's. Builds only the two segment indexes; no board item
+    /// is scanned yet.
+    fn new(runs: &[(&[Track], &[Point])], run_layer: Uuid, layer: Uuid, width_nm: i64) -> Self {
+        let old_segments =
+            Segments::new(runs.iter().enumerate().flat_map(|(run, (old, _))| old.iter().map(move |t| (t.start, t.end, t.width_nm as f64 / 2., run))));
         let reach = old_segments.reach().unwrap_or_default();
-        let new = Segments::new(paths.iter().flat_map(|points| points.windows(2)).map(|pair| (pair[0], pair[1], width_nm as f64 / 2.)));
+        let new = Segments::new(
+            runs.iter().enumerate().flat_map(|(run, (_, points))| points.windows(2).map(move |pair| (pair[0], pair[1], width_nm as f64 / 2., run))),
+        );
         Self {
-            run: old.iter().map(|t| t.id).collect(),
+            run: runs.iter().flat_map(|(old, _)| old.iter().map(|t| t.id)).collect(),
             run_layer,
             old: old_segments,
             reach,
@@ -347,7 +358,7 @@ impl ContactCheck {
             next: 0,
             probe: None,
             contacts: Vec::new(),
-            touched_pads: BTreeSet::new(),
+            touched_pads: BTreeMap::new(),
             kept: BTreeSet::new(),
         }
     }
@@ -380,37 +391,39 @@ impl ContactCheck {
             Subject::Track(_, shape) | Subject::Via(_, shape) | Subject::Land(_, shape) => (&self.old, shape),
             Subject::Kept(index) => (&self.new, &self.contacts[*index].shape),
         };
-        let (mut spent, mut hit) = (0, false);
-        while spent < budget && !hit && probe.next < probe.candidates.len() {
-            hit = segments.shapes[probe.candidates[probe.next]].touches(shape);
+        let (mut spent, mut hit) = (0, None);
+        while spent < budget && hit.is_none() && probe.next < probe.candidates.len() {
+            let segment = probe.candidates[probe.next];
+            hit = segments.shapes[segment].touches(shape).then(|| segments.runs[segment]);
             probe.next += 1;
             spent += 1;
         }
-        if !hit && probe.next < probe.candidates.len() {
+        if hit.is_none() && probe.next < probe.candidates.len() {
             return spent;
         }
         let Some(Probe { subject, .. }) = self.probe.take() else { return spent };
-        if hit {
+        if let Some(run) = hit {
             match subject {
-                Subject::Track(id, shape) => self.record(format!("track {id}"), Some(vec![self.run_layer]), shape),
-                Subject::Via(id, shape) => self.record(format!("via {id}"), None, shape),
+                Subject::Track(id, shape) => self.record(format!("track {id}"), run, Some(vec![self.run_layer]), shape),
+                Subject::Via(id, shape) => self.record(format!("via {id}"), run, None, shape),
                 Subject::Land(index, shape) => {
                     let land = &lands[index];
-                    self.touched_pads.insert(land.key.clone());
-                    self.record(format!("pad {} of {}", land.key.1, land.key.0), Some(land.layers.clone()), shape);
+                    self.touched_pads.entry(land.key.clone()).or_insert(run);
+                    self.record(format!("pad {} of {}", land.key.1, land.key.0), run, Some(land.layers.clone()), shape);
                 }
                 Subject::Kept(index) => {
-                    self.kept.insert(self.contacts[index].name.clone());
+                    let contact = &self.contacts[index];
+                    self.kept.insert((contact.run, contact.name.clone()));
                 }
             }
         }
         spent
     }
 
-    /// Add a contact the run touches.
-    fn record(&mut self, name: String, layers: Option<Vec<Uuid>>, shape: PadContour) {
+    /// Add a contact that run `run`'s old tracks touch.
+    fn record(&mut self, name: String, run: usize, layers: Option<Vec<Uuid>>, shape: PadContour) {
         let bounds = shape.bounds();
-        self.contacts.push(Contact { name, layers, shape, bounds });
+        self.contacts.push(Contact { name, run, layers, shape, bounds });
     }
 
     /// Advance the scan by about `budget` units over the source board `view` and its projected
@@ -451,16 +464,20 @@ impl ContactCheck {
                     None => self.advance(Stage::PadGroups),
                 },
                 Stage::PadGroups => match lands.get(index) {
-                    Some(land) if !land.layers.contains(&self.run_layer) && self.touched_pads.contains(&land.key) => {
-                        self.record(pad_name(&land.key), Some(land.layers.clone()), land.contour());
-                        1
-                    }
+                    Some(land) if !land.layers.contains(&self.run_layer) => match self.touched_pads.get(&land.key) {
+                        Some(&run) => {
+                            self.record(pad_name(&land.key), run, Some(land.layers.clone()), land.contour());
+                            1
+                        }
+                        None => 1,
+                    },
                     Some(_) => 1,
                     None => self.advance(Stage::Keep),
                 },
                 Stage::Keep => match self.contacts.get(index) {
                     Some(contact) if contact.layers.as_ref().is_none_or(|layers| layers.contains(&self.layer)) => {
-                        let candidates = self.new.index.candidates(contact.bounds, 0.);
+                        let mut candidates = self.new.index.candidates(contact.bounds, 0.);
+                        candidates.retain(|&segment| self.new.runs[segment] == contact.run);
                         let cost = 1 + candidates.len();
                         if !candidates.is_empty() {
                             self.probe = Some(Probe { subject: Subject::Kept(index), candidates, next: 0 });
@@ -471,7 +488,7 @@ impl ContactCheck {
                     None => self.advance(Stage::Lost),
                 },
                 Stage::Lost => match self.contacts.get(index) {
-                    Some(lost) if !self.kept.contains(&lost.name) => {
+                    Some(lost) if !self.kept.contains(&(lost.run, lost.name.clone())) => {
                         return Err(CommandError::InvalidParams(format!(
                             "the new path would no longer touch {}, which the run touches; keep the run's width and route the path over it",
                             lost.name

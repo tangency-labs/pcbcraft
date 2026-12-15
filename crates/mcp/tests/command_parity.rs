@@ -1164,7 +1164,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
     ("no authored differential pair in the board fixture; crates/mcp/src/tests.rs compares a pair route over both dispatchers", &["pcb.route_pair"]),
     (
-        "no authored differential pair in the board fixture; crates/app/src/live_control.rs checks that pair tuning runs on the copper worker",
+        "no authored differential pair in the board fixture; crates/app/src/live_control.rs deferred_tune_pair_length_previews_and_applies_like_the_direct_command checks live preview and apply parity on a routed pair",
         &["pcb.tune_pair_length"],
     ),
     (

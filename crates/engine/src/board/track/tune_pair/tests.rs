@@ -3,7 +3,7 @@
 //! ordinary commands.
 use super::*;
 use crate::{
-    SET_COPPER_LOCKED, SET_FOOTPRINT_TRANSFORM,
+    ADD_TRACKS, SET_COPPER_LOCKED, SET_FOOTPRINT_TRANSFORM,
     board::{
         matching_groups::{CREATE, report::REPORT},
         track::{
@@ -63,9 +63,72 @@ fn segments(s: &Session, ids: &Value) -> Vec<(Point, Point)> {
     view(s).tracks().iter().filter(|t| ids.contains(&t.id)).map(|t| (t.start, t.end)).collect()
 }
 
+/// The pad given as `{"footprint", "pad"}`: its centre.
+fn pad_centre(s: &Session, address: &Value) -> Point {
+    view(s)
+        .footprints()
+        .find(|footprint| footprint.id == address["footprint"])
+        .and_then(|footprint| footprint.pads.into_iter().find(|pad| pad.number == address["pad"]))
+        .unwrap()
+        .center
+}
+
+/// Draw a polyline of 0.2 mm track on the fixture's layer.
+fn draw(f: &mut Fixture, points: &[Point]) {
+    let layer = f.layer;
+    apply(&mut f.s, ADD_TRACKS, json!({"layer":layer,"width_nm":200_000,"points":points}));
+}
+
+/// The track drawn from `a` to `b`.
+fn segment(s: &Session, a: Point, b: Point) -> Uuid {
+    view(s).tracks().iter().find(|t| (t.start, t.end) == (a, b)).unwrap().id
+}
+
+/// The perpendicular distance of `c` from the line through `a` and `b`.
+fn off_line(a: Point, b: Point, c: Point) -> f64 {
+    let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+    (((c.x_nm - a.x_nm) as f64 * dy - (c.y_nm - a.y_nm) as f64 * dx) / dx.hypot(dy)).abs()
+}
+
+/// Check an applied tuning against the two straight tracks it replaced, `original` positive
+/// then negative, each from its start to its end. Each new path ends exactly on its track's
+/// two ends and leaves them along the track's own line (within 3 nm of it); no new segment is
+/// shorter than 1 µm; the two new paths are never closer, centre to centre, than the original
+/// tracks rounded down to a whole nanometre, nor more than 5 nm further apart than them; and the
+/// reported added skew is at most `skew_nm`.
+fn check_tuned(s: &Session, reply: &Value, original: [(Point, Point); 2], skew_nm: i64) {
+    let report = &reply["tune_pair_length"];
+    let runs = &report["replace_track_path"]["runs"];
+    let new = [segments(s, &runs[0]["added"]), segments(s, &runs[1]["added"])];
+    for (path, (a, b)) in new.iter().zip(original) {
+        let points: Vec<Point> = path.iter().flat_map(|(x, y)| [*x, *y]).collect();
+        let mut ends: Vec<Point> = points.iter().copied().filter(|point| points.iter().filter(|other| *other == point).count() == 1).collect();
+        ends.sort_by_key(|point| (point.x_nm, point.y_nm));
+        let mut own = vec![a, b];
+        own.sort_by_key(|point| (point.x_nm, point.y_nm));
+        assert_eq!(ends, own, "the new path ends on the track's own ends: {path:?}");
+        for (x, y) in path {
+            assert!(geometry::distance(*x, *y) >= 1_000., "a {:.0} nm stub from {x:?} to {y:?}", geometry::distance(*x, *y));
+        }
+        for (x, y) in path.iter().filter(|(x, y)| own.contains(x) || own.contains(y)) {
+            for point in [x, y] {
+                assert!(off_line(a, b, *point) <= 3., "{point:?} is {:.1} nm off the track's line", off_line(a, b, *point));
+            }
+        }
+    }
+    let line = |(a, b): (Point, Point)| PadContour::capsule(a, b, 0.);
+    let before = line(original[0]).gap(&line(original[1]));
+    let after =
+        new[0].iter().flat_map(|positive| new[1].iter().map(move |negative| line(*positive).gap(&line(*negative)))).fold(f64::INFINITY, f64::min);
+    assert!(after >= before.floor() - 1e-6 && after <= before + 5., "the tracks were {before} nm apart and are now {after} nm");
+    let skew = report["skew_added_nm"].as_i64().unwrap();
+    assert!(skew.abs() <= skew_nm, "{skew} nm of skew added: {report:#}");
+}
+
 /// Adding a length meanders both tracks in one undo step: each side and the pair's mean grow by
-/// the request within 1 µm, the skew stays within 1 µm of what it was, the two new tracks keep
-/// the 0.2 mm gap everywhere, and one Undo restores both straight segments byte for byte.
+/// the request within 1 µm, the skew changes by at most 5 nm (6 nm measured, as each side's
+/// length rounds to a whole nanometre), the two new tracks keep the 0.2 mm gap everywhere, and
+/// one Undo restores both straight segments byte for byte.
 #[test]
 fn adding_a_length_lengthens_both_tracks_alike_in_one_undo_step() {
     let (mut f, tracks) = routed();
@@ -84,7 +147,7 @@ fn adding_a_length_lengthens_both_tracks_alike_in_one_undo_step() {
     assert_eq!(report["bumps"], 2, "{report:#}");
     assert_eq!(report["run"], json!({"start":p(7 * MM, 6 * MM),"end":p(23 * MM, 6 * MM),"length_nm":16 * MM}));
     assert!(report["error_nm"].as_i64().unwrap().abs() <= 1_000, "{report:#}");
-    assert!(report["skew_added_nm"].as_i64().unwrap().abs() <= 1_000, "a symmetric bump adds no skew: {report:#}");
+    assert!(report["skew_added_nm"].as_i64().unwrap().abs() <= 5, "a symmetric bump adds no skew: {report:#}");
     assert_eq!(report["length"], Value::Null, "an added length measures nothing");
     let runs = &report["replace_track_path"]["runs"];
     assert_eq!((runs[0]["removed"].clone(), runs[1]["removed"].clone()), (json!([tracks[0]]), json!([tracks[1]])));
@@ -93,7 +156,7 @@ fn adding_a_length_lengthens_both_tracks_alike_in_one_undo_step() {
     for (side, grown) in [("mean", mean_after - mean), ("positive", positive_after - positive), ("negative", negative_after - negative)] {
         assert!((grown - 5 * MM).abs() <= 1_000, "{side} grew {grown} nm");
     }
-    assert!(((positive_after - negative_after) - (positive - negative)).abs() <= 1_000, "the skew is kept");
+    assert!(((positive_after - negative_after) - (positive - negative)).abs() <= 6, "the skew is kept");
 
     // Every new positive segment keeps the gap to every new negative segment, edge to edge.
     let half = 100_000.;
@@ -104,6 +167,8 @@ fn adding_a_length_lengthens_both_tracks_alike_in_one_undo_step() {
         .fold(f64::INFINITY, f64::min);
     assert!((199_999.5..200_004.).contains(&gap), "the closest approach is {gap} nm");
     assert!(new_positive.iter().chain(&new_negative).all(|(a, b)| a.y_nm >= 5_800_000 && b.y_nm >= 5_800_000), "bumps grow toward +y");
+    let original = [(p(7 * MM, 5_800_000), p(23 * MM, 5_800_000)), (p(7 * MM, 6_200_000), p(23 * MM, 6_200_000))];
+    check_tuned(&f.s, &reply, original, 5);
 
     f.s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(f.s.snapshot().unwrap()).unwrap(), before, "one Undo restores both straight segments");
@@ -292,6 +357,14 @@ fn a_coupled_run_needs_parallel_tracks_side_by_side() {
     assert!(skewed.contains("not parallel") && skewed.contains("400000 nm") && skewed.contains("403000 nm"), "{skewed}");
     assert!(run_refusal(&positive, &track(1, 200_000, p(0, 200_000), p(10 * MM, 200_000))).contains("touch or overlap"));
     assert!(run_refusal(&positive, &track(1, 200_000, p(11 * MM, 400_000), p(20 * MM, 400_000))).contains("do not run side by side"));
+    // A 0.2 mm track pair allows a gap up to 1 mm (more than four widths), but no more.
+    assert_eq!(run_refusal(&positive, &track(1, 200_000, p(0, 1_200_000), p(10 * MM, 1_200_000))), "");
+    let apart = run_refusal(&positive, &track(1, 200_000, p(0, 1_200_001), p(10 * MM, 1_200_001)));
+    assert!(apart.contains("1000001 nm apart edge to edge") && apart.contains("not one coupled run"), "{apart}");
+    // A 0.3 mm track pair allows four widths, 1.2 mm.
+    let wide = track(1, 300_000, p(0, 0), p(10 * MM, 0));
+    assert_eq!(run_refusal(&wide, &track(1, 300_000, p(0, 1_500_000), p(10 * MM, 1_500_000))), "");
+    assert!(run_refusal(&wide, &track(1, 300_000, p(0, 1_500_002), p(10 * MM, 1_500_002))).contains("more than the 1200000 nm"));
 
     let Ok(run) = coupled_run(&positive, &track(1, 200_000, p(10 * MM, 400_000), p(2 * MM, 400_000))) else {
         panic!("a reversed, shorter negative track runs beside the positive one");
@@ -309,4 +382,171 @@ fn offset_vertices_round_away_from_the_centerline() {
     assert_eq!(away_from(7.0, 3.5), 7);
     assert_eq!(away_from(3.0, 3.5), 3);
     assert_eq!(away_from(5.000_000_1, 0.), 5);
+}
+
+/// Bumps on both sides, packed in the middle of the run: the first bump goes left (toward -y),
+/// the second right, and both tracks still keep their ends, the gap and the skew.
+#[test]
+fn bumps_on_both_sides_packed_keep_the_gap() {
+    let (mut f, tracks) = routed();
+    let reply = tune(&mut f.s, tuning(f.pair, tracks, json!({"add_length_nm":5 * MM,"side":"both","layout":"packed"}))).unwrap();
+    let report = &reply["tune_pair_length"];
+    assert_eq!((report["side"].clone(), report["layout"].clone(), report["bumps"].clone()), (json!("both"), json!("packed"), json!(2)), "{report:#}");
+    let runs = &report["replace_track_path"]["runs"];
+    let new: Vec<(Point, Point)> = [0, 1].iter().flat_map(|i| segments(&f.s, &runs[*i]["added"])).collect();
+    assert!(new.iter().any(|(a, _)| a.y_nm < 5 * MM), "a bump rises above the pair");
+    assert!(new.iter().any(|(a, _)| a.y_nm > 7 * MM), "a bump drops below the pair");
+    let original = [(p(7 * MM, 5_800_000), p(23 * MM, 5_800_000)), (p(7 * MM, 6_200_000), p(23 * MM, 6_200_000))];
+    check_tuned(&f.s, &reply, original, 5);
+}
+
+/// The fixture's start pads, positive then negative.
+fn start_pads(f: &Fixture) -> [Point; 2] {
+    [pad_centre(&f.s, &f.start[0]), pad_centre(&f.s, &f.start[1])]
+}
+
+/// A pair drawn by hand from its start pads into two parallel tracks from `positive` and
+/// `negative`, both displaced by `along`, the negative end moved further by `nudge`. The positive
+/// track lies on the left looking along `along`, so `left` bumps grow away from the pads.
+/// Returns the fixture, the two tracks and their ends.
+fn drawn_pair(positive: Point, negative: Point, along: (i64, i64), nudge: (i64, i64)) -> (Fixture, [Uuid; 2], [(Point, Point); 2]) {
+    let mut f = fixture();
+    let [a, b] = start_pads(&f);
+    let ends = [
+        (positive, p(positive.x_nm + along.0, positive.y_nm + along.1)),
+        (negative, p(negative.x_nm + along.0 + nudge.0, negative.y_nm + along.1 + nudge.1)),
+    ];
+    draw(&mut f, &[a, ends[0].0, ends[0].1]);
+    draw(&mut f, &[b, ends[1].0, ends[1].1]);
+    let tracks = [segment(&f.s, ends[0].0, ends[0].1), segment(&f.s, ends[1].0, ends[1].1)];
+    (f, tracks, ends)
+}
+
+/// A pair at 45° down and to the right from about (10, 6) mm, 0.4 mm apart centre to centre
+/// (rounded to whole nanometres, 399 999.3 nm), with `nudge` added to the negative track's end.
+fn pair_at_45(nudge: (i64, i64)) -> (Fixture, [Uuid; 2], [(Point, Point); 2]) {
+    drawn_pair(p(10_141_421, 5_858_579), p(9_858_579, 6_141_421), (8 * MM, 8 * MM), nudge)
+}
+
+/// A 45° pair keeps its ends, its gap to the whole nanometre and its skew.
+#[test]
+fn a_45_degree_pair_keeps_its_gap() {
+    let (mut f, tracks, ends) = pair_at_45((0, 0));
+    let reply = tune(&mut f.s, tuning(f.pair, tracks, json!({"add_length_nm":5 * MM,"side":"left"}))).unwrap();
+    assert_eq!(reply["tune_pair_length"]["bumps"], 2, "{reply:#}");
+    check_tuned(&f.s, &reply, ends, 8);
+}
+
+/// A 45° pair whose negative track ends 1.4 nm off parallel, (1, -1) nm from the parallel
+/// end, within the parallel tolerance: both paths still leave their ends along their own lines,
+/// with no short odd-angle segment at either end.
+#[test]
+fn a_pair_slightly_off_parallel_leaves_its_ends_along_its_own_lines() {
+    let (mut f, tracks, ends) = pair_at_45((1, -1));
+    let reply = tune(&mut f.s, tuning(f.pair, tracks, json!({"add_length_nm":5 * MM,"side":"left"}))).unwrap();
+    check_tuned(&f.s, &reply, ends, 8);
+}
+
+/// A pair at 30° below the horizontal, whose offset vertices round off the 45° grid, keeps its
+/// gap to the whole nanometre: rounding never tilts a segment closer to the other track.
+#[test]
+fn a_30_degree_pair_keeps_its_gap() {
+    let (mut f, tracks, ends) = drawn_pair(p(10_100_000, 5_826_795), p(9_900_000, 6_173_205), (10_392_305, 6 * MM), (0, 0));
+    let reply = tune(&mut f.s, tuning(f.pair, tracks, json!({"add_length_nm":5 * MM,"side":"left"}))).unwrap();
+    assert_eq!(reply["tune_pair_length"]["bumps"], 2, "{reply:#}");
+    check_tuned(&f.s, &reply, ends, 8);
+}
+
+/// A vertical pair: the positive track runs down x = 10.2 mm from y = 5 mm to 17 mm and the
+/// negative one down x = 9.8 mm from y = 7 mm, so only 7 to 17 mm is side by side. With
+/// `reversed` the negative track is drawn up from y = 15 mm instead, shorter at both ends.
+/// Returns the fixture, the two tracks and their ends.
+fn vertical_pair(reversed: bool) -> (Fixture, [Uuid; 2], [(Point, Point); 2]) {
+    let mut f = fixture();
+    let [a, b] = start_pads(&f);
+    let positive = (p(10_200_000, a.y_nm), p(10_200_000, 17 * MM));
+    draw(&mut f, &[a, positive.0, positive.1]);
+    let corner = p(9_800_000, b.y_nm);
+    let negative = if reversed {
+        draw(&mut f, &[b, corner]);
+        let far = p(9_800_000, 15 * MM);
+        draw(&mut f, &[far, corner]);
+        (far, corner)
+    } else {
+        let far = p(9_800_000, 17 * MM);
+        draw(&mut f, &[b, corner, far]);
+        (corner, far)
+    };
+    let tracks = [segment(&f.s, positive.0, positive.1), segment(&f.s, negative.0, negative.1)];
+    (f, tracks, [positive, negative])
+}
+
+/// A vertical pair keeps its ends, its gap and its skew; looking down the positive track, its
+/// left is +x, away from both fan-ins.
+#[test]
+fn a_vertical_pair_keeps_its_gap() {
+    let (mut f, tracks, ends) = vertical_pair(false);
+    let reply = tune(&mut f.s, tuning(f.pair, tracks, json!({"add_length_nm":3 * MM,"side":"left"}))).unwrap();
+    assert_eq!(reply["tune_pair_length"]["bumps"], 1, "{reply:#}");
+    check_tuned(&f.s, &reply, ends, 5);
+}
+
+/// A negative track drawn against the positive one and overlapping it only partly: both new
+/// paths start and end exactly on their own tracks' ends, each in its own track's order, and
+/// keep the gap and skew.
+#[test]
+fn a_reversed_partly_overlapping_negative_track_keeps_its_ends() {
+    let (mut f, tracks, ends) = vertical_pair(true);
+    let reply = tune(&mut f.s, tuning(f.pair, tracks, json!({"add_length_nm":3 * MM,"side":"left"}))).unwrap();
+    let report = &reply["tune_pair_length"];
+    assert_eq!(report["run"]["length_nm"], 8 * MM, "{report:#}");
+    // New segments follow the path in order, so the negative path's first segment leaves the
+    // track's own start (its far end, at y = 15 mm) and none returns to it.
+    let negative = segments(&f.s, &report["replace_track_path"]["runs"][1]["added"]);
+    assert!(negative.iter().any(|(a, _)| *a == ends[1].0) && negative.iter().all(|(_, b)| *b != ends[1].0), "{negative:?}");
+    check_tuned(&f.s, &reply, ends, 5);
+}
+
+/// The pair tuning job stepped with a small budget, as the live editor's worker steps it, takes
+/// several steps, leaves the session untouched until publication and publishes the same report
+/// as the direct command, in one undo step.
+#[test]
+fn a_small_budget_job_reports_as_the_direct_command() {
+    let (mut f, tracks) = routed();
+    let snapshot = f.s.snapshot().unwrap();
+    let mut params = tuning(f.pair, tracks, json!({"add_length_nm":5 * MM}));
+    params["expected_revision"] = json!(f.s.revision());
+    let mut job = f.s.prepare_copper_edit(TUNE_PAIR_LENGTH, &params).unwrap();
+    let mut steps = 1;
+    while !job.step(16) {
+        steps += 1;
+        assert!(steps < 1_000_000, "the job finishes");
+    }
+    assert!(steps > 2, "a small budget yields between steps; {steps} steps");
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &f.s.snapshot().unwrap()), "preparation is read-only");
+    let (revision, report) = f.s.commit_copper_edit_with_report(job.take_result().unwrap().unwrap()).unwrap();
+    let mut stepped = report.unwrap();
+    assert_eq!(stepped["revision"], revision);
+    f.s.apply("edit.undo", &json!({})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &f.s.snapshot().unwrap()), "one Undo restores both tracks");
+    let mut direct = tune(&mut f.s, tuning(f.pair, tracks, json!({"add_length_nm":5 * MM}))).unwrap();
+    let removed = |reply: &Value| [0, 1].map(|i| reply["tune_pair_length"]["replace_track_path"]["runs"][i]["removed"].clone());
+    assert_eq!(removed(&stepped), removed(&direct));
+    for reply in [&mut stepped, &mut direct] {
+        reply["tune_pair_length"].as_object_mut().unwrap().remove("replace_track_path");
+    }
+    assert_eq!(stepped["tune_pair_length"], direct["tune_pair_length"]);
+}
+
+/// A side-by-side stretch too short for one bump is refused under that name: with a 6 mm
+/// spacing one bump needs more than the 16 mm the two tracks share. The board is unchanged.
+#[test]
+fn a_stretch_too_short_for_a_bump_is_named_as_the_side_by_side_stretch() {
+    let (mut f, tracks) = routed();
+    let revision = f.s.revision();
+    let params = tuning(f.pair, tracks, json!({"add_length_nm":5 * MM,"spacing_nm":6 * MM,"amplitude_max_nm":20 * MM}));
+    let error = tune(&mut f.s, params).unwrap_err().to_string();
+    assert!(error.contains("the side-by-side stretch of the two tracks is 16000000 nm long; one bump needs"), "{error}");
+    assert!(!error.contains("segment"), "{error}");
+    assert_eq!(f.s.revision(), revision);
 }

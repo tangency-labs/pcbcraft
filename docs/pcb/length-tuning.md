@@ -200,8 +200,9 @@ tracks are replaced in one undo step and keep the pair's gap through every bump.
 - `positive_track` and `negative_track` are straight segments of the pair's positive and
   negative nets, unlocked, on one layer and at one width, parallel, and side by side over some
   stretch. The pair's gap is what the two tracks already have: their centre-to-centre distance
-  less the width. Only the stretch where both run side by side is meandered; each track's part
-  beyond it stays straight.
+  less the width. A gap wider than four track widths or 1 mm, whichever is larger, is not a
+  coupled pair and is refused. Only the stretch where both run side by side is meandered; each
+  track's part beyond it stays straight.
 - Give exactly one of:
   - `add_length_nm`: the length to add to each track;
   - `target_length_nm`: the pair's mean length to reach. Each side is measured between its two
@@ -224,14 +225,18 @@ tracks are replaced in one undo step and keep the pair's gap through every bump.
 The meander is planned on the centerline between the two tracks. Each track follows it at half
 the pitch to its side, with every corner at the mitre point of its two offset lines, so the
 inner and the outer track of each 45° corner stay exactly one pitch apart. Offset vertices
-round to whole nanometres away from the centerline. Every bump turns left as often as right, so
+round to whole nanometres away from the centerline. Where rounding at other angles would still
+tilt a segment toward the other track, the negative track moves out a whole nanometre at a time,
+so the two tracks are never closer, centre to centre, than the original tracks' distance rounded
+down to a whole nanometre. Each track leaves its unchanged ends along its own line, without a
+short kink. Every bump turns left as often as right, so
 both tracks gain the same length as the centerline and the pair gains no skew; the report gives
 the small difference that rounding leaves.
 
 The command refuses, with the board, revision and history unchanged, when the pair is unknown
 or needs review, a track is unknown, locked or not on its role's net, the two tracks do not form
 one coupled run (the refusal says whether the layer, the width, the direction, the distance or
-the overlap is wrong), or for any [refusal](#refusals) of a single track, with the object named
+the overlap is wrong; a side-by-side stretch too short for one bump is named as such), or for any [refusal](#refusals) of a single track, with the object named
 and prefixed by the track it would reach from.
 
 The reply carries `revision` and `tune_pair_length`: `pair`, `name`, `layer`, `width_nm`,

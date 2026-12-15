@@ -12,8 +12,16 @@
 //! A bump turns left as often as right, so an offset track gains exactly the centerline's
 //! added length: the outer track of one corner is the inner track of its partner corner. The
 //! pair therefore lengthens without new skew, apart from rounding each vertex to the
-//! nanometre grid, which the report gives. This is plain plane geometry; no other tool's code
-//! is used.
+//! nanometre grid, which the report gives.
+//!
+//! Offset vertices are rounded to whole nanometres away from the centerline. At angles other
+//! than multiples of 45° rounding can still tilt a segment toward the other track, so the
+//! negative track is moved out by whole nanometres until no part of it comes closer to the
+//! positive track, centre to centre, than the original tracks' smaller end distance rounded
+//! down to a whole nanometre. Each path's first and last offset vertex is replaced by its
+//! projection onto the track's own line, or by the track's own end when that lies within
+//! [`SNAP_NM`], so a path joins its unchanged ends without a short kink. This is plain plane
+//! geometry; no other tool's code is used.
 use super::meander::{self, Layout, Side, Spec};
 use super::pair_route::geometry;
 use super::tune::{self as single, TunePlan};
@@ -38,9 +46,21 @@ pub const TUNE_PAIR_LENGTH: &str = "pcb.tune_pair_length";
 /// 45° tracks to the nanometre grid and nothing more.
 const PARALLEL_TOLERANCE_NM: f64 = 2.;
 
-/// An offset track end within this many nanometres of the track's own end is moved onto it, so
-/// rounding never leaves a nanometre-long stub at a run that starts where the track does.
-const SNAP_NM: f64 = 2.;
+/// An offset track end projected within this many nanometres of the track's own end is replaced
+/// by that end, so no segment shorter than 1 µm joins a run to the track's end. Both points lie
+/// on the track's line and the next vertex is at least one meander pitch further along, so the
+/// replacement only drops a collinear vertex.
+const SNAP_NM: f64 = 1_000.;
+
+/// Most whole nanometres the negative track is moved out to keep the pair's gap after rounding.
+const MAX_WIDENING_NM: usize = 64;
+
+/// Two parallel tracks whose edge-to-edge gap exceeds this many track widths, or
+/// [`MIN_UNCOUPLED_GAP_NM`] if that is larger, are too far apart to be one coupled pair.
+const MAX_GAP_WIDTHS: i64 = 4;
+
+/// The smallest edge-to-edge gap refused as uncoupled, whatever the track width: 1 mm.
+const MIN_UNCOUPLED_GAP_NM: i64 = 1_000_000;
 
 /// One track of the pair as the tuner resolves it.
 struct Lane {
@@ -164,18 +184,22 @@ fn lane(
 }
 
 /// How the two tracks lie: the positive track's unit direction and left normal, the negative
-/// track's signed left distance from the positive track's line, and the stretch, as distances
-/// along the positive track from its start, where both run side by side.
+/// track's signed left distance from the positive track's line (the mean of its two ends) and
+/// the smaller of its two end distances, and the stretch, as distances along the positive track
+/// from its start, where both run side by side.
 struct Run {
     direction: geometry::Vector,
     normal: geometry::Vector,
     offset_nm: f64,
+    least_pitch_nm: f64,
     from_nm: f64,
     to_nm: f64,
 }
 
 /// Check that the two tracks form one coupled run: one layer, one width, parallel, apart by
-/// more than their width and side by side over some stretch. Each refusal says what differs.
+/// more than their width but by no more than a coupled gap ([`MAX_GAP_WIDTHS`] widths or
+/// [`MIN_UNCOUPLED_GAP_NM`], whichever is larger, edge to edge), and side by side over some
+/// stretch. Each refusal says what differs.
 fn coupled_run(positive: &Track, negative: &Track) -> Result<Run, CommandError> {
     if positive.layer != negative.layer {
         return Err(CommandError::InvalidParams(format!(
@@ -212,6 +236,13 @@ fn coupled_run(positive: &Track, negative: &Track) -> Result<Run, CommandError> 
             positive.width_nm
         )));
     }
+    let gap_nm = offset_nm.abs() - positive.width_nm as f64;
+    let widest_nm = (MAX_GAP_WIDTHS * positive.width_nm).max(MIN_UNCOUPLED_GAP_NM);
+    if gap_nm > widest_nm as f64 {
+        return Err(CommandError::InvalidParams(format!(
+            "the tracks are {gap_nm:.0} nm apart edge to edge, more than the {widest_nm} nm a coupled pair allows ({MAX_GAP_WIDTHS} track widths or 1 mm, whichever is larger); they are not one coupled run"
+        )));
+    }
     let (along_start, along_end) = (geometry::dot(relative(negative.start), direction), geometry::dot(relative(negative.end), direction));
     let (from_nm, to_nm) = (along_start.min(along_end).max(0.), along_start.max(along_end).min(length));
     if to_nm - from_nm < 1. {
@@ -219,7 +250,7 @@ fn coupled_run(positive: &Track, negative: &Track) -> Result<Run, CommandError> 
             "the tracks do not run side by side: no part of the negative track lies beside the positive track".into(),
         ));
     }
-    Ok(Run { direction, normal, offset_nm, from_nm, to_nm })
+    Ok(Run { direction, normal, offset_nm, least_pitch_nm: across_start.abs().min(across_end.abs()), from_nm, to_nm })
 }
 
 /// Round `value` to whole nanometres away from `from`, so a rounded offset vertex is never
@@ -229,28 +260,49 @@ fn away_from(value: f64, from: f64) -> i64 {
     if value >= from { (value - 1e-6).ceil() as i64 } else { (value + 1e-6).floor() as i64 }
 }
 
+/// One offset vertex in board nanometres: the centerline vertex it belongs to, then its exact
+/// offset position.
+type OffsetVertex = ((f64, f64), (f64, f64));
+
 /// The new path of one track: from its own end before the run, through `offset` (the meandered
 /// centerline's vertices offset to this track's side, in the positive track's direction), to its
-/// own end after the run, in the track's own start-to-end order. An offset end within
-/// [`SNAP_NM`] of the track's own end replaces it, so the path starts and ends exactly at the
-/// track's ends.
-fn lane_path(track: &Track, run: &Run, mut points: Vec<Point>) -> Vec<Point> {
-    let along = |point: Point| geometry::dot(((point.x_nm - track.start.x_nm) as f64, (point.y_nm - track.start.y_nm) as f64), run.direction);
-    let forward = along(track.end) >= 0.;
+/// own end after the run, in the track's own start-to-end order. Every vertex is rounded away
+/// from its centerline vertex ([`away_from`]). The first and last offset vertices lie on the
+/// run's straight lead-in and lead-out, so each is replaced by its projection onto the track's
+/// own line, or by the track's own end when the projection lies within [`SNAP_NM`] of it: the
+/// path then starts and ends exactly at the track's ends and leaves them along the track's own
+/// line, without a short odd-angle segment.
+fn lane_path(track: &Track, run: &Run, offset: &[OffsetVertex]) -> Vec<Point> {
+    let along_track = geometry::direction(track.start, track.end);
+    let forward = geometry::dot(along_track, run.direction) >= 0.;
     let (low, high) = if forward { (track.start, track.end) } else { (track.end, track.start) };
-    match points.first_mut() {
-        Some(first) if geometry::distance(*first, low) <= SNAP_NM => *first = low,
-        _ => points.insert(0, low),
+    let round = |((cx, cy), (x, y)): OffsetVertex| Point { x_nm: away_from(x, cx), y_nm: away_from(y, cy) };
+    let (sx, sy) = (track.start.x_nm as f64, track.start.y_nm as f64);
+    let end = |(centre, (x, y)): OffsetVertex, own: Point| {
+        let along = (x - sx) * along_track.0 + (y - sy) * along_track.1;
+        let on_line = round((centre, (sx + along * along_track.0, sy + along * along_track.1)));
+        if geometry::distance(on_line, own) <= SNAP_NM { own } else { on_line }
+    };
+    let mut points = Vec::with_capacity(offset.len() + 2);
+    points.push(low);
+    if let [first, inner @ .., last] = offset {
+        points.push(end(*first, low));
+        points.extend(inner.iter().copied().map(round));
+        points.push(end(*last, high));
     }
-    match points.last_mut() {
-        Some(last) if geometry::distance(*last, high) <= SNAP_NM => *last = high,
-        _ => points.push(high),
-    }
+    points.push(high);
     points.dedup();
     if !forward {
         points.reverse();
     }
     points
+}
+
+/// The shortest centre-to-centre distance between any segment of `a` and any segment of `b`.
+fn closest_approach(a: &[Point], b: &[Point]) -> f64 {
+    let line = |pair: &[Point]| PadContour::capsule(pair[0], pair[1], 0.);
+    let others: Vec<PadContour> = b.windows(2).map(line).collect();
+    a.windows(2).map(line).flat_map(|segment| others.iter().map(move |other| segment.gap(other))).fold(f64::INFINITY, f64::min)
 }
 
 /// Refuse a new track path whose bumps come within clearance of another net's copper, within
@@ -394,7 +446,12 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         add_nm: add,
         max_points: MAX_PATH_POINTS - 2,
     })
-    .map_err(CommandError::InvalidParams)?;
+    .map_err(|reason| {
+        // The planner speaks of one segment; here its segment is the stretch both tracks share.
+        CommandError::InvalidParams(
+            reason.replace("a longer segment", "a longer side-by-side stretch").replace("the segment", "the side-by-side stretch of the two tracks"),
+        )
+    })?;
     let mitres = geometry::mitres(&plan.points);
     for left in [pitch_nm / 2., -pitch_nm / 2.] {
         geometry::check_bends(&plan.points, &mitres, left, 2.).map_err(|tight| {
@@ -421,21 +478,43 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         let (x, y) = rotate(x, y);
         Point { x_nm: (origin.0 + x).round() as i64, y_nm: (origin.1 + y).round() as i64 }
     };
-    // Each vertex moves to the mitre point `left` to the left of the centerline, rounded away
-    // from the centerline vertex so rounding never narrows the gap.
-    let offset = |left: f64| -> Vec<Point> {
+    // Each vertex moves to the mitre point `left` to the left of the centerline; `lane_path`
+    // rounds it away from the centerline vertex.
+    let offset = |left: f64| -> Vec<OffsetVertex> {
         plan.points
             .iter()
             .zip(&mitres)
             .map(|(point, mitre)| {
                 let (cx, cy) = centre(point);
                 let (ox, oy) = rotate(mitre.0 * left, mitre.1 * left);
-                Point { x_nm: away_from(cx + ox, cx), y_nm: away_from(cy + oy, cy) }
+                ((cx, cy), (cx + ox, cy + oy))
             })
             .collect()
     };
     // The positive track lies -offset/2 to the left of the centerline, the negative +offset/2.
-    let paths = [lane_path(&lanes[0].track, &run, offset(-run.offset_nm / 2.)), lane_path(&lanes[1].track, &run, offset(run.offset_nm / 2.))];
+    // Rounding can tilt a segment of either track toward the other by a fraction of a
+    // nanometre, so the negative track moves out a whole nanometre at a time until the two new
+    // paths are nowhere closer than the original tracks, rounded down to a whole nanometre.
+    let positive_path = lane_path(&lanes[0].track, &run, &offset(-run.offset_nm / 2.));
+    let floor_nm = run.least_pitch_nm.floor();
+    let mut negative_path = None;
+    for widened in 0..=MAX_WIDENING_NM {
+        let left = run.offset_nm / 2. + run.offset_nm.signum() * widened as f64;
+        if geometry::check_bends(&plan.points, &mitres, left, 2.).is_err() {
+            break;
+        }
+        let path = lane_path(&lanes[1].track, &run, &offset(left));
+        if closest_approach(&positive_path, &path) >= floor_nm - 1e-6 {
+            negative_path = Some(path);
+            break;
+        }
+    }
+    let negative_path = negative_path.ok_or_else(|| {
+        CommandError::InvalidParams(format!(
+            "rounding the meander to whole nanometres would bring the two tracks closer than their {floor_nm:.0} nm centre-to-centre distance; change amplitude_max_nm, chamfer_nm or the spacing"
+        ))
+    })?;
+    let paths = [positive_path, negative_path];
     if let Some(path) = paths.iter().find(|path| path.len() > MAX_PATH_POINTS) {
         return Err(CommandError::InvalidParams(format!("the meander needs {} path points; a path holds at most {MAX_PATH_POINTS}", path.len())));
     }
@@ -514,7 +593,8 @@ impl Session {
     /// length as a matching group measures it) and `group` with the pair's `member` is required.
     /// `spacing_nm` defaults to [`single::default_spacing`] for the pair's nets; `side` is seen
     /// looking along the positive track from its start point. A pair that needs review, a track
-    /// off its net, tracks that do not form one coupled run, a target at or below the current
+    /// off its net, tracks that do not form one coupled run (including tracks further apart than a
+    /// coupled gap; see [`coupled_run`]), a target at or below the current
     /// mean, or a bump within clearance of other copper, within the spacing of same-net copper
     /// or within the board's edge clearance is refused, the object named. Every refusal leaves
     /// board, revision and history unchanged; `dry_run` plans and checks the same way and
