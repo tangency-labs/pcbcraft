@@ -464,7 +464,10 @@ fn a_stale_pair_preview_is_discarded() {
         assert_eq!(positive.last().map(|end| end.x_nm), Some(7_620_000), "only a result for the new request is shown: {positive:?}");
     }
     hover_until_previewed(&mut h, p(7_620_000, -2_540_000));
-    assert_eq!(h.state().views.active.board.tracks.pair.requested().unwrap()["centerline"].as_array().unwrap().last().unwrap(), &json!(p(7_620_000, -2_540_000)));
+    assert_eq!(
+        h.state().views.active.board.tracks.pair.requested().unwrap()["centerline"].as_array().unwrap().last().unwrap(),
+        &json!(p(7_620_000, -2_540_000))
+    );
 
     // Another client's edit changes the revision the draft was captured at.
     let revision = h.state().session.revision();
@@ -576,7 +579,11 @@ fn a_pair_starts_cleanly_from_pads_off_a_fine_grid() {
     click_board(&mut h, up);
     assert_eq!(h.state().message, None);
     let stub = p(up.x_nm, up.y_nm - pitch(&h));
-    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([origin, up, stub].as_slice()), "the join is on the midpoint's grid");
+    assert_eq!(
+        h.state().views.active.board.tracks.pair.fixed_centerline(),
+        Some([origin, up, stub].as_slice()),
+        "the join is on the midpoint's grid"
+    );
     let right = p(origin.x_nm + 5_080_000, up.y_nm);
     hover_until_previewed(&mut h, right);
     let request = h.state().views.active.board.tracks.pair.requested().unwrap().clone();
