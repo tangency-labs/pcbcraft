@@ -3465,6 +3465,31 @@ fn drill_chart_counts_equal_the_drill_file_census() {
     );
 }
 
+/// Hole diameters that differ by less than the 0.001 mm tool resolution, such as a 3.2 mm hole
+/// beside one authored in inches or imported with a few nanometres of conversion error, are
+/// drilled with one tool. Each drill file declares every written size once, and the drill chart
+/// reports one row for it with the size written and every hole it drills.
+#[test]
+fn diameters_that_round_to_one_tool_size_share_one_tool() {
+    use crate::board::definition::CircularNpth;
+    let hole = |x_nm, diameter_nm| CircularNpth { center: Point { x_nm, y_nm: 5_000_000 }, diameter_nm, machining: Vec::new() };
+    // 3_199_500 rounds up to 3.200 like 3_200_499; 3_200_500 is the next tool, 3.201.
+    let holes = [hole(-6_000_000, 3_200_000), hole(-2_000_000, 3_199_500), hole(2_000_000, 3_200_499), hole(6_000_000, 3_200_500)];
+    let fabrication = view(&drill_fixture(&holes)).fabrication().unwrap();
+    let npth = fabrication.files.iter().find(|output| output.name.ends_with("-NPTH.drl")).unwrap();
+    let read = read_xnc(&npth.contents).unwrap();
+    let declared: Vec<_> = read.tools.iter().map(|(tool, size)| (*tool, size.as_str(), read.hits.get(tool).copied().unwrap_or_default())).collect();
+    assert_eq!(declared, [(1, "3.200", 3), (2, "3.201", 1)], "{}", npth.contents);
+    let rows: Vec<_> = fabrication.drill_chart.rows.iter().filter(|row| row.plating == DrillPlating::NonPlated).cloned().collect();
+    assert_eq!(
+        rows,
+        [
+            DrillChartRow { plating: DrillPlating::NonPlated, tool: 1, diameter_nm: 3_200_000, size_mm: "3.200".into(), count: 3 },
+            DrillChartRow { plating: DrillPlating::NonPlated, tool: 2, diameter_nm: 3_201_000, size_mm: "3.201".into(), count: 1 },
+        ]
+    );
+}
+
 /// The outline view encloses exactly the profile the outline Gerber draws, in its output frame,
 /// and states the overall size to 0.01 mm. A cut-out is a contour but does not widen the box;
 /// an open outline line is not the board edge and is left out even when it lies farther out.
