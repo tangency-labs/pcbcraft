@@ -469,7 +469,10 @@ fn the_tracks_converge_where_asked() {
         let reply = route(&mut f.s, req).unwrap();
         for member in ["positive", "negative"] {
             let track = points(&reply, member);
-            assert_eq!(track[1].y_nm != track[0].y_nm, diagonal_first, "{converge} {member}: {track:?}");
+            // Converging at the pads, the 45° leg starts within the first half of the way to the
+            // centerline; a straight way out of the pad copper may come before it.
+            let diagonal = track.windows(2).position(|leg| leg[0].x_nm != leg[1].x_nm && leg[0].y_nm != leg[1].y_nm).unwrap();
+            assert_eq!(2 * (track[diagonal].x_nm - track[0].x_nm) < x + 2 * MM - track[0].x_nm, diagonal_first, "{converge} {member}: {track:?}");
         }
     }
     let mut req = request(&f, &[p(x + 2 * MM, y), p(x + 8 * MM, y)]);
