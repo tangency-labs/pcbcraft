@@ -352,9 +352,8 @@ impl BoardView<'_> {
         let moved_lands =
             moved_number.map(|number| super::track::lands_from_footprints(after.footprints_where(|f| f.id == number))).unwrap_or_default();
         moved_lands.iter().try_for_each(super::track::Land::validate_material)?;
-        let carried_boxes: Vec<[f64; 4]> = carried.iter().map(track_bounds).collect();
         let mut moved_boxes: Vec<[f64; 4]> = moved_lands.iter().map(|land| land.contour().bounds()).collect();
-        moved_boxes.extend(carried_boxes.iter().copied());
+        moved_boxes.extend(carried.iter().map(track_bounds));
         let near_moved = |b: [f64; 4]| moved_boxes.iter().any(|&m| boxes_overlap(b, m));
 
         let mut touched_raw = BTreeSet::new();
@@ -369,6 +368,7 @@ impl BoardView<'_> {
                 touched_raw.insert(raw);
             }
         }
+        let mut nearby_pads = BTreeSet::new();
         if !moved_boxes.is_empty() {
             for track in self.tracks() {
                 if near_moved(track_bounds(track))
@@ -391,7 +391,21 @@ impl BoardView<'_> {
                     touched_raw.insert(raw);
                 }
             }
-            if let Some(Ok(fill)) = self.filled_zones().filter(|_| !self.zones().is_empty()) {
+            let ready = self.filled_zones().filter(|_| !self.zones().is_empty()).and_then(Result::ok);
+            // The ready-fill rebuild joins direct pad contacts even far from the pour. Without
+            // it, only carried tracks can make new contact with stationary pads. The rebuild
+            // checks actual layers and contours; these boxes only select candidate nets.
+            if ready.is_some() || !carried.is_empty() {
+                for land in super::track::lands(self) {
+                    if land.key.0 != footprint && near_moved(land.contour().bounds()) {
+                        if let Some(&raw) = copper.pads.get(&land.key) {
+                            touched_raw.insert(raw);
+                        }
+                        nearby_pads.insert(land.key);
+                    }
+                }
+            }
+            if let Some(fill) = ready {
                 for (zone_idx, zone) in fill.zones.iter().enumerate() {
                     for (island_idx, island) in zone.islands.iter().enumerate() {
                         if moved_boxes.iter().any(|&b| island.region.may_intersect_box(b).unwrap_or(false))
@@ -400,18 +414,6 @@ impl BoardView<'_> {
                             touched_raw.insert(raw);
                         }
                     }
-                }
-            }
-        }
-        let mut near_carried_pads = BTreeSet::new();
-        if !carried_boxes.is_empty() {
-            let near_carried = |b: [f64; 4]| carried_boxes.iter().any(|&c| boxes_overlap(b, c));
-            for land in super::track::lands(self) {
-                if land.key.0 != footprint && near_carried(land.contour().bounds()) {
-                    if let Some(&raw) = copper.pads.get(&land.key) {
-                        touched_raw.insert(raw);
-                    }
-                    near_carried_pads.insert(land.key);
                 }
             }
         }
@@ -425,11 +427,11 @@ impl BoardView<'_> {
                     affected.insert(net_idx);
                     break 'terminals;
                 }
-                if !touched_raw.is_empty() || !near_carried_pads.is_empty() {
+                if !touched_raw.is_empty() || !nearby_pads.is_empty() {
                     let fp_id = format!("footprint-{}", fp.id);
                     for number in fp.pads_for(&key.terminal) {
                         let pad_key = (fp_id.clone(), number.as_str().to_owned());
-                        if near_carried_pads.contains(&pad_key) || copper.pads.get(&pad_key).is_some_and(|raw| touched_raw.contains(raw)) {
+                        if nearby_pads.contains(&pad_key) || copper.pads.get(&pad_key).is_some_and(|raw| touched_raw.contains(raw)) {
                             affected.insert(net_idx);
                             break 'terminals;
                         }
@@ -437,7 +439,7 @@ impl BoardView<'_> {
                 }
             }
         }
-        if !touched_raw.is_empty() || !near_carried_pads.is_empty() || moved_number.is_some() {
+        if !touched_raw.is_empty() || !nearby_pads.is_empty() || moved_number.is_some() {
             for (&fp, sets) in &super::pad_groups::accepted_jumpers(self) {
                 let fp_id = format!("footprint-{fp}");
                 for set in sets {
@@ -447,7 +449,7 @@ impl BoardView<'_> {
                     if Some(fp) == moved_number
                         || set.pads.iter().any(|pad| {
                             let pad_key = (fp_id.clone(), (*pad).to_owned());
-                            near_carried_pads.contains(&pad_key) || copper.pads.get(&pad_key).is_some_and(|raw| touched_raw.contains(raw))
+                            nearby_pads.contains(&pad_key) || copper.pads.get(&pad_key).is_some_and(|raw| touched_raw.contains(raw))
                         })
                     {
                         affected.insert(set.net);

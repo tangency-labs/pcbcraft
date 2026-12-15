@@ -128,7 +128,9 @@ The board status reports both airwires and unavailable endpoints when present.
 The app caches the engine result by view input authority, board target and document
 revision. Placement, accepted updates and Undo invalidate it; panning, zooming and
 visibility changes preserve authored state. Move and rotation previews recompute the
-spanning tree of each net with a pad on the moved footprint at the previewed position.
+spanning trees of the footprint’s nets and of nets it may touch or leave. With a
+ready fill, even an unconnected land can bridge two stationary pads on the same
+layer, away from the pour. The bridge does not become an airwire endpoint.
 Thin chrome-owned strokes are painted behind pads, independently of physical
 copper and technical-layer visibility.
 
