@@ -161,7 +161,13 @@ fn hover_until_previewed(h: &mut Harness<'_, PcbApp>, point: Point) {
         }
         h.step();
     }
-    panic!("no pair preview: {:?}", h.state().views.active.board.tracks.preparation_status());
+    let pair = &h.state().views.active.board.tracks.pair;
+    panic!(
+        "no pair preview: {:?} for {:?} after {:?}",
+        h.state().views.active.board.tracks.preparation_status(),
+        pair.requested().map(|request| request["centerline"].to_string()),
+        pair.fixed_centerline()
+    );
 }
 
 /// A track's layer, width, start and end.
