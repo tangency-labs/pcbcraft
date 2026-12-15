@@ -128,6 +128,7 @@ fn vias_step_out_at_forty_five_degrees_on_their_own_side() {
     let left = via_at(p(0, 0), d, Side::Left, 100_000);
     assert_eq!(left, p(141_422, 0));
     assert!(runs_straight(p(0, 0), p(1, 0), p(5, 0)) && !runs_straight(p(0, 0), p(1, 0), p(2, 1)));
+}
 
 /// Lanes around two corners stay at least their own pitch from each neighbour on every segment,
 /// with unequal pitches, and never drift more than rounding from it.
