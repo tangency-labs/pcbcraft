@@ -325,7 +325,9 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
     assert_eq!(groups.len(), 1);
     let id: Uuid = serde_json::from_value(groups[0]["id"].clone()).unwrap();
     assert_eq!(groups[0]["name"], "MIPI CSI");
-    assert_eq!(groups[0]["members"], expected["members"], "net members sort before pair members");
+    let mut members: Vec<Member> = serde_json::from_value(expected["members"].clone()).unwrap();
+    members.sort();
+    assert_eq!(groups[0]["members"], json!(members), "members are stored sorted: nets, then pairs by ID");
     assert_eq!(groups[0]["tolerance"], json!({"kind": "absolute", "length_nm": MM}));
     assert_eq!(window(h).selected, Some(id), "the created group stays selected");
 
