@@ -265,9 +265,13 @@ fn window_texts(h: &Harness<'_, PcbApp>) -> (Vec<String>, Vec<String>) {
     (labels, cells)
 }
 
-/// No drawn field label or table text of the window is elided, and every field label is
-/// drawn. Table rows below the visible part of the form may be left unpainted.
-fn assert_unelided(h: &Harness<'_, PcbApp>) {
+/// Field labels below the members table, checked with the bottom of the form in view.
+const BOTTOM_LABELS: [&str; 2] = ["Add net", "Add pair"];
+
+/// No drawn field label or table text of the window is elided, and every field label of the
+/// part in view is drawn: the bottom fields when `bottom`, the group's fields otherwise. Table
+/// rows outside the visible part of the form may be left unpainted.
+fn assert_unelided(h: &Harness<'_, PcbApp>, bottom: bool) {
     let (labels, cells) = window_texts(h);
     let mut drawn = BTreeSet::new();
     for shape in &h.output().shapes {
@@ -278,7 +282,7 @@ fn assert_unelided(h: &Harness<'_, PcbApp>) {
             drawn.insert(text.galley.job.text.clone());
         }
     }
-    for label in &labels {
+    for label in labels.iter().filter(|label| BOTTOM_LABELS.contains(&label.as_str()) == bottom) {
         assert!(drawn.contains(label), "{label} is drawn at {:?}", h.ctx.content_rect().size());
     }
 }
@@ -350,12 +354,14 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
         }
     }
     // The field labels are checked with the top of the form in view.
-    reveal(h, &format!("{scope}:name"));
-    assert_unelided(h);
-    h.set_size(egui::vec2(1000., 700.));
-    h.run();
-    reveal(h, &format!("{scope}:name"));
-    assert_unelided(h);
+    for size in [egui::vec2(1600., 1000.), egui::vec2(1000., 700.)] {
+        h.set_size(size);
+        h.run();
+        reveal(h, &format!("{scope}:name"));
+        assert_unelided(h, false);
+        reveal(h, &format!("{scope}:add_pair"));
+        assert_unelided(h, true);
+    }
     h.set_size(egui::vec2(1600., 1000.));
     h.run();
 
