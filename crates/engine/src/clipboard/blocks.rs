@@ -403,14 +403,86 @@ fn copied_sheet_anchors(context: &Project, view: &Project, original: Option<&Sch
         .collect()
 }
 
+/// Partition one prefix's copied vector buses into connected components that share at least one
+/// expanded member name, returning `(expanded_members, union_find_parents, anchored_roots)`.
+fn partition_bus_group(
+    labels: &[crate::net_labels::Label],
+    indices: &[usize],
+    anchors: &HashSet<String>,
+) -> (Vec<Vec<String>>, Vec<usize>, HashSet<usize>) {
+    let expanded: Vec<Vec<String>> =
+        indices.iter().map(|&index| crate::net_labels::bus::members(&labels[index].name).unwrap_or_default()).collect();
+    let mut parents: Vec<usize> = (0..indices.len()).collect();
+    let mut owner: HashMap<&str, usize> = HashMap::new();
+    for (slot, members) in expanded.iter().enumerate() {
+        for member in members {
+            if let Some(&first) = owner.get(member.as_str()) {
+                let a = find_root(&mut parents, first);
+                let b = find_root(&mut parents, slot);
+                if a != b {
+                    parents[b] = a;
+                }
+            } else {
+                owner.insert(member.as_str(), slot);
+            }
+        }
+    }
+    let mut anchored_roots: HashSet<usize> = HashSet::new();
+    for (slot, members) in expanded.iter().enumerate() {
+        if members.iter().any(|member| anchors.contains(member)) {
+            anchored_roots.insert(find_root(&mut parents, slot));
+        }
+    }
+    (expanded, parents, anchored_roots)
+}
+
+/// Report whether copied vector buses placed onto an existing destination sheet contain an
+/// anchored bus component that also carries any unanchored member name. Those selections are
+/// wrapped into a child sheet scope on insertion so unanchored members stay attached to their
+/// bus without shorting across copies or into the destination sheet.
+fn sheet_has_mixed_anchored_bus(context: &Project, sheet: &SchematicSheet, original: &SchematicSheet) -> bool {
+    let old_net_labels = original.net_labels.len();
+    if old_net_labels >= sheet.net_labels.len() {
+        return false;
+    }
+    let mut bus_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (offset, label) in sheet.net_labels[old_net_labels..].iter().enumerate() {
+        if label.style == crate::net_labels::Style::Bus
+            && let Some((prefix, _)) = label.name.split_once('[')
+        {
+            bus_groups.entry(prefix.to_owned()).or_default().push(old_net_labels + offset);
+        }
+    }
+    if bus_groups.is_empty() {
+        return false;
+    }
+    let Some(view) = context.for_sheet(SheetTarget { project: context.id(), sheet: sheet.sheet_id }) else {
+        return false;
+    };
+    let anchors = copied_sheet_anchors(context, &view, Some(original));
+    if anchors.is_empty() {
+        return false;
+    }
+    for indices in bus_groups.into_values() {
+        let (expanded, mut parents, anchored_roots) = partition_bus_group(&sheet.net_labels, &indices, &anchors);
+        for (slot, members) in expanded.iter().enumerate() {
+            if anchored_roots.contains(&find_root(&mut parents, slot)) && members.iter().any(|member| !anchors.contains(member)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Reserve authored and resolved electrical names across `next` before allocating local suffixes.
 /// Group copied same-sheet local labels by resolved electrical name, keeping any group whose
 /// resolved name matches a copied global label, power terminal or hierarchical port on that
 /// sheet while isolating unanchored local groups. Vector bus labels without anchored members
 /// isolate their prefix (`D[0..7]` -> `D~1_[0..7]`) together with their same-sheet local member
 /// labels (`D0` -> `D~1_0`), checking generated bus and member names against the reserved set.
-/// Buses sharing any member with an anchored bus keep their authored bus and member names while
-/// disjoint purely local buses still isolate.
+/// On newly created child sheets, buses sharing any member with an anchored bus keep their
+/// authored bus and member names (isolated per child sheet) while disjoint purely local buses
+/// still isolate; existing destination sheets never treat unanchored bus members as anchors.
 fn isolate_local_names(next: &mut Project, originals: &HashMap<Uuid, &SchematicSheet>) {
     let context = next.clone();
     let mut reserved = reserved_electrical_names(&context);
@@ -437,36 +509,15 @@ fn isolate_local_names(next: &mut Project, originals: &HashMap<Uuid, &SchematicS
         }
         let labels = Arc::make_mut(&mut sheet.net_labels);
         for (prefix, indices) in bus_groups {
-            let expanded: Vec<Vec<String>> =
-                indices.iter().map(|&index| crate::net_labels::bus::members(&labels[index].name).unwrap_or_default()).collect();
-            let mut parents: Vec<usize> = (0..indices.len()).collect();
-            let mut owner: HashMap<&str, usize> = HashMap::new();
-            for (slot, members) in expanded.iter().enumerate() {
-                for member in members {
-                    if let Some(&first) = owner.get(member.as_str()) {
-                        let a = find_root(&mut parents, first);
-                        let b = find_root(&mut parents, slot);
-                        if a != b {
-                            parents[b] = a;
-                        }
-                    } else {
-                        owner.insert(member.as_str(), slot);
-                    }
-                }
-            }
-            let mut anchored_roots: HashSet<usize> = HashSet::new();
-            for (slot, members) in expanded.iter().enumerate() {
-                if members.iter().any(|member| anchors.contains(member)) {
-                    anchored_roots.insert(find_root(&mut parents, slot));
-                }
-            }
-            drop(owner);
+            let (expanded, mut parents, anchored_roots) = partition_bus_group(labels, &indices, &anchors);
             let mut local_indices = Vec::new();
             let mut local_members = BTreeSet::new();
             let mut max_range_chars = 0usize;
             for (slot, (&index, members)) in indices.iter().zip(expanded).enumerate() {
                 if anchored_roots.contains(&find_root(&mut parents, slot)) {
-                    anchors.extend(members);
+                    if original.is_none() {
+                        anchors.extend(members);
+                    }
                 } else {
                     max_range_chars = max_range_chars.max(labels[index].name[prefix.len()..].chars().count());
                     local_indices.push(index);
@@ -579,6 +630,21 @@ impl Session {
             fragment.placed(&destination, at, first_id, &options)?
         };
         let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
+        let dest_id = destination.sheet_target().id();
+        if let Some(placed_dest) = next.sheets.iter().find(|sheet| sheet.sheet_id == dest_id)
+            && let Some(&original) = originals.get(&dest_id)
+            && sheet_has_mixed_anchored_bus(&next, placed_dest, original)
+        {
+            let root = Arc::make_mut(&mut fragment.project).sheet_mut();
+            if root.page.is_none() {
+                root.page = destination.page();
+            }
+            if root.parameters.is_empty() {
+                root.parameters = destination.sheets[destination.sheet_index].parameters.clone();
+            }
+            wrap(&mut fragment)?;
+            (next, _) = fragment.placed_hierarchy(&destination, at, first_id, &options, true)?;
+        }
         isolate_local_names(&mut next, &originals);
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;

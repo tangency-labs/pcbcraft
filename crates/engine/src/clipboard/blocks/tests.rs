@@ -557,21 +557,27 @@ fn bus_labels_isolate_with_local_members_and_keep_anchored_buses() {
     assert_ne!(electrical.net_index_for(a3_pins[0]).unwrap(), electrical.net_index_for(a3_pins[1]).unwrap());
 }
 
-/// Flat selections with a global-anchored vector bus keep its non-anchored local member attached
-/// while isolating a disjoint purely local bus sharing the same prefix across insertions.
+/// Flat selections with a mixed or overlapping anchored vector bus are wrapped into their own
+/// child sheet scope on insertion (reflected in preview and commit) so unanchored local members
+/// stay attached to their bus without shorting across copies or into pre-existing destination
+/// nets (including templated labels), while global anchors still join and disjoint purely local
+/// buses isolate. Fully anchored flat buses stay on the destination sheet without wrapping.
 #[test]
 fn flat_block_keeps_mixed_anchored_bus_members_and_isolates_disjoint_same_prefix_bus() {
     let mut source = Session::default();
     source.apply("project.new", &json!({"name":"Flat bus source"})).unwrap();
     let root = source.project().unwrap().sheet_target();
-    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
-    apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":24*GRID_NM,"y_nm":0}));
+    for index in 0..3 {
+        apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":root.id(),"definition":"resistor","x_nm":index*24*GRID_NM,"y_nm":0}));
+    }
     apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G[0..1]","style":"bus","x_nm":0,"y_nm":-12*GRID_NM}));
     apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G0","style":"global","x_nm":-10*GRID_NM,"y_nm":-6*GRID_NM}));
     apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G1","style":"local","x_nm":10*GRID_NM,"y_nm":-6*GRID_NM}));
-    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G[2..3]","style":"bus","x_nm":24*GRID_NM,"y_nm":-12*GRID_NM}));
-    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G2","style":"local","x_nm":18*GRID_NM,"y_nm":-6*GRID_NM}));
-    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G3","style":"local","x_nm":34*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G[1..2]","style":"bus","x_nm":24*GRID_NM,"y_nm":-12*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G2","style":"local","x_nm":24*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G[3..4]","style":"bus","x_nm":48*GRID_NM,"y_nm":-12*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G3","style":"local","x_nm":42*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(&mut source, net_labels::ADD, json!({"sheet":root.id(),"name":"G4","style":"local","x_nm":58*GRID_NM,"y_nm":-6*GRID_NM}));
 
     let view = source.project().unwrap().for_sheet(root).unwrap();
     let pins: Vec<_> = view.symbols().iter().map(|symbol| symbol.terminals()).collect();
@@ -579,7 +585,8 @@ fn flat_block_keeps_mixed_anchored_bus_members_and_isolates_disjoint_same_prefix
     connect(&mut source, root, WireEndpoint::Terminal(pins[0][0]), WireEndpoint::NetLabel(label_id("G0")));
     connect(&mut source, root, WireEndpoint::Terminal(pins[0][1]), WireEndpoint::NetLabel(label_id("G1")));
     connect(&mut source, root, WireEndpoint::Terminal(pins[1][0]), WireEndpoint::NetLabel(label_id("G2")));
-    connect(&mut source, root, WireEndpoint::Terminal(pins[1][1]), WireEndpoint::NetLabel(label_id("G3")));
+    connect(&mut source, root, WireEndpoint::Terminal(pins[2][0]), WireEndpoint::NetLabel(label_id("G3")));
+    connect(&mut source, root, WireEndpoint::Terminal(pins[2][1]), WireEndpoint::NetLabel(label_id("G4")));
 
     let view = source.project().unwrap().for_sheet(root).unwrap();
     let items = json!({
@@ -593,36 +600,139 @@ fn flat_block_keeps_mixed_anchored_bus_members_and_isolates_disjoint_same_prefix
             .unwrap()
             .to_owned();
 
+    // Destination project resolves `${PROJECTNAME}` to `G1` on the root sheet.
     let mut target = Session::default();
-    target.apply("project.new", &json!({"name":"Flat bus destination"})).unwrap();
+    target.apply("project.new", &json!({"name":"G1"})).unwrap();
     let dest_root = target.project().unwrap().sheet_target();
+    apply(&mut target, crate::PLACE_SYMBOL, json!({"sheet":dest_root.id(),"definition":"resistor","x_nm":0,"y_nm":40*GRID_NM}));
+    apply(&mut target, net_labels::ADD, json!({"sheet":dest_root.id(),"name":"${PROJECTNAME}","style":"local","x_nm":0,"y_nm":34*GRID_NM}));
+    let dest_view = target.project().unwrap().for_sheet(dest_root).unwrap();
+    let dest_g1_pin = dest_view.symbols()[0].terminals()[0];
+    let dest_g1_label = dest_view.net_labels()[0].id;
+    connect(&mut target, dest_root, WireEndpoint::Terminal(dest_g1_pin), WireEndpoint::NetLabel(dest_g1_label));
+
+    let before_revision = target.revision();
+    let preview = target
+        .execute(INSERT, &json!({"sheet":dest_root.id(),"text":block_text,"x_nm":0,"y_nm":0,"dry_run":true,"expected_revision":before_revision}))
+        .unwrap();
+    assert_eq!(target.revision(), before_revision);
+    assert_eq!(preview["block_preview"]["counts"]["sheets"], 1);
+    let preview_sheet = preview["block_preview"]["sheets"][0].as_str().unwrap().to_owned();
+    let preview_labels: Vec<(&str, &str)> = preview["block_preview"]["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| (entry["sheet"].as_str().unwrap(), entry["name"].as_str().unwrap()))
+        .collect();
+    assert!(preview_labels.iter().all(|(sheet, _)| *sheet == preview_sheet));
+    assert_eq!(
+        preview_labels.iter().map(|(_, name)| *name).collect::<Vec<_>>(),
+        vec!["G[0..1]", "G0", "G1", "G[1..2]", "G2", "G~1_[3..4]", "G~1_3", "G~1_4"]
+    );
+
     apply(&mut target, INSERT, json!({"sheet":dest_root.id(),"text":block_text,"x_nm":0,"y_nm":0}));
     apply(&mut target, INSERT, json!({"sheet":dest_root.id(),"text":block_text,"x_nm":60*GRID_NM,"y_nm":0}));
 
-    let project = target.project().unwrap();
-    assert_eq!(project.sheets().count(), 1);
-    let sheet = project.for_sheet(dest_root).unwrap();
-    let anchored: Vec<_> = sheet.net_labels().iter().filter(|l| l.style == net_labels::Style::Bus && l.name == "G[0..1]").collect();
-    let isolated: Vec<_> = sheet.net_labels().iter().filter(|l| l.style == net_labels::Style::Bus && l.name.starts_with("G~")).collect();
-    assert_eq!(anchored.len(), 2);
-    assert_eq!(isolated.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), vec!["G~1_[2..3]", "G~2_[2..3]"]);
+    let project = target.snapshot().unwrap();
+    let children: Vec<_> = project.sheets().filter(|sheet| sheet.target != dest_root).collect();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].name, preview_sheet);
+    assert_eq!(project.for_sheet(dest_root).unwrap().sheet_symbols().len(), 2);
 
-    for bus in anchored {
-        let inspected = target.execute(net_labels::bus::INSPECT, &json!({"sheet":dest_root.id(),"id":bus.object_id()})).unwrap();
+    let mut g0_pins = Vec::new();
+    let mut g1_pins = Vec::new();
+    let mut g2_pins = Vec::new();
+    let mut g0_nets = Vec::new();
+    let mut g1_nets = Vec::new();
+    let mut g2_nets = Vec::new();
+    let mut isolated_bus_names = Vec::new();
+    let mut isolated_member_nets = BTreeSet::new();
+    for child in &children {
+        let sheet = project.for_sheet(child.target).unwrap();
+        let anchored = sheet.net_labels().iter().find(|l| l.style == net_labels::Style::Bus && l.name == "G[0..1]").unwrap();
+        let overlap = sheet.net_labels().iter().find(|l| l.style == net_labels::Style::Bus && l.name == "G[1..2]").unwrap();
+        let isolated = sheet.net_labels().iter().find(|l| l.style == net_labels::Style::Bus && l.name.starts_with("G~")).unwrap();
+        isolated_bus_names.push(isolated.name.clone());
+
+        let inspected = target.execute(net_labels::bus::INSPECT, &json!({"sheet":child.target.id(),"id":anchored.object_id()})).unwrap();
         assert_eq!(inspected["members"][0]["name"], "G0");
         assert_eq!(inspected["members"][1]["name"], "G1");
-        assert!(inspected["members"][0]["net"].is_string());
-        assert!(inspected["members"][1]["net"].is_string());
-        assert_ne!(inspected["members"][0]["net"], inspected["members"][1]["net"]);
-    }
-    let mut isolated_member_nets = BTreeSet::new();
-    for bus in isolated {
-        let inspected = target.execute(net_labels::bus::INSPECT, &json!({"sheet":dest_root.id(),"id":bus.object_id()})).unwrap();
-        for member in inspected["members"].as_array().unwrap() {
+        let g0_net = inspected["members"][0]["net"].as_str().unwrap().to_owned();
+        let g1_net = inspected["members"][1]["net"].as_str().unwrap().to_owned();
+        assert_ne!(g0_net, g1_net);
+        g0_nets.push(g0_net);
+        g1_nets.push(g1_net.clone());
+
+        let overlap_inspected = target.execute(net_labels::bus::INSPECT, &json!({"sheet":child.target.id(),"id":overlap.object_id()})).unwrap();
+        assert_eq!(overlap_inspected["members"][0]["name"], "G1");
+        assert_eq!(overlap_inspected["members"][1]["name"], "G2");
+        assert_eq!(overlap_inspected["members"][0]["net"].as_str().unwrap(), g1_net);
+        let g2_net = overlap_inspected["members"][1]["net"].as_str().unwrap().to_owned();
+        assert_ne!(g1_net, g2_net);
+        g2_nets.push(g2_net);
+
+        let local_inspected = target.execute(net_labels::bus::INSPECT, &json!({"sheet":child.target.id(),"id":isolated.object_id()})).unwrap();
+        for member in local_inspected["members"].as_array().unwrap() {
             assert!(isolated_member_nets.insert(member["net"].as_str().unwrap().to_owned()));
         }
+
+        let child_pins: Vec<_> = sheet.symbols().iter().map(|symbol| symbol.terminals()).collect();
+        g0_pins.push(child_pins[0][0]);
+        g1_pins.push(child_pins[0][1]);
+        g2_pins.push(child_pins[1][0]);
     }
+
+    assert_eq!(isolated_bus_names, vec!["G~1_[3..4]", "G~2_[3..4]"]);
     assert_eq!(isolated_member_nets.len(), 4);
+    assert_eq!(g0_nets[0], g0_nets[1]);
+    assert_ne!(g1_nets[0], g1_nets[1]);
+    assert_ne!(g2_nets[0], g2_nets[1]);
+
+    let electrical = project.electrical_connectivity();
+    let dest_g1_net = electrical.net_index_for(dest_g1_pin).unwrap();
+    // Global G0 joins across copies; unanchored local G1 and G2 stay isolated across copies and
+    // separate from the pre-existing `${PROJECTNAME}` (`G1`) net on the destination root sheet.
+    assert_eq!(electrical.net_index_for(g0_pins[0]).unwrap(), electrical.net_index_for(g0_pins[1]).unwrap());
+    assert_ne!(electrical.net_index_for(g1_pins[0]).unwrap(), electrical.net_index_for(g1_pins[1]).unwrap());
+    assert_ne!(electrical.net_index_for(g1_pins[0]).unwrap(), dest_g1_net);
+    assert_ne!(electrical.net_index_for(g1_pins[1]).unwrap(), dest_g1_net);
+    assert_ne!(electrical.net_index_for(g2_pins[0]).unwrap(), electrical.net_index_for(g2_pins[1]).unwrap());
+
+    // A fully anchored flat bus (every member is a real global/power anchor) remains flat.
+    let mut full_source = Session::default();
+    full_source.apply("project.new", &json!({"name":"Fully anchored bus"})).unwrap();
+    let full_root = full_source.project().unwrap().sheet_target();
+    apply(&mut full_source, crate::PLACE_SYMBOL, json!({"sheet":full_root.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    apply(&mut full_source, net_labels::ADD, json!({"sheet":full_root.id(),"name":"H[0..1]","style":"bus","x_nm":0,"y_nm":-12*GRID_NM}));
+    apply(&mut full_source, net_labels::ADD, json!({"sheet":full_root.id(),"name":"H0","style":"global","x_nm":-10*GRID_NM,"y_nm":-6*GRID_NM}));
+    apply(&mut full_source, net_labels::ADD, json!({"sheet":full_root.id(),"name":"H1","style":"global","x_nm":10*GRID_NM,"y_nm":-6*GRID_NM}));
+    let full_view = full_source.project().unwrap().for_sheet(full_root).unwrap();
+    let full_pins = full_view.symbols()[0].terminals();
+    let full_id = |name: &str| full_view.net_labels().iter().find(|l| l.name == name).unwrap().id;
+    connect(&mut full_source, full_root, WireEndpoint::Terminal(full_pins[0]), WireEndpoint::NetLabel(full_id("H0")));
+    connect(&mut full_source, full_root, WireEndpoint::Terminal(full_pins[1]), WireEndpoint::NetLabel(full_id("H1")));
+    let full_view = full_source.project().unwrap().for_sheet(full_root).unwrap();
+    let full_items = json!({
+        "symbols": full_view.symbols().iter().map(|s| s.id()).collect::<Vec<_>>(),
+        "wires": full_view.wires().iter().map(|w| w.id()).collect::<Vec<_>>(),
+        "net_labels": full_view.net_labels().iter().map(|l| l.object_id()).collect::<Vec<_>>(),
+    });
+    let full_block = full_source
+        .execute(CAPTURE, &json!({"name":"Full global bus","sheet":full_root.id(),"items":full_items,"expected_revision":full_source.revision()}))
+        .unwrap()["block"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sheets_before = target.project().unwrap().sheets().count();
+    apply(&mut target, INSERT, json!({"sheet":dest_root.id(),"text":full_block,"x_nm":120*GRID_NM,"y_nm":0}));
+    apply(&mut target, INSERT, json!({"sheet":dest_root.id(),"text":full_block,"x_nm":160*GRID_NM,"y_nm":0}));
+    let project = target.snapshot().unwrap();
+    assert_eq!(project.sheets().count(), sheets_before);
+    let root_view = project.for_sheet(dest_root).unwrap();
+    let root_symbols: Vec<_> = root_view.symbols().iter().map(|s| s.terminals()).collect();
+    let electrical = project.electrical_connectivity();
+    assert_eq!(electrical.net_index_for(root_symbols[1][0]).unwrap(), electrical.net_index_for(root_symbols[2][0]).unwrap());
+    assert_eq!(electrical.net_index_for(root_symbols[1][1]).unwrap(), electrical.net_index_for(root_symbols[2][1]).unwrap());
 }
 
 /// Build a native symbol source containing one published lifecycle assertion for adoption tests.

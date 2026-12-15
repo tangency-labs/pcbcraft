@@ -76,12 +76,18 @@ allocating IDs or modifying project state:
 - Vector bus labels whose members are purely local isolate their prefix with a
   unique `~N_` suffix alongside their same-sheet local member labels (for
   example `D[0..7]` -> `D~1_[0..7]` and `D0` -> `D~1_0`), keeping bus grammar
-  and `schematic.inspect_bus_members` resolution intact. Vector buses with an
-  anchored global, power-terminal or hierarchical-port member (and any bus
-  overlapping them on a member) retain their bus name and same-sheet member
-  names so `schematic.inspect_bus_members` stays intact, while disjoint purely
-  local buses sharing the same prefix still isolate and wrapped child sheets
-  keep non-anchored members isolated per sheet.
+  and `schematic.inspect_bus_members` resolution intact. Vector buses whose
+  members are all anchored (global labels or power terminals) remain on the
+  destination sheet with their authored names. A flat selection containing a
+  mixed anchored vector bus (a bus or overlapping bus group with both an
+  anchored member and an unanchored member) is wrapped in its own child sheet
+  symbol on insertion—reflected in `block_preview`—so the anchored member still
+  joins globally, `schematic.inspect_bus_members` keeps the bus and member
+  names intact, unanchored members stay isolated per copy and separate from the
+  destination sheet, and disjoint purely local buses sharing the same prefix
+  still isolate. Wrapped child sheets likewise keep non-anchored members of
+  anchored or overlapping buses isolated per sheet while isolating disjoint
+  purely local buses.
 - Global net labels, power-terminal names and exposed hierarchical port names
   keep their authored names.
 - Pass `dry_run: true` to run the same validation and preparation path without
