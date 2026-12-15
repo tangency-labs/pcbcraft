@@ -3121,9 +3121,8 @@ impl PcbApp {
     /// a canvas tool, after popups have priority.
     /// Read the armed pair or bundle tool's keys into its requests: the sideways step, corner
     /// radius and corner shortcuts, then Enter or End to finish, as KiCad's pair router does,
-    /// Backspace, `/` and V for a via pair. Called
-    /// before the board's tool shortcuts while a pair route is in progress, so none of them can
-    /// replace the tool, and after them otherwise.
+    /// Backspace, `/` and V for a via pair. Called before the board's tool shortcuts while a pair
+    /// route is in progress, so none of them can replace the tool, and after them otherwise.
     fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
         let group = self.views.active.board.tracks.bundle.tool;
         if self.keymap.consume(ctx, keymap::BOARD_ROUTE_OFFSET) {
