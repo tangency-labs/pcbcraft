@@ -987,7 +987,6 @@ pub(super) fn interact(
                 state.pair.drop_draft();
                 state.pair.draft =
                     Some(Draft { source, layer: layer.to_owned(), changes: Vec::new(), pair, start, points, steps: Vec::new(), clearance_nm });
-                out.advanced = true;
             }
             Err(error) => out.error = Some(error),
         }
