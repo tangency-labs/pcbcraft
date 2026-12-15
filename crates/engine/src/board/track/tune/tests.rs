@@ -262,13 +262,13 @@ fn a_bump_crossing_a_joined_spur_away_from_its_joint_is_refused() {
     let (mut s, _, _, _, middle, away) = tunable();
     let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
     let direction = (segment.end.x_nm - segment.start.x_nm).signum();
-    let spur_end = Point { x_nm: segment.start.x_nm + direction * 4_000_000, y_nm: segment.start.y_nm + 800_000 };
+    let spur_end = Point { x_nm: segment.start.x_nm + direction * 6_000_000, y_nm: segment.start.y_nm + 1_200_000 };
     route(&mut s, segment.layer, &[segment.start, spur_end]).unwrap();
     let spur = view(&s).tracks().iter().find(|t| (t.start, t.end) == (segment.start, spur_end)).unwrap().id;
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
     let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
-        "from_nm":2_000_000,"to_nm":4_500_000});
+        "from_nm":2_000_000,"to_nm":6_000_000});
     let error = tune(&mut s, request).unwrap_err();
     assert!(error.contains(&format!("track {spur}")) && error.contains("away from where the segment joins it"), "{error}");
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
