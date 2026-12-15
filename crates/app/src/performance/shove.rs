@@ -103,8 +103,11 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize) -> 
         return Err("shove iterations must be between 1 and 1000".into());
     }
     let artifact = load_artifact(artifact_json)?;
+    if artifact.recipe.starts_with("shove-pour-v1-") {
+        return run_joints(&artifact, environment, iterations, digest(artifact_json.as_bytes()), true);
+    }
     if artifact.recipe.starts_with("shove-joints-v1-") {
-        return run_joints(&artifact, environment, iterations, digest(artifact_json.as_bytes()));
+        return run_joints(&artifact, environment, iterations, digest(artifact_json.as_bytes()), false);
     }
     if !artifact.recipe.starts_with("shove-v1-") {
         return Err("use a saved shove-v1 derivative".into());
@@ -375,6 +378,71 @@ pub fn joint_fixture(artifact_json: &str, revision: &str) -> Result<String> {
     serde_json::to_string(&artifact).map_err(|e| e.to_string())
 }
 
+/// Extend a saved joint workload for routing over filled copper (#612): close a Board Outline
+/// around all copper and pour the first registered net over the via route. With a second
+/// registered net the via takes it and that net is poured beside the route without touching the
+/// via; on a one-net board the via keeps no net inside the first pour. The via still
+/// moves, so the plan matches the joint case while checking plane contacts against ready fill.
+/// UUIDs are allocated by the commands, so the generated archive is saved once for replay.
+pub fn pour_fixture(artifact_json: &str, revision: &str) -> Result<String> {
+    let mut artifact = load_artifact(artifact_json)?;
+    if !artifact.recipe.starts_with("shove-joints-v1-") || revision.trim().is_empty() {
+        return Err("pour fixtures require a saved shove-joints-v1 artifact and generator revision".into());
+    }
+    let mut session = Session::default();
+    session.open_snapshot(decode_packed(&artifact.project)?.project);
+    let board = artifact.board;
+    let front = front(&session, board)?;
+    let at = point(-55_000_000, -60_000_000);
+    let (outline, bounds, via) = {
+        let view = session.project().and_then(|p| p.board_view(board)).ok_or("missing board")?;
+        let outline = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).ok_or("missing outline layer")?.id;
+        let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+        let ends = view.tracks().iter().flat_map(|t| [t.start, t.end]);
+        for p in ends.chain(view.vias().iter().map(|v| v.at)).chain(view.footprints().map(|f| f.position)) {
+            bounds = [bounds[0].min(p.x_nm), bounds[1].min(p.y_nm), bounds[2].max(p.x_nm), bounds[3].max(p.y_nm)];
+        }
+        let via = view.vias().iter().find(|v| v.at == at).ok_or("missing fixture via")?.id;
+        (outline, bounds, via)
+    };
+    if bounds[0] > bounds[2] {
+        return Err("pour fixture board has no copper".into());
+    }
+    // Pads extend beyond their footprint origins; a wide margin keeps all copper inside.
+    let margin = 20_000_000;
+    let [x0, y0, x1, y1] = [bounds[0] - margin, bounds[1] - margin, bounds[2] + margin, bounds[3] + margin];
+    fixture::apply(
+        &mut session,
+        pcbcraft_engine::ADD_DRAWING,
+        json!({"board":board.board,"layer":outline,"closed":true,"points":[point(x0,y0),point(x1,y0),point(x1,y1),point(x0,y1)]}),
+    )?;
+    let registry = session.snapshot().ok_or("missing project")?.inspect_net_registry()?;
+    // With a second registered net the via takes it and a pour of its own net sits beside the
+    // route. The channels board has one net, so its via keeps no net and sits in the first
+    // net's pour, as a foreign via does.
+    let target = |net: &Value| json!({"kind":"derived","anchor":net["anchor"]});
+    let plane = target(registry["nets"].get(0).ok_or("pour fixtures need a registered net")?);
+    let rectangle = |x0: i64, y0: i64, x1: i64, y1: i64| json!([point(x0, y0), point(x1, y0), point(x1, y1), point(x0, y1)]);
+    let mut zones = vec![(plane, rectangle(-65_000_000, -68_000_000, -45_000_000, -52_000_000))];
+    if let Some(net) = registry["nets"].get(1) {
+        let own = target(net);
+        fixture::apply(&mut session, pcbcraft_engine::SET_VIA_NET, json!({"board":board.board,"vias":[via],"target":own}))?;
+        zones.push((own, rectangle(-65_000_000, -76_000_000, -45_000_000, -71_000_000)));
+    }
+    for (target, points) in zones {
+        fixture::apply(
+            &mut session,
+            pcbcraft_engine::board::zones::ADD_ZONE,
+            json!({"board":board.board,"layer":front,"target":target,"points":points}),
+        )?;
+    }
+    artifact.recipe = format!("shove-pour-v1-{}", artifact.recipe);
+    artifact.generator_revision = revision.to_owned();
+    artifact.project = pcbcraft_engine::persistence::encode_packed(session.snapshot().ok_or("missing project")?).map_err(|e| e.to_string())?;
+    artifact.project_sha256 = digest(&artifact.project);
+    serde_json::to_string(&artifact).map_err(|e| e.to_string())
+}
+
 /// Measure the bounded preparation and atomic publication of one edit. Capture the independent
 /// drag preview before publication so that the fixture can compare it to the published geometry.
 fn replay_edit(
@@ -445,7 +513,10 @@ fn replay_drag(
 
 /// Measure via planning, follower validation and connected drag using two fresh sessions per iteration.
 /// Exhaustive clearance, native reopen and exact history checks run outside the timed boundaries.
-fn run_joints(artifact: &Artifact, environment: Environment, iterations: usize, artifact_hash: String) -> Result<Value> {
+/// With `poured`, each via session pours its zones before planning, outside the timings, and the
+/// first iteration checks that the design check finds no clearance, short or fill problem at the
+/// moved via once the board refills around it.
+fn run_joints(artifact: &Artifact, environment: Environment, iterations: usize, artifact_hash: String, poured: bool) -> Result<Value> {
     let project = decode_packed(&artifact.project)?.project;
     let mut source = Session::default();
     source.open_snapshot(project.clone());
@@ -478,6 +549,12 @@ fn run_joints(artifact: &Artifact, environment: Environment, iterations: usize, 
     for iteration in 0..iterations {
         let mut session = Session::default();
         session.open_snapshot(project.clone());
+        if poured {
+            let state = session.execute(pcbcraft_engine::REFILL_ZONES, &json!({"board":board.board})).map_err(|e| e.to_string())?;
+            if state["zone_fill"]["result"]["state"] != "ready" {
+                return Err(format!("pour fixture did not fill: {state}"));
+            }
+        }
         let context = session.route_planning(board).map_err(|e| e.to_string())?;
         let budget = request.mode.default_probe_budget();
         let mut job = session.prepare_route_plan(&context, request.clone(), budget).map_err(|e| e.to_string())?;
@@ -507,6 +584,16 @@ fn run_joints(artifact: &Artifact, environment: Environment, iterations: usize, 
         {
             return Err("route, via and followers disagree with plan".into());
         }
+        if iteration == 0 && poured {
+            use pcbcraft_engine::board::drc::Kind;
+            let report = result.check_design(result.effective_rules().values);
+            let name = via.to_string();
+            if report.counts.contains_key(&Kind::ZoneFillUnavailable)
+                || report.violations.iter().any(|v| matches!(v.kind, Kind::Clearance | Kind::Short) && v.items.contains(&name))
+            {
+                return Err(format!("the design check disagrees with the poured via move: {:?}", report.violations));
+            }
+        }
         if iteration == 0 {
             verify_changed(&mut session, &project, board, followers.iter().map(|t| t.id).chain([via]).collect())?;
         }
@@ -514,6 +601,6 @@ fn run_joints(artifact: &Artifact, environment: Environment, iterations: usize, 
         first = Some(plan);
     }
     Ok(
-        json!({"schema":"pcbcraft-shove-joints/1","environment":environment,"recipe":artifact.recipe,"iterations":iterations,"artifact_sha256":artifact_hash,"project_sha256":artifact.project_sha256,"via_plan":first,"budget":request.mode.default_probe_budget(),"metrics":samples.into_iter().map(|(id,s)|Metric::new(&id,s)).collect::<Vec<_>>(),"correctness":"source-addressed via center and two layer endpoints; connected D drag and previewed rail path; exhaustive changed copper, native reopen, exact Undo/Redo","unmeasured":["visible latency","allocator overhead"]}),
+        json!({"schema":"pcbcraft-shove-joints/1","environment":environment,"recipe":artifact.recipe,"iterations":iterations,"artifact_sha256":artifact_hash,"project_sha256":artifact.project_sha256,"via_plan":first,"budget":request.mode.default_probe_budget(),"metrics":samples.into_iter().map(|(id,s)|Metric::new(&id,s)).collect::<Vec<_>>(),"poured":poured,"correctness":"source-addressed via center and two layer endpoints; connected D drag and previewed rail path; exhaustive changed copper, native reopen, exact Undo/Redo; poured boards: post-commit design check at the moved via","unmeasured":["visible latency","allocator overhead","refill after the edit"]}),
     )
 }

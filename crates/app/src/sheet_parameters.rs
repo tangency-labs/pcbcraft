@@ -168,7 +168,7 @@ fn add(scope: Scope, rows: &[Row], name: &str) -> Result<Change, String> {
 
 /// Draw one scope's editable rows and a New field that adds an empty parameter when left. A name
 /// that already exists stays in the field with an error. Returns the edit to submit, if any.
-fn scope_rows(ui: &mut Ui, project: &Project, sheet: SheetTarget, scope: Scope, drafts: &mut Drafts) -> Option<Change> {
+fn scope_rows(ui: &mut Ui, project: &Project, sheet: SheetTarget, scope: Scope, drafts: &mut Drafts, handle: &str) -> Option<Change> {
     let mut change = None;
     let rows = project.parameter_rows(scope, Some(sheet));
     for row in rows.iter().filter(|row| row.source != Source::BuiltIn) {
@@ -177,6 +177,7 @@ fn scope_rows(ui: &mut Ui, project: &Project, sheet: SheetTarget, scope: Scope, 
         // A stable ID per scope and name keeps focus with its parameter when rows are added
         // or removed; positional IDs would hand a leaving field's focus to its neighbour.
         let response = ui.push_id((scope, &row.name), |ui| chrome::text_hint(ui, &row.name, draft, &hint(project, sheet, row))).inner;
+        pcbcraft_chrome::automation::publish(ui, &response, format!("{handle}:value:{}", row.name));
         let response = if pcbcraft_engine::parameters::has_references(draft) {
             response.on_hover_text(project.resolve_text(Some(sheet), draft).text)
         } else {
@@ -191,9 +192,9 @@ fn scope_rows(ui: &mut Ui, project: &Project, sheet: SheetTarget, scope: Scope, 
     }
     let name = drafts.new_name.entry(scope).or_default();
     // A space can't appear in a parameter name, so no row can share the New field's ID.
-    if ui.push_id((scope, "New field"), |ui| chrome::text_hint(ui, "New", name, "Add a parameter by name")).inner.lost_focus()
-        && !name.trim().is_empty()
-    {
+    let response = ui.push_id((scope, "New field"), |ui| chrome::text_hint(ui, "New", name, "Add a parameter by name")).inner;
+    pcbcraft_chrome::automation::publish(ui, &response, format!("{handle}:new"));
+    if response.lost_focus() && !name.trim().is_empty() {
         match add(scope, &rows, name.trim()) {
             Ok(added) => {
                 name.clear();
@@ -215,24 +216,30 @@ fn scope_rows(ui: &mut Ui, project: &Project, sheet: SheetTarget, scope: Scope, 
 /// `page`'s current choices. Picking a different value returns the matching [`Action::SetPage`]
 /// or [`Action::SetTemplate`]; picking the current value returns `None`. Orientation keeps the
 /// paper size and the size keeps the orientation, as in the Browser's Paper menu.
-fn paper_rows(ui: &mut Ui, sheet: SheetTarget, page: Page) -> Option<Action> {
+fn paper_rows(ui: &mut Ui, sheet: SheetTarget, page: Page, handle: &str) -> Option<Action> {
     let scope = ui.scope_id();
     let sizes: Vec<_> = Paper::ALL.iter().map(|paper| (paper.as_str(), paper.label().to_owned())).collect();
     let mut size = page.paper().as_str().to_owned();
-    chrome::choice(ui, "Size", scope.with("sheet_paper"), &mut size, &sizes);
+    chrome::named_choice(ui, "Size", scope.with("sheet_paper"), &mut size, &sizes, &format!("{handle}:size"));
     let orientations: Vec<_> = Orientation::ALL.iter().map(|orientation| (orientation.as_str(), orientation.label().to_owned())).collect();
     let mut orientation = page.orientation().as_str().to_owned();
-    chrome::choice(ui, "Orientation", scope.with("sheet_orientation"), &mut orientation, &orientations);
-    // Frames are keyed by their position in the bundled list, after "none" for a plain border.
+    chrome::named_choice(ui, "Orientation", scope.with("sheet_orientation"), &mut orientation, &orientations, &format!("{handle}:orientation"));
+    // Frame entries carry pinned template identities. "none" represents a plain border.
     let frames = template::bundled();
-    let keys: Vec<String> = (0..frames.len()).map(|index| index.to_string()).collect();
+    let keys: Vec<String> = frames
+        .iter()
+        .map(|frame| {
+            let reference = frame.reference();
+            format!("{}/{}@{}", reference.library, reference.name, reference.revision)
+        })
+        .collect();
     let mut options = vec![("none", "None".to_owned())];
     options.extend(keys.iter().zip(frames).map(|(key, frame)| (key.as_str(), frame.title().to_owned())));
     let current = page.template().map(template::Template::reference);
     let current_key =
-        frames.iter().position(|frame| current.as_ref() == Some(&frame.reference())).map_or("none".to_owned(), |index| index.to_string());
+        frames.iter().position(|frame| current.as_ref() == Some(&frame.reference())).map_or("none".to_owned(), |index| keys[index].clone());
     let mut frame = current_key.clone();
-    chrome::choice(ui, "Frame", scope.with("sheet_frame"), &mut frame, &options);
+    chrome::named_choice(ui, "Frame", scope.with("sheet_frame"), &mut frame, &options, &format!("{handle}:frame"));
 
     if let Some(paper) = Paper::ALL.into_iter().find(|paper| paper.as_str() == size && *paper != page.paper()) {
         return Some(Action::SetPage { sheet, paper, orientation: page.orientation() });
@@ -240,24 +247,32 @@ fn paper_rows(ui: &mut Ui, sheet: SheetTarget, page: Page) -> Option<Action> {
     if let Some(orientation) = Orientation::ALL.into_iter().find(|choice| choice.as_str() == orientation && *choice != page.orientation()) {
         return Some(Action::SetPage { sheet, paper: page.paper(), orientation });
     }
-    (frame != current_key).then(|| Action::SetTemplate {
-        sheet,
-        template: frame.parse::<usize>().ok().and_then(|index| frames.get(index)).map(template::Template::reference),
-    })
+    (frame != current_key)
+        .then(|| Action::SetTemplate { sheet, template: keys.iter().position(|key| key == &frame).map(|index| frames[index].reference()) })
 }
 
 /// Draw the sheet heading, its paper group and the sheet and project parameter groups. Returns
 /// the edit to submit; the host runs it and reports errors. A sheet without paper (only an old
 /// format not yet adopted) omits the paper group.
-pub(crate) fn show(ui: &mut Ui, project: &Project, sheet: SheetTarget, revision: u64, drafts: &mut Drafts) -> Option<Edit> {
+pub(crate) fn show(
+    ui: &mut Ui,
+    project: &Project,
+    sheet: SheetTarget,
+    revision: u64,
+    drafts: &mut Drafts,
+    view: crate::editor_view::ViewId,
+) -> Option<Edit> {
     drafts.sync(project, sheet, revision);
     let page = project.resolve_text(Some(sheet), "Page @instance.Page of @instance.Pages").text;
     let name = project.sheets().find(|info| info.target == sheet).map_or("", |info| info.name);
     chrome::identity(ui, name, &page);
     let paper = project.for_sheet(sheet).and_then(|projection| projection.page());
-    let page_change = paper.and_then(|paper| chrome::group(ui, "Paper", |ui| paper_rows(ui, sheet, paper)));
-    let sheet_change = chrome::group(ui, "Sheet parameters", |ui| scope_rows(ui, project, sheet, Scope::Sheet, drafts));
-    let project_change = chrome::group(ui, "Project parameters", |ui| scope_rows(ui, project, sheet, Scope::Project, drafts));
+    let handle = format!("properties:{}:sheet:{}", view.0, sheet.id());
+    let page_change = paper.and_then(|paper| chrome::group(ui, "Paper", |ui| paper_rows(ui, sheet, paper, &format!("{handle}:paper"))));
+    let sheet_change =
+        chrome::group(ui, "Sheet parameters", |ui| scope_rows(ui, project, sheet, Scope::Sheet, drafts, &format!("{handle}:parameter:sheet")));
+    let project_change =
+        chrome::group(ui, "Project parameters", |ui| scope_rows(ui, project, sheet, Scope::Project, drafts, &format!("{handle}:parameter:project")));
     page_change.map(Edit::Page).or(sheet_change.or(project_change).map(Edit::Parameter))
 }
 

@@ -176,7 +176,7 @@ fn sweep_and_probes_match_exhaustive_all_pairs_for_supported_shapes() {
         let width = if shape == PadShape::Circle { height } else { 1_000_001 };
         for (rotation, bottom) in [(0, false), (37, false), (90, true)] {
             for delta in [-1, 0, 1] {
-                let mut s = fixture(shape, width, height, p(0, (height + 60_001) / 2 + 20_000 + delta), 60_001);
+                let mut s = fixture(shape.clone(), width, height, p(0, (height + 60_001) / 2 + 20_000 + delta), 60_001);
                 pose(&mut s, rotation, bottom);
                 let layers = copper_layers(&s);
                 let at = p(0, -340_001);
@@ -409,8 +409,7 @@ fn candidate_bounds_cover_long_diagonals_and_coordinate_extremes() {
 /// Direct pad contact also carries intended memberships to routed copper, even when that track
 /// reaches only the outer side of one pad. Logical renaming creates the pre-existing short via
 /// commands after the originally legal placement and route, without modifying project files.
-#[test]
-fn routed_membership_includes_conflicts_reached_through_direct_pad_contact() {
+fn routed_pad_contact_short() -> Session {
     let mut s = coincident_named_pads(2, "global", false);
     s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"board":view(&s).target.board,"expected_revision":s.revision()})).unwrap();
     let snapshot = s.snapshot().unwrap();
@@ -443,9 +442,45 @@ fn routed_membership_includes_conflicts_reached_through_direct_pad_contact() {
     s.apply(crate::board::update::PREVIEW_UPDATE, &json!({"board":view(&s).target.board,"expected_revision":s.revision()})).unwrap();
     let token = s.cached_board_update().unwrap().plan_token;
     s.apply(crate::board::update::APPLY_UPDATE, &json!({"board":view(&s).target.board,"plan_token":token,"expected_revision":s.revision()})).unwrap();
+    s
+}
+
+/// Clearance must report both memberships on the track reached through directly touching pads.
+#[test]
+fn routed_membership_includes_conflicts_reached_through_direct_pad_contact() {
+    let s = routed_pad_contact_short();
     let q = query(&s, 0);
     assert_eq!(q.objects().iter().find(|item| item.name.parse::<Uuid>().is_ok()).unwrap().intended_nets.len(), 2);
     compare(&s, 0);
+}
+
+/// A conflicted track matches neither intended net, regardless of unrelated via intent.
+#[test]
+fn board_net_query_omits_pad_contact_short_with_or_without_assigned_via() {
+    let mut s = routed_pad_contact_short();
+    let target = view(&s).target;
+    let track = view(&s).tracks()[0].id;
+    assert!(s.query_board_objects(target, "kind = \"track\"").unwrap().objects.iter().any(|object| object.id == track));
+    assert!(view(&s).vias().is_empty());
+    for expected_via in [false, true] {
+        if expected_via {
+            let registry = s.project().unwrap().inspect_net_registry().unwrap();
+            let local = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "LOCAL").unwrap();
+            s.apply(
+                crate::ADD_VIA,
+                &json!({"board":target.board,"at":p(-30_000_000,-30_000_000),
+                "target":{"kind":"derived","anchor":local["anchor"]},"expected_revision":s.revision()}),
+            )
+            .unwrap();
+        }
+        for name in ["LOCAL", "OTHER"] {
+            let result = s.query_board_objects(target, &format!("net = {}", json!(name))).unwrap();
+            assert!(!result.objects.iter().any(|object| object.id == track), "shorted track matched {name} (remote via: {expected_via})");
+            if expected_via && name == "LOCAL" {
+                assert!(result.objects.iter().any(|object| object.id == view(&s).vias()[0].id));
+            }
+        }
+    }
 }
 
 /// Bounded per-object exhaustive findings must match the full exhaustive pair set filtered to
@@ -467,5 +502,45 @@ fn exhaustive_findings_for_matches_filtered_exhaustive_pairs() {
             .filter(|d| (d.touches || d.clearance_violation) && (d.first.is_some_and(|i| selected.contains(&i)) || selected.contains(&d.second)))
             .collect();
         assert_eq!(q.exhaustive_findings_for(&subset).decisions, expected);
+    }
+}
+
+// A pad override wins over its footprint preference, while the board minimum remains a floor.
+#[test]
+fn authored_pad_clearance_reaches_exact_probe_and_broad_phase() {
+    use crate::board::{
+        definition::USER_ARTWORK_FORMAT,
+        pad_process::Process,
+        track::tests::{copper_layers, routed_fixture, view},
+    };
+    let fixture = routed_fixture();
+    let mut project = fixture.snapshot().unwrap().as_ref().clone();
+    let board = Arc::make_mut(&mut project.board);
+    for definition in board.definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.format = USER_ARTWORK_FORMAT.into();
+        definition.process = Some(Process { clearance_nm: Some(800_000), ..Process::default() });
+        definition.pads.iter_mut().find(|pad| pad.number == "1").unwrap().process = Some(Process { clearance_nm: Some(0), ..Process::default() });
+    }
+    let mut session = Session::default();
+    session.open_snapshot(Arc::new(project));
+    let target = view(&session).target;
+    let query = session.clearance_query(target, 200_000).unwrap();
+    assert_eq!(query.authority().clearance_nm(), 800_000);
+    let layer = copper_layers(&session)[0];
+
+    for (number, expected) in [("1", 200_000), ("2", 800_000)] {
+        let (index, pad) = query
+            .objects()
+            .iter()
+            .enumerate()
+            .find(|(_, object)| object.name.ends_with(&format!(":{number}")) && object.layers.contains(&layer))
+            .unwrap();
+        let probe = Point { x_nm: pad.at.x_nm, y_nm: pad.contour.bounds()[3] as i64 + 350_000 };
+        let probe = Contour::segment(probe, probe, 100_000).unwrap();
+        let probe = query.probe(&probe, &[layer], None).unwrap();
+        let hit = probe.decisions.iter().find(|hit| hit.second == index).unwrap();
+        assert_eq!(hit.clearance_nm, expected);
+        assert_eq!(hit.clearance_violation, expected == 800_000);
     }
 }

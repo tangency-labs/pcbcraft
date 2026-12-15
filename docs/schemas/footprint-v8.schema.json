@@ -1,0 +1,285 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:8",
+  "title": "PCBcraft canonical footprint definition with layer-specific copper, format 8",
+  "description": "Footprint format 7 with at least one opposite-face copper override on a circular plated pad.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "library",
+    "id",
+    "revision",
+    "name",
+    "license",
+    "source",
+    "pads",
+    "graphics"
+  ],
+  "properties": {
+    "format": {
+      "const": "pcbcraft-footprint/8"
+    },
+    "library": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/library"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/name"
+    },
+    "license": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/license"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/source"
+    },
+    "pads": {
+      "type": "array",
+      "maxItems": 1024,
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "urn:pcbcraft:schema:footprint:6#/properties/pads/items"
+          },
+          {
+            "$ref": "#/$defs/asymmetric_pad"
+          }
+        ]
+      },
+      "contains": {
+        "required": [
+          "opposite_copper"
+        ]
+      }
+    },
+    "non_plated_holes": {
+      "$ref": "urn:pcbcraft:schema:footprint:4#/properties/non_plated_holes"
+    },
+    "graphics": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/graphics"
+    },
+    "artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/artwork"
+    },
+    "silkscreen": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/silkscreen"
+    },
+    "reference": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/reference"
+    },
+    "reference_offset": {
+      "$ref": "urn:pcbcraft:schema:footprint:1#/properties/reference_offset"
+    },
+    "orientation": {
+      "description": "Assembly polarity and zero orientation. pin_1 must also name one of this definition's pads, which the engine checks.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "polarized"
+      ],
+      "properties": {
+        "polarized": {
+          "type": "boolean"
+        },
+        "pin_1": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"
+        },
+        "zero": {
+          "const": "ipc-7351"
+        }
+      }
+    }
+  },
+  "anyOf": [
+    {
+      "required": [
+        "non_plated_holes"
+      ]
+    },
+    {
+      "properties": {
+        "pads": {
+          "minItems": 1
+        }
+      }
+    }
+  ],
+  "dependentRequired": {
+    "reference_offset": [
+      "reference"
+    ]
+  },
+  "$defs": {
+    "asymmetric_pad": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "center",
+        "width_nm",
+        "height_nm",
+        "rotation",
+        "shape",
+        "copper",
+        "drill_nm",
+        "opposite_copper"
+      ],
+      "properties": {
+        "number": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"
+        },
+        "center": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        },
+        "width_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "height_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "rotation": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation"
+        },
+        "shape": {
+          "enum": [
+            "rectangle",
+            "rounded_rectangle",
+            "circle",
+            "oval"
+          ]
+        },
+        "copper": {
+          "const": "all_copper"
+        },
+        "corner_radius_nm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50000000
+        },
+        "drill_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "opposite_copper": {
+          "$ref": "#/$defs/land"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "shape": {
+                "const": "rounded_rectangle"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "corner_radius_nm"
+            ],
+            "properties": {
+              "corner_radius_nm": {
+                "minimum": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "corner_radius_nm": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "copper": {
+                "const": "all_copper"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "drill_nm"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "drill_nm"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "land": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "width_nm",
+        "height_nm",
+        "rotation",
+        "shape"
+      ],
+      "properties": {
+        "width_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000
+        },
+        "height_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000000
+        },
+        "rotation": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 359
+        },
+        "shape": {
+          "enum": [
+            "rectangle",
+            "rounded_rectangle",
+            "circle",
+            "oval"
+          ]
+        },
+        "corner_radius_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000000
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "shape": {
+                "const": "rounded_rectangle"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "corner_radius_nm"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "corner_radius_nm"
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

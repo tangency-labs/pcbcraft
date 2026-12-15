@@ -1,0 +1,14 @@
+{
+  "hardware": "AMD Ryzen 9 7950X 16-Core Processor, 32 CPUs in affinity set",
+  "memory": "MemTotal:       65006780 kB",
+  "os": "Fedora Linux 44 (Workstation Edition), 7.2.13-200.fc44.x86_64, x86_64",
+  "compiler": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0\nLLVM version: 23.1.5",
+  "profile": "release",
+  "cpu0_governor": "performance",
+  "conditions": "Shared workstation. AC and thermal mode unrecorded. Candidate sampled before the base.",
+  "runner_sha256": "402a6cda2716de845c67cfea39d4d03875f14876b74e5a678adedb2aed33a230",
+  "lockfile_sha256": "71de0d2cfc8282b34ff51f0eae7e196d99d3dad6797dac30f053cd6f82e5747e",
+  "base_lockfile_sha256": "71de0d2cfc8282b34ff51f0eae7e196d99d3dad6797dac30f053cd6f82e5747e",
+  "base_executable_sha256": "29f44ebb06083d4c4a6ae375a2293edf4e22c5ab2b99e05dce8c3fd81cb12eae",
+  "candidate_executable_sha256": "9b037e8c5a630e128e151acf14acbf60bc83e9fd23916dbf12a1cd9a2e81eeb2"
+}

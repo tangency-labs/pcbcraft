@@ -84,7 +84,7 @@ impl Walker<'_> {
             if plan.outcome == Outcome::Reached {
                 plan.outcome = Outcome::Blocked { last_legal: point };
                 plan.adjusted_target = Some(point);
-                plan.blocker = Some(self.query[blocker].name.clone());
+                plan.blocker = self.query.names_board_object(blocker).then(|| self.query[blocker].name.clone());
                 return Ok(Some(plan));
             }
         }

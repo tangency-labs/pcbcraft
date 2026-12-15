@@ -3,6 +3,8 @@
 //! change without any change in connectivity. Nets are paired by persistent ID first, then by
 //! an identical terminal set, then by the largest number of shared terminals. Without
 //! persistent IDs, ambiguous edits need not identify which net or terminal originally moved.
+//! Paired nets whose terminal sets differ are also summarized as the terminals each gained
+//! or lost, so nets joined or left by an added or removed part are visible.
 
 use super::{Basis, Component, ComponentKind, DefinitionRef, Net, Netlist, PackageRef, TerminalInfo, Unit};
 use crate::{CommandError, Session};
@@ -45,6 +47,30 @@ pub struct Comparison<'a> {
     pub differences: Vec<Difference<'a>>,
     /// Differences that leave connectivity unchanged, such as a renamed net or a new value.
     pub notes: Vec<Difference<'a>>,
+    /// Membership changes of nets present on both sides, in design net order: every paired
+    /// net whose terminal set differs, including terminals of added or removed parts. Each one
+    /// summarizes rows already in `differences`, so it never changes `matches`.
+    pub net_changes: Vec<NetChange<'a>>,
+}
+
+/// How one paired net's terminals differ, read from the file to the design: `gained` are the
+/// terminals only the design's net lists and `lost` those only the file's net lists. Both are
+/// sorted by part ID, then terminal number. The net's display name is not repeated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NetChange<'a> {
+    /// The net's index in the design export's `nets`.
+    pub expected_net: usize,
+    /// The paired net's index in the file's `nets`.
+    pub found_net: usize,
+    pub gained: Vec<Address<'a>>,
+    pub lost: Vec<Address<'a>>,
+}
+
+/// A logical terminal address, as the netlist lists it in a net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Address<'a> {
+    pub part: &'a str,
+    pub terminal: &'a str,
 }
 
 /// What one document lists.
@@ -227,15 +253,22 @@ struct Report<'a> {
     rows_left: usize,
     differences: Vec<Difference<'a>>,
     notes: Vec<Difference<'a>>,
+    net_changes: Vec<NetChange<'a>>,
 }
 
 impl<'a> Report<'a> {
-    /// Append a row only if it fits the shared note/difference byte and row budgets.
-    fn push(&mut self, row: Difference<'a>, is_note: bool) -> Result<(), CommandError> {
+    /// Charge one entry and its encoded bytes plus a list separator against the shared budget.
+    /// Fails without charging a partial row's storage when the entry does not fit.
+    fn charge(&mut self, row: &impl Serialize) -> Result<(), CommandError> {
         let too_large = || CommandError::Unavailable("Netlist comparison report exceeds its size limit (16 MiB or 16,384 entries).".into());
         self.rows_left = self.rows_left.checked_sub(1).ok_or_else(too_large)?;
         self.bytes.0 = self.bytes.0.checked_sub(1).ok_or_else(too_large)?; // Allow for a list separator.
-        serde_json::to_writer(&mut self.bytes, &row).map_err(|_| too_large())?;
+        serde_json::to_writer(&mut self.bytes, row).map_err(|_| too_large())
+    }
+
+    /// Append a row only if it fits the shared note/difference byte and row budgets.
+    fn push(&mut self, row: Difference<'a>, is_note: bool) -> Result<(), CommandError> {
+        self.charge(&row)?;
         if is_note {
             self.notes.push(row);
         } else {
@@ -252,6 +285,13 @@ impl<'a> Report<'a> {
     /// Add an annotation-only change to the bounded report.
     fn note(&mut self, row: Difference<'a>) -> Result<(), CommandError> {
         self.push(row, true)
+    }
+
+    /// Add a paired net's membership change to the bounded report, as one entry.
+    fn net_change(&mut self, row: NetChange<'a>) -> Result<(), CommandError> {
+        self.charge(&row)?;
+        self.net_changes.push(row);
+        Ok(())
     }
 }
 
@@ -363,7 +403,7 @@ pub fn compare<'a>(expected: &'a Netlist, found: &'a Netlist) -> Result<Comparis
 
 /// Assemble a report with a shared escaped-row byte and row count budget, excluding the header.
 fn compare_with_budget<'a>(expected: &'a Netlist, found: &'a Netlist, bytes: usize, rows: usize) -> Result<Comparison<'a>, CommandError> {
-    let mut report = Report { bytes: ByteBudget(bytes), rows_left: rows, differences: Vec::new(), notes: Vec::new() };
+    let mut report = Report { bytes: ByteBudget(bytes), rows_left: rows, differences: Vec::new(), notes: Vec::new(), net_changes: Vec::new() };
     if expected.project.id != found.project.id {
         report
             .difference(Difference::new(Kind::Project, "Project IDs differ.").values(Datum::Id(expected.project.id), Datum::Id(found.project.id)))?;
@@ -446,6 +486,19 @@ fn compare_with_budget<'a>(expected: &'a Netlist, found: &'a Netlist, bytes: usi
     for (index, _) in paired.iter().enumerate().filter(|(_, matched)| !**matched) {
         report.difference(Difference::new(Kind::NetExtra, "File net has no counterpart.").nets(None, Some(index)))?;
     }
+    for (index, (net, pair)) in expected.nets.iter().zip(&pairs).enumerate() {
+        if let Some(other_index) = *pair
+            && let Some(other) = found.nets.get(other_index)
+        {
+            let (own, theirs) = (members(net), members(other));
+            let address = |&(part, terminal): &Key<'a>| Address { part, terminal };
+            let gained: Vec<_> = own.difference(&theirs).map(address).collect();
+            let lost: Vec<_> = theirs.difference(&own).map(address).collect();
+            if !gained.is_empty() || !lost.is_empty() {
+                report.net_change(NetChange { expected_net: index, found_net: other_index, gained, lost })?;
+            }
+        }
+    }
     Ok(Comparison {
         matches: report.differences.is_empty(),
         identical: expected == found,
@@ -453,6 +506,7 @@ fn compare_with_budget<'a>(expected: &'a Netlist, found: &'a Netlist, bytes: usi
         found: Counts::of(found),
         differences: report.differences,
         notes: report.notes,
+        net_changes: report.net_changes,
     })
 }
 

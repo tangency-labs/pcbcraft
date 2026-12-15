@@ -62,7 +62,7 @@ fn bundled_sources_are_read_only_without_changing_project_or_catalog() {
     let catalog = session.libraries().inspect();
     let generation = session.libraries().generation();
     let bytes = encode_documents(project.clone()).unwrap();
-    for source in ["bundled-basic-components", "bundled-power"] {
+    for source in ["bundled-basic-components", "bundled-power", "bundled-simulation"] {
         assert!(session.execute(REMOVE, &json!({"source":source})).unwrap_err().to_string().contains("read-only"));
         assert!(session.execute(LOAD, &json!({"source":source,"documents":documents()})).unwrap_err().to_string().contains("read-only"));
         session.mark_library_unavailable(source);
@@ -264,8 +264,216 @@ fn builtin_switches_are_independent_reversible_and_keep_pinned_projects() {
     assert_eq!(session.revision(), revision);
     assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
     session.set_builtin_library_enabled("power", false).unwrap();
+    assert!(session.libraries().latest_symbol("simulation", "voltage-source").is_some());
+    session.set_builtin_library_enabled("simulation", false).unwrap();
     assert!(session.libraries().search("", None).is_empty());
     session.set_builtin_library_enabled("basic-components", true).unwrap();
     assert!(session.libraries().latest_symbol("basic-components", "resistor").is_some());
     assert!(session.libraries().latest_symbol("power", "gnd").is_none());
+    assert!(session.libraries().latest_symbol("simulation", "voltage-source").is_none());
+    session.set_builtin_library_enabled("simulation", true).unwrap();
+    assert!(session.libraries().latest_symbol("simulation", "voltage-source").is_some());
+    assert_eq!(session.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A canonical 3D model record for the `local-demo` source used by these tests.
+fn model(library: &str, hash_digit: char) -> String {
+    json!({"format":"pcbcraft-model/1","library":library,"id":"sot-23","revision":1,"name":"SOT-23 body","license":"CC0-1.0",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"unknown",
+        "geometry":{"kind":"step","sha256":hash_digit.to_string().repeat(64),"size_bytes":2048}})
+    .to_string()
+}
+
+/// `models/*.json` loads as its own item kind; a wrong library is a per-file problem, the
+/// geometry folder is not a document path, and conflicting content under one identity is quarantined.
+#[test]
+fn model_records_load_as_their_own_kind_and_conflicts_are_quarantined() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let mut files = documents();
+    files.insert("models/sot-23.r1.json".into(), model("local-demo", 'a'));
+    files.insert("models/other.r1.json".into(), model("someone-else", 'b'));
+    session.execute(LOAD, &json!({"source":"personal","documents":files})).unwrap();
+    let found = session.execute(SEARCH, &json!({"query":"sot-23","kind":"model"})).unwrap();
+    let found = found.as_array().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["key"]["kind"], "model");
+    assert_eq!(found[0]["format"], "pcbcraft-model/1");
+    let key = Key { library: "local-demo".into(), kind: Kind::Model, id: "sot-23".into(), revision: 1 };
+    let record = session.libraries().item(&key).unwrap().model().unwrap();
+    assert_eq!(record.redistribution, crate::library::parts::Redistribution::Unknown);
+    let listed = session.execute(LIST, &json!({})).unwrap();
+    let personal = listed.as_array().unwrap().iter().find(|source| source["source"] == "personal").unwrap();
+    assert_eq!(personal["models"], 1);
+    assert!(personal["problems"].as_array().unwrap().iter().any(|problem| problem.as_str().unwrap().starts_with("models/other.r1.json")));
+    let uses = session.execute(WHERE_USED, &json!({"library":"local-demo","kind":"model","definition":"sot-23","definition_revision":1})).unwrap();
+    assert_eq!(uses["instances"], json!([]), "{uses}");
+
+    let mut other = documents();
+    other.insert("models/sot-23.r1.json".into(), model("local-demo", 'c'));
+    session.execute(LOAD, &json!({"source":"second","documents":other})).unwrap();
+    assert!(session.libraries().conflicting(&key));
+
+    assert!(is_document_path("models/sot-23.r1.json"));
+    assert!(!is_document_path("models/assets/aaaa.step"));
+    assert!(!is_document_path("models/assets"));
+}
+
+/// Partial refreshes keep file diagnostics and do not forget an immutable model revision.
+#[test]
+fn model_revision_conflicts_survive_missing_and_invalid_refreshes() {
+    let mut session = Session::default();
+    let mut files = documents();
+    let path = "models/sot-23.r1.json";
+    let key = Key { library: "local-demo".into(), kind: Kind::Model, id: "sot-23".into(), revision: 1 };
+    let original = model("local-demo", 'a');
+    files.insert(path.into(), original.clone());
+    session.execute(LOAD, &json!({"source":"personal","documents":files})).unwrap();
+    let digest = session.libraries().item(&key).unwrap().inspect()["digest"].clone();
+
+    let mut invalid: Value = serde_json::from_str(&original).unwrap();
+    invalid["source_frame"] = Value::Null;
+    files.insert(path.into(), invalid.to_string());
+    session.execute(LOAD, &json!({"source":"personal","documents":files})).unwrap();
+    assert!(session.libraries().item(&key).is_err());
+    assert_eq!(session.libraries().highest_revision("local-demo", Kind::Model, "sot-23"), 1);
+    let listed = session.execute(LIST, &json!({})).unwrap();
+    let personal = listed.as_array().unwrap().iter().find(|source| source["source"] == "personal").unwrap();
+    assert!(personal["problems"][0].as_str().unwrap().starts_with(path));
+
+    let reformatted = serde_json::to_string_pretty(&serde_json::from_str::<Value>(&original).unwrap()).unwrap();
+    files.insert(path.into(), reformatted);
+    session.execute(LOAD, &json!({"source":"personal","documents":files})).unwrap();
+    assert_eq!(session.libraries().item(&key).unwrap().inspect()["digest"], digest);
+
+    files.remove(path);
+    session.execute(LOAD, &json!({"source":"personal","documents":files})).unwrap();
+    assert!(session.libraries().item(&key).is_err());
+    files.insert(path.into(), model("local-demo", 'b'));
+    session.execute(LOAD, &json!({"source":"personal","documents":files})).unwrap();
+    assert!(session.libraries().conflicting(&key));
+    assert!(session.libraries().search("sot-23", Some(Kind::Model)).is_empty());
+
+    let mut next: Value = serde_json::from_str(&files[path]).unwrap();
+    next["revision"] = json!(2);
+    files.insert("models/sot-23.r2.json".into(), next.to_string());
+    session.execute(LOAD, &json!({"source":"personal","documents":files})).unwrap();
+    assert!(session.libraries().conflicting(&key));
+    assert_eq!(session.libraries().search("sot-23", Some(Kind::Model))[0].1.key.revision, 2);
+
+    session.execute(REMOVE, &json!({"source":"personal"})).unwrap();
+    session.execute(LOAD, &json!({"source":"personal","documents":files})).unwrap();
+    assert!(!session.libraries().conflicting(&key));
+    assert_eq!(session.libraries().item(&key).unwrap().model().unwrap().geometry.sha256, "b".repeat(64));
+}
+
+/// At the history limit, a refused reload preserves the catalog and its last available snapshot.
+#[test]
+fn revision_history_limit_rejects_reload_atomically() {
+    let mut files = documents();
+    files.retain(|path, _| path == "library.json");
+    let mut record: Value = serde_json::from_str(&model("local-demo", 'a')).unwrap();
+    for revision in 1..MAX_FILES {
+        record["revision"] = json!(revision);
+        files.insert(format!("models/sot-23.r{revision}.json"), record.to_string());
+    }
+    let mut catalog = Catalog::default();
+    catalog.install("personal", Arc::new(NativeSource::load(&files).unwrap())).unwrap();
+
+    files.retain(|path, _| path == "library.json");
+    record["revision"] = json!(MAX_FILES);
+    let current_path = format!("models/sot-23.r{MAX_FILES}.json");
+    files.insert(current_path.clone(), record.to_string());
+    catalog.install("personal", Arc::new(NativeSource::load(&files).unwrap())).unwrap();
+    let generation = catalog.generation();
+    let snapshot = catalog.sources["personal"].clone();
+
+    record["revision"] = json!(MAX_FILES + 1);
+    files.insert(format!("models/sot-23.r{}.json", MAX_FILES + 1), record.to_string());
+    let error = catalog.install("personal", Arc::new(NativeSource::load(&files).unwrap())).unwrap_err();
+    assert!(matches!(error, CommandError::CapExceeded(message) if message.contains("distinct revisions")));
+    assert_eq!(catalog.generation(), generation);
+    assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
+    assert_eq!(catalog.search("sot-23", Some(Kind::Model))[0].1.file, current_path);
+}
+
+/// The session has no source-count cap: forty distinct external libraries load and stay searchable.
+#[test]
+fn forty_native_sources_load_without_a_source_count_cap() {
+    let mut session = Session::default();
+    for index in 0..40 {
+        let library = format!("many-{index}");
+        let mut documents = documents();
+        documents.insert(
+            "library.json".into(),
+            json!({"format":"pcbcraft-library/1","id":library,"name":format!("Many {index}"),"license":"MIT OR Apache-2.0"}).to_string(),
+        );
+        let mut footprint: Value = serde_json::from_str(&documents["footprints/resistor.json"]).unwrap();
+        footprint["library"] = json!(library);
+        documents.insert("footprints/resistor.json".into(), footprint.to_string());
+        session.execute(LOAD, &json!({"source":format!("many-{index}"),"documents":documents})).unwrap();
+    }
+    let listed = session.execute(LIST, &json!({})).unwrap();
+    let many: Vec<_> = listed.as_array().unwrap().iter().filter(|s| s["source"].as_str().is_some_and(|s| s.starts_with("many-"))).collect();
+    assert_eq!(many.len(), 40);
+    assert!(many.iter().all(|s| s["problems"].as_array().unwrap().is_empty()), "{many:?}");
+    let found = session.execute(SEARCH, &json!({"kind":"symbol","query":"resistor"})).unwrap();
+    for index in 0..40 {
+        let source = format!("many-{index}");
+        assert!(found.as_array().unwrap().iter().any(|item| item["source"] == source.as_str()), "{source} has no searchable symbol");
+    }
+}
+
+/// One small distinct library, named `library`, with a resistor symbol and footprint.
+fn small_library(library: &str, name: &str) -> Arc<NativeSource> {
+    let mut documents = documents();
+    documents
+        .insert("library.json".into(), json!({"format":"pcbcraft-library/1","id":library,"name":name,"license":"MIT OR Apache-2.0"}).to_string());
+    let mut footprint: Value = serde_json::from_str(&documents["footprints/resistor.json"]).unwrap();
+    footprint["library"] = json!(library);
+    documents.insert("footprints/resistor.json".into(), footprint.to_string());
+    Arc::new(NativeSource::load(&documents).unwrap())
+}
+
+/// Whether `library`'s resistor symbol is still offered by search.
+fn searchable(catalog: &Catalog, library: &str) -> bool {
+    catalog.search("resistor", Some(Kind::Symbol)).iter().any(|(_, item)| item.key.library == library)
+}
+
+#[test]
+fn the_catalog_budget_is_the_total_the_former_source_count_limit_allowed() {
+    assert_eq!(MAX_CATALOG_BYTES, 32 * MAX_SOURCE_BYTES);
+    assert_eq!(MAX_CATALOG_BYTES, 1 << 30);
+}
+
+#[test]
+fn an_addition_over_the_catalog_budget_is_refused_and_a_retry_succeeds_after_a_removal() {
+    let (a, b, c) = (small_library("lib-a", "A"), small_library("lib-b", "B"), small_library("lib-c", "C"));
+    let mut catalog = Catalog { budget: Some(a.bytes() + b.bytes()), ..Catalog::default() };
+    catalog.install("a", a).unwrap();
+    catalog.install("b", b).unwrap();
+    let generation = catalog.generation();
+    let error = catalog.install("c", c.clone()).unwrap_err();
+    assert!(matches!(&error, CommandError::CapExceeded(message) if message.contains("total library data")), "{error}");
+    assert_eq!(catalog.generation(), generation);
+    assert!(searchable(&catalog, "lib-a") && searchable(&catalog, "lib-b"));
+    assert!(!searchable(&catalog, "lib-c"));
+    catalog.remove("a").unwrap();
+    catalog.install("c", c).unwrap();
+    assert!(searchable(&catalog, "lib-b") && searchable(&catalog, "lib-c"));
+}
+
+#[test]
+fn a_refresh_counts_the_replacement_in_place_of_the_old_source_and_an_over_budget_one_keeps_the_old() {
+    let (a, b) = (small_library("lib-a", "A"), small_library("lib-b", "B"));
+    let mut catalog = Catalog { budget: Some(a.bytes() + b.bytes()), ..Catalog::default() };
+    catalog.install("a", a).unwrap();
+    catalog.install("b", b).unwrap();
+    // An unchanged refresh at a full budget: the old copy does not count twice.
+    catalog.install("a", small_library("lib-a", "A")).unwrap();
+    let error = catalog.install("a", small_library("lib-a", &"Bigger".repeat(5))).unwrap_err();
+    assert!(matches!(&error, CommandError::CapExceeded(message) if message.contains("total library data")), "{error}");
+    assert_eq!(catalog.inspect().as_array().unwrap().iter().find(|s| s["source"] == "a").unwrap()["name"], "A");
+    assert!(searchable(&catalog, "lib-a") && searchable(&catalog, "lib-b"));
 }

@@ -26,6 +26,58 @@ fn at(h: &Harness<'_, PcbApp>, x: i64, y: i64) -> egui::Pos2 {
     h.state().views.active.camera.screen(Point { x_nm: x, y_nm: y }, h.get_by_label("PCB canvas").rect())
 }
 
+#[test]
+fn board_text_is_selectable_and_editable_in_properties() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
+    let layer = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front))
+        .unwrap()
+        .id;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({
+            "layer": layer,
+            "points": [{"x_nm":0,"y_nm":0}],
+            "closed": false,
+            "stroke_nm": 150_000,
+            "text": {"content":"Rev 1","height_nm":1_400_000,"width_nm":1_000_000,
+                "rotation_mdeg":0,"horizontal":"start","vertical":"top","mirrored":false},
+            "expected_revision": revision
+        }),
+    );
+    h.run();
+    let before = drawings(&h);
+    let pick = before[0].text_paths()[0][0];
+    let cursor = at(&h, pick.x_nm, pick.y_nm);
+    click_canvas_at(&mut h, cursor);
+    let field = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Silkscreen text");
+    field.click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Silkscreen text").type_text("Rev 2");
+    h.run();
+    click(&mut h, "Apply Silkscreen text");
+    let after = drawings(&h);
+    assert_eq!(after[0].points, before[0].points);
+    assert_eq!(after[0].text.as_ref().unwrap().content, "Rev 2");
+}
+
 /// Dragging an endpoint onto its own off-grid start forms a closed outline in one edit.
 #[test]
 fn endpoint_drag_closes_an_outline_at_its_own_off_grid_vertex() {
@@ -386,6 +438,27 @@ fn lines_open_close_vertex_drag_and_stale_cancellation() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), concurrent);
 }
 
+/// With the view's snapping off, Board Outline lines put each vertex at the pointer.
+#[test]
+fn snap_off_draws_outline_vertices_at_the_pointer() {
+    let mut h = board();
+    let id = h.state().views.active.id();
+    h.state_mut().set_view_snap(id, false);
+    click(&mut h, "Draw");
+    click(&mut h, "Draw lines on active layer");
+    let positions = [at(&h, -15_000_000, -8_000_000), at(&h, 10_000_000, -3_000_000), at(&h, 4_000_000, 8_000_000)].map(|p| p + egui::vec2(3.0, 2.0));
+    for pos in positions {
+        click_canvas_at(&mut h, pos);
+        h.run_steps(20);
+    }
+    h.key_press(Key::Enter);
+    h.run();
+    let rect = h.get_by_label("PCB canvas").rect();
+    let expected: Vec<_> = positions.iter().map(|&pos| h.state().views.active.camera.unsnapped(pos, rect)).collect();
+    assert_eq!(drawings(&h)[0].points, expected);
+    assert!(expected.iter().all(|p| p.x_nm % h.state().views.active.camera.snap_nm() != 0));
+}
+
 /// Whether the most recent frame painted a Board Outline path through this screen point.
 fn painted_path_through(h: &Harness<'_, PcbApp>, point: egui::Pos2) -> bool {
     h.output().shapes.iter().any(|shape| {
@@ -601,4 +674,56 @@ fn draw_rectangle_uses_the_active_layer_and_preserves_physical_width() {
         click(&mut h, "Undo");
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), encode_documents(before).unwrap());
     }
+}
+
+/// Moving a curved Board Outline drawing on the canvas preserves its circular-arc edges and
+/// translates both vertices and arc centers together in one undoable edit.
+#[test]
+fn moving_curved_drawing_on_canvas_preserves_and_translates_arcs() {
+    let mut h = board();
+    let layer = h.state().views.active.board.active_layer.clone().unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({
+            "layer":layer,
+            "points":[{"x_nm":-5_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],
+            "arcs":[
+                {"edge":0,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"},
+                {"edge":1,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}
+            ],
+            "closed":true,
+            "expected_revision":revision
+        }),
+    );
+    h.run();
+    let graphic = drawings(&h)[0].clone();
+    assert_eq!(graphic.arcs.len(), 2);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let a = at(&h, -5_000_000, 0);
+    click_canvas_at(&mut h, a);
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.drawing.source().is_some());
+    let destination = a + egui::vec2(60., 50.);
+    h.hover_at(destination);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click_canvas_at(&mut h, destination);
+    let moved = drawings(&h)[0].clone();
+    assert_eq!(moved.id, graphic.id);
+    assert_eq!(moved.arcs.len(), 2);
+    let delta = (moved.points[0].x_nm - graphic.points[0].x_nm, moved.points[0].y_nm - graphic.points[0].y_nm);
+    assert_ne!(delta, (0, 0));
+    for (after, before) in moved.points.iter().zip(&graphic.points) {
+        assert_eq!((after.x_nm - before.x_nm, after.y_nm - before.y_nm), delta);
+    }
+    for (after, before) in moved.arcs.iter().zip(&graphic.arcs) {
+        assert_eq!(after.edge, before.edge);
+        assert_eq!(after.direction, before.direction);
+        assert_eq!((after.center.x_nm - before.center.x_nm, after.center.y_nm - before.center.y_nm), delta);
+    }
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }

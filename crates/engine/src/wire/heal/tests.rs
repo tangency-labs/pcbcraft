@@ -234,7 +234,7 @@ fn manual_heal_repairs_saved_returns_without_changing_ids() {
     let end = edit.resolve(Anchor::Split { wire: project.wires[0].ordinal, at: p(8, 12) }).unwrap();
     let from = edit.resolve(Anchor::Free(p(-10, 0))).unwrap();
     let ordinal = edit.id().unwrap();
-    let wire = Wire { ordinal, endpoints: [from, end], bends: Some(vec![p(6, 0), p(6, 13), p(8, 13)]) };
+    let wire = Wire { ordinal, endpoints: [from, end], bends: Some(vec![p(6, 0), p(6, 13), p(8, 13)]), locked: false };
     let branch = wire.id();
     Arc::make_mut(&mut edit.project.sheet_mut().wires).push(wire);
     edit.project.sheet_mut().connectivity = Arc::default();
@@ -382,4 +382,294 @@ fn invalid_draft_geometry_is_refused() {
     for path in [Vec::new(), vec![p(0, 0), p(1, 1)], vec![p(0, 0), Point { x_nm: i64::MAX, y_nm: 0 }], vec![p(0, 0); 2 * (MAX_BENDS + 2) + 1]] {
         assert!(normalized_path(&path).is_err());
     }
+}
+
+/// Dragging 1,000 disjoint selected wires on a full-capacity sheet must prune non-meeting boxes
+/// instead of enumerating millions of `(touched, wire)` pairs on broad-phase rejections.
+#[test]
+fn multi_wire_disjoint_selection_drag_avoids_quadratic_box_checks() {
+    let mut s = session();
+    let mut project = s.project().unwrap().clone();
+    let mut high = project.allocation_high_water();
+    let mut wires = Vec::with_capacity(MAX_WIRES);
+    let mut junctions = BTreeMap::new();
+    let mut selected = BTreeSet::new();
+    let cols: i64 = 64;
+    for idx in 0..MAX_WIRES {
+        let col = (idx as i64) % cols - cols / 2;
+        let row = (idx as i64) / cols - cols / 2;
+        let from = p(col * 4, row * 4);
+        let to = p(col * 4 + 2, row * 4);
+        high += 1;
+        let a = high;
+        junctions.insert(a, from);
+        high += 1;
+        let b = high;
+        junctions.insert(b, to);
+        high += 1;
+        let ordinal = high;
+        wires.push(Wire { ordinal, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()), locked: false });
+        if idx < 1_000 {
+            selected.insert(format!("wire-{ordinal}"));
+        }
+    }
+    let sheet = project.sheet_mut();
+    sheet.wires = Arc::new(wires);
+    sheet.junctions = Arc::new(junctions);
+    sheet.connectivity = Arc::default();
+    project.named_graph = Arc::default();
+    project.numeric_id_high_water = Some(high);
+    s.open_snapshot(Arc::new(project));
+
+    let before = s.snapshot().unwrap();
+    let items = crate::selection::Selection { wires: selected, ..crate::selection::Selection::default() };
+    let delta = p(0, 1);
+
+    crate::wire::HEAL_BOX_CHECKS.set(0);
+    let preview = items.transformed(&before, delta, false, s.revision(), true).unwrap();
+    let box_checks = crate::wire::HEAL_BOX_CHECKS.get();
+
+    // Naive T*(W-T) + T*(T-1)/2 enumeration performs 3,595,500 box tests for 1,000 of 4,096 wires.
+    assert!(box_checks > 0, "multi-wire drag must exercise indexed overlap box checks");
+    assert!(box_checks < 250_000, "disjoint 1,000-wire drag ran {box_checks} box checks; expected sub-quadratic pruning");
+    assert_eq!(preview.wires.len(), MAX_WIRES);
+    for (old, new) in before.wires.iter().zip(preview.wires.iter()) {
+        assert_eq!(old.ordinal, new.ordinal);
+        let expected: Vec<_> = if items.wires.contains(&old.id()) {
+            before.wire_path(old).into_iter().map(|pt| Point { x_nm: pt.x_nm + delta.x_nm, y_nm: pt.y_nm + delta.y_nm }).collect()
+        } else {
+            before.wire_path(old)
+        };
+        assert_eq!(preview.wire_path(new), expected);
+    }
+}
+
+/// With more touched wires than the direct-scan threshold, indexed overlap discovery still
+/// returns the earliest `(i, j)` positive overlap, ignores mere boundary point contact, respects
+/// the leg-comparison budget, and heals multi-wire selection drags consistently with undo.
+#[test]
+fn indexed_next_overlap_preserves_stable_pair_order_and_budget() {
+    let s = session();
+    let mut project = s.project().unwrap().clone();
+    let mut high = project.allocation_high_water();
+    let mut wires = Vec::new();
+    let mut junctions = BTreeMap::new();
+    let mut add_wire = |from: Point, to: Point| {
+        high += 1;
+        let a = high;
+        junctions.insert(a, from);
+        high += 1;
+        let b = high;
+        junctions.insert(b, to);
+        high += 1;
+        let ordinal = high;
+        wires.push(Wire { ordinal, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()), locked: false });
+        ordinal
+    };
+
+    // Untouched wires at indices 0 and 1.
+    let w0 = add_wire(p(0, 0), p(20, 0));
+    let _w1 = add_wire(p(0, 10), p(20, 10));
+    // Touched wires at indices 2..=9 (> DIRECT_TOUCHED_LIMIT), with overlaps out of edited order.
+    let w2 = add_wire(p(0, 20), p(20, 20));
+    let w3 = add_wire(p(0, 30), p(20, 30));
+    let w4 = add_wire(p(0, 40), p(20, 40));
+    let w5 = add_wire(p(0, 50), p(20, 50));
+    // Index 6 meets w0 only at the shared boundary point (20, 0): boxes meet, zero overlap.
+    let w6 = add_wire(p(20, 0), p(30, 0));
+    // Index 7 overlaps w1 -> pair (1, 7).
+    let w7 = add_wire(p(5, 10), p(15, 10));
+    // Index 8 overlaps w0 -> pair (0, 8), which must precede (1, 7) and (2, 9).
+    let w8 = add_wire(p(5, 0), p(15, 0));
+    // Index 9 overlaps touched w2 -> pair (2, 9).
+    let w9 = add_wire(p(5, 20), p(15, 20));
+
+    let sheet = project.sheet_mut();
+    sheet.wires = Arc::new(wires);
+    sheet.junctions = Arc::new(junctions);
+    sheet.connectivity = Arc::default();
+    project.named_graph = Arc::default();
+    project.numeric_id_high_water = Some(high);
+
+    let mut edit = Edit::new(&project, 1);
+    edit.touched.extend([w2, w3, w4, w5, w6, w7, w8, w9]);
+    let first = edit.next_overlap().unwrap();
+    assert_eq!(first, Some((w0, w8, p(5, 0), p(15, 0))));
+
+    // Budget exhaustion on the indexed path must still return CapExceeded.
+    let mut exhausted = Edit::new(&project, 1);
+    exhausted.touched.extend([w2, w3, w4, w5, w6, w7, w8, w9]);
+    exhausted.budget = 0;
+    assert!(matches!(exhausted.next_overlap(), Err(CommandError::CapExceeded(_))));
+
+    // End-to-end multi-wire selection drag (> DIRECT_TOUCHED_LIMIT) through MOVE_ITEMS + undo.
+    let mut s = session();
+    draw(&mut s, p(0, 0), p(20, 0));
+    draw(&mut s, p(0, 10), p(20, 10));
+    draw(&mut s, p(5, 2), p(15, 2));
+    draw(&mut s, p(5, 12), p(15, 12));
+    draw(&mut s, p(20, 2), p(30, 2));
+    draw(&mut s, p(0, 32), p(10, 32));
+    draw(&mut s, p(0, 42), p(10, 42));
+    draw(&mut s, p(0, 52), p(10, 52));
+    let before = s.snapshot().unwrap();
+    let moved_wires: Vec<_> = before.wires[2..].iter().map(Wire::id).collect();
+    run(&mut s, MOVE_ITEMS, json!({"items":{"symbols":[],"wires":moved_wires},"dx_nm":0,"dy_nm":p(0,-2).y_nm}));
+    let healed = s.project().unwrap();
+    // Two overlapping pairs merge (8 -> 6 wires); the point-contact wire at (20, 0) stays separate.
+    assert_eq!(healed.wires.len(), 6);
+    assert_eq!(healed.connectivity().nets.len(), 6);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+}
+
+/// Dragging 1,000 disjoint two-pin symbols interleaved among 4,096 wires must index wire route
+/// boxes and reuse pin contact queries instead of running 5 * S * W linear wire scans.
+#[test]
+fn multi_symbol_disjoint_selection_drag_avoids_quadratic_contact_scans() {
+    let mut s = session();
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let mut project = s.project().unwrap().clone();
+    let template_sym = project.symbols[0].clone();
+    let template_comp = project.components.get(&template_sym.component).unwrap().clone();
+    let mut high = project.allocation_high_water();
+
+    let mut symbols = Vec::with_capacity(1_000);
+    let mut components = BTreeMap::new();
+    let mut selected = BTreeSet::new();
+    let mut wires = Vec::with_capacity(MAX_WIRES);
+    let mut junctions = BTreeMap::new();
+
+    let cols: i64 = 64;
+    for idx in 0..MAX_WIRES {
+        let col = (idx as i64) % cols - cols / 2;
+        let row = (idx as i64) / cols - cols / 2;
+        let from = p(col * 12, row * 8);
+        let to = p(col * 12 + 2, row * 8);
+        high += 1;
+        let a = high;
+        junctions.insert(a, from);
+        high += 1;
+        let b = high;
+        junctions.insert(b, to);
+        high += 1;
+        let ordinal = high;
+        wires.push(Wire { ordinal, endpoints: [WireEndpoint::Junction(a), WireEndpoint::Junction(b)], bends: Some(Vec::new()), locked: false });
+    }
+    // Interleave 1,000 two-pin resistors inside the same 2D extent as the 4,096 wires (odd rows).
+    for idx in 0..1_000 {
+        let col = (idx as i64) % cols - cols / 2;
+        let row = (idx as i64) / cols - cols / 2;
+        high += 1;
+        let comp_id = high;
+        let mut comp = template_comp.clone();
+        comp.ordinal = comp_id;
+        comp.reference_number = idx + 1;
+        comp.reference = format!("R{}", idx + 1);
+        components.insert(comp_id, comp);
+        high += 1;
+        let sym_id = high;
+        let mut sym = template_sym.clone();
+        sym.ordinal = sym_id;
+        sym.component = comp_id;
+        sym.position = p(col * 12, row * 8 + 4);
+        selected.insert(sym.id());
+        symbols.push(sym);
+    }
+
+    project.components = Arc::new(components);
+    let sheet = project.sheet_mut();
+    sheet.symbols = Arc::new(symbols);
+    sheet.wires = Arc::new(wires);
+    sheet.junctions = Arc::new(junctions);
+    sheet.connectivity = Arc::default();
+    project.named_graph = Arc::default();
+    project.numeric_id_high_water = Some(high);
+    s.open_snapshot(Arc::new(project));
+
+    let before = s.snapshot().unwrap();
+    let items = crate::selection::Selection { symbols: selected, ..crate::selection::Selection::default() };
+    let delta = p(0, 1);
+
+    crate::wire::HEAL_BOX_CHECKS.set(0);
+    let preview = items.transformed(&before, delta, false, s.revision(), true).unwrap();
+    let box_checks = crate::wire::HEAL_BOX_CHECKS.get();
+
+    // Naive 5 * S * W linear contact scans perform 20,480,000 box tests for 1,000 symbols on 4,096 wires.
+    assert!(box_checks > 0, "multi-symbol drag must exercise indexed wire contact box checks");
+    assert!(box_checks < 250_000, "disjoint 1,000-symbol drag ran {box_checks} box checks; expected sub-quadratic pruning");
+    assert_eq!(preview.symbols.len(), 1_000);
+    assert_eq!(preview.wires.len(), MAX_WIRES);
+    for (old, new) in before.symbols.iter().zip(preview.symbols.iter()) {
+        assert_eq!(old.ordinal, new.ordinal);
+        assert_eq!(new.position, Point { x_nm: old.position.x_nm + delta.x_nm, y_nm: old.position.y_nm + delta.y_nm });
+    }
+}
+
+/// A multi-symbol selection drag above the index threshold still invalidates its wire index on
+/// insertions and pin merges, producing the exact contacts and clean undo.
+#[test]
+fn indexed_multi_symbol_drag_connects_and_inserts_with_undo() {
+    let mut s = session();
+    // Wire 1: straight run that symbol 0 will insert into after moving down by 4 grid steps.
+    draw(&mut s, p(0, 0), p(30, 0));
+    // Wire 2: free end at (40, 0) that symbol 1's left pin will attach to after moving down by 4.
+    draw(&mut s, p(34, 0), p(40, 0));
+    // Place 6 resistors (> DIRECT_TOUCHED_LIMIT) at y = -4.
+    for x in [15, 44, 70, 90, 110, 130] {
+        run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(x, -4).x_nm,"y_nm":p(x, -4).y_nm}));
+    }
+    let before = s.snapshot().unwrap();
+    let moved_symbols: Vec<_> = before.symbols.iter().map(|sym| sym.id()).collect();
+    run(&mut s, MOVE_ITEMS, json!({"items":{"symbols":moved_symbols,"wires":[]},"dx_nm":0,"dy_nm":p(0, 4).y_nm}));
+    let after = s.project().unwrap();
+    // Symbol 0 split wire 1 into two separate nets (1 -> 2 wires); symbol 1 attached to wire 2.
+    assert_eq!(after.wires.len(), 3);
+    let sym0_pins = after.symbols[0].terminals();
+    let sym1_pins = after.symbols[1].terminals();
+    let connectivity = after.connectivity();
+    let pin0_net = connectivity.net_for(sym0_pins[0]).expect("symbol 0 pin 0 must attach to a net");
+    let pin1_net = connectivity.net_for(sym0_pins[1]).expect("symbol 0 pin 1 must attach to a net");
+    assert_ne!(pin0_net, pin1_net);
+    assert!(after.wires.iter().any(|w| w.endpoints.contains(&WireEndpoint::Terminal(sym1_pins[0]))));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+}
+
+/// A route drawn through many pins finds each pin among its own carried pieces, so the
+/// comparison budget it spends is the same with thousands of unrelated wires on the sheet and
+/// stays within one comparison per pin in its bounds plus one per carried piece for each
+/// attached pin. Merging each pin into its split point visits only that point's two halves,
+/// not the sheet's wire list. Every span between a resistor's two pins is still cut (#967).
+#[test]
+fn drawn_pin_contacts_spend_the_same_budget_beside_many_unrelated_wires() {
+    const PARTS: i64 = 20;
+    let outcome = |unrelated: i64| {
+        let mut s = session();
+        for index in 0..PARTS {
+            run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(20 * index, 0).x_nm,"y_nm":0}));
+        }
+        let mut edit = Edit::new(&s.snapshot().unwrap(), s.revision());
+        for index in 0..unrelated {
+            let (x, y) = (index % 100, 40 + 4 * (index / 100));
+            let path = [p(x, y), p(x, y + 2)];
+            let ends = path.map(|at| edit.resolve(Anchor::Free(at)).unwrap());
+            edit.draw(ends, &path).unwrap();
+        }
+        let project = edit.finish(false).unwrap();
+        let mut edit = Edit::new(&project, s.revision());
+        let path = [p(-10, 0), p(20 * PARTS, 0)];
+        let ends = path.map(|at| edit.resolve(Anchor::Free(at)).unwrap());
+        edit.draw(ends, &path).unwrap();
+        let before = edit.budget;
+        let rewrites = edit.rewrites;
+        edit.connect_drawn_pins().unwrap();
+        (before - edit.budget, edit.project.wires.len() - project.wires.len(), edit.rewrites - rewrites)
+    };
+    let (spent, added, rewrites) = outcome(0);
+    let hits = 2 * PARTS as usize;
+    assert!(spent <= hits + hits * (hits + 1) / 2, "spent {spent} comparisons for {hits} pins");
+    assert_eq!(added, PARTS as usize + 1, "the route keeps one piece between neighbouring parts and one at each end");
+    assert!(rewrites <= 2 * hits, "visited {rewrites} wires to rewrite merged junctions for {hits} pins");
+    assert_eq!(outcome(2_000), (spent, added, rewrites), "unrelated wires change the comparisons spent or the wires rewritten");
 }

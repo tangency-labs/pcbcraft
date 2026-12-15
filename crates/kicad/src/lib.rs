@@ -5,15 +5,19 @@
 //! (MIT OR Apache-2.0; see ATTRIBUTION.md), whose readers were written from KiCad's published
 //! file format documentation (<https://dev-docs.kicad.org/en/file-formats/>) and from reading
 //! schematic files of public designs saved by KiCad. No KiCad source, headers, tests or
-//! source-derived fixtures were consulted. This crate's test fixtures are written by hand.
+//! source-derived fixtures were consulted. This crate's test fixtures are original: written by
+//! hand, some then saved by KiCad run as a black box (see `tests/fixtures/README.md`).
 //!
 //! Every file is treated as hostile: sizes, nesting and counts are bounded, nothing panics, and
 //! what a reader can't use is counted in its [`Notes`] instead of being guessed at.
 
+pub mod board;
 pub mod schematic;
 mod sexp;
+pub mod symbol_library;
 
 pub use schematic::{Schematic, read_schematic};
+pub use symbol_library::{SymbolLibrary, read_symbol_directory, read_symbol_library};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -25,6 +29,8 @@ pub enum Error {
     Syntax { line: usize, message: String },
     /// The text is well-formed but is another kind of file; names the kind expected.
     WrongFormat(&'static str),
+    /// A recognized record has missing, contradictory or invalid fields.
+    InvalidRecord(String),
     /// The file is larger than a reader accepts.
     TooLarge(String),
 }
@@ -34,6 +40,7 @@ impl fmt::Display for Error {
         match self {
             Error::Syntax { line, message } => write!(f, "line {line}: {message}"),
             Error::WrongFormat(expected) => write!(f, "this is not {expected}"),
+            Error::InvalidRecord(message) => f.write_str(message),
             Error::TooLarge(what) => write!(f, "{what}"),
         }
     }
@@ -51,6 +58,14 @@ impl Notes {
     pub(crate) fn add(&mut self, what: &str) {
         let count = self.0.entry(what.to_owned()).or_default();
         *count = count.saturating_add(1);
+    }
+
+    /// Count everything `other` counts as well.
+    pub(crate) fn merge(&mut self, other: &Notes) {
+        for (what, count) in &other.0 {
+            let total = self.0.entry(what.clone()).or_default();
+            *total = total.saturating_add(*count);
+        }
     }
 
     /// Each description with its count.

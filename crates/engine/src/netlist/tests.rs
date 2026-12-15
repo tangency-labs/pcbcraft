@@ -56,8 +56,15 @@ pub(super) fn terminal(s: &Session, sheet: SheetTarget, symbol: &str, number: &s
     WireEndpoint::Terminal(placed.terminals()[placed.unit_definition().pin_index(number).unwrap()])
 }
 
-/// Draw one wire between two endpoints of a sheet, with a single bend when they are not aligned.
+/// Join two pins clear of other pins, or draw one wire to a port with a single bend when the
+/// ends are not aligned.
 pub(super) fn wire(s: &mut Session, sheet: SheetTarget, from: WireEndpoint, to: WireEndpoint) {
+    // A drawn wire connects every pin it passes over, so pin-to-pin wires take the route
+    // `schematic.connect_pins` finds clear of other pins.
+    if let (WireEndpoint::Terminal(_), WireEndpoint::Terminal(_)) = (from, to) {
+        apply(s, crate::CONNECT_PINS, json!({"sheet":sheet.id(),"from":from.inspect(),"to":to.inspect()}));
+        return;
+    }
     let projection = s.project().unwrap().for_sheet(sheet).unwrap();
     let start = projection.endpoint_position(from).unwrap();
     let end = projection.endpoint_position(to).unwrap();

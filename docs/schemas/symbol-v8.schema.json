@@ -1,0 +1,497 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:symbol:8",
+  "title": "PCBcraft published symbol definition, format 8",
+  "description": "Format 8 keeps format 7 and lets pin positions, pin lead ends and drawings sit up to 500 mm from the symbol origin on each axis, instead of 100 mm. See symbol-schema.md for semantic checks.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "id",
+    "revision",
+    "name",
+    "reference_prefix",
+    "default_value",
+    "terminals",
+    "units"
+  ],
+  "properties": {
+    "format": {
+      "const": "pcbcraft-symbol/8"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/name"
+    },
+    "reference_prefix": {
+      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/reference_prefix"
+    },
+    "default_value": {
+      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/default_value"
+    },
+    "terminals": {
+      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/terminals"
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/unit"
+      },
+      "minItems": 1,
+      "maxItems": 32
+    },
+    "behavior": {
+      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/behavior"
+    },
+    "defaults": {
+      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/defaults"
+    },
+    "category": {
+      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/category"
+    }
+  },
+  "$defs": {
+    "unit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "drawing",
+        "pins"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/id"
+        },
+        "drawing": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/shape"
+          },
+          "minItems": 0,
+          "maxItems": 256
+        },
+        "pins": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/pin"
+          },
+          "minItems": 0,
+          "maxItems": 1024
+        }
+      }
+    },
+    "pin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "terminal",
+        "at_nm"
+      ],
+      "properties": {
+        "terminal": {
+          "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/terminal_id"
+        },
+        "at_nm": {
+          "$ref": "#/$defs/xy"
+        },
+        "appearance": {
+          "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/pin_appearance"
+        }
+      }
+    },
+    "xy": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "integer",
+          "minimum": -500000000,
+          "maximum": 500000000
+        },
+        {
+          "type": "integer",
+          "minimum": -500000000,
+          "maximum": 500000000
+        }
+      ],
+      "items": false,
+      "minItems": 2
+    },
+    "shape": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "from_nm",
+            "to_nm"
+          ],
+          "properties": {
+            "type": {
+              "const": "line"
+            },
+            "from_nm": {
+              "$ref": "#/$defs/xy"
+            },
+            "to_nm": {
+              "$ref": "#/$defs/xy"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "min_nm",
+            "max_nm"
+          ],
+          "properties": {
+            "type": {
+              "const": "rect"
+            },
+            "min_nm": {
+              "$ref": "#/$defs/xy"
+            },
+            "max_nm": {
+              "$ref": "#/$defs/xy"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "center_nm",
+            "radius_nm"
+          ],
+          "properties": {
+            "type": {
+              "const": "circle"
+            },
+            "center_nm": {
+              "$ref": "#/$defs/xy"
+            },
+            "radius_nm": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500000000
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "points_nm"
+          ],
+          "properties": {
+            "type": {
+              "const": "polyline"
+            },
+            "points_nm": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/xy"
+              },
+              "minItems": 2,
+              "maxItems": 64
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "at_nm",
+            "text",
+            "align"
+          ],
+          "properties": {
+            "type": {
+              "const": "text"
+            },
+            "at_nm": {
+              "$ref": "#/$defs/xy"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 16,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*(?![\\s\\S])"
+            },
+            "align": {
+              "enum": [
+                "start",
+                "middle",
+                "end"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "graphic"
+          ],
+          "properties": {
+            "type": {
+              "const": "graphic"
+            },
+            "graphic": {
+              "$ref": "#/$defs/graphic"
+            }
+          }
+        }
+      ]
+    },
+    "graphic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "geometry",
+        "stroke_nm",
+        "fill"
+      ],
+      "properties": {
+        "geometry": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "type",
+                "from",
+                "to"
+              ],
+              "properties": {
+                "type": {
+                  "const": "line"
+                },
+                "from": {
+                  "$ref": "#/$defs/point"
+                },
+                "to": {
+                  "$ref": "#/$defs/point"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "type",
+                "min",
+                "max"
+              ],
+              "properties": {
+                "type": {
+                  "const": "rectangle"
+                },
+                "min": {
+                  "$ref": "#/$defs/point"
+                },
+                "max": {
+                  "$ref": "#/$defs/point"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "type",
+                "center",
+                "radius_nm"
+              ],
+              "properties": {
+                "type": {
+                  "const": "circle"
+                },
+                "center": {
+                  "$ref": "#/$defs/point"
+                },
+                "radius_nm": {
+                  "$ref": "#/$defs/size"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "type",
+                "center",
+                "radius_nm",
+                "start_degrees",
+                "sweep_degrees"
+              ],
+              "properties": {
+                "type": {
+                  "const": "arc"
+                },
+                "center": {
+                  "$ref": "#/$defs/point"
+                },
+                "radius_nm": {
+                  "$ref": "#/$defs/size"
+                },
+                "start_degrees": {
+                  "type": "integer",
+                  "minimum": -360,
+                  "maximum": 360
+                },
+                "sweep_degrees": {
+                  "allOf": [
+                    {
+                      "type": "integer",
+                      "minimum": -360,
+                      "maximum": 360
+                    },
+                    {
+                      "not": {
+                        "const": 0
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "type",
+                "points",
+                "closed"
+              ],
+              "properties": {
+                "type": {
+                  "const": "polyline"
+                },
+                "points": {
+                  "type": "array",
+                  "minItems": 2,
+                  "maxItems": 64,
+                  "items": {
+                    "$ref": "#/$defs/point"
+                  }
+                },
+                "closed": {
+                  "type": "boolean"
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "closed": {
+                        "const": true
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "points": {
+                        "minItems": 3
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "type",
+                "at",
+                "text",
+                "height_nm",
+                "rotation",
+                "align"
+              ],
+              "properties": {
+                "type": {
+                  "const": "text"
+                },
+                "at": {
+                  "$ref": "#/$defs/point"
+                },
+                "text": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"
+                },
+                "height_nm": {
+                  "type": "integer",
+                  "minimum": 100000,
+                  "maximum": 10000000
+                },
+                "rotation": {
+                  "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation"
+                },
+                "align": {
+                  "enum": [
+                    "start",
+                    "middle",
+                    "end"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "stroke_nm": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000000
+        },
+        "fill": {
+          "enum": [
+            "none",
+            "solid",
+            "background"
+          ]
+        }
+      }
+    },
+    "point": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x_nm",
+        "y_nm"
+      ],
+      "properties": {
+        "x_nm": {
+          "type": "integer",
+          "minimum": -500000000,
+          "maximum": 500000000
+        },
+        "y_nm": {
+          "type": "integer",
+          "minimum": -500000000,
+          "maximum": 500000000
+        }
+      }
+    },
+    "size": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500000000
+    }
+  }
+}

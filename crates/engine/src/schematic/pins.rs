@@ -83,12 +83,13 @@ impl PinAppearance {
         }
     }
     /// Bound physical pin/label dimensions and lead position without imposing a screen zoom.
-    pub fn validate(&self, at: Point) -> Result<(), String> {
+    /// The lead's body end must sit within `reach_nm` of the symbol's center on each axis.
+    pub fn validate(&self, at: Point, reach_nm: i64) -> Result<(), String> {
         let end = self.end(at);
         if !(100_000..=100_000_000).contains(&self.length_nm)
             || [self.name_height_nm, self.number_height_nm].iter().any(|n| !(100_000..=5_000_000).contains(n))
             || self.name_offset_nm.is_some_and(|offset| !(0..=100_000_000).contains(&offset))
-            || [end.x_nm, end.y_nm].iter().any(|n| !(-100_000_000..=100_000_000).contains(n))
+            || [end.x_nm, end.y_nm].iter().any(|n| !(-reach_nm..=reach_nm).contains(n))
         {
             return Err("Invalid pin length, label size or lead extent.".into());
         }
@@ -124,7 +125,7 @@ impl PinAppearance {
             let label = |at, text: &str, height_nm, align| make(Geometry::Text { at, text: text.into(), height_nm, rotation, align });
             if self.show_number {
                 let gap = self.number_height_nm / 2 + 350_000;
-                let point = if vertical { Point { x_nm: middle.x_nm + gap, ..middle } } else { Point { y_nm: middle.y_nm - gap, ..middle } };
+                let point = if vertical { Point { x_nm: middle.x_nm - gap, ..middle } } else { Point { y_nm: middle.y_nm - gap, ..middle } };
                 result.push(label(point, number, self.number_height_nm, TextAlign::Middle));
             }
             if self.show_name
@@ -132,7 +133,7 @@ impl PinAppearance {
             {
                 let (point, align) = if offset == 0 {
                     let gap = self.name_height_nm / 2 + 350_000;
-                    let point = if vertical { Point { x_nm: middle.x_nm - gap, ..middle } } else { Point { y_nm: middle.y_nm + gap, ..middle } };
+                    let point = if vertical { Point { x_nm: middle.x_nm + gap, ..middle } } else { Point { y_nm: middle.y_nm + gap, ..middle } };
                     (point, TextAlign::Middle)
                 } else {
                     let align = match self.orientation {
@@ -187,7 +188,7 @@ mod tests {
             a.show_number = false;
             assert_eq!(a.graphics(at, "1", Some("VCC")).len(), 1);
             assert_eq!(a.end(at).x_nm, 0);
-            a.validate(at).unwrap();
+            a.validate(at, crate::library::MAX_DRAWING_NM).unwrap();
         }
     }
 }

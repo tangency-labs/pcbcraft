@@ -23,6 +23,7 @@ pub(crate) const MAX_NODES: usize = 8_000_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Node<'a> {
     Atom(Cow<'a, str>),
+    Quoted(Cow<'a, str>),
     List(Vec<Node<'a>>),
 }
 
@@ -30,7 +31,7 @@ impl<'a> Node<'a> {
     /// The parts of a list; none for a word.
     fn parts(&self) -> &[Node<'a>] {
         match self {
-            Node::Atom(_) => &[],
+            Node::Atom(_) | Node::Quoted(_) => &[],
             Node::List(parts) => parts,
         }
     }
@@ -38,7 +39,7 @@ impl<'a> Node<'a> {
     /// This node as a word; `None` for a list.
     pub(crate) fn word(&self) -> Option<&str> {
         match self {
-            Node::Atom(word) => Some(word),
+            Node::Atom(word) | Node::Quoted(word) => Some(word),
             Node::List(_) => None,
         }
     }
@@ -76,6 +77,35 @@ impl<'a> Node<'a> {
     /// Whether one of the arguments is the bare word `word`.
     pub(crate) fn flag(&self, word: &str) -> bool {
         self.args().iter().any(|part| part.word() == Some(word))
+    }
+
+    /// Appends this node to `out` in one canonical form: one space between parts, no line
+    /// breaks, and quoted strings with `\` and `"` escaped. Files that differ only in layout give
+    /// the same text; a bare word and the same word quoted stay different.
+    pub(crate) fn write_canonical(&self, out: &mut String) {
+        match self {
+            Node::Atom(word) => out.push_str(word),
+            Node::Quoted(word) => {
+                out.push('"');
+                for c in word.chars() {
+                    if matches!(c, '\\' | '"') {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                out.push('"');
+            }
+            Node::List(parts) => {
+                out.push('(');
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    part.write_canonical(out);
+                }
+                out.push(')');
+            }
+        }
     }
 }
 
@@ -143,6 +173,9 @@ impl<'a> Reader<'a> {
         self.nodes += 1;
         if self.nodes > MAX_NODES {
             return Err(self.error("one item of the file is too large to read"));
+        }
+        if self.peek() == Some(b'"') {
+            return self.quoted().map(Node::Quoted);
         }
         if self.peek() != Some(b'(') {
             return match self.atom()? {

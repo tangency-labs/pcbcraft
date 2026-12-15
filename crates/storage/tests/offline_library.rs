@@ -23,6 +23,7 @@ fn without_sources() -> Session {
     let mut session = Session::default();
     session.set_builtin_library_enabled("basic-components", false).unwrap();
     session.set_builtin_library_enabled("power", false).unwrap();
+    session.set_builtin_library_enabled("simulation", false).unwrap();
     assert!(session.libraries().inspect().as_array().unwrap().is_empty());
     assert!(session.libraries().search("", None).is_empty());
     session

@@ -12,10 +12,7 @@ use std::{
 /// test bounded if a regression starts the event loop instead of rejecting the arguments.
 #[test]
 fn usage_errors_exit_before_opening_a_window() {
-    for (args, expected) in [
-        (vec!["--help"], "PCBCraft has no options · usage: pcbcraft [PROJECT]"),
-        (vec!["first project.pc", "second.pc"], "PCBCraft opens one project · usage: pcbcraft [PROJECT]"),
-    ] {
+    for args in [vec!["--help"], vec!["first project.pc", "second.pc"], vec!["--live-mcp-connection-file"]] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_pcbcraft"))
             .args(args)
             .stdin(Stdio::null())
@@ -35,6 +32,6 @@ fn usage_errors_exit_before_opening_a_window() {
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
-        assert_eq!(String::from_utf8(output.stderr).unwrap().trim_end(), expected);
+        assert_eq!(String::from_utf8(output.stderr).unwrap().trim_end(), "Usage: pcbcraft [--live-mcp-connection-file FILE] [PROJECT]");
     }
 }

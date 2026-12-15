@@ -1,0 +1,790 @@
+use super::*;
+use crate::{
+    CONNECT_PINS, Session,
+    authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession, publishing::new_library},
+    library::{
+        parts::{Package, Reference},
+        sources,
+    },
+    net_classes, net_labels, nets,
+    part_authoring::Record as Draft,
+    part_instances::PLACE_PART,
+    persistence::{decode_documents, encode_documents},
+    pin_functions,
+    schematic::{AlternatePinFunction, ElectricalType, Point},
+};
+use serde_json::{Value as Json, json};
+use std::{collections::BTreeMap, sync::Arc};
+
+const LIB: &str = "power-tree-test";
+const LICENSE: &str = "MIT OR Apache-2.0";
+
+struct PinSpec<'a> {
+    number: &'a str,
+    name: &'a str,
+    electrical_type: ElectricalType,
+    supply_range: Option<(&'a str, &'a str)>,
+    alternates: Vec<(&'a str, ElectricalType)>,
+}
+
+struct Harness {
+    session: Session,
+    documents: sources::Documents,
+    next_x: i64,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": false})).unwrap();
+        let documents = sources::Documents::from([("library.json".into(), new_library(LIB, "Power tree fixture", LICENSE).unwrap())]);
+        let mut fp = Item::new(Kind::Footprint).unwrap();
+        fp.id = "pkg-fp".into();
+        if let Some(Primitive::Pad { mut pad }) = fp.objects.get(&2).cloned() {
+            pad.number = "3".into();
+            pad.center = Point { x_nm: 1_500_000, y_nm: 0 };
+            fp.objects.insert(3, Primitive::Pad { pad });
+        }
+        let mut h = Self { session, documents, next_x: 0 };
+        h.publish_item(fp);
+        h
+    }
+
+    fn publish_item(&mut self, item: Item) {
+        let prepared = self.session.execute(sources::PREPARE_PUBLICATION, &json!({"item": item, "documents": &self.documents})).unwrap();
+        self.documents.extend(serde_json::from_value::<sources::Documents>(prepared["documents"].clone()).unwrap());
+        self.load_library();
+    }
+
+    fn load_library(&mut self) {
+        let list = self.session.execute(sources::LOAD, &json!({"source": LIB, "documents": &self.documents})).unwrap();
+        let loaded = list.as_array().unwrap().iter().find(|s| s["source"] == LIB).unwrap();
+        assert_eq!(loaded["problems"], json!([]));
+    }
+
+    fn register_part(&mut self, id: &str, name: &str, pins: &[PinSpec<'_>]) {
+        let mut symbol = Item::new(Kind::Symbol).unwrap();
+        symbol.id = id.into();
+        symbol.name = name.into();
+        let has_alternates = pins.iter().any(|pin| !pin.alternates.is_empty());
+        symbol.objects.clear();
+        for (idx, pin) in pins.iter().enumerate() {
+            let alternates = if has_alternates {
+                Vec::new()
+            } else {
+                pin.alternates.iter().map(|(alt_name, et)| AlternatePinFunction { name: (*alt_name).into(), electrical_type: *et }).collect()
+            };
+            symbol.objects.insert(
+                (idx + 1) as u64,
+                Primitive::Pin {
+                    number: pin.number.into(),
+                    name: Some(pin.name.into()),
+                    electrical_type: pin.electrical_type,
+                    alternates,
+                    at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
+                    appearance: Some(crate::schematic::PinAppearance::default()),
+                },
+            );
+        }
+        if has_alternates {
+            let mut editor = AuthoringSession::new(symbol, false).unwrap();
+            for (idx, pin) in pins.iter().enumerate() {
+                if !pin.alternates.is_empty() {
+                    let rev = editor.revision();
+                    let alternates =
+                        pin.alternates.iter().map(|(alt_name, et)| AlternatePinFunction { name: (*alt_name).into(), electrical_type: *et }).collect();
+                    let primitive = Primitive::Pin {
+                        number: pin.number.into(),
+                        name: Some(pin.name.into()),
+                        electrical_type: pin.electrical_type,
+                        alternates,
+                        at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
+                        appearance: Some(crate::schematic::PinAppearance::default()),
+                    };
+                    editor.execute(rev, Action::Replace { object: (idx + 1) as u64, primitive }).unwrap();
+                }
+            }
+            symbol = (*editor.snapshot()).clone();
+        }
+        self.publish_item(symbol);
+
+        let mut draft = Draft::new_part(Reference { library: LIB.into(), id: id.into(), revision: 1 }).unwrap();
+        let Draft::Part(part) = &mut draft else { panic!("expected generic part draft") };
+        part.id = id.into();
+        part.name = name.into();
+        for pin in pins {
+            if let Some((min, max)) = pin.supply_range {
+                part.set_supply_range(pin.number, min, max).unwrap();
+            }
+        }
+        let mut mapping = BTreeMap::new();
+        let mut mapped_pads = BTreeSet::new();
+        for (idx, pin) in pins.iter().enumerate() {
+            let pad = (idx + 1).to_string();
+            mapped_pads.insert(pad.clone());
+            mapping.insert(pin.number.into(), vec![pad]);
+        }
+        let unconnected_pads = ["1", "2", "3"].into_iter().filter(|pad| !mapped_pads.contains(*pad)).map(str::to_owned).collect();
+        part.packages.insert(
+            "pkg".into(),
+            Package {
+                model: None,
+                name: "Test package".into(),
+                footprint: Reference { library: LIB.into(), id: "pkg-fp".into(), revision: 1 },
+                mapping,
+                unconnected_pads,
+            },
+        );
+        let prepared = self.session.execute(sources::PREPARE_PART_PUBLICATION, &json!({"record": draft, "documents": &self.documents})).unwrap();
+        self.documents.extend(serde_json::from_value::<sources::Documents>(prepared["documents"].clone()).unwrap());
+        self.load_library();
+    }
+
+    fn place_part(&mut self, id: &str, reference: &str, value: &str) -> String {
+        let resolved = self.session.execute(sources::RESOLVE_PART, &json!({"library": LIB, "definition": id, "definition_revision": 1})).unwrap();
+        let sheet = self.session.project().unwrap().sheet_target();
+        let x_nm = self.next_x;
+        self.next_x += 30_480_000;
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                PLACE_PART,
+                &json!({
+                    "library": LIB,
+                    "definition": id,
+                    "definition_revision": 1,
+                    "definition_digest": resolved["digest"],
+                    "sheet": sheet.id(),
+                    "x_nm": x_nm,
+                    "y_nm": 0,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        let sym = self.session.project().unwrap().symbols().last().unwrap().clone();
+        let sym_id = sym.id();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                "schematic.set_symbol_fields",
+                &json!({
+                    "sheet": sheet.id(),
+                    "symbol": sym_id,
+                    "reference": reference,
+                    "value": value,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        sym_id
+    }
+
+    fn connect(&mut self, from_sym: &str, from_pin: &str, to_sym: &str, to_pin: &str) {
+        let sheet = self.session.project().unwrap().sheet_target();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                CONNECT_PINS,
+                &json!({
+                    "sheet": sheet.id(),
+                    "from": {"symbol": from_sym, "terminal": from_pin},
+                    "to": {"symbol": to_sym, "terminal": to_pin},
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+
+    fn label_pin(&mut self, sym_id: &str, pin_number: &str, name: &str) {
+        let sheet = self.session.project().unwrap().sheet_target();
+        let point = {
+            let project = self.session.project().unwrap();
+            let sym = project.symbols().iter().find(|s| s.id() == sym_id).unwrap();
+            let idx = sym.definition.pin_index(pin_number).unwrap();
+            sym.pins()[idx]
+        };
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                net_labels::ADD,
+                &json!({
+                    "sheet": sheet.id(),
+                    "name": name,
+                    "style": "global",
+                    "x_nm": point.x_nm,
+                    "y_nm": point.y_nm,
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+
+    fn promote_pin(&mut self, sym_id: &str, pin_number: &str) -> Uuid {
+        let sheet = self.session.project().unwrap().sheet_target();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                nets::PROMOTE,
+                &json!({
+                    "sheet": sheet.id(),
+                    "anchor": {"symbol": sym_id, "terminal": pin_number},
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+        let project = self.session.project().unwrap();
+        let electrical = project.borrowed_electrical_connectivity();
+        let ids = project.persistent_net_ids().unwrap();
+        let sym_ord = project.symbols().iter().find(|s| s.id() == sym_id).unwrap().ordinal;
+        for (idx, group) in electrical.nets.iter().enumerate() {
+            if group.iter().any(|t| t.symbol == sym_ord && t.number() == pin_number) {
+                return ids[idx].unwrap();
+            }
+        }
+        panic!("promoted net id not found for {sym_id}:{pin_number}");
+    }
+
+    fn set_net_voltage_vs_earth(&mut self, net_id: Uuid, value: &str) {
+        let project_id = self.session.project().unwrap().id();
+        let scope = self.session.project().unwrap().net_scope();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                nets::intent::SET,
+                &json!({
+                    "version": 1,
+                    "target": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": net_id}},
+                    "intent": {
+                        "working_voltage": {
+                            "magnitude": {"value": value, "unit": "V"},
+                            "basis": "dc",
+                            "reference": {"kind": "earth"}
+                        }
+                    },
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+
+    fn set_net_voltage_vs_net(&mut self, net_id: Uuid, value: &str, ref_net: Uuid) {
+        let project_id = self.session.project().unwrap().id();
+        let scope = self.session.project().unwrap().net_scope();
+        let rev = self.session.revision();
+        self.session
+            .apply(
+                nets::intent::SET,
+                &json!({
+                    "version": 1,
+                    "target": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": net_id}},
+                    "intent": {
+                        "working_voltage": {
+                            "magnitude": {"value": value, "unit": "V"},
+                            "basis": "dc",
+                            "reference": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": ref_net}}
+                        }
+                    },
+                    "expected_revision": rev
+                }),
+            )
+            .unwrap();
+    }
+}
+
+/// Build the required 24 V -> buck -> 5 V -> LDO -> 3.3 V + 3 loads topology using custom names.
+fn build_required_fixture(rail_names: [&str; 4], part_refs: [&str; 6], pin_names: [&str; 3]) -> Harness {
+    let mut h = Harness::new();
+    h.register_part(
+        "dc-input",
+        "24V DC Input",
+        &[
+            PinSpec { number: "1", name: pin_names[1], electrical_type: ElectricalType::PowerOut, supply_range: None, alternates: vec![] },
+            PinSpec { number: "2", name: pin_names[2], electrical_type: ElectricalType::PowerIn, supply_range: None, alternates: vec![] },
+        ],
+    );
+    h.register_part(
+        "buck-24-to-5",
+        "Buck 24V to 5V",
+        &[
+            PinSpec {
+                number: "1",
+                name: pin_names[0],
+                electrical_type: ElectricalType::PowerIn,
+                supply_range: Some(("6 V", "36 V")),
+                alternates: vec![],
+            },
+            PinSpec { number: "2", name: pin_names[1], electrical_type: ElectricalType::PowerOut, supply_range: None, alternates: vec![] },
+            PinSpec { number: "3", name: pin_names[2], electrical_type: ElectricalType::PowerIn, supply_range: None, alternates: vec![] },
+        ],
+    );
+    h.register_part(
+        "ldo-5-to-3v3",
+        "LDO 5V to 3.3V",
+        &[
+            PinSpec {
+                number: "1",
+                name: pin_names[0],
+                electrical_type: ElectricalType::PowerIn,
+                supply_range: Some(("3.8 V", "6 V")),
+                alternates: vec![],
+            },
+            PinSpec { number: "2", name: pin_names[1], electrical_type: ElectricalType::PowerOut, supply_range: None, alternates: vec![] },
+            PinSpec { number: "3", name: pin_names[2], electrical_type: ElectricalType::PowerIn, supply_range: None, alternates: vec![] },
+        ],
+    );
+    h.register_part(
+        "load-5v",
+        "5V Load",
+        &[
+            PinSpec {
+                number: "1",
+                name: pin_names[0],
+                electrical_type: ElectricalType::PowerIn,
+                supply_range: Some(("4.5 V", "5.5 V")),
+                alternates: vec![],
+            },
+            PinSpec { number: "2", name: pin_names[2], electrical_type: ElectricalType::PowerIn, supply_range: None, alternates: vec![] },
+        ],
+    );
+    h.register_part(
+        "load-3v3",
+        "3.3V Load",
+        &[
+            PinSpec {
+                number: "1",
+                name: pin_names[0],
+                electrical_type: ElectricalType::PowerIn,
+                supply_range: Some(("3.0 V", "3.6 V")),
+                alternates: vec![],
+            },
+            PinSpec { number: "2", name: pin_names[2], electrical_type: ElectricalType::PowerIn, supply_range: None, alternates: vec![] },
+        ],
+    );
+
+    let j1 = h.place_part("dc-input", part_refs[0], "24V_IN");
+    let u1 = h.place_part("buck-24-to-5", part_refs[1], "BUCK_5V");
+    let u2 = h.place_part("ldo-5-to-3v3", part_refs[2], "LDO_3V3");
+    let u3 = h.place_part("load-5v", part_refs[3], "LOAD_5V");
+    let u4 = h.place_part("load-3v3", part_refs[4], "LOAD_3V3_A");
+    let u5 = h.place_part("load-3v3", part_refs[5], "LOAD_3V3_B");
+
+    // Wire 24 V rail, 5 V rail, 3.3 V rail and return net.
+    h.connect(&j1, "1", &u1, "1");
+    h.connect(&u1, "2", &u2, "1");
+    h.connect(&u1, "2", &u3, "1");
+    h.connect(&u2, "2", &u4, "1");
+    h.connect(&u2, "2", &u5, "1");
+
+    h.connect(&j1, "2", &u1, "3");
+    h.connect(&u1, "3", &u2, "3");
+    h.connect(&u2, "3", &u3, "2");
+    h.connect(&u3, "2", &u4, "2");
+    h.connect(&u4, "2", &u5, "2");
+
+    // Name nets and attach explicit working-voltage rules.
+    h.label_pin(&j1, "2", rail_names[0]);
+    h.label_pin(&j1, "1", rail_names[1]);
+    h.label_pin(&u1, "2", rail_names[2]);
+    h.label_pin(&u2, "2", rail_names[3]);
+
+    let gnd_id = h.promote_pin(&j1, "2");
+    let v24_id = h.promote_pin(&j1, "1");
+    let v5_id = h.promote_pin(&u1, "2");
+    let v3v3_id = h.promote_pin(&u2, "2");
+
+    h.set_net_voltage_vs_earth(gnd_id, "0");
+    h.set_net_voltage_vs_net(v24_id, "24", gnd_id);
+    h.set_net_voltage_vs_net(v5_id, "5", gnd_id);
+    h.set_net_voltage_vs_net(v3v3_id, "3.3", gnd_id);
+
+    h
+}
+
+#[test]
+fn required_fixture_has_three_rails_two_converters_three_loads_and_byte_identical_json() {
+    let mut h = build_required_fixture(["GND", "+24V", "+5V", "+3V3"], ["J1", "U1", "U2", "U3", "U4", "U5"], ["VIN", "VOUT", "GND"]);
+
+    let before_snap = h.session.snapshot().unwrap();
+    let before_rev = h.session.revision();
+    let before_undo = h.session.available("edit.undo");
+    let before_redo = h.session.available("edit.redo");
+
+    let first = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    let second = h.session.execute(POWER_TREE, &json!({})).unwrap();
+
+    // Two runs must be byte-identical and leave authored state and undo history untouched.
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    assert!(Arc::ptr_eq(&before_snap, &h.session.snapshot().unwrap()));
+    assert_eq!(h.session.revision(), before_rev);
+    assert_eq!(h.session.available("edit.undo"), before_undo);
+    assert_eq!(h.session.available("edit.redo"), before_redo);
+
+    let tree = &first["power_tree"];
+    assert_eq!(tree["version"], json!(REPORT_VERSION));
+    assert_eq!(
+        tree["summary"],
+        json!({
+            "rails": 3,
+            "converters": 2,
+            "loads": 3,
+            "sources": 1,
+            "reference_nets": 1,
+            "unresolved": 0
+        })
+    );
+    assert_eq!(tree["rails"].as_array().unwrap().len(), 3);
+    assert_eq!(tree["converters"].as_array().unwrap().len(), 2);
+    assert_eq!(tree["loads"].as_array().unwrap().len(), 3);
+    assert_eq!(tree["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(tree["reference_nets"].as_array().unwrap().len(), 1);
+    assert_eq!(tree["unresolved"].as_array().unwrap().len(), 0);
+
+    // Verify exact hierarchical tree: +24V -> U1 -> +5V -> [U3, U2 -> +3V3 -> [U4, U5]].
+    let roots = tree["roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 1);
+    let r24 = &roots[0];
+    assert_eq!(r24["name"], "+24V");
+    assert_eq!(r24["voltage"]["magnitude"], json!({"value": "24", "unit": "V"}));
+    assert_eq!(r24["voltage"]["basis"], "dc");
+    assert_eq!(r24["voltage"]["reference"]["kind"], "net");
+    assert_eq!(r24["voltage"]["reference"]["name"], "GND");
+    assert_eq!(r24["sources"][0]["reference"], "J1");
+    assert_eq!(r24["loads"].as_array().unwrap().len(), 0);
+
+    let buck = &r24["converters"][0];
+    assert_eq!(buck["reference"], "U1");
+    assert_eq!(
+        buck["input_terminals"][0]["supply_range"],
+        json!({
+            "supply_min": {"value": "6", "unit": "V"},
+            "supply_max": {"value": "36", "unit": "V"}
+        })
+    );
+    assert_eq!(buck["outputs"].as_array().unwrap().len(), 1);
+
+    let r5 = &buck["outputs"][0];
+    assert_eq!(r5["name"], "+5V");
+    assert_eq!(r5["voltage"]["magnitude"], json!({"value": "5", "unit": "V"}));
+    assert_eq!(r5["loads"].as_array().unwrap().len(), 1);
+    assert_eq!(r5["loads"][0]["reference"], "U3");
+    assert_eq!(
+        r5["loads"][0]["terminals"][0]["supply_range"],
+        json!({
+            "supply_min": {"value": "4.5", "unit": "V"},
+            "supply_max": {"value": "5.5", "unit": "V"}
+        })
+    );
+
+    let ldo = &r5["converters"][0];
+    assert_eq!(ldo["reference"], "U2");
+    assert_eq!(
+        ldo["input_terminals"][0]["supply_range"],
+        json!({
+            "supply_min": {"value": "3.8", "unit": "V"},
+            "supply_max": {"value": "6", "unit": "V"}
+        })
+    );
+    assert_eq!(ldo["outputs"].as_array().unwrap().len(), 1);
+
+    let r3v3 = &ldo["outputs"][0];
+    assert_eq!(r3v3["name"], "+3V3");
+    assert_eq!(r3v3["voltage"]["magnitude"], json!({"value": "3.3", "unit": "V"}));
+    let loads_3v3 = r3v3["loads"].as_array().unwrap();
+    assert_eq!(loads_3v3.len(), 2);
+    assert_eq!(loads_3v3[0]["reference"], "U4");
+    assert_eq!(loads_3v3[1]["reference"], "U5");
+    assert_eq!(r3v3["converters"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn opaque_names_yield_identical_power_tree_topology() {
+    let mut h = build_required_fixture(["N_ZERO", "N_ALPHA", "N_BETA", "N_GAMMA"], ["X1", "X2", "X3", "X4", "X5", "X6"], ["A", "B", "C"]);
+    let reply = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    let tree = &reply["power_tree"];
+    assert_eq!(
+        tree["summary"],
+        json!({
+            "rails": 3,
+            "converters": 2,
+            "loads": 3,
+            "sources": 1,
+            "reference_nets": 1,
+            "unresolved": 0
+        })
+    );
+    assert_eq!(tree["roots"].as_array().unwrap().len(), 1);
+    assert_eq!(tree["roots"][0]["name"], "N_ALPHA");
+    assert_eq!(tree["roots"][0]["converters"][0]["outputs"][0]["name"], "N_BETA");
+    assert_eq!(tree["roots"][0]["converters"][0]["outputs"][0]["converters"][0]["outputs"][0]["name"], "N_GAMMA");
+    assert_eq!(tree["reference_nets"][0]["name"], "N_ZERO");
+}
+
+#[test]
+fn never_guesses_from_names_and_surfaces_missing_evidence() {
+    let mut h = Harness::new();
+    h.register_part(
+        "unrated-load",
+        "Unrated Load",
+        &[
+            PinSpec { number: "1", name: "VDD", electrical_type: ElectricalType::PowerIn, supply_range: None, alternates: vec![] },
+            PinSpec { number: "2", name: "GND", electrical_type: ElectricalType::PowerIn, supply_range: None, alternates: vec![] },
+        ],
+    );
+    h.register_part(
+        "unknown-chip",
+        "Unknown Chip",
+        &[PinSpec { number: "1", name: "VCC_5V", electrical_type: ElectricalType::Unspecified, supply_range: None, alternates: vec![] }],
+    );
+    h.register_part(
+        "passive-cap",
+        "Passive Cap",
+        &[
+            PinSpec { number: "1", name: "1", electrical_type: ElectricalType::Passive, supply_range: None, alternates: vec![] },
+            PinSpec { number: "2", name: "2", electrical_type: ElectricalType::Passive, supply_range: None, alternates: vec![] },
+        ],
+    );
+
+    let load = h.place_part("unrated-load", "U1", "IC");
+    let unknown = h.place_part("unknown-chip", "U2", "MYSTERY");
+    let cap = h.place_part("passive-cap", "C1", "100nF");
+
+    h.connect(&load, "1", &unknown, "1");
+    h.connect(&load, "1", &cap, "1");
+    h.connect(&load, "2", &cap, "2");
+    h.label_pin(&load, "1", "+5V");
+    h.label_pin(&load, "2", "GND");
+
+    let reply = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    let tree = &reply["power_tree"];
+
+    // Neither GND nor +5V has an explicit rule voltage, so GND is NOT guessed as a reference net,
+    // and +5V is NOT guessed as 5 V.
+    assert_eq!(tree["reference_nets"].as_array().unwrap().len(), 0);
+    assert_eq!(tree["rails"].as_array().unwrap().len(), 2);
+    for rail in tree["rails"].as_array().unwrap() {
+        assert_eq!(rail["voltage"], Json::Null);
+        assert_eq!(rail["voltage_status"], "missing");
+        assert_eq!(rail["driven"], false);
+    }
+
+    // Passive capacitor C1 and unspecified-pin U2 are NOT misclassified as loads/sources/converters.
+    assert_eq!(tree["sources"].as_array().unwrap().len(), 0);
+    assert_eq!(tree["converters"].as_array().unwrap().len(), 0);
+    assert_eq!(tree["loads"].as_array().unwrap().len(), 1);
+    assert_eq!(tree["loads"][0]["reference"], "U1");
+
+    // Missing evidence must be explicitly surfaced.
+    let kinds: BTreeSet<&str> = tree["unresolved"].as_array().unwrap().iter().map(|item| item["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains("missing_power_driver"));
+    assert!(kinds.contains("missing_rule_voltage"));
+    assert!(kinds.contains("unspecified_pin_electrical_type"));
+    assert!(kinds.contains("missing_part_supply_range"));
+}
+
+#[test]
+fn net_class_voltage_agreement_conflict_and_review_state() {
+    let mut h = Harness::new();
+    h.register_part(
+        "src",
+        "Src",
+        &[PinSpec { number: "1", name: "OUT", electrical_type: ElectricalType::PowerOut, supply_range: None, alternates: vec![] }],
+    );
+    h.register_part(
+        "ld",
+        "Ld",
+        &[PinSpec { number: "1", name: "IN", electrical_type: ElectricalType::PowerIn, supply_range: Some(("4.5 V", "5.5 V")), alternates: vec![] }],
+    );
+    let s1 = h.place_part("src", "J1", "SRC");
+    let l1 = h.place_part("ld", "U1", "LD");
+    h.connect(&s1, "1", &l1, "1");
+    h.label_pin(&s1, "1", "RAIL_A");
+    let rail_id = h.promote_pin(&s1, "1");
+
+    let project_id = h.session.project().unwrap().id();
+    let scope = h.session.project().unwrap().net_scope();
+
+    let rev = h.session.revision();
+    h.session.apply(net_classes::CREATE, &json!({"name": "Class5V", "rules": {}, "expected_revision": rev})).unwrap();
+    let c1 = h.session.project().unwrap().net_classes().definitions.iter().find(|d| d.name == "Class5V").unwrap().id;
+    let rev = h.session.revision();
+    h.session
+        .apply(
+            nets::intent::SET,
+            &json!({
+                "version": 1,
+                "target": {"kind": "net_class", "project": project_id, "class": c1},
+                "intent": {"working_voltage": {"magnitude": {"value": "5", "unit": "V"}, "basis": "dc", "reference": {"kind": "earth"}}},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let rev = h.session.revision();
+    let net_target = nets::ClassTarget::Persistent { project: project_id, scope, net: rail_id };
+    h.session
+        .apply(
+            nets::SET_CLASSES,
+            &json!({
+                "target": net_target,
+                "classes": [c1],
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+
+    // Inherited cleanly from Class5V.
+    let ok = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    assert_eq!(ok["power_tree"]["rails"][0]["voltage"]["magnitude"], json!({"value": "5", "unit": "V"}));
+    assert_eq!(ok["power_tree"]["rails"][0]["voltage"]["source"]["kind"], "authored_on_net_class");
+    assert_eq!(ok["power_tree"]["summary"]["unresolved"], 0);
+
+    // Add a conflicting second net class (12 V) to the same rail: must report conflict, never pick one.
+    let rev = h.session.revision();
+    h.session.apply(net_classes::CREATE, &json!({"name": "Class12V", "rules": {}, "expected_revision": rev})).unwrap();
+    let c2 = h.session.project().unwrap().net_classes().definitions.iter().find(|d| d.name == "Class12V").unwrap().id;
+    let rev = h.session.revision();
+    h.session
+        .apply(
+            nets::intent::SET,
+            &json!({
+                "version": 1,
+                "target": {"kind": "net_class", "project": project_id, "class": c2},
+                "intent": {"working_voltage": {"magnitude": {"value": "12", "unit": "V"}, "basis": "dc", "reference": {"kind": "earth"}}},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let rev = h.session.revision();
+    h.session
+        .apply(
+            nets::SET_CLASSES,
+            &json!({
+                "target": net_target,
+                "classes": [c1, c2],
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+
+    let conflict = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    assert_eq!(conflict["power_tree"]["rails"][0]["voltage"], Json::Null);
+    assert_eq!(conflict["power_tree"]["rails"][0]["voltage_status"], "conflicting_classes");
+    assert_eq!(conflict["power_tree"]["unresolved"][0]["kind"], "conflicting_class_rule_voltages");
+}
+
+#[test]
+fn honors_alternate_pin_function_and_undo_redo_and_save_reopen() {
+    let mut h = Harness::new();
+    h.register_part(
+        "src",
+        "Src",
+        &[PinSpec { number: "1", name: "OUT", electrical_type: ElectricalType::PowerOut, supply_range: None, alternates: vec![] }],
+    );
+    h.register_part(
+        "mux-ic",
+        "Mux IC",
+        &[PinSpec {
+            number: "1",
+            name: "GPIO",
+            electrical_type: ElectricalType::Input,
+            supply_range: None,
+            alternates: vec![("VDD_ALT", ElectricalType::PowerIn)],
+        }],
+    );
+    let s1 = h.place_part("src", "J1", "3V3_SRC");
+    let ic = h.place_part("mux-ic", "U1", "MCU");
+    h.connect(&s1, "1", &ic, "1");
+    h.label_pin(&s1, "1", "+3V3");
+    let rail_id = h.promote_pin(&s1, "1");
+    h.set_net_voltage_vs_earth(rail_id, "3.3");
+
+    // Default pin function is Input -> 0 loads.
+    let before = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    assert_eq!(before["power_tree"]["summary"]["loads"], 0);
+
+    // Switch pin 1 to alternate PowerIn -> now U1 is a Load.
+    let comp_id = h.session.project().unwrap().symbols().iter().find(|s| s.id() == ic).unwrap().component;
+    let rev = h.session.revision();
+    h.session
+        .apply(
+            pin_functions::SET,
+            &json!({
+                "target": {"part": format!("component-{comp_id}"), "terminal": "1"},
+                "function": "VDD_ALT",
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let after = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    assert_eq!(after["power_tree"]["summary"]["loads"], 1);
+    assert_eq!(after["power_tree"]["loads"][0]["reference"], "U1");
+
+    // Undo restores 0 loads; redo restores 1 load.
+    h.session.execute("edit.undo", &json!({})).unwrap();
+    let undone = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    assert_eq!(undone["power_tree"]["summary"]["loads"], 0);
+    h.session.execute("edit.redo", &json!({})).unwrap();
+    let redone = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    assert_eq!(redone["power_tree"]["summary"]["loads"], 1);
+
+    // Save/reopen roundtrip yields byte-identical power tree.
+    let snap = h.session.snapshot().unwrap();
+    let encoded = encode_documents(snap.clone()).unwrap();
+    let reopened = decode_documents(&encoded).unwrap();
+    let live_tree = snap.power_tree(h.session.revision()).unwrap();
+    let reopened_tree = reopened.power_tree(h.session.revision()).unwrap();
+    assert_eq!(serde_json::to_vec(&live_tree).unwrap(), serde_json::to_vec(&reopened_tree).unwrap());
+}
+
+#[test]
+fn cycles_and_shared_rails_terminate_deterministically() {
+    let mut h = Harness::new();
+    h.register_part(
+        "conv",
+        "Converter",
+        &[
+            PinSpec { number: "1", name: "IN", electrical_type: ElectricalType::PowerIn, supply_range: Some(("3.0 V", "24 V")), alternates: vec![] },
+            PinSpec { number: "2", name: "OUT", electrical_type: ElectricalType::PowerOut, supply_range: None, alternates: vec![] },
+        ],
+    );
+    let c1 = h.place_part("conv", "U1", "CONV_A");
+    let c2 = h.place_part("conv", "U2", "CONV_B");
+    h.connect(&c1, "2", &c2, "1");
+    h.connect(&c2, "2", &c1, "1");
+    h.label_pin(&c1, "1", "RAIL_1");
+    h.label_pin(&c1, "2", "RAIL_2");
+    let r1 = h.promote_pin(&c1, "1");
+    let r2 = h.promote_pin(&c1, "2");
+    h.set_net_voltage_vs_earth(r1, "5");
+    h.set_net_voltage_vs_earth(r2, "12");
+
+    let first = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    let second = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    assert_eq!(first["power_tree"]["summary"]["rails"], 2);
+    assert_eq!(first["power_tree"]["summary"]["converters"], 2);
+    assert!(first["power_tree"]["unresolved"].as_array().unwrap().iter().any(|item| item["kind"] == "power_cycle"));
+    let leaf = &first["power_tree"]["roots"][0]["converters"][0]["outputs"][0]["converters"][0]["outputs"][0];
+    assert_eq!(leaf["cycle"], true);
+}
+
+#[test]
+fn rejects_closed_session_and_unknown_params() {
+    let mut closed = Session::default();
+    assert!(closed.execute(POWER_TREE, &json!({})).is_err());
+
+    let mut open = Session::default();
+    open.apply("project.new", &json!({"create_board": false})).unwrap();
+    assert!(open.execute(POWER_TREE, &json!({"extra": true})).is_err());
+    let empty = open.execute(POWER_TREE, &json!({})).unwrap();
+    assert_eq!(
+        empty["power_tree"]["summary"],
+        json!({
+            "rails": 0,
+            "converters": 0,
+            "loads": 0,
+            "sources": 0,
+            "reference_nets": 0,
+            "unresolved": 0
+        })
+    );
+}

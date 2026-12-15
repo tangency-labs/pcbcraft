@@ -6,6 +6,7 @@ use super::{
 use crate::{
     CommandError, Session,
     board::{
+        class_rules::Applied,
         clearance::{ClearanceQuery, ObstacleId, Overlay},
         drc::Outline,
         geometry::Contour,
@@ -143,33 +144,50 @@ impl<'a> Evaluator<'a> {
         if pending_spacing.is_some() {
             return Ok(pending_spacing);
         }
-        let values = board.effective_rules().values;
-        let required_nm = probe.probe_rules.as_ref().map_or(values, |rules| rules.hard_values(values)).edge_clearance_nm;
-        let outside = !self.outline.contains(&shape);
-        let (drawing, actual_nm, crosses) = self
-            .outline
-            .blocking_edge(&shape, outside)
-            .ok_or_else(|| CommandError::Unavailable("teardrop outline has no addressable edges".into()))?;
-        let rule = if outside {
-            Some(Rule::OutsideBoardOutline)
-        } else if crosses {
-            Some(Rule::BoardEdgeCrossing)
-        } else if actual_nm < required_nm as f64 {
-            Some(Rule::BoardEdgeClearance)
-        } else {
-            None
-        };
-        if let Some(rule) = rule {
-            return Ok(Some(RuleBlock { rule, other_object: drawing.to_string(), required_nm, actual_nm }));
+        if let Some(block) = check_edge(board, &self.outline, &shape, probe.probe_rules.as_ref())? {
+            return Ok(Some(block));
         }
         self.stage(addition, source, island)?;
         Ok(None)
     }
 }
 
+/// Use the same edge decision for both initial intent authoring and prepared moves.
+pub(super) fn check_edge(
+    board: BoardView<'_>,
+    outline: &Outline,
+    shape: &Contour,
+    policy: Option<&Applied>,
+) -> Result<Option<RuleBlock>, CommandError> {
+    let outside = !outline.contains(shape);
+    let edge = outline.blocking_edge(shape, outside).ok_or_else(|| CommandError::Unavailable("teardrop outline has no addressable edges".into()))?;
+    Ok(edge_block(board, policy, outside, edge))
+}
+
+/// Classify the selected edge identically for authored and regenerated tapers.
+pub(super) fn edge_block(
+    board: BoardView<'_>,
+    policy: Option<&Applied>,
+    outside: bool,
+    (drawing, actual_nm, crosses): (Uuid, f64, bool),
+) -> Option<RuleBlock> {
+    let values = board.effective_rules().values;
+    let required_nm = policy.map_or(values, |rules| rules.hard_values(values)).edge_clearance_nm;
+    let rule = if outside {
+        Some(Rule::OutsideBoardOutline)
+    } else if crosses {
+        Some(Rule::BoardEdgeCrossing)
+    } else if actual_nm < required_nm as f64 {
+        Some(Rule::BoardEdgeClearance)
+    } else {
+        None
+    };
+    rule.map(|rule| RuleBlock { rule, other_object: drawing.to_string(), required_nm, actual_nm })
+}
+
 /// A zero-radius convex core is the exact derived teardrop polygon.
-fn contour(addition: &Addition) -> Contour {
-    Contour { core: addition.copper.vertices, radius: 0. }
+pub(super) fn contour(addition: &Addition) -> Contour {
+    Contour::quadrilateral(addition.copper.vertices)
 }
 
 impl Session {

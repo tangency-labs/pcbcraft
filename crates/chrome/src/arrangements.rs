@@ -17,7 +17,7 @@ pub enum Intent {
 /// Tall lists use the shared scrolling-menu rows within the viewport, including the New action.
 pub fn menu(ui: &mut Ui, tabs: &[(u64, String)], active: u64) -> Option<Intent> {
     let mut intent = None;
-    crate::menu::MenuItem::new("Layouts").enabled(!tabs.is_empty()).submenu(ui, |ui| {
+    crate::menu::MenuItem::new("Layouts").named("file:layouts").enabled(!tabs.is_empty()).submenu(ui, |ui| {
         let t = crate::Tokens::get();
         let room = (ui.ctx().content_rect().height() - 2.0 * t.space_12).max(0.0);
         ui.set_width((t.control_height * 8.0 + t.space_12).min((ui.ctx().content_rect().width() - 2.0 * t.space_12).max(0.0)));
@@ -26,16 +26,17 @@ pub fn menu(ui: &mut Ui, tabs: &[(u64, String)], active: u64) -> Option<Intent> 
         solidcraft_ui_kit::menu::scroll_rows(ui, id, room, estimate, |ui| {
             for (id, name) in tabs {
                 ui.push_id(id, |ui| {
-                    crate::menu::MenuItem::new(name).choice(*id == active).submenu(ui, |ui| {
-                        if crate::menu::MenuItem::new("Activate").show(ui) {
+                    let handle = format!("file:layouts:{id}");
+                    crate::menu::MenuItem::new(name).named(&handle).choice(*id == active).submenu(ui, |ui| {
+                        if crate::menu::MenuItem::new("Activate").named(&format!("{handle}:activate")).show(ui) {
                             intent = Some(Intent::Select(*id));
                         }
-                        intent = actions(ui, *id, tabs.len()).or(intent);
+                        intent = actions(ui, &handle, *id, tabs.len()).or(intent);
                     });
                 });
             }
             crate::menu::separator(ui);
-            if crate::menu::MenuItem::new("New arrangement").show(ui) {
+            if crate::menu::MenuItem::new("New arrangement").named("file:layouts:new").show(ui) {
                 intent = Some(Intent::New);
             }
         });
@@ -44,15 +45,21 @@ pub fn menu(ui: &mut Ui, tabs: &[(u64, String)], active: u64) -> Option<Intent> 
 }
 
 /// Use the same full-width Craft rows for active and inactive layout actions.
-fn actions(ui: &mut Ui, id: u64, count: usize) -> Option<Intent> {
+fn actions(ui: &mut Ui, handle: &str, id: u64, count: usize) -> Option<Intent> {
     let mut intent = None;
-    for (label, pick) in [("Rename…", Intent::Rename(id)), ("Duplicate…", Intent::Duplicate(id)), ("Delete…", Intent::Remove(id))] {
-        if crate::menu::MenuItem::new(label).enabled(!matches!(pick, Intent::Remove(_)) || count > 1).show(ui) {
+    for (key, label, pick) in
+        [("rename", "Rename…", Intent::Rename(id)), ("duplicate", "Duplicate…", Intent::Duplicate(id)), ("delete", "Delete…", Intent::Remove(id))]
+    {
+        if crate::menu::MenuItem::new(label).named(&format!("{handle}:{key}")).enabled(!matches!(pick, Intent::Remove(_)) || count > 1).show(ui) {
             intent = Some(pick);
         }
     }
     intent
 }
+
+/// The live target of the form's Cancel button. The host reports it as the arrangement
+/// dialog's dismiss target; the button keeps its generic `button:Cancel` name too.
+pub const DISMISS: &str = "dialog:arrangement:cancel";
 
 /// A naming or removal form, retained independently of menus and pointer position.
 #[derive(Debug)]
@@ -122,7 +129,7 @@ impl Form {
             }
             ui.horizontal(|ui| {
                 submit |= crate::controls::button(ui, submit_label).clicked();
-                cancel = crate::controls::button(ui, "Cancel").clicked();
+                cancel = crate::controls::named_button(ui, true, "Cancel", DISMISS).clicked();
             });
         });
         if cancel || dismissed {

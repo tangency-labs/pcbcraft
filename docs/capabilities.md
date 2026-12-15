@@ -8,6 +8,7 @@ task guides, format references, design plans and verification records.
 
 - [Projects and navigation](capabilities/projects.md)
 - [Schematic editing](capabilities/schematic.md)
+- [Simulation](capabilities/simulation.md)
 - [PCB layout and rules](capabilities/pcb.md)
 - [Libraries and part definitions](capabilities/libraries.md)
 - [Manufacturing](capabilities/manufacturing.md)

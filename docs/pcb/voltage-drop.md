@@ -1,0 +1,158 @@
+# DC voltage drop
+
+`pcb.analyze_voltage_drop` accumulates the DC drop from one source pad to load
+pads over one addressed net's routed copper. It answers the second-order power
+question — how much voltage does the routing eat before the current arrives? —
+and is designed for agents and reviewers iterating on routed power alongside
+the [track current capacity](track-capacity.md) check.
+
+The analysis is request-local like the capacity check: the load currents, the
+temperature rise that scales copper resistivity and the optional drop limit are
+the caller's hypothesis for that run, carried with `request` provenance, and
+never presented as authored intent. Authored declarations from
+[#305](https://github.com/tangency-labs/pcbcraft/issues/305) and calculated
+currents from a later SPICE integration will join as further input modes
+through the same provenance field.
+
+## Check a routed net in PCB Layout
+
+Select one editable straight track and open **Analyze → Checks → Voltage Drop**.
+A new trial takes the board and net from the selection. Reopening a trial keeps
+its net. To try a different net, select one of its tracks and click **Change
+trial from selection**. Check the net shown on the card before choosing the
+source and load pads and entering the operating currents. A pad on the net is
+a candidate, not proof that it sources or draws current. Board copper thickness
+is read from setup, not entered again.
+
+Use existing design or manufacturer information for the operating conditions.
+A component rating is not a load current, and a total supply current does not
+specify how it divides among branches. A trial temperature rise is an explicit
+resistivity assumption, not a thermal prediction. The voltage budget is
+optional; without one the check does not make a pass/fail judgment.
+
+Start with the per-load results. If a budget is given, an interval that crosses
+it is inconclusive; no optimistic-bound finding alone is not a pass. Choose a
+listed straight track to center and select it, edit **Properties → Width**, then
+run the same conditions again. Track contributions describe the listed solver
+edges, not the improvement a particular load is guaranteed to see. Run DRC
+separately for geometric constraints. The layout workflow refuses target nets
+with authored zones, placed net ties, or unsupported pad copper. This includes
+pad copper that failed to compile and analytic pad outlines whose track
+junctions the resistive model cannot locate. The workflow also refuses a board
+when the shared post-machining checks find an unsupported recess, such as one
+that can disconnect a pad from its plated barrel. It also refuses a target net
+whose modeled copper touches a projected non-plated drill, slot, or recess on
+any of its copper layers: the solver assumes intact copper and cannot estimate
+partial material removal. This check is not a substitute for DRC or fabrication
+review. The explicit query below retains its existing behavior and limitations.
+
+## Method
+
+Copper resistance follows `R = ρ(T) · L / (w · t)` per segment, with
+`ρ(T) = ρ20 · (1 + α · ΔT)` scaled by the requested rise, `ρ20 = 1.724e-8 Ω·m`
+and `α = 0.00393/K` for standard annealed copper (NBS Circular 31, reproduced
+in the [smps.us PCB calculator page](https://www.smps.us/pcb-calculator.html)
+and the [a2z.tools via calculator](https://a2z.tools/pcb-via-current-calculator)).
+Straight tracks contribute their exact segment lengths; arc tracks contribute
+their true swept length.
+
+Via barrels contribute `R = ρ · h / (π · t · (d − t))`, where the hole wall
+plating `t` spans the published fabrication range of 20–35 µm, so every barrel
+reports a **pessimistic and an optimistic bound** and every load drop is
+reported between those bounds. Drills at or below twice the plating ceiling
+cannot carry the published range without plugging and report an unsupported
+barrel instead of a guessed one; the plating range follows published
+fabrication norms such as the
+[poe-pcba plating overview](https://www.poe-pcba.com/blogs-detail/pcb-knowledge-blog/pcb-via-plating-thickness)
+and the [JLCPCB capability page](https://jlcpcb.com/blog/pcb-plating-thickness).
+
+Branch currents are resolved, unlike the capacity check: the routed copper is
+built into a resistive tree, each load's current is accumulated back through
+the shared trunk, and every segment reports the current it actually carries
+under both plating bounds. The model's boundaries are explicit, never silent:
+
+- **Parallel copper paths** — two routes between the same points, shallow
+  fan-outs that overlap, collinear tracks overlapping over a length, or arcs
+  overlapping along one circle — share current in a way a tree cannot split, and the
+  net reports `unsupported` with that reason.
+- **Zone copper** joins as an ideal equipotential node through the fill's
+  contact lists; fill the zones before analyzing — authored zones without a
+  current fill are named as a reason rather than reported as unreachable pads.
+  A track crossing a zone without an endpoint inside it is `unsupported`,
+  because the zone parallels only part of the track.
+- **Mid-span contacts** split the resistance exactly where the track centerlines
+  meet, whether a tap landing on or a straight crossing another's centerline: an
+  arc involved in the junction splits at that angle into its true swept
+  sub-lengths. Width-only overlaps on straight tracks are approximated with a
+  shift bounded by the overlap length; width-only overlaps on arcs are
+  `unsupported` as ambiguous.
+- **Track ends inside a pad or via** join the land at the track's own end,
+  wherever inside the land it lies; the land's copper is ideal. The same copper
+  connectivity, without resistances, backs [route length](route-length.md).
+- **Pad and pin barrels are not modeled**; vias are.
+- **Recesses are not removed from routed copper in the model.** It can return a
+  drop for an intact modeled track even where machining would cut the actual
+  track. It does not estimate the resistance of partially removed copper.
+- A layer whose finished copper thickness or stackup distance is unspecified
+  leaves the net's drops `unknown` with that reason, never a guessed value.
+- A net with more than 4096 copper objects refuses. This bounds the pairwise
+  contact walk on the target net, not the cost of preparing the whole board.
+
+## Commands
+
+In a live editor, start with `inspect_editor` and read the addressed Layout
+view's `board.target.board`, `board.selected_straight_track`, and
+`history_root_revision`. `pcb.voltage_drop_context` accepts the explicit board
+UUID and `track` UUID and returns the current revision, the scoped `net.target`,
+and pads with exact addresses and readable designators. It is a read-only
+lookup, also available headless, and does not choose a source, load, or current.
+Pass those addresses unchanged to `pcb.analyze_voltage_drop`. Gather any
+operating inputs from the design and available references before asking for
+missing information.
+
+To locate a listed straight `object` in Layout, call `view.locate_track` with
+the view ID, `board`, `track`, the report's `expected_revision`, and the pane's
+`history_root_revision`. It selects and centers this track without changing
+the project or certifying the report. Use the existing width command for an
+explicit edit, then refresh the context if the board revision changed before
+reusing the same analysis conditions. Do not reuse source/load bindings if the
+network or pin mapping changed.
+
+The analysis request takes an addressed board, one scoped net target — persistent or
+derived — a source pad, one to sixty-four load pads with their currents, the
+allowed temperature rise, and an optional `max_drop` limit in volts.
+
+Send the `value` as a [canonical decimal string](../libraries/part-schema.md#canonical-quantities)
+with its exact base `unit`: `A` for load current, `K` for temperature rise and
+`V` for the drop limit. For example, send `"0.3"`, not `"0.300"` or the JSON
+number `0.3`. To convert padded or SI-prefixed text, call `library.parse_quantity`
+with `{"quantity":"voltage","value":"20 mV"}` (use `"current"` for `"300 mA"`).
+Copy only the returned `value` and `unit` into the analysis request, not `type`.
+
+```json
+{
+  "command": "pcb.analyze_voltage_drop",
+  "inspect": false,
+  "params": {
+    "target": { "kind": "persistent", "project": "…", "scope": { "kind": "board", "id": "…" }, "net": "…" },
+    "source": { "footprint": "footprint-5", "pad": "2" },
+    "loads": [
+      { "target": { "footprint": "footprint-7", "pad": "2" },
+        "current": { "value": "0.5", "unit": "A" } }
+    ],
+    "temperature_rise": { "value": "10", "unit": "K" },
+    "max_drop": { "value": "0.01", "unit": "V" }
+  }
+}
+```
+
+The reply is a versioned report: the resolved net, the request inputs with
+their provenance, a method block naming formulas, constants, sources and the
+assumption boundaries above, per-load drops between the plating bounds,
+per-segment currents and voltage contributions for both bounds — so the
+biggest drop segment is directly readable — and findings when the
+**optimistic** bound exceeds the drop limit. Segment rows and findings share one listing
+budget with totals and omitted counts, matching the capacity report's
+truncation contract. The command is read-only: it changes no revision, history
+or saved bytes, and is available to agents through MCP with the same contract
+as the editor.
