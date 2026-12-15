@@ -42,7 +42,7 @@ layers, so the annular ring is unavailable with that reason.
 | `smallest.track_width` | Narrowest straight or arc track. |
 | `smallest.drill` | Smallest finished hole diameter or slot width, plated or not. |
 | `smallest.annular_ring` | Least copper around a plated hole on any layer that keeps a land. Negative where the hole breaks out of its land. |
-| `smallest.clearance` | Least spacing between copper of different nets on one layer: tracks, arcs, vias and pads. Zone copper is left out. |
+| `smallest.clearance` | Smallest gap that clearance applies to between tracks, arcs, vias and pads on one layer. Copper of one net or one connected island and allowed net ties are skipped, so different-net copper that already touches within an island is not reported here; design checks report the short. Zone copper is left out. |
 
 Each smallest feature has its `value_nm`, the board point `at` and the `items`
 that make it: track, arc or via IDs, `footprint-N:PAD` for a pad, or

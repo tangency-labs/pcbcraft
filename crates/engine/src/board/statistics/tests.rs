@@ -145,6 +145,20 @@ fn connected_copper_is_not_a_clearance() {
     assert_eq!(report(&mut s)["smallest"]["clearance"]["value"]["value_nm"], 1_600_000.);
 }
 
+/// Copper on one layer only never meets copper on another, so a board whose layers each hold
+/// one net island has no clearance, even where tracks overlap in plan.
+#[test]
+fn copper_on_separate_layers_has_no_clearance() {
+    let mut s = bare();
+    track(&mut s, 200_000, (0, 0), (5, 0));
+    let layer = copper_layers(&s)[1];
+    let at = |x: i64| Point { x_nm: x * MM, y_nm: 0 };
+    s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":200_000,"points":[at(1),at(4)],"expected_revision":s.revision()})).unwrap();
+    assert_eq!(report(&mut s)["smallest"]["clearance"], json!({"value":null}));
+    track(&mut s, 200_000, (0, 2), (5, 2));
+    assert_eq!(report(&mut s)["smallest"]["clearance"]["value"]["value_nm"], 1_800_000.);
+}
+
 /// Drilled pads placed before board setup have no copper to measure, so the ring names why,
 /// while a board with no drilled pads still reports no ring without a reason.
 #[test]
