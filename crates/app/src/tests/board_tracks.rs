@@ -9389,8 +9389,42 @@ fn circular_board_demo_routes_the_edge_and_the_hole() {
     assert_eq!(view.arc_tracks()[0].center, Point { x_nm: 20_000_000, y_nm: 20_000_000 });
 }
 
-/// Fit the circular demo with the front copper layer active.
-fn circular_demo_board() -> Harness<'static, PcbApp> {
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_a_picked_circle_before_the_first_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = manufacturing::pending_canvas_export();
+    let board = h.state().views.active.id();
+    // Curved drawings cannot be exported yet. Add a circular cutout after queueing the ZIP.
+    let layer = layer_named(&h, "Board Outline");
+    let revision = h.state().session.revision();
+    let center = Point { x_nm: 20_000_000, y_nm: 20_000_000 };
+    h.state_mut().run(
+        engine::ADD_DRAWING,
+        &json!({"layer":layer,"expected_revision":revision,"closed":true,"stroke_nm":100_000,
+            "points":[{"x_nm":17_000_000,"y_nm":20_000_000},{"x_nm":23_000_000,"y_nm":20_000_000}],
+            "arcs":[{"edge":0,"center":center,"direction":"clockwise"},{"edge":1,"center":center,"direction":"clockwise"}]}),
+    );
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    click_tab(&mut h, "Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().start_circle_route();
+    h.run();
+    click(&mut h, "Close");
+    assert!(!h.state().views.active.board.tracks.has_pending_edit());
+    click_route(&mut h, Point { x_nm: 23_000_000, y_nm: 20_000_000 });
+    manufacturing::finish_canvas_export(&mut h, dir.path());
+    assert!(h.state().views.active.board.tracks.has_pending_edit());
+    h.key_press(Key::Escape);
+    manufacturing::assert_canvas_review(&mut h, board);
+}
+
+/// Free clicks place concentric copper and continue from its endpoint without another
+/// source-selection gesture or a return to the settings/pickup stage.
+#[test]
+fn circular_board_free_pointer_continues_after_placement() {
     let source = guide_fixture::demo().unwrap();
     let mut h = routable();
     let target = source.project().unwrap().board_target().unwrap();
@@ -9410,36 +9444,6 @@ fn circular_demo_board() -> Harness<'static, PcbApp> {
     h.run();
     h.query_all_by_label("Fit board").next().unwrap().click();
     h.run();
-    h
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn automatic_review_waits_for_a_picked_circle_before_the_first_endpoint() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut h = circular_demo_board();
-    let board = h.state().views.active.id();
-    click_tab(&mut h, "Manufacture");
-    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
-    click(&mut h, "Generate ZIP");
-    h.state_mut().start_circle_route();
-    h.run();
-    h.state_mut().views.active.board.tracks.width_nm = 250_000;
-    click(&mut h, "Close");
-    assert!(!h.state().views.active.board.tracks.has_pending_edit());
-    click_route(&mut h, Point { x_nm: 52_000_000, y_nm: 14_000_000 });
-    manufacturing::finish_canvas_export(&mut h, dir.path());
-    assert!(h.state().views.active.board.tracks.has_pending_edit());
-    h.key_press(Key::Escape);
-    manufacturing::assert_canvas_review(&mut h, board);
-}
-
-/// Free clicks place concentric copper and continue from its endpoint without another
-/// source-selection gesture or a return to the settings/pickup stage.
-#[test]
-fn circular_board_free_pointer_continues_after_placement() {
-    let mut h = circular_demo_board();
-    let target = h.state().session.project().unwrap().board_target().unwrap();
     h.state_mut().start_circle_route();
     h.run();
     h.state_mut().views.active.board.tracks.width_nm = 250_000;

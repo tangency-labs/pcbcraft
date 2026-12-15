@@ -1188,7 +1188,7 @@ fn automatic_review_waits_for_a_catalog_drop() {
         click(&mut h, "Choose workspace");
         click(&mut h, "Schematic");
         let editor = h.state().views.active.id();
-        h.key_press(Key::P);
+        h.key_press(Key::A);
         h.run();
         if compact {
             click(&mut h, "Dock Parts Catalog");
