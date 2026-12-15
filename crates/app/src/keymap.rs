@@ -149,6 +149,11 @@ pub const RESERVED: &[&str] = &[
     "Ctrl+C",
     "Ctrl+X",
     "Ctrl+V",
+    // egui-winit's command_only() still translates Command with physical Control held.
+    // Reserve the accumulated chord too: Command can arrive after the letter while recording.
+    "Ctrl+Cmd+C",
+    "Ctrl+Cmd+X",
+    "Ctrl+Cmd+V",
 ];
 
 /// Windows-only `egui-winit` clipboard aliases: `Shift+Delete` (Cut), `Ctrl+Insert` (Copy), and
@@ -224,9 +229,14 @@ pub fn active_in_definition_editors() -> Vec<&'static str> {
     SHORTCUTS.iter().filter(|spec| spec.editable && !inactive.contains(&spec.id)).map(|spec| spec.id).collect()
 }
 
-/// Editable action ids that can run in a workspace of `scope` (that scope and `Everywhere`).
+/// Editable action ids that can run in a workspace of `scope` (that scope and `Everywhere`)
+/// on the current target. Desktop-only actions cannot claim browser key events.
 pub fn active_in(scope: Scope) -> Vec<&'static str> {
-    SHORTCUTS.iter().filter(|spec| spec.editable && scopes_clash(spec.scope, scope)).map(|spec| spec.id).collect()
+    SHORTCUTS
+        .iter()
+        .filter(|spec| spec.editable && scopes_clash(spec.scope, scope) && !(cfg!(target_arch = "wasm32") && spec.desktop_only))
+        .map(|spec| spec.id)
+        .collect()
 }
 
 const WINDOWS: bool = cfg!(target_os = "windows");
@@ -1141,11 +1151,18 @@ impl Keymap {
     /// one of `ids` ([`Self::any_exact`]); such an event stays in `input` for that binding's own
     /// dispatch. Fixed keys such as Delete use it to yield to configured bindings.
     pub fn consume_unbound_key(&self, input: &mut egui::InputState, key: egui::Key, ids: &[&str]) -> bool {
-        self.consume_unbound_key_on(input, key, ids, WINDOWS)
+        self.consume_unbound_key_on(input, key, egui::Modifiers::NONE, ids, WINDOWS)
     }
 
-    /// Platform-parameterized [`Self::consume_unbound_key`] (`windows` selects AltGr normalization).
-    fn consume_unbound_key_on(&self, input: &mut egui::InputState, key: egui::Key, ids: &[&str], windows: bool) -> bool {
+    /// Raw Copy/Cut/Paste fallbacks tolerate extra Shift/Alt only when no editable action in
+    /// this workspace owns that exact chord. Don't build the action list on idle frames.
+    pub(super) fn consume_clipboard_key(&self, input: &mut egui::InputState, key: egui::Key, scope: Scope) -> bool {
+        input.key_pressed(key) && self.consume_unbound_key_on(input, key, egui::Modifiers::COMMAND, &active_in(scope), WINDOWS)
+    }
+
+    /// Match the fixed shortcut against raw modifiers (so AltGr never creates a Command),
+    /// but check each event's normalized chord for an exact binding before consuming it.
+    fn consume_unbound_key_on(&self, input: &mut egui::InputState, key: egui::Key, required: egui::Modifiers, ids: &[&str], windows: bool) -> bool {
         // `chord_keys_on` yields exactly one entry per key event, in order.
         let mut chords = chord_keys_on(input, windows).into_iter();
         let mut consumed = false;
@@ -1154,10 +1171,8 @@ impl Keymap {
                 return true;
             };
             let chord = chords.next();
-            let take = *pressed
-                && *event_key == key
-                && modifiers.matches_logically(egui::Modifiers::NONE)
-                && !chord.is_some_and(|chord| self.any_exact(ids, chord));
+            let take =
+                *pressed && *event_key == key && modifiers.matches_logically(required) && !chord.is_some_and(|chord| self.any_exact(ids, chord));
             consumed |= take;
             !take
         });
@@ -2730,7 +2745,7 @@ mod tests {
 
         // macOS Command vs physical Control distinctions on clipboard letters C/X/V:
         // - Physical Control alone -> UnsupportedMacControl.
-        // - Control+Command -> Complete("Ctrl+Cmd+C/X/V"), bindable and dispatches on macOS.
+        // - Control+Command -> reserved even if Command arrives after the key press.
         // - Command+Shift+V -> Complete("Ctrl+Shift+V"), not reserved.
         for (key, letter) in [(egui::Key::C, "C"), (egui::Key::X, "X"), (egui::Key::V, "V")] {
             let mut rec = Recorder::default();
@@ -2746,10 +2761,14 @@ mod tests {
             );
 
             let mut rec = Recorder::default();
-            let mut press = input_at(21.0, mac_ctrl_cmd);
+            let mut press = input_at(21.0, mac_ctrl);
             press.keys_down.insert(key);
-            press.events.push(pressed(key, mac_ctrl_cmd));
+            press.events.push(pressed(key, mac_ctrl));
             assert_eq!(rec.update_on(&press, false, true), Recording::Waiting);
+            let mut late_command = input_at(21.05, mac_ctrl_cmd);
+            late_command.keys_down.insert(key);
+            late_command.events.push(egui::Event::ModifiersChanged(mac_ctrl_cmd));
+            assert_eq!(rec.update_on(&late_command, false, true), Recording::Waiting);
             assert_eq!(rec.update_on(&input_at(21.1, egui::Modifiers::NONE), false, true), Recording::Waiting);
             let chord = format!("Ctrl+Cmd+{letter}");
             assert_eq!(
@@ -2757,11 +2776,10 @@ mod tests {
                 Recording::Complete(chord.clone())
             );
             let mut km = Keymap::default();
-            assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, &chord, false), Ok(()));
-            let mut dispatch = input_at(22.0, mac_ctrl_cmd);
-            dispatch.events.push(pressed(key, mac_ctrl_cmd));
-            assert!(km.consume_with(&mut dispatch, SCHEMATIC_DRAW_WIRE, ConsumeOptions { mac: true, ..ConsumeOptions::new(&[]) }));
-            assert!(dispatch.events.is_empty());
+            // The page passes the complete candidate to bind_at; no override is accepted.
+            assert_eq!(km.bind_at(SCHEMATIC_DRAW_WIRE, Some(0), &chord, false), Err(BindError::Reserved(chord.clone())));
+            assert!(km.custom.is_empty());
+            assert!(Keymap::load(&json!({ SCHEMATIC_DRAW_WIRE: chord })).custom.is_empty());
 
             // On non-macOS, untranslated Ctrl+C/X/V still resolves to a reserved chord.
             let mut rec = Recorder::default();
@@ -3115,6 +3133,28 @@ mod tests {
         assert!(!preferences.matches_chord_key_ignoring(EDIT_DUPLICATE, event, &inactive), "active Preferences keeps its chord");
     }
 
+    /// Only exact bindings active in this workspace block the fallback. Keep the remaining
+    /// events (including AltGr history) available for normal keymap dispatch.
+    #[test]
+    fn clipboard_fallback_yields_per_event_in_the_active_scope() {
+        let mut km = Keymap::default();
+        let mut input = input_with(vec![pressed(egui::Key::X, CTRL_SHIFT)]);
+        assert!(!km.consume_clipboard_key(&mut input, egui::Key::X, Scope::Board));
+        assert!(km.consume_clipboard_key(&mut input, egui::Key::X, Scope::Schematic));
+        assert!(input.events.is_empty());
+
+        assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "Ctrl+Shift+C", false), Ok(()));
+        let mut input = input_with(vec![pressed(egui::Key::C, CTRL_SHIFT), pressed(egui::Key::C, CTRL)]);
+        assert!(km.consume_clipboard_key(&mut input, egui::Key::C, Scope::Schematic));
+        assert!(km.consume_exact_in_input(&mut input, SCHEMATIC_DRAW_WIRE));
+        assert!(input.events.is_empty());
+
+        assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, "Ctrl+Alt+V", false), Ok(()));
+        let mut input = input_with(vec![pressed(egui::Key::AltRight, egui::Modifiers::NONE), pressed(egui::Key::V, egui::Modifiers::NONE)]);
+        assert!(!km.consume_unbound_key_on(&mut input, egui::Key::V, egui::Modifiers::COMMAND, &active_in(Scope::Schematic), true));
+        assert!(km.consume_in_input_on(&mut input, SCHEMATIC_DRAW_WIRE, true, false, &[]));
+    }
+
     #[test]
     fn unbound_delete_is_consumed_and_bound_delete_chords_yield() {
         let alt = egui::Modifiers::ALT;
@@ -3125,20 +3165,20 @@ mod tests {
         assert_eq!(keymap.bind(FILE_PREFERENCES, "Alt+Delete", true), Ok(()));
 
         let mut input = input_with(vec![pressed(egui::Key::Delete, alt)]);
-        assert!(!keymap.consume_unbound_key_on(&mut input, egui::Key::Delete, &board, false), "bound Alt+Delete is not deleted");
+        assert!(!keymap.consume_unbound_key(&mut input, egui::Key::Delete, &board), "bound Alt+Delete is not deleted");
         assert_eq!(input.events.len(), 1);
         assert!(keymap.consume_in_input_on(&mut input, FILE_PREFERENCES, false, false, &[]), "Preferences still receives it");
 
         for modifiers in [egui::Modifiers::NONE, shift] {
             let mut input = input_with(vec![pressed(egui::Key::Delete, modifiers)]);
-            assert!(keymap.consume_unbound_key_on(&mut input, egui::Key::Delete, &board, false), "unbound Delete chords delete");
+            assert!(keymap.consume_unbound_key(&mut input, egui::Key::Delete, &board), "unbound Delete chords delete");
             assert!(input.events.is_empty());
         }
         let mut input = input_with(vec![pressed(egui::Key::Delete, CTRL)]);
-        assert!(!keymap.consume_unbound_key_on(&mut input, egui::Key::Delete, &board, false), "Ctrl+Delete never deleted");
+        assert!(!keymap.consume_unbound_key(&mut input, egui::Key::Delete, &board), "Ctrl+Delete never deleted");
         // Without action ids the helper behaves like egui's consume_key(Modifiers::NONE, ..).
         let mut input = input_with(vec![pressed(egui::Key::Delete, alt), pressed(egui::Key::Backspace, alt)]);
-        assert!(keymap.consume_unbound_key_on(&mut input, egui::Key::Delete, &[], false));
+        assert!(keymap.consume_unbound_key(&mut input, egui::Key::Delete, &[]));
         assert_eq!(input.events.len(), 1);
     }
 }
