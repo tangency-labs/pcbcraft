@@ -635,3 +635,19 @@ fn pair_size_fields_start_from_the_current_size() {
     let pair = &h.state().views.active.board.tracks.pair;
     assert_eq!((pair.size(Size::Width), pair.chosen(Size::Width)), (width, None));
 }
+
+/// V over the join's stub adds no vertex that turns back along it: the via pair goes on the
+/// stub's end, as a click there adds nothing.
+#[test]
+fn v_on_the_join_stub_puts_the_via_pair_on_its_end() {
+    let mut h = pair_board(true);
+    let bottom = layer_named(&h, "Bottom");
+    start_pair(&mut h);
+    let join = p(0, -1_270_000);
+    click_board(&mut h, join);
+    let stub = stub(&h);
+    via_pair_at(&mut h, p(0, (join.y_nm + stub.y_nm) / 2));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()));
+    assert_eq!(pair.layer_changes(), Some([(2, bottom)].as_slice()));
+}
