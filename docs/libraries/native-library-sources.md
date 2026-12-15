@@ -370,7 +370,7 @@ Generic-part updates allow
 a new name with identical selected dependencies and requirements. Explicit
 manufacturer selections still pin the old generic part revision: use a separate
 review for those. Standalone footprint updates, redrawn symbols of generic parts,
-changed pins and changed package maps are not adopted by these commands. A conflict, unresolved
+changed pin connections or names, and changed package maps are not adopted by these commands. A conflict, unresolved
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 

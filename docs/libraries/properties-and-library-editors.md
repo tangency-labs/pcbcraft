@@ -321,8 +321,8 @@ canvas names the destination library and the part, for example *Library symbol Â
 Workshop, not to J1 in this project*. The Publish dialog adds that projects loading that
 library can use the new revision while the part keeps the revision it pins. Placed
 footprints take a new revision after you review **Libraries â†’ Updates**; placed symbols take
-a new drawing, name or default value that way, but not changed pins. A symbol that belongs to a
-native part follows that part's revision instead.
+a new drawing, name or default value that way when their connections and pin names stay the
+same. A symbol that belongs to a generic part follows that part's revision instead.
 Both cues disappear once the document is published as a copy under a new identity, and
 live clients read them from `opened_from` (reference, library, item ID and the revision
 pinned when the document was opened)

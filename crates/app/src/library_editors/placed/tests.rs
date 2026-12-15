@@ -75,7 +75,7 @@ fn symbol_opens_beside_the_schematic_and_switches_when_open() {
     assert_eq!(doc.session.published().unwrap().revision, pinned);
     assert_eq!(doc.session.snapshot().library, "workshop");
     assert_eq!(doc.publish_source.as_deref(), Some("workshop-source"));
-    assert_eq!(app.library_editors.notice(), Some(publish_hint(sources::Kind::Symbol)));
+    assert_eq!(app.library_editors.notice(), Some(publish_hint(sources::Kind::Symbol).as_str()));
     assert!(Arc::ptr_eq(&app.session.snapshot().unwrap(), &project), "the project does not change");
     // The document remembers the part it came from, for the editor line, Publish and live clients.
     let reference = project.reference(project.symbol(&connector).unwrap());
@@ -493,8 +493,8 @@ fn a_value_typed_with_the_click_keeps_footprint_properties_open() {
 }
 
 /// The editor line names the destination and that the placed part stays as it is; the Publish
-/// sentence adds who can use the revision and that the part keeps its own. A symbol also warns that
-/// Updates refuses changed pins. A document under another identity is no longer this item's.
+/// sentence adds who can use the revision and that the part keeps its own. A symbol also says
+/// which redrawn symbols Updates accepts. A document under another identity is no longer this item's.
 #[test]
 fn origin_texts_name_the_destination_and_the_kept_revision() {
     let key = |kind| Key { library: "workshop".into(), kind, id: "connector".into(), revision: 4 };
@@ -505,10 +505,13 @@ fn origin_texts_name_the_destination_and_the_kept_revision() {
         effect.starts_with("Projects that load Workshop can use the new revision. J1 in this project keeps the revision it pins until"),
         "{effect}"
     );
-    assert!(effect.contains("a new drawing, name or default value to placed symbols, but not changed pins"), "{effect}");
+    for text in [effect, publish_hint(sources::Kind::Symbol)] {
+        assert!(text.contains("a new drawing when connections and pin names stay the same"), "{text}");
+        assert!(text.contains("belongs to a generic part follows that part's revision"), "{text}");
+    }
     let footprint = Origin { reference: String::new(), key: key(sources::Kind::Footprint) };
     assert_eq!(footprint.editor_line("Workshop"), "Library footprint · Publish writes to Workshop, not to the placed part in this project");
-    assert!(!footprint.publish_effect("Workshop").contains("default-value"));
+    assert!(!footprint.publish_effect("Workshop").contains("new drawing"));
     assert!(symbol.edits("workshop", "connector"));
     assert!(!symbol.edits("workshop", "connector-copy") && !symbol.edits("user", "connector"));
 }

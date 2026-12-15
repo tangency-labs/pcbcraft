@@ -7,15 +7,18 @@ use crate::native_sources::Registration;
 use pcbcraft_chrome::workspace::Placement;
 use pcbcraft_engine::library::sources::{self, Catalog, Key};
 
+/// When Updates takes a redrawn symbol. Both texts below appear for every placed symbol, so this
+/// also covers one that belongs to a generic part, whose redrawn symbol Updates refuses.
+const SYMBOL_UPDATES: &str = "Updates accepts a new drawing when connections and pin names stay the same. A symbol that belongs to a generic part follows that part's revision instead.";
+
 /// What publishing does to placed parts of `kind`. It follows the notice that the library item
 /// opened, and is the hover text of the Properties actions that open it. Updates can replace a
-/// placed footprint with a reviewed pad map. It takes a new drawing, name or default value into a
-/// placed symbol, but refuses changed pins.
-pub(crate) fn publish_hint(kind: sources::Kind) -> &'static str {
+/// placed footprint with a reviewed pad map; [`SYMBOL_UPDATES`] gives the limits for symbols.
+pub(crate) fn publish_hint(kind: sources::Kind) -> String {
     if kind == sources::Kind::Symbol {
-        "Publishing adds a library revision. Placed symbols keep theirs: Libraries → Updates can apply a new drawing, name or default value to them, but not changed pins."
+        format!("Publishing adds a library revision. Placed symbols keep theirs until you review Libraries → Updates. {SYMBOL_UPDATES}")
     } else {
-        "Publishing adds a library revision. Placed footprints keep theirs until you review Libraries → Updates."
+        "Publishing adds a library revision. Placed footprints keep theirs until you review Libraries → Updates.".into()
     }
 }
 
@@ -51,7 +54,8 @@ impl Origin {
             "Projects that load {library} can use the new revision. {reference} in this project keeps the revision it pins until you review Libraries → Updates."
         );
         if self.key.kind == sources::Kind::Symbol {
-            text.push_str(" Updates can apply a new drawing, name or default value to placed symbols, but not changed pins.");
+            text.push(' ');
+            text.push_str(SYMBOL_UPDATES);
         }
         text
     }
@@ -357,7 +361,7 @@ impl PcbApp {
         self.library_editors.notice = Some(match (kept, open) {
             (Some(name), _) => format!("{name} keeps its unpublished changes and stays open under Documents."),
             (None, Some(_)) => self.open_definition_notice(document, key.revision)?,
-            (None, None) => publish_hint(kind).into(),
+            (None, None) => publish_hint(kind),
         });
         self.library_editors.notice_written = true;
         Ok(())

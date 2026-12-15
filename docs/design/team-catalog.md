@@ -110,8 +110,9 @@ project** action.
   [Query available revisions](../libraries/native-library-sources.md#query-available-revisions).
   [Reviewed adoption](../libraries/native-library-sources.md#adopt-compatible-revisions)
   lets users preview a loaded symbol or generic-part revision and apply the
-  reviewed changes to selected instances in one undoable edit. A redrawn symbol is
-  accepted when its connections stay the same. Broader
+  reviewed changes to selected instances in one undoable edit. A redrawn plain
+  symbol is accepted when its connections, pin names and other metadata stay the
+  same; symbols of generic parts are not. Broader
   compatible revision adoption remains tracked in
   [#312](https://github.com/tangency-labs/pcbcraft/issues/312).
 
