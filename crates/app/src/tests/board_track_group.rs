@@ -45,6 +45,18 @@ fn previewed(h: &mut Harness<'_, PcbApp>, point: Point) -> usize {
     panic!("no preview: {:?}", h.state().views.active.board.tracks.preparation_status());
 }
 
+/// Step until a clicked vertex is no longer pending: its dry run has fixed it or refused it.
+fn settled(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..300 {
+        if !group(h).fixed_centerline().1 {
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the click never settled");
+}
+
 /// Step until the edit after `revision` is published, giving the copper worker time to prepare it.
 fn published(h: &mut Harness<'_, PcbApp>, revision: u64) {
     for _ in 0..300 {
@@ -151,22 +163,12 @@ fn a_refused_vertex_keeps_the_route_so_far() {
     click_board(&mut h, p(0, -2_540_000));
     let (fixed, _) = group(&h).fixed_centerline();
     assert!(fixed.len() >= 2, "{fixed:?}");
-    let settle = |h: &mut Harness<'_, PcbApp>| {
-        for _ in 0..300 {
-            if !group(h).fixed_centerline().1 {
-                return;
-            }
-            h.step();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("the click never settled");
-    };
     click_board(&mut h, p(0, -1_270_000));
-    settle(&mut h);
+    settled(&mut h);
     assert!(h.state().message.is_some(), "the refusal is reported");
     assert_eq!(group(&h).fixed_centerline().0, fixed, "the refused vertex is not fixed");
     click_board(&mut h, p(PITCH, -2_540_000));
-    settle(&mut h);
+    settled(&mut h);
     assert!(group(&h).fixed_centerline().0.len() > fixed.len(), "a valid click still extends the route");
 }
 
@@ -226,6 +228,7 @@ fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
     assert!(h.state().views.active.board.tracks.end_pads().is_none());
 
     click_board(&mut h, p(3_000_000, 0));
+    settled(&mut h);
     assert_eq!(group(&h).progress(), (2, true));
     assert_eq!(marked(&h), [(right.clone(), "1".to_owned()), (right, "2".to_owned())]);
     h.hover_at(pos);
