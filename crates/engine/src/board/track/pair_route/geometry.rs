@@ -286,6 +286,7 @@ pub(crate) fn via_at(track_end: Point, d: Vector, side: Side, spread_nm: i64) ->
     let sign = side.sign();
     let (x, y) = ((d.0 + sign * n.0) * spread_nm as f64, (d.1 + sign * n.1) * spread_nm as f64);
     Point { x_nm: track_end.x_nm + away(x), y_nm: track_end.y_nm + away(y) }
+}
 
 /// How each vertex moves for every nanometre a track is offset to the left: along the normal at
 /// the two ends, and to the mitre point `(n1 + n2) / (1 + n1·n2)` in between, which stays the
