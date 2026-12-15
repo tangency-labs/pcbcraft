@@ -339,7 +339,7 @@ unavailable without starting work; it is a query, so a read-only
 and each of its layers, `id`, `net`, `layer`, `priority`, its
 retained island count (`islands`), `dropped` count, `coverage_percent` (exact filled area
 divided by the on-board outline area, clamped to 0–100), `stitching_vias` (distinct net-filtered
-vias touching a retained island) and `removed` islands (`reason`,
+vias whose copper annulus touches a retained island) and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
 whose settings, with class thermal settings applied, are valid but probably unintended also lists `warnings`, each with
 a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds

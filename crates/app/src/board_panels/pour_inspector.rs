@@ -241,77 +241,81 @@ impl State {
         }
 
         let scope = format!("pour_inspector:{}", view_id.0);
+        let collapse_handle = format!("{scope}:collapse");
         let width = area.width().clamp(240.0, chrome::CARD_WIDTH);
         let mut clicked_row: Option<PourKey> = None;
         let mut close_clicked = false;
-        let (rect, toggle) = workspace::floating_card_width(
-            ui,
-            Id::unique(("pour_inspector", view_id.0)),
-            "Pour Inspector",
-            area,
-            self.collapsed,
-            true,
-            width,
-            |ui| {
-                ui.add_enabled_ui(enabled, |ui| {
-                    if self.rows.is_empty() {
-                        ui.label(shell::dim("No copper pours on this board."));
-                    } else {
-                        match &fill_state {
-                            FillState::Ready => {}
-                            FillState::Pending => {
-                                ui.label(shell::dim("Copper fill pending — metrics will update when fill finishes."));
+        let (rect, toggle) = ui
+            .add_enabled_ui(enabled, |ui| {
+                workspace::named_floating_card_width(
+                    ui,
+                    Id::unique(("pour_inspector", view_id.0)),
+                    "Pour Inspector",
+                    area,
+                    self.collapsed,
+                    true,
+                    width,
+                    &collapse_handle,
+                    |ui| {
+                        if self.rows.is_empty() {
+                            ui.label(shell::dim("No copper pours on this board."));
+                        } else {
+                            match &fill_state {
+                                FillState::Ready => {}
+                                FillState::Pending => {
+                                    ui.label(shell::dim("Copper fill pending — metrics will update when fill finishes."));
+                                }
+                                FillState::Unfilled => {
+                                    ui.label(shell::dim("Copper pours are unfilled. Use Pour copper to calculate fill metrics."));
+                                }
+                                FillState::Unavailable(message) => {
+                                    ui.label(shell::error(format!("Fill unavailable: {message}")));
+                                }
                             }
-                            FillState::Unfilled => {
-                                ui.label(shell::dim("Copper pours are unfilled. Use Pour copper to calculate fill metrics."));
+                            chrome::header(ui);
+                            for row in &self.rows {
+                                let highlighted = self.highlighted == Some(row.key);
+                                let pieces_text = chrome::format_count(row.pieces);
+                                let cov_text = row.coverage_percent.map_or_else(|| "—".to_owned(), chrome::format_coverage);
+                                let vias_text = chrome::format_count(row.stitching_vias);
+                                let accessible = format!(
+                                    "Pour {} on {} priority {} pieces {} coverage {} stitching vias {}",
+                                    row.net, row.layer, row.priority, pieces_text, cov_text, vias_text
+                                );
+                                let handle = format!("{scope}:row:{}:{}", row.key.zone, row.key.layer);
+                                let response = chrome::row(
+                                    ui,
+                                    Id::unique(("pour_inspector_row", view_id.0, row.key.zone, row.key.layer)),
+                                    &chrome::Row {
+                                        net: &row.net,
+                                        layer: &row.layer,
+                                        layer_color: row.layer_color,
+                                        priority: row.priority,
+                                        pieces: row.pieces,
+                                        coverage_percent: row.coverage_percent,
+                                        stitching_vias: row.stitching_vias,
+                                        highlighted,
+                                    },
+                                    &accessible,
+                                    Some(&handle),
+                                );
+                                if response.clicked() {
+                                    clicked_row = Some(row.key);
+                                }
                             }
-                            FillState::Unavailable(message) => {
-                                ui.label(shell::error(format!("Fill unavailable: {message}")));
-                            }
-                        }
-                        chrome::header(ui);
-                        for row in &self.rows {
-                            let highlighted = self.highlighted == Some(row.key);
-                            let pieces_text = chrome::format_count(row.pieces);
-                            let cov_text = row.coverage_percent.map_or_else(|| "—".to_owned(), chrome::format_coverage);
-                            let vias_text = chrome::format_count(row.stitching_vias);
-                            let accessible = format!(
-                                "Pour {} on {} priority {} pieces {} coverage {} stitching vias {}",
-                                row.net, row.layer, row.priority, pieces_text, cov_text, vias_text
-                            );
-                            let handle = format!("{scope}:row:{}:{}", row.key.zone, row.key.layer);
-                            let response = chrome::row(
-                                ui,
-                                Id::unique(("pour_inspector_row", view_id.0, row.key.zone, row.key.layer)),
-                                &chrome::Row {
-                                    net: &row.net,
-                                    layer: &row.layer,
-                                    layer_color: row.layer_color,
-                                    priority: row.priority,
-                                    pieces: row.pieces,
-                                    coverage_percent: row.coverage_percent,
-                                    stitching_vias: row.stitching_vias,
-                                    highlighted,
-                                },
-                                &accessible,
-                                Some(&handle),
-                            );
-                            if response.clicked() {
-                                clicked_row = Some(row.key);
-                            }
+                            ui.add_space(4.0);
+                            ui.label(shell::dim("Use Up/Down arrows to step through pours on the canvas."));
                         }
                         ui.add_space(4.0);
-                        ui.label(shell::dim("Use Up/Down arrows to step through pours on the canvas."));
-                    }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if controls::named_button(ui, true, "Close", format!("{scope}:close")).clicked() {
-                            close_clicked = true;
-                        }
-                    });
-                });
-            },
-        );
+                        ui.horizontal(|ui| {
+                            if controls::named_button(ui, true, "Close", format!("{scope}:close")).clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    },
+                )
+            })
+            .inner;
         if enabled && toggle {
             self.collapsed = !self.collapsed;
         }
@@ -365,7 +369,7 @@ impl crate::PcbApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::PcbApp;
     use egui::accesskit::Toggled;
@@ -437,7 +441,7 @@ mod tests {
     /// - Pour A (priority 10, 20 x 16 mm = 320 mm^2) split into 3 pieces by a single U-shaped track
     ///   (cut area = 2 * 0.8 * 16 = 25.6 mm^2 -> 92.0% coverage) with 2 stitching vias inside and 1 outside.
     /// - Pour B (priority 5, 14 x 16 mm = 224 mm^2) unsplit (100.0% coverage) with 1 stitching via.
-    fn two_pour_three_piece_fixture() -> (Harness<'static, PcbApp>, Uuid, Uuid, Uuid) {
+    pub(crate) fn two_pour_three_piece_fixture() -> (Harness<'static, PcbApp>, Uuid, Uuid, Uuid) {
         let mut app = PcbApp::default();
         app.parts.set_repeat(false);
         for view in app.views.all_mut() {
@@ -520,7 +524,7 @@ mod tests {
     }
 
     /// Collect bounding boxes of Pour Inspector highlight rings painted on the PCB canvas.
-    fn painted_pour_highlights(h: &Harness<'_, PcbApp>) -> Vec<Rect> {
+    pub(crate) fn painted_pour_highlights(h: &Harness<'_, PcbApp>) -> Vec<Rect> {
         let canvas = h.get_by_label("PCB canvas").rect();
         h.output()
             .shapes
@@ -981,5 +985,138 @@ mod tests {
                 Event::Text("keep".to_owned()),
             ]
         );
+    }
+
+    /// Pour Inspector UI rows and accessible labels match `pcb.inspect_zone_fill` for bore-only
+    /// negative (0), off-center annulus positive (1) and multi-island single-via deduplication (1).
+    #[test]
+    fn pour_inspector_stitching_vias_match_engine_for_bore_annulus_and_dedup() {
+        let mut app = PcbApp::default();
+        app.parts.set_repeat(false);
+        for view in app.views.all_mut() {
+            view.filters_open = false;
+        }
+        let mut h =
+            Harness::builder().with_max_steps(64).with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        let edit = |h: &mut Harness<'_, PcbApp>, cmd: &str, mut params: serde_json::Value| {
+            params["expected_revision"] = json!(h.state().session.revision());
+            h.state_mut().run(cmd, &params);
+            assert!(h.state().message.is_none(), "{cmd}: {:?}", h.state().message);
+        };
+        h.state_mut().run("project.new", &json!({"create_board":true}));
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+        let mut symbols = Vec::new();
+        for i in 0..2_i64 {
+            edit(&mut h, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":i * 10_000_000,"y_nm":0}));
+            let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+            edit(
+                &mut h,
+                PLACE_FOOTPRINT,
+                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":5_000_000 + i * 25_000_000,"y_nm":25_000_000}),
+            );
+            symbols.push(symbol);
+        }
+        edit(&mut h, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+        edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        edit(&mut h, INITIALIZE_BASELINE, json!({}));
+
+        let (outline_layer, top, target) = {
+            let p = h.state().session.project().unwrap();
+            let v = p.board_view(p.board_target().unwrap()).unwrap();
+            let outline = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+            let top = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+            let registry = p.inspect_net_registry().unwrap();
+            let target = json!({"kind":"derived","anchor":registry["nets"].as_array().unwrap()[0]["anchor"]});
+            (outline, top, target)
+        };
+        let board_rect = [[0, 0], [40_000_000, 0], [40_000_000, 30_000_000], [0, 30_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        edit(&mut h, ADD_DRAWING, json!({"layer":outline_layer,"points":board_rect,"closed":true}));
+
+        let base_options = Options {
+            connection: Connection::Solid,
+            remove_unconnected_islands: false,
+            min_island_area_nm2: 0,
+            min_unconnected_island_area_nm2: 0,
+            ..Options::default()
+        };
+
+        // 1. Bore-only negative -> 1 piece, 0 stitching vias.
+        let bore_pts = [[5_700_000, 7_700_000], [6_300_000, 7_700_000], [6_300_000, 8_300_000], [5_700_000, 8_300_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        edit(&mut h, ADD_ZONE, json!({"layer":top,"target":target,"points":bore_pts,"options":Options { priority: 10, ..base_options }}));
+        let zone_bore = {
+            let p = h.state().session.project().unwrap();
+            p.board_view(p.board_target().unwrap()).unwrap().zones().last().unwrap().id
+        };
+        edit(&mut h, ADD_VIA, json!({"at":{"x_nm":6_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000}));
+
+        // 2. Off-center annulus positive -> 1 piece, 1 stitching via.
+        let annulus_pts = [[12_750_000, 4_000_000], [18_000_000, 4_000_000], [18_000_000, 12_000_000], [12_750_000, 12_000_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        edit(&mut h, ADD_ZONE, json!({"layer":top,"target":target,"points":annulus_pts,"options":Options { priority: 8, ..base_options }}));
+        let zone_annulus = {
+            let p = h.state().session.project().unwrap();
+            p.board_view(p.board_target().unwrap()).unwrap().zones().last().unwrap().id
+        };
+        edit(&mut h, ADD_VIA, json!({"at":{"x_nm":12_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000}));
+
+        // 3. Multi-island single-via dedup -> 2 pieces, 1 stitching via.
+        let dedup_pts = [
+            [22_000_000, 4_000_000],
+            [38_000_000, 4_000_000],
+            [38_000_000, 14_000_000],
+            [30_400_000, 14_000_000],
+            [30_400_000, 4_200_000],
+            [29_600_000, 4_200_000],
+            [29_600_000, 14_000_000],
+            [22_000_000, 14_000_000],
+        ]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        edit(
+            &mut h,
+            ADD_ZONE,
+            json!({"layer":top,"target":target,"points":dedup_pts,"options":Options { priority: 6, min_width_nm: 400_000, ..base_options }}),
+        );
+        let zone_dedup = {
+            let p = h.state().session.project().unwrap();
+            p.board_view(p.board_target().unwrap()).unwrap().zones().last().unwrap().id
+        };
+        edit(&mut h, ADD_VIA, json!({"at":{"x_nm":30_000_000,"y_nm":9_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":400_000}));
+
+        assert_eq!(h.state_mut().session.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+        h.run();
+        crate::tests::click(&mut h, "Choose workspace");
+        crate::tests::click(&mut h, "PCB Layout");
+        h.state_mut().views.active.board.pour_inspector.set_open(true);
+        h.run();
+
+        let report = h.state_mut().session.execute(INSPECT_FILL, &json!({})).unwrap();
+        let engine_zones = report["zone_fill"]["result"]["zones"].as_array().unwrap();
+        let rows = h.state().views.active.board.pour_inspector.rows.clone();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(engine_zones.len(), 3);
+
+        for (zone, priority, pieces, vias) in [(zone_bore, 10_u16, 1_usize, 0_usize), (zone_annulus, 8, 1, 1), (zone_dedup, 6, 2, 1)] {
+            let row = rows.iter().find(|r| r.key == PourKey { zone, layer: top }).unwrap();
+            let api = engine_zones.iter().find(|z| z["id"] == json!(zone)).unwrap();
+            assert_eq!(row.priority, priority);
+            assert_eq!(row.pieces, Some(pieces));
+            assert_eq!(row.stitching_vias, Some(vias));
+            assert_eq!(api["priority"].as_u64().unwrap() as u16, row.priority);
+            assert_eq!(api["islands"].as_u64().unwrap() as usize, row.pieces.unwrap());
+            assert_eq!(api["stitching_vias"].as_u64().unwrap() as usize, row.stitching_vias.unwrap());
+            assert!((api["coverage_percent"].as_f64().unwrap() - row.coverage_percent.unwrap()).abs() < 1e-9);
+            let label = format!(
+                "Pour {} on {} priority {} pieces {} coverage {} stitching vias {}",
+                row.net,
+                row.layer,
+                row.priority,
+                pieces,
+                chrome::format_coverage(row.coverage_percent.unwrap()),
+                vias
+            );
+            assert_eq!(h.get_by_label(&label).accesskit_node().toggled(), Some(Toggled::False));
+        }
     }
 }

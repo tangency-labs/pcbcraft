@@ -398,3 +398,159 @@ fn coverage_clips_partially_overlapping_outline_to_board_area() {
         "partial overlap must divide by clipped 160 mm^2 on-board area: expected {expected_cov:.3}%, got {cov:.3}%"
     );
 }
+
+/// Physical stitching requires contact with the via's plated copper annulus (outer pad minus
+/// drill bore), not the drill bore alone: copper strictly inside the bore counts as 0, off-center
+/// annulus overlap counts as 1, and one via touching multiple retained islands of the same zone
+/// counts once, with exact parity between `summarize_fill` and `pcb.inspect_zone_fill`.
+#[test]
+fn stitching_vias_require_annulus_contact_and_deduplicate_across_islands() {
+    use crate::{
+        ADD_DRAWING, ADD_VIA, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL,
+        board::{setup::LayerPurpose, update::INITIALIZE_BASELINE},
+    };
+    use pcbcraft_geometry::planar::{Operation, Regions};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut symbols = Vec::new();
+    for i in 0..2_i64 {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":i * 10_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        s.apply(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":5_000_000 + i * 25_000_000,"y_nm":25_000_000,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        symbols.push(symbol);
+    }
+    s.apply(
+        CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+
+    let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let board_rect = [[0, 0], [40_000_000, 0], [40_000_000, 30_000_000], [0, 30_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":board_rect,"closed":true,"expected_revision":s.revision()})).unwrap();
+
+    let top = copper_layers(&s)[0];
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let target = json!({"kind":"derived","anchor":registry["nets"].as_array().unwrap()[0]["anchor"]});
+
+    let base_options = Options {
+        connection: Connection::Solid,
+        remove_unconnected_islands: false,
+        min_island_area_nm2: 0,
+        min_unconnected_island_area_nm2: 0,
+        ..Options::default()
+    };
+
+    // 1. Bore-only negative: via at (6, 8) mm has outer radius 1.0 mm and bore radius 0.6 mm.
+    // The 0.6 x 0.6 mm copper square covers the bore center (max corner distance 0.424 mm < 0.6 mm)
+    // without reaching the annular ring -> must report 0 stitching vias.
+    let bore_zone_pts = [[5_700_000, 7_700_000], [6_300_000, 7_700_000], [6_300_000, 8_300_000], [5_700_000, 8_300_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let bore_options = Options { priority: 10, ..base_options };
+    s.apply(ADD_ZONE, &json!({"layer":top,"target":target,"points":bore_zone_pts,"options":bore_options,"expected_revision":s.revision()})).unwrap();
+    let zone_bore = view(&s).zones().last().unwrap().id;
+    s.apply(
+        ADD_VIA,
+        &json!({"at":{"x_nm":6_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    // 2. Off-center annulus positive: via at (12, 8) mm has outer radius 1.0 mm (x in [11, 13] mm)
+    // and bore radius 0.6 mm (x in [11.4, 12.6] mm). The pour starts at x = 12.75 mm, so the via
+    // center and bore stay outside the pour while the annular ring overlaps [12.75, 13.0] mm -> 1.
+    let annulus_zone_pts = [[12_750_000, 4_000_000], [18_000_000, 4_000_000], [18_000_000, 12_000_000], [12_750_000, 12_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let annulus_options = Options { priority: 8, ..base_options };
+    s.apply(ADD_ZONE, &json!({"layer":top,"target":target,"points":annulus_zone_pts,"options":annulus_options,"expected_revision":s.revision()}))
+        .unwrap();
+    let zone_annulus = view(&s).zones().last().unwrap().id;
+    s.apply(
+        ADD_VIA,
+        &json!({"at":{"x_nm":12_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    // 3. Multi-island single-via dedup: a 0.2 mm neck with min_width = 0.4 mm splits the zone into
+    // two islands (x <= 29.6 mm and x >= 30.4 mm). One via at (30, 9) mm (outer radius 1.0 mm,
+    // bore radius 0.2 mm) overlaps both islands through its annulus and must be counted once.
+    let dedup_zone_pts = [
+        [22_000_000, 4_000_000],
+        [38_000_000, 4_000_000],
+        [38_000_000, 14_000_000],
+        [30_400_000, 14_000_000],
+        [30_400_000, 4_200_000],
+        [29_600_000, 4_200_000],
+        [29_600_000, 14_000_000],
+        [22_000_000, 14_000_000],
+    ]
+    .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let dedup_options = Options { priority: 6, min_width_nm: 400_000, ..base_options };
+    s.apply(ADD_ZONE, &json!({"layer":top,"target":target,"points":dedup_zone_pts,"options":dedup_options,"expected_revision":s.revision()}))
+        .unwrap();
+    let zone_dedup = view(&s).zones().last().unwrap().id;
+    s.apply(
+        ADD_VIA,
+        &json!({"at":{"x_nm":30_000_000,"y_nm":9_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":400_000,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let mut s = poured(s);
+    let revision = s.revision();
+    let undo_before = s.available("edit.undo");
+    let docs_before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+
+    let fill = view(&s).filled_zones().unwrap().unwrap();
+    let bore_fill = fill.zones.iter().find(|z| z.id == zone_bore).unwrap();
+    assert_eq!(bore_fill.islands.len(), 1);
+    assert_eq!(
+        bore_fill.islands[0].region.contains([6_000_000, 8_000_000]).unwrap(),
+        Some(true),
+        "bore-only island must cover the via center so the test guards against center-only checks"
+    );
+
+    let annulus_fill = fill.zones.iter().find(|z| z.id == zone_annulus).unwrap();
+    assert_eq!(annulus_fill.islands.len(), 1);
+    assert_eq!(
+        annulus_fill.islands[0].region.contains([12_000_000, 8_000_000]).unwrap(),
+        Some(false),
+        "off-center annulus island must not contain the via center"
+    );
+
+    let dedup_fill = fill.zones.iter().find(|z| z.id == zone_dedup).unwrap();
+    assert_eq!(dedup_fill.islands.len(), 2, "minimum-width neck removal must split the zone into two islands");
+    let dedup_annulus = Regions::circular_ring([30_000_000, 9_000_000], 600_000.0, 400_000.0).unwrap();
+    for (index, island) in dedup_fill.islands.iter().enumerate() {
+        assert!(
+            !island.region.boolean(&dedup_annulus, Operation::Intersection).unwrap().is_empty(),
+            "dedup island {index} must physically intersect the shared via's annulus"
+        );
+    }
+
+    let summary = super::summarize_fill(view(&s), &fill).unwrap();
+    let report = s.execute(INSPECT_FILL, &json!({})).unwrap();
+    let zones = report["zone_fill"]["result"]["zones"].as_array().unwrap();
+    assert_eq!(summary.len(), 3);
+    assert_eq!(zones.len(), 3);
+
+    for (id, expected_islands, expected_vias) in [(zone_bore, 1_usize, 0_usize), (zone_annulus, 1, 1), (zone_dedup, 2, 1)] {
+        let metric = summary.iter().find(|m| m.id == id).unwrap();
+        let row = zones.iter().find(|z| z["id"] == json!(id)).unwrap();
+        assert_eq!(metric.islands, expected_islands);
+        assert_eq!(metric.stitching_vias, expected_vias);
+        assert_eq!(row["islands"].as_u64().unwrap() as usize, metric.islands);
+        assert_eq!(row["stitching_vias"].as_u64().unwrap() as usize, metric.stitching_vias);
+        assert_eq!(row["priority"].as_u64().unwrap() as u16, metric.priority);
+        assert!((row["coverage_percent"].as_f64().unwrap() - metric.coverage_percent).abs() < 1e-9);
+    }
+
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.available("edit.undo"), undo_before);
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), docs_before);
+}

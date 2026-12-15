@@ -9,7 +9,7 @@
 use super::{Fill, ZoneFill};
 use crate::{
     CommandError, Session,
-    board::{geometry::Contour, view::BoardView, zones::Zone},
+    board::{track::Via, view::BoardView, zones::Zone},
 };
 use pcbcraft_geometry::planar::{Boundary, Edge, Operation, Regions};
 use serde_json::{Value, json};
@@ -49,9 +49,26 @@ fn reference_area_nm2(board: &Regions, board_bounds: Option<[f64; 4]>, board_are
     Ok(super::clip(&outline, board, Operation::Intersection)?.area().map_err(|e| e.to_string())?.value_nm2.max(0.0))
 }
 
-/// Count distinct vias on `view` whose copper physically contacts any retained island of `zone`.
-/// Skip explicit inactive or foreign net assignments. An unassigned via can still join the
-/// zone's net through connectivity, so check its contact with the filled copper too.
+/// Construct the exact plated copper annulus (outer pad minus drill bore) of `via`.
+/// Returns `Ok(None)` when the via has no positive copper ring (`diameter_nm <= drill_nm` or
+/// non-positive diameter).
+fn via_annulus(via: &Via) -> Result<Option<Regions>, String> {
+    if via.diameter_nm <= 0 || via.diameter_nm <= via.drill_nm {
+        return Ok(None);
+    }
+    let center = [via.at.x_nm, via.at.y_nm];
+    if via.drill_nm > 0 {
+        let outer_r = via.diameter_nm as f64 / 2.0;
+        let inner_r = via.drill_nm as f64 / 2.0;
+        Regions::circular_ring(center, (outer_r + inner_r) / 2.0, (outer_r - inner_r) / 2.0).map(Some).map_err(|e| e.to_string())
+    } else {
+        Regions::circle(center, via.diameter_nm).map(Some).map_err(|e| e.to_string())
+    }
+}
+
+/// Count distinct vias on `view` whose plated copper annulus physically contacts any retained
+/// island of `zone`. Skip explicit inactive or foreign net assignments. An unassigned via can
+/// still join the zone's net through connectivity, so check its annulus contact too.
 fn count_stitching_vias(view: BoardView<'_>, zone: &ZoneFill) -> Result<usize, String> {
     if zone.islands.is_empty() || view.vias().is_empty() {
         return Ok(0);
@@ -64,24 +81,33 @@ fn count_stitching_vias(view: BoardView<'_>, zone: &ZoneFill) -> Result<usize, S
         {
             continue;
         }
+        if via.diameter_nm <= 0 || via.diameter_nm <= via.drill_nm {
+            continue;
+        }
         let radius = via.diameter_nm as f64 / 2.0;
         let x = via.at.x_nm as f64;
         let y = via.at.y_nm as f64;
         let via_bounds = [x - radius, y - radius, x + radius, y + radius];
-        let mut contour: Option<Contour> = None;
+        let mut annulus: Option<Regions> = None;
         let mut contacts = false;
         for (island, bounds) in zone.islands.iter().zip(&island_bounds) {
             let Some(bounds) = *bounds else { continue };
             if !super::cuts::near(bounds, via_bounds, 1.0) {
                 continue;
             }
-            if matches!(island.region.contains([via.at.x_nm, via.at.y_nm]).map_err(|e| e.to_string())?, Some(true)) {
+            if island.region.covers_box(via_bounds).map_err(|e| e.to_string())? {
                 contacts = true;
                 break;
             }
             if island.region.may_intersect_box(via_bounds).map_err(|e| e.to_string())? {
-                let via_contour = contour.get_or_insert_with(|| Contour::capsule(via.at, via.at, radius));
-                if super::intersects_copper(&island.region, via_contour, 0)? {
+                let via_copper = match &annulus {
+                    Some(region) => region,
+                    None => {
+                        let Some(region) = via_annulus(via)? else { break };
+                        annulus.insert(region)
+                    }
+                };
+                if !super::clip(&island.region, via_copper, Operation::Intersection)?.is_empty() {
                     contacts = true;
                     break;
                 }
