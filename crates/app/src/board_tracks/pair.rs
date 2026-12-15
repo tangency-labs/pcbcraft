@@ -100,6 +100,9 @@ struct Draft {
     open: Vec<OpenPair>,
     /// The pads it can end on, once found.
     end_pads: Option<EndPads>,
+    /// Between each positive pad it can end on and that pad's partner, the centerline point a
+    /// route ending there runs to; found with `end_pads`.
+    middles: Vec<Point>,
 }
 
 impl Draft {
@@ -412,6 +415,12 @@ impl PairTool {
             let pads = partners(view, layer, &draft.pair, Some(&draft.start));
             let has_partner = |net, pad: &Pad| draft.pair.role(net).is_some_and(|role| pads.nearest(draft.pair.partner(role), pad).is_ok());
             draft.end_pads = Some(EndPads::new(layer, &pads, has_partner));
+            let (positive, negative) = (draft.pair.positive, draft.pair.negative);
+            let middles = pads
+                .on(positive)
+                .filter_map(|pad| pads.nearest(negative, pad).ok().map(|other| ends(PairRole::Positive, pad.clone(), other.clone()).midpoint()))
+                .collect();
+            draft.middles = middles;
         }
     }
 
@@ -709,7 +718,7 @@ fn target_at(
     draft: &Draft,
     (snap_to_grid, pitch_nm): (bool, i64),
 ) -> (Target, Option<Refusal>) {
-    let free = Target::Free(grid_from(pointer, camera, rect, draft.start.midpoint(), snap_to_grid));
+    let free = Target::Free(free_point(pointer, camera, rect, draft, snap_to_grid));
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let hit = pad_at(pointer, camera, rect, view, layer);
     if !hit.as_ref().is_some_and(|hit| hit.over)
@@ -728,6 +737,41 @@ fn target_at(
         Ok(other) => (Target::Pads(ends(role, hit.pad, other)), None),
         Err(error) => (free, Some(Refusal::NoEnds(error))),
     }
+}
+
+/// The pointer's free centerline point: the grid point (see [`grid_from`]) moved onto the middle of
+/// a pair of end pads, or onto the horizontal or vertical line through one, when the pointer is
+/// within [`SNAP_PX`] of it on screen, so the pair runs straight into its end pads. With
+/// `snap_to_grid` false (Ctrl held) the exact pointer position is used.
+fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> Point {
+    let at = grid_from(pointer, camera, rect, draft.start.midpoint(), snap_to_grid);
+    if snap_to_grid { to_middles(pointer, camera, rect, at, &draft.middles) } else { at }
+}
+
+/// `at` moved onto the middle nearest the pointer within [`SNAP_PX`] on screen, else onto the
+/// nearest horizontal or vertical line through a middle within that distance, keeping its other
+/// coordinate; unchanged when none is that near. Distances are measured on screen from the
+/// pointer, so a rotated or mirrored view aligns the same way.
+fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, middles: &[Point]) -> Point {
+    let near = |point: Point| camera.screen(point, rect).distance(pointer);
+    if let Some(middle) = middles.iter().copied().filter(|middle| near(*middle) <= SNAP_PX).min_by(|a, b| near(*a).total_cmp(&near(*b))) {
+        return middle;
+    }
+    let free = camera.unsnapped(pointer, rect);
+    let mut best: Option<(f32, Point)> = None;
+    for middle in middles {
+        let lines = [
+            (Point { x_nm: middle.x_nm, y_nm: free.y_nm }, Point { x_nm: middle.x_nm, y_nm: at.y_nm }),
+            (Point { x_nm: free.x_nm, y_nm: middle.y_nm }, Point { x_nm: at.x_nm, y_nm: middle.y_nm }),
+        ];
+        for (foot, aligned) in lines {
+            let distance = near(foot);
+            if distance <= SNAP_PX && best.is_none_or(|(nearest, _)| distance < nearest) {
+                best = Some((distance, aligned));
+            }
+        }
+    }
+    best.map_or(at, |(_, aligned)| aligned)
 }
 
 /// The `pcb.route_pair` parameters for the draft's [`centerline`] to `target` in `style`, with
@@ -964,7 +1008,7 @@ pub(super) fn interact(
         let (Some(next), Some(pointer)) = (next.filter(|next| *next != current), pointer.filter(|point| rect.contains(*point))) else {
             return out;
         };
-        let at = grid_from(pointer, camera, rect, draft.start.midpoint(), !ui.input(|input| input.modifiers.ctrl));
+        let at = free_point(pointer, camera, rect, draft, !ui.input(|input| input.modifiers.ctrl));
         let style = state.pair.style(state.corners);
         // A via pair on the join's stub sits at the stub's end, as a click there adds nothing; the
         // centerline keeps to the limit that clicks keep to.
@@ -1031,6 +1075,7 @@ pub(super) fn interact(
                     clearance_nm,
                     open,
                     end_pads: None,
+                    middles: Vec::new(),
                 });
                 out.advanced = true;
             }
@@ -1207,6 +1252,13 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             .flat_map(|open| open.ends)
         {
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));
+        }
+        // A free point lined up with the middle of a pair of end pads shows the line it is on.
+        if let (Target::Free(at), Some(aim)) = (&target, guide.last()) {
+            for middle in draft.middles.iter().filter(|middle| *middle != at && (middle.x_nm == at.x_nm || middle.y_nm == at.y_nm)) {
+                pcbcraft_chrome::board::airwire(painter, camera.screen(*aim, rect), camera.screen(*middle, rect));
+                pcbcraft_chrome::board::drawing_target(painter, camera.screen(*middle, rect));
+            }
         }
         for pad in [&draft.start.positive, &draft.start.negative].into_iter().chain(end.into_iter().flat_map(|end| [&end.positive, &end.negative])) {
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(pad.center, rect));

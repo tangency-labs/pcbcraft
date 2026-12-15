@@ -92,6 +92,11 @@ impl Candidates {
         Self { pads }
     }
 
+    /// The pads on board net `net`.
+    pub(super) fn on(&self, net: usize) -> impl Iterator<Item = &Pad> {
+        self.pads.iter().filter(move |(on, _)| *on == net).map(|(_, pad)| pad)
+    }
+
     /// The pad on board net `net` nearest to `from`: one of the same footprint if it has any.
     pub(super) fn nearest(&self, net: usize, from: &Pad) -> Result<&Pad, NoEnd> {
         let mut best: Option<((bool, i128), &Pad)> = None;
