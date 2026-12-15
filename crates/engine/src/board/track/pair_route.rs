@@ -15,7 +15,7 @@ use crate::board::{arc::geometry::ArcGeometry, clearance, clearance::ClearanceQu
 use crate::nets::{ClassTarget, PairState};
 use geometry::{Offset, Side};
 
-mod geometry;
+pub(super) mod geometry;
 
 /// Route both tracks of a saved differential pair along one centerline, with fan-in from
 /// their start pads and optional fan-out to end pads, in one undo step.
@@ -202,7 +202,7 @@ fn way_out(
 }
 
 /// Concatenate polyline pieces, dropping a point equal to the one before it.
-fn join(pieces: &[&[Point]]) -> Vec<Point> {
+pub(super) fn join(pieces: &[&[Point]]) -> Vec<Point> {
     let mut points: Vec<Point> = Vec::new();
     for point in pieces.iter().flat_map(|piece| piece.iter()) {
         if points.last() != Some(point) {
@@ -212,18 +212,29 @@ fn join(pieces: &[&[Point]]) -> Vec<Point> {
     points
 }
 
+/// Where a fan may converge, as `start_converge` and `end_converge` name it: next to the pads, or
+/// next to the coupled run.
+pub const PAIR_CONVERGE: [&str; 2] = ["pads", "pair"];
+
 /// The track a fan reaches: `onward` is the unit direction from `join` into the coupled track.
-/// Of the ways [`geometry::fans`] offers, the first that `clear` accepts, else the first: the
-/// later checks then name what is in its way. Refuse a fan that would turn back by more than
-/// 90°, naming `key`: the pad parameter, or the via pair the track leaves or reaches.
+/// With `converge` given (`"pads"` or `"pair"`), the way that takes its 45° leg there, when the
+/// fan has two legs; the later checks then name anything in its way. Without, the first way
+/// [`geometry::fans`] offers that `clear` accepts, else the first. Refuse a fan that would turn
+/// back by more than 90°, naming `key`: the pad parameter, or the via pair the track leaves or
+/// reaches.
 fn fan_for(
     key: &str,
-    pad: Point,
+    (pad, converge): (Point, Option<&str>),
     join: Point,
     onward: geometry::Vector,
     clear: impl Fn(&[Point]) -> Result<bool, CommandError>,
 ) -> Result<Vec<Point>, CommandError> {
     let mut ways = geometry::fans(pad, join, onward);
+    if let Some(converge) = converge
+        && let Some(index) = ways.iter().position(|way| geometry::converges_at_pad(way) == (converge == "pads"))
+    {
+        return Ok(ways.swap_remove(index));
+    }
     for (index, way) in ways.iter().enumerate() {
         if ways.len() == 1 || clear(way)? {
             return Ok(ways.swap_remove(index));
@@ -743,13 +754,16 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             };
             let fan_in = match section.from_via {
                 Some(via) => {
-                    fan_for(&via_key(via), via_pairs[via].centers[member_index], coupled[0], geometry::direction(coupled[0], coupled[1]), clear)?
+                    fan_for(&via_key(via), (via_pairs[via].centers[member_index], None), coupled[0], geometry::direction(coupled[0], coupled[1]), clear)?
                 }
                 None => {
                     let onward = geometry::direction(coupled[0], coupled[1]);
-                    match way_out(member.lands[0].as_ref(), (member.start.0, reaches[0][member_index]), coupled[0], onward, half_width_nm) {
+                    let converge = params["start_converge"].as_str();
+                    // Asked to converge next to the pair, the track skips the step just past the pad.
+                    let escape = (converge != Some("pair")).then(|| way_out(member.lands[0].as_ref(), (member.start.0, reaches[0][member_index]), coupled[0], onward, half_width_nm));
+                    match escape.flatten() {
                         Some(points) => points,
-                        None => fan_for(&format!("start_{}", member.role), member.start.0, coupled[0], onward, clear)?,
+                        None => fan_for(&format!("start_{}", member.role), (member.start.0, converge), coupled[0], onward, clear)?,
                     }
                 }
             };
@@ -757,7 +771,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 (Some(via), _) => {
                     let mut out = fan_for(
                         &via_key(via),
-                        via_pairs[via].centers[member_index],
+                        (via_pairs[via].centers[member_index], None),
                         coupled[tail],
                         geometry::direction(coupled[tail], coupled[tail - 1]),
                         clear,
@@ -767,9 +781,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 }
                 (None, Some((at, _))) => {
                     let onward = geometry::direction(coupled[tail], coupled[tail - 1]);
-                    let mut out = match way_out(member.lands[1].as_ref(), (*at, reaches[1][member_index]), coupled[tail], onward, half_width_nm) {
+                    let converge = params["end_converge"].as_str();
+                    let escape = (converge != Some("pair")).then(|| way_out(member.lands[1].as_ref(), (*at, reaches[1][member_index]), coupled[tail], onward, half_width_nm));
+                    let mut out = match escape.flatten() {
                         Some(points) => points,
-                        None => fan_for(&format!("end_{}", member.role), *at, coupled[tail], onward, clear)?,
+                        None => fan_for(&format!("end_{}", member.role), (*at, converge), coupled[tail], onward, clear)?,
                     };
                     out.reverse();
                     plan.fan_out_nm = geometry::path_length(&out);

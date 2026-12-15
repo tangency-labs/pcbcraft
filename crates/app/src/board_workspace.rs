@@ -1424,6 +1424,7 @@ impl PcbApp {
                         overlays,
                         self.preferences.units,
                         &self.keymap,
+                        Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
                         outline_preview.as_ref(),
                     )
                 })
@@ -1441,6 +1442,7 @@ impl PcbApp {
             self.message = None;
         }
         if (pick.properties.is_some()
+            || pick.library_footprint.is_some()
             || pick.inspection.is_some()
             || pick.clipboard.is_some()
             || pick.error.is_some()
@@ -1458,6 +1460,7 @@ impl PcbApp {
             && (enabled
                 || owner_enabled
                     && (pick.properties.is_some()
+                        || pick.library_footprint.is_some()
                         || pick.clipboard.is_some()
                         || pick.track_edit.is_some()
                         || pick.error.is_some()
@@ -1476,6 +1479,10 @@ impl PcbApp {
             if let Some(target) = pick.properties {
                 self.open_board_properties(target);
                 self.repaint_editors(ui.ctx());
+            }
+            if let Some(footprint) = pick.library_footprint {
+                let placed = crate::library_editors::placed::Placed::Footprint(footprint);
+                self.message = self.request_placed_library_item(ui.ctx(), id, placed).err();
             }
             if let Some((pad, modifiers)) = pick.inspection {
                 self.inspect_pad(pad, modifiers);
