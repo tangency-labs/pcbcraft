@@ -46,10 +46,10 @@ fn radius_tool_places_a_true_arc_and_cancels_the_next_pickup() {
     assert_eq!(arc.radius_squared_nm2().unwrap(), 2_540_000_i128.pow(2));
     let after = encode_documents(snapshot).unwrap();
     click_route(&mut h, Point { x_nm: 1_270_000, y_nm: -7_620_000 });
-    assert!(h.state().views.active.board.tracks.radius.has_start());
+    assert!(h.state().views.active.board.tracks.radius.has_pending_input());
     h.key_press(Key::Escape);
     h.run();
-    assert!(!h.state().views.active.board.tracks.radius.has_start());
+    assert!(!h.state().views.active.board.tracks.radius.has_pending_input());
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after);
     h.state_mut().run("edit.undo", &json!({}));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
