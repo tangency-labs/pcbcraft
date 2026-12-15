@@ -123,6 +123,13 @@ pub(in crate::board::track) fn route(s: &mut Session, mut params: Value) -> Resu
     s.execute(ROUTE_PAIR, &params).map_err(|error| error.to_string())
 }
 
+/// Where a track meets the pad at `address` on the top copper layer.
+fn pad_center(s: &Session, address: &Value) -> Point {
+    let layer = copper_layers(s)[0];
+    let footprint = view(s).footprints().find(|footprint| footprint.id == address["footprint"]).unwrap();
+    footprint.pads.into_iter().find(|pad| pad.number == address["pad"]).and_then(|pad| pad.contact_on(layer)).unwrap()
+}
+
 /// A member's track vertices from the report.
 fn points(report: &Value, member: &str) -> Vec<Point> {
     serde_json::from_value(report["route_pair"][member]["points"].clone()).unwrap()
@@ -223,6 +230,55 @@ fn refuses_a_gap_below_the_clearance_between_the_nets() {
     assert_eq!(f.s.revision(), revision);
 }
 
+/// Start pads closer together than the tracks' clearance allows beside them: the tracks leave the pads
+/// straight and converge next to the coupled run, which starts a little beyond them, instead of
+/// passing the partner's pad on a diagonal. The board then passes DRC.
+#[test]
+fn tracks_leave_close_pads_straight_and_converge_farther_out() {
+    let mut f = fixture();
+    let negative = view(&f.s).footprints().find(|footprint| footprint.position == p(5 * MM, 7 * MM)).unwrap().id;
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":negative,"x_nm":5 * MM,"y_nm":5_762_000,"rotation":0}));
+    let pads: Vec<Point> = f.start.iter().map(|address| pad_center(&f.s, address)).collect();
+    let (x, y) = (pads[0].x_nm, (pads[0].y_nm + pads[1].y_nm) / 2);
+    let mut req = request(&f, &[p(x + 600_000, y), p(x + 8 * MM, y)]);
+    req["width_nm"] = json!(250_000);
+    // The pads themselves now lie closer than the clearance, which the tracks add nothing to.
+    let clearance = |f: &Fixture| {
+        let report = view(&f.s).check_design(crate::board::drc::Rules::default());
+        let found = report.violations.iter().filter(|violation| violation.kind == crate::board::drc::Kind::Clearance);
+        found.map(|violation| violation.message.clone()).collect::<Vec<_>>()
+    };
+    let before = clearance(&f);
+    let reply = route(&mut f.s, req).unwrap();
+    for (member, pad) in ["positive", "negative"].into_iter().zip(&pads) {
+        let track = points(&reply, member);
+        assert_eq!((track[0], track[1].y_nm), (*pad, pad.y_nm), "{member} leaves its pad straight: {track:?}");
+    }
+    assert_eq!(clearance(&f), before);
+}
+
+/// `start_converge` chooses where the tracks turn towards each other, even when the other way
+/// would also be clear.
+#[test]
+fn the_tracks_converge_where_asked() {
+    let mut f = fixture();
+    let pads: Vec<Point> = f.start.iter().map(|address| pad_center(&f.s, address)).collect();
+    let (x, y) = (pads[0].x_nm, (pads[0].y_nm + pads[1].y_nm) / 2);
+    for (converge, diagonal_first) in [("pads", true), ("pair", false)] {
+        let mut req = request(&f, &[p(x + 2 * MM, y), p(x + 8 * MM, y)]);
+        req["start_converge"] = json!(converge);
+        req["dry_run"] = json!(true);
+        let reply = route(&mut f.s, req).unwrap();
+        for member in ["positive", "negative"] {
+            let track = points(&reply, member);
+            assert_eq!(track[1].y_nm != track[0].y_nm, diagonal_first, "{converge} {member}: {track:?}");
+        }
+    }
+    let mut req = request(&f, &[p(x + 2 * MM, y), p(x + 8 * MM, y)]);
+    req["start_converge"] = json!("middle");
+    assert!(route(&mut f.s, req).unwrap_err().contains("pads or pair"));
+}
+
 /// Foreign copper on the way is refused and named, with the board unchanged.
 #[test]
 fn refuses_and_names_a_foreign_obstacle() {
@@ -312,4 +368,19 @@ fn refuses_a_track_inside_its_net_class_edge_clearance() {
     let error = route(&mut f.s, params).unwrap_err();
     assert!(error.contains("positive track") && error.contains("6000000 nm edge clearance"), "{error}");
     assert_eq!(f.s.revision(), revision);
+}
+
+/// An explicit convergence the fan cannot take is refused instead of answered with the other
+/// way; the way it can take is kept, and a straight fan ignores the choice.
+#[test]
+fn an_unavailable_convergence_is_refused() {
+    let clear = |_: &[Point]| Ok(true);
+    // Running on downwards, only the way with its 45° leg at the pad does not turn back.
+    let (pad, join, onward) = (p(0, 0), p(3 * MM, MM), (0., -1.));
+    let at_pads = fan_for("start", (pad, Some("pads")), join, onward, clear).unwrap();
+    assert!(geometry::converges_at_pad(&at_pads));
+    let error = fan_for("start", (pad, Some("pair")), join, onward, clear).unwrap_err();
+    assert!(error.to_string().contains("cannot converge next to the coupled run"), "{error}");
+    let straight = fan_for("start", (pad, Some("pair")), p(3 * MM, 0), (1., 0.), clear).unwrap();
+    assert_eq!(straight, vec![pad, p(3 * MM, 0)]);
 }

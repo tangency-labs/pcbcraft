@@ -567,6 +567,11 @@ route, and the command turns it into two coupled tracks and checks them.
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
   way. Without them the tracks end beside the centerline's last point, half a pitch to each
   side; the last entry of each member's `points` is where to continue.
+- **Where the tracks converge.** A fan either turns towards its partner next to the pad and
+  then runs out with it (`pads`), or leaves the pad straight and turns in next to the coupled
+  run (`pair`). `start_converge` and `end_converge` choose one for each end. Without them the
+  command takes `pads` unless that fan comes within clearance of other copper, so close pads
+  of a small part leave straight and converge farther out.
 
 The command refuses, with the board, revision and history unchanged:
 
@@ -591,9 +596,61 @@ the pad-to-pad path as [`pcb.measure_routes`](route-length.md) measures it on th
 minus the negative track length. `dry_run` runs every check and changes nothing.
 
 Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
-Not yet covered: a canvas tool, layer changes and vias within the pair, routing around
-obstacles, and skew tuning between the members. To lengthen the whole pair, meander both
-tracks together with [`pcb.tune_pair_length`](length-tuning.md#differential-pairs).
+Not yet covered: layer changes and vias within the pair, routing around obstacles, and skew
+tuning between the members. To lengthen the whole pair, meander both tracks together with
+[`pcb.tune_pair_length`](length-tuning.md#differential-pairs).
+
+### Interactive pair routing
+
+**Route › Pair** in the Layout ribbon's Route menu, or **6** as in KiCad, arms the pair tool on
+the active copper layer. It is the canvas client of `pcb.route_pair`: every preview is the
+command run as a `dry_run` on the view's copper worker, and finishing submits the same command
+with `expected_revision`, so the canvas and MCP add the same tracks in one undo step.
+
+1. Click a pad of either member of a saved pair. The tool finds the partner pad: the pad on the
+   other member's net, with copper on the active layer, nearest to the clicked pad. Pads of the
+   same footprint come first; otherwise the nearest such pad anywhere on the board is used. If
+   two partner pads are exactly as near, the start is refused as ambiguous; start from the other
+   member's pad instead. A pad on no saved pair, or on a pair awaiting review, is refused with a
+   status-bar message.
+2. Until the next click, the pair starts at the pointer and each track fans out from its pad
+   to it. **/** switches whether the tracks converge next to the pads or next to the pair
+   (`start_converge`). Click where the pair should start running together: the click fixes that
+   point and one pitch of the pair leading straight away from the pads, so the next leg can turn.
+3. From there the centerline follows the pointer in the single-track posture: a straight leg
+   and a 45° leg, swapped with **/**. Click to fix the vertices up to the pointer;
+   **Backspace** removes the last one, the join last of all. Free points snap to the
+   view's grid laid from the start pads' midpoint, not from the board origin, so a pair leaves pads whose
+   midpoint is off the grid in whole grid steps. A leg whose 45° or straight part would be
+   shorter than half the pair pitch runs without it; at end pads the fans take up that offset.
+4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
+   the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
+   Clicked before the join, the centerline runs from the start pads' midpoint instead.
+   **Enter** or **End** finishes at the fixed vertices without end pads; a double-click on a free
+   point past the join's stub fixes that point first and finishes there. A double-click on the
+   join or its stub, with nothing routed after it yet, finishes nothing.
+   **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
+
+The preview draws both tracks, their clearance halo, the centerline and markers on the pads.
+When the command refuses the current centerline, its reason is shown in the status bar and the
+last accepted preview stays dimmed. A clicked vertex stays pending until its check passes.
+**Backspace** cancels a pending click without removing an earlier vertex. A result for an older
+pointer position or revision is not drawn as current, and an edit from another client drops the
+draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Flip pair posture**
+(**Switch where the tracks converge** before the join) and **Cancel**.
+
+**Pair width** and **Pair gap** appear in the ribbon while the tool is armed. At each start they
+take the wider class track width and the larger class clearance of the two start pads, otherwise
+the board's preferred track width and clearance; a typed value is kept for this view until the
+board or its rules change. Once you place a vertex beyond the join, use **Backspace** to return
+to the join before changing either size. There is no pair width or gap rule yet (#302).
+
+This slice routes on the active layer only. Changing the active layer drops an unfinished pair
+route with a message; vias and layer changes within a pair are a later slice. The tool and both
+fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
+`routing_size:{view}:pair_gap` and the `canvas_menu:{view}:route_pair:…` rows.
+`inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
+`track`, `via`, `pair`, `follow_circle`, `radius` or null.
 
 ## Several nets side by side
 

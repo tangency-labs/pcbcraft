@@ -448,14 +448,15 @@ impl PcbApp {
         }
     }
 
-    /// Tracks and vias share layer and dimension controls. Unfinished differential-pair and
-    /// length-tuning tools stay disabled in the shared Route menu.
+    /// Tracks and vias share layer and dimension controls. Route › Pair arms the differential
+    /// pair tool from the group's menu; the unfinished length-tuning tool stays disabled there.
     fn board_route_tools(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
         let editing = self.views.active.board.editing_footprint();
         let planned =
             |icon, label, description| RibbonTool { icon, label, description, shortcut: "", enabled: false, active: false, menu_check: None };
         let route_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE);
+        let pair_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_ROUTE_PAIR);
         let via_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_VIA);
         let tools = [
             RibbonTool {
@@ -505,7 +506,16 @@ impl PcbApp {
                 active: self.views.active.board.tracks.radius.active && !self.views.active.board.tracks.radius.guided,
                 menu_check: None,
             },
-            planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"),
+            RibbonTool {
+                icon: ToolIcon::Pair,
+                label: "Pair",
+                description: "Route differential pairs on the active copper layer",
+                shortcut: &pair_shortcut,
+                // A finished route still being applied keeps the tool as it is, as the shortcut does.
+                enabled: enabled && self.can_route() && !editing && !self.views.active.board.tracks.committing(),
+                active: self.views.active.board.tracks.pair.tool,
+                menu_check: None,
+            },
             planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
         ];
         match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
@@ -520,6 +530,7 @@ impl PcbApp {
             }
             Some(3) => self.start_circle_route(),
             Some(4) => self.start_radius_route(),
+            Some(5) => self.start_route_pair(),
             _ => {}
         }
     }
@@ -745,6 +756,9 @@ impl PcbApp {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
         self.active_layer_field(ui, compact);
         self.board_size_controls(ui, enabled, compact);
+        if self.views.active.board.tracks.pair.tool {
+            self.pair_size_controls(ui, compact);
+        }
         if self.views.active.board.tracks.via_tool {
             let revision = self.session.revision();
             if let Some(project) = self.session.project() {
@@ -1037,6 +1051,24 @@ impl PcbApp {
             .project()
             .and_then(|project| board.target.and_then(|target| project.board_view(target)))
             .is_some_and(|view| crate::board_tracks::can_route(view, board.active_layer.as_deref(), &board.hidden_layers))
+    }
+
+    /// Arm Route › Pair (KiCad: 6) in the focused board view under the same conditions as the
+    /// route tool. Drawing, zone, measure and dimension tools are dropped first; the single-track
+    /// tool and any unfinished route are replaced. A finished route that is still being applied is
+    /// left to complete, and the tool does not change.
+    pub(super) fn start_route_pair(&mut self) {
+        if self.views.active.board.tracks.committing() {
+            return;
+        }
+        if self.views.active.workspace != Workspace::Board || self.views.active.board.editing_footprint() || !self.can_route() {
+            return;
+        }
+        self.views.active.board.drawing.cancel();
+        self.views.active.board.zones.cancel();
+        self.views.active.board.measure.cancel();
+        self.views.active.board.dimension.cancel();
+        self.views.active.board.tracks.start_pair();
     }
 
     /// Run the design rules check for the focused board view with the default rules, opening its
@@ -1381,6 +1413,7 @@ impl PcbApp {
             compare: view.board.compare.overlay(project.target),
             read_only: false,
         };
+        let fixed = view.board.tracks.pair.fixed_count();
         let pick = ui
             .push_id(view.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {
@@ -1413,6 +1446,10 @@ impl PcbApp {
                 })
             })
             .inner;
+        let pair = &mut view.board.tracks.pair;
+        if pair.fixed_count() > fixed && pair.notice.take().is_some_and(|notice| self.message.as_ref() == Some(&notice)) {
+            self.message = None;
+        }
         if let Some(net) = pick.net_probe
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
