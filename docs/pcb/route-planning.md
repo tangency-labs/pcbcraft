@@ -804,7 +804,8 @@ usually refused because the tracks would cross neighbouring pads.
 The command refuses, with the board, revision and history unchanged, when a start is on no net,
 two starts share a net, `gap_nm` is below the clearance between two neighbours, a bend is too
 short for the width of the bundle, or a track would come within clearance of another track, of
-other copper or of the board edge. The message names the nets, the segment or the obstacle. The
+other copper or of the board edge. The command also refuses when separate sections of the coupled run
+would bring neighbours closer than the requested gap. The message names the nets, the segment or the obstacle. The
 tracks then pass the same checks as `pcb.add_tracks`, and `dry_run` runs all of them without
 changing anything.
 
