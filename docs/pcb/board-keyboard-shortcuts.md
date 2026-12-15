@@ -136,7 +136,9 @@ it.
 | Clipboard chords | Shared `clipboard_shortcuts`; board items via `board_clipboard.rs`, including the armed preview's own Esc and R/Shift+R | — (board clipboard paths are covered in `tests/board_tracks.rs`; the chords themselves have no focused test) |
 | Ctrl+A | `PcbApp::shortcuts` → `select_all_board` (`board_clipboard.rs`) | `tests/board_zones.rs` exercises `select_all_board` |
 | X | `PcbApp::shortcuts` → `start_route` (`board_workspace.rs`) | `tests/board_tracks.rs` (`x_routes_between_pads_in_one_undoable_command`, `routing_requires_a_visible_copper_layer`) |
-| 6, and End or V while routing a pair | `PcbApp::shortcuts` → `start_route_pair` (`board_workspace.rs`); the tool is `board_tracks/pair.rs` | `tests/board_pair_route.rs` (`pair_preview_tracks_match_the_command_dry_run`, `escape_drops_the_pair_route_without_editing`, `v_switches_the_pair_through_via_pairs_like_the_command`) |
+| 6 | `PcbApp::shortcuts` → `start_route_pair` (`board_workspace.rs`); the tool is `board_tracks/pair.rs` | `tests/board_pair_route.rs` (`pair_preview_tracks_match_the_command_dry_run`, `escape_drops_the_pair_route_without_editing`) |
+| End | `PcbApp::shortcuts` → `finish_requested` → `pair::interact` | `tests/board_pair_route.rs` (`end_finishes_the_fixed_pair`) |
+| V while routing a pair | `pair::interact` → `via_pair` (`board_tracks/pair.rs`) | `tests/board_pair_route.rs` (`v_switches_the_pair_through_via_pairs_like_the_command`) |
 | . and , while routing a pair | `PcbApp::shortcuts` and `PairTool::step_radius` (`board_tracks/pair.rs`); the steps are `board_tracks/radius_step.rs` | `tests/board_pair_route.rs` (`the_corner_radius_steps_while_the_preview_is_live`) |
 | Ctrl+Shift+X | `PcbApp::shortcuts` → `start_via` (`board_workspace.rs`, `board_tracks.rs`) | `tests/board_tracks.rs` (`place_via_tool_drops_vias_until_escape`) |
 | Ctrl+Shift+M | `PcbApp::shortcuts` → `start_measure` (`board_workspace.rs`) | `tests/board_tracks.rs` (`measure_reports_the_distance_between_snapped_points`) |
