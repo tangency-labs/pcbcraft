@@ -685,7 +685,10 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    from it first and bends later. **O** switches to a sideways offset: the route keeps its
    direction and steps over to the pointer's line, early or late with **/**. If the pointer is
    too near for the two bends, the next vertex moves ahead as far as they need. **O** again
-   turns towards the pointer as before.
+   turns towards the pointer as before. Near the midpoint between a pair of pads the route can
+   end on, a free point snaps to it, and near the horizontal or vertical line through that
+   midpoint it snaps onto the line, which is drawn to the midpoint, so the pair runs straight
+   into its end pads. **Ctrl** turns this snapping off along with the grid.
 4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
    Clicked before the join, the centerline runs from the start pads' midpoint instead.

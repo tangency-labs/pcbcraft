@@ -1290,6 +1290,24 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
 mod tests {
     use super::*;
 
+    /// A free point snaps onto a middle of end pads near the pointer, else onto the horizontal or
+    /// vertical line through one, and stays where it is farther away.
+    #[test]
+    fn a_free_point_snaps_to_the_middle_of_end_pads() {
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1000., 800.));
+        let middle = camera.unsnapped(egui::pos2(600., 400.), rect);
+        let at = |pointer: Pos2| to_middles(pointer, &camera, rect, camera.unsnapped(pointer, rect), &[middle]);
+        assert_eq!(at(egui::pos2(603., 402.)), middle, "onto the middle");
+        let level = at(egui::pos2(300., 404.));
+        assert_eq!(level.y_nm, middle.y_nm, "onto the line through it");
+        assert_eq!(level.x_nm, camera.unsnapped(egui::pos2(300., 404.), rect).x_nm);
+        let plumb = at(egui::pos2(605., 100.));
+        assert_eq!(plumb.x_nm, middle.x_nm);
+        let away = camera.unsnapped(egui::pos2(300., 300.), rect);
+        assert_eq!(at(egui::pos2(300., 300.)), away, "too far from both lines");
+    }
+
     /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
     /// nothing follows the stub; points past it or beside it extend the route.
     #[test]
