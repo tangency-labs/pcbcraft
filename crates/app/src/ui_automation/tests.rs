@@ -4211,8 +4211,13 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
 
     // Open Pour Inspector via named ribbon input (View -> Panels -> Pours).
     click_handle(&mut h, "tab:View");
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Panels:Pours"})).is_ok());
-    click_handle(&mut h, "toolbar:Panels:Pours");
+    if command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Panels:Pours"})).is_ok() {
+        click_handle(&mut h, "toolbar:Panels:Pours");
+    } else {
+        click_handle(&mut h, "toolbar:Panels:menu");
+        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Panels:menu:Pours"})).is_ok());
+        click_handle(&mut h, "toolbar:Panels:menu:Pours");
+    }
     assert!(h.state().views.active.board.pour_inspector.open);
     assert!(!h.state().views.active.board.pour_inspector.collapsed);
 

@@ -459,7 +459,7 @@ fn stitching_vias_require_annulus_contact_and_deduplicate_across_islands() {
         .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     let bore_options = Options { priority: 10, ..base_options };
     s.apply(ADD_ZONE, &json!({"layer":top,"target":target,"points":bore_zone_pts,"options":bore_options,"expected_revision":s.revision()})).unwrap();
-    let zone_bore = view(&s).zones().last().unwrap().id;
+    let zone_bore = view(&s).zones().iter().find(|z| z.options.priority == 10).unwrap().id;
     s.apply(
         ADD_VIA,
         &json!({"at":{"x_nm":6_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000,"expected_revision":s.revision()}),
@@ -474,7 +474,7 @@ fn stitching_vias_require_annulus_contact_and_deduplicate_across_islands() {
     let annulus_options = Options { priority: 8, ..base_options };
     s.apply(ADD_ZONE, &json!({"layer":top,"target":target,"points":annulus_zone_pts,"options":annulus_options,"expected_revision":s.revision()}))
         .unwrap();
-    let zone_annulus = view(&s).zones().last().unwrap().id;
+    let zone_annulus = view(&s).zones().iter().find(|z| z.options.priority == 8).unwrap().id;
     s.apply(
         ADD_VIA,
         &json!({"at":{"x_nm":12_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000,"expected_revision":s.revision()}),
@@ -489,7 +489,7 @@ fn stitching_vias_require_annulus_contact_and_deduplicate_across_islands() {
     let dedup_options = Options { priority: 6, ..base_options };
     s.apply(ADD_ZONE, &json!({"layer":top,"target":target,"points":dedup_zone_pts,"options":dedup_options,"expected_revision":s.revision()}))
         .unwrap();
-    let zone_dedup = view(&s).zones().last().unwrap().id;
+    let zone_dedup = view(&s).zones().iter().find(|z| z.options.priority == 6).unwrap().id;
     s.apply(
         ADD_VIA,
         &json!({"at":{"x_nm":30_000_000,"y_nm":9_000_000},"target":target,"via_diameter_nm":2_600_000,"via_drill_nm":400_000,"expected_revision":s.revision()}),

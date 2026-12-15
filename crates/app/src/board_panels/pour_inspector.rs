@@ -1050,7 +1050,7 @@ pub(crate) mod tests {
         edit(&mut h, ADD_ZONE, json!({"layer":top,"target":target,"points":bore_pts,"options":Options { priority: 10, ..base_options }}));
         let zone_bore = {
             let p = h.state().session.project().unwrap();
-            p.board_view(p.board_target().unwrap()).unwrap().zones().last().unwrap().id
+            p.board_view(p.board_target().unwrap()).unwrap().zones().iter().find(|z| z.options.priority == 10).unwrap().id
         };
         edit(&mut h, ADD_VIA, json!({"at":{"x_nm":6_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000}));
 
@@ -1060,7 +1060,7 @@ pub(crate) mod tests {
         edit(&mut h, ADD_ZONE, json!({"layer":top,"target":target,"points":annulus_pts,"options":Options { priority: 8, ..base_options }}));
         let zone_annulus = {
             let p = h.state().session.project().unwrap();
-            p.board_view(p.board_target().unwrap()).unwrap().zones().last().unwrap().id
+            p.board_view(p.board_target().unwrap()).unwrap().zones().iter().find(|z| z.options.priority == 8).unwrap().id
         };
         edit(&mut h, ADD_VIA, json!({"at":{"x_nm":12_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000}));
 
@@ -1070,7 +1070,7 @@ pub(crate) mod tests {
         edit(&mut h, ADD_ZONE, json!({"layer":top,"target":target,"points":dedup_pts,"options":Options { priority: 6, ..base_options }}));
         let zone_dedup = {
             let p = h.state().session.project().unwrap();
-            p.board_view(p.board_target().unwrap()).unwrap().zones().last().unwrap().id
+            p.board_view(p.board_target().unwrap()).unwrap().zones().iter().find(|z| z.options.priority == 6).unwrap().id
         };
         edit(&mut h, ADD_VIA, json!({"at":{"x_nm":30_000_000,"y_nm":9_000_000},"target":target,"via_diameter_nm":2_600_000,"via_drill_nm":400_000}));
 
