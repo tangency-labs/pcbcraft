@@ -696,7 +696,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    there, so a pair can be routed from both sides and meet in the middle. A last vertex less than
    half the pair pitch off their line moves into line. The ends have to lie about as far apart as
    the new tracks, and on a board with teardrops none are offered.
-   **Enter**, **End** or a double-click finishes at the fixed vertices without end pads.
+   **Enter** or **End** finishes at the fixed vertices without end pads; a double-click on a free
+   point fixes that point first and finishes there.
    **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
 5. To change layers, press **V** (or **PgUp**/**PgDn** for the front or back copper, as for a
    single track), as in KiCad's pair router: the pointer's centerline point becomes a fixed
