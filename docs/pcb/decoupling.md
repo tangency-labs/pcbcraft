@@ -69,4 +69,6 @@ There are no controls for ties in the editor yet.
 Ties are project data. `project.json` holds them in `decoupling`, one tie per line, and then has
 format [`pcbcraft-project/80`](../formats/native-project-storage.md#native-write-policy). Removing
 the last tie and the default restores the format the rest of the project needs. The first tie in a
-project opened from older storage also adopts current project storage, in the same undo step.
+project opened from older storage also adopts current project storage, in the same undo step. On
+opening, a tie must name an existing capacitor. Its part may be deleted, but a deleted part's number
+must not be above the project's numeric ID watermark, so a new part can never take over the tie.

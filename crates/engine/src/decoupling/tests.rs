@@ -173,6 +173,7 @@ fn ties_are_stored_one_per_line() {
     assert!(edited(&|entry| entry["decoupling"]["max_distance_nm"] = json!(0)).contains("distance"));
     assert!(edited(&|entry| entry["decoupling"]["ties"][0]["capacitor"] = json!(0)).contains("must name its capacitor"));
     assert!(edited(&|entry| entry["decoupling"]["ties"][1]["capacitor"] = json!(1_000_000)).contains("no existing capacitor"));
+    assert!(edited(&|entry| entry["decoupling"]["ties"][1]["part"] = json!(1_000_000)).contains("above the numeric ID watermark"));
     apply(&mut session, EDIT, json!({"remove":[ids[0],ids[2]],"default_max_distance_nm":null})).unwrap();
     let header = |text: &str| text.lines().nth(1).map(str::to_owned);
     assert_eq!(header(&entry(&save(&session))), header(&plain));

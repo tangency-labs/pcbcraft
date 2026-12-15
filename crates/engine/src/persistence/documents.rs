@@ -2828,9 +2828,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.page_reference_settings = page_references;
     // A tie goes with its capacitor, so one without it is damaged. Its part may be gone: the
-    // design check reports that.
+    // design check reports that. A gone part was allocated once, so its number is at or below the
+    // watermark; a higher one could be given to a new part, which would then take over the tie.
     if let Some(tie) = decoupling.ties.iter().find(|tie| !project_data.components.contains_key(&tie.capacitor)) {
         return Err(format!("{ENTRY_POINT}: the decoupling tie of component-{} names no existing capacitor.", tie.capacitor));
+    }
+    let high_water = project_data.allocation_high_water();
+    if let Some(tie) = decoupling.ties.iter().find(|tie| tie.part > high_water && !project_data.components.contains_key(&tie.part)) {
+        return Err(format!(
+            "{ENTRY_POINT}: the decoupling tie of component-{} names component-{}, above the numeric ID watermark.",
+            tie.capacitor, tie.part
+        ));
     }
     project_data.decoupling = Arc::new(decoupling);
     project_data.layout = storage_layout;
