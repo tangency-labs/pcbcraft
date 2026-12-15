@@ -277,7 +277,7 @@ splitting the list into several live requests makes each one its own undo step.
 
 `pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
-copper on the same island removes the redundant old segments (and redundant
+copper on the same island removes the redundant old segments, straight and circular (and redundant
 internal vias, plus any authored teardrops attached to removed copper) in the
 same undo step while keeping pad connectivity and copper outside the cycle
 unchanged. A ring that already had two old paths before the route keeps both and
@@ -298,7 +298,7 @@ island keeps all its old copper and still lists the reasons above. Overly dense 
 the loop-removal contact or expansion bound are refused with `cap_exceeded`
 without mutating the board.
 When `remove_loops` or `dry_run` is true, the response is `revision` plus
-`loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`,
+`loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`, `removed_arcs`,
 `removed_vias`, `removed_teardrops`, `kept_narrower`, `kept_locked`, `changed`,
 `dry_run`), plus `track_ids`, `via_ids` and `replacement_track_ids` when
 published. Previewing loop removals requires both `dry_run: true` and
