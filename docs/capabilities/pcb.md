@@ -107,7 +107,7 @@
   segments with tangent arcs in one undo step; differential pairs bend concentrically with a
   constant gap and the report gives each bend's skew. See [Round track corners](../pcb/round-corners.md).
 - Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops` and
-  optional `dry_run` keeps and reports wider old paths, paths with locked copper, paths that
+  optional `dry_run` removes the old path, arcs included, and keeps and reports wider old paths, paths with locked copper, paths that
   touch a copper pour that may carry the same net, and paths with internal vias that have an explicit net assignment or a test-point mark. The flags
   cannot be used with `replacements` or `via_moves`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
@@ -157,6 +157,11 @@
   step. Pads off the pair's nets, a gap below the nets' clearance, too-tight bends and copper
   within clearance are refused. No canvas tool, vias or automatic path search yet. See
   [Differential pairs](../pcb/route-planning.md#differential-pairs).
+- `pcb.route_bundle` routes 2 to 32 nets side by side along a 45° centerline at a constant gap,
+  from pads, vias or track ends and optionally out to matching ends, in one undo step. Orders
+  that would cross, too-tight bends and copper within clearance are refused. No canvas tool or
+  layer changes yet. See
+  [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
   layer and via pairs that hop to another layer and back, each with object IDs and a location.
@@ -381,8 +386,10 @@ planner and validated track edit available to MCP. Ordinary straight-track and v
 selection and editing, including Drag Track, remain enabled beside arcs, and the canvas
 [selects and edits existing arcs](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout):
 click and box selection, move, rotate, delete, clipboard, snapping and
-width/layer in Properties. Footprint transforms, copper locks and track merging
-still refuse boards containing arcs.
+width/layer in Properties. Other board edits work beside arcs too, including
+footprint moves, zones, graphics, rules, board setup and Update PCB. A footprint cannot move
+while an arc ends on one of its pads. Track merging, unrouting, differential pair
+routing, the voltage-drop context and teardrops still refuse boards containing arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or
