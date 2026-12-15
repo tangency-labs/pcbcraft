@@ -263,10 +263,8 @@ pub(super) fn build_scene(
             layers: request.visible_layers,
             visibility: request.visibility,
             fill,
-            components: (!resolved.is_empty()).then_some(components::ComponentPass {
-                instances: resolved.as_slice(),
-                max_triangles: models.max_scene_triangles,
-            }),
+            components: (!resolved.is_empty())
+                .then_some(components::ComponentPass { instances: resolved.as_slice(), max_triangles: models.max_scene_triangles }),
             artwork_only: false,
         },
         |material, layer, points, normals| {
