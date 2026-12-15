@@ -399,14 +399,12 @@ impl Session {
     /// Apply [`EDIT`]: removals first, then the new ties, then the default limit. The whole request
     /// is refused, naming the row, when a component is unknown, a pin does not exist on the part,
     /// a capacitor is listed twice or a removed one has no tie. An unchanged result and a dry run add
-    /// no history.
+    /// no history. A change to a project opened from older storage adopts current storage in the
+    /// same undo step, as placing a current symbol does.
     pub(crate) fn edit_decoupling(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.check_revision(params)?;
         let invalid = |message: String| CommandError::InvalidParams(message);
         let before = self.open_project()?;
-        if !before.supports_pin_function_storage() {
-            return Err(invalid("decoupling ties require current project storage".into()));
-        }
         let component = |key: &str, id: &str| {
             let ordinal = parse_id(id, "component-").ok_or_else(|| invalid(format!("{key}: {id} is not a component ID")))?;
             before.components.get(&ordinal).ok_or_else(|| CommandError::NotFound(format!("{key}: unknown component {id}")))
@@ -447,6 +445,14 @@ impl Session {
         let dry_run = params.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
         let mut project = before.clone();
         project.decoupling = Arc::new(next);
+        if changed && !project.supports_pin_function_storage() {
+            if project.layout.is_none() || project.numeric_id_high_water.is_none() {
+                project = project.with_board_folders(project.layout_root().unwrap_or(".")).map_err(invalid)?;
+            }
+            if !project.has_sheet_occurrences() {
+                project = project.with_sheet_occurrences().map_err(invalid)?;
+            }
+        }
         let project = Arc::new(project);
         let rows = project.decoupling_rows();
         let limit = project.decoupling.max_distance_nm;
