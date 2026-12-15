@@ -785,7 +785,7 @@ fn format_mdeg(mdeg: i64) -> String {
 }
 
 /// Parse a non-negative degree value in `[0, 360)` with up to three decimal places into whole millidegrees.
-fn parse_mdeg(text: &str) -> Result<i64, &'static str> {
+pub(crate) fn parse_mdeg(text: &str) -> Result<i64, &'static str> {
     const RANGE_ERR: &str = "must be at least 0° and less than 360°.";
     let text = text.trim();
     let text = text.strip_suffix('°').unwrap_or(text).trim();

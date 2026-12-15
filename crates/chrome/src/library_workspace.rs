@@ -403,15 +403,30 @@ pub fn sortable_table(
     empty: &str,
     height: f32,
 ) -> Option<usize> {
+    let columns: Vec<_> = headers.iter().map(|header| (*header, 1.)).collect();
+    weighted_sortable_table(ui, id, &columns, sort, rows, empty, height)
+}
+
+/// [`sortable_table`] with a share of the width beside each heading, for a table with one column
+/// of longer text.
+pub fn weighted_sortable_table(
+    ui: &mut Ui,
+    id: &str,
+    headers: &[(&str, f32)],
+    sort: &mut ColumnSort,
+    rows: &[TableEntry],
+    empty: &str,
+    height: f32,
+) -> Option<usize> {
     // Each column keeps room for its heading and sort chevron, so a wide table fits by eliding
     // cells instead of pushing its last columns past the frame.
     let t = solidcraft_theme::Tokens::get();
     let font = kit::type_face::semibold(t.font_small);
     let columns: Vec<_> = headers
         .iter()
-        .map(|label| {
+        .map(|(label, weight)| {
             let heading = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), t.form_dim).size().x.ceil();
-            kit::Column::new(label, 1.0).flex().min_content_width(heading + t.space_4 + t.space_14)
+            kit::Column::new(label, *weight).flex().min_content_width(heading + t.space_4 + t.space_14)
         })
         .collect();
     let mut clicked = None;
@@ -422,7 +437,7 @@ pub fn sortable_table(
                     Some((sorted, order)) if sorted == column => order,
                     _ => kit::Sort::Listed,
                 };
-                if kit::sort_header(ui, headers[column], &mut order).clicked() {
+                if kit::sort_header(ui, headers[column].0, &mut order).clicked() {
                     *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
                 }
                 true

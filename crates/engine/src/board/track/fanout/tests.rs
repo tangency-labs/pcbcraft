@@ -116,6 +116,32 @@ fn a_decoupling_cap_gets_a_stub_and_via_on_its_plane() {
     }
 }
 
+/// A circular track elsewhere on the board changes nothing about a fan-out: the stub and via
+/// land where they do without it, and the arc stays.
+#[test]
+fn a_pad_fans_out_beside_a_circular_track() {
+    let (mut straight, footprints) = decoupling_board();
+    let mut curved = Session::default();
+    curved.open_snapshot(straight.snapshot().unwrap());
+    let arc = json!({"id":Uuid::from_u128(0xa11c),"layer":copper(&curved)[0],"width_nm":250_000,"direction":"clockwise",
+        "center":{"x_nm":-5_000_000,"y_nm":5_000_000},"start":{"x_nm":-4_000_000,"y_nm":5_000_000},"end":{"x_nm":-5_000_000,"y_nm":6_000_000}});
+    let b = board(&curved);
+    run(&mut curved, crate::board::arc::SET_ARCS, json!({"board":b,"arcs":[arc]}));
+    let arcs = view(&curved).arc_tracks().to_vec();
+    for s in [&mut straight, &mut curved] {
+        let b = board(s);
+        let reply = run(s, FANOUT_PADS, json!({"board":b,"pads":[{"footprint":footprints[0],"pad":"2"}]}));
+        assert_eq!((&reply["fanout"]["applied"], &reply["fanout"]["refused"]), (&json!(true), &json!([])));
+    }
+    let copper_of = |s: &Session| {
+        let (tracks, vias) = (view(s).tracks(), view(s).vias());
+        assert_eq!((tracks.len(), vias.len()), (1, 1));
+        (tracks[0].start, tracks[0].end, tracks[0].layer, vias[0].at)
+    };
+    assert_eq!(copper_of(&curved), copper_of(&straight));
+    assert_eq!(view(&curved).arc_tracks(), arcs);
+}
+
 /// A 3V3 via just right of the second capacitor's GND pad blocks it: that pad is refused with
 /// the rule and the blocking via, and the first capacitor's GND pad still gets its via. With
 /// all_or_nothing the same request changes nothing.

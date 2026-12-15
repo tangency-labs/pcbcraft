@@ -120,6 +120,17 @@ impl PcbApp {
         let handle = edit.handle();
         let mut apply = false;
         let mut cancel = false;
+        let mut edit_library = false;
+        let placed = crate::library_editors::placed::Placed::Footprint(edit.footprint.clone());
+        let library_refusal = if !current {
+            Some("The board changed. Reopen Properties first.".to_owned())
+        } else if edit.edit().is_some() {
+            Some("Apply or cancel the pending change first.".to_owned())
+        } else if matches!(edit.fields, Fields::Footprint { .. }) {
+            self.library_access().footprint(board, &edit.footprint).err()
+        } else {
+            None
+        };
         let closing = shell::form_dialog_width(
             ctx,
             "board_object_properties",
@@ -140,6 +151,8 @@ impl PcbApp {
                             ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
                             footprint_preview(ui, footprint.clone(), edit.source, board.setup(), *pose);
                         }
+                        let kind = pcbcraft_engine::authoring::Kind::Footprint;
+                        edit_library = crate::library_editors::placed::properties_button(ui, kind, &handle, library_refusal.as_deref());
                     }
                     Fields::Pad { original, default, pad, overridden } => {
                         ui.label(format!("Pad {} · {}", pad.number, if *overridden { "Board override" } else { "Footprint default" }));
@@ -189,6 +202,16 @@ impl PcbApp {
         );
         if closing || cancel {
             return;
+        }
+        if edit_library {
+            // A field left by this very click commits after the button was drawn as enabled.
+            edit.error = match edit.edit() {
+                Some(_) => Some("Apply or cancel the pending change first.".into()),
+                None => self.request_placed_library_item(ctx, edit.source.view(), placed).err(),
+            };
+            if edit.error.is_none() {
+                return;
+            }
         }
         if apply && let Some((command, params)) = edit.edit() {
             self.run(command, &params);

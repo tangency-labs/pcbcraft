@@ -176,9 +176,10 @@ impl BoardView<'_> {
     /// Resolve an exact selected pad/track/via address to current class-assignment authority.
     /// Unknown objects fail, unknown membership returns None, and conflicting physical islands
     /// or pending splits refuse assignment. No class/net name or arbitrary first member is used.
+    /// Circular arcs join copper by their exact sweep. An invalid arc and stored teardrops are refused.
     pub fn net_class_target_for_copper(self, object: &str) -> Result<Option<crate::nets::ClassTarget>, CommandError> {
-        self.require_linear_copper().map_err(CommandError::Unavailable)?;
-        let geometry = BoardGeometry::new(self);
+        self.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        let geometry = BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?;
         let index = geometry
             .items
             .iter()

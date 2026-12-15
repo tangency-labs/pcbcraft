@@ -355,7 +355,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
             draft,
             view.target,
             spec.to,
-            state.diagonal_first,
+            state.bend(),
             (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
             clicked.then_some(planning::Action::CircleEntry),
         );

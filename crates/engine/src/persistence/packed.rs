@@ -364,6 +364,9 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     }
     let manifest = documents.remove(MANIFEST);
     let mut dropped = false;
+    // Listed model assets whose bytes differ from the manifest: dropped, and reported as
+    // `hash_mismatch` rather than missing.
+    let mut mismatched = BTreeSet::new();
     if let Some(bytes) = &manifest {
         // A manifest under one top-level folder reaches this point without the early check.
         let header: serde_json::Value = serde_json::from_slice(bytes).map_err(manifest_not_json)?;
@@ -392,7 +395,9 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
             match matches {
                 Some(true) => {}
                 _ if recoverable && is_model_entry(&part.path) => {
-                    documents.remove(&part.path);
+                    if documents.remove(&part.path).is_some() && is_model_asset_path(&part.path) {
+                        mismatched.insert(part.path);
+                    }
                     dropped = true;
                 }
                 None => return Err(format!("{}: missing manifest part", part.path)),
@@ -407,7 +412,10 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     let original_documents = documents.clone();
     let documents = if legacy { super::convert_legacy_documents(documents)? } else { super::migrate_power_markers(documents)? };
     let migrated = documents != original_documents;
-    let project = decode_documents(&documents)?;
+    let mut project = decode_documents(&documents)?;
+    if !mismatched.is_empty() {
+        Arc::make_mut(&mut project).reject_model_assets(mismatched);
+    }
     // A model asset that no embedded record adopted is never written back, so rewrite the archive.
     dropped |= documents.keys().any(|path| is_model_asset_path(path) && project.asset_payload(path).is_none());
     Ok(PackedProject { project, documents, needs_manifest: migrated || legacy || manifest.is_none() || dropped, deflated })

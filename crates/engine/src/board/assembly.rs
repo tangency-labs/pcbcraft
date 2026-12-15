@@ -282,7 +282,7 @@ impl<'a> Tables<'a> {
         headers.extend(alternates.iter().map(|header| header.to_lowercase()));
         for header in custom.values_mut() {
             while !headers.insert(cell(header).to_lowercase()) {
-                header.push_str(" (custom field)");
+                header.push_str(CUSTOM_FIELD_MARK);
             }
         }
         let placed: BTreeMap<_, _> =
@@ -376,6 +376,28 @@ impl<'a> Tables<'a> {
             .chain(SUBSTITUTION_COLUMNS.into_iter().filter(|_| self.substituted))
     }
 
+    /// The custom field columns' lower-case names, whatever marks their headers carry.
+    pub(crate) fn custom_names(&self) -> impl Iterator<Item = &str> {
+        self.custom.keys().map(String::as_str)
+    }
+
+    /// What each column of the per-part BOM holds, in order: for a custom field its name without
+    /// the marks its header may carry.
+    fn contents(&self) -> Vec<Contents> {
+        let generated = 4 + self.alternates.len() + NAMED.len() + usize::from(self.tolerance) + usize::from(self.required);
+        let custom = self.custom.iter().map(|(key, header)| {
+            let mut name = header.as_str();
+            while name.to_lowercase() != *key {
+                let Some(unmarked) = name.strip_suffix(CUSTOM_FIELD_MARK) else { break };
+                name = unmarked;
+            }
+            Contents::Custom(name.to_owned())
+        });
+        let notes = SUBSTITUTION_COLUMNS.iter().filter(|_| self.substituted).map(|_| Contents::Note);
+        // Reference first, and DNP, Component ID and Quantity last.
+        (0..=generated).map(|_| Contents::Generated).chain(custom).chain(notes).chain([const { Contents::Generated }; 3]).collect()
+    }
+
     fn bom(&self, parts: &[Part]) -> Grid {
         let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]).map(str::to_owned).collect();
         let rows = parts
@@ -388,11 +410,16 @@ impl<'a> Tables<'a> {
         Grid { header, rows }
     }
 
-    /// Populated parts with equal cells share a row; references keep their natural order.
+    /// Populated parts with equal cells share a row; references keep their natural order. A
+    /// reference with a comma has a row of its own, so that the references of a row can be told apart.
     fn grouped(&self, parts: &[Part]) -> Grid {
         let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
         let mut index = BTreeMap::<&[String], usize>::new();
         for Part { part, cells } in parts.iter().filter(|part| self.fitted(part.part)) {
+            if part.reference().contains(',') {
+                groups.push((cells, vec![part.reference()]));
+                continue;
+            }
             match index.entry(cells.as_slice()) {
                 Entry::Occupied(entry) => groups[*entry.get()].1.push(part.reference()),
                 Entry::Vacant(entry) => {
@@ -451,6 +478,20 @@ fn required_tolerance(part: &PartInstance) -> Option<String> {
     part.part.as_ref()?.required_tolerance()
 }
 
+/// What one column of a BOM holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Contents {
+    /// A column PCBCraft names.
+    Generated,
+    /// A note about substituted parts, which does not describe the part itself.
+    Note,
+    /// The custom field of this name.
+    Custom(String),
+}
+
+/// Added to a custom field's header that a fixed column already uses.
+const CUSTOM_FIELD_MARK: &str = " (custom field)";
+
 /// Whether a field ID is a custom field rather than one with a fixed column.
 fn is_custom(id: &str) -> bool {
     !ORDERING.contains(&id) && !NAMED.iter().any(|(named, _)| *named == id)
@@ -467,15 +508,18 @@ fn csv(lines: impl Iterator<Item = String>) -> String {
 /// RFC 4180: quote a cell that holds a comma, a double quote or a line break, doubling quotes.
 /// A cell a spreadsheet would read as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a
 /// carriage return, CWE-1236) gets a leading single quote first. A plain decimal number, such
-/// as a negative coordinate, is not a formula and keeps its sign.
+/// as a negative coordinate, is not a formula and keeps its sign. Authored text that already looks
+/// guarded gets one more quote, so that taking one off always gives the authored text.
 fn cell(text: &str) -> Cow<'_, str> {
     let text = guard(text);
     if text.contains([',', '"', '\r', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")).into() } else { text }
 }
 
-/// Give a cell a spreadsheet would read as a formula a leading single quote (see [`cell`]).
+/// Give a cell a spreadsheet would read as a formula, or that already looks guarded, a leading
+/// single quote (see [`cell`]).
 pub(crate) fn guard(text: &str) -> Cow<'_, str> {
-    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text) { format!("'{text}").into() } else { text.into() }
+    let formula = text.trim_start_matches('\'');
+    if formula.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(formula) { format!("'{text}").into() } else { text.into() }
 }
 
 /// An optionally signed decimal number: digits with at most one interior decimal point.

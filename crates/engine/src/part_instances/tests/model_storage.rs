@@ -15,6 +15,8 @@ use std::{
     },
 };
 
+mod model_states;
+
 const SET: &str = "project.set_model_storage";
 const BODY: &[u8] = b"ISO-10303-21;\n/* body */\nEND-ISO-10303-21;\n";
 const TALL: &[u8] = b"ISO-10303-21;\n/* tall */\nEND-ISO-10303-21;\n";

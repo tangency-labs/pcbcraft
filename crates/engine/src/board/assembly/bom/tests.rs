@@ -17,18 +17,20 @@ use serde_json::{Value, json};
 use std::io::Read as _;
 use uuid::Uuid;
 
-const LITE: Uuid = Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0001);
+pub(super) const LITE: Uuid = Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0001);
 const LCSC: &str = "8d1e3a2c-0000-4000-8000-0000000000c5";
 
 /// A schematic-only project ("Sensor") with three resistors and no board: R1 and R2 are 10k on
 /// 0402 from Yageo with an LCSC number, R3 is 4k7 with no package.
-struct Schematic {
-    s: Session,
+pub(super) struct Schematic {
+    pub(super) s: Session,
     /// Component IDs of R1, R2, R3.
-    parts: [String; 3],
+    pub(super) parts: [String; 3],
 }
 
-fn schematic() -> Schematic {
+/// Build the project [`Schematic`] describes through commands, with its components' IDs in
+/// placement order.
+pub(super) fn schematic() -> Schematic {
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"Sensor"})).unwrap();
     assert!(s.project().unwrap().board_target().is_none());

@@ -145,6 +145,7 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
         BOM, CREATE_VARIANT, INSPECT_VARIANTS, SET_SYMBOL_FIELDS, SET_VARIANT_OVERRIDES, SET_VARIANT_SUBSTITUTION, library::sources,
         part_instances::PLACE_PART, persistence::encode_documents,
     };
+    use sha2::{Digest, Sha256};
     let dir = tempfile::tempdir().unwrap();
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
@@ -152,7 +153,21 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
     let mut alt_part: Value = serde_json::from_str(base_part).unwrap();
     alt_part["id"] = json!("resistor-alt");
     alt_part["name"] = json!("Resistor resistor-alt");
+    // The unselected package is the only reference to this packaged artwork.
+    let artwork = b"alternate package artwork".to_vec();
+    let hash = format!("{:x}", Sha256::digest(&artwork));
+    let path = format!("assets/{hash}");
+    let mut seed = encode_documents(session.snapshot().unwrap()).unwrap();
+    seed.insert(path.clone(), artwork.clone());
+    session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&seed).unwrap());
+    let mut extra: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+    extra["id"] = json!("resistor-extra");
+    extra["format"] = json!("pcbcraft-footprint/14");
+    extra["assets"] = json!([{"id":"drawing","sha256":hash,"media_type":"image/png","storage":"packaged","path":path}]);
+    alt_part["packages"]["extra"] = alt_part["packages"]["0603"].clone();
+    alt_part["packages"]["extra"]["footprint"]["id"] = json!("resistor-extra");
     let documents: BTreeMap<String, String> = [
+        ("footprints/resistor-extra.json", extra.to_string()),
         ("library.json", include_str!("../../../../examples/native-parts/library.json").to_owned()),
         ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json").to_owned()),
         ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").to_owned()),
@@ -189,7 +204,8 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
     let fields = json!({"value":"1 kOhm","description":"Lite build"});
     let overrides = json!({"variant":variant,"overrides":{component.clone():fields},"expected_revision":session.revision()});
     session.apply(SET_VARIANT_OVERRIDES, &overrides).unwrap();
-    let substitute = json!({"library":"parts-demo","definition":"resistor-alt","definition_revision":1,"definition_digest":alt_digest});
+    let substitute =
+        json!({"library":"parts-demo","definition":"resistor-alt","definition_revision":1,"definition_digest":alt_digest,"package":"0603"});
     let params = json!({"variant":variant,"component":component,"substitute":substitute,"expected_revision":session.revision()});
     session.apply(SET_VARIANT_SUBSTITUTION, &params).unwrap();
     assert!(encode_documents(session.snapshot().unwrap()).is_ok(), "Save keeps the override and substitution");
@@ -211,6 +227,11 @@ fn base_edits_are_recovered_while_a_variant_holds_an_override() {
     assert_eq!(recovered.stop, None);
     assert_eq!(recovered.documents, encode_documents(session.snapshot().unwrap()).unwrap());
     assert!(recovered.documents.contains_key("library/parts/parts-demo/resistor-alt.r1.json"));
+    assert!(recovered.documents.contains_key("library/footprints/parts-demo/resistor-extra.r1.json"));
+    assert_eq!(recovered.documents[&path], artwork);
+    let folder = dir.path().join("offline");
+    crate::save(&folder, None, &recovered.documents, &mut |_| Ok(())).unwrap();
+    assert_eq!(encode_documents(crate::open(&folder).unwrap()).unwrap(), recovered.documents);
     assert_eq!(recovered.project.components().next().unwrap().reference(), "R8");
     let variants = recovered.project.assembly_variants();
     assert_eq!((variants.len(), variants[0].name.as_str()), (1, "Lite"));

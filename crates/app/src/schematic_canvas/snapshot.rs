@@ -39,10 +39,11 @@ pub fn render_sheet(project: &Project, region: Option<[Point; 2]>, size: [u32; 2
     }
     let mut camera = Camera::default();
     let mut shown = [Point { x_nm: 0, y_nm: 0 }; 2];
-    let image = crate::offscreen::render(size, dark, |painter, rect| {
+    let image = crate::offscreen::render(size, dark, |ui| {
+        let rect = ui.max_rect();
         camera.frame_sheet(project, region, rect, MAX_FIT_ZOOM);
         shown = [rect.min, rect.max].map(|corner| camera.unsnapped(corner, rect));
-        paint(painter, project, &camera, rect);
+        paint(ui.painter(), project, &camera, rect);
     })?;
     Ok(SheetSnapshot { image, region: shown, component_text: camera.unit_step() >= theme::SCHEMATIC_MIN_GRID_SPACING })
 }

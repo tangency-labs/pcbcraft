@@ -1,4 +1,4 @@
-# Drafts skip builds; ordinary PR pushes run repository checks and a quick compile.
+# Drafts skip builds; ordinary PR pushes run repository checks and workspace Clippy.
 # approved-for-ci runs affected native checks; broad checks qualify main and release builds.
 # Release qualification uses Blacksmith, except the Windows desktop presentation smoke test.
 name: CI
@@ -99,13 +99,13 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - uses: ./.github/actions/rust-build-cache
         with:
           target: native
           publish: 'false'
       - run: cargo fmt --all --check
-      - run: cargo check --locked --profile ci --workspace
+      - run: cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
 
   linux-tests:
     needs: changes

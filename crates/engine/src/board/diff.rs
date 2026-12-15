@@ -1,13 +1,16 @@
-//! Read-only comparison of UUID-addressed objects in two revisions of one physical board.
+//! Read-only comparison of the objects stored on two revisions of one physical board.
 
 use super::{
+    Board, Footprint,
+    arc::ArcTrack,
     drawing::Drawing,
+    teardrop,
     track::{Track, Via},
     view::{BoardTarget, BoardView},
     zones::Zone,
 };
 use crate::Project;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::{cmp::Ordering, collections::BTreeMap, fmt};
 use uuid::Uuid;
@@ -15,7 +18,7 @@ use uuid::Uuid;
 /// Maximum number of detailed changes returned by one comparison. Totals are always complete.
 pub const MAX_REPORTED_CHANGES: usize = 256;
 
-/// Supported authored object kinds. Variant order breaks UUID ties between different kinds.
+/// Compared object kinds. Variant order breaks ID ties between different kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectKind {
@@ -23,6 +26,35 @@ pub enum ObjectKind {
     Via,
     Drawing,
     Zone,
+    Arc,
+    Teardrop,
+    Placement,
+}
+
+/// How a compared object is identified in both revisions. Placements follow every UUID in the
+/// report's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ObjectId {
+    Uuid(Uuid),
+    /// A placement's project counter, written as `footprint-N` like every other command does.
+    Placement(u64),
+}
+
+impl fmt::Display for ObjectId {
+    /// Write the address that commands accept for the object.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Uuid(id) => id.fmt(f),
+            Self::Placement(id) => write!(f, "footprint-{id}"),
+        }
+    }
+}
+
+impl Serialize for ObjectId {
+    /// Serialize the same text as [`fmt::Display`].
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 /// Counts for the entire comparison, including changes that did not fit in the report.
@@ -52,22 +84,64 @@ pub enum Change {
     Changed { properties: BTreeMap<String, PropertyChange> },
 }
 
-/// One change identified by the authored UUID and its object kind.
+/// One change identified by the object's ID and kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ObjectChange {
-    pub id: Uuid,
+    pub id: ObjectId,
     pub kind: ObjectKind,
+    /// A placement's designator: the new one, or the old one if the placement was removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     #[serde(flatten)]
     pub change: Change,
 }
 
-/// A deterministic prefix of the object changes, ordered by UUID bytes and then kind.
+/// Stored board data that has no row of its own in the report. It is compared as a whole, so a
+/// difference is named without details instead of being passed over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardData {
+    /// Layers, stackup and board materials.
+    Setup,
+    Rules,
+    MatchingGroups,
+    PourKeepouts,
+    ViaProtection,
+    SilkscreenStyle,
+    PlacementOrigin,
+    /// Placement dimensions, and how they follow a turn.
+    PlacementDimensions,
+    /// Plane defaults and reference profiles.
+    ReferenceIntent,
+    AssemblyProfiles,
+    /// Nets that exist only on the board.
+    BoardNets,
+    /// The schematic connections the board last accepted.
+    AcceptedConnections,
+    PackageChoices,
+    /// The same library footprint revision with different contents.
+    FootprintDefinitions,
+    /// The layers that drawings use on a board without a layer setup.
+    DrawingLayers,
+    BoardName,
+}
+
+/// A deterministic prefix of the object changes, ordered by ID and then kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BoardDiff {
     pub board: BoardTarget,
     pub counts: ChangeCounts,
     pub truncated: bool,
     pub changes: Vec<ObjectChange>,
+    /// Other stored data that differs, without details. Empty when all of it matches.
+    pub also_changed: Vec<BoardData>,
+}
+
+impl BoardDiff {
+    /// Whether the revisions hold the same board: no object change and no other difference.
+    pub fn is_empty(&self) -> bool {
+        self.counts == ChangeCounts::default() && self.also_changed.is_empty()
+    }
 }
 
 /// A comparison can fail before giving the caller any report.
@@ -77,10 +151,6 @@ pub enum BoardDiffError {
     MissingBeforeBoard,
     MissingAfterBoard,
     PropertyEncoding,
-    /// Either revision stores circular copper arcs, which this comparison does not cover.
-    UnsupportedArcs,
-    /// Either revision stores via teardrop records, which this comparison does not cover.
-    UnsupportedTeardrops,
 }
 
 impl fmt::Display for BoardDiffError {
@@ -91,8 +161,6 @@ impl fmt::Display for BoardDiffError {
             Self::MissingBeforeBoard => f.write_str("the requested board is absent from the before revision"),
             Self::MissingAfterBoard => f.write_str("the requested board is absent from the after revision"),
             Self::PropertyEncoding => f.write_str("could not encode authored board object properties"),
-            Self::UnsupportedArcs => f.write_str(super::arc::UNSUPPORTED),
-            Self::UnsupportedTeardrops => f.write_str(super::teardrop::UNSUPPORTED),
         }
     }
 }
@@ -100,18 +168,30 @@ impl fmt::Display for BoardDiffError {
 impl std::error::Error for BoardDiffError {}
 
 /// Compare immutable revisions of the same explicitly addressed board. The limit caps detailed
-/// rows, not counts; zero requests counts only. Neither revision is changed. Only authored
-/// tracks, vias, drawings and zone outlines are included. The retained legacy rectangle uses its
-/// drawing identity; there is no geometry or net matching.
-/// Refuses limits above [`MAX_REPORTED_CHANGES`], a target missing from either revision, and
-/// boards with circular arc tracks or via teardrops, rather than reporting such an edit as no change.
+/// rows, not counts; zero requests counts only. Neither revision is changed. Tracks, arcs, vias,
+/// teardrops, drawings, zone outlines and placements are matched by ID; the retained legacy
+/// rectangle uses its drawing identity. There is no geometry or net matching. Other stored board
+/// data that differs is named in [`BoardDiff::also_changed`].
+/// Refuses limits above [`MAX_REPORTED_CHANGES`] and a target missing from either revision.
 pub fn compare(before: &Project, after: &Project, board: BoardTarget, limit: usize) -> Result<BoardDiff, BoardDiffError> {
     if limit > MAX_REPORTED_CHANGES {
         return Err(BoardDiffError::LimitExceeded);
     }
+    report(before, after, board, limit)
+}
+
+/// [`compare`] with a row for every change, for a view that lists them all. The result grows with
+/// the number of changes, so call it off the interface thread.
+/// Refuses a target missing from either revision.
+pub fn compare_all(before: &Project, after: &Project, board: BoardTarget) -> Result<BoardDiff, BoardDiffError> {
+    report(before, after, board, usize::MAX)
+}
+
+/// Build the report with at most `limit` detailed rows.
+fn report(before: &Project, after: &Project, board: BoardTarget, limit: usize) -> Result<BoardDiff, BoardDiffError> {
     let before = before.board_view(board).ok_or(BoardDiffError::MissingBeforeBoard)?;
     let after = after.board_view(board).ok_or(BoardDiffError::MissingAfterBoard)?;
-    require_linear(before, after)?;
+    let also_changed = other_data(&before.project().board, &after.project().board, before.name() != after.name());
     let legacy_before = before.legacy_outline_drawing();
     let legacy_after = after.legacy_outline_drawing();
     let mut before = objects(before, &legacy_before).peekable();
@@ -149,23 +229,81 @@ pub fn compare(before: &Project, after: &Project, board: BoardTarget, limit: usi
         };
         if let Some(change) = change {
             let (id, kind) = object.key();
-            changes.push(ObjectChange { id, kind, change });
+            changes.push(ObjectChange { id, kind, reference: object.reference(), change });
         }
     }
     let truncated = counts.added + counts.removed + counts.changed > changes.len();
-    Ok(BoardDiff { board, counts, truncated, changes })
+    Ok(BoardDiff { board, counts, truncated, changes, also_changed })
 }
 
-/// Refuse a pair in which either revision stores arcs or teardrops, so no such edit is omitted.
-/// Each record kind keeps its own error rather than reporting a teardrop as an arc.
-pub(crate) fn require_linear(before: BoardView, after: BoardView) -> Result<(), BoardDiffError> {
-    if !before.arc_tracks().is_empty() || !after.arc_tracks().is_empty() {
-        return Err(BoardDiffError::UnsupportedArcs);
-    }
-    if !before.teardrops().is_empty() || !after.teardrops().is_empty() {
-        return Err(BoardDiffError::UnsupportedTeardrops);
-    }
-    Ok(())
+/// Name the stored data without rows that differs, in [`BoardData`] order. Destructures `Board`
+/// so that a new field cannot be left out of the comparison by accident. `renamed` says whether the
+/// names the two boards show differ.
+fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
+    let Board {
+        relations,
+        dimension_follow,
+        reference_intent,
+        local_nets,
+        pour_keepouts,
+        // The caller compares the name each board shows, which an older file leaves out.
+        ownership: _,
+        baseline,
+        assignments,
+        drawings,
+        setup,
+        silkscreen,
+        rules,
+        placement_origin,
+        assembly_profiles,
+        via_protection,
+        matching_groups,
+        definitions,
+        // Reported as objects.
+        zones: _,
+        outline: _,
+        tracks: _,
+        vias: _,
+        arcs: _,
+        teardrops: _,
+        footprints: _,
+        // A file-format marker and an index, which hold no design data of their own.
+        pad_override_format: _,
+        by_component: _,
+    } = before;
+    // A definition that exists on one side only came or went with a placement or a choice.
+    let definitions_differ = definitions.iter().any(|(key, old)| after.definitions.get(key).is_some_and(|new| new != old));
+    // A choice that came or went with its part's placement is part of that row; one made before
+    // the part is placed has no row.
+    let placed = |board: &Board, component: &u64| board.by_component.contains_key(component);
+    let choices_differ =
+        assignments.keys().chain(after.assignments.keys()).any(|component| match (assignments.get(component), after.assignments.get(component)) {
+            (Some(old), Some(new)) => old != new,
+            _ => placed(before, component) == placed(after, component),
+        });
+    // Converting the older rectangular outline creates the layer list; only two lists can differ.
+    let drawing_layers_differ = matches!((drawings, &after.drawings), (Some(old), Some(new)) if old.layers != new.layers);
+    [
+        (setup != &after.setup, BoardData::Setup),
+        (rules != &after.rules, BoardData::Rules),
+        (matching_groups != &after.matching_groups, BoardData::MatchingGroups),
+        (pour_keepouts != &after.pour_keepouts, BoardData::PourKeepouts),
+        (via_protection != &after.via_protection, BoardData::ViaProtection),
+        (silkscreen != &after.silkscreen, BoardData::SilkscreenStyle),
+        (placement_origin != &after.placement_origin, BoardData::PlacementOrigin),
+        (relations != &after.relations || dimension_follow != &after.dimension_follow, BoardData::PlacementDimensions),
+        (reference_intent != &after.reference_intent, BoardData::ReferenceIntent),
+        (assembly_profiles != &after.assembly_profiles, BoardData::AssemblyProfiles),
+        (local_nets != &after.local_nets, BoardData::BoardNets),
+        (baseline != &after.baseline, BoardData::AcceptedConnections),
+        (choices_differ, BoardData::PackageChoices),
+        (definitions_differ, BoardData::FootprintDefinitions),
+        (drawing_layers_differ, BoardData::DrawingLayers),
+        (renamed, BoardData::BoardName),
+    ]
+    .into_iter()
+    .filter_map(|(differs, data)| differs.then_some(data))
+    .collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -174,56 +312,108 @@ enum Object<'a> {
     Via(&'a Via),
     Drawing(&'a Drawing),
     Zone(&'a Zone),
+    Arc(&'a ArcTrack),
+    Teardrop(&'a teardrop::Record),
+    /// A placement with the designator it shows, which can belong to its schematic component.
+    Placement(&'a Footprint, Option<&'a str>),
 }
 
 impl Object<'_> {
-    /// Match by authored UUID within each kind; legacy typed namespaces need not share one ID space.
-    fn key(self) -> (Uuid, ObjectKind) {
+    /// Match by ID within each kind; legacy typed namespaces need not share one ID space.
+    fn key(self) -> (ObjectId, ObjectKind) {
         match self {
-            Self::Track(track) => (track.id, ObjectKind::Track),
-            Self::Via(via) => (via.id, ObjectKind::Via),
-            Self::Drawing(drawing) => (drawing.id, ObjectKind::Drawing),
-            Self::Zone(zone) => (zone.id, ObjectKind::Zone),
+            Self::Track(track) => (ObjectId::Uuid(track.id), ObjectKind::Track),
+            Self::Via(via) => (ObjectId::Uuid(via.id), ObjectKind::Via),
+            Self::Drawing(drawing) => (ObjectId::Uuid(drawing.id), ObjectKind::Drawing),
+            Self::Zone(zone) => (ObjectId::Uuid(zone.id), ObjectKind::Zone),
+            Self::Arc(arc) => (ObjectId::Uuid(arc.id), ObjectKind::Arc),
+            Self::Teardrop(record) => (ObjectId::Uuid(record.id), ObjectKind::Teardrop),
+            Self::Placement(footprint, _) => (ObjectId::Placement(footprint.id), ObjectKind::Placement),
         }
     }
 
-    /// Project only the retained authored record, without identity or resolved display properties.
+    /// The designator that names a placement; other kinds have none.
+    fn reference(self) -> Option<String> {
+        match self {
+            Self::Placement(_, reference) => reference.map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    /// Project only the retained authored record, without its identity. A placement also gets its
+    /// `reference`, and its component as `component-N`.
     fn properties(self) -> Result<Map<String, Value>, BoardDiffError> {
         let value = match self {
             Self::Track(track) => serde_json::to_value(track),
             Self::Via(via) => serde_json::to_value(via),
             Self::Drawing(drawing) => serde_json::to_value(drawing),
             Self::Zone(zone) => serde_json::to_value(zone),
+            Self::Arc(arc) => serde_json::to_value(arc),
+            Self::Teardrop(record) => serde_json::to_value(record),
+            Self::Placement(footprint, _) => serde_json::to_value(footprint),
         };
         let Ok(Value::Object(mut properties)) = value else { return Err(BoardDiffError::PropertyEncoding) };
         properties.remove("id");
-        // Native storage encodes these marks separately from the via record. Include them
-        // here because Via equality includes them; an unmarked via has no such property.
-        if let Self::Via(via) = self
-            && !via.test_points.is_empty()
-        {
-            let flags = serde_json::to_value(via.test_points).map_err(|_| BoardDiffError::PropertyEncoding)?;
-            properties.insert("test_point".into(), flags);
+        // Native storage encodes these marks separately from the via and footprint records.
+        // Include them here because equality does; an unmarked object has no such property.
+        match self {
+            Self::Via(via) if !via.test_points.is_empty() => {
+                properties.insert("test_point".into(), encode(&via.test_points)?);
+            }
+            Self::Placement(footprint, reference) => {
+                if !footprint.test_points.is_empty() {
+                    properties.insert("test_points".into(), encode(&footprint.test_points)?);
+                }
+                if footprint.component != 0 {
+                    properties.insert("component".into(), format!("component-{}", footprint.component).into());
+                }
+                // The designator replaces the board-only field, which holds the same text.
+                properties.remove("board_reference");
+                if let Some(reference) = reference {
+                    properties.insert("reference".into(), reference.into());
+                }
+            }
+            _ => {}
         }
         Ok(properties)
     }
 }
 
-/// Merge the model's ID-sorted authored lists without allocating a board-wide index. Borrow the
-/// stored drawing list, or the single projected rectangle for an older board.
+/// Encode one stored value for the report.
+fn encode(value: &impl Serialize) -> Result<Value, BoardDiffError> {
+    serde_json::to_value(value).map_err(|_| BoardDiffError::PropertyEncoding)
+}
+
+/// Merge the board's lists in ID order. Most are stored in that order and only borrowed. A file
+/// may hold placements and arcs in another order, so a list of references to those is sorted.
+/// Borrow the stored drawing list, or the single projected rectangle for an older board.
 fn objects<'a>(view: BoardView<'a>, legacy: &'a Option<Drawing>) -> impl Iterator<Item = Object<'a>> {
     let mut tracks = view.tracks().iter().map(Object::Track).peekable();
     let mut vias = view.vias().iter().map(Object::Via).peekable();
     let drawings = view.project().board.drawings.as_ref().map_or(legacy.as_slice(), |drawings| drawings.items.as_slice());
     let mut drawings = drawings.iter().map(Object::Drawing).peekable();
     let mut zones = view.zones().iter().map(Object::Zone).peekable();
+    let mut arcs: Vec<_> = view.arc_tracks().iter().collect();
+    arcs.sort_unstable_by_key(|arc| arc.id);
+    let mut arcs = arcs.into_iter().map(Object::Arc).peekable();
+    let mut teardrops = view.teardrops().iter().map(Object::Teardrop).peekable();
+    let mut placements: Vec<_> = view.project().board.footprints().iter().collect();
+    placements.sort_unstable_by_key(|footprint| footprint.id);
+    let mut placements = placements.into_iter().map(move |footprint| Object::Placement(footprint, footprint.reference_on(view.project()))).peekable();
     std::iter::from_fn(move || {
-        let (_, kind) = [tracks.peek(), vias.peek(), drawings.peek(), zones.peek()].into_iter().flatten().map(|object| object.key()).min()?;
+        let (_, kind) = [tracks.peek(), vias.peek(), drawings.peek(), zones.peek(), arcs.peek(), teardrops.peek(), placements.peek()]
+            .into_iter()
+            .flatten()
+            .map(|object| object.key())
+            .min()?;
         match kind {
             ObjectKind::Track => tracks.next(),
             ObjectKind::Via => vias.next(),
             ObjectKind::Drawing => drawings.next(),
             ObjectKind::Zone => zones.next(),
+            ObjectKind::Arc => arcs.next(),
+            ObjectKind::Teardrop => teardrops.next(),
+            ObjectKind::Placement => placements.next(),
         }
     })
 }

@@ -155,6 +155,26 @@ fn warnings_fail_only_when_asked() {
     assert_eq!(run(dir.path(), &["check", "board.pc", "--drc"]).status.code(), Some(1));
 }
 
+/// A project without a board has nothing for DRC to check. Asking for DRC by name fails the run,
+/// with or without `--erc` and in either order, and no report is written; only the default
+/// passes on ERC alone.
+#[test]
+fn drc_named_on_a_project_without_a_board_cannot_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    save(&session, dir.path());
+    for args in [&["--drc"][..], &["--erc", "--drc"], &["--drc", "--erc", "--json", "report.json"]] {
+        let output = run(dir.path(), &[&["check", "board.pc"][..], args].concat());
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}{}", text(&output.stdout), text(&output.stderr));
+        assert!(output.stdout.is_empty(), "{args:?}: {}", text(&output.stdout));
+    }
+    assert!(!dir.path().join("report.json").exists());
+    let default = run(dir.path(), &["check", "board.pc"]);
+    assert_eq!(default.status.code(), Some(0), "{}", text(&default.stderr));
+    assert!(text(&default.stdout).ends_with("DRC: not run; the project has no board\n"), "{}", text(&default.stdout));
+}
+
 /// The JSON report holds what the same commands return in a read-only session, and goes to a new
 /// file or to stdout. A project folder is read without writing to it, and a report inside it is
 /// refused.

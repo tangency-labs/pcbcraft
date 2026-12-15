@@ -270,10 +270,10 @@ and `pcb.apply_footprint_revision`, naming `pcb.initialize_board_setup`, because
 placed pad stack needs a copper stackup. A geometry-identical revision
 has no pad rows.
 
-A `loose_ends` row means an existing straight track cap or through via touches
+A `loose_ends` row means an existing straight or circular track cap or through via touches
 the old pad on shared copper but would no longer touch its same-number
-counterpart. Standalone circular track ends are not evaluated. Each row labels
-the copper ID and end (`track_start`, `track_end` or `via`), its existing board
+counterpart. Each row labels the copper ID and end (`track_start`, `track_end`,
+`arc_start`, `arc_end` or `via`), its existing board
 position and its track layer, if applicable. `gap_nm` measures separation between
 filled outer contours, not pad center displacement. It is null if the pad is
 removed or no longer shares a copper layer. This native approximation ignores

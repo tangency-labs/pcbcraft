@@ -348,7 +348,7 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
         if let Some(version) = args.get("version") {
             request["version"] = version.clone();
         }
-        (request, matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot" | "schematic.render_sheet")))
+        (request, matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot" | "pcb.render_layout" | "schematic.render_sheet")))
     });
     let executed = on_backend(backend, recorder, |backend| backend.execute(request));
     measure(recorder, serialize_slot, || match executed {

@@ -192,6 +192,17 @@ The editable authoring document uses `pcbcraft-library-item/16` while any
 artwork is filled. That format is `pcbcraft-library-item/13` plus filled
 artwork, which it requires; courtyard heights stay optional in it.
 
+The authoring `circular_array` action repeats the selected pads around a circle:
+`{"operation": "circular_array", "objects": [1], "circle": {"center": {"x_nm": 0, "y_nm": 0},
+"radius_nm": 5000000, "count": 8, "start_degrees": 90, "direction": "clockwise", "rotate": true}}`.
+The selected pads become the first copy, with the first of them at the start angle, and
+the other copies follow in the given direction with the next free pad numbers. Angles
+are whole degrees counterclockwise from +X. With `rotate`, each copy turns with its
+place on the circle. Every pad position turns by the exact angle, rounded only to the
+nanometre, so a group keeps its shape. Pad angles are whole degrees, so a count that
+does not divide 360 rounds each copy's pad angles to the nearest degree.
+In the Footprint Editor this is **Array → Arrangement → Circle**.
+
 Ball-grid footprints may generate pad identifiers via the authoring `array`
 action with `numbering: {"mode": "ball_grid", "skip_jedec": true|false}`.
 Row labels follow Excel-style lettering (`A`…`Z`, then `AA`, `AB`, …) with

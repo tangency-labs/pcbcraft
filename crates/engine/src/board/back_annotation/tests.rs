@@ -64,7 +64,8 @@ fn previews_one_board_reference_rename_without_mutation() {
 }
 
 /// Reference previews read identity rather than copper geometry. An arc and a teardrop each
-/// independently leave the preview available, without lifting the guard on forward PCB updates.
+/// independently leave the preview available. Forward PCB updates preview beside an arc and
+/// stay guarded beside a teardrop.
 #[test]
 fn previews_board_reference_rename_with_arcs_or_teardrops() {
     use crate::{
@@ -94,7 +95,7 @@ fn previews_board_reference_rename_with_arcs_or_teardrops() {
                 direction: Direction::Clockwise,
             };
             run(&mut session, arc::SET_ARCS, json!({"board":board,"arcs":[arc]}));
-            arc::UNSUPPORTED
+            None
         } else {
             let outline = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
             let corners =
@@ -111,7 +112,7 @@ fn previews_board_reference_rename_with_arcs_or_teardrops() {
                 parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
             };
             run(&mut session, teardrop::EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[record],"remove":[]}}));
-            teardrop::UNSUPPORTED
+            Some(teardrop::UNSUPPORTED)
         };
         let board_view = view(&session);
         assert_eq!(board_view.arc_tracks().len(), usize::from(with_arc));
@@ -129,8 +130,11 @@ fn previews_board_reference_rename_with_arcs_or_teardrops() {
             }]}})
         );
         assert_eq!(session.apply(PREVIEW_REFERENCE_RENAME, &params).unwrap(), revision);
-        assert!(matches!(session.execute(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":revision})),
-            Err(CommandError::Unavailable(detail)) if detail == blocked));
+        let update = session.execute(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":revision}));
+        match blocked {
+            None => assert!(update.is_ok(), "{update:?}"),
+            Some(blocked) => assert!(matches!(update, Err(CommandError::Unavailable(detail)) if detail == blocked)),
+        }
         assert_eq!(session.revision(), revision);
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     }

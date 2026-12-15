@@ -115,6 +115,20 @@ impl CameraState {
 enum FitRequest {
     Initial,
     Explicit,
+    /// For a picture, which shows the whole board however small the image is.
+    #[cfg(not(target_arch = "wasm32"))]
+    Picture,
+}
+
+impl FitRequest {
+    /// The smallest zoom this fit may choose.
+    fn min_zoom(self) -> f32 {
+        match self {
+            Self::Initial | Self::Explicit => MIN_ZOOM,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Picture => PICTURE_MIN_ZOOM,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -616,6 +630,13 @@ impl Camera {
         self.fit_requested = Some(FitRequest::Explicit);
     }
 
+    /// Fit the whole board into a picture, at any scale that takes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn request_picture_fit(&mut self) {
+        self.request_fit();
+        self.fit_requested = Some(FitRequest::Picture);
+    }
+
     /// Fit a freshly opened document when its canvas is shown, even after switching or splitting.
     pub(super) fn request_initial_fit(&mut self) {
         self.request_fit();
@@ -782,7 +803,7 @@ impl Camera {
         {
             self.performance_rect = Some(rect);
         }
-        if self.fit_requested.take().is_some() {
+        if let Some(request) = self.fit_requested.take() {
             *self = Self {
                 uncovered: self.uncovered,
                 snap_nm: self.snap_nm,
@@ -790,7 +811,10 @@ impl Camera {
                 mirrored: self.mirrored,
                 ..Self::default()
             };
-            let copper = project.tracks().iter().flat_map(|track| [track.start, track.end]).chain(project.vias().iter().map(|via| via.at));
+            // Copper counts with its width, so a track or via at the edge of the board is not cut.
+            let tracks = project.tracks().iter().flat_map(|track| [track.start, track.end].map(|end| extents(end, (track.width_nm + 1) / 2)));
+            let vias = project.vias().iter().map(|via| extents(via.at, (via.diameter_nm + 1) / 2));
+            let copper = tracks.chain(vias).flatten();
             let arcs = project.arc_tracks().iter().filter_map(|arc| {
                 let geometry = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc).ok()?;
                 let [left, top, right, bottom] = geometry.bounds();
@@ -810,7 +834,7 @@ impl Camera {
                     bounds.union(Rect::from_pos((self.screen(point, rect) - rect.center()).to_pos2()).expand(theme::SCHEMATIC_FIT_MARGIN))
                 });
             if bounds.is_finite() {
-                self.fit_bounds(bounds, rect, MIN_ZOOM..=BOARD_FIT_MAX_ZOOM);
+                self.fit_bounds(bounds, rect, request.min_zoom()..=BOARD_FIT_MAX_ZOOM);
             } else {
                 self.zoom = INITIAL_BOARD_ZOOM;
                 self.offset = self.uncovered_center();
@@ -1046,7 +1070,16 @@ impl Camera {
     /// coordinate range. A small sheet is enlarged up to `zoom_limit`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn frame_sheet(&mut self, project: &Project, region: Option<[Point; 2]>, rect: Rect, zoom_limit: f32) {
-        let Some([min, max]) = region else { return self.fit_within(project, rect, PICTURE_MIN_ZOOM..=zoom_limit) };
+        match region {
+            Some(region) => self.frame_region(region, rect),
+            None => self.fit_within(project, rect, PICTURE_MIN_ZOOM..=zoom_limit),
+        }
+    }
+
+    /// Frame `region`, whose sides must not be empty, at the largest scale that shows all of it in
+    /// `rect`. The caller keeps its corners within [`REGION_LIMIT_NM`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn frame_region(&mut self, [min, max]: [Point; 2], rect: Rect) {
         let points = |from: i64, to: i64| (to - from) as f32 / GRID_NM as f32 * theme::SCHEMATIC_GRID_SPACING;
         let size = vec2(points(min.x_nm, max.x_nm), points(min.y_nm, max.y_nm));
         self.zoom = (rect.width() / size.x).min(rect.height() / size.y).clamp(PICTURE_MIN_ZOOM, MAX_ZOOM);
@@ -1370,6 +1403,21 @@ fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> i
         }))
         .chain(footprint.non_plated_holes.into_iter().flat_map(|hole| extents(hole.center, (hole.diameter_nm + 1) / 2)))
         .chain(footprint.mechanical_slots.into_iter().flat_map(|slot| slot.extents()))
+}
+
+/// The low and high corners of the box around a placed footprint's copper, artwork and holes;
+/// its position twice when it has none.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn footprint_box(footprint: &pcbcraft_engine::board::view::FootprintView<'_>) -> [Point; 2] {
+    let mut bounds: Option<[Point; 2]> = None;
+    extend_footprint_points(footprint, &mut |point| {
+        let [low, high] = bounds.unwrap_or([point; 2]);
+        bounds = Some([
+            Point { x_nm: low.x_nm.min(point.x_nm), y_nm: low.y_nm.min(point.y_nm) },
+            Point { x_nm: high.x_nm.max(point.x_nm), y_nm: high.y_nm.max(point.y_nm) },
+        ]);
+    });
+    bounds.unwrap_or([footprint.position; 2])
 }
 
 /// Opposite corners of a square enclosing a round opening or stroke cap.

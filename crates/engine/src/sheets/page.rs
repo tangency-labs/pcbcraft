@@ -418,6 +418,41 @@ pub(crate) fn adopt(mut project: Arc<Project>) -> Arc<Project> {
 }
 
 impl Session {
+    /// Add `off_sheet` to an object reply when a symbol-placing command (`schematic.place_symbol`,
+    /// `schematic.place_resistor`, `schematic.place_unit`, `schematic.place_part`) put its center
+    /// outside the paper of the sheet it addressed: `sheet` when given, else the only sheet, as
+    /// [`Project::resolve_sheet`] resolves it for the placement. With `units`, only the anchor (`x_nm`, `y_nm`) is checked. The edit is kept: this only tells the caller where the paper lies, because
+    /// sheet coordinates have no top-left origin and an agent may assume one. Other commands and
+    /// replies are unchanged.
+    pub(crate) fn attach_off_sheet(&self, id: &str, params: &Value, reply: &mut Value) {
+        if !matches!(id, crate::PLACE_SYMBOL | crate::PLACE_RESISTOR | crate::PLACE_UNIT | crate::part_instances::PLACE_PART) {
+            return;
+        }
+        let page = self.project.as_ref().and_then(|project| {
+            let target = project.resolve_sheet(params["sheet"].as_str()).ok()?;
+            let index = project.sheets().position(|sheet| sheet.target == target)?;
+            project.sheets.get(index)?.page()
+        });
+        let (Some(x_nm), Some(y_nm), Some(page)) = (params["x_nm"].as_i64(), params["y_nm"].as_i64(), page) else {
+            return;
+        };
+        let [top_left, bottom_right] = page.corners();
+        if (top_left.x_nm..=bottom_right.x_nm).contains(&x_nm) && (top_left.y_nm..=bottom_right.y_nm).contains(&y_nm) {
+            return;
+        }
+        if let Some(fields) = reply.as_object_mut() {
+            fields.insert(
+                "off_sheet".into(),
+                json!({
+                    "x_nm": x_nm,
+                    "y_nm": y_nm,
+                    "paper": {"top_left_nm": [top_left.x_nm, top_left.y_nm], "bottom_right_nm": [bottom_right.x_nm, bottom_right.y_nm]},
+                    "message": "The symbol was placed outside the sheet's paper. Sheet coordinates have no top-left origin: x_nm and y_nm are absolute, and the paper's top-left corner is paper.top_left_nm. Move it with schematic.move_symbol, or read the sheet's page.at_nm from inspect_project.",
+                }),
+            );
+        }
+    }
+
     /// Change one sheet's paper as one undo step. Without `at` the top-left corner stays put, so
     /// the drawing keeps its place on the paper. Setting the current paper changes nothing.
     pub(crate) fn set_page(&mut self, params: &Value) -> Result<(), CommandError> {

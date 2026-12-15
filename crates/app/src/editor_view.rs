@@ -332,6 +332,13 @@ pub(super) struct ViewInput {
 }
 
 impl ViewInput {
+    /// The input of a board picture, which belongs to no editor view. The canvas reports its
+    /// errors only for an addressed input.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn picture(target: BoardTarget) -> Self {
+        Self { view: ViewId::default(), target: Some(DocumentTarget::Board(target)), definition: None, input_epoch: 0, revision: 0 }
+    }
+
     /// Address the view independently of where the host currently paints it.
     pub(super) fn view(self) -> ViewId {
         self.view
@@ -578,6 +585,290 @@ pub(super) fn side_layers(
         .collect()
 }
 
+/// The layers a new board view hides: fabrication and courtyard.
+pub(super) fn default_hidden_layers(setup: &pcbcraft_engine::board::setup::BoardSetup) -> impl Iterator<Item = String> + '_ {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    setup
+        .layers()
+        .iter()
+        .filter(|layer| matches!(layer.purpose, LayerPurpose::Fabrication | LayerPurpose::Courtyard))
+        .map(|layer| layer.id.to_string())
+}
+
+/// A board's copper layers from top to bottom.
+pub(super) fn copper_layers(setup: &pcbcraft_engine::board::setup::BoardSetup) -> impl DoubleEndedIterator<Item = uuid::Uuid> + '_ {
+    use pcbcraft_engine::board::setup::Stratum;
+    setup.stackup().strata.iter().filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
+}
+
+/// The layer a new board view activates: the top copper layer, or the outline before copper
+/// exists.
+pub(super) fn default_active_layer(board: pcbcraft_engine::board::view::BoardView<'_>) -> Option<String> {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    let copper = board.setup().and_then(|setup| copper_layers(setup).next());
+    copper.or_else(|| board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id)).map(|id| id.to_string())
+}
+
+/// Inputs that uniquely determine one cached live routing MST preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LiveRouteRatsnestKey {
+    pub(super) source: ViewInput,
+    pub(super) board: BoardTarget,
+    pub(super) net: usize,
+    pub(super) preview: pcbcraft_engine::board::ratsnest::RoutePreview,
+}
+
+/// Cached live routing MST airwires, invalidated when board input authority, ready zone fill,
+/// copper connectivity, affected net or preview geometry changes.
+#[derive(Debug)]
+pub(super) struct LiveRouteRatsnestCache {
+    pub(super) key: LiveRouteRatsnestKey,
+    pub(super) fill: Option<Arc<pcbcraft_engine::board::fill::Fill>>,
+    pub(super) copper: Arc<crate::board_appearance::Connectivity>,
+    pub(super) lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]>,
+}
+
+/// Inputs that uniquely determine the proposed pose of one cached live footprint move preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LiveMoveRatsnestKey {
+    pub(super) source: ViewInput,
+    pub(super) board: BoardTarget,
+    pub(super) footprint: String,
+    pub(super) position: pcbcraft_engine::schematic::Point,
+    pub(super) rotation: u16,
+    pub(super) bottom: bool,
+}
+
+/// Cached candidate affected nets and live MST airwires for a footprint move/rotate/flip preview.
+/// Holding the `Fill` and `Connectivity` `Arc`s keeps their addresses unique across invalidations.
+#[derive(Debug)]
+pub(super) struct LiveMoveRatsnestCache {
+    pub(super) key: LiveMoveRatsnestKey,
+    pub(super) fill: Option<Arc<pcbcraft_engine::board::fill::Fill>>,
+    pub(super) copper: Option<Arc<crate::board_appearance::Connectivity>>,
+    pub(super) affected_nets: Arc<[usize]>,
+    pub(super) built_nets: Option<Arc<[usize]>>,
+    pub(super) lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]>,
+}
+
+/// View-local caches for live routing and footprint-move MST previews, stored separately from
+/// `tracks` and filter fields so canvas passes can update them without conflicting borrows.
+#[derive(Debug, Default)]
+pub(super) struct LiveRatsnestCache {
+    pub(super) route: Option<LiveRouteRatsnestCache>,
+    pub(super) movement: Option<LiveMoveRatsnestCache>,
+    /// Number of uncached live route MST builds performed by this view, for cache regression tests.
+    #[cfg(test)]
+    pub(crate) route_builds: usize,
+    /// Number of uncached live move MST builds performed by this view, for cache regression tests.
+    #[cfg(test)]
+    pub(crate) move_builds: usize,
+}
+
+impl LiveRatsnestCache {
+    /// Drop cached live routing airwires when no visible route draft is active.
+    pub(super) fn clear_route(&mut self) {
+        self.route = None;
+    }
+
+    /// Drop cached live footprint-move candidates and airwires when no move draft is active.
+    pub(super) fn clear_move(&mut self) {
+        self.movement = None;
+    }
+
+    /// Drop both live preview caches (for example while the Ratsnest overlay is hidden).
+    pub(super) fn clear(&mut self) {
+        self.route = None;
+        self.movement = None;
+    }
+
+    /// Reuse live routing MST airwires while board input authority, ready zone fill, copper
+    /// connectivity, routed net and preview geometry stay unchanged. Missing input authority
+    /// recomputes without caching.
+    pub(super) fn route_lines(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        source: Option<ViewInput>,
+        connectivity: &Arc<crate::board_appearance::Connectivity>,
+        net: usize,
+        preview: pcbcraft_engine::board::ratsnest::RoutePreview,
+    ) -> Option<Arc<[pcbcraft_engine::board::ratsnest::Airwire]>> {
+        let fill = board.filled_zones().and_then(Result::ok);
+        if let Some(input) = source
+            && let Some(cache) = &self.route
+            && cache.key.source == input
+            && cache.key.board == board.target
+            && cache.key.net == net
+            && cache.key.preview == preview
+            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+            && Arc::ptr_eq(&cache.copper, connectivity)
+        {
+            return Some(cache.lines.clone());
+        }
+        #[cfg(test)]
+        {
+            self.route_builds += 1;
+        }
+        let lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]> = board.ratsnest_live_for_net(&connectivity.copper, net, &preview).ok()?.into();
+        if let Some(input) = source {
+            self.route = Some(LiveRouteRatsnestCache {
+                key: LiveRouteRatsnestKey { source: input, board: board.target, net, preview },
+                fill,
+                copper: connectivity.clone(),
+                lines: lines.clone(),
+            });
+        } else {
+            self.route = None;
+        }
+        Some(lines)
+    }
+
+    /// Reuse candidate affected nets for a footprint move preview while board input authority,
+    /// ready zone fill, copper connectivity and proposed pose stay unchanged. Combines old
+    /// footprint memberships with copper contacted at the proposed pose so gained and lost
+    /// contacts are both tested.
+    pub(super) fn move_affected_nets(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        source: Option<ViewInput>,
+        connectivity: Option<&Arc<crate::board_appearance::Connectivity>>,
+        footprint: &pcbcraft_engine::board::view::FootprintView,
+        draft: &crate::board_canvas::Draft,
+        ratsnest: &pcbcraft_engine::board::ratsnest::Ratsnest,
+    ) -> Arc<[usize]> {
+        let fill = board.filled_zones().and_then(Result::ok);
+        let copper_matches = |cached: Option<&Arc<crate::board_appearance::Connectivity>>| match (cached, connectivity) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if let Some(input) = source
+            && let Some(cache) = &self.movement
+            && cache.key.source == input
+            && cache.key.board == board.target
+            && cache.key.footprint == footprint.id
+            && cache.key.position == draft.position
+            && cache.key.rotation == draft.rotation
+            && cache.key.bottom == draft.bottom
+            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+            && copper_matches(cache.copper.as_ref())
+        {
+            return cache.affected_nets.clone();
+        }
+        let mut nets = std::collections::BTreeSet::new();
+        nets.extend(footprint.pads.iter().filter_map(|pad| pad.net_membership));
+        if let Some(conn) = connectivity {
+            nets.extend(footprint.pads.iter().filter_map(|pad| conn.pad_membership(&footprint.id, &pad.number)));
+        }
+        nets.extend(
+            ratsnest.lines.iter().filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id).map(|line| line.net),
+        );
+        let copper_owned = if connectivity.is_none() { board.copper().ok() } else { None };
+        if let Some(copper_ref) = connectivity.map(|c| &c.copper).or(copper_owned.as_ref())
+            && let Ok(contacted) = board.ratsnest_moved_footprint_nets(copper_ref, &footprint.id, draft.position, draft.rotation, draft.bottom)
+        {
+            nets.extend(contacted);
+        }
+        let affected_nets: Arc<[usize]> = nets.into_iter().collect();
+        if let Some(input) = source {
+            self.movement = Some(LiveMoveRatsnestCache {
+                key: LiveMoveRatsnestKey {
+                    source: input,
+                    board: board.target,
+                    footprint: footprint.id.clone(),
+                    position: draft.position,
+                    rotation: draft.rotation,
+                    bottom: draft.bottom,
+                },
+                fill,
+                copper: connectivity.cloned(),
+                affected_nets: affected_nets.clone(),
+                built_nets: None,
+                lines: Arc::from([]),
+            });
+        } else {
+            self.movement = None;
+        }
+        affected_nets
+    }
+
+    /// Reuse live footprint-move MST airwires while board input authority, ready zone fill,
+    /// copper connectivity, proposed pose and visible affected nets stay unchanged.
+    pub(super) fn move_lines(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        source: Option<ViewInput>,
+        connectivity: Option<&Arc<crate::board_appearance::Connectivity>>,
+        footprint: &str,
+        draft: &crate::board_canvas::Draft,
+        nets: &[usize],
+    ) -> Option<Arc<[pcbcraft_engine::board::ratsnest::Airwire]>> {
+        if nets.is_empty() {
+            return None;
+        }
+        let fill = board.filled_zones().and_then(Result::ok);
+        let copper_matches = |cached: Option<&Arc<crate::board_appearance::Connectivity>>| match (cached, connectivity) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if let Some(input) = source
+            && let Some(cache) = &self.movement
+            && cache.key.source == input
+            && cache.key.board == board.target
+            && cache.key.footprint == footprint
+            && cache.key.position == draft.position
+            && cache.key.rotation == draft.rotation
+            && cache.key.bottom == draft.bottom
+            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+            && copper_matches(cache.copper.as_ref())
+            && cache.built_nets.as_deref() == Some(nets)
+        {
+            return Some(cache.lines.clone());
+        }
+        let copper_owned = if connectivity.is_none() { board.copper().ok() } else { None };
+        let copper_ref = connectivity.map(|c| &c.copper).or(copper_owned.as_ref())?;
+        #[cfg(test)]
+        {
+            self.move_builds += 1;
+        }
+        let lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]> =
+            board.ratsnest_live_for_moved_footprint(copper_ref, nets, footprint, draft.position, draft.rotation, draft.bottom).ok()?.into();
+        if let Some(input) = source {
+            if let Some(cache) = &mut self.movement
+                && cache.key.source == input
+                && cache.key.board == board.target
+                && cache.key.footprint == footprint
+                && cache.key.position == draft.position
+                && cache.key.rotation == draft.rotation
+                && cache.key.bottom == draft.bottom
+                && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+                && copper_matches(cache.copper.as_ref())
+            {
+                cache.built_nets = Some(Arc::from(nets));
+                cache.lines = lines.clone();
+            } else {
+                self.movement = Some(LiveMoveRatsnestCache {
+                    key: LiveMoveRatsnestKey {
+                        source: input,
+                        board: board.target,
+                        footprint: footprint.to_owned(),
+                        position: draft.position,
+                        rotation: draft.rotation,
+                        bottom: draft.bottom,
+                    },
+                    fill,
+                    copper: connectivity.cloned(),
+                    affected_nets: Arc::from(nets),
+                    built_nets: Some(Arc::from(nets)),
+                    lines: lines.clone(),
+                });
+            }
+        }
+        Some(lines)
+    }
+}
+
 /// Board interaction state. Layer visibility and selection are local, never authored edits.
 /// New views hide fabrication/courtyard layers once setup exists; restores preserve user choices.
 #[derive(Debug, Default)]
@@ -588,6 +879,8 @@ pub(super) struct BoardState {
     pub(super) movement: crate::board_move::State,
     pub(super) nudge: crate::board_nudge::State,
     pub(super) ratsnest_cache: Option<(ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>)>,
+    /// Cached live MST previews for active track routing and footprint moves.
+    pub(super) live_ratsnest_cache: LiveRatsnestCache,
     pub(super) drawing: crate::board_drawing::State,
     pub(super) zones: crate::board_drawing::State,
     pub(super) tracks: crate::board_tracks::State,
@@ -598,6 +891,9 @@ pub(super) struct BoardState {
     /// View-scoped, disposable geometry report and native worker.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference_check: crate::board_reference_check::State,
+    /// The comparison with an earlier copy of the project.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) compare: crate::board_compare::State,
     /// A request-local voltage-drop trial and result, tied to this board view.
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
@@ -1648,35 +1944,14 @@ impl EditorView {
             if !self.board.layer_defaults_applied
                 && let Some(setup) = setup
             {
-                use pcbcraft_engine::board::setup::LayerPurpose;
-                self.board.hidden_layers.extend(
-                    setup
-                        .layers()
-                        .iter()
-                        .filter(|layer| matches!(layer.purpose, LayerPurpose::Fabrication | LayerPurpose::Courtyard))
-                        .map(|layer| layer.id.to_string()),
-                );
+                self.board.hidden_layers.extend(default_hidden_layers(setup));
                 self.board.layer_defaults_applied = true;
             }
             self.board.hidden_layers.retain(|id| view_overlay(id) || layers.contains(id));
             // Setup now preserves the outline ID. Release the temporary default when copper
             // becomes available, while retaining an outline the user explicitly activated.
             if (self.board.default_outline_active && setup.is_some()) || self.board.active_layer.as_ref().is_none_or(|id| !layers.contains(id)) {
-                self.board.active_layer = setup
-                    .and_then(|setup| {
-                        setup.stackup().strata.iter().find_map(|stratum| {
-                            if let pcbcraft_engine::board::setup::Stratum::Copper { layer, .. } = stratum { Some(layer.to_string()) } else { None }
-                        })
-                    })
-                    .or_else(|| {
-                        self.board
-                            .target
-                            .and_then(|target| project.board_view(target))
-                            .and_then(|board| {
-                                board.layers().into_iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
-                            })
-                            .map(|layer| layer.id.to_string())
-                    });
+                self.board.active_layer = board.and_then(default_active_layer);
                 self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
         }

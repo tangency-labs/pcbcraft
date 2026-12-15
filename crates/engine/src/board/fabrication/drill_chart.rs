@@ -10,7 +10,8 @@ pub struct DrillChartRow {
     pub plating: DrillPlating,
     /// The tool number declared in that file; `T1` is 1.
     pub tool: usize,
-    /// The hole diameter the tool was generated from.
+    /// The tool diameter as written, in nanometres: every hole or slot width that rounds to this
+    /// 0.001 mm size is cut with this one tool.
     pub diameter_nm: i64,
     /// The diameter exactly as the tool declaration writes it, in millimeters.
     pub size_mm: String,

@@ -1199,7 +1199,7 @@ impl Session {
         }
         super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change_with_checked_arcs(next)
+        self.change(next)
     }
     /// Revalidate a complete paste at the captured revision and publish one electrical/history
     /// transaction. No unrelated pending board update can be accepted by duplication.
@@ -1227,7 +1227,7 @@ impl Session {
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
         let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change_with_checked_arcs(next)
+        self.change(next)
     }
 }
 

@@ -337,7 +337,8 @@ fn move_items_refuses_footprint_with_attached_arc_without_editing() {
     let footprint = pad.key.0;
     for items in [json!({"footprints":[footprint]}), json!({"footprints":[footprint],"arcs":[arc.id]})] {
         let error = s.apply(MOVE_ITEMS, &json!({"board":board,"items":items,"dx_nm":10_000_000,"dy_nm":0,"expected_revision":revision})).unwrap_err();
-        assert_unavailable(error, UNSUPPORTED);
+        assert!(error.to_string().contains(&footprint), "the refusal names the part: {error}");
+        assert_invalid_params(error, "a circular track ends on its pad");
         assert_eq!(s.revision(), revision);
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     }
@@ -359,12 +360,6 @@ fn drawing_move_cut_delete_and_legacy_paste_preserve_unselected_arcs() {
     let revision = s.revision();
     let items = BoardSelection { drawings: [drawing.id].into(), ..Default::default() };
     let delta = Point { x_nm: 1_000_000, y_nm: -2_000_000 };
-
-    // The same candidate still fails through the shared default preparation path.
-    let source = s.snapshot().unwrap();
-    let plan = MovePlan::new(source, target, items.clone()).unwrap();
-    assert_unavailable(s.change(plan.at(delta).unwrap().as_ref().clone()).unwrap_err(), UNSUPPORTED);
-    assert_eq!(s.revision(), revision);
 
     s.apply(MOVE_ITEMS, &json!({"board":target.board,"items":items,"dx_nm":delta.x_nm,"dy_nm":delta.y_nm,"expected_revision":revision})).unwrap();
     assert_eq!(s.revision(), revision + 1);
@@ -1069,11 +1064,10 @@ fn set_arc_tracks_reversing_off_circle_arc_checks_relation_island_short() {
     assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&exact_reversed));
 }
 
-/// `pcb.preview_relation` and `pcb.apply_relation_preview` admit arc-aware intents (`pcb.move_items`,
-/// `pcb.delete_items`, `pcb.cut`) on arc boards while still refusing non-arc-aware intents with
-/// `arc_board`, keeping the published preview schema and runtime guard consistent.
+/// `pcb.preview_relation` and `pcb.apply_relation_preview` admit footprint, arc and clipboard
+/// intents on arc boards, keeping the published preview schema and runtime guard consistent.
 #[test]
-fn preview_relation_admits_arc_aware_intents_and_refuses_non_arc_intents() {
+fn preview_relation_admits_edit_intents_on_arc_boards() {
     use crate::board::relations::commands::{APPLY, PREVIEW};
     use crate::board::relations::tests::{add, origin, pick, run};
 
@@ -1098,11 +1092,14 @@ fn preview_relation_admits_arc_aware_intents_and_refuses_non_arc_intents() {
     assert!(s.available(PREVIEW));
     assert!(!s.available(APPLY));
 
-    // Non-arc-aware intents still fail with `arc_board` and create no review token.
-    let bad_intent =
+    // A footprint transform previews and applies beside the arc.
+    let transform_intent =
         json!({"command": crate::SET_FOOTPRINT_TRANSFORM, "params": {"footprint": fp1_id, "x_nm": 9_000_000, "y_nm": 2_000_000, "rotation": 0}});
-    let err = run(&mut s, PREVIEW, json!({"intent": bad_intent})).unwrap_err();
-    assert_eq!(err.details()["reason"], "arc_board");
+    let transform_preview = run(&mut s, PREVIEW, json!({"intent": transform_intent})).unwrap()["relation_preview"].clone();
+    assert!(s.available(APPLY));
+    run(&mut s, APPLY, json!({"token": transform_preview["token"], "accept_loss": [], "confirm_remaps": []})).unwrap();
+    assert_eq!(s.project().unwrap().board.footprints()[1].x_nm, 9_000_000);
+    assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&arc));
     assert!(!s.available(APPLY));
 
     // Arc-aware `pcb.move_items` with `items.arcs` previews and applies cleanly on an arc board.

@@ -642,7 +642,7 @@ fn named_plane_preview_survives_only_unchanged_physical_apply() {
 }
 
 /// The actual Board Setup action confirms an exact existing zone on a board with an
-/// off-layer arc, but a new-zone action is not shown for the other saved layer.
+/// off-layer arc, and offers a new zone for the other saved layer.
 #[test]
 fn named_plane_review_confirms_existing_zone_with_a_remote_arc() {
     use pcbcraft_engine::board::arc::SET_ARCS;
@@ -681,8 +681,8 @@ fn named_plane_review_confirms_existing_zone_with_a_remote_arc() {
     let confirm = format!("{REF}:generate:create");
     select(&mut h, &layer, empty);
     named(&mut h, &preview);
-    assert!(handles(&mut h, &confirm).is_empty());
-    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.as_deref().is_some_and(|error| error.contains("circular copper"))));
+    assert!(!handles(&mut h, &confirm).is_empty(), "a new zone can be created beside the arc");
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.is_none()));
     select(&mut h, &layer, existing);
     named(&mut h, &preview);
     h.get_by_label("Confirm existing zone");

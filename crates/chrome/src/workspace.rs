@@ -1457,6 +1457,28 @@ pub fn sheet_heading(p: &egui::Painter, canvas: Rect, browser: Rect, title: &str
     canvas_heading(p, canvas, browser, Rect::NOTHING, title, count, [t.text, t.text_dim], Some(backing));
 }
 
+/// A full-width notice strip above an editor canvas, saying what the open document is and
+/// where saving it goes: `icon` and wrapped body text on the theme's soft accent, so it stands
+/// apart from the panel rows around it. It takes no input and shows for as long as its owner
+/// draws it. The shared toolkit offers only timed, floating notices, so this composes its
+/// icon renderer and theme tokens instead.
+pub fn info_strip(ui: &mut egui::Ui, icon: ToolIcon, text: &str) -> egui::Response {
+    let t = Tokens::get();
+    let size = 16.0;
+    egui::Frame::new()
+        .fill(t.accent_soft)
+        .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+                paint_icon(ui.painter(), icon, rect.center(), size, t, true);
+                ui.add(egui::Label::new(egui::RichText::new(text).color(t.text)).wrap());
+            });
+        })
+        .response
+}
+
 /// Keep document labels clear of edge panels, using the displayed workspace's canvas ink.
 /// With `backing`, each text gets a rounded patch of that colour first, so grid marks and
 /// drawing beneath never run through it; pass the canvas fill the ink was chosen for.

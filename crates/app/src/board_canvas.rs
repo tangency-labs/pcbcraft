@@ -17,10 +17,9 @@ use pcbcraft_engine::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Footprint transforms carry attached straight track ends, which the engine cannot yet do on a
-/// board with circular tracks; the canvas refuses the gesture before it starts a preview.
-pub(super) const ARC_FOOTPRINT_NOTICE: &str =
-    "Footprints can't be moved, rotated or flipped on a board with circular tracks yet. Arcs, tracks and vias can still be moved.";
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
+
 /// Contact-preserving moves cover straight copper only, so on an arc board a via leaves what is attached.
 pub(super) const ARC_VIA_NOTICE: &str = "On a board with circular tracks, a moved via can't carry the track or arc attached to it. Select the attached copper as well, or select the connected copper with U.";
 /// Drag Track reshapes straight tracks; a circular arc moves as a whole instead.
@@ -130,6 +129,14 @@ impl PropertiesTarget {
             Self::Pad(_) => "Pad Properties…",
         }
     }
+
+    /// ID of the targeted footprint, or of the one that owns the targeted pad.
+    fn footprint(&self) -> Option<String> {
+        match self {
+            Self::Footprint(id) => Some(id.clone()),
+            Self::Pad(pad) => pad.inspect()["footprint"].as_str().map(str::to_owned),
+        }
+    }
 }
 
 /// Selection and authored intent are handled after the renderer releases its view/session borrows.
@@ -141,6 +148,8 @@ pub(super) struct Interaction {
     pub(super) ratsnest_applied: Option<ViewInput>,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
     pub(super) properties: Option<PropertiesTarget>,
+    /// The placed footprint whose library item the context menu asked to edit.
+    pub(super) library_footprint: Option<String>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
     pub(super) zone_edit: Option<crate::board_drawing::Command>,
     pub(super) outline_corners: Option<crate::board_outline_corners::OpenRequest>,
@@ -191,6 +200,11 @@ pub(super) struct Overlays<'a> {
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
+    /// Changes since an earlier version of the board.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) compare: Option<crate::board_compare::Overlay>,
+    /// The canvas only draws this board, so saved teardrops do not stop it.
+    pub(super) read_only: bool,
 }
 
 /// Project the engine's outward-rounded AABB through the shared camera. Sorting the projected
@@ -251,12 +265,14 @@ fn paint_reference_location(
 /// Circular arcs are picked, box-selected, moved, rotated and deleted like other copper, beside
 /// ordinary straight-track and via edits. On a board with arcs, footprint transforms are refused
 /// with a notice, because the engine carries only straight copper there; saved teardrops refuse
-/// all editing. Track placement publishes only through the checked copper job.
+/// all editing, and the canvas with it unless the overlays mark it read-only. Track placement publishes only through the checked copper job.
 /// Pad presses cannot start footprint/track drags; captured reference moves retain their
 /// ordinary source, enabled-input and focus checks while crossing pad copper.
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
 /// through the visible selectable items at the pointer.
 /// `navigation_enabled` grants pan and zoom alone, so an unfocused pane follows the pointer.
+/// `library` decides whether a footprint's menu can open its library item; without it the row
+/// is left out.
 /// Inspection overlays are paint-only; they cannot select an object or take canvas input.
 /// A footprint drag also takes every part that placement dimensions tie to the dragged parts,
 /// selects them and hands the group to the group move; when a tied part is not visible it stays
@@ -283,9 +299,12 @@ pub(super) fn show(
     overlays: Overlays<'_>,
     unit: pcbcraft_chrome::units::Unit,
     keymap: &crate::keymap::Keymap,
+    library: Option<crate::library_editors::placed::Access<'_>>,
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
-    if let Err(error) = project.require_no_teardrops() {
+    if !overlays.read_only
+        && let Err(error) = project.require_no_teardrops()
+    {
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
         state.tracks.take_key_requests();
@@ -521,6 +540,7 @@ pub(super) fn show(
         && state.zones.source().is_none()
         && state.drawing.tool.is_none()
         && state.drawing.source().is_none();
+    state.tracks.corners_key = keymap.display_or_empty(crate::keymap::BOARD_ROUTE_CORNERS);
     let route = crate::board_tracks::interact(
         ui,
         &response,
@@ -723,10 +743,13 @@ pub(super) fn show(
             } else if let Some((press, items)) = group {
                 state.movement.request_drag(source, camera.snap(press, rect), items);
                 ui.ctx().request_repaint();
-            } else if let Some(footprint) = picked.filter(|_| !project.arc_tracks().is_empty()) {
-                // Footprint transforms carry straight track ends, which the engine refuses on arc boards.
+            } else if let Some((footprint, message)) = picked.and_then(|footprint| {
+                let moved = BTreeSet::from([footprint.id.clone()]);
+                Some((footprint, project.require_no_attached_arcs(&moved).err()?))
+            }) {
+                // Refuse before a preview starts: the engine would refuse the finished move.
                 out.selection = Some(BTreeSet::from([footprint.id.clone()]));
-                out.error = Some((source, ARC_FOOTPRINT_NOTICE.to_owned()));
+                out.error = Some((source, message));
             } else if let Some(footprint) = picked {
                 state.drawing.select(None);
                 out.selection = Some(BTreeSet::from([footprint.id.clone()]));
@@ -978,10 +1001,57 @@ pub(super) fn show(
         let has_class_style = !state.ratsnest_classes.is_default();
         let has_class_filter = state.ratsnest_classes.has_hidden_filter();
         let mut class_cache = BTreeMap::<uuid::Uuid, Vec<uuid::Uuid>>::new();
+        // Selected references always draw their own footprint's airwires even when hidden or when
+        // the Ratsnest overlay is off, so live preview builds must not skip those nets.
+        let selected_reference_nets: Option<Option<BTreeSet<usize>>> = selected_reference.as_deref().map(|ref_id| {
+            footprints.iter().find(|fp| fp.id == ref_id).map(|ref_fp| {
+                let mut nets = BTreeSet::new();
+                nets.extend(ref_fp.pads.iter().filter_map(|pad| pad.net_membership));
+                if let Some(conn) = connectivity.as_deref() {
+                    nets.extend(ref_fp.pads.iter().filter_map(|pad| conn.pad_membership(ref_id, &pad.number)));
+                }
+                nets.extend(ratsnest.lines.iter().filter(|line| line.from.footprint == ref_id || line.to.footprint == ref_id).map(|line| line.net));
+                nets
+            })
+        });
+        let net_needs_live_build = |net_idx: usize,
+                                    ratsnest_nets: &crate::editor_view::RatsnestNets,
+                                    ratsnest_classes: &crate::editor_view::RatsnestClasses,
+                                    class_cache: &mut BTreeMap<uuid::Uuid, Vec<uuid::Uuid>>|
+         -> bool {
+            let needed_by_selected = match &selected_reference_nets {
+                None => false,
+                Some(Some(nets)) => nets.contains(&net_idx),
+                Some(None) => true,
+            };
+            if needed_by_selected {
+                return true;
+            }
+            if !overlay {
+                return false;
+            }
+            if !style_airwires {
+                return true;
+            }
+            let net_id = connectivity.as_deref().and_then(|conn| conn.membership_net(net_idx));
+            if ratsnest_nets.hides(net_id) {
+                return false;
+            }
+            if has_class_filter {
+                let classes = net_id.map(|id| class_cache.entry(id).or_insert_with(|| project.net_class_ids(id)).as_slice()).unwrap_or(&[]);
+                if ratsnest_classes.hides(classes) {
+                    return false;
+                }
+            }
+            true
+        };
 
         // Build live airwire overrides when routing a track or dragging a footprint so MST
-        // topology updates immediately before the edit is committed.
-        let live_route_lines = if let (Some(preview), Some(conn)) = (state.tracks.live_route_preview(), connectivity.as_deref()) {
+        // topology updates immediately before the edit is committed. Only substitute live route
+        // airwires when the track painter will actually paint the draft on this frame.
+        let route_draft_visible = route.consumed && state.tracks.route_draft_visible(&response);
+        let live_route_lines = if route_draft_visible && let (Some(preview), Some(conn)) = (state.tracks.live_route_preview(), connectivity.as_ref())
+        {
             // Opposite-side pads can share a centre. Keep the layer-aware snap's identity.
             let routed_net = match state.tracks.route_contact() {
                 Some(crate::board_appearance::RouteContact::Copper(id)) => conn.copper_membership(id),
@@ -990,34 +1060,31 @@ pub(super) fn show(
                 }
                 None => None,
             };
-            routed_net.and_then(|net_idx| project.ratsnest_live_for_net(&conn.copper, net_idx, &preview).ok().map(|lines| (net_idx, lines)))
+            routed_net
+                .filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache))
+                .and_then(|net_idx| state.live_ratsnest_cache.route_lines(project, source, conn, net_idx, preview).map(|lines| (net_idx, lines)))
         } else {
+            state.live_ratsnest_cache.clear_route();
             None
         };
 
         let live_move_lines = if let Some((draft, footprint)) = draft {
-            let mut moved_nets_set = BTreeSet::new();
-            moved_nets_set.extend(footprint.pads.iter().filter_map(|pad| pad.net_membership));
-            if let Some(conn) = connectivity.as_deref() {
-                moved_nets_set.extend(footprint.pads.iter().filter_map(|pad| conn.pad_membership(&footprint.id, &pad.number)));
-            }
-            moved_nets_set.extend(
-                ratsnest.lines.iter().filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id).map(|line| line.net),
-            );
-            let moved_nets: Vec<usize> = moved_nets_set.into_iter().collect();
-            if moved_nets.is_empty() {
+            let affected_nets = state.live_ratsnest_cache.move_affected_nets(project, source, connectivity.as_ref(), footprint, draft, ratsnest);
+            let visible_nets: Vec<usize> = affected_nets
+                .iter()
+                .copied()
+                .filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache))
+                .collect();
+            if visible_nets.is_empty() {
                 None
             } else {
-                let copper_owned = if connectivity.is_none() { project.copper().ok() } else { None };
-                let copper_ref = connectivity.as_deref().map(|c| &c.copper).or(copper_owned.as_ref());
-                copper_ref.and_then(|copper| {
-                    project
-                        .ratsnest_live_for_moved_footprint(copper, &moved_nets, &footprint.id, draft.position, draft.rotation, draft.bottom)
-                        .ok()
-                        .map(|lines| (moved_nets, lines))
-                })
+                state
+                    .live_ratsnest_cache
+                    .move_lines(project, source, connectivity.as_ref(), &footprint.id, draft, &visible_nets)
+                    .map(|lines| (visible_nets, lines))
             }
         } else {
+            state.live_ratsnest_cache.clear_move();
             None
         };
 
@@ -1063,17 +1130,19 @@ pub(super) fn show(
             paint_line(line, net_id, live_move_lines.is_none(), false);
         }
         if let Some((_, lines)) = &live_route_lines {
-            for line in lines {
+            for line in lines.iter() {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
                 paint_line(line, net_id, false, true);
             }
         }
         if let Some((_, lines)) = &live_move_lines {
-            for line in lines {
+            for line in lines.iter() {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
                 paint_line(line, net_id, false, false);
             }
         }
+    } else {
+        state.live_ratsnest_cache.clear();
     }
     let (mut openings, mut slots) = (Vec::new(), Vec::new());
     let marquee = state.box_drag.as_ref().and_then(|drag| {
@@ -1176,6 +1245,10 @@ pub(super) fn show(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(compare) = &overlays.compare {
+        compare.paint(&p, camera, rect, &state.hidden_layers);
     }
     if let Some((window, crossing, hits, released)) = marquee
         && let Some(drag) = &state.box_drag
@@ -1291,6 +1364,19 @@ pub(super) fn show(
                 if MenuItem::new(target.menu_label()).tool_icon(ToolIcon::Settings).show(ui) {
                     out.properties = Some(target.clone());
                     return;
+                }
+                if let Some(library) = library
+                    && let Some(id) = target.footprint()
+                {
+                    let refusal = if state.selection.contains(&id) && crate::board_clipboard::single_footprint(state).is_none() {
+                        Some("Select one footprint first.".to_owned())
+                    } else {
+                        library.footprint(project, &id).err()
+                    };
+                    if crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Footprint, refusal.as_deref()) {
+                        out.library_footprint = Some(id);
+                        return;
+                    }
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }
@@ -3004,6 +3090,7 @@ mod tests {
                     pcbcraft_chrome::units::Unit::Mm,
                     &crate::keymap::Keymap::default(),
                     None,
+                    None,
                 );
                 projected = hole_circle(&opening, &camera, rect);
             });
@@ -3090,6 +3177,7 @@ mod tests {
                     Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
                     &crate::keymap::Keymap::default(),
+                    None,
                     None,
                 );
                 center = camera.screen(opening, rect);
@@ -3230,6 +3318,7 @@ mod tests {
                 Overlays::default(),
                 pcbcraft_chrome::units::Unit::Mm,
                 &crate::keymap::Keymap::default(),
+                None,
                 None,
             );
             let moved = |point: Point| {

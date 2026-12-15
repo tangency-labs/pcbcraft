@@ -184,6 +184,12 @@ impl Project {
         Some(Target { part: symbol.component_id(), terminal: terminal.number().into() })
     }
 
+    /// The nets of `graph`, this project's whole graph, that a wire attaches to on any sheet.
+    pub(crate) fn wired_nets(&self, graph: &crate::schematic::Connectivity) -> BTreeSet<usize> {
+        let wires = self.sheets.iter().flat_map(|sheet| sheet.wires.iter());
+        wires.flat_map(|wire| wire.terminals()).filter_map(|terminal| graph.net_index_for(terminal)).collect()
+    }
+
     /// Check current connectivity without modifying graph caches' semantic contents or authored
     /// state. A wire stub or named contact counts as a connection; repeated bare appearances
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
@@ -191,13 +197,7 @@ impl Project {
         let mut locations = BTreeMap::new();
         let graph = self.borrowed_electrical_connectivity();
         // A shared symbol contact is a net even when it has no external connection.
-        let wired_nets: BTreeSet<_> = self
-            .sheets
-            .iter()
-            .flat_map(|sheet| sheet.wires.iter())
-            .flat_map(|wire| wire.terminals())
-            .filter_map(|terminal| graph.net_index_for(terminal))
-            .collect();
+        let wired_nets = self.wired_nets(graph);
         for sheet in self.sheets.iter() {
             let target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
             let Some(view) = self.for_sheet(target) else { continue };

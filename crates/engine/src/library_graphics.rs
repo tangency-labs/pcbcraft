@@ -36,7 +36,7 @@ pub enum Fill {
     Background,
 }
 /// Shared, revision-checked transformations operate about an explicit local pivot.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transform {
     pub pivot: Point,

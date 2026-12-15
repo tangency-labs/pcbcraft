@@ -206,6 +206,8 @@ pub enum Pours {
     None,
     /// The zones' current fill is drawn on its copper layers.
     Filled,
+    /// The zones are filled, but no layer with a filled zone is shown.
+    Hidden,
     /// Pours were removed with Remove pours; zone outlines stay unfilled until Pour copper.
     Removed,
     /// The fill could not be calculated, so the image has no pours; the message says why.
@@ -218,6 +220,7 @@ impl Pours {
         match self {
             Self::None => "none",
             Self::Filled => "filled",
+            Self::Hidden => "hidden",
             Self::Removed => "removed",
             Self::Unavailable(_) => "unavailable",
         }
