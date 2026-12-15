@@ -111,6 +111,26 @@ fn a_live_client_starts_a_project_from_a_template() {
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::NewFromTemplate)));
 }
 
+/// A template folder named through a path ending in `..` is read like the folder itself.
+#[test]
+fn a_live_client_names_a_template_folder_through_dot_dot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Base board");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Base board"})).unwrap();
+    let documents = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    pcbcraft_storage::save(&root, None, &documents, &mut |_| Ok(())).unwrap();
+    std::fs::create_dir(root.join("child")).unwrap();
+    let mut h = home();
+    let ctx = h.ctx.clone();
+    let params = json!({"path": root.join("child").join(".."), "name": "Motor driver"});
+    h.state_mut().run_window_command(&ctx, "file.new_from_template", &params).unwrap();
+    finish_file(&mut h);
+    let files = h.state().files.inspect(&h.state().session);
+    assert_eq!(files["last"]["status"], "succeeded", "{files}");
+    assert_eq!(h.state().session.snapshot().unwrap().name, "Motor driver");
+}
+
 /// An edit made while the template is read, after the unsaved-work question, refuses the form, so
 /// Create cannot replace work that question did not cover. The job reports failed with the reason.
 #[test]

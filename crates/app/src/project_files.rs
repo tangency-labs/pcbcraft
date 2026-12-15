@@ -44,14 +44,21 @@ fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl F
 
 /// Read a template without writing to it: no save lock is taken and an interrupted save is not
 /// recovered, so choosing a template and then cancelling the form leaves its files as they were.
+/// A path without a final name, such as a folder ending in `..`, is resolved first, as File ›
+/// Open does.
 ///
 /// # Errors
 ///
 /// A sentence naming `path`: a template whose interrupted save still needs recovery asks for it
-/// to be opened once, and any other unreadable, busy or invalid project gives the reader's reason.
+/// to be opened once, and any other unresolvable, unreadable, busy or invalid project gives the
+/// reader's reason.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_template(path: &std::path::Path) -> Result<Arc<Project>, String> {
-    pcbcraft_storage::preview(path).map_err(|error| {
+    let resolved = match path.file_name() {
+        Some(_) => Ok(path.to_path_buf()),
+        None => pcbcraft_storage::canonical_path(path).map(|(resolved, _)| resolved).map_err(|error| error.to_string()),
+    };
+    resolved.and_then(|resolved| pcbcraft_storage::preview(&resolved)).map_err(|error| {
         if error.contains(pcbcraft_storage::RECOVERY_PENDING) {
             format!("{} has an interrupted save. Open it with File › Open to recover it, then use it as a template.", path.display())
         } else {
