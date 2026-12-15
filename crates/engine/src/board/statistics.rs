@@ -436,19 +436,26 @@ impl BoardView<'_> {
 
 impl Session {
     /// Answer [`STATISTICS`] without changing revision, history or saved bytes. Figures that
-    /// cannot be derived carry their reason; an unknown board is refused.
+    /// cannot be derived carry their reason; an unknown board is refused. A requested file is
+    /// written from the same report, which is derived once.
     pub(crate) fn statistics_query(&self, params: &Value) -> Result<Value, CommandError> {
         let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         let statistics = self.board_statistics(target)?;
-        let mut value = serde_json::to_value(&statistics).map_err(|error| CommandError::Unavailable(error.to_string()))?;
-        value["version"] = json!(REPORT_VERSION);
-        value["board"] = json!(target.board);
-        let mut reply = json!({"revision": self.revision(), "statistics": value});
+        let mut reply = self.statistics_reply(target, &statistics)?;
         if let Some(format) = params.get("format").and_then(Value::as_str) {
-            let (name, contents) = self.statistics_file(target, format)?;
+            let (name, contents) = self.write_statistics_file(target, &statistics, format)?;
             reply["file"] = json!({"name": name, "encoding": "utf-8", "contents": contents});
         }
         Ok(reply)
+    }
+
+    /// The [`STATISTICS`] reply for one derived report: the revision and the report, with its
+    /// format version and board ID.
+    fn statistics_reply(&self, target: super::view::BoardTarget, statistics: &Statistics) -> Result<Value, CommandError> {
+        let mut value = serde_json::to_value(statistics).map_err(|error| CommandError::Unavailable(error.to_string()))?;
+        value["version"] = json!(REPORT_VERSION);
+        value["board"] = json!(target.board);
+        Ok(json!({"revision": self.revision(), "statistics": value}))
     }
 
     /// The suggested name and text of the report file in one of [`FORMATS`]. The JSON file holds
@@ -458,19 +465,36 @@ impl Session {
     ///
     /// As [`Self::board_statistics`], and [`CommandError::InvalidParams`] for another format.
     pub fn statistics_file(&self, target: super::view::BoardTarget, format: &str) -> Result<(String, String), CommandError> {
-        let project = self.open_project()?;
-        // The JSON branch resolves only the board ID, which a foreign target could share.
-        if project.board_view(target).is_none() {
+        // The JSON reply resolves only the board ID, which a foreign target could share.
+        if self.open_project()?.board_view(target).is_none() {
             return Err(CommandError::NotFound("unknown board target".into()));
         }
-        let name = format!("{}-Statistics.{format}", super::fabrication::file_part(&project.name));
+        if !FORMATS.contains(&format) {
+            return Err(format_error());
+        }
+        self.write_statistics_file(target, &self.board_statistics(target)?, format)
+    }
+
+    /// Name and write the file of an already derived report.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Unavailable`] when no project is open or the report cannot be serialized,
+    /// and [`CommandError::InvalidParams`] for a format outside [`FORMATS`].
+    fn write_statistics_file(
+        &self,
+        target: super::view::BoardTarget,
+        statistics: &Statistics,
+        format: &str,
+    ) -> Result<(String, String), CommandError> {
+        let name = format!("{}-Statistics.{format}", super::fabrication::file_part(&self.open_project()?.name));
         let contents = match format {
-            "csv" => self.board_statistics(target)?.csv(self.revision()),
+            "csv" => statistics.csv(self.revision()),
             "json" => {
-                let reply = self.statistics_query(&json!({"board": target.board}))?;
+                let reply = self.statistics_reply(target, statistics)?;
                 serde_json::to_string_pretty(&reply).map_err(|error| CommandError::Unavailable(error.to_string()))? + "\n"
             }
-            _ => return Err(CommandError::InvalidParams("`format` must be csv or json".into())),
+            _ => return Err(format_error()),
         };
         Ok((name, contents))
     }
@@ -486,6 +510,11 @@ impl Session {
         let query = self.clearance_query_with_rules(target, &json!({})).map_err(|error| error.to_string());
         Ok(view.statistics(query.as_ref().map_err(Clone::clone)))
     }
+}
+
+/// The refusal of a file format outside [`FORMATS`].
+fn format_error() -> CommandError {
+    CommandError::InvalidParams("`format` must be csv or json".into())
 }
 
 #[cfg(test)]
