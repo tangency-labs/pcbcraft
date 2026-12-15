@@ -1004,3 +1004,18 @@ fn omitted_via_sizes_leave_a_drill_smaller_than_the_via() {
     let report = route(&mut f.s, params).unwrap()["route_pair"].clone();
     assert_eq!((&report["via_diameter_nm"], &report["via_drill_nm"]), (&json!(600_000), &json!(599_999)));
 }
+
+/// An explicit convergence the fan cannot take is refused instead of answered with the other
+/// way; the way it can take is kept, and a straight fan ignores the choice.
+#[test]
+fn an_unavailable_convergence_is_refused() {
+    let clear = |_: &[Point]| Ok(true);
+    // Running on downwards, only the way with its 45° leg at the pad does not turn back.
+    let (pad, join, onward) = (p(0, 0), p(3 * MM, MM), (0., -1.));
+    let at_pads = fan_for("start", (pad, Some("pads")), join, onward, clear).unwrap();
+    assert!(geometry::converges_at_pad(&at_pads));
+    let error = fan_for("start", (pad, Some("pair")), join, onward, clear).unwrap_err();
+    assert!(error.to_string().contains("cannot converge next to the coupled run"), "{error}");
+    let straight = fan_for("start", (pad, Some("pair")), p(3 * MM, 0), (1., 0.), clear).unwrap();
+    assert_eq!(straight, vec![pad, p(3 * MM, 0)]);
+}
