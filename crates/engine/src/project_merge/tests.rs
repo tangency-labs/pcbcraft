@@ -305,3 +305,97 @@ fn renumbering_moves_references_and_refuses_unknown_numbers() {
     let mut library = json!({"objects":[{"ordinal":12}]});
     new.document("library/symbols/a/b.r1.json", &mut library).unwrap();
 }
+
+/// Part-group memberships name their part by number and move with it; positions in a compact
+/// membership row's group list do not. Library names and pinned references never move, even when
+/// they look like an object ID, and an object ID as text under an unknown field is refused.
+#[test]
+fn renumbering_moves_part_instances_and_keeps_library_names() {
+    let new = Renumber { after: 10, last: 20, shift: 5 };
+    let group = "7d4c0a52-1f5e-4c55-9a40-2c1f5c6f2a11";
+    let part = json!({"definition":{"library":"lib","id":"symbol-13","revision":1},"manufacturer":{"library":"lib","id":"text-14","revision":1}});
+    let mut document = json!({
+        "components":[{"id":12,"library":"lib","definition":"symbol-12","definition_revision":1,"part":part}],
+        "memberships":[{"part_instance":12,"group":group}],
+        "part_instances":[{"part_instance":13,"groups":[11,12]}]
+    });
+    new.document("project.json", &mut document).unwrap();
+    assert_eq!(
+        document,
+        json!({
+            "components":[{"id":17,"library":"lib","definition":"symbol-12","definition_revision":1,"part":part}],
+            "memberships":[{"part_instance":17,"group":group}],
+            "part_instances":[{"part_instance":18,"groups":[11,12]}]
+        })
+    );
+    let error = new.document("board.json", &mut json!({"future":{"target":"footprint-12"}})).unwrap_err();
+    assert!(error.starts_with("board.json:") && error.contains("`future.target`"), "{error}");
+}
+
+/// One copy deletes the only part placed from a native library part and the other places a second
+/// one. The merged part keeps the whole pinned closure that it needs, not only its symbol: the
+/// part, its category, footprint and manufacturer part. Nothing unused is kept.
+#[test]
+fn a_surviving_library_part_keeps_all_its_pinned_files() {
+    let mut session = crate::part_instances::tests::fixture(false);
+    let mut params = crate::part_instances::tests::placement(&session, true);
+    apply(&mut session, crate::part_instances::PLACE_PART, params.clone());
+    let base = save(&session);
+    params["x_nm"] = json!(12_700_000);
+    apply(&mut session, crate::part_instances::PLACE_PART, params);
+    let theirs = save(&session);
+    let symbol = open(&base).project().unwrap().symbols()[0].id();
+    let ours = edited(&base, |session| apply(session, DELETE_SYMBOL, json!({"symbol":symbol})));
+    assert!(!ours.keys().any(|path| path.starts_with("library/parts/")), "{:?}", ours.keys());
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    let library = |documents: &Documents| documents.keys().filter(|path| path.starts_with("library/")).cloned().collect::<Vec<_>>();
+    assert_eq!(library(&merged.documents), library(&theirs));
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.components().count(), 1);
+    assert!(project.components().next().unwrap().part.as_ref().unwrap().manufacturer.is_some());
+}
+
+/// Add a zone on the first copper layer, or on every copper layer, of the base's net.
+fn add_zone(session: &mut Session, every_layer: bool, x_nm: i64) -> uuid::Uuid {
+    let (copper, anchor, before) = {
+        let project = session.project().unwrap();
+        let board = project.boards().next().unwrap();
+        let mut copper: Vec<uuid::Uuid> =
+            board.layers().iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
+        copper.sort();
+        let before: BTreeSet<uuid::Uuid> = project.board.zones.iter().map(|zone| zone.id).collect();
+        (copper, project.inspect_net_registry().unwrap()["nets"][0]["anchor"].clone(), before)
+    };
+    let points = [[0, 0], [4_000_000, 0], [4_000_000, 4_000_000], [0, 4_000_000]].map(|[x, y]| json!({"x_nm":x + x_nm,"y_nm":y}));
+    let target = json!({"kind":"derived","anchor":anchor});
+    let zone = if every_layer {
+        json!({"layers":copper,"points":points,"target":target})
+    } else {
+        json!({"layer":copper[0],"points":points,"target":target})
+    };
+    apply(session, crate::board::zones::ADD_ZONE, zone);
+    session.project().unwrap().board.zones.iter().find(|zone| !before.contains(&zone.id)).unwrap().id
+}
+
+/// One copy gives a new zone a minimum width (board format 69) and the other adds a zone on both
+/// copper layers (format 70). Format 70 refuses the width and only format 75 holds both, so the
+/// merge opens the result under that one and writes it there.
+#[test]
+fn additions_that_need_a_later_format_together_are_merged() {
+    use crate::persistence::{MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT};
+    let base = base();
+    let ours = edited(&base, |session| {
+        let id = add_zone(session, false, 0);
+        let zone = session.project().unwrap().board.zones.iter().find(|zone| zone.id == id).unwrap().clone();
+        let options = crate::board::zones::Options { min_width_nm: 150_000, ..zone.options.clone() };
+        apply(session, crate::board::zones::SET_ZONE, json!({"zone":id,"options":options}));
+    });
+    let theirs = edited(&base, |session| drop(add_zone(session, true, 10_000_000)));
+    let format = |documents: &Documents| board(&parse(documents).unwrap()).unwrap()["format"].clone();
+    assert_eq!((format(&ours), format(&theirs)), (json!(ZONE_MIN_WIDTH_BOARD_FORMAT), json!(MULTI_LAYER_ZONE_BOARD_FORMAT)));
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(format(&merged.documents), json!(MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT));
+    let zones = decode_documents(&merged.documents).unwrap().board.zones.clone();
+    assert_eq!(zones.len(), 2);
+    assert!(zones.iter().any(|zone| zone.options.min_width_nm == 150_000) && zones.iter().any(|zone| zone.layers.len() == 2), "{zones:?}");
+}

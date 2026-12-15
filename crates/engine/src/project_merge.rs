@@ -17,7 +17,7 @@ mod three_way;
 use crate::{
     Project,
     board::update::{self, Baseline, Package},
-    persistence::{Documents, decode_documents, encode_documents},
+    persistence::{Documents, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format},
 };
 use serde_json::{Value, json};
 use std::{
@@ -154,7 +154,7 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
             documents.extend(bytes.map(|bytes| (path.clone(), bytes.clone())));
         }
     }
-    restore_definitions(&mut merged, [&our_json, &their_json]);
+    let restored = restore_definitions(&mut merged, [&our_json, &their_json]);
     if let Some(entry) = merged.get_mut(ENTRY_POINT) {
         entry["numeric_id_high_water"] = json!(our_last + (their_last - from));
         designators(entry, &our_json, prefer, &mut merger);
@@ -171,7 +171,7 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
         documents.insert(path.clone(), serde_json::to_vec(document).map_err(|error| format!("{path}: {error}"))?);
     }
     let fits = |error| format!("The merged project does not fit together: {error}");
-    let mut project = decode_documents(&documents).map_err(fits)?;
+    let mut project = open_merged(&mut documents, &restored, &mixed_formats(&our_json, &their_json)).map_err(fits)?;
     if let Some(packages) = accepted {
         project = accept(project, &packages).map_err(fits)?;
     }
@@ -189,30 +189,103 @@ fn parse(documents: &Documents) -> Result<Parsed, String> {
         .collect()
 }
 
-/// Keep a symbol or footprint file that one copy dropped with its last use while the other copy
-/// started to use it. A file no merged record names stays dropped.
-fn restore_definitions(merged: &mut Parsed, sides: [&Parsed; 2]) {
+/// The folders of pinned library files. A reference names its item but not always its kind, so a
+/// name is looked up in each, and [`decode_pruned`] drops what the project does not use.
+const LIBRARY_KINDS: &[&str] = &["symbols", "footprints", "parts", "categories", "manufacturer-parts", "models"];
+
+/// Keep a pinned library file that one copy dropped with its last use while the other copy started
+/// to use it, with everything it pins in turn: a part's category, footprints and models, say.
+/// Files are restored from either copy until every name the merged documents pin is present or
+/// found in neither. A file that no merged record names stays dropped. Returns the restored paths;
+/// some can be unused, restored under the wrong kind.
+fn restore_definitions(merged: &mut Parsed, sides: [&Parsed; 2]) -> BTreeSet<String> {
+    let mut restored = BTreeSet::new();
     let mut used = BTreeSet::new();
-    merged.iter().filter(|(path, _)| !path.starts_with("library/")).for_each(|(_, document)| collect_definitions(document, &mut used));
-    for (kind, name) in used.iter().flat_map(|name| ["symbols", "footprints"].map(|kind| (kind, name))) {
-        let path = format!("library/{kind}/{name}.json");
-        if !merged.contains_key(&path)
-            && let Some(document) = sides.iter().find_map(|side| side.get(&path))
-        {
-            merged.insert(path, document.clone());
+    merged.values().for_each(|document| collect_definitions(document, &mut used));
+    let mut pending: Vec<String> = used.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        for kind in LIBRARY_KINDS {
+            let path = format!("library/{kind}/{name}.json");
+            if merged.contains_key(&path) {
+                continue;
+            }
+            let Some(document) = sides.iter().find_map(|side| side.get(&path)) else { continue };
+            let mut found = BTreeSet::new();
+            collect_definitions(document, &mut found);
+            pending.extend(found.into_iter().filter(|name| used.insert(name.clone())));
+            merged.insert(path.clone(), document.clone());
+            restored.insert(path);
         }
+    }
+    restored
+}
+
+/// Decode the merged documents, dropping each `restored` library file that the project turns out
+/// not to use, until it opens or fails for another reason. That error is returned.
+fn decode_pruned(documents: &mut Documents, restored: &BTreeSet<String>) -> Result<Arc<Project>, String> {
+    loop {
+        let error = match decode_documents(documents) {
+            Ok(project) => return Ok(project),
+            Err(error) => error,
+        };
+        let unused = error.strip_suffix(&format!(": {UNUSED_DOCUMENT}")).filter(|path| restored.contains(*path) && documents.contains_key(*path));
+        let Some(path) = unused.map(str::to_owned) else { return Err(error) };
+        documents.remove(&path);
     }
 }
 
-/// Collect `library/definition.rN` of every record that pins a definition.
+/// The documents that the two copies saved in different formats of one kind, such as
+/// `pcbcraft-board/69` and `pcbcraft-board/71`.
+fn mixed_formats(ours: &Parsed, theirs: &Parsed) -> Vec<String> {
+    let family = |format: &str| format.rsplit_once('/').map(|(family, _)| family.to_owned());
+    ours.iter()
+        .filter_map(|(path, document)| {
+            let (left, right) = (document["format"].as_str()?, theirs.get(path)?["format"].as_str()?);
+            (left != right && family(left).is_some() && family(left) == family(right)).then(|| path.clone())
+        })
+        .collect()
+}
+
+/// Open the merged documents. The merge keeps the newer of two formats, but the features each copy
+/// added can together need a later one: a zone minimum width (format 69) and a zone on several
+/// layers (format 70) are both held only by format 75, say. When the first attempt fails, each
+/// document in `mixed` is tried under the later formats of its kind that this version reads, one
+/// document at a time with the others as merged, and the first that opens is kept. Encoding
+/// afterwards writes the lowest format that holds the result. Returns the first error when none
+/// opens.
+fn open_merged(documents: &mut Documents, restored: &BTreeSet<String>, mixed: &[String]) -> Result<Arc<Project>, String> {
+    let first = match decode_pruned(documents, restored) {
+        Ok(project) => return Ok(project),
+        Err(error) => error,
+    };
+    for path in mixed {
+        let Some(original) = documents.get(path).cloned() else { continue };
+        let Ok(mut document) = serde_json::from_slice::<Value>(&original) else { continue };
+        let number = |format: &str| format.rsplit_once('/').and_then(|(family, number)| Some((family.to_owned(), number.parse::<u64>().ok()?)));
+        let Some((family, from)) = document["format"].as_str().and_then(number) else { continue };
+        let Some((_, newest)) = newest_format(&format!("{family}/{from}")).and_then(number) else { continue };
+        for later in from + 1..=newest {
+            document["format"] = json!(format!("{family}/{later}"));
+            documents.insert(path.clone(), serde_json::to_vec(&document).map_err(|error| format!("{path}: {error}"))?);
+            if let Ok(project) = decode_pruned(documents, restored) {
+                return Ok(project);
+            }
+        }
+        documents.insert(path.clone(), original);
+    }
+    Err(first)
+}
+
+/// Collect `library/name.rN` of every record that pins a library item: a placed symbol or
+/// footprint by `library`, `definition` and its revision, or a `{library, id, revision}` reference
+/// such as a part, category, manufacturer part or model.
 fn collect_definitions(value: &Value, used: &mut BTreeSet<String>) {
     match value {
         Value::Object(fields) => {
             let revision = fields.get("definition_revision").or_else(|| fields.get("revision")).and_then(Value::as_u64);
-            if let (Some(library), Some(definition), Some(revision)) =
-                (fields.get("library").and_then(Value::as_str), fields.get("definition").and_then(Value::as_str), revision)
-            {
-                used.insert(format!("{library}/{definition}.r{revision}"));
+            let name = fields.get("definition").and_then(Value::as_str).or_else(|| fields.get("id").and_then(Value::as_str));
+            if let (Some(library), Some(name), Some(revision)) = (fields.get("library").and_then(Value::as_str), name, revision) {
+                used.insert(format!("{library}/{name}.r{revision}"));
             }
             fields.values().for_each(|value| collect_definitions(value, used));
         }

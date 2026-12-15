@@ -2737,7 +2737,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err("Project format 19 requires nonempty bounded no-connect intent.".into());
     }
     if let Some(path) = documents.keys().find(|path| !super::assets::is_asset_path(path) && !used.contains(*path)) {
-        return Err(format!("{path}: unexpected or unused project document"));
+        return Err(format!("{path}: {UNUSED_DOCUMENT}"));
     }
     let previous_format = project.format == PREVIOUS_PROJECT_FORMAT;
     let numeric_id_high_water = project.numeric_id_high_water;
@@ -3131,6 +3131,18 @@ fn check_project_field(format: &str, field: &str, required: bool, present: bool)
 fn parse<T: serde::de::DeserializeOwned>(documents: &Documents, path: &str) -> Result<T, String> {
     let bytes = documents.get(path).ok_or_else(|| format!("{path}: missing project document"))?;
     serde_json::from_slice(bytes).map_err(|error| format!("{path}: {error}"))
+}
+
+/// The end of the error for a document that nothing in the project reads, after its path and `: `.
+pub(crate) const UNUSED_DOCUMENT: &str = "unexpected or unused project document";
+
+/// The newest format this version reads of the kind of `format`: `pcbcraft-board/92` for any
+/// `pcbcraft-board/N`, say. `None` for a tag without a number or of another kind than the project,
+/// instances, sheet and board documents.
+pub(crate) fn newest_format(format: &str) -> Option<&'static str> {
+    let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
+    let newest = [ProjectDocument::NEWEST, InstancesDocument::NEWEST, SheetDocument::NEWEST, BoardDocument::NEWEST];
+    family(format).and_then(|wanted| newest.into_iter().find(|tag| family(*tag).as_deref() == Some(wanted.as_str())))
 }
 
 /// A project document whose format tag names the release that wrote it.

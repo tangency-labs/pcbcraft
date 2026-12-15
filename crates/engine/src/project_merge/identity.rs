@@ -2,8 +2,9 @@
 //!
 //! Parts, symbols, wires, labels and footprints are numbered from one counter per project, so two
 //! copies always give their new objects the same numbers. Every reference to a moved number
-//! changes with it. A number under a field this module does not know is refused when it could be
-//! one of them: a wrong guess would silently join the wrong objects.
+//! changes with it. A number or an ID such as `footprint-12` under a field this module does not
+//! know is refused when it could be one of them: a wrong guess would silently join the wrong
+//! objects. Library names and pinned definition identities are never object numbers.
 use serde_json::{Map, Value, json};
 
 /// Fields that hold an object number, or a list of them.
@@ -20,6 +21,7 @@ const OBJECT_FIELDS: &[&str] = &[
     "fp",
     "wire",
     "parent_slot",
+    "part_instance",
     "imported_aliases",
     "no_connect_ends",
 ];
@@ -46,8 +48,14 @@ const TEXT_FIELDS: &[&str] = &[
     "unconnected_pads",
     "file_stem",
     "unit",
+    // Pinned library identities: a library, a definition name or a `{library, id, revision}`
+    // reference such as a part's or manufacturer part's. A definition may be called `symbol-12`.
+    "library",
+    "definition",
+    "manufacturer",
 ];
-/// Counts, revisions and angles.
+/// Counts, revisions, angles and positions in a stored dictionary, such as the group list of a
+/// compact part-group membership row.
 const PLAIN_FIELDS: &[&str] = &[
     "definition_revision",
     "revision",
@@ -58,6 +66,7 @@ const PLAIN_FIELDS: &[&str] = &[
     "priority",
     "pin_1_pad",
     "at_nm",
+    "groups",
 ];
 /// Endings of measured values.
 const UNITS: &[&str] = &["_nm", "_nm2", "_ppm", "_hz", "_um", "_mdeg", "_udeg", "_bytes"];
@@ -83,17 +92,21 @@ impl Renumber {
     }
 
     /// Renumber one document in place. Pinned library files hold their own numbering and are
-    /// left alone. Fails with the field's path when a number cannot be told apart.
+    /// left alone. Fails with the field's path when a number or text ID cannot be told apart.
     pub fn document(&self, path: &str, document: &mut Value) -> Result<(), String> {
         if path.starts_with("library/") {
             return Ok(());
         }
         self.value("", document).map_err(|field| {
-            format!("{path}: the merge does not know whether the number in `{field}` names an object, so it cannot give the new objects of theirs free numbers.")
+            format!("{path}: the merge does not know whether `{field}` names an object, so it cannot give the new objects of theirs free numbers.")
         })
     }
 
-    /// Renumber `value`, stored under `key`. An error is the path of an unknown field.
+    /// Renumber `value`, stored under `key`; list items are stored under their list's key. Text
+    /// and library fields are skipped whole. A moving number or text ID changes only under an
+    /// object field, and a moving number under a field that is neither an object, plain nor
+    /// measured one is refused, as is a moving text ID outside an object field. Map keys move
+    /// only in [`OBJECT_MAPS`]. An error is the path of an unknown field.
     fn value(&self, key: &str, value: &mut Value) -> Result<(), String> {
         if TEXT_FIELDS.contains(&key) {
             return Ok(());
@@ -130,12 +143,15 @@ impl Renumber {
                 }
                 Ok(())
             }
-            Value::String(text) => {
-                if let Some(moved) = self.token(text) {
+            // Only a field that names an object holds an ID as text; elsewhere a moving one is unknown.
+            Value::String(text) => match self.token(text) {
+                Some(moved) if OBJECT_FIELDS.contains(&key) => {
                     *text = moved;
+                    Ok(())
                 }
-                Ok(())
-            }
+                Some(_) => Err(key.to_owned()),
+                None => Ok(()),
+            },
             _ => Ok(()),
         }
     }

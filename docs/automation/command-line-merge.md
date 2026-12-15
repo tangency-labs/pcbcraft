@@ -10,6 +10,12 @@ pcbcraft-cli merge BASE OURS THEIRS OUTPUT [--ours|--theirs]
 They are read without a lock and never changed. `OUTPUT` is a new `.pc` package or a new project
 folder. It may also name the package `OURS`, which is then replaced.
 
+A failed write leaves `OUTPUT` as it was. A new folder is written under a hidden name beside it
+and renamed into place when it is complete. A replaced package is saved as the editor saves it:
+under its writer lock, `.<name>.pcbcraft-lock` beside it, and with its permissions. While another
+program holds that lock, or when the package changed during the merge, the merge is refused and
+can be run again.
+
 An ordinary text merge does not work for PCBCraft projects. Two people who each add a part use the
 same next object number, so the merged text holds two objects with one number, sometimes without any
 text conflict. This command matches objects by their saved numbers, gives colliding new objects of
@@ -24,7 +30,10 @@ text conflict. This command matches objects by their saved numbers, gives collid
   If one copy still has changes waiting in **Update PCB**, accept them there first.
 
 The merged project is opened and checked before it is written. A combination that does not fit
-together, such as a wire to a part that the other copy deleted, is refused as a whole.
+together, such as a wire to a part that the other copy deleted, is refused as a whole. When the
+copies were saved in different formats, the merged project is saved in the lowest format that
+holds the additions of both, which can be later than either. A library part that one copy stopped
+using and the other started to use keeps every pinned file it needs.
 
 Merging does not judge the design. Two tracks added in the same place both stay. Run
 [the checks](command-line-checks.md) on the result, and pour the zones again.
@@ -63,6 +72,13 @@ and name the files in the repository's `.gitattributes`:
 
 ```
 *.pc merge=pcbcraft
+```
+
+Ignore the lock files, as for any project in Git (see
+[native project storage](../formats/native-project-storage.md)), in `.gitignore`:
+
+```
+.*.pcbcraft-lock
 ```
 
 On a conflict Git keeps your version in the working tree and marks the file as unmerged. Write the
