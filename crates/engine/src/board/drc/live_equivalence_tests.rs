@@ -507,7 +507,8 @@ fn comparator_fails_on_every_kind_of_difference() {
     base.total = 1;
     assert!(compare_reports("identical", &base, &base).is_ok());
 
-    let cases: [(&str, fn(&mut Report)); 15] = [
+    type Case = (&'static str, fn(&mut Report));
+    let cases: [Case; 15] = [
         ("missing violation", |r| r.violations.clear()),
         ("extra violation", |r| {
             r.violations.push(Violation {
