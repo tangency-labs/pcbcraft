@@ -872,10 +872,8 @@ mod tests {
         assert!((supply(session.project().unwrap()) - 4.0).abs() < 1e-9);
     }
 
-    #[test]
-    fn semiconductor_models_solve_and_report_each_terminal_current() {
-        use pcbcraft_engine::persistence::{decode_documents, encode_documents};
-
+    /// Build a grounded circuit with independently identifiable 5 V supply and 1 V bias sources.
+    fn semiconductor_circuit() -> (Session, Vec<String>) {
         let mut session = Session::default();
         session.apply("project.new", &json!({})).unwrap();
         let mut symbols = Vec::new();
@@ -931,6 +929,61 @@ mod tests {
                 .unwrap();
         }
 
+        (session, symbols)
+    }
+
+    /// Re-solving after duplicate-only annotation must bind each name to the original source's samples.
+    #[test]
+    fn duplicate_annotation_repair_restores_simulation_expressions_and_sweeps() {
+        use pcbcraft_engine::{
+            annotation::{APPLY, PREVIEW},
+            persistence::{ENTRY_POINT, decode_documents, encode_documents},
+        };
+
+        let (mut session, symbols) = semiconductor_circuit();
+        let ids = [0, 1].map(|index| session.project().unwrap().symbol(&symbols[index]).unwrap().component_id());
+        // Model a merge that renamed only the displayed bias reference, not either source ID.
+        let mut documents = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut entry: serde_json::Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
+        let bias = entry["components"].as_array_mut().unwrap().iter_mut().find(|part| part["reference"] == "V2").unwrap();
+        bias["reference"] = json!("V1");
+        documents.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        session.open_snapshot(decode_documents(&documents).unwrap());
+
+        let setup = Setup { mode: Mode::Dc, ..Default::default() };
+        let evaluate = |run: &Run, text: &str| pcbcraft_simulation::expression::evaluate(text, |signal, name| run.lookup(signal, name, 0));
+        let project = session.project().unwrap();
+        let before = solve(project, &setup).unwrap();
+        assert!(evaluate(&before, "I(V1)").is_err());
+        assert!(evaluate(&before, "V(V1.1)").is_err());
+        assert!(matches!(Setup::parse_directive(".dc V1 0 1 1", &named_sources(project)), Err(message) if message.contains("ambiguous")));
+
+        let preview = session.execute(PREVIEW, &json!({"options":{"reset_duplicates":true}})).unwrap();
+        assert_eq!(preview["annotation_preview"]["errors"], json!([]));
+        session.apply(APPLY, &json!({"token":preview["token"]})).unwrap();
+        let repaired = session.project().unwrap();
+        assert!(repaired.duplicate_references().is_empty());
+        let after = solve(repaired, &setup).unwrap();
+        let sources = named_sources(repaired);
+        for (id, reference, volts) in [(&ids[0], "V1", 5.0), (&ids[1], "V2", 1.0)] {
+            let pin = TerminalRef { part: id.clone(), terminal: "1".into() };
+            let voltage = before.pin_voltage(&pin, 0).unwrap();
+            let current = before.component_current(id, 0).unwrap();
+            assert!((voltage.re - volts).abs() < 1e-8);
+            assert!((after.pin_voltage(&pin, 0).unwrap() - voltage).norm() < 1e-8);
+            assert!((after.component_current(id, 0).unwrap() - current).norm() < 1e-8);
+            assert!((evaluate(&after, &format!("V({reference}.1)")).unwrap() - voltage).norm() < 1e-8);
+            assert!((evaluate(&after, &format!("I({reference})")).unwrap() - current).norm() < 1e-8);
+            let (_, source) = Setup::parse_directive(&format!(".dc {reference} 0 1 1"), &sources).unwrap();
+            assert_eq!(source.unwrap().id, *id);
+        }
+    }
+
+    #[test]
+    fn semiconductor_models_solve_and_report_each_terminal_current() {
+        use pcbcraft_engine::persistence::{decode_documents, encode_documents};
+
+        let (mut session, symbols) = semiconductor_circuit();
         let draft = pcbcraft_engine::authoring::Item::from_symbol(&session.libraries().latest_symbol("simulation", "npn").unwrap()).unwrap();
         let native = draft.native().unwrap();
         assert_eq!(native["format"], SYMBOL_FORMAT_V11);
