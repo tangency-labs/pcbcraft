@@ -636,13 +636,23 @@ fn pair_member_without_both_sides_is_not_measured() {
     assert_eq!(row["pair_skew"], json!({"limit_nm":100_000,"skew_nm":null,"within_limit":null}), "an unknown skew is not passed");
     assert_eq!(row["failures"], json!([]));
     assert_eq!(row["pair"]["positive"]["status"], "measured");
-    assert!(row["reasons"].as_array().unwrap().iter().all(|reason| reason.as_str().unwrap().starts_with("negative: ")), "{row:#}");
+    let reasons = row["reasons"].as_array().unwrap();
+    assert!(!reasons.is_empty(), "the unrouted side explains the status: {row:#}");
+    assert!(reasons.iter().all(|reason| reason.as_str().unwrap().starts_with("negative: ")), "{row:#}");
     assert_eq!(evaluated["status"], "incomplete");
 
     session.apply(crate::nets::REMOVE_PAIR, &json!({"pair":pair,"expected_revision":session.revision()})).unwrap();
     let evaluated = report(&mut session);
     let row = evaluated["members"].as_array().unwrap().iter().find(|row| row["member"] == pair_member).unwrap().clone();
     assert_eq!(row["status"], "unavailable", "{row:#}");
+    let inspected = session.execute(crate::board::matching_groups::INSPECT, &json!({"group":group})).unwrap();
+    assert_eq!(inspected["matching_group"]["historical_members"], json!([pair_member]));
+
+    // The removed pair's UUID stays reserved while the group lists it; a fresh UUID is accepted.
+    let reuse = json!({"pair":pair,"name":"OTHER","positive":nets[2].net,"negative":nets[1].net,"expected_revision":session.revision()});
+    let error = session.apply(crate::nets::CREATE_PAIR, &reuse).unwrap_err();
+    assert!(error.to_string().contains("matching group still lists"), "{error}");
+    make_pair(&mut session, nets[2].net, nets[1].net);
     let inspected = session.execute(crate::board::matching_groups::INSPECT, &json!({"group":group})).unwrap();
     assert_eq!(inspected["matching_group"]["historical_members"], json!([pair_member]));
 }
