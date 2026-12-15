@@ -411,6 +411,8 @@ impl State {
         Ok(())
     }
 
+    /// Collapse or expand one card: `browser`, `layers`, `visibility_filters` or `models`.
+    /// Any other name is refused without changing a card.
     #[cfg(not(target_arch = "wasm32"))]
     fn set_card(&mut self, card: &str, collapsed: bool) -> Result<(), String> {
         let value = match card {
@@ -1631,7 +1633,7 @@ impl PcbApp {
             }
         }
         if focused && let Some(host) = self.views.hosts.get_mut(&host) {
-            let cards = [browser, layers_panel, filters_panel];
+            let cards = [browser, models, layers_panel, filters_panel];
             host.workspace_cards.extend(cards.into_iter().filter(Rect::is_positive));
             if window_area.is_some() {
                 host.render_window_cards = Some((id, cards));
@@ -2112,6 +2114,9 @@ mod tests {
             .unwrap();
     }
 
+    /// Live orientation, fit, card, visibility and layer commands change only the addressed
+    /// render pane, refuse other workspaces, leave the project untouched, and are reported
+    /// back through the editor inspection.
     #[test]
     fn live_render_controls_address_only_the_render_pane() {
         let mut h = harness();
