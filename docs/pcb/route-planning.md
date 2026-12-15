@@ -631,7 +631,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
 
 The preview draws both tracks, their clearance halo, the centerline and markers on the pads.
 When the command refuses the current centerline, its reason is shown in the status bar and the
-last accepted preview stays dimmed; the pointer is never blocked. A result for an older
+last accepted preview stays dimmed. A clicked vertex stays pending until its check passes.
+**Backspace** cancels a pending click without removing an earlier vertex. A result for an older
 pointer position or revision is not drawn as current, and an edit from another client drops the
 draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Flip pair posture**
 (**Switch where the tracks converge** before the join) and **Cancel**.
@@ -639,7 +640,8 @@ draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Fl
 **Pair width** and **Pair gap** appear in the ribbon while the tool is armed. At each start they
 take the wider class track width and the larger class clearance of the two start pads, otherwise
 the board's preferred track width and clearance; a typed value is kept for this view until the
-board or its rules change. There is no pair width or gap rule yet (#302).
+board or its rules change. Once you place a vertex beyond the join, use **Backspace** to return
+to the join before changing either size. There is no pair width or gap rule yet (#302).
 
 This slice routes on the active layer only. Changing the active layer drops an unfinished pair
 route with a message; vias and layer changes within a pair are a later slice. The tool and both
