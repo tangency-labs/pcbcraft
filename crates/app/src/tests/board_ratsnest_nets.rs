@@ -44,7 +44,14 @@ fn two_nets_with<'a>(copper_setup: bool, extra_unmapped: bool) -> (Harness<'a, P
         let revision = h.state().session.revision();
         h.state_mut().run(
             PLACE_FOOTPRINT,
-            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":15_000_000,"expected_revision":revision}),
+            &json!({
+                "symbol": symbol,
+                "definition": "resistor-0402",
+                "mapping": {"1": "2", "2": "1"},
+                "x_nm": 0,
+                "y_nm": 15_000_000,
+                "expected_revision": revision,
+            }),
         );
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
     }
