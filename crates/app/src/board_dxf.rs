@@ -84,9 +84,12 @@ impl Draft {
             ui,
             "Files",
             &mut self.separate,
-            &[(false, "one", "One drawing"), (true, "separate", "One file per layer (ZIP)")],
+            &[(false, "one", "One drawing"), (true, "separate", "One file per layer")],
             &format!("{scope}:files"),
         );
+        if self.separate {
+            ui.label(shell::dim("Several files are saved as one ZIP; a single file is saved as DXF."));
+        }
         if changed {
             self.error = None;
         }
