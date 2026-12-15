@@ -121,6 +121,10 @@ fn assert_sustained_oscillation(samples: &[(f64, f64)]) {
         let period = pair[1] - pair[0];
         assert!((period - 0.3134).abs() < 0.003, "period {period} s in {rises:?}");
     }
+    // A run that stops switching early would still pass the checks above, so the last rise must
+    // be within one period, plus the 200 µs sampling step, of the end of the transient.
+    let (end, last) = (samples.last().map_or(0.0, |(time, _)| *time), rises[rises.len() - 1]);
+    assert!(end - last <= 0.3134 + 0.003 + 200e-6, "no rise in the last {} s before {end} s: {rises:?}", end - last);
     let settled = samples.iter().filter(|(time, _)| *time > rises[0]).map(|(_, difference)| *difference);
     let (low, high) = settled.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), value| (low.min(value), high.max(value)));
     assert!((low + 2.67).abs() < 0.03 && (high - 2.68).abs() < 0.03, "swing from {low} V to {high} V");
