@@ -272,6 +272,16 @@ struct Sources<'a> {
 }
 
 impl Sources<'_> {
+    /// The shapes of one layer as the export writes them. Copper is the layer's joined copper and
+    /// mask the joined openings of its side; silkscreen is the printed ink of its side; outline
+    /// layers give their Board Outline paths; every other layer, and a mask or silkscreen layer
+    /// without a side, gives its drawn lines.
+    ///
+    /// # Errors
+    ///
+    /// A sentence saying why the layer cannot be exported exactly: copper that is not completely
+    /// known, such as unpoured zones or a teardrop, mask openings or ink that cannot be derived, or
+    /// a Board Outline that does not resolve.
     fn layer(&self, layer: &Layer) -> Result<Vec<Shape>, String> {
         match (layer.purpose, layer.side) {
             (LayerPurpose::Copper, _) => merged(self.placer, layer_copper(self.view, layer.id, "exporting a copper layer")?),
