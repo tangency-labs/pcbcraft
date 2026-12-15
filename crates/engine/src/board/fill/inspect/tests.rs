@@ -455,8 +455,8 @@ fn stitching_vias_require_annulus_contact_and_deduplicate_across_islands() {
     // 1. Bore-only negative: via at (6, 8) mm has outer radius 1.0 mm and bore radius 0.6 mm.
     // The 0.6 x 0.6 mm copper square covers the bore center (max corner distance 0.424 mm < 0.6 mm)
     // without reaching the annular ring -> must report 0 stitching vias.
-    let bore_zone_pts = [[5_700_000, 7_700_000], [6_300_000, 7_700_000], [6_300_000, 8_300_000], [5_700_000, 8_300_000]]
-        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let bore_zone_pts =
+        [[5_700_000, 7_700_000], [6_300_000, 7_700_000], [6_300_000, 8_300_000], [5_700_000, 8_300_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     let bore_options = Options { priority: 10, ..base_options };
     s.apply(ADD_ZONE, &json!({"layer":top,"target":target,"points":bore_zone_pts,"options":bore_options,"expected_revision":s.revision()})).unwrap();
     let zone_bore = view(&s).zones().iter().find(|z| z.options.priority == 10).unwrap().id;

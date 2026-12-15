@@ -1045,8 +1045,8 @@ pub(crate) mod tests {
         };
 
         // 1. Bore-only negative -> 1 piece, 0 stitching vias.
-        let bore_pts = [[5_700_000, 7_700_000], [6_300_000, 7_700_000], [6_300_000, 8_300_000], [5_700_000, 8_300_000]]
-            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        let bore_pts =
+            [[5_700_000, 7_700_000], [6_300_000, 7_700_000], [6_300_000, 8_300_000], [5_700_000, 8_300_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
         edit(&mut h, ADD_ZONE, json!({"layer":top,"target":target,"points":bore_pts,"options":Options { priority: 10, ..base_options }}));
         let zone_bore = {
             let p = h.state().session.project().unwrap();
