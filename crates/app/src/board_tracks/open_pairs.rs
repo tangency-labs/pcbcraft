@@ -32,6 +32,17 @@ pub(super) struct OpenGroup {
     width_nm: i64,
 }
 
+/// How the tracks of a group meet open ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Meeting {
+    /// The gap to ask for.
+    pub(super) gap_nm: i64,
+    /// Whether the tracks join the ends, or run straight on into them.
+    pub(super) ends: bool,
+    /// The length they need before the ends to close up or spread to them, and to reach uneven ones.
+    pub(super) room_nm: i64,
+}
+
 /// How a route is to come to open ends.
 #[derive(Clone, Copy)]
 pub(super) struct Approach {
@@ -281,29 +292,50 @@ fn between(a: Point, b: Point, pointer: Pos2, camera: &Camera, rect: Rect) -> bo
 }
 
 impl OpenGroup {
-    /// How new tracks of these widths, in the order of the nets and `gap_nm` apart, meet these ends:
-    /// the length they need to close up or spread to them and to reach uneven ones, zero when they run straight in.
-    /// `None` when the ends lie too far apart for that, or when one of them belongs to an arc, which
-    /// a track can only run straight into.
-    pub(super) fn fan_nm(&self, widths_nm: &[i64], gap_nm: i64) -> Option<i64> {
-        let place = |end: Point| along_and_beside(self.middle(), end, self.onward);
-        let mut across: Vec<(i64, i64)> = self.ends.iter().zip(widths_nm).map(|(end, width_nm)| (place(*end).1, *width_nm)).collect();
-        across.sort_unstable();
-        let mut lane = 0.;
-        let mut lanes = vec![lane];
-        for pair in across.windows(2) {
-            lane += gap_nm as f64 + (pair[0].1 + pair[1].1) as f64 / 2.;
-            lanes.push(lane);
-        }
+    /// How new tracks of `widths_nm`, in the order of the nets, meet these ends. `gap_nm` is the gap
+    /// asked for, `widen_nm` how much wider the command lays it for rounded bends, and `clearance_nm`
+    /// the least gap the nets allow.
+    ///
+    /// Ends about as far apart as the asked gap would lay the tracks get the gap that lays them exactly
+    /// there: a track only a few nanometres beside an old one would come within the clearance of its
+    /// neighbour. Rounded bends refuse it where that gap is below the clearance, unless there are two
+    /// tracks, which then lie a little farther apart. Ends farther from that, which tracks join with a
+    /// 45° leg, may be up to three times as far across as the new tracks. `None` where the ends are not
+    /// offered: too far apart, or at an arc, which a track can only run straight into.
+    pub(super) fn meet(&self, widths_nm: &[i64], (gap_nm, widen_nm, clearance_nm): (i64, i64, i64)) -> Option<Result<Meeting, String>> {
         let scale = scale(self.onward);
-        let extent = (across.last()?.0 - across.first()?.0) as f64 / scale;
-        let off = across.iter().zip(&lanes).map(|((beside, _), at)| (*beside as f64 / scale - (at - lane / 2.)).abs()).fold(0., f64::max);
-        let uneven = self.ends.iter().map(|end| -place(*end).0).max()? as f64 / scale;
-        let off = if off <= STRAIGHT_NM { 0. } else { off };
-        if self.joints.is_none() {
-            return (off == 0. && uneven <= self.width_nm as f64).then_some(0);
+        let place = |end: Point| along_and_beside(self.middle(), end, self.onward);
+        let mut across: Vec<(f64, i64)> = self.ends.iter().zip(widths_nm).map(|(end, width_nm)| (place(*end).1 as f64 / scale, *width_nm)).collect();
+        across.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let between = |pair: &[(f64, i64)]| (pair[0].1 + pair[1].1) as f64 / 2.;
+        // How far the ends lie from tracks laid `laid_nm` apart, and how far across those tracks reach.
+        let off = |laid_nm: i64| {
+            let lanes: Vec<f64> = std::iter::once(0.)
+                .chain(across.windows(2).scan(0., |lane, pair| Some(*lane += laid_nm as f64 + between(pair)).map(|_| *lane)))
+                .collect();
+            let span = lanes.last().copied().unwrap_or(0.);
+            (across.iter().zip(&lanes).map(|((beside, _), lane)| (beside - (lane - span / 2.)).abs()).fold(0., f64::max), span)
+        };
+        let old_nm = across.windows(2).map(|pair| pair[1].0 - pair[0].0 - between(pair)).fold(f64::INFINITY, f64::min).round() as i64;
+        let uneven = (self.ends.iter().map(|end| -place(*end).0).max()? as f64 / scale).ceil() as i64;
+        let ends = uneven > self.width_nm;
+        if ends && self.joints.is_none() {
+            return None;
         }
-        (extent <= lane * 3.).then(|| (off + uneven).ceil() as i64)
+        let asked = |gap_nm: i64| Meeting { gap_nm, ends, room_nm: if ends { uneven } else { 0 } };
+        let want_nm = old_nm - widen_nm;
+        if (want_nm - gap_nm).abs() as f64 <= STRAIGHT_NM && off(old_nm).0 <= 2. {
+            return Some(match (want_nm >= clearance_nm, widths_nm.len()) {
+                (true, _) => Ok(asked(want_nm)),
+                (false, 2) => Ok(asked(gap_nm)),
+                (false, _) => Err(format!(
+                    "These tracks are {old_nm} nm apart, and rounded bends lay tracks {widen_nm} nm wider apart than the {clearance_nm} nm clearance; route with sharp corners to meet them"
+                )),
+            });
+        }
+        let (off, span) = off(gap_nm + widen_nm);
+        let extent = across.last()?.0 - across.first()?.0;
+        (self.joints.is_some() && extent <= span * 3.).then(|| Ok(Meeting { gap_nm, ends: true, room_nm: (off + uneven as f64).ceil() as i64 }))
     }
 
     /// Where the centerline of the new tracks ends, as for [`OpenPair::middle`].
@@ -538,22 +570,28 @@ mod tests {
         assert!(!down().fits(401_000) && !down().fits(199_000));
     }
 
-    /// New tracks run straight into ends that lie as they do. Others get room to spread to them, unless
-    /// they would spread far, and arcs take no tracks that do not run straight on.
+    /// New tracks run straight into ends that lie as they do, at the gap that lays them exactly there.
+    /// Others spread to them, unless they would spread far, and arcs take no tracks that do not run
+    /// straight on. Rounded bends meet three tracks at the clearance only where they lie wider apart.
     #[test]
     fn a_group_runs_straight_into_ends_like_its_own_or_spreads_to_them() {
         let group = OpenGroup { ends: vec![p(0, 0), p(800_000, 0), p(300_000, 0)], joints: Some(Vec::new()), onward: (0, 1), width_nm: 200_000 };
+        let meeting = |gap_nm, ends, room_nm| Some(Ok(Meeting { gap_nm, ends, room_nm }));
         let widths = [200_000, 400_000, 200_000];
         assert_eq!(group.middle(), p(400_000, 0));
-        assert_eq!(group.fan_nm(&[200_000; 3], 100_000), Some(100_000), "the middle track lies 100 µm off");
+        assert_eq!(group.meet(&[200_000; 3], (100_000, 0, 100_000)), meeting(100_000, true, 100_000), "the middle track lies 100 µm off");
         let even = OpenGroup { ends: vec![p(0, 0), p(700_000, 0), p(300_000, 0)], ..group.clone() };
-        assert_eq!((even.fan_nm(&widths, 100_000), even.fan_nm(&widths, 100_006)), (Some(0), Some(0)));
-        assert_eq!(even.fan_nm(&widths, 200_000), Some(100_000));
-        assert_eq!(even.fan_nm(&[50_000; 3], 50_000), None, "more than three times as wide");
+        assert_eq!(even.meet(&widths, (100_000, 0, 100_000)), meeting(100_000, false, 0));
+        assert_eq!(even.meet(&widths, (100_010, 6, 90_000)), meeting(99_994, false, 0), "laid exactly where the old ones lie");
+        assert!(even.meet(&widths, (100_000, 6, 100_000)).unwrap().is_err(), "rounded bends need 6 nm more");
+        let pair = OpenGroup { ends: vec![p(0, 0), p(300_000, 0)], ..group.clone() };
+        assert_eq!(pair.meet(&widths[..2], (100_000, 6, 100_000)), meeting(100_000, false, 0), "two tracks can lie wider apart");
+        assert_eq!(even.meet(&widths, (200_000, 0, 100_000)), meeting(200_000, true, 100_000));
+        assert_eq!(even.meet(&[50_000; 3], (50_000, 0, 50_000)), None, "more than three times as wide");
         let arcs = OpenGroup { joints: None, ..even.clone() };
-        assert_eq!((arcs.fan_nm(&widths, 100_000), arcs.fan_nm(&widths, 200_000)), (Some(0), None));
+        assert_eq!((arcs.meet(&widths, (100_000, 0, 100_000)), arcs.meet(&widths, (200_000, 0, 100_000))), (meeting(100_000, false, 0), None));
         let uneven = OpenGroup { ends: vec![p(0, 0), p(700_000, 500_000), p(300_000, 0)], ..even };
-        assert_eq!((uneven.middle(), uneven.fan_nm(&widths, 100_000)), (p(350_000, 500_000), Some(500_000)));
+        assert_eq!((uneven.middle(), uneven.meet(&widths, (100_000, 0, 100_000))), (p(350_000, 500_000), meeting(100_000, true, 500_000)));
     }
 
     /// Ends that are not level meet at the one farther back.

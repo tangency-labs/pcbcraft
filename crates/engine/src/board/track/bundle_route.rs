@@ -29,12 +29,6 @@ pub const ROUTE_BUNDLE: &str = "pcb.route_bundle";
 pub const MAX_NETS: usize = 32;
 /// What a fan leaves of straight track before the bundle, so that rounding never turns it back.
 const FAN_REST_NM: f64 = 100.;
-/// A lane that begins or ends at most this far beside a start or end, and within [`LEVEL_NM`] of it,
-/// has no 45° leg of those few nanometres but is landed on it (see [`land`]). Two bundles that meet are rounded
-/// to whole nanometres on their own, and one of them may have the wider gaps of rounded bends.
-const BESIDE_NM: i64 = 200;
-/// See [`BESIDE_NM`].
-const LEVEL_NM: f64 = 1_000.;
 /// How much wider the gaps are when the bends are rounded. Arc centres and ends are whole
 /// nanometres, so two arcs can lie up to about 3 nm nearer each other than planned; without this,
 /// a bundle whose gap equals the clearance could not be rounded.
@@ -358,40 +352,8 @@ fn with_room_for_fans(members: &[Member], order: &[usize], pitches: &[f64], cent
     line
 }
 
-/// Whether a lane from `from` towards `next` runs straight into `at`; see [`BESIDE_NM`].
-fn runs_onto(at: Point, from: Point, next: Point) -> bool {
-    lateral(from, geometry::direction(from, next), at).abs() <= BESIDE_NM && geometry::distance(from, at) <= LEVEL_NM
-}
-
-/// Lead one end of a track onto `at`, the last one or with `first` the first. The half of its leg on that side
-/// runs exactly parallel to the lane through `at`, so it keeps its distance from what the neighbours of `at`
-/// end on, and the other half takes up the few nanometres. `points` is the track's path. Nothing changes when
-/// the end is on `at` already, or is the end of an arc.
-fn land(lane: &mut RoundedLane, points: &mut Vec<Point>, at: Point, first: bool) -> Result<(), CommandError> {
-    let Some(end) = (if first { points.first() } else { points.last() }).copied().filter(|end| *end != at) else { return Ok(()) };
-    let leg = if first { lane.tracks.first_mut() } else { lane.tracks.last_mut() };
-    let Some(leg) = leg.filter(|leg| if first { leg.start == end } else { leg.end == end }) else { return Ok(()) };
-    let other = if first { leg.end } else { leg.start };
-    let halfway = Point { x_nm: at.x_nm + (other.x_nm - end.x_nm) / 2, y_nm: at.y_nm + (other.y_nm - end.y_nm) / 2 };
-    let id = crate::fresh_id()?;
-    if first {
-        let landing = Track { id, start: at, end: halfway, ..leg.clone() };
-        leg.start = halfway;
-        lane.tracks.insert(0, landing);
-        points.splice(..1, [at, halfway]);
-    } else {
-        let landing = Track { id, start: halfway, end: at, ..leg.clone() };
-        leg.end = halfway;
-        lane.tracks.push(landing);
-        points.pop();
-        points.extend([halfway, at]);
-    }
-    Ok(())
-}
-
 /// Join every lane to its member's start and end, taking each 45° leg next to the start or end,
-/// or next to the bundle where `late` is set for the start side or the end side. A lane that runs
-/// straight into its start or end (see [`BESIDE_NM`]) gets no leg there.
+/// or next to the bundle where `late` is set for the start side or the end side.
 fn fan_lanes(members: &[Member], order: &[usize], runs: &[Vec<Point>], late: [bool; 2]) -> Result<Vec<Planned>, Refusal> {
     let mut tracks = Vec::with_capacity(members.len());
     for (lane, (&member, run)) in order.iter().zip(runs).enumerate() {
@@ -399,7 +361,6 @@ fn fan_lanes(members: &[Member], order: &[usize], runs: &[Vec<Point>], late: [bo
         let fan = |at: Point, from: Point, next: Point, end: bool| {
             geometry::fan_with(at, from, geometry::direction(from, next), late[usize::from(end)]).ok_or(Refusal::Behind { member, end })
         };
-        let fan = |at: Point, from: Point, next: Point, end: bool| if runs_onto(at, from, next) { Ok(vec![from]) } else { fan(at, from, next, end) };
         let fan_in = fan(members[member].start, run[0], run[1], false)?;
         let fan_out = match members[member].end {
             Some(at) => {
@@ -642,17 +603,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let centerline = course.points;
     let tracks =
         plan_course(&members, &centerline, &course.numbers, (gap_nm, laid_nm), between).map_err(|refusal| explain(refusal, gap_nm, &lanes))?;
-    let mut points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
-    let mut rounded = match corner_radius_nm {
+    let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
+    let rounded = match corner_radius_nm {
         Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, gap_nm), between)?,
         None => sharp_lanes(&lanes, &points, layer)?,
     };
-    for ((lane, rounded), points) in lanes.iter().zip(&mut rounded).zip(&mut points) {
-        land(rounded, points, lane.start.at, true)?;
-        if let Some(end) = &lane.end {
-            land(rounded, points, end.at, false)?;
-        }
-    }
 
     // Every track against all other copper and the board edge, as DRC checks them.
     let outline = view.outline_edges();

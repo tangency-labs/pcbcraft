@@ -839,8 +839,11 @@ on the view's copper worker, and finishing is one undo step.
 4. To route a group from both sides, finish the first half beside its last vertex and start the second
    at the other pads. Where tracks of all the nets end in the open side by side on this layer, their ends
    are marked. Near them the route runs to them, in line with the old tracks, and a click finishes there.
-   Tracks as far apart as the old ones run straight into them; others close up or spread to them, up to
-   three times their own width across. The nets have to lie in the same order in both halves.
+   Where the old tracks lie about as far apart as the **Track gap** would lay the new ones, the new ones
+   take the old half's gap and run straight into them. Others close up or spread to them, up to three
+   times their own width across. The nets have to lie in the same order in both halves. Rounded bends
+   lay three or more tracks a few nanometres wider apart than the gap, so they cannot meet tracks that
+   lie at the clearance; the pointer then says so, and sharp corners meet them.
 
 **Backspace** takes back the last vertex, then the last pad. **Esc** drops the group, and a second
 **Esc** the tool. A group stays on one layer: **V** says so, and changing the active layer drops the

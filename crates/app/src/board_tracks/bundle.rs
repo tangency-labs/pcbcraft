@@ -14,7 +14,7 @@
 //! pad nearest to the clicked one: pads of the same footprint first, then any footprint. Clicking
 //! where tracks of all the nets end in the open side by side joins them there.
 use super::course::{Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_to, grid_from, pad_at, same_route, with_arcs};
-use super::open_pairs::{Approach, OpenGroup, open_groups};
+use super::open_pairs::{Approach, Meeting, OpenGroup, open_groups};
 use super::planning::Bend;
 use super::radius_step::{CornerRadius, Note, label_at};
 use super::*;
@@ -112,8 +112,8 @@ enum Target {
     Free(Point),
     /// The pads the tracks end on, in the order of the members.
     Pads(Vec<Pad>),
-    /// Open ends of tracks of every net, and the room the tracks need to close up or spread to them.
-    Open(Box<OpenGroup>, i64),
+    /// Open ends of tracks of every net, and how the tracks meet them.
+    Open(Box<OpenGroup>, Meeting),
     /// A pad that a click picks or takes out, so no tracks are shown.
     Pick(Pad),
 }
@@ -347,12 +347,19 @@ impl BundleTool {
         members.map(|member| self.width_override.unwrap_or(member.width_nm)).collect()
     }
 
-    /// The open ends that the tracks at their present sizes can join, each with the room they need
-    /// to close up or spread to them.
-    fn open(&self) -> Vec<(&OpenGroup, i64)> {
-        let (widths, gap_nm) = (self.widths(), self.gap_nm());
+    /// The open ends offered to the tracks at their present sizes, with how they meet them or why
+    /// they cannot; see [`OpenGroup::meet`].
+    fn open(&self) -> Vec<(&OpenGroup, Result<Meeting, String>)> {
+        let widths = self.widths();
+        let widen_nm = bundle_span_nm(&[0, 0], 0, self.radius.nm);
+        let sizes = (self.gap_nm(), widen_nm, self.clearance_nm().unwrap_or(0));
         let groups = self.draft.iter().flat_map(|draft| &draft.open.1);
-        groups.filter_map(|group| Some((group, group.fan_nm(&widths, gap_nm)?))).collect()
+        groups.filter_map(|group| Some((group, group.meet(&widths, sizes)?))).collect()
+    }
+
+    /// The largest clearance of the picked nets; `None` without any.
+    fn clearance_nm(&self) -> Option<i64> {
+        self.draft.iter().flat_map(|draft| &draft.members).map(|member| member.clearance_nm).max()
     }
 
     /// The widest track, or the width that the first one would get.
@@ -363,8 +370,7 @@ impl BundleTool {
     /// The gap of the next request: the one chosen, or the largest clearance of the picked nets. Rules
     /// without a clearance give the width of the widest track, as tracks may not touch.
     fn gap_nm(&self) -> i64 {
-        let clearances = self.draft.iter().flat_map(|draft| &draft.members).map(|member| member.clearance_nm);
-        let clearance = clearances.max().unwrap_or(self.board_gap_nm);
+        let clearance = self.clearance_nm().unwrap_or(self.board_gap_nm);
         self.gap_override.unwrap_or(if clearance > 0 { clearance } else { self.widest_nm() })
     }
 
@@ -481,16 +487,19 @@ fn target_at(
     camera: &Camera,
     rect: Rect,
     view: BoardView<'_>,
-    (draft, open): (&Draft, &[(&OpenGroup, i64)]),
+    (draft, open): (&Draft, &[(&OpenGroup, Result<Meeting, String>)]),
     snap_to_grid: bool,
 ) -> (Target, Option<Refusal>) {
     let free = Target::Free(grid_from(pointer, camera, rect, draft.middle(), snap_to_grid));
     let Ok(layer) = Uuid::parse_str(&draft.layer) else { return (free, None) };
     let hit = pad_at(pointer, camera, rect, view, layer);
     if !hit.as_ref().is_some_and(|hit| hit.over)
-        && let Some((group, fan_nm)) = open.iter().find(|(group, _)| group.under(pointer, camera, rect))
+        && let Some((group, meeting)) = open.iter().find(|(group, _)| group.under(pointer, camera, rect))
     {
-        return (Target::Open(Box::new((*group).clone()), *fan_nm), None);
+        return match meeting {
+            Ok(meeting) => (Target::Open(Box::new((*group).clone()), *meeting), None),
+            Err(reason) => (free, Some(Refusal::Blocked(reason.clone()))),
+        };
     }
     let Some(hit) = hit else { return (free, None) };
     let Some(index) = hit.membership.and_then(|membership| draft.member(membership)) else {
@@ -510,9 +519,9 @@ fn course(draft: &Draft, target: &Target, style: Style) -> Option<(Vec<Point>, V
     let (to, extend) = match target {
         Target::Free(point) => (*point, true),
         Target::Pads(pads) => (middle(pads.iter().map(|pad| pad.center)), false),
-        Target::Open(group, fan_nm) => {
+        Target::Open(group, meeting) => {
             let (low, high) = bounds(draft.members.iter().map(|member| member.pad.center))?;
-            let approach = Approach::new(style, high.x_nm - low.x_nm > high.y_nm - low.y_nm, *fan_nm);
+            let approach = Approach::new(style, high.x_nm - low.x_nm > high.y_nm - low.y_nm, meeting.room_nm);
             return Some(group.course(&draft.course(), &draft.steps, approach));
         }
         Target::Pick(_) => return None,
@@ -546,11 +555,11 @@ fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry
     if let Target::Pads(pads) = target {
         params["ends"] = pads.iter().map(Pad::address).collect();
     }
-    // Without joints, as at an arc, the tracks run straight into the open ones.
-    if let Target::Open(group, _) = target
-        && let Some(joints) = &group.joints
-    {
-        params["ends"] = json!(joints);
+    if let Target::Open(group, meeting) = target {
+        params["gap_nm"] = json!(meeting.gap_nm);
+        if meeting.ends {
+            params["ends"] = json!(group.joints.as_ref()?);
+        }
     }
     if dry_run {
         params["dry_run"] = json!(true);
@@ -883,7 +892,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         let (target, refusal) = target_at(pointer, camera, rect, view, (draft, &state.bundle.open()), snap_to_grid);
         (state.bundle.target, state.bundle.off_route) = match refusal {
             None => (Some(target), None),
-            Some(Refusal::OffRoute(reason)) => (Some(target), Some(reason)),
+            Some(Refusal::OffRoute(reason) | Refusal::Blocked(reason)) => (Some(target), Some(reason)),
             Some(Refusal::NoEnds(_)) => (None, None),
         };
     }
@@ -960,7 +969,7 @@ pub(super) fn paint(
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(member.pad.center, rect));
         }
         // Like the outlined pads, the open ends that the route can finish on are marked.
-        for at in tool.open().iter().flat_map(|(group, _)| &group.ends) {
+        for at in tool.open().iter().filter(|(_, meeting)| meeting.is_ok()).flat_map(|(group, _)| &group.ends) {
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(*at, rect));
         }
         match &tool.target {

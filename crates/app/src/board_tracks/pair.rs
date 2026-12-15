@@ -908,7 +908,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.sizes().pitch_nm));
         (state.pair.target, state.pair.off_route) = match refusal {
             None => (Some(target), None),
-            Some(Refusal::OffRoute(reason)) => (Some(target), Some(reason)),
+            Some(Refusal::OffRoute(reason) | Refusal::Blocked(reason)) => (Some(target), Some(reason)),
             Some(Refusal::NoEnds(_)) => (None, None),
         };
     }

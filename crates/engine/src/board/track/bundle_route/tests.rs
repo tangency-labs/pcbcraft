@@ -299,63 +299,6 @@ fn bundles_start_from_vias_and_track_ends() {
     assert!(refused(&mut f, params).contains("starts[0]: that copper is not on the route's layer"));
 }
 
-/// Two halves of a bundle meet with a gap that just keeps the clearance, though one has rounded bends
-/// and so lies a few nanometres wider. Every track of the second half ends exactly on one of the first.
-#[test]
-fn a_sharp_and_a_rounded_half_meet() {
-    for radii in [[None, Some(MM)], [Some(MM), None]] {
-        for diagonal in [false, true] {
-            let mut f = fixture(4, 1_200_000, p(30 * MM, 15 * MM));
-            let clearance = view(&f.s).effective_rules().values.clearance_nm;
-            let (above, below) = (p(16 * MM + 1, 6_800_000), p(16 * MM + 1, 16_800_000));
-            let middle = p(16 * MM + 1, 11 * MM);
-            let lines = if diagonal {
-                // Both halves lie on one 45° line through the middle.
-                let off = 4_200_000;
-                [
-                    vec![p(5_525_000, above.y_nm), p(middle.x_nm - off, above.y_nm), middle],
-                    vec![p(29_475_000, below.y_nm), p(middle.x_nm + (below.y_nm - middle.y_nm), below.y_nm), middle],
-                ]
-            } else {
-                [vec![p(5_525_000, above.y_nm), above, middle], vec![p(29_475_000, below.y_nm), below, middle]]
-            };
-            let mut joints = Value::Null;
-            for (half, (points, radius_nm)) in lines.iter().zip(radii).enumerate() {
-                let mut params = request(&f, points);
-                params["gap_nm"] = json!(clearance);
-                if half == 1 {
-                    params["starts"] = json!(f.ends);
-                    params["ends"] = joints.clone();
-                }
-                if let Some(radius_nm) = radius_nm {
-                    params["corner_radius_nm"] = json!(radius_nm);
-                }
-                let reply = route(&mut f.s, params).unwrap_or_else(|error| panic!("{radii:?} {diagonal} {half}: {error}"));
-                let nets = reply["route_bundle"]["nets"].as_array().unwrap().clone();
-                if half == 0 {
-                    let last = |net: &Value| json!({"track": net["track_ids"].as_array().unwrap().last(), "at": "end"});
-                    joints = nets.iter().map(last).collect();
-                    continue;
-                }
-                let tracks: Vec<Track> = view(&f.s).tracks().to_vec();
-                for (net, joint) in nets.iter().zip(joints.as_array().unwrap()) {
-                    let points: Vec<Point> = serde_json::from_value(net["points"].clone()).unwrap();
-                    let met = tracks.iter().find(|track| json!(track.id) == joint["track"]).unwrap().end;
-                    assert_eq!(points.last(), Some(&met));
-                    for leg in points.windows(2) {
-                        assert!(geometry::distance(leg[0], leg[1]) > 10_000., "no leg of a few nanometres: {points:?}");
-                    }
-                }
-            }
-            let report = view(&f.s).check_design(Rules::default());
-            for kind in [Kind::Clearance, Kind::Short, Kind::Unconnected] {
-                let found: Vec<_> = report.violations.iter().filter(|violation| violation.kind == kind).map(|violation| &violation.message).collect();
-                assert!(found.is_empty(), "{radii:?} {diagonal} {kind:?}: {found:?}");
-            }
-        }
-    }
-}
-
 /// Requests that cannot give a clean bundle are refused with the nets or the input at fault,
 /// and the board stays as it was.
 #[test]

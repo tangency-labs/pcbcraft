@@ -49,13 +49,15 @@ pub(super) enum Refusal {
     NoEnds(String),
     /// The pad is not on the route. The preview goes on, since the pointer may only pass.
     OffRoute(String),
+    /// The route cannot end here, for the reason shown at the pointer.
+    Blocked(String),
 }
 
 impl Refusal {
     /// What a click reports in the status bar.
     pub(super) fn message(self) -> String {
         match self {
-            Self::NoEnds(message) => message,
+            Self::NoEnds(message) | Self::Blocked(message) => message,
             Self::OffRoute(reason) => format!("{reason}. Click an outlined pad to finish there."),
         }
     }
