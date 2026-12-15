@@ -274,7 +274,8 @@ fn the_first_click_fixes_the_join_and_slash_switches_where_the_tracks_converge()
     h.run();
     let other = if at_pads { "pair" } else { "pads" };
     preview_where(&mut h, join, |request| request["start_converge"] == other);
-    assert_ne!(turns_at_pad(h.state().views.active.board.tracks.pair.preview_tracks().unwrap()[0]), at_pads, "/ moved where they converge");
+    let tracks = h.state().views.active.board.tracks.pair.preview_tracks().unwrap();
+    assert_ne!(turns_at_pad(tracks[0]), at_pads, "/ moved where they converge: {tracks:?}");
     h.key_press(Key::Slash);
     h.run();
     let back = if at_pads { "pads" } else { "pair" };
@@ -915,4 +916,20 @@ fn an_open_chooser_keeps_the_pair_route() {
     egui::Popup::close_all(&h.ctx);
     h.run();
     assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline().map(<[Point]>::to_vec), fixed);
+}
+
+/// V over the join's stub adds no vertex that turns back along it: the via pair goes on the
+/// stub's end, as a click there adds nothing.
+#[test]
+fn v_on_the_join_stub_puts_the_via_pair_on_its_end() {
+    let mut h = pair_board(true);
+    let bottom = layer_named(&h, "Bottom");
+    start_pair(&mut h);
+    let join = p(0, -1_270_000);
+    click_board(&mut h, join);
+    let stub = stub(&h);
+    via_pair_at(&mut h, p(0, (join.y_nm + stub.y_nm) / 2));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()));
+    assert_eq!(pair.layer_changes(), Some([(2, bottom)].as_slice()));
 }
