@@ -13,12 +13,13 @@ use uuid::Uuid;
 /// separate rows and named by local labels, open in PCB Layout: two persistent nets with one
 /// airwire each. Returns the symbol IDs in order.
 pub(crate) fn two_nets<'a>() -> (Harness<'a, PcbApp>, Vec<String>) {
-    two_nets_with(true)
+    two_nets_with(true, false)
 }
 
-/// [`two_nets`], optionally without the board copper setup, so the pads resolve no copper layers
-/// and have no copper lands while the accepted nets and their airwires remain.
-fn two_nets_with<'a>(copper_setup: bool) -> (Harness<'a, PcbApp>, Vec<String>) {
+/// [`two_nets`], optionally without board copper setup (so pads resolve no copper layers while
+/// accepted nets and airwires remain) and optionally with an extra unmapped 5th footprint placed
+/// in clear board space before baseline initialization.
+fn two_nets_with<'a>(copper_setup: bool, extra_unmapped: bool) -> (Harness<'a, PcbApp>, Vec<String>) {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -32,6 +33,18 @@ fn two_nets_with<'a>(copper_setup: bool) -> (Harness<'a, PcbApp>, Vec<String>) {
         h.state_mut().run(
             PLACE_FOOTPRINT,
             &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x_nm,"y_nm":y_nm / 2,"expected_revision":revision}),
+        );
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    }
+    if extra_unmapped {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":30_000_000,"y_nm":0,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":15_000_000,"expected_revision":revision}),
         );
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
     }
@@ -399,7 +412,7 @@ fn nets_needs_a_board_in_pcb_layout() {
 /// Net Inspector lists both nets and every airwire resolves to its persistent net.
 #[test]
 fn nets_without_copper_setup_still_list_and_resolve() {
-    let (mut h, _) = two_nets_with(false);
+    let (mut h, _) = two_nets_with(false, false);
     assert_eq!(board_net_count(&mut h), 2);
     let names: std::collections::BTreeSet<_> = ratsnest_nets(&mut h).into_iter().map(|(_, name, _)| name).collect();
     assert_eq!(names, ["NA".to_owned(), "NB".to_owned()].into());
@@ -1256,21 +1269,7 @@ fn live_ratsnest_cache_reuses_unchanged_preview_and_skips_hidden_nets() {
 /// updates the canvas ratsnest live and hides the bridged airwire before commit.
 #[test]
 fn move_preview_bridges_two_tracks_with_unmapped_footprint_pad() {
-    let (mut h, _) = two_nets();
-    // Place an unmapped 5th resistor in clear board space and refresh accepted baseline.
-    let rev = h.state().session.revision();
-    h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":30_000_000,"y_nm":0,"expected_revision":rev}));
-    assert!(h.state().message.is_none(), "{:?}", h.state().message);
-    let r5_symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
-    let rev = h.state().session.revision();
-    h.state_mut().run(
-        PLACE_FOOTPRINT,
-        &json!({"symbol":r5_symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":15_000_000,"expected_revision":rev}),
-    );
-    assert!(h.state().message.is_none(), "{:?}", h.state().message);
-    h.run();
-    h.query_all_by_label("Fit board").next().unwrap().click();
-    h.run();
+    let (mut h, _) = two_nets_with(true, true);
 
     // Hide NB so only NA's single airwire is painted.
     let nb = ratsnest_nets(&mut h).into_iter().find(|row| row.1 == "NB").unwrap().0;
