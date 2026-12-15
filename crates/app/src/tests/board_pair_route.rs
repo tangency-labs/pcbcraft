@@ -516,12 +516,13 @@ fn a_pad_of_another_net_explains_why_the_pair_cannot_end_there() {
     assert_eq!(pair.fixed_centerline().map(<[_]>::len), Some(1), "no vertex on the pad");
     assert_eq!(h.state().session.revision(), revision);
 
-    let pos = at(&h, p(wrong.x_nm, wrong.y_nm - 2 * MM));
+    // A join the command accepts: a click now waits for its dry run, and a join along the start
+    // pads' axis is refused because one track would pass the other pad.
+    let pos = at(&h, p(0, -2 * MM));
     h.hover_at(pos);
     h.run();
     assert_eq!(h.state().views.active.board.tracks.pair.off_route(), None);
-    click_canvas_at(&mut h, pos);
-    h.run();
+    click_board(&mut h, p(0, -2 * MM));
     assert_eq!(h.state().message, None, "the next vertex takes the message away");
 
     // On the other layer these pads have no copper to end on.
