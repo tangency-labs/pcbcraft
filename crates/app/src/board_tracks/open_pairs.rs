@@ -219,10 +219,14 @@ impl OpenPair {
         };
         // Where the line of the open tracks lies behind the way the route leaves `last`, as past a
         // join's stub, reaching it at an angle would turn back: the route turns their way at once
-        // and steps sideways onto their line.
+        // and steps sideways onto their line halfway, at once so that it runs straight into the ends,
+        // leaving the step as much room ahead as it is wide.
         let dot = |a: (i64, i64), b: (i64, i64)| i128::from(a.0) * i128::from(b.0) + i128::from(a.1) * i128::from(b.1);
-        if ahead > 0 && at > 0 && dot((to.x_nm - last.x_nm, to.y_nm - last.y_nm), out) < 0 && dot(out, d) >= 0 {
-            steps.push(SidewaysStep { at, early: flipped });
+        let first = (ahead - beside.abs()) / 2;
+        if first > 0 && at > 0 && dot((to.x_nm - last.x_nm, to.y_nm - last.y_nm), out) < 0 && dot(out, d) >= 0 {
+            let first = ahead_on(d, first);
+            line.push(Point { x_nm: last.x_nm + d.0 * first, y_nm: last.y_nm + d.1 * first });
+            steps.push(SidewaysStep { at: at + 1, early: true });
             line.push(to);
             return (line, steps);
         }
@@ -340,13 +344,13 @@ mod tests {
     }
 
     /// Past a join's stub that overshoots the open tracks' line, the route turns their way at once
-    /// and steps sideways onto it instead of turning back at an angle.
+    /// and steps sideways onto it halfway instead of turning back at an angle.
     #[test]
     fn a_route_past_the_line_steps_back_onto_it() {
         let fixed = [p(9_000_000, 2_000_000), p(10_400_000, 2_000_000)];
         let (line, steps) = down().course(&fixed, &[], APPROACH);
-        assert_eq!(line, [fixed[0], fixed[1], p(10_000_000, 5_000_000)]);
-        assert_eq!(steps, [SidewaysStep { at: 1, early: true }]);
+        assert_eq!(line, [fixed[0], fixed[1], p(10_400_000, 3_300_000), p(10_000_000, 5_000_000)]);
+        assert_eq!(steps, [SidewaysStep { at: 2, early: true }]);
     }
 
     /// Not flipped, a route leaves pads straight and goes on from a vertex as it came, with a 45° leg
