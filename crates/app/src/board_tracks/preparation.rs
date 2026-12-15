@@ -743,6 +743,9 @@ mod tests {
         assert_eq!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks()[0].end.x_nm, 99_000_000);
     }
 
+    /// The corner reductions of a checked route belong to its points: a route with other points
+    /// gets none of them, and asking for a new route drops the old ready result before the new
+    /// one is answered.
     #[test]
     fn a_retargeted_route_drops_the_previous_corner_reductions() {
         let (s, view, layer) = fixture();

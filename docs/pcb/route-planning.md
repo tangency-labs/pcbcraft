@@ -670,7 +670,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    status-bar message.
 2. Until the next click, the pair starts at the pointer and each track fans out from its pad
    to it. **/** switches whether the tracks converge next to the pads or next to the pair
-   (`start_converge`). Click where the pair should start running together.
+   (`start_converge`). Click where the pair should start running together: the click fixes that
+   point and one pitch of the pair leading straight away from the pads, so the next leg can turn.
 3. From there the centerline follows the pointer in the single-track posture: a straight leg
    and a 45° leg, swapped with **/**. **Ctrl+/** switches to a horizontal and a vertical leg,
    with 90° corners, and back, as for single tracks. A leg that would turn back on the route by

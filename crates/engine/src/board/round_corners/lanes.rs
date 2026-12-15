@@ -28,7 +28,8 @@ pub(in crate::board) struct RoundedLane {
     pub(in crate::board) corners: Vec<Point>,
     /// How much shorter the shared bends make the lane.
     pub(in crate::board) shared_saved_nm: f64,
-    /// How much shorter each bend of its own makes the lane, with the segment that arrives there.
+    /// How much shorter each bend of its own makes the lane, with the segment that arrives there,
+    /// and what is left of a segment that only its own bends used up, with that segment.
     pub(in crate::board) own_saved_nm: Vec<(usize, f64)>,
 }
 
@@ -72,11 +73,15 @@ pub(in crate::board) fn round_lanes(
             }
             let (tracks, dropped) = shorten(&lane.tracks, &plans, Radius::Nm(radius_nm), Remainders::JoinLaneArcs, |track| name(index, track))?;
             let saved = |plan: &Planned| plan.replaced_nm - plan.arc.length_nm().unwrap_or_default() as f64;
+            // What was left of a segment the arcs used up belongs with the bends that used it: the
+            // shared run when a shared bend took part of it, else the track's own bend on that side.
+            let by_shared = |index: usize| plans[..shared].iter().any(|plan| plan.corner.incoming.0 == index || plan.corner.outgoing.0 == index);
+            let (run_rest, own_rest): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|(index, _)| by_shared(*index));
             Ok(RoundedLane {
                 tracks,
                 corners: plans.iter().map(|plan| plan.corner.at).collect(),
-                shared_saved_nm: plans[..shared].iter().map(saved).sum::<f64>() + dropped.values().sum::<f64>(),
-                own_saved_nm: plans[shared..].iter().map(|plan| (plan.corner.incoming.0, saved(plan))).collect(),
+                shared_saved_nm: plans[..shared].iter().map(saved).sum::<f64>() + run_rest.iter().map(|(_, nm)| nm).sum::<f64>(),
+                own_saved_nm: plans[shared..].iter().map(|plan| (plan.corner.incoming.0, saved(plan))).chain(own_rest).collect(),
                 arcs: plans.into_iter().map(|plan| plan.arc).collect(),
             })
         })

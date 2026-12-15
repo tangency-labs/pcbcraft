@@ -249,6 +249,26 @@ fn closely_spaced_starts_spread_at_the_bundle() {
     assert_eq!(first[0].y_nm, first[1].y_nm, "the track leaves its pad straight: {first:?}");
 }
 
+/// Review of #1523: where two bends of a track's own fan use up a segment, what is left of it
+/// counts towards the fan, not the coupled run. The run after the last fan corner is reported at
+/// its full length.
+#[test]
+fn a_fan_segment_the_arcs_use_up_does_not_shorten_the_parallel_run() {
+    let mut f = fixture(2, 700_000, p(30 * MM, 5 * MM));
+    let mut params = request(&f, &[p(10 * MM, 5_350_000), p(27 * MM, 5_350_000)]);
+    params["gap_nm"] = json!(900_000);
+    params["corner_radius_nm"] = json!(MM);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params).unwrap();
+    for net in reply["route_bundle"]["nets"].as_array().unwrap() {
+        let points: Vec<Point> = serde_json::from_value(net["points"].clone()).unwrap();
+        let run = geometry::distance(points[points.len() - 2], points[points.len() - 1]);
+        assert_eq!(net["parallel_nm"].as_i64().unwrap(), run.round() as i64, "{net}");
+        let parts = net["parallel_nm"].as_i64().unwrap() + net["fan_in_nm"]["start"].as_i64().unwrap();
+        assert!((parts - net["length_nm"].as_i64().unwrap()).abs() <= 1, "{net}");
+    }
+}
+
 /// A centerline may run from between the start pads to between the end pads. The tracks then join
 /// the bundle as soon as their 45° legs allow, at both ends.
 #[test]
