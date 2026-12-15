@@ -151,6 +151,13 @@ pub(crate) fn check_turns(points: &[Point], numbers: &[usize]) -> Result<(), Str
     Ok(())
 }
 
+/// Both [`check_segments`] and [`check_turns`] for a centerline without sideways steps, naming
+/// points and segments by their own indices.
+pub(crate) fn check_centerline(points: &[Point]) -> Result<(), String> {
+    check_segments(points, |_| false)?;
+    check_turns(points, &(0..points.len()).collect::<Vec<_>>())
+}
+
 /// One offset track, or why the pitch does not fit a bend.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Offset {
