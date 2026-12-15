@@ -128,16 +128,22 @@ impl Draft {
     }
 
     /// The centerline to `target` from the join on, as the command gets it (see
-    /// [`Self::from_join`]): to a free point as [`Self::course_to`] extends it, towards pads without
-    /// moving their midpoint but stopping short of it where the pads lie farther apart than the
-    /// pitch (see [`split_before_pads`]), and straight into open tracks.
+    /// [`Self::from_join`]): to a free point as [`Self::course_to`] extends it, to pads centred on
+    /// them and square to them where there is room (see [`pad_entry`]), else to their midpoint, and
+    /// straight into open tracks.
     fn course(&self, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
         match target {
             Target::Free(point) => self.from_join(*point, style, true),
             Target::Pads(ends) => {
-                let (mut points, steps) = self.from_join(ends.midpoint(), style, false);
-                split_before_pads(&mut points, ends, style.sizes.pitch_nm);
-                (points, steps)
+                let from = self.points.last().copied().unwrap_or_else(|| self.start.midpoint());
+                match pad_entry(from, ends, style.sizes.pitch_nm) {
+                    Some((lead, split)) => {
+                        let (mut points, steps) = self.from_join(lead, style, false);
+                        points.push(split);
+                        (points, steps)
+                    }
+                    None => self.from_join(ends.midpoint(), style, false),
+                }
             }
             Target::Open(open) => {
                 let (a, b) = (self.start.positive.center, self.start.negative.center);
@@ -651,34 +657,36 @@ fn centerline(draft: &Draft, target: &Target, style: Style) -> (Vec<Point>, Vec<
 /// Two pitches of straight track into each end pad after its 45° leg, as at the start pads.
 const PAD_ENTRY_PITCHES: i64 = 2;
 
-/// Stop a centerline that ends at the midpoint of `ends` short of it, so each track leaves the
-/// coupled run with a 45° leg and runs into its pad along the run's direction, as it leaves the
-/// start pads, instead of turning 90° at the pads. The last vertex moves back along the last leg
-/// by how far each pad lies outside the pitch across the run, plus [`PAD_ENTRY_PITCHES`] pitches.
-/// Unchanged when the pads lie no farther apart across the run than `pitch_nm`, when the last leg
-/// is not horizontal, vertical or 45°, or when it is not longer than that distance.
-fn split_before_pads(points: &mut [Point], ends: &Ends, pitch_nm: i64) {
-    let [.., from, to] = points else { return };
-    let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
-    let diagonal = dx != 0 && dy != 0;
-    if diagonal && dx.abs() != dy.abs() {
-        return;
-    }
-    let length = (dx as f64).hypot(dy as f64);
-    let (ux, uy) = (dx as f64 / length, dy as f64 / length);
+/// Where a route from `from` to the pads `ends` lines up with them and where it splits, as
+/// `(lead, split)`: both on the line through the pads' midpoint square to the line between the pads,
+/// on the side `from` is on. The split lies back from the midpoint by how far each pad lies outside
+/// the pitch, plus [`PAD_ENTRY_PITCHES`] pitches, so each track leaves the run with a 45° leg and
+/// runs into its pad straight, as it leaves the start pads; the lead lies one pitch further back,
+/// so the run reaches the split along that line. `None` when the line between the pads is not
+/// horizontal, vertical or 45°, or `from` is not farther from the pads than the lead along it.
+fn pad_entry(from: Point, ends: &Ends, pitch_nm: i64) -> Option<(Point, Point)> {
     let (a, b) = (ends.positive.center, ends.negative.center);
-    let across = ((a.x_nm - b.x_nm) as f64 * -uy + (a.y_nm - b.y_nm) as f64 * ux).abs();
-    let outside = (across - pitch_nm as f64) / 2.;
-    if !(outside > 0.) {
-        return;
+    let (ax, ay) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
+    if (ax == 0 && ay == 0) || (ax != 0 && ay != 0 && ax.abs() != ay.abs()) {
+        return None;
     }
-    let back = outside + (PAD_ENTRY_PITCHES * pitch_nm) as f64;
-    if back >= length {
-        return;
+    let middle = ends.midpoint();
+    // A unit step square to the pads, pointing from `from` towards them.
+    let (mut nx, mut ny) = (-ay.signum(), ax.signum());
+    let ahead = (middle.x_nm - from.x_nm) * nx + (middle.y_nm - from.y_nm) * ny;
+    if ahead < 0 {
+        (nx, ny) = (-nx, -ny);
     }
-    // Along a 45° leg both coordinates move by the same whole number of nanometres.
-    let step = if diagonal { (back / std::f64::consts::SQRT_2).round() as i64 } else { back.round() as i64 };
-    *to = Point { x_nm: to.x_nm - dx.signum() * step, y_nm: to.y_nm - dy.signum() * step };
+    let diagonal = nx != 0 && ny != 0;
+    let scale = if diagonal { std::f64::consts::SQRT_2 } else { 1. };
+    let across = (ax as f64).hypot(ay as f64);
+    let back = (across - pitch_nm as f64).max(0.) / 2. + (PAD_ENTRY_PITCHES * pitch_nm) as f64;
+    // Whole nanometres per axis; along a 45° line both coordinates move alike.
+    let step = |length: f64| (length / scale).round() as i64;
+    let at = |length: f64| Point { x_nm: middle.x_nm - nx * step(length), y_nm: middle.y_nm - ny * step(length) };
+    let (split, lead) = (at(back), at(back + pitch_nm as f64));
+    let distance = ((middle.x_nm - from.x_nm) * nx + (middle.y_nm - from.y_nm) * ny).abs() as f64 * scale / if diagonal { 2. } else { 1. };
+    (distance > back + pitch_nm as f64).then_some((lead, split))
 }
 
 /// `steps` with each vertex index moved by `by`; a step that would fall before the first vertex is
@@ -1276,32 +1284,27 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
 mod tests {
     use super::*;
 
-    /// End pads farther apart than the pitch stop the run short of their midpoint by the room for a
-    /// 45° leg and a straight entry; close pads and a short last leg keep it.
+    /// A route to end pads comes in centred on them and square to them: a lead one pitch before the
+    /// split, which lies back from their midpoint by how far the pads lie outside the pitch plus two
+    /// pitches. Without room, or for pads at an odd angle, there is none.
     #[test]
-    fn a_route_to_pads_wider_than_the_pitch_splits_before_them() {
+    fn a_route_to_pads_lines_up_square_to_them_before_it_splits() {
         const MM: i64 = 1_000_000;
         let p = |x_nm, y_nm| Point { x_nm, y_nm };
         let pad = |number: &str, center| Pad { footprint: "C".into(), number: number.into(), center };
         let ends = |a, b| Ends { positive: pad("1", a), negative: pad("2", b) };
         let pitch = 400_000;
-        // Stacked 4 mm apart across a run from the left: 1.8 mm outside the pitch, plus 0.8 mm.
-        let mut line = [p(0, 0), p(20 * MM, 0)];
-        split_before_pads(&mut line, &ends(p(20 * MM, -2 * MM), p(20 * MM, 2 * MM)), pitch);
-        assert_eq!(line, [p(0, 0), p(17_400_000, 0)]);
-        // A 45° approach moves both coordinates alike.
-        let mut line = [p(0, 0), p(10 * MM, 10 * MM)];
-        split_before_pads(&mut line, &ends(p(9 * MM, 11 * MM), p(11 * MM, 9 * MM)), pitch);
-        let back = ((2. * 2f64.sqrt() * MM as f64 - pitch as f64) / 2. + 2. * pitch as f64) / 2f64.sqrt();
-        assert_eq!(line[1], p(10 * MM - back.round() as i64, 10 * MM - back.round() as i64));
-        // Pads within the pitch across the run, or a last leg too short, keep the midpoint.
-        for (end, pads) in
-            [(p(20 * MM, 0), ends(p(20 * MM, -150_000), p(20 * MM, 150_000))), (p(2 * MM, 0), ends(p(2 * MM, -2 * MM), p(2 * MM, 2 * MM)))]
-        {
-            let mut line = [p(0, 0), end];
-            split_before_pads(&mut line, &pads, pitch);
-            assert_eq!(line[1], end);
-        }
+        // Stacked 4 mm apart, reached from the upper left: 1.8 mm outside the pitch, plus 0.8 mm.
+        let stacked = ends(p(20 * MM, -2 * MM), p(20 * MM, 2 * MM));
+        assert_eq!(pad_entry(p(0, -5 * MM), &stacked, pitch), Some((p(17 * MM, 0), p(17_400_000, 0))));
+        // From the other side the line runs the other way.
+        assert_eq!(pad_entry(p(40 * MM, 3 * MM), &stacked, pitch), Some((p(23 * MM, 0), p(22_600_000, 0))));
+        // Pads side by side within the pitch still get the straight lead-in.
+        let close = ends(p(-150_000, 10 * MM), p(150_000, 10 * MM));
+        assert_eq!(pad_entry(p(MM, 0), &close, pitch), Some((p(0, 8_800_000), p(0, 9_200_000))));
+        // Too near, or pads at an odd angle, give none.
+        assert_eq!(pad_entry(p(19 * MM, 0), &stacked, pitch), None);
+        assert_eq!(pad_entry(p(0, 0), &ends(p(20 * MM, -2 * MM), p(21 * MM, 2 * MM)), pitch), None);
     }
 
     /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
