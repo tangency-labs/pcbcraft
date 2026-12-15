@@ -243,7 +243,8 @@ fn the_first_click_fixes_the_join_and_slash_switches_where_the_tracks_converge()
     h.run();
     let other = if at_pads { "pair" } else { "pads" };
     preview_where(&mut h, join, |request| request["start_converge"] == other);
-    assert_ne!(turns_at_pad(h.state().views.active.board.tracks.pair.preview_tracks().unwrap()[0]), at_pads, "/ moved where they converge");
+    let tracks = h.state().views.active.board.tracks.pair.preview_tracks().unwrap();
+    assert_ne!(turns_at_pad(tracks[0]), at_pads, "/ moved where they converge: {tracks:?}");
     h.key_press(Key::Slash);
     h.run();
     let back = if at_pads { "pads" } else { "pair" };
