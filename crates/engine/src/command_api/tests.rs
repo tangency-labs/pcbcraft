@@ -1289,17 +1289,17 @@ fn a_nullable_tagged_one_of_compares_as_a_tagged_list() {
         json!({"type": "object", "additionalProperties": false, "required": ["kind", "id"],
             "properties": {"kind": {"const": tag}, "id": {"type": "string"}}})
     };
-    let null = json!({"type": "null"});
+    let none = json!({"type": "null"});
     let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"reference": {"oneOf": arms}}});
-    let old = wrap(json!([arm("net"), arm("path"), null]));
-    let changes = differences(old.clone(), wrap(json!([arm("net"), arm("path"), arm("pair"), null])));
+    let old = wrap(json!([arm("net"), arm("path"), none.clone()]));
+    let changes = differences(old.clone(), wrap(json!([arm("net"), arm("path"), arm("pair"), none.clone()])));
     assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:")), "{changes:?}");
     for (case, new) in [
         ("null dropped", json!([arm("net"), arm("path"), arm("pair")])),
-        ("arm removed", json!([arm("net"), null])),
-        ("arm retagged", json!([arm("net"), arm("pad"), null])),
-        ("untagged arm", json!([arm("net"), arm("path"), {"type": "string"}, null])),
-        ("second null", json!([arm("net"), arm("path"), null, null])),
+        ("arm removed", json!([arm("net"), none.clone()])),
+        ("arm retagged", json!([arm("net"), arm("pad"), none.clone()])),
+        ("untagged arm", json!([arm("net"), arm("path"), {"type": "string"}, none.clone()])),
+        ("second null", json!([arm("net"), arm("path"), none.clone(), none.clone()])),
     ] {
         let changes = differences(old.clone(), wrap(new));
         assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
