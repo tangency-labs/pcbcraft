@@ -310,6 +310,11 @@ struct Sources<'a> {
 }
 
 impl Sources<'_> {
+    /// The shapes of one layer, chosen by its purpose: copper, the openings of a sided mask
+    /// layer, the legend of a sided silkscreen layer, the outline paths drawn on this outline
+    /// layer, and the drawn lines of any other layer. Refuses with the reason when the layer's
+    /// content cannot be resolved, such as an invalid board profile or an unresolved mask
+    /// opening, and as each source refuses.
     fn layer(&self, layer: &Layer) -> Result<Vec<Shape>, String> {
         match (layer.purpose, layer.side) {
             (LayerPurpose::Copper, _) => self.copper(layer.id),
