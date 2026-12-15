@@ -824,9 +824,11 @@ pub(super) fn interact(
         };
         let at = pair_grid_target(pointer, camera, rect, draft.start.midpoint(), !ui.input(|input| input.modifiers.ctrl));
         let (diagonal_first, sizes) = (state.pair.diagonal_first, (state.pair.width_nm, state.pair.gap_nm));
-        // A via pair on the join's stub sits at the stub's end, as a click there adds nothing; the
+        // A via pair on the join's stub, or less than a pair pitch past the last fixed vertex, sits
+        // on that vertex: a leg that short leaves the tracks no room to step out to the vias. The
         // centerline keeps to the limit that clicks keep to.
-        let points = if on_stub(&draft.points, at) { draft.points.clone() } else { centerline_to(&draft.points, at, diagonal_first, sizes) };
+        let near = draft.points.last().is_some_and(|last| distance2(*last, at) < i128::from(sizes.0 + sizes.1).pow(2));
+        let points = if on_stub(&draft.points, at) || near { draft.points.clone() } else { centerline_to(&draft.points, at, diagonal_first, sizes) };
         if points.len() > MAX_CENTERLINE_POINTS + 1 {
             out.error =
                 Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
