@@ -59,11 +59,28 @@ fn separate_layers_are_saved_as_a_zip() {
     click(&mut h, "Select all");
     h.get_by_role_and_label(egui::Role::ComboBox, "Files").click();
     h.run();
-    click(&mut h, "One file per layer (ZIP)");
+    click(&mut h, "One file per layer");
     click(&mut h, "Export");
     let (name, bytes) = h.state().fabrication_exports.captured_file.clone().unwrap();
     assert!(name.ends_with("-DXF.zip"), "{name}");
     assert!(bytes.starts_with(b"PK"));
+}
+
+/// One file per layer with a single file chosen saves that DXF itself, not a ZIP, and the
+/// window says that only several files are packaged.
+#[test]
+fn one_separate_file_is_saved_as_a_dxf() {
+    let mut h = dxf_harness();
+    click_ribbon(&mut h, "Export board layers as DXF", "Fabrication", "Export DXF");
+    click(&mut h, "Holes");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Files").click();
+    h.run();
+    click(&mut h, "One file per layer");
+    assert!(h.query_by_label("Several files are saved as one ZIP; a single file is saved as DXF.").is_some());
+    click(&mut h, "Export");
+    let (name, bytes) = h.state().fabrication_exports.captured_file.clone().unwrap();
+    assert!(name.ends_with(".dxf"), "{name}");
+    assert!(!bytes.starts_with(b"PK"));
 }
 
 /// Nothing chosen disables Export, and a bad coordinate or a refusal is shown in the window.
