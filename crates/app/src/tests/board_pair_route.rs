@@ -545,6 +545,13 @@ fn a_pair_routed_from_both_sides_meets_in_the_middle() {
     let mut h = pair_board(true);
     let [left, right] = [0, PITCH].map(|x| footprint_at(&h, x));
     let (middle, line) = (5 * MM, -2_547_300);
+    // Close enough that a pointer 2 mm from the open ends is well clear of their snap.
+    let shown = |h: &Harness<'_, PcbApp>| at(h, p(middle + 2 * MM, line)).x - at(h, p(middle, line)).x;
+    if shown(&h) < 40. {
+        let zoom = h.state().views.active.camera.zoom() * 40. / shown(&h);
+        h.state_mut().views.active.camera.set_zoom(zoom);
+        h.run();
+    }
     for radius in [0, 300_000] {
         let pair = &mut h.state_mut().views.active.board.tracks.pair;
         pair.select(crate::board_tracks::pair::Size::Radius, radius).unwrap();

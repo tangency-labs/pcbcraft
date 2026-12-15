@@ -129,7 +129,7 @@ impl Draft {
     }
 
     /// The centerline to `target` from the join on, as the command gets it (see
-    /// [`Self::from_join`]): to a free point as [`Self::course_to`] extends it, to pads without
+    /// [`Self::course_after_join`]): to a free point as [`Self::course_to`] extends it, to pads without
     /// moving their midpoint, and straight into open tracks.
     fn course(&self, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
         match target {
