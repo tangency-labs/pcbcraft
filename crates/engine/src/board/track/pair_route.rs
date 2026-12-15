@@ -790,7 +790,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                onward: geometry::Vector,
                (key, converge): (&str, Option<&str>),
                clear: &dyn Fn(&[Point]) -> Result<bool, CommandError>|
-     -> Result<(Vec<Point>, Vec<(Point, i64)>), CommandError> {
+     -> Result<Way, CommandError> {
         // Asked to converge next to the pair, the track skips the step just past the pad.
         let near = converge != Some("pair");
         let usable = |points: &[Point]| -> Result<bool, CommandError> { if converge.is_some() { Ok(true) } else { clear(points) } };
@@ -1201,6 +1201,10 @@ impl Session {
         self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Pair routing returned no report.".into()))
     }
 }
+
+/// A track's way between a pad and the coupled run: its points, and the bends to round with
+/// their radii in nanometres.
+type Way = (Vec<Point>, Vec<(Point, i64)>);
 
 #[cfg(test)]
 mod tests;
