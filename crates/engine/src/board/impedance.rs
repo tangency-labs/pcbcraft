@@ -1027,10 +1027,38 @@ pub(crate) fn trial_schema() -> Value {
     })
 }
 
-/// Catalog check of the command's `cross_section` parameter: an object. The command decodes and
-/// validates it, naming any missing or invalid field.
+/// Serde also accepts positional arrays for structs and tagged objects for unit variants.
+/// Spans, coated covers and selectors instead have named fields with scalar values.
+fn is_scalar_object(value: &Value) -> bool {
+    value.as_object().is_some_and(|fields| fields.values().all(|v| !v.is_array() && !v.is_object()))
+}
+
+/// An empty selector object leaves Dk unselected. Check field types and values at decode time.
+pub(crate) fn check_selector_shape(value: &Value) -> Result<(), &'static str> {
+    is_scalar_object(value).then_some(()).ok_or("must be a dielectric report selector object with scalar fields")
+}
+
+/// Check the section's JSON shapes before decoding. Leave required fields and physical
+/// constraints to the decoder and `validate_cross_section` so they retain their diagnostics.
 pub(crate) fn check_cross_section_param(value: &Value) -> Result<(), &'static str> {
-    if value.is_object() { Ok(()) } else { Err("must be a cross_section object, as returned by an earlier result") }
+    if !value.is_object() {
+        return Err("must be a cross_section object, as returned by an earlier result");
+    }
+    if value.get("topology").is_some_and(|topology| !topology.is_string()) {
+        return Err("cross_section.topology must be a string");
+    }
+    if let Some(spans) = value.get("reference_spans")
+        && !spans.as_array().is_some_and(|items| items.iter().all(is_scalar_object))
+    {
+        return Err("cross_section.reference_spans must list span objects with scalar fields");
+    }
+    if let Some(cover) = value.get("cover")
+        && cover != "uncoated"
+        && !cover.get("coated").is_some_and(is_scalar_object)
+    {
+        return Err("cross_section.cover must be 'uncoated' or contain a cross_section.cover.coated object with scalar fields");
+    }
+    Ok(())
 }
 
 /// Validate request parameters that are independent of board stackup state.
@@ -1829,7 +1857,17 @@ struct CommandParams {
 impl Session {
     /// Execute read-only `pcb.calculate_impedance` without mutating the project or history: resolve
     /// the cross-section from the board stackup, or evaluate a caller's `cross_section` as given.
+    /// Refuse positional inputs even when called without catalog validation.
     pub(crate) fn board_calculate_impedance(&self, params: &Value) -> Result<Value, CommandError> {
+        if !params.is_object() {
+            return Err(CommandError::InvalidParams("expected an object of impedance parameters".into()));
+        }
+        if let Some(section) = params.get("cross_section") {
+            check_cross_section_param(section).map_err(|message| CommandError::InvalidParams(message.into()))?;
+        }
+        if let Some(selector) = params.get("selector") {
+            check_selector_shape(selector).map_err(|message| CommandError::InvalidParams(message.into()))?;
+        }
         let parsed: CommandParams =
             serde_json::from_value(params.clone()).map_err(|error| CommandError::InvalidParams(format!("invalid impedance parameters: {error}")))?;
         let project = self.open_project()?;

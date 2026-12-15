@@ -631,6 +631,33 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
     }
 }
 
+/// Both the catalog and the handler must reject noncanonical Serde representations before
+/// a positional value can select a report or supply a confirmed section.
+#[test]
+fn command_requires_named_impedance_objects() {
+    let command = crate::command(CALCULATE_IMPEDANCE).unwrap();
+    let session = complete_stack(2);
+    let layers = copper_layers(session.project().unwrap().board_setup().unwrap());
+    let stack = serde_json::to_value(forward_request(layers[0], vec![layers[1]], Topology::SurfaceMicrostrip)).unwrap();
+    let trial = json!({"mode":"forward", "width_nm":100_000, "cross_section":hand_section()});
+    for (base, path, invalid) in [
+        (&stack, "/selector", json!([1_000_000_000])),
+        (&stack, "/selector", json!({"basis":{"typical":null}})),
+        (&stack, "/selector", json!({"value_kind":{"design":null}})),
+        (&trial, "/cross_section/topology", json!({"surface_microstrip":null})),
+        (&trial, "/cross_section/reference_spans/0", json!(["back", 100_000])),
+        (&trial, "/cross_section/reference_spans/0/side", json!({"back":null})),
+        (&trial, "/cross_section/cover/coated", json!([20_000, "request", 3_800_000, "request"])),
+        (&trial, "/cross_section/cover/coated/height_source", json!({"request":null})),
+        (&trial, "/cross_section/cover/coated/dk_source", json!({"stackup_mask":null})),
+    ] {
+        let mut params = base.clone();
+        *params.pointer_mut(path).unwrap() = invalid;
+        assert!(matches!(crate::check_params(command, &params), Err(CommandError::InvalidParams(_))), "{params}");
+        assert!(matches!(session.board_calculate_impedance(&params), Err(CommandError::InvalidParams(_))), "{params}");
+    }
+}
+
 /// Execute the same requests as the Draft 2020-12 discovery test. Without a stackup, a valid
 /// layer request reports missing input; a confirmed section needs no stackup, but has no model.
 /// Invalid requests must instead fail with the offending field, even without a stackup.
@@ -928,6 +955,9 @@ fn one_dk_report_still_requires_an_explicit_selector() {
     params.as_object_mut().unwrap().remove("selector");
     let omitted = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
     assert_eq!(omitted["impedance"]["missing_inputs"][0]["kind"], "dielectric_selector_required");
+    params["selector"] = json!({});
+    let empty = session.execute(CALCULATE_IMPEDANCE, &params).unwrap();
+    assert_eq!(empty["impedance"]["missing_inputs"][0]["kind"], "dielectric_selector_required");
 }
 
 /// Reject zero Hz on the typed route, and reject zero and explicitly null criteria at the

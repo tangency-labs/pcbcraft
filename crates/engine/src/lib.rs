@@ -1733,9 +1733,10 @@ impl ParamKind {
             Self::ImpedanceCoverHeight => Err("must be a positive whole number of nanometers, at most 100 mm"),
             Self::ImpedanceCoverDk if value.as_u64().is_some_and(|dk| dk > 1_000_000 && dk <= 1_000_000_000) => Ok(()),
             Self::ImpedanceCoverDk => Err("must be above 1 and at most 1000, in whole millionths"),
-            Self::ImpedanceSelector => serde_json::from_value::<board::impedance::DielectricSelector>(value.clone())
-                .map(|_| ())
-                .map_err(|_| "must be a dielectric report selector object"),
+            Self::ImpedanceSelector => {
+                board::impedance::check_selector_shape(value)?;
+                board::impedance::DielectricSelector::deserialize(value).map(|_| ()).map_err(|_| "must be a dielectric report selector object")
+            }
             Self::HoleSpacing if serde_json::from_value::<board::rules::HoleSpacing>(value.clone()).is_ok_and(|s| s.validate().is_ok()) => Ok(()),
             Self::HoleSpacing => Err("must be an object of optional hole_to_hole_nm and hole_to_copper_nm lengths"),
             Self::SolderMask
@@ -4208,7 +4209,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "reference_layers",
                 required: false,
-                summary: "One reference copper layer UUID for microstrip or two for stripline; required unless cross_section is given",
+                summary: "Required unless cross_section is given: one reference UUID for microstrip or two for stripline, all distinct from signal_layer",
                 kind: ParamKind::ImpedanceReferenceLayers,
             },
             Param {
@@ -4240,7 +4241,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "selector",
                 required: false,
-                summary: "Explicit dielectric report selector conditions",
+                summary: "Select a dielectric report for stackup Dk; omit when reusing cross_section",
                 kind: ParamKind::ImpedanceSelector,
             },
             Param {
@@ -4252,7 +4253,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "cross_section",
                 required: false,
-                summary: "A cross_section returned by an earlier result, passed back to vary only the trial width or gap",
+                summary: "Reuse a confirmed section for a new trial; symmetric_stripline requires equal front and back span heights",
                 kind: ParamKind::ImpedanceCrossSection,
             },
             Param {

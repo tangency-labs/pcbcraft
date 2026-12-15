@@ -157,13 +157,18 @@ reports Dk/Df at several frequencies and identifies measurement methods. This
 supports retaining the conditions alongside each value instead of storing one
 unqualified constant. The tests use original synthetic data, not that product's
 values. The material record does not select reports, interpolate frequencies or combine
-plies. A `pcb.calculate_impedance` request must select a report explicitly (by index or matching
-conditions); it does not interpolate or combine mixed plies into an effective Dk. Over a surface
-signal it reads the cover height and Dk from that side's recorded solder mask, unless the request
-gives them, and reports the source of each value. A caller's model preference is recorded
-separately from the method's name and does not select a method. `pcb.estimate_impedance` uses a
-pinned material's Dk only when all of its Dk reports agree and takes one cover override for both
-values; see [impedance](impedance.md).
+plies.
+
+To resolve Dk from the board stackup, `pcb.calculate_impedance` needs an explicit `selector`
+(report index or matching conditions). It does not interpolate or combine mixed plies into an
+effective Dk. For a coated surface signal, each cover value (height and Dk) comes from the
+request or that side's recorded solder mask. The result records each source. When reusing a
+confirmed `cross_section`, omit `selector`: the section already supplies Dk and any cover.
+A caller's model preference is recorded separately from the method's name and does not select
+a method.
+
+`pcb.estimate_impedance` uses a pinned material's Dk only when all of its Dk reports agree
+and takes one cover override for both values; see [impedance](impedance.md).
 
 ### Thermal and insulation reports
 

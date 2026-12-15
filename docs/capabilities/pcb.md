@@ -116,10 +116,11 @@
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
-- `pcb.calculate_impedance` inspects the board stackup without editing it. Supply `selector.report_index`
-  or report conditions such as `selector.frequency_hz` to select one pinned Dk report explicitly, even
-  when only one report contains Dk. Omit unused criteria rather than setting them to `null`; frequency
-  must be a positive integer in Hz and `report_index` is a 0-based `u32` index. When supplied, `width_nm`
+- `pcb.calculate_impedance` is read-only. To resolve Dk from the board stackup, supply
+  `selector.report_index` or conditions such as `selector.frequency_hz` to select one pinned report,
+  even when only one report contains Dk. An empty `selector` object selects nothing. Omit unused
+  criteria rather than setting them to `null`. Frequency must be a positive integer in Hz and
+  `report_index` is a 0-based `u32` index. When supplied, `width_nm`
   and `gap_nm` must be positive integer nanometers within the board coordinate range; `forward` requires
   `width_nm` (plus `gap_nm` for differential topologies), `inverse_width` requires `target_z0_milliohm` for
   single-ended topologies or `gap_nm` and `target_zdiff_milliohm` for differential topologies, and
@@ -128,8 +129,14 @@
   unknown copper layer UUID, is refused with an invalid-parameters error naming it. Missing or
   ambiguous stackup, material or cover inputs return `missing_input` with `reasons`, structured
   `missing_inputs` and no `estimate`. A request gives either `cross_section` or `signal_layer`,
-  `reference_layers` and `topology`, never both; the published schema states the two forms. Surface
-  microstrip requires an outer signal layer; stripline references must bracket the signal. Each
+  `reference_layers` and `topology`, never both; the published schema states the two forms.
+  The command also checks relationships the schema cannot express. For a stackup request,
+  `signal_layer` must not occur in `reference_layers`. For a confirmed `symmetric_stripline`
+  section, the front and back spans must have equal `dielectric_thickness_nm`. Violating either
+  requirement is an invalid-parameters error. When present, `selector`, each `reference_spans`
+  entry and the `cover.coated` payload must be objects, not positional arrays. A bare surface uses
+  `cover: "uncoated"` in a confirmed section.
+  Surface microstrip requires an outer signal layer; stripline references must bracket the signal. Each
   reference must be separated from the signal by exactly one dielectric gap and no copper. Stripline
   provenance identifies each reference and gap by physical side, with separate heights; symmetric
   stripline requires equal heights. Stack geometries that break those rules, crossed spans and
@@ -140,8 +147,9 @@
   dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
   back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
   replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs, and a
-  missing or invalid field is refused by name. Over a surface signal the cover height and Dk come from
-  `cover_height_nm` and `cover_dk_millionths` when given (source `request`), otherwise from that side's
+  missing or invalid field is refused by name. For a coated surface in a stackup request, the cover
+  height and Dk come from `cover_height_nm` and `cover_dk_millionths` when given (source `request`),
+  otherwise from that side's
   solder mask recorded in the [stackup](../pcb/board-materials.md) (source `stackup_mask`, rule
   `recorded_mask_thickness_as_cover_over_copper`); an unrecorded mask is `missing_input`, never zero.
   A cover value that is known keeps its value and source in `inputs.cover` (with `source: "unknown"`)
