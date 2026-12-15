@@ -1344,18 +1344,18 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// Group via hits, plated pad drills and finished plated slots by tool.
+    /// Group via hits, plated pad drills and finished plated slots by tool, keyed by written diameter.
     fn plated_drill_hits(self) -> Result<DrillHits, String> {
         let mut holes = DrillHits::new();
         for via in self.vias() {
-            holes.entry(DrillTool { diameter_nm: via.drill_nm, finished: None }).or_default().push([via.at; 2]);
+            holes.entry(DrillTool { diameter_nm: written_drill_nm(via.drill_nm), finished: None }).or_default().push([via.at; 2]);
         }
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
             if let Some(drill) = pad.drill_nm {
                 if drill < DRILL_UNIT_NM / 2 {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
-                holes.entry(DrillTool { diameter_nm: drill, finished: pad.finished_hole }).or_default().push([pad.center; 2]);
+                holes.entry(DrillTool { diameter_nm: written_drill_nm(drill), finished: pad.finished_hole }).or_default().push([pad.center; 2]);
             }
             if let Some(slot) = pad.plated_slot {
                 add_routed_opening(&mut holes, slot, pad.finished_hole, "Plated")?;
@@ -1378,7 +1378,10 @@ impl BoardView<'_> {
                         hole.diameter_nm, footprint.id
                     ));
                 }
-                holes.entry(DrillTool { diameter_nm: hole.diameter_nm, finished: hole.finished_hole }).or_default().push([hole.center; 2]);
+                holes
+                    .entry(DrillTool { diameter_nm: written_drill_nm(hole.diameter_nm), finished: hole.finished_hole })
+                    .or_default()
+                    .push([hole.center; 2]);
             }
             for (_, slot) in footprint.mechanical_slots(definition) {
                 add_routed_opening(&mut holes, slot, None, "Non-plated")?;
@@ -1388,8 +1391,10 @@ impl BoardView<'_> {
     }
 }
 
-/// What one drill tool makes. Holes of one diameter that must meet different requirements get a
-/// tool each. Tools sort by diameter, the ordinary holes of a diameter first.
+/// What one drill tool makes: its written diameter (see [`written_drill_nm`], so diameters that
+/// round to the same 0.001 mm size share a tool) and the requirement its holes meet. Holes of one
+/// diameter that must meet different requirements get a tool each. Tools sort by diameter, the
+/// ordinary holes of a diameter first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct DrillTool {
     diameter_nm: i64,
@@ -1414,7 +1419,7 @@ fn add_routed_opening(
     if start == end && slot.length_nm() != width {
         return Err(format!("{plating} slot endpoints coincide on the board coordinate grid."));
     }
-    holes.entry(DrillTool { diameter_nm: width, finished }).or_default().push([start, end]);
+    holes.entry(DrillTool { diameter_nm: written_drill_nm(width), finished }).or_default().push([start, end]);
     Ok(())
 }
 

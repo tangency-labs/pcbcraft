@@ -664,22 +664,19 @@ Saving retains drawing and layer identities without moving footprints or creatin
 a copper stackup. Open paths are editing geometry, and this slice does not check
 closure across drawings, edge clearance or manufacturing validity.
 
-The interactive route tool supports straight segments only. `pcb.set_arc_tracks`
+The Track tool routes straight segments. `pcb.set_arc_tracks`
 replaces the board's complete list of exact circular records in the open project.
-Save the project separately to write those changes to disk. Boards containing
-arcs support viewing and navigation in PCB Layout when they have no saved
-teardrop intents; a board containing both displays an unsupported-geometry
-notice. The shared clearance query, DRC and zone refill handle arcs on their
+Save the project separately to write those changes to disk. A board cannot hold
+arcs and saved teardrop intents together. The shared clearance query, DRC and zone refill handle arcs on their
 copper layers, and fabrication writes
 [native Gerber arcs](pcb/circular-copper-records.md#gerber-export).
 Board clipboard commands and `pcb.transform_arc_tracks` support arcs; a
 clipboard selection may include footprints, but a fragment cannot combine arcs
 with pinned non-plated holes, plated slots or device supply ranges.
-`pcb.move_items` supports arcs only when no footprint is selected. Canvas
-editing remains unavailable on arc boards.
+Other board edits work beside arcs, but a footprint cannot move while an arc ends
+on one of its pads.
 See [circular copper records](pcb/circular-copper-records.md) for these
-commands and their limits. Undo or remove the records to resume ordinary PCB
-editing.
+commands and the few edits that are still refused.
 
 To route a track, activate a copper layer and press **X**. The crosshair follows
 the pointer, and the target marker shows nearby grid points and copper contacts.
@@ -871,8 +868,8 @@ part rather than separately updating its drawing dependencies. See
 for the result contract. For one placed instance, pass the reported `board`
 and `part_instance` to `library.preview_footprint_revision`. The
 [pad preview](libraries/native-library-sources.md#preview-footprint-pad-changes) shows what
-would change and which straight track ends or through vias would lose contact;
-standalone circular track ends are not checked. Nothing changes until you
+would change and which straight or circular track ends or through vias would lose
+contact. Nothing changes until you
 [apply the reviewed revision](libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
 with `pcb.apply_footprint_revision`. Pass the successful unfiltered preview's
 board, instance, revision and acceptance digest plus a complete terminal map.
