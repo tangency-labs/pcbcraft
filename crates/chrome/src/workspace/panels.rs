@@ -323,10 +323,9 @@ impl Panel {
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        if (!ui.is_enabled()
-            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))))
-            && self.cancel_drag()
-        {
+        let cancel = !ui.is_enabled()
+            || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
+        if cancel && self.cancel_drag() {
             ui.ctx().request_repaint();
         }
         let floating = self.state.position == Position::Floating;

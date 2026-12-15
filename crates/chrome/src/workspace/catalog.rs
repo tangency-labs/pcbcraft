@@ -189,9 +189,8 @@ impl Panel {
     /// compact list is needed. Inherits the host's enabled state so a project dialog can also
     /// disable cards in another window. Returns its actual rectangle and header actions.
     pub fn show(&mut self, ui: &Ui, canvas: Rect, browser: Rect, add: impl FnOnce(&mut Ui, bool)) -> (Rect, PanelAction) {
-        if (!ui.is_enabled() || ui.ctx().input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))))
-            && self.cancel_drag()
-        {
+        let cancel = !ui.is_enabled() || ui.ctx().input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
+        if cancel && self.cancel_drag() {
             ui.ctx().request_repaint();
         }
         let floating = self.position == Position::Floating;

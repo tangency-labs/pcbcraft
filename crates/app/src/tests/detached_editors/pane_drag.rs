@@ -1304,12 +1304,8 @@ fn automatic_review_waits_for_a_pane_drag_to_finish_or_cancel() {
             let at = child_rect(&peer, &target_label).center();
             peer.borrow_mut().events.push(Event::PointerMoved(at));
             h.run();
-            peer.borrow_mut().events.push(Event::PointerButton {
-                pos: at,
-                button: PointerButton::Primary,
-                pressed: false,
-                modifiers: Modifiers::NONE,
-            });
+            let release = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE };
+            peer.borrow_mut().events.push(release);
             h.run();
             assert_eq!(h.state().views.owner(moved), Some(HostId::ROOT));
             assert_eq!(h.state().views.hosts.len(), 1);
