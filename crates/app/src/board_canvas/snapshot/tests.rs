@@ -155,6 +155,7 @@ fn a_picture_paints_what_the_editor_paints() {
                 Default::default(),
                 &Default::default(),
                 None,
+                None,
             );
         }
         let mut output = ctx.end_pass();
