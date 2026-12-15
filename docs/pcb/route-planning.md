@@ -847,7 +847,9 @@ on the view's copper worker, and finishing is one undo step.
    the group then stays as it is. The centerline starts in the middle of the pads and takes the same
    keys as [a pair](#interactive-pair-routing): **/** flips the posture, **Ctrl+/** switches 45° and 90°
    corners, **O** steps sideways, and **.**, **,** or the wheel
-   over the canvas with **Alt** held change the corner radius.
+   over the canvas with **Alt** held change the corner radius. A vertex is fixed only once the dry run
+   for that click passes; a refused click, such as one back along the last run, keeps the route as it
+   was and shows why.
 3. Click another pad of one of the nets to finish there. Every other net ends on its pad nearest to the
    clicked one, on the same footprint if it has one there. The pads of these nets are outlined once the
    route has left its start, and a click on a pad of another net is refused with the name of its net. **Enter**, **End** or a double-click finishes
