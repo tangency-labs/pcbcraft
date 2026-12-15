@@ -565,6 +565,7 @@ fn a_change_at_the_last_point_ends_on_the_via_pair() {
         assert_eq!(report[member]["sections"].as_array().unwrap().len(), 1);
     }
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
 
 /// An explicit convergence the fan cannot take is refused instead of answered with the other
 /// way; the way it can take is kept, and a straight fan ignores the choice.
