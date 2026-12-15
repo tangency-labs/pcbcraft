@@ -1091,17 +1091,14 @@ fn pcb_qr_code_placement_preview_hatches_when_enabled() {
     click(&mut h, "Place");
     assert_eq!(h.state().views.active.board.drawing.tool, Some(crate::board_drawing::Tool::Code));
 
-    let origin = pcb_at(&h, Point { x_nm: 0, y_nm: 0 });
+    let origin = board_at(&h, Point { x_nm: 0, y_nm: 0 });
     h.hover_at(origin);
     h.run();
     let code_box = egui::Rect::from_center_size(origin, egui::vec2(260.0, 260.0));
 
     // OFF: translucent solid mesh, zero hatch strokes.
     assert_eq!(hatch_strokes_in(&h, code_box, Some(silk_color)), 0, "OFF: QR placement preview must not hatch");
-    assert!(
-        mesh_colors_in(&h, code_box).contains(&silk_color.gamma_multiply(0.7)),
-        "OFF: QR placement preview keeps legacy translucent solid ink"
-    );
+    assert!(mesh_colors_in(&h, code_box).contains(&silk_color.gamma_multiply(0.7)), "OFF: QR placement preview keeps legacy translucent solid ink");
 
     // ON: hatched in layer color with translucent fill, strictly bounded.
     h.state_mut().preferences.hatch_unconfirmed_previews = true;
@@ -1180,9 +1177,9 @@ fn pcb_qr_code_move_and_paste_previews_hatch_when_enabled() {
     add_code(&mut h, "A1", left_pt);
     add_code(&mut h, "B2", right_pt);
 
-    let left_screen = pcb_at(&h, left_pt);
-    let right_screen = pcb_at(&h, right_pt);
-    let paste_screen = pcb_at(&h, paste_pt);
+    let left_screen = board_at(&h, left_pt);
+    let right_screen = board_at(&h, right_pt);
+    let paste_screen = board_at(&h, paste_pt);
     let box_at = |center: egui::Pos2| egui::Rect::from_center_size(center, egui::vec2(140.0, 140.0));
 
     // 1. Clipboard paste preview (`preview_selection && selected`).
@@ -1224,7 +1221,7 @@ fn pcb_qr_code_move_and_paste_previews_hatch_when_enabled() {
     h.state_mut().preferences.hatch_unconfirmed_previews = false;
     h.run();
 
-    let drag_to = pcb_at(&h, Point { x_nm: -25_000_000, y_nm: 16_000_000 });
+    let drag_to = board_at(&h, Point { x_nm: -25_000_000, y_nm: 16_000_000 });
     h.drag_at(left_screen);
     h.run();
     h.hover_at(drag_to);

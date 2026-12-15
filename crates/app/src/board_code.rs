@@ -132,11 +132,11 @@ pub(super) fn paint(painter: &egui::Painter, ink: &[Square], color: Color32, scr
 
 /// Paint the printed squares according to `state`.
 ///
-/// - [`PreviewState::Solid`]: unchanged solid module mesh.
-/// - [`PreviewState::CommitHatched`]: translucent module mesh (`HATCH_FILL_OPACITY`) with one
-///   viewport-clipped [`hatched_rect`] over the code's screen bounds, keeping hatch strokes
+/// - `PreviewState::Solid`: unchanged solid module mesh.
+/// - `PreviewState::CommitHatched`: translucent module mesh (`HATCH_FILL_OPACITY`) with one
+///   viewport-clipped `hatched_rect` over the code's screen bounds, keeping hatch strokes
 ///   strictly bounded by `MAX_HATCH_STROKES_PER_PRIMITIVE` across the entire code.
-/// - [`PreviewState::DeferredDimmed`]: unhatched module mesh through [`deferred_painter`].
+/// - `PreviewState::DeferredDimmed`: unhatched module mesh through `deferred_painter`.
 pub(super) fn paint_with_state(
     painter: &egui::Painter,
     ink: &[Square],
@@ -322,25 +322,17 @@ mod tests {
             let ctx = egui::Context::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen_rect), ..Default::default() }, |ui| {
                 let painter = ui.painter_at(screen_rect);
-                paint_with_state(&painter, &ink, color, state, |pt| {
-                    screen_rect.center() + offset + egui::vec2(pt.x_nm as f32, pt.y_nm as f32) * scale
-                });
+                let project = |pt: Point| screen_rect.center() + offset + egui::vec2(pt.x_nm as f32, pt.y_nm as f32) * scale;
+                paint_with_state(&painter, &ink, color, state, project);
             });
             out.textures_delta.clear();
             out.shapes
         };
 
-        let hatch_count = |shapes: &[egui::epaint::ClippedShape]| {
-            shapes
-                .iter()
-                .filter(|shape| {
-                    matches!(
-                        &shape.shape,
-                        Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05 && stroke.color == color
-                    )
-                })
-                .count()
+        let is_hatch = |shape: &egui::epaint::ClippedShape| {
+            matches!(&shape.shape, Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05 && stroke.color == color)
         };
+        let hatch_count = |shapes: &[egui::epaint::ClippedShape]| shapes.iter().filter(|shape| is_hatch(shape)).count();
         let mesh_color = |shapes: &[egui::epaint::ClippedShape]| {
             shapes.iter().find_map(|shape| match &shape.shape {
                 Shape::Mesh(mesh) => mesh.vertices.first().map(|v| v.color),
