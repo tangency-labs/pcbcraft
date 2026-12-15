@@ -1685,6 +1685,7 @@ impl PcbApp {
     /// it asks for. Every workspace calls this, so the toolbar toggle works wherever it shows.
     #[cfg(not(target_arch = "wasm32"))]
     fn host_assistant(&mut self, ctx: &egui::Context, workspace: Option<egui::Rect>, can_edit: bool, has_document: bool) {
+        let workspace = workspace.map(|bounds| assistant::Workspace { bounds, integrated_titlebar: self.integrated_titlebar });
         self.assistant.show(ctx, workspace, &self.session, can_edit, has_document, &self.keymap);
         self.serve_chat(ctx);
         if let Some(request) = self.assistant.take_settings_request() {
