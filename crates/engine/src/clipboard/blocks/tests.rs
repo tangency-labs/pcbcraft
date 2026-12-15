@@ -309,12 +309,16 @@ fn fresh_references_complete_anchors_without_changing_existing_nets() {
 
 /// Both paths must refuse before publishing or consuming an edit, including after undo.
 fn assert_existing_name_refusal(target: &mut Session, text: &str) {
+    assert_name_refusal(target, text, 0, "existing electrical name");
+}
+
+fn assert_name_refusal(target: &mut Session, text: &str, x: i64, expected: &str) {
     let before = target.snapshot().unwrap();
     let revision = target.revision();
     let history = (target.undo.len(), target.redo.len());
     for dry_run in [true, false] {
-        let params = json!({"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
-        assert!(matches!(target.execute(INSERT, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("existing electrical name")));
+        let params = json!({"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
+        assert!(matches!(target.execute(INSERT, &params), Err(CommandError::InvalidParams(reason)) if reason.contains(expected)));
         assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
         assert_eq!(target.revision(), revision);
         assert_eq!((target.undo.len(), target.redo.len()), history);
@@ -1086,6 +1090,69 @@ fn mixed_bus_wrap_preserves_copied_electrical_groups() {
     }
 }
 
+/// Separate wires so only name equality can connect the first two terminals.
+fn wired_markers(source: &mut Session, sheet: SheetTarget, names: [&str; 3]) {
+    for (i, name) in names.into_iter().enumerate() {
+        let x = i as i64 * 24 * GRID_NM;
+        let style = if i == 1 { "global" } else { "local" };
+        apply(source, crate::PLACE_SYMBOL, json!({"sheet":sheet.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
+        apply(source, net_labels::ADD, json!({"sheet":sheet.id(),"name":name,"style":style,"x_nm":x,"y_nm":-8*GRID_NM}));
+        let view = source.project().unwrap().for_sheet(sheet).unwrap();
+        connect(source, sheet, WireEndpoint::Terminal(view.symbols()[i].terminals()[1]), WireEndpoint::NetLabel(view.net_labels()[i].id));
+    }
+}
+
+fn check_marker_group(project: &Project, sheet: SheetTarget) {
+    let view = project.for_sheet(sheet).unwrap();
+    assert_eq!(view.wires().len(), 3);
+    let graph = project.electrical_connectivity();
+    let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+    assert_eq!(net(0), net(1));
+    assert_ne!(net(1), net(2));
+}
+
+/// A collision with either the first copy or the host must not retarget B to C.
+/// A safe rename that moves A and B together must still work, including the
+/// implicit Title default, which resolves through the sheet name.
+#[test]
+fn whole_sheet_rename_checks_original_wired_groups() {
+    for anchor in ["${SHEETNAME}", "${TITLE}"] {
+        for safe in [false, true] {
+            let mut source = bus_context("");
+            let sheet = source.project().unwrap().sheet_target();
+            apply(&mut source, crate::sheets::RENAME_SHEET, json!({"sheet":sheet.id(),"name":"Filter"}));
+            let names = if safe { ["${TITLE}", anchor, "Other"] } else { ["Filter", anchor, "Filter copy 1"] };
+            wired_markers(&mut source, sheet, names);
+            check_marker_group(source.project().unwrap(), sheet);
+            let text = saved_block(&mut source, sheet);
+            let mut target = bus_context("");
+            for x in [0, 80 * GRID_NM] {
+                if x != 0 && !safe {
+                    assert_name_refusal(&mut target, &text, x, "copied electrical group");
+                    break;
+                }
+                let before = target.snapshot().unwrap();
+                let mut params = json!({"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true});
+                let preview = target.execute(INSERT, &params).unwrap();
+                assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+                params["dry_run"] = json!(false);
+                target.execute(INSERT, &params).unwrap();
+                let after = target.snapshot().unwrap();
+                let child = after.sheets().find(|s| before.for_sheet(s.target).is_none()).unwrap();
+                assert_eq!(preview["block_preview"]["sheets"], json!([child.name]));
+                assert_eq!(child.name, if x == 0 { "Filter" } else { "Filter copy 1" });
+                check_marker_group(&after, child.target);
+            }
+            if !safe {
+                let mut occupied = bus_context("");
+                let root = occupied.project().unwrap().sheet_target();
+                apply(&mut occupied, crate::sheets::RENAME_SHEET, json!({"sheet":root.id(),"name":"Filter"}));
+                assert_name_refusal(&mut occupied, &text, 0, "copied electrical group");
+            }
+        }
+    }
+}
+
 /// The implicit child must not steal the explicit child's name. Only the global
 /// `${SHEETNAME}` on B joins A; renaming the child would join B to C instead.
 #[test]
@@ -1097,24 +1164,8 @@ fn mixed_bus_wrap_preserves_descendant_sheet_name_and_wired_nets() {
     }
     apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"G1 copy 1","x_nm":0,"y_nm":0}));
     let child = source.project().unwrap().sheets().find(|s| s.name == "G1 copy 1").unwrap().target;
-    let markers = [("G1 copy 1", "local"), ("${SHEETNAME}", "global"), ("G1 copy 1 copy 1", "local")];
-    for (i, (name, style)) in markers.into_iter().enumerate() {
-        let x = i as i64 * 24 * GRID_NM;
-        apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":child.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
-        apply(&mut source, net_labels::ADD, json!({"sheet":child.id(),"name":name,"style":style,"x_nm":x,"y_nm":-8*GRID_NM}));
-        let view = source.project().unwrap().for_sheet(child).unwrap();
-        connect(&mut source, child, WireEndpoint::Terminal(view.symbols()[i].terminals()[1]), WireEndpoint::NetLabel(view.net_labels()[i].id));
-    }
-    let check = |project: &Project| {
-        let sheet = project.sheets().find(|s| s.name == "G1 copy 1").unwrap();
-        let view = project.for_sheet(sheet.target).unwrap();
-        assert_eq!(view.wires().len(), 3);
-        let graph = project.electrical_connectivity();
-        let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
-        assert_eq!(net(0), net(1));
-        assert_ne!(net(1), net(2));
-    };
-    check(source.project().unwrap());
+    wired_markers(&mut source, child, ["G1 copy 1", "${SHEETNAME}", "G1 copy 1 copy 1"]);
+    check_marker_group(source.project().unwrap(), child);
     let view = source.project().unwrap().for_sheet(root).unwrap();
     let mut capture = json!({
         "name":"Named child", "sheet":root.id(), "expected_revision":source.revision(),
@@ -1126,7 +1177,7 @@ fn mixed_bus_wrap_preserves_descendant_sheet_name_and_wired_nets() {
     apply(&mut source, net_labels::ADD, json!({"sheet":child.id(),"name":"P${##}","style":"global","x_nm":80*GRID_NM,"y_nm":0}));
     capture["expected_revision"] = json!(source.revision());
     let shifting = source.execute(CAPTURE, &capture).unwrap();
-    for count in [0, net_labels::MAX_LABELS - 1] {
+    for count in [0, net_labels::MAX_LABELS - 1, net_labels::MAX_LABELS] {
         let mut target = bus_context("${SHEETNAME}");
         for i in 0..count {
             apply(&mut target, net_labels::ADD, json!({"name":format!("NET{i}"),"style":"local","x_nm":i as i64*GRID_NM,"y_nm":0}));
@@ -1160,7 +1211,12 @@ fn mixed_bus_wrap_preserves_descendant_sheet_name_and_wired_nets() {
             labels.extend(sheet.net_labels.iter().map(|l| json!({"sheet":sheet.sheet_name,"name":l.name,"style":l.style})));
         }
         assert_eq!(preview["labels"], json!(labels));
-        check(&after);
+        let wrapper = after.sheet_symbols().last().unwrap().child;
+        let parent = after.for_sheet(SheetTarget { project: after.id(), sheet: wrapper }).unwrap();
+        let copied = SheetTarget { project: after.id(), sheet: parent.sheet_symbols()[0].child };
+        check_marker_group(&after, copied);
+        assert_name_refusal(&mut target, block["block"].as_str().unwrap(), 80 * GRID_NM, "copied electrical group");
+        check_marker_group(target.project().unwrap(), copied);
         target.apply("edit.undo", &Value::Null).unwrap();
         crate::assert_same_content(&before, &target.snapshot().unwrap());
     }

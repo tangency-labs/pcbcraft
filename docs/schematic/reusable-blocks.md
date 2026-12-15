@@ -103,6 +103,15 @@ allocating IDs or modifying project state:
   If that extra page would change an existing electrical name, a required
   anchor would change meaning or a safe binding is impossible, preview and
   insertion both refuse the block. Use a literal name in that case.
+- If a sheet name is already in use, a copy can be renamed only if its
+  electrical groups survive. For example, on a sheet called `Filter`, a local
+  `Filter` joins a global `${SHEETNAME}`. Renaming the sheet `Filter copy 1`
+  would break that connection and could join a different local label instead.
+  Preview and insertion both refuse this copy. The check includes whole sheets,
+  selected descendants, ports, power terminals and nested variables such as the
+  default `${TITLE}`. Use literal names for connections that should stay fixed.
+  Project parameters still come from the destination, and a flat selection
+  uses the page you address.
 - Preview and insertion also refuse a block if it changes the resolved name
   of an existing local or global label, hierarchical port or power terminal
   on any sheet, including earlier copies. For example, adding `R3` can turn

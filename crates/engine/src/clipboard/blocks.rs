@@ -709,6 +709,112 @@ fn isolate_local_names(next: &mut Project, originals: &HashMap<Uuid, &SchematicS
     next.named_graph = Arc::default();
 }
 
+/// A suffix may change the name of an entire group. One old name mapping to two
+/// new ones disconnects it; two old names mapping to one new one short them.
+#[derive(Default)]
+struct CopiedGroups {
+    original: HashMap<String, String>,
+    forward: HashMap<String, String>,
+    reverse: HashMap<String, String>,
+}
+
+impl CopiedGroups {
+    fn record(&mut self, original: &str, before: &str, after: &str) -> Result<(), CommandError> {
+        if self.original.entry(original.into()).or_insert_with(|| after.into()) != after
+            || self.forward.entry(before.into()).or_insert_with(|| after.into()) != after
+            || self.reverse.entry(after.into()).or_insert_with(|| before.into()) != before
+        {
+            return Err(invalid("inserting this block would change a copied electrical group; use literal net names"));
+        }
+        Ok(())
+    }
+}
+
+/// Compare the untouched template with the isolated copy, not two projections of
+/// an already renamed child. Project variables and the selection's missing sheet
+/// parameters are supplied by the caller; the envelope name is not a project name.
+/// Keep original sheet names, child parameters and part references for resolution.
+fn check_copied_groups(source: &Project, destination: &Project, next: &Project) -> Result<(), CommandError> {
+    let mut template = source.clone();
+    template.name.clone_from(&destination.name);
+    template.parameters = destination.parameters.clone();
+    if template.sheets[template.sheet_index].parameters.is_empty() {
+        template.sheet_mut().parameters = destination.sheets[destination.sheet_index].parameters.clone();
+    }
+    let mismatch = || invalid("missing copied block sheet or marker");
+    let added = next.sheets.len().checked_sub(destination.sheets.len()).ok_or_else(mismatch)?;
+    let wrapped = added == source.sheets.len();
+    if !wrapped && added + 1 != source.sheets.len() {
+        return Err(mismatch());
+    }
+    // placed_hierarchy visits the envelope root first, then appends descendants
+    // in storage order. wrap preserves this order even for a non-first root.
+    let root = source.sheet_index;
+    let sources = std::iter::once(root).chain((0..source.sheets.len()).filter(|&i| i != root));
+    let original_order = source.page_order();
+    let order = next.page_order();
+    let page = |target| order.iter().position(|&t| t == target).map(|i| i + 1).ok_or_else(mismatch);
+    let mut globals = CopiedGroups::default();
+    for (offset, index) in sources.enumerate() {
+        let mut before = template.clone();
+        before.sheet_index = index;
+        let mut after = next.clone();
+        let on_parent = offset == 0 && !wrapped;
+        after.sheet_index = if on_parent { destination.sheet_index } else { destination.sheets.len() + offset - usize::from(!wrapped) };
+        let first = if on_parent { destination.net_labels().len() } else { 0 };
+        let labels = after.net_labels().get(first..).ok_or_else(mismatch)?;
+        if labels.len() != before.net_labels().len() {
+            return Err(mismatch());
+        }
+        // A selection takes the addressed page. Preserve joins even before the
+        // destination supplies its page count and descendant positions. Those
+        // inputs can complete a template; subsequent remapping must be bijective.
+        let number = page(after.sheet_target())?;
+        let flat_number = if offset == 0 { page(destination.sheet_target())? } else { number - usize::from(wrapped) };
+        let flat = (flat_number, order.len() - usize::from(wrapped));
+        let original_number =
+            if offset == 0 { flat_number } else { original_order.iter().position(|&t| t == before.sheet_target()).ok_or_else(mismatch)? + 1 };
+        let original = (original_number, original_order.len());
+        let mut local = CopiedGroups::default();
+        let mut marker = |old: &str, new: &str, global: bool| -> Result<(), CommandError> {
+            let saved = before.resolved_net_name_on_page(old, Some(original));
+            let intended = before.resolved_net_name_on_page(old, Some(flat));
+            let placed = after.resolved_net_name_on_page(new, Some((number, order.len())));
+            local.record(&saved, &intended, &placed)?;
+            // Explicit sheets also share global groups with each other. Selection
+            // root globals, in contrast, are interfaces on the caller's sheet.
+            if global && offset != 0 {
+                globals.record(&saved, &intended, &placed)?;
+            }
+            Ok(())
+        };
+        for (old, new) in before.net_labels().iter().zip(labels) {
+            if old.style.contact() {
+                marker(&old.name, &new.name, old.style.global())?;
+            }
+        }
+        // The remapper and isolation never rewrite ports or power values.
+        for port in before.hierarchical_labels() {
+            marker(&port.name, &port.name, false)?;
+        }
+        for (_, value, _) in before.power_terminals() {
+            marker(value, value, true)?;
+        }
+        // Buses do not make contacts. Their literal members must still refer to
+        // the same copied groups, even when isolation has changed the prefix.
+        for (old, new) in before.net_labels().iter().zip(labels).filter(|(label, _)| label.style == crate::net_labels::Style::Bus) {
+            let from = crate::net_labels::bus::members(&old.name).map_err(|_| mismatch())?;
+            let to = crate::net_labels::bus::members(&new.name).map_err(|_| mismatch())?;
+            for (member, copy) in from.iter().zip(to) {
+                if local.forward.contains_key(member) || local.reverse.contains_key(&copy) {
+                    local.record(member, member, &copy)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Session {
     /// Return a saveable `.pcblock` document without changing the source snapshot or writing a path.
     pub(crate) fn capture_block(&self, params: &Value) -> Result<Value, CommandError> {
@@ -733,6 +839,7 @@ impl Session {
         let (id, version, name, mut fragment) = BlockDocument::decode(params["text"].as_str().ok_or_else(|| invalid("block text is required"))?)?;
         reuse_pinned_footprints(&mut fragment, &destination)?;
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
+        let source = Arc::clone(&fragment.project);
         let mut next = place_block(fragment, &destination, at, self.next_object_id()?)?;
         let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
         isolate_local_names(&mut next, &originals);
@@ -741,6 +848,7 @@ impl Session {
         if destination.electrical_names_change(&next) {
             return Err(invalid("inserting this block would change an existing electrical name; use a literal net name"));
         }
+        check_copied_groups(&source, &destination, &next)?;
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;
