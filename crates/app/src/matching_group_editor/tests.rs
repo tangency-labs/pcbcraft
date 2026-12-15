@@ -353,7 +353,7 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
             assert_eq!(cells[4], units::label(row["pair"]["skew_nm"].as_i64().unwrap(), unit));
         }
     }
-    // The field labels are checked with the top of the form in view.
+    // Each part of the form is checked with it scrolled into view, at a large and a small size.
     for size in [egui::vec2(1600., 1000.), egui::vec2(1000., 700.)] {
         h.set_size(size);
         h.run();
