@@ -73,7 +73,8 @@ The **Models** card, under the Browser, reports the
 footprint on the shown board. **Check models** runs `pcb.inspect_model_states`
 on a background worker, so reading library bytes and STEP files never blocks the
 editor. The card counts footprints by state and lists each one without a usable
-body, with the reason on hover. An edit marks the result as changed since the
+body. When the check knows why, the reason appears on hover; `no_body` and
+`unbound` need none. An edit marks the result as changed since the
 check until **Check again**. Live MCP clients press the button through the
 `render_models:check` target and collapse the card with `view.set_render_card`
 and `models`; headless clients call `pcb.inspect_model_states` directly.

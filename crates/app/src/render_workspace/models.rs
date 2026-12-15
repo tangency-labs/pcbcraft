@@ -28,6 +28,9 @@ pub(crate) struct Models {
     queue: Queue<Job>,
     /// Identity of the latest submitted check; only its completion is kept.
     next: u64,
+    /// The latest progress sample of request `next`. A sample can be unavailable while the
+    /// worker holds it, so the card keeps showing this one instead of dropping to idle.
+    progress: (usize, usize),
     /// The latest finished check and the source it was computed from, or why it failed.
     result: Option<(BoardTarget, Outcome)>,
 }
@@ -43,8 +46,9 @@ impl Models {
     /// What the card shows for `target`: progress while a check of it runs, else its latest
     /// result, else nothing yet.
     fn coverage(&self, target: BoardTarget) -> Option<Coverage<'_>> {
-        if let Some(progress) = self.queue.progress().filter(|_| self.queue.source().is_some_and(|source| source.target() == target)) {
-            return Some(Coverage::Checking(progress.completed, progress.total));
+        if self.queue.busy() && self.queue.source().is_some_and(|source| source.target() == target) {
+            let (completed, total) = self.queue.progress_for(self.next).map_or(self.progress, |progress| (progress.completed, progress.total));
+            return Some(Coverage::Checking(completed, total));
         }
         match &self.result {
             Some((checked, result)) if *checked == target => Some(match result {
@@ -98,6 +102,7 @@ impl Models {
     /// A refusal is kept as the card's result.
     pub(crate) fn check(&mut self, session: &Session, target: BoardTarget) {
         self.next = self.next.wrapping_add(1);
+        self.progress = (0, 0);
         match session.model_states_job(&json!({"board": target.board})) {
             Ok(job) => self.queue.submit(Request { id: self.next, job }),
             Err(error) => {
@@ -123,6 +128,9 @@ impl PcbApp {
                 Err(error) => models.result = Some((target, Err(error))),
             }
             ctx.request_repaint();
+        }
+        if let Some(progress) = models.queue.progress_for(models.next) {
+            models.progress = (progress.completed, progress.total);
         }
         if models.queue.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
