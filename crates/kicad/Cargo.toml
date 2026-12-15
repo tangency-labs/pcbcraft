@@ -1,6 +1,6 @@
 [package]
 name = "pcbcraft-kicad"
-description = "Read KiCad schematic files into a KiCad-shaped model, from the published format documentation only: hostile-input safe, no panics"
+description = "Read KiCad schematic, board and symbol library files into KiCad-shaped models, from the published format documentation only: hostile-input safe, no panics"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

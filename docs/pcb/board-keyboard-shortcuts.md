@@ -76,6 +76,7 @@ shared focus gates still apply.
 | Ctrl+Shift+M | Measure | Same transform gate; starts the distance ruler and drops other gestures |
 | PageUp / PageDown | Front / back layer | Switches the active layer. Mid-route, with the pointer on the canvas, they instead drop a via and continue on that side. Physical Ctrl still counts while routing — Ctrl+PageUp/PageDown work then |
 | + / − | Next / previous layer | Shift+= also counts as +. These two use unmodified keys only — Ctrl+= does nothing even while routing |
+| Unassigned | View presets | Applies a built-in or one of the first four saved [view presets](view-presets.md) once a key is assigned in Preferences. Ignored while routing or drawing |
 | Backtick | Highlight net | Hover a visible pad, track or via to highlight the net in PCB and schematic panes. Press Escape while idle or Backtick over empty canvas to clear. |
 
 ## Selection and editing keys
@@ -113,6 +114,7 @@ zone. The next refill, the ratsnest and DRC show any connection lost that way.
 | Enter | Finish | While routing: commits the route draft as drawn — unlike the schematic wire tool, no pointer target is needed. While drawing a zone or graphic-line outline: closes the shape |
 | Backspace | Undo last step | While routing: undoes a via at the last corner first, then the corner itself; with no draft, does nothing. In zone/drawing outlines: removes the last point |
 | Slash | Flip track posture | While the route tool is armed, swaps the bend direction of future corners |
+| Ctrl+/ | Switch 45° and 90° corners | While the route tool is armed, for the sections that follow. The key can be changed in the keyboard preferences |
 | Shift+Click | Place next section | While routing, places only the first previewed track section and keeps routing from its end (with one previewed section, matches a click). Holding **Shift** (or hovering the **Place next section** button) dims preview sections 2+ and their clearance bands to ~32% opacity; keeping **Shift** held steps section-by-section without double-click finish. Physical Ctrl still counts — **Ctrl+Shift+Click** bypasses the grid while placing only the first section |
 | V | Place via mid-route | While routing with the pointer on the canvas, drops a via at the pointer and switches to the paired layer |
 | Ctrl (hold) | Bypass grid | While routing, holding the physical **Ctrl** key lets corners land off-grid; copper contacts still snap. With **Snap to grid** off it changes nothing. Physical Ctrl on macOS too — an exception to the modifier note above |
@@ -143,6 +145,7 @@ it.
 | Delete / Backspace | `PcbApp::shortcuts` → `delete_board_items`, or the owning tool's `delete_requested`. Active route and line tools retain Backspace for draft editing | `tests/board_views.rs` (`backspace_deletes_the_board_selection_like_delete`), `tests/board_tracks.rs` (`backspace_keeps_removing_the_last_vertex_while_items_are_selected`, `a_delete_pressed_while_track_input_is_disabled_never_deletes_later`) |
 | Esc layers | `PcbApp::shortcuts` → `drc.cancel` → `movement`/`measure`/`tracks`/`zones`/`drawing` `escape()` → draft and gesture `take()` → `select_board_items` clear; armed clipboard previews consume it in `board_clipboard.rs` | `tests/board_tracks.rs` (`unfinished_routes_cancel_and_finish_from_the_keyboard`) |
 | Route Enter/Backspace/Slash/V & Shift+Click | `tracks.finish_requested`/`backspace_requested`/`posture_requested`/`via_requested` and `Shift` release modifier → `board_tracks.rs` (`diagonal_first`, `Draft`, `Action::NextSection`, dimmed-tail preview) | `tests/board_tracks.rs` (`unfinished_routes_cancel_and_finish_from_the_keyboard`, `place_next_section_commits_one_section_and_continues_routing`, `shift_click_places_one_section_dims_tail_and_ctrl_shift_bypasses_grid`, `v_places_vias_and_switches_layers_mid_route`, `backspace_undoes_a_via_and_vias_select_and_delete`) |
+| Ctrl+/ while routing | `tracks.corners_requested` → `board_tracks.rs` `switch_corners`, `planning::Bend` | `tests/board_tracks.rs` (`right_angle_corners_are_a_choice_while_routing`) |
 | Zone/drawing Enter/Backspace | `zones.finish_requested`/`backspace_requested`, `drawing.finish_requested`/`backspace_requested` → `board_zones.rs`, `board_drawing.rs` | `tests/board_zones.rs` (`real_zone_rectangle_and_polygon_are_single_edits`), `tests/board_drawing.rs` (`rectangle_canvas_create_cancel_delete_and_undo`) |
 | Ctrl grid bypass | `board_tracks.rs` `snap_to_grid` reads `input.modifiers.ctrl` | `tests/board_tracks.rs` (`ctrl_bypasses_the_routing_grid_but_keeps_copper_contacts`) |
 | Double-click | `board_tracks.rs` and `board_drawing.rs` (`double_clicked` finishes the draft) | — |

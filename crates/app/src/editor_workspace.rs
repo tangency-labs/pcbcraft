@@ -1455,25 +1455,10 @@ impl EditorViews {
 }
 
 impl PcbApp {
-    /// Extend the top row's actual pane grids through the ribbon's exposed margins after camera
-    /// navigation settles. Each segment uses its own view, palette and grid visibility settings.
+    /// Continue the focused canvas behind the entire ribbon, including above peer cards.
     pub(super) fn paint_ribbon_background(&self, ribbon: Option<workspace::RibbonBackground>) {
         let Some(ribbon) = ribbon else { return };
-        let t = pcbcraft_chrome::Tokens::get();
-        let mut shapes = vec![egui::Shape::rect_filled(ribbon.area, 0, t.backdrop)];
-        if let Some(host) = self.views.hosts.get(&self.views.host) {
-            let top = host.rects.iter().map(|(_, pane)| pane.top()).fold(f32::INFINITY, f32::min);
-            for (id, pane) in host.rects.iter().filter(|(_, pane)| (pane.top() - top).abs() < 0.5) {
-                let area = Rect::from_min_max(egui::pos2(pane.left(), ribbon.area.top()), egui::pos2(pane.right(), ribbon.area.bottom()))
-                    .intersect(ribbon.area);
-                // Frame texts stay within this pane's span, so one pane's text never covers its
-                // neighbour's margin; at the window's edges the painter clips instead.
-                let left = if (pane.left() - ribbon.area.left()).abs() < 0.5 { f32::NEG_INFINITY } else { pane.left() };
-                let right = if (pane.right() - ribbon.area.right()).abs() < 0.5 { f32::INFINITY } else { pane.right() };
-                let text_area = Rect::from_x_y_ranges(left..=right, f32::NEG_INFINITY..=f32::INFINITY);
-                shapes.extend(self.view_background_shapes(ribbon.painter(), *id, area, text_area));
-            }
-        }
+        let shapes = self.view_background_shapes(ribbon.painter(), self.views.active.id(), ribbon.area, Rect::EVERYTHING);
         ribbon.paint(shapes);
     }
 
@@ -1596,10 +1581,11 @@ impl PcbApp {
     }
 
     /// Whether the panes' navigation bars are blocked: Home, a pending project action, a dialog
-    /// or the modal Parts browser owns input. A dialog drawn only in another window leaves this
-    /// one enabled, so the bars check it here as the project canvases do.
+    /// other than Preferences, or the modal Parts browser owns input. Preferences is not modal,
+    /// so the bars stay usable beside it, while the project canvases still take input only with
+    /// no dialog open. A dialog drawn only in another window leaves this one enabled.
     pub(super) fn navigation_blocked(&self) -> bool {
-        self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) || self.parts.is_modal()
+        self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None | Dialog::Preferences(_)) || self.parts.is_modal()
     }
 
     /// Note a workspace pane's navigation bar so a press on it next frame leaves focus alone.
@@ -1716,6 +1702,18 @@ impl PcbApp {
             (actionable_press, clicks, fallback_press)
         });
         if let Some((pointer, button, after_drop)) = actionable_press {
+            // A peer header becomes a compact handle when focused. Let the header own
+            // the click through release so its buttons cannot move out from under a press.
+            if button == egui::PointerButton::Primary
+                && !held_group
+                && self
+                    .views
+                    .hosts
+                    .get(&self.views.host)
+                    .is_some_and(|host| host.rects.iter().any(|(_, r)| r.contains(pointer) && pointer.y < r.top() + editor::header_height()))
+            {
+                return None;
+            }
             if let Some(target) = self.pointer_focus_target(ctx, pointer, false) {
                 if held_group && button != egui::PointerButton::Primary && target != owner {
                     if after_drop {
@@ -1811,14 +1809,34 @@ impl PcbApp {
         let project_focus = !self.views.active.auxiliary();
         let board = project_focus && self.views.active.workspace == Workspace::Board;
         let area = ui.available_rect_before_wrap();
+        let mut gutters = Vec::new();
+        let background = self.views.is_split().then(|| (ui.painter_at(area), ui.painter().add(egui::Shape::Noop), self.views.active.id()));
         let mut panes = if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
-            let panes = host.layout.panes(ui);
+            let panes = if host.split() {
+                let margin = pcbcraft_chrome::Tokens::get().space_8.min(area.width() / 4.).min(area.height() / 4.);
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("tiles").max_rect(area.shrink(margin)));
+                let inner = area.shrink(margin);
+                let (top, rest) = area.split_top_bottom_at_y(inner.top());
+                let (middle, bottom) = rest.split_top_bottom_at_y(inner.bottom());
+                let (left, rest) = middle.split_left_right_at_x(inner.left());
+                let (_, right) = rest.split_left_right_at_x(inner.right());
+                gutters.extend([top, bottom, left, right]);
+                host.layout.panes(&mut child, &mut gutters)
+            } else {
+                host.layout.panes(ui, &mut gutters)
+            };
             host.rects = panes.clone();
             panes
         } else {
             Vec::new()
         };
         let headers = panes.len() > 1 || (!crate::IN_BROWSER && self.views.host != self.views.main);
+        if let Some((painter, _, ground)) = &background {
+            gutters.extend(panes.iter().map(|(_, rect)| rect.split_top_bottom_at_y((rect.top() + editor::header_height()).min(rect.bottom())).0));
+            for (_, rect) in panes.iter().filter(|(id, _)| id != ground) {
+                editor::peer_card(painter, *rect);
+            }
+        }
         self.editor_drag_targets(ui, &panes);
         let focused_pane = self.preferences.panel_placement == crate::preferences::PanelPlacement::FocusedPane;
         let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
@@ -1903,6 +1921,8 @@ impl PcbApp {
         };
         #[cfg(not(target_arch = "wasm32"))]
         let mut reference_focus = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut compare_focus = None;
         if board && let Some((panels, _)) = board_panel {
             use crate::workspace_panels::{FILTERS, ROUTER, follow, on_side};
             use pcbcraft_chrome::workspace::panels::Position;
@@ -1940,12 +1960,19 @@ impl PcbApp {
                 && let Some(board) = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target))
             {
                 let selection = Self::reference_check_selection(&self.views.active, board);
-                if let Some(location) = self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, selection) {
+                if let Some(location) =
+                    self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, selection, self.preferences.units)
+                {
                     self.views.active.board.set_layer(&location.layer.to_string(), true, Some(true));
                     reference_focus = Some((self.views.active.id(), location.frame_bounds_nm(board)));
                     self.repaint_editors(ui.ctx());
                 }
                 covered.push(self.views.active.board.reference_check.rect);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.views.active.board.compare.open {
+                compare_focus = self.compare_card(ui, drc_area).map(|bounds| (self.views.active.id(), bounds));
+                covered.extend(self.views.active.board.compare.rect);
             }
 
             if self.views.active.board.voltage_drop.open {
@@ -2006,7 +2033,7 @@ impl PcbApp {
             let tab_ids = self.views.hosts.get(&self.views.host).and_then(|host| host.layout.group(id)).map(Layout::views).unwrap_or_default();
             let pane_id = tab_ids.first().copied().unwrap_or(id);
             let path = self.view_title(id);
-            let header = headers.then(|| {
+            let header = (headers && background.is_none()).then(|| {
                 let area = Rect::from_min_max(rect.min, egui::pos2(rect.right(), (rect.top() + editor::header_height()).min(rect.bottom())));
                 let painter = ui.painter_at(area);
                 let slot = painter.add(egui::Shape::Noop);
@@ -2021,7 +2048,23 @@ impl PcbApp {
                     let held_elsewhere = !active
                         && self.views.active.board.movement.held_source().is_some_and(|source| self.views.active.accepts(source, &self.session));
                     let detached = self.views.host != self.views.main;
-                    let (clicked, action) = editor::pane_header(ui, &path, &scope, active, !crate::IN_BROWSER, detached, !held_elsewhere);
+                    let name = path.rsplit(" › ").next().unwrap_or(&path);
+                    let sheet_label = self
+                        .views
+                        .view(id)
+                        .filter(|view| !view.auxiliary() && !view.is_simulation() && view.workspace == Workspace::Schematic)
+                        .map(|_| format!("Schematic · {name}"));
+                    let (clicked, action) = editor::pane_header(
+                        ui,
+                        &path,
+                        sheet_label.as_deref().unwrap_or(name),
+                        &scope,
+                        active,
+                        !crate::IN_BROWSER,
+                        detached,
+                        !held_elsewhere && !pane_click.is_some_and(|c| c.after_drop),
+                        self.views.is_split(),
+                    );
                     if clicked {
                         self.activate_editor(ui.ctx(), id);
                     }
@@ -2035,6 +2078,10 @@ impl PcbApp {
                             PaneAction::Detach => Some(ViewAction::Detach),
                             PaneAction::Dock => Some(ViewAction::Dock),
                             PaneAction::Close => Some(ViewAction::Close),
+                            PaneAction::Zoom => {
+                                self.toggle_view_size(ui.ctx(), id);
+                                None
+                            }
                             PaneAction::Drag => {
                                 self.begin_editor_drag(ui.ctx(), id);
                                 None
@@ -2108,6 +2155,13 @@ impl PcbApp {
                         && let Some(view) = self.views.view_mut(id)
                     {
                         let bounds = crate::board_canvas::reference_range_rect(&view.camera, Rect::ZERO, bounds_nm);
+                        view.camera.frame_bounds(bounds);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some((owner, bounds)) = compare_focus
+                        && owner == id
+                        && let Some(view) = self.views.view_mut(id)
+                    {
                         view.camera.frame_bounds(bounds);
                     }
                     self.board_pane(ui, id);
@@ -2195,6 +2249,7 @@ impl PcbApp {
                                     &label,
                                     None,
                                     &self.keymap,
+                                    None,
                                 );
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if let Some(flow) = &view.simulation {
@@ -2263,6 +2318,14 @@ impl PcbApp {
                 painter.set(slot, egui::Shape::Vec(self.view_background_shapes(&painter, id, area, text_area)));
             }
         }
+        if let Some((painter, slot, ground)) = background {
+            // Generate the focused grid only in the margins, gutters and header bands.
+            let mut shapes = Vec::new();
+            for band in gutters.into_iter().filter(Rect::is_positive) {
+                shapes.extend(self.view_background_shapes(&painter, ground, band, band));
+            }
+            painter.set(slot, egui::Shape::Vec(shapes));
+        }
         if self.views.hosts.get(&self.views.host).and_then(|host| host.render_window_cards) != previous_render_cards {
             // Coverage consumers see changed 3D card bounds on the next frame.
             ui.ctx().request_repaint();
@@ -2304,7 +2367,7 @@ impl PcbApp {
         if let Some(pick) = catalog_pick {
             match pick {
                 crate::parts_browser::Pick::Filters => {
-                    self.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_libraries(self.preferences.clone()));
+                    self.open_preferences_with(crate::preferences::PreferencesWindow::at_libraries);
                 }
                 crate::parts_browser::Pick::Place(placement) => self.begin_template(placement),
                 crate::parts_browser::Pick::Unit { definition, component, unit, value } => {

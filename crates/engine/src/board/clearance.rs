@@ -106,12 +106,19 @@ impl Authority {
             .as_ref()
             .map_err(|why| CommandError::Unavailable(why.clone()))
     }
-    /// Return the first authored area the proposed copper would violate.
-    pub(super) fn restricted_area(&self, contour: &Contour, layers: &[Uuid], restriction: Restriction) -> Result<Option<String>, CommandError> {
+    /// Return the first authored area the proposed copper would violate, with the pads whose nets
+    /// it does allow. `nets` are the copper's intended memberships, which an area can let through.
+    pub(super) fn restricted_area(
+        &self,
+        contour: &Contour,
+        layers: &[Uuid],
+        restriction: Restriction,
+        nets: &[usize],
+    ) -> Result<Option<String>, CommandError> {
         self.route_keepouts()?
-            .matches(contour, layers, restriction, None)
+            .matches(contour, layers, restriction, nets, None)
             .next()
-            .map(|result| result.map(|(_, name)| name.to_owned()))
+            .map(|result| result.map(|hit| hit.text()))
             .transpose()
             .map_err(CommandError::Unavailable)
     }
@@ -498,7 +505,7 @@ impl ClearanceQuery {
             .map_or(self.authority.rules.values.clearance_nm, |rules| rules.clearance(Some(left), right, self.authority.rules.values.clearance_nm))
     }
     /// Resolve a disposable membership set against this exact captured source and rule request.
-    fn probe_policy(&self, members: &[usize]) -> Result<Option<super::class_rules::Applied>, CommandError> {
+    pub(super) fn probe_policy(&self, members: &[usize]) -> Result<Option<super::class_rules::Applied>, CommandError> {
         self.net_rules.as_ref().map(|rules| rules.resolve(&self.authority.snapshot, members)).transpose().map(Option::flatten)
     }
     /// Probe and obstacle keep separate class preferences; only their spacing requirements combine.

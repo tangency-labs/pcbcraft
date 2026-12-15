@@ -26,6 +26,7 @@ pub(super) fn import(
     polygons: &[SilkPolygon],
     footprint_polygons: &[(String, SilkPolygon)],
     labels: &[SilkText],
+    ids: &mut super::record_ids::RecordIds,
     report: &mut Report,
 ) -> Result<(), CommandError> {
     if polygons.is_empty() && footprint_polygons.is_empty() && labels.is_empty() {
@@ -46,9 +47,11 @@ pub(super) fn import(
             .iter()
             .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             .ok_or_else(|| CommandError::InvalidParams("KiCad silkscreen has no matching native face".into()))?;
+        let face = if polygon.bottom { "silkscreen-back" } else { "silkscreen-front" };
         let thin = polygon.filled && polygon.stroke_nm.is_some_and(|width| width < crate::board::track::MIN_WIDTH_NM);
-        let drawing = Drawing {
-            id: crate::fresh_id()?,
+        let mut drawing = Drawing {
+            id: uuid::Uuid::nil(),
+            code: None,
             layer: layer.id,
             points: polygon.points.iter().map(|&point| local(point, false)).collect(),
             closed: true,
@@ -57,6 +60,7 @@ pub(super) fn import(
             arcs: Vec::new(),
             text: None,
         };
+        drawing.id = ids.drawing(face, &drawing)?;
         let before = drawings.items.len();
         let mut collapsed = false;
         if drawing.validate().is_ok() {
@@ -66,8 +70,9 @@ pub(super) fn import(
             if let Some((pieces, repaired)) = split_linked_polygon(&path) {
                 collapsed = repaired;
                 for piece in pieces {
-                    drawings.items.push(Drawing {
-                        id: crate::fresh_id()?,
+                    let mut piece = Drawing {
+                        id: uuid::Uuid::nil(),
+                        code: None,
                         layer: layer.id,
                         points: piece.into_iter().map(|BoardPoint([x_nm, y_nm])| crate::Point { x_nm, y_nm }).collect(),
                         closed: true,
@@ -75,7 +80,9 @@ pub(super) fn import(
                         stroke_nm: None,
                         arcs: Vec::new(),
                         text: None,
-                    });
+                    };
+                    piece.id = ids.drawing(face, &piece)?;
+                    drawings.items.push(piece);
                 }
                 if drawings.items[before..].iter().any(|piece| piece.validate().is_err()) {
                     drawings.items.truncate(before);
@@ -109,8 +116,9 @@ pub(super) fn import(
             .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             .ok_or_else(|| CommandError::InvalidParams("KiCad silkscreen has no matching native face".into()))?;
         use crate::schematic::TextAlign;
-        let drawing = Drawing {
-            id: crate::fresh_id()?,
+        let mut drawing = Drawing {
+            id: uuid::Uuid::nil(),
+            code: None,
             layer: layer.id,
             points: vec![local(label.at, false)],
             closed: false,
@@ -135,6 +143,7 @@ pub(super) fn import(
                 mirrored: label.mirrored,
             }),
         };
+        drawing.id = ids.drawing(if label.bottom { "silkscreen-back" } else { "silkscreen-front" }, &drawing)?;
         if let Err(reason) = drawing.validate() {
             report.note(&format!("board silkscreen text {:?} left out: {reason}", label.content));
             continue;
