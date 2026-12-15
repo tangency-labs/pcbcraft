@@ -446,6 +446,8 @@ enum ParamKind {
     MeanderSide,
     /// How a tuned segment's meander bumps are chosen and placed.
     MeanderLayout,
+    /// Where a differential pair's tracks converge between their pads and the coupled run.
+    PairConverge,
     FootprintPitch,
     /// Radius of a circle footprints are arranged on.
     CircleRadius,
@@ -867,6 +869,7 @@ impl ParamKind {
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
             Self::MeanderSide => json!({"type":"string","enum":board::track::meander::Side::ALL}),
             Self::MeanderLayout => json!({"type":"string","enum":board::track::meander::Layout::ALL}),
+            Self::PairConverge => json!({"type":"string","enum":board::track::PAIR_CONVERGE}),
             Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
             Self::CircleRadius => board::transform::circle::radius_schema(),
             Self::CircleStart => board::transform::circle::angle_schema(0),
@@ -1829,6 +1832,8 @@ impl ParamKind {
             Self::MeanderSide => Err("must be left, right or both"),
             Self::MeanderLayout if value.as_str().is_some_and(|layout| board::track::meander::Layout::ALL.contains(&layout)) => Ok(()),
             Self::MeanderLayout => Err("must be spread or packed"),
+            Self::PairConverge if value.as_str().is_some_and(|at| board::track::PAIR_CONVERGE.contains(&at)) => Ok(()),
+            Self::PairConverge => Err("must be pads or pair"),
             Self::PlacementDirection if value.as_str().is_some_and(|name| board::near::DIRECTIONS.contains(&name)) => Ok(()),
             Self::PlacementDirection => Err("must be auto, left, right, above or below"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
@@ -5052,6 +5057,18 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::ViaDrill,
             },
             Param {
+                name: "start_converge",
+                required: false,
+                summary: "Where the tracks from the start pads turn towards each other: pads (a 45-degree leg next to the pads, then straight into the coupled run) or pair (straight out of the pads, then a 45-degree leg next to the coupled run). Omitted takes pads unless that comes within clearance of other copper",
+                kind: ParamKind::PairConverge,
+            },
+            Param {
+                name: "end_converge",
+                required: false,
+                summary: "As start_converge, for the fans to the end pads",
+                kind: ParamKind::PairConverge,
+            },
+            Param {
                 name: "dry_run",
                 required: false,
                 summary: "Plan, check and report both tracks without changing revision or history",
@@ -5763,7 +5780,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::reference_check::CHECK,
         title: "Check Reference Copper",
-        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net references. Does not refill or certify terminal continuity.",
+        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net references, optionally checking a minimum edge margin. Does not refill or certify terminal continuity.",
         params: &[
             Param { required: true, summary: "Physical board UUID from inspection", ..BOARD },
             Param { name: "track", required: true, summary: "Straight track UUID on the addressed board", kind: ParamKind::TrackId },
@@ -5785,6 +5802,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Coverage method; zone_fill compares retained zone copper",
                 kind: ParamKind::ReferenceCopperMethod,
+            },
+            Param {
+                name: "minimum_edge_margin_nm",
+                required: false,
+                summary: "Request-local minimum separation from the conductor edge to the united expected-net reference copper boundary",
+                kind: ParamKind::RuleLength,
             },
         ],
     },

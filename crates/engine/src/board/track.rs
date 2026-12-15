@@ -97,7 +97,7 @@ pub mod meander;
 mod tune;
 pub use tune::TUNE_TRACK_LENGTH;
 mod pair_route;
-pub use pair_route::{BoardPair, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead};
+pub use pair_route::{BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead};
 pub(crate) use pair_route::{sideways_steps_schema, validate_sideways_steps};
 pub mod bundle_route;
 pub use bundle_route::{ROUTE_BUNDLE, bundle_span_nm};
@@ -2123,7 +2123,7 @@ impl CreatedCopper {
     /// The `reduced_corners` of the reply, or `None` for a route without a corner radius.
     fn reduced_corners(&self) -> Option<Value> {
         let corners = self.corners.as_ref()?;
-        Some(corners.reduced.iter().map(|(at, radius_nm)| json!({"at": at, "radius_nm": radius_nm})).collect())
+        Some(corners.reduced.iter().map(|(vertex, at, radius_nm)| json!({"vertex": vertex, "at": at, "radius_nm": radius_nm})).collect())
     }
 }
 

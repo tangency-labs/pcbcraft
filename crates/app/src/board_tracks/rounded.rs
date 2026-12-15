@@ -36,7 +36,7 @@ pub(super) struct RoundedPath {
 impl RoundedPath {
     /// Round `points` with `radius_nm`. `layers` and `widths` give each segment's layer and
     /// width; `known` are the corners that the latest answer gave a smaller radius.
-    pub(super) fn new(points: &[Point], layers: &[&str], widths: impl Fn(usize) -> i64, radius_nm: i64, known: &[(Point, i64)]) -> Self {
+    pub(super) fn new(points: &[Point], layers: &[&str], widths: impl Fn(usize) -> i64, radius_nm: i64, known: &[(usize, i64)]) -> Self {
         // Only whether two segments share a layer matters here.
         let layer = |index: usize| layers.iter().position(|name| *name == layers[index]).unwrap_or(index);
         let segments: Vec<_> = (0..points.len().saturating_sub(1)).map(|index| (widths(index), layer(index))).collect();
@@ -104,7 +104,7 @@ mod tests {
         assert_eq!((rest[0].1[0], *rest[0].1.last().unwrap()), (p(8, 0), p(10, 10)));
         assert!(rest[0].1.contains(&p(10, 2)), "the arc ends on the next leg");
         assert_eq!(rest[1].1, [p(10, 10), p(20, 10)], "a via keeps the corner");
-        let sharp = RoundedPath::new(&points, &["top"; 3], |_| 250_000, 2 * MM, &[(p(10, 0), 0), (p(10, 10), 0)]);
+        let sharp = RoundedPath::new(&points, &["top"; 3], |_| 250_000, 2 * MM, &[(1, 0), (2, 0)]);
         assert_eq!(sharp.lines(0..3)[0].1.iter().filter(|at| **at == p(10, 0)).count(), 2);
     }
 }

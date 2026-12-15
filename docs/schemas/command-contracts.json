@@ -10465,6 +10465,11 @@
             ],
             "type": "string"
           },
+          "minimum_edge_margin_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "profile": {
             "format": "uuid",
             "not": {
@@ -23988,6 +23993,13 @@
           "dry_run": {
             "type": "boolean"
           },
+          "end_converge": {
+            "enum": [
+              "pads",
+              "pair"
+            ],
+            "type": "string"
+          },
           "end_negative": {
             "additionalProperties": false,
             "properties": {
@@ -24090,6 +24102,13 @@
             },
             "maxItems": 255,
             "type": "array"
+          },
+          "start_converge": {
+            "enum": [
+              "pads",
+              "pair"
+            ],
+            "type": "string"
           },
           "start_negative": {
             "additionalProperties": false,
@@ -35105,6 +35124,30 @@
           "document",
           "expected_revision",
           "action"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_edit_selected": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "symbol",
+              "footprint"
+            ],
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "kind"
         ],
         "type": "object"
       },
