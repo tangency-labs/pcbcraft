@@ -585,7 +585,7 @@ mod tests {
         assert_eq!(even.meet(&widths, (100_010, 6, 90_000)), meeting(99_994, false, 0), "laid exactly where the old ones lie");
         assert!(even.meet(&widths, (100_000, 6, 100_000)).unwrap().is_err(), "rounded bends need 6 nm more");
         let pair = OpenGroup { ends: vec![p(0, 0), p(300_000, 0)], ..group.clone() };
-        assert_eq!(pair.meet(&widths[..2], (100_000, 6, 100_000)), meeting(100_000, false, 0), "two tracks can lie wider apart");
+        assert_eq!(pair.meet(&[200_000; 2], (100_000, 6, 100_000)), meeting(100_000, false, 0), "two tracks can lie wider apart");
         assert_eq!(even.meet(&widths, (200_000, 0, 100_000)), meeting(200_000, true, 100_000));
         assert_eq!(even.meet(&[50_000; 3], (50_000, 0, 50_000)), None, "more than three times as wide");
         let arcs = OpenGroup { joints: None, ..even.clone() };
