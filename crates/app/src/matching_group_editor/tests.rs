@@ -298,6 +298,8 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
     let expected = mipi(&fixture);
     let h = &mut fixture.h;
     let scope = open(h);
+    // The top section is only as tall as its content, so Members starts in view.
+    assert!(h.query_by_label("MEMBERS").is_some(), "the Members heading is visible without scrolling");
     // Members sit below the group's fields; `reveal` scrolls each control into view.
     for control in ["name", "filter", "add_net", "add_pair", "basis", "reference", "tolerance", "skew:enabled", "skew", "remove_member", "discard"] {
         reveal(h, &format!("{scope}:{control}"));

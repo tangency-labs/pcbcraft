@@ -352,6 +352,30 @@ struct Actions {
     discard: bool,
 }
 
+/// Draw the group list and the group's fields side by side when there is room, each only as
+/// tall as its content so the Members section follows directly below. Narrow windows stack the
+/// two, as [`properties::split`] does. (`ui.columns` inside the form's scroll area left the
+/// rest of the viewport empty above Members.)
+fn top_columns(ui: &mut egui::Ui, mut section: impl FnMut(&mut egui::Ui, usize)) {
+    if ui.available_width() < 600. {
+        section(ui, 0);
+        ui.separator();
+        section(ui, 1);
+        return;
+    }
+    let spacing = ui.spacing().item_spacing.x * 2.;
+    let width = (ui.available_width() - spacing) / 2.;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = spacing;
+        for column in 0..2 {
+            ui.allocate_ui_with_layout(egui::vec2(width, 0.), egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                ui.set_width(width);
+                section(ui, column);
+            });
+        }
+    });
+}
+
 /// Draw the group list: name and report status, then New group and Remove group. Rows and
 /// actions are disabled over an unsaved draft so it is never discarded by navigation.
 fn group_list(ui: &mut egui::Ui, edit: &Edit, enabled: bool, dirty: bool, scope: &str, actions: &mut Actions) {
@@ -589,7 +613,7 @@ impl PcbApp {
                         ui.label(shell::dim(error));
                     }
                     let enabled = current && !preparing;
-                    properties::split(ui, |ui, column| {
+                    top_columns(ui, |ui, column| {
                         if column == 0 {
                             group_list(ui, &edit, enabled, dirty, &scope, &mut actions);
                         } else {
