@@ -174,12 +174,6 @@ struct Saved {
 }
 
 impl Saved {
-    /// The project as the editor would open it.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn content(self) -> Arc<Project> {
-        self.opened.unwrap_or(self.snapshot)
-    }
-
     /// Prepare an in-memory migration after full validation; failed work is never adopted.
     /// Keeping the original snapshot makes the next Save encode changed references and preserves
     /// raw-byte comparison for unrelated documents and external-change detection.
