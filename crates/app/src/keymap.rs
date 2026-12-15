@@ -1587,15 +1587,11 @@ impl Keymap {
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(SLOT_REMOVE_SIZE, t.control_height), egui::Sense::hover());
                             let button_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(SLOT_REMOVE_SIZE));
                             let label = format!("Remove {text}");
-                            let remove = ui
-                                .push_id(("slot_remove", slot), |ui| shortcuts::bare_icon_button_at(ui, button_rect, "close", &label))
-                                .inner;
+                            let remove =
+                                ui.push_id(("slot_remove", slot), |ui| shortcuts::bare_icon_button_at(ui, button_rect, "close", &label)).inner;
                             focused |= remove.has_focus();
-                            let remove_name = if slot == 0 {
-                                format!("keymap:remove:{}", spec.id)
-                            } else {
-                                format!("keymap:remove:{}:{slot}", spec.id)
-                            };
+                            let remove_name =
+                                if slot == 0 { format!("keymap:remove:{}", spec.id) } else { format!("keymap:remove:{}:{slot}", spec.id) };
                             automation::publish(ui, &remove, remove_name);
                             if remove.clicked() {
                                 remove.surrender_focus();
