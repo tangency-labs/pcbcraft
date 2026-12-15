@@ -507,6 +507,7 @@ fn origin_texts_name_the_destination_and_the_kept_revision() {
     );
     for text in [effect, publish_hint(sources::Kind::Symbol)] {
         assert!(text.contains("accepts only a new drawing, name or default value"), "{text}");
+        assert!(text.contains("Pins must keep their connection points and names. It refuses"), "{text}");
         assert!(text.contains("refuses any other change, and redrawn symbols of generic parts"), "{text}");
     }
     let footprint = Origin { reference: String::new(), key: key(sources::Kind::Footprint) };
