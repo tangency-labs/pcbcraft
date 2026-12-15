@@ -333,7 +333,12 @@ impl Artwork {
     }
 
     /// Resolve placement text before transforming paths into board coordinates.
-    fn paths_with(&self, component: Option<(&str, &str)>, fields: &[Field], readability: Option<PlacedReadability>) -> impl Iterator<Item = Path> + use<> {
+    fn paths_with(
+        &self,
+        component: Option<(&str, &str)>,
+        fields: &[Field],
+        readability: Option<PlacedReadability>,
+    ) -> impl Iterator<Item = Path> + use<> {
         let paths = match self {
             Self::Shape { shape, .. } => {
                 let filled = shape.fill == Fill::Solid;

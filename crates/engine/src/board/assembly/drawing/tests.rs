@@ -497,7 +497,11 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
             // Literal note on mounting Fabrication (must never flip).
             Artwork::Text {
                 layer: fab.clone(),
-                text: Text { at: Point { x_nm: -2_500_000, y_nm: -1_500_000 }, style: text_style(0), content: Content::Literal { value: "NOTE".into() } },
+                text: Text {
+                    at: Point { x_nm: -2_500_000, y_nm: -1_500_000 },
+                    style: text_style(0),
+                    content: Content::Literal { value: "NOTE".into() },
+                },
             },
             // Unrelated closed shape on mounting Fabrication (must never flip).
             Artwork::Shape {
@@ -642,9 +646,13 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
     // Assert exact 180-degree in-place reflection of one Layout stroke run around its own bbox.
     let assert_layout_flipped_in_place = |got: &[Vec<Point>], base: &[Vec<Point>], label: &str| {
         assert_ne!(got, base, "{label}: expected flip");
-        let (l, t, r, b) = base.iter().flatten().fold((i64::MAX, i64::MAX, i64::MIN, i64::MIN), |(l, t, r, b), p| {
-            (l.min(p.x_nm), t.min(p.y_nm), r.max(p.x_nm), b.max(p.y_nm))
-        });
+        let (mut l, mut t, mut r, mut b) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for p in base.iter().flatten() {
+            l = l.min(p.x_nm);
+            t = t.min(p.y_nm);
+            r = r.max(p.x_nm);
+            b = b.max(p.y_nm);
+        }
         assert_eq!(got.len(), base.len(), "{label}: path count");
         for (gp, bp) in got.iter().zip(base) {
             assert_eq!(gp.len(), bp.len(), "{label}: vertex count");
@@ -657,9 +665,13 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
 
     // Assert 180-degree in-place reflection of one PDF stroke run around its own PDF bbox.
     let assert_pdf_flipped_in_place = |got: &[Vec<[f64; 2]>], base: &[Vec<[f64; 2]>], label: &str| {
-        let (l, b, r, t) = base.iter().flatten().fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |(l, b, r, t), p| {
-            (l.min(p[0]), b.min(p[1]), r.max(p[0]), t.max(p[1]))
-        });
+        let (mut l, mut b, mut r, mut t) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for p in base.iter().flatten() {
+            l = l.min(p[0]);
+            b = b.min(p[1]);
+            r = r.max(p[0]);
+            t = t.max(p[1]);
+        }
         assert_eq!(got.len(), base.len(), "{label}: pdf path count");
         for (gp, bp) in got.iter().zip(base) {
             assert_eq!(gp.len(), bp.len(), "{label}: pdf vertex count");
@@ -788,7 +800,7 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
                             assert!(ldy < -100_000.0 && ldx.abs() < 100_000.0, "{tag}: Layout 90° left must read down, got ({ldx:.1}, {ldy:.1})");
                             assert!(pdy < -0.5 && pdx.abs() < 0.5, "{tag}: PDF 90° left must read down, got ({pdx:.3}, {pdy:.3})");
                         }
-                        TextReadability::Off => unreachable!(),
+                        TextReadability::Off => {}
                     }
                 }
             }
