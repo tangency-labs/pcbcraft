@@ -5655,7 +5655,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::reference_check::CHECK,
         title: "Check Reference Copper",
-        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net references. Does not refill or certify terminal continuity.",
+        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net references, optionally checking a minimum edge margin. Does not refill or certify terminal continuity.",
         params: &[
             Param { required: true, summary: "Physical board UUID from inspection", ..BOARD },
             Param { name: "track", required: true, summary: "Straight track UUID on the addressed board", kind: ParamKind::TrackId },
@@ -5677,6 +5677,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Coverage method; zone_fill compares retained zone copper",
                 kind: ParamKind::ReferenceCopperMethod,
+            },
+            Param {
+                name: "minimum_edge_margin_nm",
+                required: false,
+                summary: "Request-local minimum separation from the conductor edge to the united expected-net reference copper boundary",
+                kind: ParamKind::RuleLength,
             },
         ],
     },
