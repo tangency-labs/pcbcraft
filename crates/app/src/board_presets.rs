@@ -376,7 +376,13 @@ impl PcbApp {
         let pair = &mut self.views.active.board.tracks.pair;
         for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
             let shown = units::edit_label(pair.size(size), unit);
-            let entered = row.field(ui, (title, name, key), shown, &mut pair.text[index], (&mut pair.editing[index], &mut pair.edited[index]));
+            let entered = row.field(
+                ui,
+                (title, name, key),
+                shown,
+                (&mut pair.text[index], &mut self.message),
+                (&mut pair.editing[index], &mut pair.edited[index]),
+            );
             if let Some(Err(error)) = entered.map(|value| value.and_then(|value| pair.select(size, value))) {
                 self.message = Some(format!("{title}: {error}"));
             }
@@ -398,7 +404,13 @@ impl PcbApp {
         let group = &mut self.views.active.board.tracks.bundle;
         for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
             let shown = group.label(size, unit);
-            let entered = row.field(ui, (title, name, key), shown, &mut group.text[index], (&mut group.editing[index], &mut group.edited[index]));
+            let entered = row.field(
+                ui,
+                (title, name, key),
+                shown,
+                (&mut group.text[index], &mut self.message),
+                (&mut group.editing[index], &mut group.edited[index]),
+            );
             if let Some(Err(error)) = entered.map(|value| value.and_then(|value| group.select(size, value))) {
                 self.message = Some(format!("{title}: {error}"));
             }
@@ -417,12 +429,14 @@ struct SizeRow {
 impl SizeRow {
     /// Draw one field with its title, accessible name and live target key. It shows `shown` until it is
     /// edited. Returns the length entered, or why the text is none, when the changed field is left.
+    /// Leaving the field clears a `message` it reported earlier, one that starts with its title;
+    /// other notices stay.
     fn field(
         &self,
         ui: &mut egui::Ui,
         (title, name, key): (&str, &str, &str),
         shown: String,
-        text: &mut String,
+        (text, message): (&mut String, &mut Option<String>),
         (editing, edited): (&mut bool, &mut bool),
     ) -> Option<Result<i64, String>> {
         if !*editing {
@@ -439,6 +453,9 @@ impl SizeRow {
             return None;
         }
         *editing = false;
+        if message.as_deref().is_some_and(|message| message.starts_with(&format!("{title}: "))) {
+            *message = None;
+        }
         // Leaving a field as it was keeps following the rules, also when the display unit changed
         // while it had focus.
         (*edited && *text != shown).then(|| units::parse_length(text, self.unit).map_err(|error| error.to_string()))
