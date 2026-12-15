@@ -4,6 +4,8 @@ mod components;
 mod copper;
 mod gpu;
 mod inspection;
+#[cfg(not(target_arch = "wasm32"))]
+mod models;
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 mod pick;
@@ -18,6 +20,8 @@ mod surfaces;
 mod thumbnail;
 #[cfg(all(feature = "performance-harness", not(target_arch = "wasm32")))]
 pub(crate) use native::bench as scene_bench;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use models::Models;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) use native::wait_for_preview;
 pub(super) use native::{Browse, State, Worker};

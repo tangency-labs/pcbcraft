@@ -162,6 +162,18 @@ hidden; cut-outs in the outline don't let a click through. Selection is view
 state only: it doesn't change the project or add an undo step. To select from
 3D, open a PCB Layout pane for the same board.
 
+## Model coverage
+
+The **Models** card, under the Browser, reports the
+[3D model state](../design/3d-model-records.md#model-states) of each placed
+footprint on the shown board. **Check models** runs `pcb.inspect_model_states`
+on a background worker, so reading library bytes and STEP files never blocks the
+editor. The card counts footprints by state and lists each one without a usable
+body, with the reason on hover. An edit marks the result as changed since the
+check until **Check again**. Live MCP clients press the button through the
+`render_models:check` target and collapse the card with `view.set_render_card`
+and `models`; headless clients call `pcb.inspect_model_states` directly.
+
 ## Headless CLI and MCP snapshots
 
 Headless snapshots reuse `crates/app/src/render_workspace/scene.rs` and the CPU
