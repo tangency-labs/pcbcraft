@@ -504,6 +504,19 @@ fn applying_a_promotion_keeps_the_net_and_its_tracks() {
             &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":session.revision()}),
         )
         .unwrap();
+    // A track, so the comparisons below would notice Apply or Undo losing routing.
+    let front = session
+        .project()
+        .unwrap()
+        .board_setup()
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let points = [crate::schematic::Point { x_nm: 2_000_000, y_nm: 5_000_000 }, crate::schematic::Point { x_nm: 6_000_000, y_nm: 5_000_000 }];
+    session.apply(crate::ADD_TRACKS, &json!({"layer":front,"width_nm":200_000,"points":points,"expected_revision":session.revision()})).unwrap();
     let mut project = session.project().unwrap().clone();
     let mut accepted = capture(&project, 1);
     accepted.format = FORMAT.into();
@@ -520,6 +533,7 @@ fn applying_a_promotion_keeps_the_net_and_its_tracks() {
         (project.net_registry.clone(), project.board.footprints.clone(), project.board.tracks.clone())
     };
     let before = state(&session);
+    assert!(!before.2.is_empty(), "the fixture has a track to keep");
 
     session.apply(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":session.revision()})).unwrap();
     let report = session.board_update_report().unwrap();
