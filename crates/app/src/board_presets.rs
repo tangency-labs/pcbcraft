@@ -229,7 +229,9 @@ impl PcbApp {
     /// Dropdowns select upcoming geometry only. Their presets remain separate from board setup.
     /// While Route › Pair is armed, the pair's own fields take the place of the track and via
     /// sizes, which that tool does not use.
+    /// They are disabled while a routed edit is being published, which a size change would cancel.
     pub(super) fn board_size_controls(&mut self, ui: &mut egui::Ui, enabled: bool, compact: bool) {
+        let enabled = enabled && !self.views.active.board.tracks.committing();
         if let Some(project) = self.views.active.snapshot(&self.session)
             && let Some(board) = self.views.active.board.target.and_then(|target| project.board_view(target))
         {
@@ -374,7 +376,7 @@ impl PcbApp {
         let pair = &mut self.views.active.board.tracks.pair;
         for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
             let shown = units::edit_label(pair.size(size), unit);
-            let entered = row.field(ui, (title, name, key), shown, &mut pair.text[index], &mut pair.editing[index]);
+            let entered = row.field(ui, (title, name, key), shown, &mut pair.text[index], (&mut pair.editing[index], &mut pair.edited[index]));
             if let Some(Err(error)) = entered.map(|value| value.and_then(|value| pair.select(size, value))) {
                 self.message = Some(format!("{title}: {error}"));
             }
@@ -396,7 +398,7 @@ impl PcbApp {
         let group = &mut self.views.active.board.tracks.bundle;
         for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
             let shown = group.label(size, unit);
-            let entered = row.field(ui, (title, name, key), shown, &mut group.text[index], &mut group.editing[index]);
+            let entered = row.field(ui, (title, name, key), shown, &mut group.text[index], (&mut group.editing[index], &mut group.edited[index]));
             if let Some(Err(error)) = entered.map(|value| value.and_then(|value| group.select(size, value))) {
                 self.message = Some(format!("{title}: {error}"));
             }
@@ -421,7 +423,7 @@ impl SizeRow {
         (title, name, key): (&str, &str, &str),
         shown: String,
         text: &mut String,
-        editing: &mut bool,
+        (editing, edited): (&mut bool, &mut bool),
     ) -> Option<Result<i64, String>> {
         if !*editing {
             text.clone_from(&shown);
@@ -430,13 +432,16 @@ impl SizeRow {
         automation::publish(ui, &response, format!("routing_size:{}:{key}", self.view.0));
         if response.gained_focus() {
             *editing = true;
+            *edited = false;
         }
+        *edited |= response.changed();
         if !response.lost_focus() {
             return None;
         }
         *editing = false;
-        // Leaving a field as it was keeps following the rules.
-        (*text != shown).then(|| units::parse_length(text, self.unit).map_err(|error| error.to_string()))
+        // Leaving a field as it was keeps following the rules, also when the display unit changed
+        // while it had focus.
+        (*edited && *text != shown).then(|| units::parse_length(text, self.unit).map_err(|error| error.to_string()))
     }
 }
 
