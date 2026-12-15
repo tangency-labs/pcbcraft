@@ -392,29 +392,31 @@ fn resumable_check_job_matches_sync_report_for_via_count() {
     assert_eq!(resumable, expected);
 }
 
-/// The resumable via count pass charges each net's copper pairs to the step budget: a budget
-/// smaller than one routed net's pairs checks one net per step instead of `budget` nets.
+/// The resumable via count pass yields inside one net's contact scan: a budget smaller than
+/// the net's copper pairs spreads the scan over several steps, with the same report.
 #[test]
-fn resumable_via_count_charges_copper_pairs_to_the_budget() {
+fn resumable_via_count_yields_inside_one_nets_contact_scan() {
     let mut s = routed_fixture();
     super::tests::outline(&mut s);
-    let (from_a, to_a, target_a, net_a, _) = two_pad_net(&s);
-    let (spans_b, target_b, _, _) = other_net(&s, net_a);
-    route_with_vias(&mut s, from_a, to_a, from_a.y_nm.max(to_a.y_nm) + 3_000_000, 2);
-    let (from_b, to_b) = spans_b[0];
-    route_with_vias(&mut s, from_b, to_b, from_b.y_nm.min(to_b.y_nm) - 3_000_000, 0);
+    let (from, to, target, _, _) = two_pad_net(&s);
+    route_with_vias(&mut s, from, to, from.y_nm.max(to.y_nm) + 3_000_000, 2);
     let class_id = create_class(&mut s, "MaxOne", Some(1));
-    for target in [target_a, target_b] {
-        s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
-    }
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class_id],"expected_revision":s.revision()})).unwrap();
     let expected = s.check_design(&json!({})).unwrap();
+    assert_eq!(findings(&expected, "via_count").len(), 1, "{expected}");
 
     let mut job = s.design_check_job(&json!({})).unwrap();
     while job.progress().stage != "Via count" {
         assert!(!job.step(5));
     }
-    assert!(!job.step(5));
-    assert_eq!(job.progress(), CheckProgress { stage: "Via count", completed: 1, total: 2 });
+    let mut steps = 0;
+    while job.progress().stage == "Via count" {
+        assert_eq!(job.progress(), CheckProgress { stage: "Via count", completed: 0, total: 1 });
+        assert!(!job.step(5));
+        steps += 1;
+    }
+    // Two pads, five tracks and two vias give 36 copper pairs: at least 8 steps of 5.
+    assert!(steps >= 8, "the scan of one net ran in {steps} steps");
     while !job.step(5) {}
     assert_eq!(json!(job.take_report().unwrap()), expected);
 }

@@ -9,7 +9,7 @@ use super::{Findings, Kind, Point, ShortNet, TerminalKey, Violation};
 use crate::board::{
     clearance::BoardGeometry,
     fill::Fill,
-    power::voltage_drop::graph::{self, BoardCopper, ZoneCopper},
+    power::voltage_drop::graph::{self, BoardCopper, ContactScan, ZoneCopper},
     ratsnest::Ratsnest,
     view::BoardView,
 };
@@ -66,6 +66,8 @@ pub(super) struct ViaCountCheck {
     /// unavailable findings and the membership index the topology build reuses every slice.
     target_items: BTreeMap<usize, Vec<usize>>,
     next: usize,
+    /// The contact scan of target `next` when a step stopped inside it.
+    scan: Option<ContactScan>,
 }
 
 impl ViaCountCheck {
@@ -74,11 +76,11 @@ impl ViaCountCheck {
     pub(super) fn new(view: BoardView<'_>, geometry: &BoardGeometry, members: &[Vec<usize>], incomplete: RatsnestSummary) -> Self {
         let project = view.project();
         if !project.net_classes().has_max_via_count() {
-            return Self { targets: Vec::new(), shorted: BTreeSet::new(), incomplete, target_items: BTreeMap::new(), next: 0 };
+            return Self { targets: Vec::new(), shorted: BTreeSet::new(), incomplete, target_items: BTreeMap::new(), next: 0, scan: None };
         }
         let Ok(classified_terminals) = project.classified_terminals() else {
             // `capture_class_rules` already reports `UnsupportedNetClasses` for the board.
-            return Self { targets: Vec::new(), shorted: BTreeSet::new(), incomplete, target_items: BTreeMap::new(), next: 0 };
+            return Self { targets: Vec::new(), shorted: BTreeSet::new(), incomplete, target_items: BTreeMap::new(), next: 0, scan: None };
         };
         let baseline = project.board.baseline.as_ref().filter(|b| b.project == view.target.project && b.board == view.target.board);
         let accepted = baseline.map(|b| b.terminal_net_index());
@@ -162,7 +164,7 @@ impl ViaCountCheck {
         }
 
         if targets.is_empty() {
-            return Self { targets, shorted: BTreeSet::new(), incomplete, target_items: BTreeMap::new(), next: 0 };
+            return Self { targets, shorted: BTreeSet::new(), incomplete, target_items: BTreeMap::new(), next: 0, scan: None };
         }
 
         let target_set: BTreeSet<usize> = targets.iter().map(|target| target.membership).collect();
@@ -201,7 +203,7 @@ impl ViaCountCheck {
             }
         }
 
-        Self { targets, shorted, incomplete, target_items, next: 0 }
+        Self { targets, shorted, incomplete, target_items, next: 0, scan: None }
     }
 
     /// Total target nets queued for this pass (at least 1 so progress bars never divide by zero).
@@ -214,9 +216,9 @@ impl ViaCountCheck {
         self.next
     }
 
-    /// Check target nets until their copper pairs reach `budget` (at least one net per call),
-    /// returning `true` once every target has been checked. One net's contact scan runs whole:
-    /// [`graph::MAX_NET_COPPER`] bounds it.
+    /// Check target nets until the copper pairs they examined reach `budget`, returning `true`
+    /// once every target has been checked. Each call makes progress; a net's contact scan
+    /// stops at the budget and resumes on the next call.
     pub(super) fn step(
         &mut self,
         view: BoardView<'_>,
@@ -226,6 +228,7 @@ impl ViaCountCheck {
         found: &mut Findings,
     ) -> bool {
         let mut next = self.next;
+        let mut scan = self.scan.take();
         {
             let this = &*self;
             let mut copper: Option<BoardCopper<'_>> = None;
@@ -233,24 +236,42 @@ impl ViaCountCheck {
             while spent < budget.max(1)
                 && let Some(target) = this.targets.get(next)
             {
-                this.check_target(view, geometry, fill, &mut copper, target, found);
-                spent = spent.saturating_add(this.pairs(target.membership));
+                if this.blocked(target).is_none() {
+                    let members = || this.target_items.get(&target.membership).cloned().unwrap_or_default();
+                    let scan = scan.get_or_insert_with(|| ContactScan::new(geometry, members()));
+                    spent = spent.saturating_add(scan.advance(geometry, budget.max(1) - spent));
+                    if !scan.is_done() {
+                        break;
+                    }
+                }
+                this.check_target(view, geometry, fill, &mut copper, target, scan.take().as_ref(), found);
+                spent = spent.saturating_add(1);
                 next += 1;
             }
         }
+        self.scan = scan;
         self.next = next;
         self.next >= self.targets.len()
     }
 
-    /// Pairwise contact candidates of one target net's copper, the unit the job budget counts.
-    fn pairs(&self, membership: usize) -> usize {
-        let items = self.target_items.get(&membership).map_or(0, Vec::len);
-        (items.saturating_mul(items.saturating_sub(1)) / 2).max(1)
+    /// Why a target net cannot be measured before its copper is built, if it cannot.
+    fn blocked(&self, target: &TargetNet) -> Option<String> {
+        if self.shorted.contains(&target.membership) {
+            return Some(format!("Net {} is shorted to another net, so its via count was not measured.", target.name));
+        }
+        match &self.incomplete {
+            RatsnestSummary::Unavailable(reason) => Some(format!("Net {} via count was not measured: {reason}.", target.name)),
+            RatsnestSummary::Ready(incomplete) if incomplete.contains(&target.membership) => {
+                Some(format!("Net {} is incomplete, so its via count was not measured.", target.name))
+            }
+            RatsnestSummary::Ready(_) => None,
+        }
     }
 
     /// Evaluate one target net, reporting either `ViaCount` when above limit or
     /// `ViaCountUnavailable` whenever measurement is blocked by shorts, pours, loops, or
-    /// incomplete routing.
+    /// incomplete routing. `scan` is the net's finished contact scan, when the caller ran one.
+    #[allow(clippy::too_many_arguments)]
     fn check_target<'a>(
         &'a self,
         view: BoardView<'a>,
@@ -258,6 +279,7 @@ impl ViaCountCheck {
         fill: Option<&Arc<Fill>>,
         copper_cache: &mut Option<BoardCopper<'a>>,
         target: &TargetNet,
+        scan: Option<&ContactScan>,
         found: &mut Findings,
     ) {
         let short_net = ShortNet { net: target.membership, name: target.name.clone(), terminals: target.terminals.clone() };
@@ -266,25 +288,14 @@ impl ViaCountCheck {
             found.push(Violation { kind: Kind::ViaCountUnavailable, message, at, items, nets: vec![short_net.clone()] });
         };
 
-        if self.shorted.contains(&target.membership) {
-            unavailable(format!("Net {} is shorted to another net, so its via count was not measured.", target.name), found);
+        if let Some(message) = self.blocked(target) {
+            unavailable(message, found);
             return;
-        }
-        match &self.incomplete {
-            RatsnestSummary::Unavailable(reason) => {
-                unavailable(format!("Net {} via count was not measured: {reason}.", target.name), found);
-                return;
-            }
-            RatsnestSummary::Ready(incomplete) if incomplete.contains(&target.membership) => {
-                unavailable(format!("Net {} is incomplete, so its via count was not measured.", target.name), found);
-                return;
-            }
-            RatsnestSummary::Ready(_) => {}
         }
 
         let copper = copper_cache.get_or_insert_with(|| BoardCopper::from_geometry(view, geometry, fill.cloned(), &self.target_items));
         let primary_persistent = target.persistent_nets.first().copied();
-        let mut topology = match graph::topology_in(copper, target.membership, primary_persistent, ZoneCopper::TouchedFillOrOutline) {
+        let mut topology = match graph::topology_scanned(copper, target.membership, primary_persistent, ZoneCopper::TouchedFillOrOutline, scan) {
             Ok(topology) => topology,
             Err(error) => {
                 unavailable(format!("Net {} via count was not measured: {error}.", target.name), found);

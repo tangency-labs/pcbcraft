@@ -544,6 +544,65 @@ thread_local! {
     pub(crate) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Same-net copper pairs whose contours overlap on a shared layer, in walk order. The
+/// quadratic walk runs in slices so a resumable caller can yield inside one large net.
+pub(in crate::board) struct ContactScan {
+    members: Vec<usize>,
+    bounds: Vec<[f64; 4]>,
+    outer: usize,
+    inner: usize,
+    contacts: Vec<(usize, usize)>,
+}
+
+impl ContactScan {
+    /// A scan of `members` (ascending geometry item indices). A net above
+    /// [`MAX_NET_COPPER`] builds no contacts, so its scan starts done.
+    pub(in crate::board) fn new(geometry: &BoardGeometry, members: Vec<usize>) -> Self {
+        let bounds =
+            if members.len() > MAX_NET_COPPER { Vec::new() } else { members.iter().map(|&index| geometry.items[index].contour.bounds()).collect() };
+        Self { members, bounds, outer: 0, inner: 1, contacts: Vec::new() }
+    }
+
+    /// Whether every pair has been examined.
+    pub(in crate::board) fn is_done(&self) -> bool {
+        self.outer >= self.bounds.len()
+    }
+
+    /// Examine up to `budget` pairs (at least one while any remain) and return how many.
+    /// The axis-aligned bounds prefilter keeps far-apart pairs cheap; the capsule test
+    /// decides the rest.
+    pub(in crate::board) fn advance(&mut self, geometry: &BoardGeometry, budget: usize) -> usize {
+        let mut examined = 0usize;
+        while examined < budget.max(1) && !self.is_done() {
+            if self.inner >= self.bounds.len() {
+                self.outer += 1;
+                self.inner = self.outer + 1;
+                continue;
+            }
+            let (outer, inner) = (self.outer, self.inner);
+            self.inner += 1;
+            examined += 1;
+            let (a, b) = (self.members[outer], self.members[inner]);
+            let (left, right) = (&geometry.items[a], &geometry.items[b]);
+            if !left.layers.iter().any(|layer| right.layers.contains(layer)) {
+                continue;
+            }
+            let (outer_bounds, inner_bounds) = (self.bounds[outer], self.bounds[inner]);
+            if outer_bounds[2] < inner_bounds[0]
+                || inner_bounds[2] < outer_bounds[0]
+                || outer_bounds[3] < inner_bounds[1]
+                || inner_bounds[3] < outer_bounds[1]
+            {
+                continue;
+            }
+            if left.contour.overlaps(&right.contour) {
+                self.contacts.push((a, b));
+            }
+        }
+        examined
+    }
+}
+
 /// [`topology`] of one net membership from inputs prepared by [`BoardCopper::prepare`].
 /// Under [`ZoneCopper::Ignore`] the prepared fill is not read.
 pub(crate) fn topology_in(
@@ -551,6 +610,18 @@ pub(crate) fn topology_in(
     membership: usize,
     persistent_net: Option<Uuid>,
     zones: ZoneCopper,
+) -> Result<Topology, CommandError> {
+    topology_scanned(copper, membership, persistent_net, zones, None)
+}
+
+/// [`topology_in`] that reuses `scan` when it is finished and covers exactly this net's
+/// copper; any other scan is ignored and the contacts are scanned whole.
+pub(in crate::board) fn topology_scanned(
+    copper: &BoardCopper<'_>,
+    membership: usize,
+    persistent_net: Option<Uuid>,
+    zones: ZoneCopper,
+    scan: Option<&ContactScan>,
 ) -> Result<Topology, CommandError> {
     let BoardCopper { view, geometry, fill, tracks, arcs, vias, by_membership, outlines: _ } = copper;
     let geometry = geometry.as_ref();
@@ -662,31 +733,19 @@ pub(crate) fn topology_in(
         }
     }
 
-    // Contacts: every same-net item pair whose contours overlap on a shared layer.
-    // The axis-aligned bounds prefilter keeps the quadratic walk cheap for the
-    // far-apart pairs; the capsule test decides the rest.
-    let bounds: Vec<[f64; 4]> = member_items.iter().map(|&index| geometry.items[index].contour.bounds()).collect();
-    for outer in 0..member_items.len() {
-        for inner in outer + 1..member_items.len() {
-            let (a, b) = (member_items[outer], member_items[inner]);
-            let (left, right) = (&geometry.items[a], &geometry.items[b]);
-            let shared = left.layers.iter().filter(|layer| right.layers.contains(layer)).count();
-            if shared == 0 {
-                continue;
-            }
-            let (outer_bounds, inner_bounds) = (bounds[outer], bounds[inner]);
-            if outer_bounds[2] < inner_bounds[0]
-                || inner_bounds[2] < outer_bounds[0]
-                || outer_bounds[3] < inner_bounds[1]
-                || inner_bounds[3] < outer_bounds[1]
-            {
-                continue;
-            }
-            if !left.contour.overlaps(&right.contour) {
-                continue;
-            }
-            join_pair(&mut builder, geometry, a, b, tracks, arcs)?;
+    // Contacts: a finished scan of these same members, else a whole scan now.
+    let fresh;
+    let scan = match scan {
+        Some(scan) if scan.is_done() && scan.members == member_items => scan,
+        _ => {
+            let mut whole = ContactScan::new(geometry, member_items.clone());
+            whole.advance(geometry, usize::MAX);
+            fresh = whole;
+            &fresh
         }
+    };
+    for &(a, b) in &scan.contacts {
+        join_pair(&mut builder, geometry, a, b, tracks, arcs)?;
     }
 
     // Zone islands join their contacted copper at zero resistance. A contacted
