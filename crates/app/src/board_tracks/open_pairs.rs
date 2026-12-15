@@ -310,9 +310,10 @@ impl OpenGroup {
         let between = |pair: &[(f64, i64)]| (pair[0].1 + pair[1].1) as f64 / 2.;
         // How far the ends lie from tracks laid `laid_nm` apart, and how far across those tracks reach.
         let off = |laid_nm: i64| {
-            let lanes: Vec<f64> = std::iter::once(0.)
-                .chain(across.windows(2).scan(0., |lane, pair| Some(*lane += laid_nm as f64 + between(pair)).map(|_| *lane)))
-                .collect();
+            let mut lanes = vec![0.];
+            for pair in across.windows(2) {
+                lanes.push(lanes[lanes.len() - 1] + laid_nm as f64 + between(pair));
+            }
             let span = lanes.last().copied().unwrap_or(0.);
             (across.iter().zip(&lanes).map(|((beside, _), lane)| (beside - (lane - span / 2.)).abs()).fold(0., f64::max), span)
         };

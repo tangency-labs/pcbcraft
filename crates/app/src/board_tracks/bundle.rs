@@ -105,6 +105,9 @@ fn middle(points: impl Iterator<Item = Point>) -> Point {
     Point { x_nm: (low.x_nm + high.x_nm).div_euclid(2), y_nm: (low.y_nm + high.y_nm).div_euclid(2) }
 }
 
+/// Open ends offered to the group, with how its tracks meet them or why they cannot.
+type Offer<'a> = (&'a OpenGroup, Result<Meeting, String>);
+
 /// What lies under the pointer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
@@ -349,7 +352,7 @@ impl BundleTool {
 
     /// The open ends offered to the tracks at their present sizes, with how they meet them or why
     /// they cannot; see [`OpenGroup::meet`].
-    fn open(&self) -> Vec<(&OpenGroup, Result<Meeting, String>)> {
+    fn open(&self) -> Vec<Offer<'_>> {
         let widths = self.widths();
         let widen_nm = bundle_span_nm(&[0, 0], 0, self.radius.nm);
         let sizes = (self.gap_nm(), widen_nm, self.clearance_nm().unwrap_or(0));
@@ -487,7 +490,7 @@ fn target_at(
     camera: &Camera,
     rect: Rect,
     view: BoardView<'_>,
-    (draft, open): (&Draft, &[(&OpenGroup, Result<Meeting, String>)]),
+    (draft, open): (&Draft, &[Offer<'_>]),
     snap_to_grid: bool,
 ) -> (Target, Option<Refusal>) {
     let free = Target::Free(grid_from(pointer, camera, rect, draft.middle(), snap_to_grid));
