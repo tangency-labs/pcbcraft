@@ -51,7 +51,7 @@ impl ProjectFiles {
         }
         self.release_stalled();
         if self.stalled.len() >= MAX_STALLED {
-            return Err("Too many earlier opens or imports are still stalled. Wait for one to end, or restart PCBCraft.".into());
+            return Err("Too many earlier opens, imports or template reads are still stalled. Wait for one to end, or restart PCBCraft.".into());
         }
         let Job { receiver, operation, destination, .. } = self.job.take().ok_or("No file operation is running.")?;
         #[cfg(not(target_arch = "wasm32"))]
