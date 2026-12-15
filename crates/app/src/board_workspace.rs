@@ -1413,6 +1413,7 @@ impl PcbApp {
             compare: view.board.compare.overlay(project.target),
             read_only: false,
         };
+        let fixed = view.board.tracks.pair.fixed_count();
         let pick = ui
             .push_id(view.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {
@@ -1445,6 +1446,10 @@ impl PcbApp {
                 })
             })
             .inner;
+        let pair = &mut view.board.tracks.pair;
+        if pair.fixed_count() > fixed && pair.notice.take().is_some_and(|notice| self.message.as_ref() == Some(&notice)) {
+            self.message = None;
+        }
         if let Some(net) = pick.net_probe
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
