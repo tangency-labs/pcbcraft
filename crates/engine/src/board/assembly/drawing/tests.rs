@@ -557,11 +557,18 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
         let cardinal_rev = cardinal_def.revision;
         let mdeg_rev = mdeg_def.revision;
         physical.definitions.insert((key.0.clone(), key.1.clone(), cardinal_rev), Arc::new(cardinal_def));
-        physical.definitions.insert((key.0, key.1, mdeg_rev), Arc::new(mdeg_def));
+        physical.definitions.insert((key.0.clone(), key.1.clone(), mdeg_rev), Arc::new(mdeg_def));
+        physical.definitions.remove(&key);
         for footprint in &mut physical.footprints[..4] {
             footprint.definition_revision = cardinal_rev;
+            if let Some(assignment) = physical.assignments.get_mut(&footprint.component) {
+                assignment.definition_revision = cardinal_rev;
+            }
         }
         physical.footprints[4].definition_revision = mdeg_rev;
+        if let Some(assignment) = physical.assignments.get_mut(&physical.footprints[4].component) {
+            assignment.definition_revision = mdeg_rev;
+        }
         s.open_snapshot(snapshot);
     }
 
