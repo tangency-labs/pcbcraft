@@ -5,6 +5,7 @@ mod export;
 pub mod inventory;
 pub mod lifecycle;
 mod model_assets;
+pub use model_assets::ModelAssetError;
 mod read_symbol;
 mod reference_images;
 mod updates;
@@ -622,6 +623,15 @@ impl Item {
             Definition::Footprint(footprint) => Some(footprint.clone()),
             _ => None,
         }
+    }
+    /// Whether this is a symbol with the content a project pins, judged as [`inventory::Inventory::status`]
+    /// does: missing legacy attribution in `pinned` is accepted when everything else is equal.
+    pub fn matches_symbol(&self, pinned: &SymbolDefinition) -> bool {
+        self.symbol().is_some_and(|source| matches_pinned(pinned, &source))
+    }
+    /// Whether this is a footprint whose saved form equals the one a project pins.
+    pub fn matches_footprint(&self, pinned: &FootprintDefinition) -> bool {
+        self.footprint().is_some_and(|source| *source == *pinned || serde_json::to_value(pinned).is_ok_and(|value| value == self.canonical))
     }
     /// Inspect a parsed generic part without assuming that its dependencies are available.
     pub fn part(&self) -> Option<Arc<PartDefinition>> {
