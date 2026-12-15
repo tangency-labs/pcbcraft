@@ -63,7 +63,11 @@ fn face(side: Side) -> usize {
     usize::from(side == Side::Back)
 }
 
-/// Append round-ended strokes (including circular-arc edges) and the optional filled interior.
+/// Append the contours of one drawn path to `shapes`, never replacing what is there: the filled
+/// interior when `filled` and there are three or more points, then, for a positive `width`, a
+/// round-ended stroke along each edge. A path whose points all coincide gives one dot. An edge
+/// named in `arcs` is stroked along its circle; when that arc does not resolve, the edge is
+/// left out rather than drawn as a straight line. No width or zero width strokes nothing.
 pub(in crate::board) fn artwork_with_arcs(
     shapes: &mut Vec<Contour>,
     points: &[Point],
