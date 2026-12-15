@@ -247,6 +247,16 @@ fn the_plan_compares_the_asked_gap_and_counts_its_members() {
     assert_eq!(plan(&members[..1], &line, 200_000, |_, _| 200_000).unwrap_err(), Refusal::Count(1));
 }
 
+#[test]
+fn a_clearance_only_candidate_cannot_narrow_the_coupled_run() {
+    let member = |start| Member { start, end: None, width_nm: 200_000 };
+    let members = [member(p(0, -550_000)), member(p(0, 550_000))];
+    let line = [p(0, 0), p(20 * MM, 0), p(20 * MM, 10 * MM), p(4 * MM, 10 * MM), p(4 * MM, 1_550_000), p(15 * MM, 1_550_000)];
+    let refused = plan(&members, &line, 900_000, |_, _| 200_000).unwrap_err();
+    assert!(matches!(refused, Refusal::RunGap { gap_nm, .. } if (gap_nm - 250_000.).abs() < 1.), "{refused:?}");
+    assert!(plan(&members, &line, 500_000, |_, _| 200_000).is_ok());
+}
+
 /// A pad whose copper on the layer lies beside the pad's own point is refused: the track would
 /// start in empty space.
 #[test]
