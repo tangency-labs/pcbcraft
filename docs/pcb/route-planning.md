@@ -595,7 +595,9 @@ route, and the command turns it into two coupled tracks and checks them.
   about the centerline and on its perpendicular. Each track steps out at 45° to its via, so the
   vias are at least a via diameter plus the clearance between the nets apart centre to centre,
   and the run on the new layer starts the same distance past the vertex with the tracks stepping
-  back in. The centerline must run straight on through a via pair; turn after it. A change at
+  back in. The centerline must run straight on or turn straight back at a via pair; turn after
+  it. Turning back, each track leaves its via on the side it came from, so the run on the new
+  layer lies under the one before it and the tracks do not cross. A change at
   the last vertex ends both tracks on their vias, ready to continue on that layer, and cannot be
   combined with end pads. Start pads need copper on `layer`, end pads on the last change's
   layer. `via_diameter_nm` and `via_drill_nm` set the via size; omitted, they come from the net
@@ -704,9 +706,10 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    single track), as in KiCad's pair router: the pointer's centerline point becomes a fixed
    vertex with a via pair on it, the view's active layer follows and the route continues on the
    other layer. **V** again at the same point takes the pair back. **Backspace** removes the
-   last vertex together with any via pair on it. Keep the centerline straight through the via
-   pair; turning right after it is refused with a status message, so click once straight ahead
-   first. The line arrives diagonally when its 45° leg comes last: press **/** before **V** to bend
+   last vertex together with any via pair on it. The centerline runs straight on through the via
+   pair, or straight back to run under the route on the other layer: a pointer beside the line,
+   ahead of the via pair or behind it, moves onto it. Turning right after it is refused with a
+   status message, so click once straight ahead or back first. The line arrives diagonally when its 45° leg comes last: press **/** before **V** to bend
    first and reach the vias on the straight leg.
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,

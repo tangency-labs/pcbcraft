@@ -273,10 +273,10 @@ pub(super) fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, sty
     (points.iter().copied().chain(line[drawn.len()..].iter().copied()).collect(), steps.to_vec())
 }
 
-/// As [`course_to`], from a last vertex that has a via pair. A route runs straight on from one, so the
-/// other leg order is taken when only that does, and a free point (`extend`) beside the line moves
-/// onto it. End pads stay where they are, and so does a point behind the via pair; the command
-/// explains why those are refused.
+/// As [`course_to`], from a last vertex that has a via pair. A route runs straight on or straight
+/// back from one, so the other leg order is taken when only that runs straight on, and a free point
+/// (`extend`) beside the line, ahead of the via pair or behind it, moves onto it. End pads stay where
+/// they are; the command explains why a turn there is refused.
 pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
     let chosen = course_to(points, steps, to, style, extend);
     let at = points.len().saturating_sub(1);
@@ -300,7 +300,7 @@ pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Poin
     }
     let (unit, last) = ((d.0.round() as i64, d.1.round() as i64), points[at]);
     let ahead = ((to.x_nm - last.x_nm) * unit.0 + (to.y_nm - last.y_nm) * unit.1) / (unit.0.abs() + unit.1.abs());
-    if !extend || ahead <= 0 {
+    if !extend || ahead == 0 {
         return chosen;
     }
     let on_line = Point { x_nm: last.x_nm + unit.0 * ahead, y_nm: last.y_nm + unit.1 * ahead };

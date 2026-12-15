@@ -5041,7 +5041,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "layer_changes",
                 required: false,
-                summary: "Centerline vertices, after the first and in increasing order, where a through via pair takes both tracks to another copper layer; the centerline must run straight on through each, and a change at the last vertex ends both tracks on their vias",
+                summary: "Centerline vertices, after the first and in increasing order, where a through via pair takes both tracks to another copper layer; the centerline must run straight on or straight back through each, and a change at the last vertex ends both tracks on their vias",
                 kind: ParamKind::LayerChanges,
             },
             Param {

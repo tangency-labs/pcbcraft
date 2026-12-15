@@ -274,7 +274,7 @@ fn plan_course(
     if !(2..=MAX_NETS).contains(&members.len()) {
         return Err(Refusal::Count(members.len()));
     }
-    geometry::check_turns(centerline, numbers).map_err(Refusal::Centerline)?;
+    geometry::check_turns(centerline, numbers, &[]).map_err(Refusal::Centerline)?;
     let order = arrange(members, centerline)?;
     // Rounding can widen the tracks' real gap past the clearance, so the asked gap is compared.
     if let Some(pair) = order.windows(2).find(|pair| gap_nm < between(pair[0], pair[1])) {
