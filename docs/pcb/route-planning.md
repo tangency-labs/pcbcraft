@@ -271,9 +271,7 @@ check reuses those contacts too, instead of walking the board's copper a second
 time. Some stages are still input-sized single steps: validating
 the arcs and land materials when projection ends, grouping the finished islands
 with direct pad contacts, projecting the final obstacle query or candidate
-geometry, and the checks that run on it. The PCB canvas does not yet
-route on arc boards, because picking circular copper is follow-up work in
-[#779](https://github.com/tangency-labs/pcbcraft/issues/779). Routes are still
+geometry, and the checks that run on it. Routes are still
 made of straight legs; numeric-radius route creation is tracked in
 [#261](https://github.com/tangency-labs/pcbcraft/issues/261).
 

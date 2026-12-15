@@ -290,12 +290,13 @@ fn arc_canvas_clipboard_edits_are_single_undoable_steps() {
     assert_eq!(all.drawings, drawings);
     assert!(!all.footprints.is_empty());
 
-    // A group with a footprint is refused on an arc board, because its pads carry straight copper.
+    // A group with a footprint moves too, because no arc ends on one of its pads.
     app.views.active.board.move_requested = true;
     let id = app.views.active.id();
-    assert!(!app.board_move_ready(&ctx, id, true));
-    assert_eq!(app.message.as_deref(), Some(crate::board_canvas::ARC_FOOTPRINT_NOTICE));
-    assert!(!app.views.active.board.movement.active());
+    assert!(app.board_move_ready(&ctx, id, true));
+    assert_eq!(app.message, None);
+    assert!(app.views.active.board.movement.active());
+    app.views.active.board.movement = Default::default();
 
     // Graphics and an arc form an ordinary rigid group move on an arc board.
     let all = BoardSelection { drawings: drawings.clone(), arcs: BTreeSet::from([arc]), ..Default::default() };
