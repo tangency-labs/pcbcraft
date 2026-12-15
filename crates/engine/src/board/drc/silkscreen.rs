@@ -112,12 +112,21 @@ pub(in crate::board) fn curve_sweep(curve: Curve, points: &[Point]) -> Option<f6
     /// once more when placed.
     const ROUNDING_NM: f64 = std::f64::consts::SQRT_2;
     let from = |point: &Point| [(point.x_nm - curve.center.x_nm) as f64, (point.y_nm - curve.center.y_nm) as f64];
+    let offsets: Vec<_> = points.iter().map(from).collect();
     // Over the whole path, as neighboring points of a small arc can round to the same place.
-    let (turn, slack) = points.windows(2).fold((0., 0.), |(turn, slack): (f64, f64), pair| {
-        let (a, b) = (from(&pair[0]), from(&pair[1]));
-        let error = (a[0].hypot(a[1]) + b[0].hypot(b[1]) + ROUNDING_NM) * ROUNDING_NM;
-        (turn + a[0] * b[1] - a[1] * b[0], slack + error)
-    });
+    let turn: f64 = offsets.windows(2).map(|pair| pair[0][0] * pair[1][1] - pair[0][1] * pair[1][0]).sum();
+    // Moving sample j changes the turn by its offset crossed with the step from sample j - 1 to
+    // sample j + 1, so the slack follows the path's length rather than the radius times the
+    // number of samples. Each step is measured between rounded points, hence the extra margin.
+    let none = [0.; 2];
+    let moved: f64 = (0..offsets.len())
+        .map(|index| {
+            let next = offsets.get(index + 1).unwrap_or(&none);
+            let previous = index.checked_sub(1).and_then(|previous| offsets.get(previous)).unwrap_or(&none);
+            ((next[0] - previous[0]).hypot(next[1] - previous[1]) + 2. * ROUNDING_NM) * ROUNDING_NM
+        })
+        .sum();
+    let slack = moved + offsets.len().saturating_sub(1) as f64 * ROUNDING_NM * ROUNDING_NM;
     (turn.abs() > slack).then(|| f64::from(curve.sweep_degrees).to_radians().copysign(turn))
 }
 
