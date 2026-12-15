@@ -329,9 +329,7 @@ mod tests {
             out.shapes
         };
 
-        let is_hatch = |shape: &egui::epaint::ClippedShape| {
-            matches!(&shape.shape, Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05 && stroke.color == color)
-        };
+        let is_hatch = |shape: &egui::epaint::ClippedShape| matches!(&shape.shape, Shape::LineSegment { stroke, .. } if (stroke.width - HATCH_STROKE_WIDTH).abs() < 0.05 && stroke.color == color);
         let hatch_count = |shapes: &[egui::epaint::ClippedShape]| shapes.iter().filter(|shape| is_hatch(shape)).count();
         let mesh_color = |shapes: &[egui::epaint::ClippedShape]| {
             shapes.iter().find_map(|shape| match &shape.shape {
