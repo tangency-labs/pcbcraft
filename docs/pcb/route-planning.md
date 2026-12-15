@@ -601,6 +601,8 @@ The command refuses, with the board, revision and history unchanged:
   side for its via pitch (the vertex, segment, pitch and via size are named);
 - a fan that would turn back into the coupled run, or tracks and vias of the two members that
   come within their clearance of each other;
+- a new via drill that would overlap or touch an existing hole, of any net, or come closer
+  to it than the board's hole-to-hole rule when one is set (the new via and the hole are named);
 - any track or via coming within clearance of other copper or the board edge (its net class's
   edge clearance when one applies), naming the obstacle as `pcb.tune_track_length` does, and
   copper that would join two nets.

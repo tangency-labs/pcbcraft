@@ -581,3 +581,33 @@ fn an_unavailable_convergence_is_refused() {
     let straight = fan_for("start", (pad, Some("pair")), p(3 * MM, 0), (1., 0.), clear).unwrap();
     assert_eq!(straight, vec![pad, p(3 * MM, 0)]);
 }
+
+/// A new via drill may not land in or beside an existing hole of its own net, which the copper
+/// checks allow: with a positive-net via 0.1 mm from where the pair's positive via goes, both
+/// the preview and the commit are refused, naming the new via and the hole, and the board is
+/// left unchanged.
+#[test]
+fn a_via_pair_keeps_its_drills_out_of_existing_holes() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let project = f.s.project().unwrap();
+    let positive = project.differential_pairs().iter().find(|pair| pair.id == f.pair).unwrap().positive;
+    let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: positive };
+    apply(&mut f.s, crate::ADD_VIA, json!({"at":p(12_100_000, 5_600_000),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let existing = f.s.project().unwrap().board.vias[0].id;
+    let revision = f.s.revision();
+    let params = with_changes(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(23 * MM, 6 * MM)], json!([change(1, back)]), false);
+    for dry_run in [true, false] {
+        let mut request = params.clone();
+        request["dry_run"] = json!(dry_run);
+        let error = route(&mut f.s, request).unwrap_err();
+        assert!(
+            error.contains("new positive via drill at (12000000, 5600000)")
+                && error.contains("overlap or touch")
+                && error.contains(&existing.to_string()),
+            "dry_run {dry_run}: {error}"
+        );
+        assert_eq!(f.s.revision(), revision, "dry_run {dry_run}");
+        assert_eq!(f.s.project().unwrap().board.vias.len(), 1, "dry_run {dry_run}");
+    }
+}

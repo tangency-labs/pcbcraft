@@ -708,6 +708,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             }
         }
     }
+    check_new_drills(view, &members, &via_pairs, via_drill_nm, source.effective.hole_spacing.hole_to_hole_nm)?;
     drop(query);
 
     // The candidate: both members' tracks in path order, positive first, then the vias.
@@ -869,3 +870,45 @@ impl Session {
 
 #[cfg(test)]
 mod tests;
+
+/// Keep the pair's new via drills out of every existing hole and out of each other, measured
+/// drill edge to drill edge: they may not touch, and keep `hole_to_hole_nm` when the board
+/// sets it. Same-net copper may overlap, so the copper checks do not catch a drill placed in or
+/// beside a drill of its own net.
+///
+/// # Errors
+///
+/// [`CommandError::InvalidParams`] naming the new via and the hole it would reach.
+fn check_new_drills(
+    view: BoardView<'_>,
+    members: &[Member],
+    via_pairs: &[ViaPair],
+    via_drill_nm: i64,
+    hole_to_hole_nm: Option<i64>,
+) -> Result<(), CommandError> {
+    if via_pairs.is_empty() {
+        return Ok(());
+    }
+    let limit = hole_to_hole_nm.unwrap_or(0);
+    let radius = via_drill_nm as f64 / 2.;
+    let new: Vec<(String, Point, PadContour)> = via_pairs
+        .iter()
+        .flat_map(|via| members.iter().zip(via.centers).map(|(member, at)| (member.role.to_string(), at, PadContour::capsule(at, at, radius))))
+        .collect();
+    let existing = crate::board::drc::drilled_holes(view);
+    for (index, (role, at, drill)) in new.iter().enumerate() {
+        let earlier = new[..index].iter().map(|(role, at, contour)| (format!("the new {role} via drill at ({}, {})", at.x_nm, at.y_nm), contour));
+        for (name, contour) in existing.iter().map(|(name, contour)| (format!("hole {name}"), contour)).chain(earlier) {
+            let gap = drill.gap(contour);
+            if gap <= 0. || gap < limit as f64 {
+                let how = if gap <= 0. { "overlap or touch".to_owned() } else { format!("come {gap:.0} nm from") };
+                let rule = if limit > 0 { format!(", inside the {limit} nm hole-to-hole rule") } else { String::new() };
+                return Err(CommandError::InvalidParams(format!(
+                    "the new {role} via drill at ({}, {}) would {how} {name}{rule}; move the via pair",
+                    at.x_nm, at.y_nm
+                )));
+            }
+        }
+    }
+    Ok(())
+}
