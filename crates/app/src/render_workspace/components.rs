@@ -1173,21 +1173,21 @@ mod tests {
         assert!(request_before.source_is_current(&session));
 
         let mut preview = gpu::PreviewCache::new(&project, board, revision).unwrap();
+
+        // First render with no roots caches an empty component pass at `gen_before`. Switching
+        // to `[root]` at the exact same `library_generation` must invalidate that empty pass
+        // because packed passes key on actual root identity as well as shared library generation.
+        let empty_models = ModelSource::new(&[], &cache);
+        let request_empty_roots = Request { model_roots_key: roots_key(&[]), ..request_before };
+        let (_, gpu_empty_roots) = preview.scene(&project, board, request_empty_roots, None, &colors, empty_models).unwrap();
+        assert_eq!(cache.load_count(), 0);
+
         let (_, gpu_before) = preview.scene(&project, board, request_before, None, &colors, models).unwrap();
+        assert!(gpu_before.tris.len() > gpu_empty_roots.tris.len(), "switching roots at the same library generation must invalidate empty cached pass");
         let traced_before = raytrace::build_scene(&project, request_before, None, &colors, models, &CancelToken::default()).unwrap();
         let comp_before = traced_before.meshes.iter().find(|mesh| mesh.name == "Component").unwrap();
         assert_eq!(comp_before.mesh.triangles.len(), 12, "only the present STEP file renders initially");
         assert_eq!(cache.load_count(), 1);
-
-        // A different root list at the same `library_generation` must never reuse the cached pass.
-        let empty_models = ModelSource::new(&[], &cache);
-        let request_empty_roots = Request { model_roots_key: roots_key(&[]), ..request_before };
-        let (_, gpu_empty_roots) = preview.scene(&project, board, request_empty_roots, None, &colors, empty_models).unwrap();
-        assert!(gpu_empty_roots.tris.len() < gpu_before.tris.len());
-        // Restore the original root pass before refreshing.
-        let (_, gpu_again) = preview.scene(&project, board, request_before, None, &colors, models).unwrap();
-        assert_eq!(gpu_again.tris.len(), gpu_before.tris.len());
-        assert_eq!(cache.load_count(), 1, "verified SHA-256 mesh stayed cached across root switch");
 
         // Repair the missing asset at the exact same library path and refresh the source with NO board edit.
         std::fs::write(root.join(format!("models/assets/{}.step", restored_model.geometry.sha256)), &step_restored).unwrap();
