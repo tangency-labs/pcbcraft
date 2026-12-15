@@ -180,7 +180,14 @@ fn enter_while_a_click_waits_finishes_after_it() {
     pick_left(&mut h);
     let revision = h.state().session.revision();
     let pos = at(&h, p(0, -2_540_000));
-    click_canvas_at(&mut h, pos);
+    // Stepped by hand: `run` would keep repainting until the dry run answered.
+    h.hover_at(pos);
+    h.run_steps(1);
+    h.drag_at(pos);
+    h.run_steps(1);
+    h.drop_at(pos);
+    h.run_steps(1);
+    assert!(group(&h).fixed_centerline().1, "the click still waits for its dry run");
     h.key_press(Key::Enter);
     published(&mut h, revision);
     assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
