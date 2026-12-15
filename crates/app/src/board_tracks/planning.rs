@@ -1329,7 +1329,7 @@ mod tests {
         let goal_b = Point { x_nm: 8_000_000, y_nm: 3_000_000 };
 
         let mut p = Planning::default();
-        p.request(&draft, view.board.target.unwrap(), goal_a, false, sizes, None);
+        p.request(&draft, view.board.target.unwrap(), goal_a, Bend::default(), sizes, None);
         for _ in 0..100 {
             p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
             if p.current_ready() {
@@ -1341,7 +1341,7 @@ mod tests {
 
         // Request a via at B without completing it inline: visible still holds A while wanted is B.
         p.inline_source = None;
-        p.request(&draft, view.board.target.unwrap(), goal_b, false, sizes, Some(Action::Via(back.clone())));
+        p.request(&draft, view.board.target.unwrap(), goal_b, Bend::default(), sizes, Some(Action::Via(back.clone())));
         assert_eq!(p.via_layer(), Some(back.as_str()));
         assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_a));
         assert_eq!(p.preview_via_layer(&draft, sizes.0), None, "pending via must not attach to stale endpoint A");
@@ -1365,7 +1365,7 @@ mod tests {
         draft2.points.push(head);
         draft2.mode = Mode::Shove;
         let mut p2 = Planning::default();
-        p2.request(&draft2, view.board.target.unwrap(), goal_b, false, sizes, None);
+        p2.request(&draft2, view.board.target.unwrap(), goal_b, Bend::default(), sizes, None);
         for _ in 0..100 {
             p2.poll(&s, view.input(&s), Some(&draft2.layer), sizes, None);
             if p2.current_ready() {
@@ -1373,7 +1373,7 @@ mod tests {
             }
         }
         assert!(p2.current_ready());
-        p2.request(&draft2, view.board.target.unwrap(), head, false, sizes, Some(Action::Via(back.clone())));
+        p2.request(&draft2, view.board.target.unwrap(), head, Bend::default(), sizes, Some(Action::Via(back.clone())));
         for _ in 0..100 {
             p2.poll(&s, view.input(&s), Some(&draft2.layer), sizes, None);
             if p2.current_ready() {
@@ -1385,7 +1385,7 @@ mod tests {
         assert_eq!(p2.preview_via_layer(&draft2, sizes.0), None, "stale displayed tail must not receive fixed-head via");
 
         let mut p3 = Planning::default();
-        p3.request(&draft2, view.board.target.unwrap(), head, false, sizes, Some(Action::Via(back.clone())));
+        p3.request(&draft2, view.board.target.unwrap(), head, Bend::default(), sizes, Some(Action::Via(back.clone())));
         for _ in 0..100 {
             p3.poll(&s, view.input(&s), Some(&draft2.layer), sizes, None);
             if p3.current_ready() {
