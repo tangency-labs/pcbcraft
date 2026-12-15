@@ -1166,11 +1166,19 @@ impl PcbApp {
         let valid = edit.can_apply();
         let mut actions = None;
         let mut pairs = false;
+        let mut matching = false;
+        let has_board = edit.project.board_target().is_some();
         let action =
             pcbcraft_chrome::catalog::settings_form_width(ctx, crate::dialog_target!("rules"), "Rules", 800., primary, current && valid, |ui| {
-                let pairs_button = ui.add_enabled_ui(current && !edit.changed(), |ui| controls::button(ui, "Differential pairs…")).inner;
-                automation::publish(ui, &pairs_button, format!("net_classes:{}:pairs", edit.source.view().0));
-                pairs = pairs_button.clicked();
+                ui.horizontal(|ui| {
+                    let pairs_button = ui.add_enabled_ui(current && !edit.changed(), |ui| controls::button(ui, "Differential pairs…")).inner;
+                    automation::publish(ui, &pairs_button, format!("net_classes:{}:pairs", edit.source.view().0));
+                    pairs = pairs_button.clicked();
+                    let matching_button =
+                        ui.add_enabled_ui(current && has_board && !edit.changed(), |ui| controls::button(ui, "Matching groups…")).inner;
+                    automation::publish(ui, &matching_button, format!("net_classes:{}:matching_groups", edit.source.view().0));
+                    matching = matching_button.clicked();
+                });
                 form::body(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("class_rule_body").auto_shrink([false, false]).show(ui, |ui| {
                         pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
@@ -1183,6 +1191,12 @@ impl PcbApp {
         }
         if pairs && current && !edit.changed() {
             match self.begin_pairs_from(edit.source) {
+                Ok(()) => return,
+                Err(error) => edit.error = Some(error),
+            }
+        }
+        if matching && current && !edit.changed() {
+            match self.begin_matching_groups_from(edit.source) {
                 Ok(()) => return,
                 Err(error) => edit.error = Some(error),
             }

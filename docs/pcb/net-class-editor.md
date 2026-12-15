@@ -131,3 +131,45 @@ previous relationship. The [MCP commands](../automation/board-commands.md#differ
 validation and history. This records intent only: no pair classes, suffix
 inference, split/merge repair or differential routing are applied. MCP can route
 a saved pair's tracks with [`pcb.route_pair`](route-planning.md#differential-pairs).
+
+## Matching groups
+
+Open **Analyze → Matching Groups** in the PCB editor, or **Analyze → Rules →
+Matching groups…** in either editor when the project has a board. The window
+edits the board's [length-matching groups](../formats/matching-groups.md), for
+example a MIPI CSI interface whose clock pair and data-lane pairs must match
+within a tolerance.
+
+The left side lists the groups with their report status: **Pass**, **Fail** or
+**Incomplete**. Select a group to edit it, or use **New group**. **Remove group**
+removes the group, not its nets or pairs.
+
+For the selected group, enter its name and add members with **Add net** or
+**Add pair**; **Filter choices** narrows both lists by name or UUID. The net list
+shows active nets that belong to no differential pair, so a pair's nets are
+matched through the pair. Select a member row and use **Remove member** to drop
+it. Signal-path members are listed and can be removed, but are added through the
+[`matching_groups` commands](../formats/matching-groups.md#commands).
+**Compare to** chooses the tolerance basis: **Longest member** (`absolute`) or
+**Reference member** (`relative_to_reference`), and **Reference** chooses that
+member. **Tolerance** and the optional **Max pair skew** use the display length
+unit; a value can also name its unit, such as `0.5 mm` or `20 mil`. An unchanged
+value keeps its stored nanometres.
+
+The members table shows each member's kind, routed length, deviation from the
+target and, for a pair, its own skew, with a status such as **Pass**,
+**Fail: length**, **Fail: pair skew** or **Not measured**. Hover over a row, or
+select it, to read the measurement reasons. All values come from
+[`pcb.matching_group_report`](../formats/matching-groups.md#evaluating-groups);
+members added since the last Apply read **Apply to measure**. The window does not
+highlight copper on the canvas.
+
+**Apply** and **Remove group** each run one revision-checked
+`matching_groups.create`, `matching_groups.update` or `matching_groups.remove`
+command as one Undo step, prepared on the same background worker live MCP uses.
+The window then reloads with a fresh report and keeps the group selected. An
+engine refusal, such as a reference basis without a reference, is shown in the
+window and keeps the draft. **Discard changes** restores the stored group, and
+group selection waits until the draft is applied or discarded. When the board
+changes elsewhere, an unchanged window reloads; a changed draft can no longer
+apply and must be discarded.

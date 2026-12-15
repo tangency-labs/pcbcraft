@@ -216,6 +216,24 @@ impl Work for pcbcraft_engine::nets::PairEditJob {
     }
 }
 
+impl Work for pcbcraft_engine::board::matching_groups::MatchingGroupEditJob {
+    type Output = Result<pcbcraft_engine::board::matching_groups::PreparedMatchingGroupEdit, pcbcraft_engine::CommandError>;
+    type Source = CheckSource;
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget)
+    }
+    /// Keep engine refusals in the completed output, distinct from worker failures.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
+    }
+}
+
 /// One immutable checker request tagged with its owner's publication generation.
 pub(crate) struct Request<J: Work = CheckJob> {
     pub id: u64,

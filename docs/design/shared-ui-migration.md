@@ -328,6 +328,12 @@ at its settled position. Widgets keep their real screen positions, so
 `ui.handles` targets stay correct after a move. A position option on `ModalHost`
 upstream would let the adapter drop the full-viewport body.
 
+Matching groups uses the shared settings form, labelled choices, length fields
+and the differential pair editor's choosers. Its group and member lists use
+`rule_form::table`, a thin adapter over the pinned selectable table: plain
+label cells that leave clicks to the row, a named live target per row and no
+scroll area of its own, so the form keeps one vertical scroll owner.
+
 Ordinary command buttons and checkboxes use the shared toolkit through the
 chrome control adapter, including Assistant permissions/configuration, library
 authoring, Board Setup and clipboard options. Enabled and sized action layouts

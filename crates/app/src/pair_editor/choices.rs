@@ -7,9 +7,9 @@ use std::{collections::BTreeMap, ops::Bound, sync::Arc};
 use uuid::Uuid;
 
 /// One rendered choice; result pages share the label with the immutable index.
-pub(super) type Entry = (Uuid, Arc<str>);
+pub(crate) type Entry = (Uuid, Arc<str>);
 /// The renderer shows at most this many entries of a page.
-pub(super) const VISIBLE: usize = 50;
+pub(crate) const VISIBLE: usize = 50;
 /// The renderer needs at most [`VISIBLE`] entries and one witness that results were truncated.
 const PAGE_WINDOW: usize = VISIBLE + 1;
 
@@ -33,32 +33,32 @@ type OrderedRows = BTreeMap<Arc<str>, Row>;
 
 /// Built once per captured snapshot. Filtering does not recreate membership or fold labels.
 #[derive(Debug, Default)]
-pub(super) struct Index {
+pub(crate) struct Index {
     pairs: OrderedRows,
     nets: OrderedRows,
     members: BTreeMap<Uuid, (bool, Arc<str>)>,
-    pub(super) active_unpaired: usize,
+    pub(crate) active_unpaired: usize,
 }
 
 impl Index {
-    pub(super) fn label(&self, id: Uuid) -> Option<&str> {
+    pub(crate) fn label(&self, id: Uuid) -> Option<&str> {
         self.members.get(&id).map(|(_, label)| label.as_ref())
     }
 
-    pub(super) fn active(&self, id: Uuid) -> bool {
+    pub(crate) fn active(&self, id: Uuid) -> bool {
         self.members.get(&id).is_some_and(|(active, _)| *active)
     }
 }
 
 /// One page per chooser, for a single query and selected relationship.
 #[derive(Debug, Default)]
-pub(super) struct Pages {
-    pub(super) pairs: Vec<Entry>,
-    pub(super) positive: Vec<Entry>,
-    pub(super) negative: Vec<Entry>,
+pub(crate) struct Pages {
+    pub(crate) pairs: Vec<Entry>,
+    pub(crate) positive: Vec<Entry>,
+    pub(crate) negative: Vec<Entry>,
 }
 
-pub(super) enum Output {
+pub(crate) enum Output {
     Index(Arc<Index>),
     Pages(Pages),
 }
@@ -90,7 +90,7 @@ enum Phase {
 
 /// The native queue runs these phases off the editor thread. The browser runs bounded slices;
 /// neither phase calls a graph builder or serializes project data.
-pub(super) struct Job {
+pub(crate) struct Job {
     phase: Option<Phase>,
     output: Option<Output>,
     visited: usize,
@@ -98,7 +98,7 @@ pub(super) struct Job {
 
 impl Job {
     /// Capture pairs and net identities incrementally without running a graph builder.
-    pub(super) fn capture(project: Arc<Project>) -> Self {
+    pub(crate) fn capture(project: Arc<Project>) -> Self {
         Self {
             phase: Some(Phase::Capture { project, index: Box::default(), claims: BTreeMap::new(), interfaces: None, row: 0 }),
             output: None,
@@ -109,7 +109,7 @@ impl Job {
     /// Canonicalize the search once. Unchanged key and selection reuse the completed pages.
     /// A saved endpoint that matches the query always lands among the visible entries of its
     /// chooser, however many alternatives sort before it.
-    pub(super) fn filter(index: Arc<Index>, query: &str, selected: Option<Uuid>, retained: [Option<Uuid>; 2]) -> Self {
+    pub(crate) fn filter(index: Arc<Index>, query: &str, selected: Option<Uuid>, retained: [Option<Uuid>; 2]) -> Self {
         let query = query.trim().to_lowercase();
         let reserved =
             retained.map(|id| id.and_then(|id| index.members.get(&id)).is_some_and(|(_, label)| label.to_lowercase().contains(query.as_str())));

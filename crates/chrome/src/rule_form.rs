@@ -120,6 +120,58 @@ fn cell<R>(ui: &mut Ui, width: f32, height: f32, add: impl FnOnce(&mut Ui) -> R)
     .inner
 }
 
+/// One row of a [`table`]: its accessible name, the live target suffix, its cell texts in
+/// column order, whether it is selected and optional hover text such as a status reason.
+pub struct TableRow {
+    pub name: String,
+    pub target: String,
+    pub cells: Vec<String>,
+    pub selected: bool,
+    pub hover: Option<String>,
+}
+
+/// A selectable read-only table inside a form, on the shared table card with its headings,
+/// row rules and selection fill. `columns` are `(heading, weight)` pairs; no column gets
+/// narrower than its heading. Cells are plain labels that leave clicks to the row, so the
+/// whole row selects and stays readable by accessibility. The table adds no vertical scroll
+/// area, keeping the form's single scroll owner, as [`rows`] does. Each row is published as
+/// `{handle}:{target}`. Returns the index of the row clicked this frame; the host owns the
+/// selection and every value shown.
+pub fn table(ui: &mut Ui, id: &str, columns: &[(&str, f32)], empty: &str, rows: &[TableRow], handle: &str) -> Option<usize> {
+    let t = solidcraft_theme::Tokens::get();
+    let font = crate::fonts::semibold(t.font_small);
+    let columns: Vec<_> = columns
+        .iter()
+        .map(|(heading, weight)| {
+            let width = ui.painter().layout_no_wrap((*heading).to_owned(), font.clone(), t.form_dim).size().x.ceil();
+            kit::Column::new(heading, *weight).flex().min_content_width(width)
+        })
+        .collect();
+    let mut clicked = None;
+    kit::table_custom(ui, id, &columns, empty, |ui, table| {
+        table.headers(ui, |_, _| false);
+        for (index, row) in rows.iter().enumerate() {
+            let response = table.row(ui, &row.name, row.selected, |cells| {
+                for text in &row.cells {
+                    cells.cell(|ui| {
+                        crate::theme::selected_row_text(ui, row.selected);
+                        ui.add(egui::Label::new(text.as_str()).selectable(false).truncate());
+                    });
+                }
+            });
+            crate::automation::publish(ui, &response, format!("{handle}:{}", row.target));
+            let response = match &row.hover {
+                Some(hover) => response.on_hover_text(hover.as_str()),
+                None => response,
+            };
+            if response.clicked() {
+                clicked = Some(index);
+            }
+        }
+    });
+    clicked
+}
+
 /// Present actual resolution conflicts as a shared semantic warning above the affected rows.
 pub fn conflict<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     kit::banner(ui, kit::AssistantTone::Warning, add).inner

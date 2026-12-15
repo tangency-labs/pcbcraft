@@ -1,0 +1,684 @@
+//! Revision-bound window for a board's length-matching groups: the group list, each group's
+//! members and tolerance, and the routed-length report beside them. Every edit is one
+//! `matching_groups.create`, `matching_groups.update` or `matching_groups.remove` command,
+//! prepared on the shared job queue as live MCP prepares it; every length shown comes from
+//! `pcb.matching_group_report`. The window never measures copper.
+
+use crate::{
+    Dialog, PcbApp,
+    board_drc::jobs,
+    editor_view::ViewInput,
+    pair_editor::{choices, chooser},
+};
+use pcbcraft_chrome::{automation, catalog, controls, properties, rule_form as form, shell, units};
+use pcbcraft_engine::{
+    Project,
+    board::{
+        matching_groups::{self, MatchingGroup, MatchingGroupEditJob, Member, Tolerance, report::REPORT},
+        view::BoardTarget,
+    },
+};
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
+
+/// Length text that keeps its stored integer while the displayed text is unchanged, so a unit
+/// that rounds the value cannot alter it on Apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LengthText {
+    original: Option<i64>,
+    initial: String,
+    text: String,
+}
+
+impl LengthText {
+    /// Show a stored length in the display unit, or an empty field.
+    fn new(nm: Option<i64>, unit: units::Unit) -> Self {
+        let initial = nm.map(|nm| units::edit_label(nm, unit)).unwrap_or_default();
+        Self { original: nm, initial: initial.clone(), text: initial }
+    }
+
+    /// The length in nanometres: the stored integer while the text is unchanged, otherwise the
+    /// parsed text, which may name its own unit. Empty text is `None`; text that does not parse
+    /// is an error the window shows beside the disabled Apply.
+    fn value(&self, unit: units::Unit) -> Result<Option<i64>, String> {
+        if self.text == self.initial {
+            return Ok(self.original);
+        }
+        if self.text.trim().is_empty() {
+            return Ok(None);
+        }
+        units::parse_length(&self.text, unit).map(Some).map_err(|error| error.to_string())
+    }
+}
+
+/// The editable form of one group. Members keep the order they were listed or added in; the
+/// command stores them in canonical order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Draft {
+    name: String,
+    members: Vec<Member>,
+    reference: Option<Member>,
+    relative: bool,
+    tolerance: LengthText,
+    skew_enabled: bool,
+    skew: LengthText,
+}
+
+impl Draft {
+    /// Load a stored group unchanged, or an empty draft for a new group.
+    fn new(group: Option<&MatchingGroup>, unit: units::Unit) -> Self {
+        Self {
+            name: group.map_or_else(String::new, |group| group.name.clone()),
+            members: group.map_or_else(Vec::new, |group| group.members.clone()),
+            reference: group.and_then(|group| group.reference),
+            relative: group.is_some_and(|group| matches!(group.tolerance, Tolerance::RelativeToReference { .. })),
+            tolerance: LengthText::new(
+                group.map(|group| match group.tolerance {
+                    Tolerance::Absolute { length_nm } | Tolerance::RelativeToReference { length_nm } => length_nm,
+                }),
+                unit,
+            ),
+            skew_enabled: group.is_some_and(|group| group.max_pair_skew_nm.is_some()),
+            skew: LengthText::new(group.and_then(|group| group.max_pair_skew_nm), unit),
+        }
+    }
+
+    /// The complete group this draft would apply under `id`, with members in canonical order.
+    /// Only the length fields are checked here; names, member counts, references and limits are
+    /// left to the engine, whose refusal the window shows.
+    fn candidate(&self, id: Uuid, unit: units::Unit) -> Result<MatchingGroup, String> {
+        let length_nm = self.tolerance.value(unit).map_err(|error| format!("Tolerance: {error}"))?.ok_or("Enter a tolerance.")?;
+        let max_pair_skew_nm = if self.skew_enabled {
+            Some(self.skew.value(unit).map_err(|error| format!("Max pair skew: {error}"))?.ok_or("Enter a pair skew limit.")?)
+        } else {
+            None
+        };
+        let mut members = self.members.clone();
+        members.sort();
+        let tolerance = if self.relative { Tolerance::RelativeToReference { length_nm } } else { Tolerance::Absolute { length_nm } };
+        Ok(MatchingGroup { id, name: self.name.clone(), members, reference: self.reference, tolerance, max_pair_skew_nm })
+    }
+}
+
+/// Immutable snapshot data, the report captured with it, and the disposable draft.
+#[derive(Debug)]
+pub(super) struct Edit {
+    source: ViewInput,
+    project: Arc<Project>,
+    board: BoardTarget,
+    unit: units::Unit,
+    groups: Vec<MatchingGroup>,
+    /// The evaluated groups of `pcb.matching_group_report` for `project`, or why it failed.
+    report: Result<Vec<Value>, String>,
+    index: Option<Arc<choices::Index>>,
+    pages: Option<choices::Pages>,
+    query_key: Option<String>,
+    choice_generation: u64,
+    choices: jobs::Queue<choices::Job>,
+    choice_failed: bool,
+    search: String,
+    selected: Option<Uuid>,
+    draft: Draft,
+    member: Option<Member>,
+    error: Option<String>,
+    preparation: jobs::Queue<MatchingGroupEditJob>,
+    /// The command of the queued edit, which decides the selection after it commits.
+    submitted: Option<&'static str>,
+}
+
+impl Edit {
+    /// Keep the window on the view that opened it, including detached editor windows.
+    pub(super) fn source(&self) -> ViewInput {
+        self.source
+    }
+
+    /// Start the chooser capture on the shared queue and select `selected` when it still
+    /// exists, else the first group, else a new draft.
+    fn new(
+        source: ViewInput,
+        project: Arc<Project>,
+        board: BoardTarget,
+        unit: units::Unit,
+        groups: Vec<MatchingGroup>,
+        report: Result<Vec<Value>, String>,
+        selected: Option<Uuid>,
+    ) -> Self {
+        let mut choices = jobs::Queue::default();
+        choices.submit(jobs::Request { id: 0, job: choices::Job::capture(project.clone()) });
+        let selected = selected.filter(|id| groups.iter().any(|group| group.id == *id)).or_else(|| groups.first().map(|group| group.id));
+        let draft = Draft::new(selected.and_then(|id| groups.iter().find(|group| group.id == id)), unit);
+        Self {
+            source,
+            project,
+            board,
+            unit,
+            groups,
+            report,
+            index: None,
+            pages: None,
+            query_key: None,
+            choice_generation: 0,
+            choices,
+            choice_failed: false,
+            search: String::new(),
+            selected,
+            draft,
+            member: None,
+            error: None,
+            preparation: jobs::Queue::default(),
+            submitted: None,
+        }
+    }
+
+    /// The stored record of the selected group, independently of the draft.
+    fn current(&self) -> Option<&MatchingGroup> {
+        let id = self.selected?;
+        self.groups.iter().find(|group| group.id == id)
+    }
+
+    /// Load a stored group unchanged, or clear the form for a new group.
+    fn select(&mut self, selected: Option<Uuid>) {
+        self.selected = selected;
+        self.draft = Draft::new(self.current(), self.unit);
+        self.member = None;
+        self.error = None;
+    }
+
+    /// Whether the draft differs from the selected record, or a new draft has any input.
+    fn changed(&self) -> bool {
+        self.draft != Draft::new(self.current(), self.unit)
+    }
+
+    /// Poll one choice slice and start a new filter only when the query text changes, as the
+    /// differential pair editor does. A stale form cancels its pending capture.
+    fn poll_choices(&mut self, current: bool) {
+        if !current {
+            if self.choices.busy() {
+                self.choices.cancel();
+                let _ = self.choices.poll();
+            }
+            return;
+        }
+        if let Some(index) = &self.index
+            && self.query_key.as_ref() != Some(&self.search)
+        {
+            self.pages = None;
+            self.query_key = Some(self.search.clone());
+            self.choice_generation += 1;
+            self.choices
+                .submit(jobs::Request { id: self.choice_generation, job: choices::Job::filter(index.clone(), &self.search, None, [None, None]) });
+            self.choice_failed = false;
+        }
+        if let Some(done) = self.choices.poll()
+            && done.id == self.choice_generation
+        {
+            match done.report {
+                Ok(Some(choices::Output::Index(index))) => self.index = Some(index),
+                Ok(Some(choices::Output::Pages(pages))) => self.pages = Some(pages),
+                Ok(None) => {}
+                Err(error) => {
+                    self.choice_failed = true;
+                    self.error = Some(error);
+                }
+            }
+        }
+    }
+
+    /// The evaluated report of one stored group.
+    fn group_report(&self, id: Uuid) -> Option<&Value> {
+        self.report.as_ref().ok()?.iter().find(|group| group["group"] == json!(id))
+    }
+
+    /// The report row of one member of the selected stored group. A member only in the draft
+    /// has none until Apply.
+    fn member_report(&self, member: &Member) -> Option<&Value> {
+        let group = self.current().filter(|group| group.members.contains(member))?;
+        let report = self.group_report(group.id)?;
+        report["members"].as_array()?.iter().find(|row| row["member"] == json!(member))
+    }
+
+    /// A readable member name: the report's net name, the chooser label, the stored pair name,
+    /// or a path's pads. Removed identities are named by UUID.
+    fn member_name(&self, member: &Member) -> String {
+        let named = self.member_report(member).and_then(|row| row["net_name"].as_str()).map(str::to_owned);
+        match *member {
+            Member::Net { net } => {
+                named.or_else(|| self.index.as_ref().and_then(|index| index.label(net)).map(str::to_owned)).unwrap_or_else(|| format!("Net {net}"))
+            }
+            Member::Pair { pair } => {
+                let pairs = self.project.differential_pairs();
+                pairs
+                    .binary_search_by_key(&pair, |stored| stored.id)
+                    .ok()
+                    .map_or_else(|| format!("Removed pair {pair}"), |index| pairs[index].name.clone())
+            }
+            Member::Path { .. } => {
+                let path = json!(member);
+                let pad = |end: &str| format!("{}:{}", path[end]["footprint"].as_str().unwrap_or("?"), path[end]["pad"].as_str().unwrap_or("?"));
+                format!("{} → {}", pad("from"), pad("to"))
+            }
+        }
+    }
+}
+
+/// A stable key for a member, used for choice keys and live targets: `net:<uuid>`,
+/// `pair:<uuid>` or `path:<footprint>:<pad>:<footprint>:<pad>`.
+fn member_key(member: &Member) -> String {
+    match *member {
+        Member::Net { net } => format!("net:{net}"),
+        Member::Pair { pair } => format!("pair:{pair}"),
+        Member::Path { .. } => {
+            let path = json!(member);
+            let end = |end: &str| format!("{}:{}", path[end]["footprint"].as_str().unwrap_or(""), path[end]["pad"].as_str().unwrap_or(""));
+            format!("path:{}:{}", end("from"), end("to"))
+        }
+    }
+}
+
+/// The kind column's text.
+fn kind_label(member: &Member) -> &'static str {
+    match member {
+        Member::Net { .. } => "Net",
+        Member::Path { .. } => "Path",
+        Member::Pair { .. } => "Pair",
+    }
+}
+
+/// A group's report status for the list: Pass, Fail or Incomplete, or a dash without a report.
+fn status_label(report: Option<&Value>) -> String {
+    match report.and_then(|report| report["status"].as_str()) {
+        Some("pass") => "Pass".into(),
+        Some("fail") => "Fail".into(),
+        Some("incomplete") => "Incomplete".into(),
+        Some(other) => other.replace('_', " "),
+        None => "—".into(),
+    }
+}
+
+/// One member's status from its report row, with its reasons for hover and the detail line.
+/// A failed check names what failed; an unmeasured member names its measurement status; a
+/// measured member that cannot be judged yet says so. A member without a row is not measured
+/// until the group is applied.
+fn member_status(row: Option<&Value>) -> (String, Vec<String>) {
+    let Some(row) = row else { return ("Apply to measure".into(), Vec::new()) };
+    let reasons: Vec<String> = row["reasons"].as_array().into_iter().flatten().filter_map(|reason| reason.as_str().map(str::to_owned)).collect();
+    let failures: Vec<&str> = row["failures"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let status = if !failures.is_empty() {
+        format!("Fail: {}", failures.iter().map(|failure| failure.replace('_', " ")).collect::<Vec<_>>().join(", "))
+    } else if row["status"] != "measured" {
+        format!("Not measured: {}", row["status"].as_str().unwrap_or("unavailable").replace('_', " "))
+    } else if row["within_tolerance"] == true && (row["pair_skew"].is_null() || row["pair_skew"]["within_limit"] == true) {
+        "Pass".into()
+    } else {
+        "Not judged".into()
+    };
+    (status, reasons)
+}
+
+/// The table cells of one member: kind, name (marked when it is the reference), routed
+/// length, deviation from the target, the pair's own skew and the status. Lengths are the
+/// report's, labelled in `unit`; a missing value is a dash.
+fn member_cells(name: String, member: &Member, reference: bool, row: Option<&Value>, unit: units::Unit) -> Vec<String> {
+    let length = |value: &Value| value.as_i64().map_or_else(|| "—".to_owned(), |nm| units::label(nm, unit));
+    let row_value = |field: &str| row.map_or(&Value::Null, |row| &row[field]);
+    let skew = if matches!(member, Member::Pair { .. }) { length(&row_value("pair")["skew_nm"]) } else { String::new() };
+    let name = if reference { format!("{name} (reference)") } else { name };
+    vec![kind_label(member).into(), name, length(row_value("length_nm")), length(row_value("deviation_nm")), skew, member_status(row).0]
+}
+
+/// Read the board's stored groups through the same inspection `matching_groups.inspect`
+/// reports, without its `historical_members` annotation.
+fn stored_groups(project: &Project, board: BoardTarget) -> Result<Vec<MatchingGroup>, String> {
+    let view = project.board_view(board).ok_or("The board is unavailable.")?;
+    view.inspect_matching_groups()
+        .into_iter()
+        .map(|mut value| {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("historical_members");
+            }
+            serde_json::from_value(value).map_err(|error| error.to_string())
+        })
+        .collect()
+}
+
+/// What the form asked for this frame; the host applies it after drawing.
+#[derive(Default)]
+struct Actions {
+    pick: Option<Option<Uuid>>,
+    remove: bool,
+    discard: bool,
+}
+
+/// Draw the group list: name and report status, then New group and Remove group. Rows and
+/// actions are disabled over an unsaved draft so it is never discarded by navigation.
+fn group_list(ui: &mut egui::Ui, edit: &Edit, enabled: bool, dirty: bool, scope: &str, actions: &mut Actions) {
+    form::section(ui, "Groups", |ui| {
+        let rows: Vec<form::TableRow> = edit
+            .groups
+            .iter()
+            .map(|group| form::TableRow {
+                name: crate::pair_editor::choice_label(&group.name, group.id),
+                target: group.id.to_string(),
+                cells: vec![group.name.clone(), status_label(edit.group_report(group.id))],
+                selected: edit.selected == Some(group.id),
+                hover: None,
+            })
+            .collect();
+        ui.add_enabled_ui(enabled && !dirty, |ui| {
+            if let Some(index) =
+                form::table(ui, "matching_group_list", &[("Group", 2.), ("Status", 1.)], "No matching groups", &rows, &format!("{scope}:group"))
+            {
+                actions.pick = Some(edit.groups.get(index).map(|group| group.id));
+            }
+            ui.horizontal(|ui| {
+                if controls::named_button(ui, edit.selected.is_some(), "New group", format!("{scope}:new")).clicked() {
+                    actions.pick = Some(None);
+                }
+                let remove = controls::named_button(ui, edit.selected.is_some(), "Remove group", format!("{scope}:remove"))
+                    .on_hover_text("Remove the group, not its nets or pairs. Undo restores it.");
+                actions.remove = remove.clicked();
+            });
+        });
+        if let Err(error) = &edit.report {
+            ui.label(shell::error(format!("Report unavailable: {error}")));
+        }
+    });
+}
+
+/// Draw the selected group's fields: name, members with their report values, the add-member
+/// choosers, tolerance basis, reference, tolerance and pair skew limit.
+fn group_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str, actions: &mut Actions) {
+    let title = if edit.selected.is_some() { "Group" } else { "New group" };
+    form::section(ui, title, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            properties::named_text(ui, "Group name", &mut edit.draft.name, format!("{scope}:name"));
+            let rows: Vec<form::TableRow> = edit
+                .draft
+                .members
+                .iter()
+                .map(|member| {
+                    let row = edit.member_report(member);
+                    let (_, reasons) = member_status(row);
+                    form::TableRow {
+                        name: format!("{} {}", kind_label(member), edit.member_name(member)),
+                        target: member_key(member),
+                        cells: member_cells(edit.member_name(member), member, edit.draft.reference == Some(*member), row, edit.unit),
+                        selected: edit.member == Some(*member),
+                        hover: (!reasons.is_empty()).then(|| reasons.join("\n")),
+                    }
+                })
+                .collect();
+            let columns = [("Kind", 0.6), ("Member", 2.), ("Length", 1.), ("Deviation", 1.), ("Pair skew", 1.), ("Status", 1.4)];
+            if let Some(index) = form::table(ui, "matching_group_members", &columns, "No members", &rows, &format!("{scope}:member")) {
+                edit.member = edit.draft.members.get(index).copied();
+            }
+            if let Some(member) = edit.member {
+                let (_, reasons) = member_status(edit.member_report(&member));
+                for reason in reasons {
+                    ui.label(shell::dim(reason));
+                }
+            }
+            ui.horizontal(|ui| {
+                if controls::named_button(ui, edit.member.is_some(), "Remove member", format!("{scope}:remove_member")).clicked()
+                    && let Some(member) = edit.member.take()
+                {
+                    edit.draft.members.retain(|kept| *kept != member);
+                    if edit.draft.reference == Some(member) {
+                        edit.draft.reference = None;
+                    }
+                }
+            });
+            add_members(ui, edit, scope);
+            tolerance_fields(ui, edit, scope);
+            let discard = controls::named_button(ui, edit.changed(), "Discard changes", format!("{scope}:discard"));
+            actions.discard = discard.clicked();
+        });
+    });
+}
+
+/// The filter and the two choosers that add a net or a saved differential pair. Nets list
+/// active nets that are in no pair; a pair's nets are matched through the pair. Choices
+/// already in the draft are left out.
+fn add_members(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
+    let filter =
+        controls::search(ui, ui.scope_id().with("matching_filter"), &mut edit.search, "Filter nets or pairs by name or ID", "Filter choices");
+    automation::publish(ui, &filter, format!("{scope}:filter"));
+    let pages = edit.pages.as_ref().filter(|_| edit.query_key.as_ref() == Some(&edit.search));
+    if pages.is_none() && !edit.choice_failed {
+        ui.label(shell::dim("Preparing choices…"));
+    }
+    let absent = |rows: &[choices::Entry], kind: fn(Uuid) -> Member| -> Vec<choices::Entry> {
+        rows.iter().filter(|(id, _)| !edit.draft.members.contains(&kind(*id))).cloned().collect()
+    };
+    let nets = pages.map_or_else(Vec::new, |pages| absent(&pages.positive, |net| Member::Net { net }));
+    let pairs = pages.map_or_else(Vec::new, |pages| absent(&pages.pairs, |pair| Member::Pair { pair }));
+    let mut net = None;
+    let mut pair = None;
+    properties::field(ui, "Add net", |ui| chooser(ui, "Add net", &format!("{scope}:add_net"), "Choose net", &nets, &mut net));
+    properties::field(ui, "Add pair", |ui| chooser(ui, "Add pair", &format!("{scope}:add_pair"), "Choose pair", &pairs, &mut pair));
+    for member in [net.map(|net| Member::Net { net }), pair.map(|pair| Member::Pair { pair })].into_iter().flatten() {
+        if !edit.draft.members.contains(&member) {
+            edit.draft.members.push(member);
+        }
+    }
+}
+
+/// Tolerance basis, reference, tolerance length and the optional pair skew limit, in the
+/// display unit. The engine owns which combinations are valid.
+fn tolerance_fields(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
+    let mut basis = if edit.draft.relative { "reference" } else { "longest" }.to_owned();
+    let options = [("longest", "Longest member".to_owned()), ("reference", "Reference member".to_owned())];
+    properties::named_choice(ui, "Compare to", "matching_basis", &mut basis, &options, &format!("{scope}:basis"));
+    edit.draft.relative = basis == "reference";
+
+    let keys: Vec<(String, String)> = std::iter::once(("none".to_owned(), "None".to_owned()))
+        .chain(edit.draft.members.iter().map(|member| (member_key(member), edit.member_name(member))))
+        .collect();
+    let options: Vec<(&str, String)> = keys.iter().map(|(key, name)| (key.as_str(), name.clone())).collect();
+    let mut reference = edit.draft.reference.as_ref().map_or_else(|| "none".to_owned(), member_key);
+    properties::named_choice(ui, "Reference", "matching_reference", &mut reference, &options, &format!("{scope}:reference"));
+    edit.draft.reference = edit.draft.members.iter().copied().find(|member| member_key(member) == reference);
+
+    let symbol = edit.unit.symbol();
+    properties::field(ui, &format!("Tolerance ({symbol})"), |ui| {
+        let field = form::length_field(ui, &mut edit.draft.tolerance.text, true, "Tolerance");
+        automation::publish(ui, &field, format!("{scope}:tolerance"));
+    });
+    controls::named_checkbox(ui, &mut edit.draft.skew_enabled, "Limit pair skew", format!("{scope}:skew:enabled"));
+    let enabled = edit.draft.skew_enabled;
+    properties::field(ui, &format!("Max pair skew ({symbol})"), |ui| {
+        let field = form::length_field(ui, &mut edit.draft.skew.text, enabled, "Max pair skew");
+        automation::publish(ui, &field, format!("{scope}:skew"));
+    });
+}
+
+impl PcbApp {
+    /// Open Matching groups from the active view, as the PCB Analyze ribbon does. A busy file
+    /// job, pending project action or another dialog leaves it closed; a project without a
+    /// board reports why.
+    pub(super) fn begin_matching_groups(&mut self) {
+        if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
+            return;
+        }
+        let Some(source) = self.views.active.input(&self.session) else { return };
+        if let Err(error) = self.begin_matching_groups_from(source) {
+            self.message = Some(error);
+        }
+    }
+
+    /// Open the window for the board of `source`'s project, replacing the current dialog, as
+    /// Rules hands off to Differential pairs. Refused when the view changed or there is no board.
+    pub(super) fn begin_matching_groups_from(&mut self, source: ViewInput) -> Result<(), String> {
+        let edit = self.capture_matching_groups(source, None)?;
+        self.dialog = Dialog::MatchingGroups(Box::new(edit));
+        Ok(())
+    }
+
+    /// Capture the open snapshot, its stored groups and their report for `source`, selecting
+    /// `selected` when it still exists. The report is the read-only `pcb.matching_group_report`
+    /// command, run once per captured revision.
+    fn capture_matching_groups(&mut self, source: ViewInput, selected: Option<Uuid>) -> Result<Edit, String> {
+        if !self.views.view(source.view()).is_some_and(|view| view.accepts(source, &self.session)) {
+            return Err("The originating view changed.".into());
+        }
+        let project = self.session.snapshot().ok_or("No project open.")?;
+        let board = project.board_target().ok_or("Matching groups need a board.")?;
+        let groups = stored_groups(&project, board)?;
+        let report =
+            self.session.execute(REPORT, &json!({"board": board.board})).map_err(|error| error.to_string()).and_then(|reply| {
+                reply["matching_group_report"]["groups"].as_array().cloned().ok_or_else(|| "The report has no group list.".to_owned())
+            });
+        Ok(Edit::new(source, project, board, self.preferences.units, groups, report, selected))
+    }
+
+    /// Draw the window and apply its actions. An unchanged form reloads when the board changed
+    /// elsewhere; a changed draft over a stale snapshot cannot apply. Apply and Remove queue one
+    /// command; its completion commits as one Undo step and reloads the window with a fresh
+    /// report, keeping the edited group selected. Refusals keep the draft and show the engine's
+    /// message.
+    pub(super) fn matching_groups_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
+        let Some(view) = self.views.view(edit.source.view()) else { return };
+        let input = view.input(&self.session);
+        let mut current =
+            view.accepts(edit.source, &self.session) && self.session.project().is_some_and(|project| std::ptr::eq(project, edit.project.as_ref()));
+        if !current
+            && !edit.changed()
+            && !edit.preparation.busy()
+            && let Some(source) = input
+            && let Ok(mut refreshed) = self.capture_matching_groups(source, edit.selected)
+        {
+            refreshed.search = std::mem::take(&mut edit.search);
+            edit = Box::new(refreshed);
+            current = true;
+        }
+        edit.poll_choices(current);
+        let preparing = edit.preparation.busy();
+        let dirty = edit.changed();
+        let candidate = edit.draft.candidate(edit.selected.unwrap_or_else(Uuid::nil), edit.unit);
+        let can_apply = current && !preparing && dirty && !edit.draft.name.trim().is_empty() && candidate.is_ok();
+        let scope = format!("matching_groups:{}", edit.source.view().0);
+        let mut actions = Actions::default();
+        let action = catalog::settings_form_width(ctx, crate::dialog_target!("matching_groups"), "Matching groups", 960., "Apply", can_apply, |ui| {
+            egui::ScrollArea::vertical().id_salt("matching_group_form").auto_shrink([false, false]).show(ui, |ui| {
+                pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
+                if !current {
+                    ui.label(shell::error("The board changed. Discard changes or close and reopen Matching groups."));
+                }
+                if let Some(error) = &edit.error {
+                    ui.label(shell::error(error));
+                }
+                if preparing && current {
+                    ui.label("Checking native document capacity…");
+                }
+                if dirty && let Err(error) = &candidate {
+                    ui.label(shell::dim(error));
+                }
+                let enabled = current && !preparing;
+                properties::split(ui, |ui, column| {
+                    if column == 0 {
+                        group_list(ui, &edit, enabled, dirty, &scope, &mut actions);
+                    } else {
+                        group_form(ui, &mut edit, enabled, &scope, &mut actions);
+                    }
+                });
+            });
+        });
+        if action.close {
+            if edit.choices.busy() {
+                edit.choices.cancel();
+            }
+            if edit.preparation.busy() {
+                edit.preparation.cancel();
+            }
+            return;
+        }
+        if preparing {
+            if !current {
+                edit.preparation.cancel();
+            }
+            if let Some(done) = edit.preparation.poll() {
+                if current && done.source.is_current(&self.session) {
+                    let result = done.report.and_then(|prepared| {
+                        let prepared =
+                            prepared.ok_or_else(|| "Matching group preparation canceled".to_owned())?.map_err(|error| error.to_string())?;
+                        self.session.commit_matching_group_edit(prepared).map_err(|error| error.to_string())
+                    });
+                    match result {
+                        Ok((_, reply)) => {
+                            let selected = match edit.submitted {
+                                Some(matching_groups::REMOVE) => None,
+                                _ => reply.and_then(|reply| serde_json::from_value(reply["matching_group"]["id"].clone()).ok()),
+                            };
+                            self.file_notice = None;
+                            self.message = None;
+                            self.views.sync(&self.session);
+                            self.repaint_editors(ctx);
+                            let source = self.views.view(edit.source.view()).and_then(|view| view.input(&self.session));
+                            match source
+                                .ok_or_else(|| "The originating view closed.".to_owned())
+                                .and_then(|source| self.capture_matching_groups(source, selected))
+                            {
+                                Ok(mut refreshed) => {
+                                    refreshed.search = std::mem::take(&mut edit.search);
+                                    edit = Box::new(refreshed);
+                                }
+                                Err(error) => edit.error = Some(error),
+                            }
+                        }
+                        Err(error) => edit.error = Some(error),
+                    }
+                }
+                edit.submitted = None;
+                ctx.request_repaint();
+            }
+        } else if current && (actions.discard || actions.pick.is_some()) {
+            edit.select(actions.pick.unwrap_or(edit.selected));
+        } else if current && ((actions.remove && !dirty) || (action.primary && can_apply)) {
+            match self.prepare_matching_group(&edit, actions.remove) {
+                Ok((command, job)) => {
+                    edit.error = None;
+                    edit.submitted = Some(command);
+                    edit.preparation.submit(jobs::Request { id: 0, job });
+                }
+                Err(error) => edit.error = Some(error),
+            }
+        }
+        if edit.preparation.busy() || edit.choices.busy() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        } else if current && !edit.choice_failed && edit.query_key.as_ref() != Some(&edit.search) {
+            ctx.request_repaint();
+        }
+        self.dialog = Dialog::MatchingGroups(edit);
+    }
+
+    /// Capture one revision-checked command for the window's board: remove the selected group,
+    /// or create or update it from the draft. Returns the command with its job.
+    fn prepare_matching_group(&self, edit: &Edit, remove: bool) -> Result<(&'static str, MatchingGroupEditJob), String> {
+        let mut params = json!({"board": edit.board.board, "expected_revision": edit.source.revision});
+        let command = if remove {
+            params["group"] = json!(edit.selected.ok_or("Choose a group to remove.")?);
+            matching_groups::REMOVE
+        } else {
+            let group = edit.draft.candidate(edit.selected.unwrap_or_else(Uuid::nil), edit.unit)?;
+            params["name"] = json!(group.name);
+            params["members"] = json!(group.members);
+            params["reference"] = json!(group.reference);
+            params["tolerance"] = json!(group.tolerance);
+            params["max_pair_skew_nm"] = json!(group.max_pair_skew_nm);
+            if let Some(id) = edit.selected {
+                params["group"] = json!(id);
+                matching_groups::UPDATE
+            } else {
+                matching_groups::CREATE
+            }
+        };
+        let job = self.session.prepare_matching_group_edit(command, &params).map_err(|error| error.to_string())?;
+        Ok((command, job))
+    }
+}
+
+// Two attributes so Clippy's `allow-*-in-tests` settings recognise the module as test code.
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests;

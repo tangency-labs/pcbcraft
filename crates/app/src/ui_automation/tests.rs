@@ -374,6 +374,11 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
         let source = app.views.active.input(&app.session).unwrap();
         app.begin_pairs_from(source).unwrap();
     }),
+    ("matching_groups", |h| {
+        let app = h.state_mut();
+        let source = app.views.active.input(&app.session).unwrap();
+        app.begin_matching_groups_from(source).unwrap();
+    }),
     ("annotate", |h| {
         let app = h.state_mut();
         app.begin_annotation(app.views.active.id()).unwrap();

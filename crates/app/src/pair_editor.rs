@@ -7,7 +7,7 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
-mod choices;
+pub(super) mod choices;
 
 /// Immutable chooser data and disposable form fields; member names are never command inputs.
 #[derive(Debug)]
@@ -132,12 +132,12 @@ impl Edit {
 }
 
 /// Include the full stable ID so distinct rows with equal display names remain addressable.
-fn choice_label(name: &str, id: Uuid) -> String {
+pub(super) fn choice_label(name: &str, id: Uuid) -> String {
     format!("{name} · {id}")
 }
 
 /// Render only the bounded page prepared outside the editor's popup code.
-fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>) {
+pub(super) fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[choices::Entry], selected: &mut Option<Uuid>) {
     let trigger = controls::Choice::from_id_salt(title)
         .width(ui.available_width().min(500.))
         .selected_text(label)

@@ -6,8 +6,10 @@ the clock as the reference and ±1 mm allowed. This covers the first two slices 
 [#306](https://github.com/tangency-labs/pcbcraft/issues/306): authoring,
 storage and inspection, and a read-only
 [evaluation against routed lengths](#evaluating-groups). DRC, the router and
-tuning do not read groups. There is no editor panel; groups are authored through
-the shared commands below, from headless or live MCP.
+tuning do not read groups. Groups are authored through the shared commands below,
+from headless or live MCP, or in the PCB editor's
+[Matching groups window](../pcb/net-class-editor.md#matching-groups), which issues
+the same commands.
 
 ## The record
 
@@ -345,5 +347,6 @@ makes a saved board unreadable. See
 
 Members measured between chosen pads of a branched net, path members with
 explicitly named series parts, skew limits from pair classes, DRC findings, tuning
-([#85](https://github.com/tangency-labs/pcbcraft/issues/85)), pair classes and
-an editor panel are separate work.
+([#85](https://github.com/tangency-labs/pcbcraft/issues/85)) and pair classes
+are separate work. The Matching groups window does not yet add path members or
+highlight a member's copper on the canvas.

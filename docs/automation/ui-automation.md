@@ -168,6 +168,17 @@ opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
 `pair`, `new`, `remove`, `mark_reviewed`, `name`, `positive`, `negative`, and
 `discard`, with chooser rows keyed by pair or persistent net UUID.
 
+Matching groups opens from `toolbar:Checks:Matching Groups` on the PCB Analyze
+tab, or `net_classes:VIEW_ID:matching_groups` in Rules. It exposes
+`matching_groups:VIEW_ID:group:GROUP_ID` rows, `new`, `remove`, `name`,
+`member:MEMBER_KEY` rows, `remove_member`, `filter`, `add_net`, `add_pair`,
+`basis`, `reference`, `tolerance`, `skew:enabled`, `skew` and `discard`, plus
+`dialog:matching_groups:primary` (Apply) and `dialog:matching_groups:cancel`.
+Member keys are `net:UUID`, `pair:UUID` or
+`path:FOOTPRINT:PAD:FOOTPRINT:PAD`; `add_net:NET_UUID` and `add_pair:PAIR_UUID`
+are the chooser rows, `basis:longest` and `basis:reference` the basis choices,
+and `reference:none` or `reference:MEMBER_KEY` the reference choices.
+
 Routing sizes use `routing_size:VIEW_ID:width` and
 `routing_size:VIEW_ID:via` in the Layout ribbon. Open them to discover
 `preset:WIDTH_NM` or `preset:PAD_NM:DRILL_NM` choices and the `custom` action.
