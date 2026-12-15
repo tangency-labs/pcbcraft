@@ -5071,12 +5071,13 @@ fn split_straight_legs_around_a_straight_corner_stub_respects_lock_and_width() {
 fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
     let route = [at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)];
 
-    // 1) A same-island displaced track bends to touch the corner vertex: both straight legs split,
-    // while the displaced track keeps the stub-sized corner arc attached and intact.
+    // 1) A same-island displaced track bends through the route's middle vertex to touch the corner
+    // vertex: both straight legs split, while the displaced track keeps the stub-sized corner arc
+    // attached and intact.
     {
         let (mut s, front, _) = blank_two_layer_board();
         let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], DEFAULT_WIDTH_NM / 2);
-        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(20 * MM, 16 * MM), at(26 * MM, 16 * MM)]);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(4 * MM, 0), at(4 * MM, -6 * MM)]);
         let displaced = all_tracks(&s).into_iter().find(|id| !straight.contains(id)).unwrap();
         let params = json!({
             "board": board(&s),
@@ -5085,7 +5086,17 @@ fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
             "points": route,
             "replacements": [{
                 "track": displaced,
-                "points": [at(20 * MM, 16 * MM), at(22 * MM, 8 * MM), at(20 * MM, 0), at(26 * MM, 0), at(26 * MM, 16 * MM)],
+                "points": [
+                    at(4 * MM, 0),
+                    at(4 * MM, -4 * MM),
+                    at(-4 * MM, -4 * MM),
+                    at(-4 * MM, 16 * MM),
+                    at(4 * MM, 16 * MM),
+                    at(20 * MM, 0),
+                    at(26 * MM, 0),
+                    at(26 * MM, -6 * MM),
+                    at(4 * MM, -6 * MM),
+                ],
             }],
             "merge_same_net": true,
             "remove_loops": true,
@@ -5100,8 +5111,9 @@ fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
         assert!(all_tracks(&s).contains(&displaced));
     }
 
-    // 2) A same-island displaced via lands on the corner vertex (with a back-layer follower): both
-    // front straight legs split, the moved via stays at the corner, and the corner arc stub stays.
+    // 2) A same-island displaced via lands on the corner vertex (with a back-layer follower
+    // reaching the new route's layer-change via): both front straight legs split, the moved via
+    // stays at the corner, and the corner arc stub stays intact.
     {
         let (mut s, front, back) = blank_two_layer_board();
         let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], DEFAULT_WIDTH_NM / 2);
@@ -5116,7 +5128,11 @@ fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
             "layer": front,
             "width_nm": DEFAULT_WIDTH_NM,
             "points": route,
-            "replacements": [{"track": follower, "points": [at(20 * MM, 16 * MM), at(22 * MM, 8 * MM), at(20 * MM, 0)]}],
+            "layer_changes": [{"at": 1, "layer": back}],
+            "replacements": [{
+                "track": follower,
+                "points": [at(20 * MM, 16 * MM), at(20 * MM, 22 * MM), at(4 * MM, 22 * MM), at(4 * MM, 16 * MM), at(20 * MM, 0)],
+            }],
             "via_moves": [{"via": moved_via, "at": at(20 * MM, 0)}],
             "merge_same_net": true,
             "remove_loops": true,
@@ -5129,7 +5145,9 @@ fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
         assert_eq!(ids(&report, "removed_vias"), Vec::<Uuid>::new());
         assert_eq!(report["split_tracks"].as_array().unwrap().len(), 2);
         assert_eq!(all_arcs(&s), arcs);
-        assert_eq!(all_vias(&s), sorted(vec![anchor_via, moved_via]));
+        let vias_after = all_vias(&s);
+        assert!(vias_after.contains(&anchor_via) && vias_after.contains(&moved_via));
+        assert_eq!(vias_after.len(), 3, "anchor via + moved via + new layer-change via");
     }
 }
 
