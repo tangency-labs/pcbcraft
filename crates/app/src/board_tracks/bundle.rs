@@ -142,6 +142,7 @@ fn explain(refusal: &Refusal) -> &'static str {
         Refusal::Tight { .. } => "This corner is too tight for all the tracks. Make the segment longer.",
         Refusal::Behind { .. } => "Start the route farther from the pads, heading away from them.",
         Refusal::Close { .. } => "The tracks come too close together near their starts. Start the route farther away.",
+        Refusal::RunGap { .. } => "Two sections of the route run too close together. Move them apart or lower the gap.",
     }
 }
 
