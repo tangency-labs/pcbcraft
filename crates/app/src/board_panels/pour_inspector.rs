@@ -1062,7 +1062,11 @@ pub(crate) mod tests {
             let p = h.state().session.project().unwrap();
             p.board_view(p.board_target().unwrap()).unwrap().zones().iter().find(|z| z.options.priority == 8).unwrap().id
         };
-        edit(&mut h, ADD_VIA, json!({"at":{"x_nm":12_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000}));
+        edit(
+            &mut h,
+            ADD_VIA,
+            json!({"at":{"x_nm":12_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000}),
+        );
 
         // 3. Multi-island single-via dedup -> 2 pieces, 1 stitching via.
         let dedup_pts = [[22_000_000, 4_000_000], [38_000_000, 4_000_000], [38_000_000, 14_000_000], [22_000_000, 14_000_000]]
