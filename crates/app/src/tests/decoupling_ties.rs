@@ -60,7 +60,8 @@ fn a_tie_is_edited_in_one_undo_step() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
-/// "None" takes the ties away. A distance that cannot be read blocks OK, and Cancel changes nothing.
+/// "None", chosen in the Part list, takes the ties away. A distance that is not above zero or is
+/// too long blocks OK, and Cancel changes nothing.
 #[test]
 fn ties_are_taken_away_and_bad_distances_refused() {
     let (mut h, _) = open();
@@ -68,15 +69,18 @@ fn ties_are_taken_away_and_bad_distances_refused() {
     enter(&mut h, "Max distance (mm)", "0");
     assert!(h.get_by_label("OK").accesskit_node().is_disabled());
     h.get_by_label_contains("Max distance must be greater than 0");
+    enter(&mut h, "Max distance (mm)", "100000");
+    assert!(h.get_by_label("OK").accesskit_node().is_disabled());
+    h.get_by_label_contains("Max distance must be at most");
     click(&mut h, "Cancel");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().session.revision(), revision);
 
     h.state_mut().begin_decoupling();
     h.run();
-    let Dialog::Decoupling(edit) = &mut h.state_mut().dialog else { panic!("the form is open") };
-    edit.choose("none");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Part").click();
     h.run();
+    click(&mut h, "None");
     h.get_by_label("Not tied");
     click(&mut h, "OK");
     assert!(h.state().session.project().unwrap().decoupling().is_empty());

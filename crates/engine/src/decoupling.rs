@@ -183,8 +183,9 @@ fn is_ground_name(name: &str) -> bool {
 
 /// For each of `capacitors`, the parts whose pins it could serve, by reference. These are the
 /// parts, other than capacitors and power symbols, with a pin on one of its nets. A part that is
-/// only on the capacitor's ground net is left out. Ground is the net named as one, or the net with
-/// the most terminals when no name tells them apart. An unknown ID gets an empty list.
+/// only on the capacitor's ground nets is left out. Ground is every net named as one, or the net
+/// with the most terminals when no net is. A capacitor between two named grounds, such as `AGND`
+/// and `DGND`, is offered no part. An unknown ID gets an empty list.
 pub fn choices(project: &Project, capacitors: &[String]) -> Vec<Vec<Choice>> {
     let connectivity = project.electrical_connectivity();
     let wanted: BTreeMap<u64, usize> = capacitors.iter().enumerate().filter_map(|(index, id)| Some((parse_id(id, "component-")?, index))).collect();
@@ -198,7 +199,7 @@ pub fn choices(project: &Project, capacitors: &[String]) -> Vec<Vec<Choice>> {
     let part_choices = |nets: &BTreeSet<usize>| {
         let named = |net: &usize| connectivity.names.get(*net).is_some_and(|names| names.iter().any(|name| is_ground_name(name)));
         let mut grounds: BTreeSet<usize> = nets.iter().copied().filter(named).collect();
-        if grounds.is_empty() || grounds.len() == nets.len() {
+        if grounds.is_empty() {
             grounds = nets.iter().copied().max_by_key(|net| connectivity.nets[*net].len()).filter(|_| nets.len() > 1).into_iter().collect();
         }
         // Each part's pins on these nets, with whether the net is a ground.

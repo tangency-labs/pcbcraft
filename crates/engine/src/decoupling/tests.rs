@@ -255,6 +255,11 @@ fn a_named_ground_beats_the_larger_net() {
     let offered = choices(session.project().unwrap(), &ids[1..2]).remove(0);
     assert_eq!(offered.iter().map(|choice| choice.part.clone()).collect::<Vec<_>>(), [ids[0].clone(), ids[2].clone()]);
     assert_eq!(offered[1].suggested(), ["1"]);
+    // With both of its nets named as grounds, the capacitor serves no part.
+    let at = session.project().unwrap().symbols()[0].pins()[0];
+    let label = json!({"name":"AGND","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm});
+    apply(&mut session, crate::net_labels::ADD, label).unwrap();
+    assert!(choices(session.project().unwrap(), &ids[1..2])[0].is_empty());
     for (name, ground) in [("AGND", true), ("gnd_usb", true), ("VSSA", true), ("0V", true), ("+3V3", false), ("VDD", false), ("10V", false)] {
         assert_eq!(is_ground_name(name), ground, "{name}");
     }

@@ -42,6 +42,15 @@ impl Capacitor {
         }
         self.choices.iter().find(|choice| choice.part == part).map(Choice::suggested)
     }
+
+    /// Whether a tie to `part` with `pins` and `limit_nm` is the one stored already, so a request
+    /// can leave it out and an unrelated edit does not check it again.
+    fn is_stored(&self, part: &str, pins: &[String], limit_nm: Option<i64>) -> bool {
+        let mut pins = pins.to_vec();
+        pins.sort();
+        pins.dedup();
+        self.limit_nm == limit_nm && self.tie.as_ref().is_some_and(|(tied, stored)| tied == part && *stored == pins)
+    }
 }
 
 #[derive(Debug)]
@@ -97,13 +106,6 @@ impl Edit {
         parts
     }
 
-    /// Choose a part by its key, as the Part list does.
-    #[cfg(test)]
-    pub(crate) fn choose(&mut self, part: &str) {
-        self.part = part.into();
-        self.choose_part();
-    }
-
     /// Take the pins of the chosen part for a single capacitor.
     fn choose_part(&mut self) {
         self.pins = match self.capacitors.as_slice() {
@@ -114,21 +116,25 @@ impl Edit {
 
     /// The command parameters the fields describe, without revision, or why there are none.
     /// Without a chosen part, an edited limit applies to the ties the capacitors already have.
+    /// A chosen part must share a net with every selected capacitor. Ties that would stay as
+    /// they are stored are left out, so editing only the default does not check them again.
     fn request(&self) -> Result<Value, String> {
         let limit = optional_length(&self.limit, self.unit, "Max distance")?;
         let mut params = json!({"default_max_distance_nm":optional_length(&self.default_limit, self.unit, "Default distance")?});
         match self.part.as_str() {
             "" if self.limit_edited => {
-                let ties: Vec<_> = self
-                    .capacitors
-                    .iter()
-                    .filter_map(|capacitor| Some((capacitor, capacitor.tie.as_ref()?)))
-                    .map(|(capacitor, (part, pins))| json!({"capacitor":capacitor.id,"part":part,"pins":pins,"max_distance_nm":limit}))
-                    .collect();
-                if !ties.is_empty() {
+                let tied: Vec<_> = self.capacitors.iter().filter_map(|capacitor| Some((capacitor, capacitor.tie.as_ref()?))).collect();
+                if tied.is_empty() {
+                    if limit.is_some() {
+                        return Err("Choose a part.".into());
+                    }
+                } else {
+                    let ties: Vec<_> = tied
+                        .into_iter()
+                        .filter(|(capacitor, (part, pins))| !capacitor.is_stored(part, pins, limit))
+                        .map(|(capacitor, (part, pins))| json!({"capacitor":capacitor.id,"part":part,"pins":pins,"max_distance_nm":limit}))
+                        .collect();
                     params["ties"] = json!(ties);
-                } else if limit.is_some() {
-                    return Err("Choose a part.".into());
                 }
             }
             "" => {}
@@ -142,16 +148,21 @@ impl Edit {
                 let single = self.capacitors.len() == 1;
                 let pins = |capacitor: &Capacitor| if single { Some(self.pins.clone()) } else { capacitor.pins(part) };
                 let own = |capacitor: &Capacitor| if self.mixed { capacitor.limit_nm } else { limit };
-                let ties: Vec<_> = self
-                    .capacitors
-                    .iter()
-                    .filter_map(|capacitor| {
-                        Some(json!({"capacitor":capacitor.id,"part":part,"pins":pins(capacitor)?,"max_distance_nm":own(capacitor)}))
-                    })
-                    .collect();
+                let unserved: Vec<&str> =
+                    self.capacitors.iter().filter(|capacitor| pins(capacitor).is_none()).map(|capacitor| capacitor.reference.as_str()).collect();
+                if !unserved.is_empty() {
+                    return Err(format!("This part shares no net with {}. Choose another part or select fewer capacitors.", unserved.join(", ")));
+                }
                 if single && self.pins.is_empty() {
                     return Err("Choose at least one pin.".into());
                 }
+                let ties: Vec<_> = self
+                    .capacitors
+                    .iter()
+                    .filter_map(|capacitor| Some((capacitor, pins(capacitor)?)))
+                    .filter(|(capacitor, pins)| !capacitor.is_stored(part, pins, own(capacitor)))
+                    .map(|(capacitor, pins)| json!({"capacitor":capacitor.id,"part":part,"pins":pins,"max_distance_nm":own(capacitor)}))
+                    .collect();
                 params["ties"] = json!(ties);
             }
         }
@@ -159,13 +170,20 @@ impl Edit {
     }
 }
 
-/// A distance in the form's display units, or `None` for a blank field.
+/// A distance in the form's display units, or `None` for a blank field. A value that cannot be
+/// read, is not above zero or is past the longest distance the engine stores says which.
 fn optional_length(text: &str, unit: Unit, name: &str) -> Result<Option<i64>, String> {
     if text.trim().is_empty() {
         return Ok(None);
     }
     let value = units::parse_length(text.trim(), unit).map_err(|error| format!("{name}: {error}"))?;
-    if (1..=MAX_CENTER_NM).contains(&value) { Ok(Some(value)) } else { Err(format!("{name} must be greater than 0.")) }
+    if value < 1 {
+        Err(format!("{name} must be greater than 0."))
+    } else if value > MAX_CENTER_NM {
+        Err(format!("{name} must be at most {}.", units::label(MAX_CENTER_NM, unit)))
+    } else {
+        Ok(Some(value))
+    }
 }
 
 /// What the dry run says about one capacitor, and whether its distance is over the limit.
@@ -376,7 +394,13 @@ fn fields(ui: &mut Ui, edit: &mut Edit, scope: &str) {
         && let Some(choice) = only.choices.iter().find(|choice| choice.part == edit.part)
     {
         let label = |pin: &decoupling::PinChoice| pin.name.as_ref().map_or_else(|| pin.number.clone(), |name| format!("{} {name}", pin.number));
-        let options: Vec<(&str, String)> = choice.pins.iter().map(|pin| (pin.number.as_str(), label(pin))).collect();
+        let chosen = |number: &String| edit.pins.contains(number);
+        // Ground pins are not offered, but one that is chosen already stays so it can be removed.
+        let offered = choice.pins.iter().filter(|pin| !pin.ground || chosen(&pin.number)).map(|pin| (pin.number.clone(), label(pin)));
+        // So does a chosen pin that the part no longer offers, such as one gone from a new symbol.
+        let gone = edit.pins.iter().filter(|number| !choice.pins.iter().any(|pin| pin.number == **number));
+        let owned: Vec<(String, String)> = offered.chain(gone.map(|number| (number.clone(), format!("{number} (unavailable)")))).collect();
+        let options: Vec<(&str, String)> = owned.iter().map(|(number, text)| (number.as_str(), text.clone())).collect();
         properties::named_multi_choice(ui, "Pins", (scope, "pins"), &mut edit.pins, &options, &format!("{scope}:pins"));
     }
     let symbol = edit.unit.symbol();
