@@ -152,6 +152,10 @@ Each refusal names the limit or object and leaves the board, revision and histor
 - a bump would reach into a pad or via the segment already joins, such as its end pad. The
   route would join the bump there and bypass part of the meander, so the length would not
   grow as planned. The refusal names the pad or via;
+- a bump would touch a track the segment already joins away from that joint, such as a spur
+  leaving the segment's end that a bump crosses farther along. The contact would add a
+  second route between the two junctions. A contact within one track width of the joint is
+  the same junction and is allowed. The refusal names the track;
 - a bump would leave the board or come within the edge clearance of the board outline. This
   refusal gives only the required edge clearance in nanometres;
 - any check of [`pcb.replace_track_path`](../automation/headless-mcp.md) fails.

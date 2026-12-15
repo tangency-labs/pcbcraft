@@ -305,6 +305,16 @@ pub(super) fn joins_through(object: &clearance::Object) -> bool {
     matches!(object.kind, clearance::ObjectKind::Pad | clearance::ObjectKind::Via)
 }
 
+/// Whether a bump touching copper the segment already joins meets it away from that joint,
+/// which would add a second route between the two junctions and make the member's route
+/// ambiguous. The joint is where the segment's copper meets the object now; a contact within
+/// one track width of it is the same junction, as a spur at a bump's base is.
+pub(super) fn meets_elsewhere(segment: &PadContour, bump: &PadContour, object: &clearance::Object, width_nm: i64) -> bool {
+    let joint = segment.gap_midpoint(&object.contour);
+    let contact = bump.gap_midpoint(&object.contour);
+    ((contact.x_nm - joint.x_nm) as f64).hypot((contact.y_nm - joint.y_nm) as f64) > width_nm as f64
+}
+
 /// Plan one tune against the snapshot a copper job captured, on the job's worker: resolve the
 /// length to add, plan the meander and check its bumps against other copper and the board
 /// edge. Returns the replacement that applies it and the report; see
@@ -405,6 +415,17 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
             if decision.touches && touching.contains(&decision.second) && joins_through(object) {
                 return Err(CommandError::InvalidParams(format!(
                     "the meander would reach into {}, which the segment already joins, so the route would bypass part of the meander; set from_nm and to_nm to keep the bumps clear of it",
+                    describe(view, object)
+                )));
+            }
+            // A track the segment already joins may meet a bump only where it joins now.
+            if decision.touches
+                && touching.contains(&decision.second)
+                && !joins_through(object)
+                && meets_elsewhere(&source.contour, &contour, object, track.width_nm)
+            {
+                return Err(CommandError::InvalidParams(format!(
+                    "the meander would touch {} away from where the segment joins it, making a second route; set from_nm and to_nm to keep the bumps clear of it",
                     describe(view, object)
                 )));
             }
