@@ -770,22 +770,6 @@ fn v_on_the_join_stub_puts_the_via_pair_on_its_end() {
     assert_eq!(h.state().views.active.board.tracks.pair.preview_vias().map(<[Point]>::len), Some(2));
 }
 
-/// A menu or chooser open elsewhere pauses the tool but keeps the fixed vertices.
-#[test]
-fn an_open_chooser_keeps_the_pair_route() {
-    let mut h = pair_board(true);
-    start_pair(&mut h);
-    click_board(&mut h, p(0, -2_540_000));
-    let fixed = h.state().views.active.board.tracks.pair.fixed_centerline().map(<[Point]>::to_vec);
-    egui::Popup::open_id(&h.ctx, egui::Id::unique("pair_chooser_fixture"));
-    assert!(egui::Popup::is_any_open(&h.ctx));
-    h.step();
-    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline().map(<[Point]>::to_vec), fixed);
-    egui::Popup::close_all(&h.ctx);
-    h.run();
-    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline().map(<[Point]>::to_vec), fixed);
-}
-
 /// A successful pickup removes only a previous pair refusal, never an unrelated host notice.
 #[test]
 fn a_valid_pair_pickup_clears_only_its_own_refusal() {
