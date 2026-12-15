@@ -198,7 +198,7 @@ impl PcbApp {
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
                     picked = Some(edit.selected.saturating_sub(1));
                 }
-                library_workspace::table_with_reveal(ui, &["Branch"], &rows, std::mem::take(&mut edit.reveal), &[], |action| {
+                let table_focused = library_workspace::table_with_reveal(ui, &["Branch"], &rows, std::mem::take(&mut edit.reveal), &[], |action| {
                     if let ItemAction::Select(index) = action {
                         picked = Some(index);
                     }
@@ -214,16 +214,19 @@ impl PcbApp {
                         ui.label(format!("Separates with this branch: {}", describe(&preview.separates)));
                     }
                 }
-                // Enter detaches unless a footer button has focus: then Enter presses that button,
-                // so Enter on a focused Cancel cancels. The field form swallows Enter before it
-                // draws its footer, so hand the focused button the Space press it also answers.
-                let content = ui.min_rect();
-                let footer = ui
-                    .ctx()
-                    .memory(|memory| memory.focused())
-                    .and_then(|id| ui.ctx().read_response(id))
-                    .is_some_and(|response| !content.contains_rect(response.rect));
-                if footer {
+                // Enter detaches unless a dialog chrome button (header Close or footer Cancel/Detach)
+                // has focus: then Enter presses that button, so Enter on a focused Cancel cancels.
+                // The field form swallows Enter before it draws its footer, so hand a focused modal
+                // chrome button the Space press it also answers. Checking focus via table widgets
+                // and the modal layer avoids depending on a previous-frame button rectangle when
+                // the preview grows.
+                let chrome_focused = !table_focused
+                    && ui
+                        .ctx()
+                        .memory(|memory| memory.focused())
+                        .and_then(|id| ui.ctx().read_response(id))
+                        .is_some_and(|response| response.layer_id == ui.layer_id());
+                if chrome_focused {
                     ui.input_mut(|i| {
                         if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
                             i.events.push(egui::Event::Key {

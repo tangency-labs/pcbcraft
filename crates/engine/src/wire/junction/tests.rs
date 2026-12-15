@@ -43,6 +43,9 @@ fn tee() -> (Session, u64, String) {
     (s, junction, branch)
 }
 
+/// `revision_exact` preserves 64-bit revisions above the IEEE-754 safe integer limit, rejects
+/// non-canonical or out-of-range strings, and refuses a float-rounded revision while accepting
+/// the exact decimal string.
 #[test]
 fn exact_revision_survives_a_lossy_json_number_round_trip() {
     let (mut s, junction, branch) = tee();
@@ -63,6 +66,9 @@ fn exact_revision_survives_a_lossy_json_number_round_trip() {
     assert!(matches!(s.apply(DETACH_JUNCTION_BRANCH, &params), Err(CommandError::StaleRevision { .. })));
 }
 
+/// Adopting a saved project name leaves an open detach preview valid when resolved net names
+/// are unchanged, and advances the revision to retire the preview when `${PROJECTNAME}` changes
+/// electrical connectivity.
 #[test]
 fn save_adoption_retires_a_preview_only_when_electrical_names_change() {
     for name in ["Branches", "${PROJECTNAME}"] {
@@ -85,6 +91,8 @@ fn save_adoption_retires_a_preview_only_when_electrical_names_change() {
     }
 }
 
+/// When the net identity registry is full, inspecting a split that requires a new net identity
+/// returns the same refusal as applying the detach, leaving the snapshot and revision unchanged.
 #[test]
 fn full_registry_refuses_the_same_split_during_inspection_and_apply() {
     use crate::nets::{MAX_RECORDS, Record, Retirement, State};

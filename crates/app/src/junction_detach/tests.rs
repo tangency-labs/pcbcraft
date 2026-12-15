@@ -435,6 +435,107 @@ fn enter_on_a_focused_cancel_detaches_nothing() {
     assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(branch.as_str()));
 }
 
+/// Changing to a branch whose preview grows taller while Cancel has focus must still cancel
+/// when Enter arrives in the immediately following frame, without relying on Cancel's previous
+/// frame rectangle.
+#[test]
+fn enter_on_a_focused_cancel_still_cancels_when_preview_grows() {
+    let mut app = looped();
+    for (offset, x) in (-4..=0).enumerate() {
+        let at = grid(x, 0);
+        let revision = app.session.revision();
+        let params = json!({
+            "name": format!("DETACH_PREVIEW_GROWTH_LEFT_BRANCH_SIGNAL_LABEL_{:02}", offset + 1),
+            "style": "local",
+            "x_nm": at.x_nm,
+            "y_nm": at.y_nm,
+            "expected_revision": revision,
+        });
+        app.session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
+    }
+    for (offset, x) in (2..=6).enumerate() {
+        let at = grid(x, 0);
+        let revision = app.session.revision();
+        let params = json!({
+            "name": format!("DETACH_PREVIEW_GROWTH_LOOP_BRANCH_SIGNAL_LABEL_{:02}", offset + 1),
+            "style": "local",
+            "x_nm": at.x_nm,
+            "y_nm": at.y_nm,
+            "expected_revision": revision,
+        });
+        app.session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
+    }
+    let mut h = harness_on(app);
+    let junction = junction(&h);
+    let revision = h.state().session.revision();
+    open(&mut h);
+    let left = edit(&h).branches.iter().position(|branch| branch.far_at == Some(grid(-4, 0))).unwrap();
+    if edit(&h).selected.abs_diff(left) > 1 {
+        h.key_press(if left > edit(&h).selected { egui::Key::ArrowDown } else { egui::Key::ArrowUp });
+        h.run();
+    }
+    assert!(edit(&h).preview.as_ref().unwrap().still_connected, "start on a shorter looped preview");
+    h.get_by_label("Cancel").focus();
+    h.run();
+    assert!(h.get_by_label("Cancel").is_focused());
+    // Switch to the separating branch in one frame so Cancel's stored rect is still from the
+    // shorter preview when Enter arrives on the immediately following frame.
+    h.key_press(if left > edit(&h).selected { egui::Key::ArrowDown } else { egui::Key::ArrowUp });
+    h.step();
+    assert_eq!(edit(&h).selected, left);
+    assert!(edit(&h).preview.as_ref().is_some_and(|preview| !preview.still_connected && preview.separates.names.len() == 5));
+    let wire = chosen(&h);
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(attached(&h, &wire, junction));
+    assert_eq!(h.state().session.project().unwrap().junction_degree(junction), 3);
+    assert!(h.state().views.active.schematic.selected_leg.is_none());
+    assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(wire.as_str()));
+}
+
+/// Focusing a branch row or the Detach button preserves Enter confirmation: Enter on an
+/// unselected row switches the preview first, Enter on the selected row detaches it, and Enter
+/// on a focused Detach button detaches the chosen branch.
+#[test]
+fn enter_on_a_focused_branch_row_and_detach_button_still_confirms() {
+    let mut h = harness();
+    let junction_id = junction(&h);
+    let revision = h.state().session.revision();
+    open(&mut h);
+    let other = edit(&h).branches.iter().find(|branch| branch.wire != chosen(&h)).unwrap().clone();
+    let row = format!("Choose branch {}", super::branch_text(&other));
+    h.get_by_label(&row).focus();
+    h.run();
+    assert!(h.get_by_label(&row).is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(chosen(&h), other.wire);
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(matches!(h.state().dialog, Dialog::DetachBranch(_)));
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!attached(&h, &other.wire, junction_id));
+    assert_eq!(h.state().session.project().unwrap().junction_degree(junction_id), 2);
+
+    let mut h = harness();
+    let junction_id = junction(&h);
+    open(&mut h);
+    let wire = chosen(&h);
+    h.get_by_label("Detach").focus();
+    h.run();
+    assert!(h.get_by_label("Detach").is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!attached(&h, &wire, junction_id));
+    assert_eq!(h.state().session.project().unwrap().junction_degree(junction_id), 2);
+}
+
 #[test]
 fn cancelling_close_does_not_restore_the_detach_mark() {
     let mut h = harness();

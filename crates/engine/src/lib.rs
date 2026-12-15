@@ -2380,6 +2380,10 @@ const JUNCTION_REVISION: Param = Param {
     kind: ParamKind::JunctionRevision,
 };
 
+/// Parse a junction command's `expected_revision` from either an unsigned JSON integer or a
+/// canonical base-10 decimal string within `u64` (no sign, redundant leading zeros, whitespace,
+/// or exponent). Returns `None` for any other JSON type, non-canonical spelling, or out-of-range
+/// value.
 fn junction_revision(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| {
         let text = value.as_str()?;
