@@ -5,6 +5,7 @@ mod export;
 pub mod inventory;
 pub mod lifecycle;
 mod model_assets;
+pub use model_assets::ModelAssetError;
 mod read_symbol;
 mod reference_images;
 mod updates;
