@@ -672,6 +672,7 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    to it. **/** switches whether the tracks converge next to the pads or next to the pair
    (`start_converge`). Click where the pair should start running together: the click fixes that
    point and one pitch of the pair leading straight away from the pads, so the next leg can turn.
+   With a corner radius the stub is longer by two radii, so the turns at both of its ends fit.
 3. From there the centerline follows the pointer in the single-track posture: a straight leg
    and a 45° leg, swapped with **/**. **Ctrl+/** switches to a horizontal and a vertical leg,
    with 90° corners, and back, as for single tracks. A leg that would turn back on the route by
@@ -702,7 +703,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    half the pair pitch off their line moves into line. The ends have to lie about as far apart as
    the new tracks, and on a board with teardrops none are offered.
    **Enter** or **End** finishes at the fixed vertices without end pads; a double-click on a free
-   point fixes that point first and finishes there.
+   point past the join's stub fixes that point first and finishes there. A double-click on the
+   join or its stub, with nothing routed after it yet, finishes nothing.
    **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
 5. To change layers, press **V** (or **PgUp**/**PgDn** for the front or back copper, as for a
    single track), as in KiCad's pair router: the pointer's centerline point becomes a fixed
@@ -716,7 +718,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
 the centerline and markers on the pads.
 When the command refuses the current centerline, its reason is shown in the status bar and the
-last accepted preview stays dimmed; the pointer is never blocked. A result for an older
+last accepted preview stays dimmed. A clicked vertex stays pending until its check passes.
+**Backspace** cancels a pending click without removing an earlier vertex. A result for an older
 pointer position or revision is not drawn as current, and an edit from another client drops the
 draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Switch layer**
 (the via pair at the menu's opening point), **Flip pair posture** (**Switch where the tracks
@@ -727,7 +730,8 @@ the two corner radius steps and **Cancel**.
 tool is armed. At each start they
 take the wider class track width and the larger class clearance of the two start pads, otherwise
 the board's preferred track width and clearance; a typed value is kept for this view until the
-board or its rules change. There is no pair width or gap rule yet (#302). **Corner radius** next
+board or its rules change. Once you place a vertex beyond the join, use **Backspace** to return
+to the join before changing either size. There is no pair width or gap rule yet (#302). **Corner radius** next
 to them is the command's `corner_radius_nm`; 0 keeps sharp corners. The preview draws the arcs.
 While routing, **.** and **,** make the radius larger and smaller, and so does the wheel over the
 canvas with **Alt** held; the plain wheel still zooms. The steps are round numbers in the display unit, finer
@@ -751,8 +755,9 @@ pass every board check, which includes the limit of 4,096 arcs on a board:
 - Two corners that share a segment too short for both give up the same part of their radii. The
   first and the last segment keep half a track width, so the track leaves a pad straight.
 - An arc lies inside its corner. Where it would come too near other copper or the board edge, or
-  enter an area that forbids tracks, the corner gets the largest radius that does not. A distance
-  that the sharp corner already fell short of does not count against the arc.
+  enter an area that forbids tracks, the router samples smaller radii from largest to smallest
+  and refines the first clear result. A narrow gap between obstacles can fall between samples.
+  A distance that the sharp corner already fell short of does not count against the arc.
 - An arc never cuts away a joint: a via, a pad centre or the end of another track on a leg stays
   on the track.
 - A corner stays sharp where the width changes, where the path doubles back, where other copper ends

@@ -161,7 +161,13 @@ fn hover_until_previewed(h: &mut Harness<'_, PcbApp>, point: Point) {
         }
         h.step();
     }
-    panic!("no pair preview: {:?}", h.state().views.active.board.tracks.preparation_status());
+    let pair = &h.state().views.active.board.tracks.pair;
+    panic!(
+        "no pair preview: {:?} for {:?} after {:?}",
+        h.state().views.active.board.tracks.preparation_status(),
+        pair.requested().map(|request| request["centerline"].to_string()),
+        pair.fixed_centerline()
+    );
 }
 
 /// A track's layer, width, start and end.
@@ -510,12 +516,13 @@ fn a_pad_of_another_net_explains_why_the_pair_cannot_end_there() {
     assert_eq!(pair.fixed_centerline().map(<[_]>::len), Some(1), "no vertex on the pad");
     assert_eq!(h.state().session.revision(), revision);
 
-    let pos = at(&h, p(wrong.x_nm, wrong.y_nm - 2 * MM));
+    // A join the command accepts: a click now waits for its dry run, and a join along the start
+    // pads' axis is refused because one track would pass the other pad.
+    let pos = at(&h, p(0, -2 * MM));
     h.hover_at(pos);
     h.run();
     assert_eq!(h.state().views.active.board.tracks.pair.off_route(), None);
-    click_canvas_at(&mut h, pos);
-    h.run();
+    click_board(&mut h, p(0, -2 * MM));
     assert_eq!(h.state().message, None, "the next vertex takes the message away");
 
     // On the other layer these pads have no copper to end on.
@@ -538,6 +545,13 @@ fn a_pair_routed_from_both_sides_meets_in_the_middle() {
     let mut h = pair_board(true);
     let [left, right] = [0, PITCH].map(|x| footprint_at(&h, x));
     let (middle, line) = (5 * MM, -2_547_300);
+    // Close enough that a pointer 2 mm from the open ends is well clear of their snap.
+    let shown = |h: &Harness<'_, PcbApp>| at(h, p(middle + 2 * MM, line)).x - at(h, p(middle, line)).x;
+    if shown(&h) < 40. {
+        let zoom = h.state().views.active.camera.zoom() * 40. / shown(&h);
+        h.state_mut().views.active.camera.set_zoom(zoom);
+        h.run();
+    }
     for radius in [0, 300_000] {
         let pair = &mut h.state_mut().views.active.board.tracks.pair;
         pair.select(crate::board_tracks::pair::Size::Radius, radius).unwrap();
@@ -937,5 +951,97 @@ fn v_on_the_join_stub_puts_the_via_pair_on_its_end() {
     via_pair_at(&mut h, p(0, (join.y_nm + stub.y_nm) / 2));
     let pair = &h.state().views.active.board.tracks.pair;
     assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()));
-    assert_eq!(pair.layer_changes(), Some([(2, bottom)].as_slice()));
+    assert_eq!(pair.layer_changes(), Some([(2, bottom.clone())].as_slice()));
+    // Just past the stub's end it goes there too, and the route still previews on the new layer.
+    via_pair_at(&mut h, stub);
+    via_pair_at(&mut h, p(0, stub.y_nm - 58_000));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!((pair.fixed_centerline().map(<[Point]>::len), pair.layer_changes()), (Some(3), Some([(2, bottom)].as_slice())));
+    hover_until_previewed(&mut h, p(0, -5_080_000));
+    assert_eq!(h.state().views.active.board.tracks.pair.preview_vias().map(<[Point]>::len), Some(2));
+}
+
+/// Correcting a size field clears that field's error, but not a notice it does not own.
+#[test]
+fn a_corrected_pair_size_clears_its_own_error() {
+    for unrelated in [false, true] {
+        let mut h = pair_board(true);
+        h.key_press(Key::Num6);
+        h.run();
+        let field = "Differential pair track width";
+        let enter = |h: &mut Harness<'_, PcbApp>, text: &str| {
+            h.get_by_label(field).click();
+            h.run();
+            assert!(h.state().views.active.board.tracks.pair.editing[0]);
+            h.state_mut().views.active.board.tracks.pair.text[0] = text.into();
+            h.state_mut().views.active.board.tracks.pair.edited[0] = true;
+            h.get_by_label("Differential pair gap").click();
+            h.run();
+        };
+        enter(&mut h, "-1");
+        let pair = &h.state().views.active.board.tracks.pair;
+        let seen = (&h.state().message, &pair.text, pair.editing, pair.edited, pair.size(crate::board_tracks::pair::Size::Width));
+        assert!(h.state().message.as_deref().is_some_and(|message| message.starts_with("Pair width: ")), "{seen:?}");
+        if unrelated {
+            h.state_mut().message = Some("Save failed".into());
+        }
+        enter(&mut h, "10");
+        let expected = unrelated.then(|| "Save failed".to_owned());
+        assert_eq!(h.state().message, expected);
+    }
+}
+
+/// A successful pickup removes only a previous pair refusal, never an unrelated host notice.
+#[test]
+fn a_valid_pair_pickup_clears_only_its_own_refusal() {
+    for unrelated in [false, true] {
+        let mut h = pair_board(true);
+        h.key_press(Key::Num6);
+        h.run();
+        click_board(&mut h, p(0, -2_540_000));
+        assert!(h.state().message.is_some());
+        if unrelated {
+            h.state_mut().message = Some("Save failed".into());
+        }
+        let left = footprint_at(&h, 0);
+        let pad = pad_center(&h, &left, "2");
+        click_board(&mut h, pad);
+        assert!(h.state().views.active.board.tracks.pair.routing());
+        assert_eq!(h.state().message.as_deref(), unrelated.then_some("Save failed"));
+    }
+}
+
+/// End publishes the fixed route, even if an uncommitted preview points somewhere else.
+#[test]
+fn end_finishes_the_fixed_pair() {
+    let mut h = pair_board(true);
+    let revision = h.state().session.revision();
+    start_pair(&mut h);
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    h.key_press(Key::End);
+    h.run_steps(40);
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    assert!(!h.state().views.active.board.tracks.pair.routing());
+}
+
+/// An invalid turn cannot move the fixed prefix, and a size change cannot move an earlier join.
+#[test]
+fn a_refused_turn_and_size_change_leave_fixed_pair_vertices_alone() {
+    use crate::board_tracks::pair::Size;
+    let mut h = pair_board(true);
+    start_pair(&mut h);
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    let pair = &h.state().views.active.board.tracks.pair;
+    let fixed = pair.fixed_centerline().unwrap().to_vec();
+    let gap = pair.size(Size::Gap);
+    assert!(h.state_mut().views.active.board.tracks.pair.select(Size::Gap, gap + 600_000).is_err());
+    click_board(&mut h, p(PITCH / 2, -2_540_000));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.fixed_centerline(), Some(fixed.as_slice()));
+    assert_eq!(pair.size(Size::Gap), gap);
+    assert!(h.state().message.is_some());
 }
