@@ -23,9 +23,7 @@ mod tests;
 
 pub use super::fill::coverage::{Coverage, EdgeMargin, Finding, FindingKind, MatchingComponent, Method, State};
 pub use super::reference_intent::{ReferenceSide as Side, ReferenceTarget};
-pub use return_via::{
-    NearestVia, ReturnViaCheck, ReturnViaEvidence, ReturnViaFinding, ReturnViaReport, ReturnViaTransition, TransitionOutcome,
-};
+pub use return_via::{NearestVia, ReturnViaCheck, ReturnViaEvidence, ReturnViaFinding, ReturnViaReport, ReturnViaTransition, TransitionOutcome};
 
 /// Check geometric evidence for a straight track against explicit layer and net references.
 pub const CHECK: &str = "pcb.check_reference_copper";
@@ -362,11 +360,8 @@ impl Job {
 
     /// Stage progress counts at most two references plus an optional return-via step, never a whole-board sweep.
     pub fn progress(&self) -> Progress {
-        Progress {
-            stage: "Checking reference copper",
-            completed: self.rows.len() + usize::from(self.return_via_report.is_some()),
-            total: self.total,
-        }
+        let completed = self.rows.len() + usize::from(self.return_via_report.is_some());
+        Progress { stage: "Checking reference copper", completed, total: self.total }
     }
 
     /// A worker samples this flag between geometric operations; canceled results are not published.

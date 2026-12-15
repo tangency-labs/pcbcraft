@@ -975,7 +975,11 @@ fn return_via_handles_arc_tracks_ambiguous_vias_and_unresolved_bindings() {
     assert_eq!(check["measured_nm"], 1_000_000);
 
     // An isolated straight track with no layer-change via reports an empty transitions list.
-    edit(&mut s, ADD_TRACKS, json!({"layer":layers[0],"width_nm":200_000,"points":[{"x_nm":24_000_000,"y_nm":2_000_000},{"x_nm":28_000_000,"y_nm":2_000_000}]}));
+    edit(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer":layers[0],"width_nm":200_000,"points":[{"x_nm":24_000_000,"y_nm":2_000_000},{"x_nm":28_000_000,"y_nm":2_000_000}]}),
+    );
     let isolated = view(&s).tracks().iter().find(|t| t.start.x_nm == 24_000_000).unwrap().id;
     let empty = s
         .execute(
