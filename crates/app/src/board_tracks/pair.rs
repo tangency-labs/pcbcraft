@@ -127,7 +127,7 @@ impl Draft {
     fn course_to(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
         match self.points.split_first() {
             Some((start, from_join)) if !from_join.is_empty() => {
-                let (course, steps) = self.from_join(to, style, extend);
+                let (course, steps) = self.course_after_join(to, style, extend);
                 (std::iter::once(*start).chain(course).collect(), shifted(&steps, 1))
             }
             _ => course_to(&self.points, &self.steps, to, style, extend),
@@ -136,7 +136,7 @@ impl Draft {
 
     /// [`Draft::course_to`] from the join on, with the steps counted from it, as the command gets
     /// it. The whole draft before the join is fixed.
-    fn from_join(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    fn course_after_join(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
         let at_via = self.changes.last().is_some_and(|(vertex, _)| vertex + 1 == self.points.len());
         let course = if at_via { course_from_via } else { course_to };
         match self.points.split_first() {
@@ -892,12 +892,12 @@ fn refit_stub(points: &mut Vec<Point>, pitch_nm: i64) {
 
 /// The centerline and sideways steps that the command gets for the draft extended to `target`.
 /// Before the join is fixed it is [`join_stub`] at a free target, and the whole route from the
-/// start pads' midpoint to end pads. After it, [`Draft::from_join`].
+/// start pads' midpoint to end pads. After it, [`Draft::course_after_join`].
 fn centerline(draft: &Draft, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
     match (draft.points.as_slice(), target) {
         ([middle], Target::Free(join)) => (join_stub(*middle, *join, style.sizes.0 + style.sizes.1).unwrap_or_default(), Vec::new()),
         ([_, from_join @ ..], Target::Free(at)) if on_stub(&draft.points, *at) => (from_join.to_vec(), shifted(&draft.steps, -1)),
-        _ => draft.from_join(target.point(), style, matches!(target, Target::Free(_))),
+        _ => draft.course_after_join(target.point(), style, matches!(target, Target::Free(_))),
     }
 }
 
