@@ -271,6 +271,12 @@ impl Drc {
         self.deferred_frame_hint = deferred_frame_hint;
     }
 
+    /// Record whether the frame of a waived finding waits for uncovered canvas, so that closing,
+    /// rerunning or invalidating the report cancels it as it does for a focused finding.
+    pub(super) fn set_deferred_frame_hint(&mut self, deferred: bool) {
+        self.deferred_frame_hint = deferred;
+    }
+
     /// Whether DRC currently owns a deferred narrow-view frame request.
     pub(super) fn has_deferred_frame_hint(&self) -> bool {
         self.deferred_frame_hint
@@ -411,12 +417,13 @@ impl Drc {
         Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
     }
 
-    /// Start a waiver for the finding at a global position of the current result. `None` when the
-    /// result is out of date, does not list the position or the finding cannot be waived.
-    pub(super) fn waive_draft(&self, session: &pcbcraft_engine::Session, index: usize) -> Option<crate::board_waivers::Draft> {
+    /// Start a waiver for the finding at a global position of the current result, from the card
+    /// of `view`. `None` when the result is out of date, does not list the position or the
+    /// finding cannot be waived.
+    pub(super) fn waive_draft(&self, session: &pcbcraft_engine::Session, index: usize, view: crate::ViewId) -> Option<crate::board_waivers::Draft> {
         let ran = self.result.as_ref().filter(|ran| !ran.outdated && ran.source.is_current(session))?;
         let finding = ran.report.violations.get(index.checked_sub(ran.report.offset)?).filter(|finding| finding.can_be_waived())?;
-        Some(crate::board_waivers::Draft::new(ran.source.target(), ran.source.revision(), finding, &ran.report))
+        Some(crate::board_waivers::Draft::new(view, ran.source.target(), ran.source.revision(), finding, &ran.report))
     }
 
     /// Float the results card inside `area`. Current findings can be focused; stale ones remain
@@ -555,8 +562,13 @@ impl Drc {
                     }
                 }
                 let usable = current && !self.waiting;
-                if let Some(picked) = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver) {
+                let before = self.waiver;
+                let picked = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver);
+                // Selecting any waiver row, stale ones included, ends the finding's focus and its Waive… control.
+                if picked.is_some() || self.waiver != before {
                     self.focus = None;
+                }
+                if let Some(picked) = picked {
                     action = picked;
                 }
             });
@@ -762,6 +774,8 @@ impl crate::PcbApp {
     /// Select the objects a report names in the active board view and frame them, or center on
     /// `at` when they have no drawable bounds. Filters, tools in use and hidden layers are
     /// treated as for a design check finding. A view that shows another board is left alone.
+    /// A frame that must wait for uncovered canvas is owned by the DRC card, which cancels it
+    /// when it closes, reruns or goes out of date.
     pub(super) fn focus_reported_items(&mut self, at: Point, board: BoardTarget, items: &[String]) {
         let Some(view) = self.session.project().and_then(|project| project.board_view(board)) else { return };
         if self.views.active.board.target != Some(board) {
@@ -777,11 +791,13 @@ impl crate::PcbApp {
             self.views.active.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
         }
         let camera = &mut self.views.active.camera;
-        if !bounds.is_finite() {
+        let deferred = if !bounds.is_finite() {
             camera.center_on(at);
-        } else if !camera.frame_bounds(bounds) {
-            camera.request_frame(bounds);
-        }
+            false
+        } else {
+            !camera.frame_bounds(bounds) && camera.request_frame(bounds)
+        };
+        self.views.active.board.drc.set_deferred_frame_hint(deferred);
         if !hidden.is_empty() {
             self.message = Some(format!("Shown objects are on hidden layers: {}.", hidden.join(", ")));
         }

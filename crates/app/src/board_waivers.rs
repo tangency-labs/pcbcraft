@@ -6,7 +6,7 @@ use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::board::{
     drc::{
         Report, Violation,
-        waivers::{REMOVE_WAIVER, Stale, StaleWaiver, WAIVE_FINDING},
+        waivers::{Measure, REMOVE_WAIVER, Stale, StaleWaiver, WAIVE_FINDING},
     },
     view::BoardTarget,
 };
@@ -16,6 +16,8 @@ use uuid::Uuid;
 /// One finding about to be accepted, as the check listed it.
 #[derive(Clone, Debug)]
 pub(super) struct Draft {
+    /// The view whose DRC card opened the dialog; it hosts the dialog and is checked again.
+    pub(super) view: crate::ViewId,
     board: BoardTarget,
     /// The revision the check describes; an edit since then is refused by the engine.
     revision: u64,
@@ -28,13 +30,19 @@ pub(super) struct Draft {
 }
 
 impl Draft {
-    /// Start from a listed finding. A stale waiver for the same kind and objects is replaced, and
-    /// its reason is offered again.
-    pub(super) fn new(board: BoardTarget, revision: u64, finding: &Violation, report: &Report) -> Self {
+    /// Start from a finding listed in the card of `view`. A stale waiver for the same kind,
+    /// objects and layer is replaced, and its reason is offered again.
+    pub(super) fn new(view: crate::ViewId, board: BoardTarget, revision: u64, finding: &Violation, report: &Report) -> Self {
         let mut items = finding.items.clone();
         items.sort();
-        let earlier = report.stale_waivers.iter().map(|stale| &stale.waiver).find(|waiver| waiver.kind == finding.kind && waiver.items == items);
+        let layer = |measure: Option<Measure>| measure.and_then(|measure| measure.layer);
+        let earlier = report
+            .stale_waivers
+            .iter()
+            .map(|stale| &stale.waiver)
+            .find(|waiver| waiver.kind == finding.kind && waiver.items == items && layer(waiver.measure) == layer(finding.measure));
         Self {
+            view,
             board,
             revision,
             finding: finding.clone(),
@@ -102,8 +110,9 @@ pub(super) fn lists(ui: &mut Ui, report: &Report, board: BoardTarget, current: b
 }
 
 impl PcbApp {
-    /// Ask why the finding is accepted, then waive it and check again. The reason is required.
-    /// Cancel, Escape and a click outside change nothing; a refusal stays in the dialog.
+    /// Ask why the finding is accepted, then waive it and check again in the view that opened the
+    /// dialog, which the caller binds while the dialog draws. The reason is required. Cancel,
+    /// Escape and a click outside change nothing; a refusal stays in the dialog.
     pub(super) fn waive_dialog(&mut self, ctx: &egui::Context, mut draft: Box<Draft>) {
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog(ctx, "waive_finding", "Waive Finding", |ui| {
@@ -144,7 +153,7 @@ impl PcbApp {
 
     /// Open the dialog for a finding of the active view's current result.
     pub(super) fn open_waive(&mut self, index: usize) {
-        if let Some(draft) = self.views.active.board.drc.waive_draft(&self.session, index) {
+        if let Some(draft) = self.views.active.board.drc.waive_draft(&self.session, index, self.views.active.id()) {
             self.dialog = Dialog::Waive(Box::new(draft));
         }
     }

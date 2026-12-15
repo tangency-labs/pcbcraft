@@ -57,6 +57,8 @@ fn a_finding_is_waived_with_a_reason_and_restored() {
     assert_eq!(counts(&h), (total - 1, 1, 0));
     assert!(h.query_by_label_contains("Wired by hand").is_some());
     assert!(h.query_by_label_contains(", 1 waived").is_some(), "the status bar says so too");
+    let waived = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert_ne!(waived, before);
 
     let waiver = h.state().views.active.board.drc.report().unwrap().waived[0].waiver;
     live_click(&mut h, &format!("board_drc:{view}:waived:{waiver}"));
@@ -65,6 +67,7 @@ fn a_finding_is_waived_with_a_reason_and_restored() {
     assert_eq!(counts(&h), (total, 0, 0));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), waived, "the first Undo restores the waiver");
     h.state_mut().run("edit.undo", &json!({}));
-    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "the second Undo takes it away");
 }
