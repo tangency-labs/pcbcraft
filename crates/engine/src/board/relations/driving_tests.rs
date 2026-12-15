@@ -431,10 +431,7 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     );
     for header in ["pcbcraft-board/73", "pcbcraft-board/81"] {
         let error = as_header(header);
-        assert!(
-            error.contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"),
-            "{header}: {error}"
-        );
+        assert!(error.contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"), "{header}: {error}");
     }
 
     // Clearing the limit leaves only the driving row: format 80. Making the row a reference
