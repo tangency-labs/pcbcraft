@@ -757,7 +757,7 @@ pub(super) fn round_pair(
         planned[bend.member].push(plan);
     }
     for (member, plans) in planned.iter().enumerate() {
-        let (left, dropped) = shorten(&tracks[member], plans, radius, Remainders::Preserve, |track| name(member, track))?;
+        let (left, dropped) = shorten(&tracks[member], plans, radius, Remainders::JoinLaneArcs, |track| name(member, track))?;
         result.tracks[member] = left;
         result.corners[member] = plans.iter().map(|plan| plan.corner.at).collect();
         result.arcs[member] = plans.iter().map(|plan| plan.arc.clone()).collect();
@@ -835,13 +835,6 @@ fn check_room(tracks: &[Vec<Track>; 2], bends: &[[Corner; 2]], radius_nm: i64, n
     Ok(())
 }
 
-/// Shorten every segment that ends at a planned corner to the arc's tangent point, and drop a
-/// segment the arcs consume entirely, see [`meeting_tolerance`]; a piece longer than a quarter of the
-/// track's width always stays. Refuses the edit at the first segment whose corners need
-/// more of it than it has, naming the corner and the largest request that would fit there; for a
-/// pair that is the inner radius, so the outer corner's pitch is already taken off. Returns the
-/// remaining tracks, and by board index how much was left of each dropped segment. `name` words a
-/// segment for the refusal.
 #[derive(Clone, Copy)]
 enum Remainders {
     /// An existing or independently drawn path can meet an outside contact anywhere.
@@ -850,6 +843,13 @@ enum Remainders {
     JoinLaneArcs,
 }
 
+/// Shorten every segment that ends at a planned corner to the arc's tangent point, and drop a
+/// segment the arcs consume entirely, see [`meeting_tolerance`]; a piece longer than a quarter of the
+/// track's width always stays. Refuses the edit at the first segment whose corners need
+/// more of it than it has, naming the corner and the largest request that would fit there; for a
+/// pair that is the inner radius, so the outer corner's pitch is already taken off. Returns the
+/// remaining tracks, and by board index how much was left of each dropped segment. `name` words a
+/// segment for the refusal.
 fn shorten(
     tracks: &[Track],
     planned: &[Planned],
