@@ -191,7 +191,7 @@ fn wait_for_edit(h: &mut Harness<'_, PcbApp>) {
 }
 
 /// The window's open state.
-fn window(h: &Harness<'_, PcbApp>) -> &Edit {
+fn window<'a>(h: &'a Harness<'_, PcbApp>) -> &'a Edit {
     match &h.state().dialog {
         Dialog::MatchingGroups(edit) => edit,
         other => panic!("expected Matching groups: {other:?}"),
