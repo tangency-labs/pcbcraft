@@ -488,15 +488,19 @@ fn enter_on_a_focused_cancel_still_cancels_when_preview_grows() {
     h.get_by_label("Cancel").focus();
     h.run();
     assert!(h.get_by_label("Cancel").is_focused());
-    // Switch to the separating branch in one frame so Cancel's stored rect is still from the
-    // shorter preview when Enter arrives on the immediately following frame.
-    h.key_press(egui::Key::ArrowDown);
+    // Each queued event gets its own frame. Hold ArrowDown so its release cannot redraw
+    // the taller preview and refresh Cancel's rectangle before Enter.
+    h.key_down(egui::Key::ArrowDown);
     h.step();
     assert_eq!(edit(&h).selected, down);
     assert!(h.get_by_label("Cancel").is_focused(), "Cancel stays focused on ArrowDown");
     assert!(edit(&h).preview.as_ref().is_some_and(|preview| !preview.still_connected && preview.separates.names.len() == 5));
     let wire = chosen(&h);
-    h.key_press(egui::Key::Enter);
+    h.key_down(egui::Key::Enter);
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    h.key_up(egui::Key::Enter);
+    h.key_up(egui::Key::ArrowDown);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().session.revision(), revision);
