@@ -234,8 +234,11 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
     for control in ["name", "filter", "add_net", "add_pair", "basis", "reference", "tolerance", "skew:enabled", "skew", "remove_member", "discard"] {
         assert!(names.contains(format!("{scope}:{control}").as_str()), "{control}: {handles}");
     }
-    for footer in ["dialog:matching_groups:primary", "dialog:matching_groups:cancel"] {
-        command(h, "ui.at", json!({"window": 0, "handle": footer})).unwrap_or_else(|error| panic!("{footer}: {error}"));
+    // Apply stays disabled until the draft changes, so the footer is checked through the handle list.
+    let footer = command(h, "ui.handles", json!({"window": 0, "prefix": "dialog:matching_groups:"})).unwrap();
+    let footer: BTreeSet<&str> = footer["handles"].as_array().unwrap().iter().filter_map(|handle| handle["name"].as_str()).collect();
+    for name in ["dialog:matching_groups:primary", "dialog:matching_groups:cancel"] {
+        assert!(footer.contains(name), "{name}: {footer:?}");
     }
 
     type_into(h, &format!("{scope}:name"), "MIPI CSI");
