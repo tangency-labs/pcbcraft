@@ -1333,16 +1333,25 @@ mod tests {
 
         // A one-point via request at the fixed head leaves stale multi-point `visible` on screen;
         // preview_via_layer must still refuse to attach the via to that stale tail's endpoint.
-        let head = draft.points[0];
-        p.request(&draft, view.board.target.unwrap(), head, false, sizes, Some(Action::Via(back.clone())));
+        let mut p2 = Planning::default();
+        p2.request(&draft, view.board.target.unwrap(), goal_b, false, sizes, None);
         for _ in 0..100 {
-            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
-            if p.current_ready() {
+            p2.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p2.current_ready() {
                 break;
             }
         }
-        assert!(p.current_ready());
-        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_b));
-        assert_eq!(p.preview_via_layer(&draft, sizes.0), None, "stale displayed tail must not receive fixed-head via");
+        assert!(p2.current_ready());
+        let head = draft.points[0];
+        p2.request(&draft, view.board.target.unwrap(), head, false, sizes, Some(Action::Via(back)));
+        for _ in 0..100 {
+            p2.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p2.current_ready() {
+                break;
+            }
+        }
+        assert!(p2.current_ready());
+        assert_eq!(p2.preview(&draft, sizes.0).0.last(), Some(&goal_b));
+        assert_eq!(p2.preview_via_layer(&draft, sizes.0), None, "stale displayed tail must not receive fixed-head via");
     }
 }

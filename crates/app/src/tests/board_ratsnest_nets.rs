@@ -1268,9 +1268,6 @@ fn move_preview_bridges_two_tracks_with_unmapped_footprint_pad() {
         &json!({"symbol":r5_symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":15_000_000,"expected_revision":rev}),
     );
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
-    let rev = h.state().session.revision();
-    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":rev}));
-    assert!(h.state().message.is_none(), "{:?}", h.state().message);
     h.run();
     h.query_all_by_label("Fit board").next().unwrap().click();
     h.run();

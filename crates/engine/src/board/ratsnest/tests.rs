@@ -703,7 +703,12 @@ fn live_route_preview_merges_non_terminal_land_on_routed_island() {
     session
         .apply(
             super::super::track::ADD_TRACKS,
-            &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":4_850_000}],"expected_revision":session.revision()}),
+            &json!({
+                "layer": front,
+                "width_nm": 100_000,
+                "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 0, "y_nm": 4_850_000}],
+                "expected_revision": session.revision(),
+            }),
         )
         .unwrap();
     let project = session.project().unwrap();
@@ -765,11 +770,27 @@ fn moved_footprint_nets_detects_unmapped_pad_bridging_tracks() {
             &json!({"footprint":bridge_id,"x_nm":clear_pos.x_nm,"y_nm":clear_pos.y_nm,"rotation":0,"expected_revision":session.revision()}),
         )
         .unwrap();
-    for (a, b) in [(0, 4_850_000), (5_150_000, 10_000_000)] {
+    // Route two separated Front tracks connected to Center and North whose horizontal segments
+    // pass along y = 4.85 mm and y = 5.15 mm from x = -3 mm to +3 mm (no segment endpoint lies
+    // inside the unmapped pad at (0, 5 mm), so moving the pad away does not carry either track).
+    for points in [
+        json!([
+            {"x_nm": 0, "y_nm": 0},
+            {"x_nm": -3_000_000, "y_nm": 0},
+            {"x_nm": -3_000_000, "y_nm": 4_850_000},
+            {"x_nm": 3_000_000, "y_nm": 4_850_000},
+        ]),
+        json!([
+            {"x_nm": 0, "y_nm": 10_000_000},
+            {"x_nm": -3_000_000, "y_nm": 10_000_000},
+            {"x_nm": -3_000_000, "y_nm": 5_150_000},
+            {"x_nm": 3_000_000, "y_nm": 5_150_000},
+        ]),
+    ] {
         session
             .apply(
                 super::super::track::ADD_TRACKS,
-                &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":0,"y_nm":a},{"x_nm":0,"y_nm":b}],"expected_revision":session.revision()}),
+                &json!({"layer":front,"width_nm":100_000,"points":points,"expected_revision":session.revision()}),
             )
             .unwrap();
     }
@@ -794,12 +815,22 @@ fn moved_footprint_nets_detects_unmapped_pad_bridging_tracks() {
             &json!({"footprint":bridge_id,"x_nm":bridge_pos.x_nm,"y_nm":bridge_pos.y_nm,"rotation":0,"expected_revision":session.revision()}),
         )
         .unwrap();
-    let project = session.project().unwrap();
-    let view = project.board_view(project.board_target().unwrap()).unwrap();
-    assert_eq!(view.ratsnest().unwrap().lines.len(), 3);
-    let copper = view.copper().unwrap();
-    let affected = view.ratsnest_moved_footprint_nets(&copper, &bridge_id, clear_pos, 0, false).unwrap();
-    assert_eq!(affected, vec![net], "moving away from a bridged pose must still detect lost contact");
-    let live = view.ratsnest_live_for_moved_footprint(&copper, &affected, &bridge_id, clear_pos, 0, false).unwrap();
-    assert_eq!(live.len(), 4, "breaking the bridge restores the 4th airwire live");
+    let preview = {
+        let project = session.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        assert_eq!(view.ratsnest().unwrap().lines.len(), 3);
+        let copper = view.copper().unwrap();
+        let affected = view.ratsnest_moved_footprint_nets(&copper, &bridge_id, clear_pos, 0, false).unwrap();
+        assert_eq!(affected, vec![net], "moving away from a bridged pose must still detect lost contact");
+        view.ratsnest_live_for_moved_footprint(&copper, &affected, &bridge_id, clear_pos, 0, false).unwrap()
+    };
+    session
+        .apply(
+            "pcb.set_footprint_transform",
+            &json!({"footprint":bridge_id,"x_nm":clear_pos.x_nm,"y_nm":clear_pos.y_nm,"rotation":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let committed = ratsnest(session.project().unwrap()).lines;
+    assert_eq!(preview.len(), 4, "breaking the bridge restores the 4th airwire live");
+    assert_eq!(preview, committed, "lost-bridge preview matches committed ratsnest");
 }
