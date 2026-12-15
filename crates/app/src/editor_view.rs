@@ -1295,6 +1295,8 @@ impl EditorView {
             || board.measure.awaiting_end()
             || board.tracks.has_pending_edit()
             || board.dimension.first_name().is_some()
+            || self.panels.iter().any(pcbcraft_chrome::workspace::panels::Panel::is_dragging)
+            || self.library.as_ref().is_some_and(crate::library_workspace::State::is_resizing)
             || self.schematic.clipboard.active()
             || self.schematic.text_edit.is_some()
             || match &self.schematic.tool {
@@ -1347,6 +1349,9 @@ impl EditorView {
         self.parked_camera.cancel_zoom();
         for panel in &mut self.panels {
             panel.cancel_drag();
+        }
+        if let Some(library) = &mut self.library {
+            library.cancel_resize();
         }
         // A filter, workspace or document change makes the last gesture's hint stale.
         self.schematic.filter_hint = None;

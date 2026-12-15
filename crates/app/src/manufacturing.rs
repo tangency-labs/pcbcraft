@@ -181,17 +181,19 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Leave focus alone during an inline draft, dialog, native picker, modal catalog, project operation, save or package read.
-    /// Only the current export can start, once, on the first unblocked frame.
-    pub(super) fn open_saved_fabrication_when_ready(&mut self, ctx: &egui::Context) {
-        if !self.fabrication_exports.auto_open_pending() {
-            return;
-        }
+    /// Whether live workspace, canvas, picker or modal state should keep focus before review opens.
+    /// When `before_frame` is true, also wait out a pointer release arriving on this root pass so
+    /// the widget that owned the press finishes cleanly before focus moves.
+    fn automatic_review_blocked(&self, ctx: &egui::Context, before_frame: bool) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let choosing_file = crate::native_picker::NativePicker::busy(ctx);
         #[cfg(target_arch = "wasm32")]
         let choosing_file = false;
-        let blocked = self.home
+        let pointer_busy = (before_frame && ctx.input(|input| input.pointer.any_released()))
+            || self.views.hosts.keys().any(|&host| ctx.input_for(editor_windows::viewport(host), |input| input.pointer.any_down()));
+        self.home
+            || self.windows.has_active_drag()
+            || pointer_busy
             || self.views.has_pending_input()
             || egui::DragAndDrop::payload::<crate::PartDrag>(ctx).is_some()
             // The main render slot is restored between frames, even when a child owns the offer.
@@ -210,11 +212,28 @@ impl PcbApp {
             || self.fabrication_exports.busy()
             || self.manufacturing_files.busy()
             // Review may focus another viewport, not just the host being rendered.
-            || self.views.hosts.keys().any(|&host| self.host_catalog_is_modal(host));
+            || self.views.hosts.keys().any(|&host| self.host_catalog_is_modal(host) || self.host_catalog_is_dragging(host))
+    }
+
+    /// Leave focus alone during an inline draft, dialog, native picker, workspace drag,
+    /// modal catalog, project operation, save or package read.
+    /// Only the current export can start, once, on the first unblocked frame.
+    pub(super) fn open_saved_fabrication_when_ready(&mut self, ctx: &egui::Context) {
+        if !self.fabrication_exports.auto_open_pending() {
+            return;
+        }
+        let blocked = self.automatic_review_blocked(ctx, true);
         if let Some((path, save)) = self.fabrication_exports.take_auto_open(&self.session, blocked)
             && let Err(error) = self.open_exported_fabrication_package(ctx, path, save)
         {
             self.message = Some(format!("{EXPORT_OPEN_ERROR}{error}"));
+        }
+    }
+
+    /// Schedule one follow-up frame when the last blocker cleared during this frame's UI pass.
+    pub(super) fn repaint_for_saved_fabrication(&self, ctx: &egui::Context) {
+        if self.fabrication_exports.auto_open_pending() && !self.automatic_review_blocked(ctx, false) {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 
