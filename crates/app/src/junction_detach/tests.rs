@@ -595,7 +595,7 @@ fn assistant_settings_replace_the_inspector_without_leaving_a_segment_selected()
         let revision = h.state().session.revision();
         assert!(canvas_follows(&h, &wire));
         let add = matches!(request, SettingsRequest::Add(_));
-        h.state_mut().open_assistant_settings(&egui::Context::default(), request);
+        h.state_mut().open_assistant_settings_with_ctx(&egui::Context::default(), request);
         assert!(if add { matches!(h.state().dialog, Dialog::Agent { .. }) } else { matches!(h.state().dialog, Dialog::Preferences(_)) });
         let schematic = &h.state().views.active.schematic;
         assert!(schematic.selected_leg.is_none());

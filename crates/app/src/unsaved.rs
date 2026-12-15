@@ -122,12 +122,14 @@ impl PcbApp {
     }
 
     /// Once the file operation an action waits on has finished, carry it out if nothing is left
-    /// unsaved. A close that was waiting to decide asks now when there is. After a Save answer,
+    /// unsaved. If changes remain and a close still needs a decision, ask now. Before asking,
+    /// dismiss Detach Branch and clear its canvas mark. Cancel does not restore the preview.
+    ///
+    /// If the person chose Save, do not ask again when the operation finishes. Any
     /// unsaved work left behind (a cancelled or failed save, or edits made while it ran) keeps the
     /// project open; the save's own status explains why. After Don't Save, carry on regardless.
-    /// Before a delayed prompt opens, retire any remap review and dismiss Detach Branch with
-    /// its canvas mark. Cancelling the prompt does not restore the preview. An open report draft
-    /// holds the action until its own Close or Escape, so the action never discards it.
+    /// If the delayed prompt displaces a remap form, retire its captured review. An open report
+    /// draft holds the action until its own Close or Escape, so the action never discards it.
     pub(crate) fn finish_waiting(&mut self, ctx: &egui::Context) {
         if self.files.busy() || matches!(self.dialog, Dialog::Report(_)) {
             return;

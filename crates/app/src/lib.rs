@@ -1688,15 +1688,22 @@ impl PcbApp {
         self.assistant.show(ctx, workspace, &self.session, can_edit, has_document, &self.keymap);
         self.serve_chat(ctx);
         if let Some(request) = self.assistant.take_settings_request() {
-            self.open_assistant_settings(ctx, request);
+            self.open_assistant_settings_with_ctx(ctx, request);
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             ctx.request_repaint();
         }
     }
 
-    /// A popped-out Assistant can replace an editor dialog without running its close handler.
+    /// Exercise the same dialog replacement in tests that have no viewport to repaint.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn open_assistant_settings(&mut self, request: assistant::SettingsRequest) {
+        self.open_assistant_settings_with_ctx(&egui::Context::default(), request);
+    }
+
+    /// A popped-out Assistant bypasses the displaced dialog's close handler. Retire any remap
+    /// review or Detach Branch mark and repaint affected editors through the host context.
     #[cfg(not(target_arch = "wasm32"))]
-    fn open_assistant_settings(&mut self, ctx: &egui::Context, request: assistant::SettingsRequest) {
+    fn open_assistant_settings_with_ctx(&mut self, ctx: &egui::Context, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
         self.dismiss_detach_branch(ctx);
         match request {
