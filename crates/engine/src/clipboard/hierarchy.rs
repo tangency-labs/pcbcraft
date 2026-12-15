@@ -355,9 +355,9 @@ impl Fragment {
     }
 }
 
-/// Retain source names when free, otherwise allocate an independent bounded copy name. Names
-/// are presentation only; UUID mapping above is the sole source of ownership identity.
-fn unique_sheet_name(source: &str, used: &mut BTreeSet<String>) -> Result<String, CommandError> {
+/// Reserve the source name when free, otherwise a bounded copy name. UUIDs determine
+/// ownership, but `${SHEETNAME}` can also use the chosen name in electrical labels.
+pub(super) fn unique_sheet_name(source: &str, used: &mut BTreeSet<String>) -> Result<String, CommandError> {
     if used.insert(source.to_lowercase()) {
         return Ok(source.into());
     }

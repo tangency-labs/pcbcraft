@@ -92,7 +92,10 @@ allocating IDs or modifying project state:
   automatic wrapper. For example, if `${R2:REFERENCE}` supplies the last
   missing anchor, the bus stays on the destination sheet. For a mixed bus,
   only the new child needs room for the copied labels, notes and drawings;
-  the parent receives the sheet symbol.
+  the parent receives the sheet symbol. Selected descendants get the same
+  sheet names they would get without the automatic wrapper. The wrapper
+  takes the next available name so it cannot change a descendant's
+  `${SHEETNAME}` connection.
 - When an automatic wrapper changes what a local label means, insertion binds
   it to the electrical name it would have on the addressed sheet before
   isolating local groups. For example, `G${#}` on page 1 stays connected to

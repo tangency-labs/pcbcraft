@@ -1010,6 +1010,86 @@ fn mixed_bus_wrap_preserves_copied_electrical_groups() {
     }
 }
 
+/// The implicit child must not steal the explicit child's name. Only the global
+/// `${SHEETNAME}` on B joins A; renaming the child would join B to C instead.
+#[test]
+fn mixed_bus_wrap_preserves_descendant_sheet_name_and_wired_nets() {
+    let mut source = bus_context("${SHEETNAME}");
+    let root = source.project().unwrap().sheet_target();
+    for (i, (name, style)) in [("G[0..1]", "bus"), ("G0", "global"), ("G1", "local")].into_iter().enumerate() {
+        apply(&mut source, net_labels::ADD, json!({"name":name,"style":style,"x_nm":i as i64*24*GRID_NM,"y_nm":-16*GRID_NM}));
+    }
+    apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"G1 copy 1","x_nm":0,"y_nm":0}));
+    let child = source.project().unwrap().sheets().find(|s| s.name == "G1 copy 1").unwrap().target;
+    let markers = [("G1 copy 1", "local"), ("${SHEETNAME}", "global"), ("G1 copy 1 copy 1", "local")];
+    for (i, (name, style)) in markers.into_iter().enumerate() {
+        let x = i as i64 * 24 * GRID_NM;
+        apply(&mut source, crate::PLACE_SYMBOL, json!({"sheet":child.id(),"definition":"resistor","x_nm":x,"y_nm":0}));
+        apply(&mut source, net_labels::ADD, json!({"sheet":child.id(),"name":name,"style":style,"x_nm":x,"y_nm":-8*GRID_NM}));
+        let view = source.project().unwrap().for_sheet(child).unwrap();
+        connect(&mut source, child, WireEndpoint::Terminal(view.symbols()[i].terminals()[1]), WireEndpoint::NetLabel(view.net_labels()[i].id));
+    }
+    let check = |project: &Project| {
+        let sheet = project.sheets().find(|s| s.name == "G1 copy 1").unwrap();
+        let view = project.for_sheet(sheet.target).unwrap();
+        assert_eq!(view.wires().len(), 3);
+        let graph = project.electrical_connectivity();
+        let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+        assert_eq!(net(0), net(1));
+        assert_ne!(net(1), net(2));
+    };
+    check(source.project().unwrap());
+    let view = source.project().unwrap().for_sheet(root).unwrap();
+    let mut capture = json!({
+        "name":"Named child", "sheet":root.id(), "expected_revision":source.revision(),
+        "objects":[format!("sheet-symbol-{}", view.sheet_symbols()[0].id)],
+        "items":{"symbols":[],"wires":[],"net_labels":view.net_labels().iter().map(|l| l.object_id()).collect::<Vec<_>>()}
+    });
+    let block = source.execute(CAPTURE, &capture).unwrap();
+    // A genuinely shifting descendant anchor must still refuse atomically.
+    apply(&mut source, net_labels::ADD, json!({"sheet":child.id(),"name":"P${##}","style":"global","x_nm":80*GRID_NM,"y_nm":0}));
+    capture["expected_revision"] = json!(source.revision());
+    let shifting = source.execute(CAPTURE, &capture).unwrap();
+    for count in [0, net_labels::MAX_LABELS - 1] {
+        let mut target = bus_context("${SHEETNAME}");
+        for i in 0..count {
+            apply(&mut target, net_labels::ADD, json!({"name":format!("NET{i}"),"style":"local","x_nm":i as i64*GRID_NM,"y_nm":0}));
+        }
+        let before = target.snapshot().unwrap();
+        let revision = target.revision();
+        let history = (target.undo.len(), target.redo.len());
+        let unchanged = |target: &Session| {
+            assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            assert_eq!(target.revision(), revision);
+            assert_eq!((target.undo.len(), target.redo.len()), history);
+        };
+        let mut params = json!({"text":shifting["block"],"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision});
+        for dry_run in [true, false] {
+            params["dry_run"] = json!(dry_run);
+            assert!(matches!(target.execute(INSERT, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("copied electrical name")));
+            unchanged(&target);
+        }
+        params["text"] = block["block"].clone();
+        params["dry_run"] = json!(true);
+        let reply = target.execute(INSERT, &params).unwrap();
+        unchanged(&target);
+        let preview = &reply["block_preview"];
+        assert_eq!(preview["sheets"], json!(["G1 copy 2", "G1 copy 1"]));
+        params["dry_run"] = json!(false);
+        target.execute(INSERT, &params).unwrap();
+        let after = target.snapshot().unwrap();
+        assert_eq!(after.net_labels(), before.net_labels());
+        let mut labels = Vec::new();
+        for sheet in &after.sheets[1..] {
+            labels.extend(sheet.net_labels.iter().map(|l| json!({"sheet":sheet.sheet_name,"name":l.name,"style":l.style})));
+        }
+        assert_eq!(preview["labels"], json!(labels));
+        check(&after);
+        target.apply("edit.undo", &Value::Null).unwrap();
+        crate::assert_same_content(&before, &target.snapshot().unwrap());
+    }
+}
+
 /// Rewriting a global would change its authored interface. Reject a shifting anchor
 /// in preview and commit without publishing the disposable child or consuming history.
 #[test]

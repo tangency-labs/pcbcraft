@@ -2,7 +2,7 @@
 //! carries the native schematic documents and pinned definitions needed offline. Insertion creates
 //! independent editable schematic objects with fresh identities and isolated local nets while
 //! retaining exposed hierarchical interfaces.
-use super::{Fragment, IntentScope, PasteOptions, allocate, hierarchy_objects, invalid, validate_candidate};
+use super::{Fragment, IntentScope, PasteOptions, allocate, hierarchy::unique_sheet_name, hierarchy_objects, invalid, validate_candidate};
 use crate::{CommandError, Project, Session, SheetTarget, hierarchy::SheetSymbol, schematic::Point, selection::Selection, sheets::SchematicSheet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -518,10 +518,19 @@ fn preserve_wrapped_names(next: &mut Project, destination: &Project) -> Result<(
     Ok(())
 }
 
-/// Place the selection on a new child. The empty container introduces no parts, so
-/// this gives the same fresh references as flat placement without using parent slots.
+/// Give explicit descendants their flat sheet names even when the parent lacks room
+/// for a flat trial. The empty container adds no parts, preserving reference order.
 fn place_wrapped(mut fragment: Fragment, destination: &Project, at: Point, first_id: u64) -> Result<Project, CommandError> {
+    // Replay just the flat name allocation in storage order, skipping the envelope
+    // root. The remapper visits the wrapper first, so give it a name outside that
+    // set: it cannot then displace a descendant's `${SHEETNAME}` anchor.
+    let mut names: BTreeSet<_> = destination.sheets.iter().map(|sheet| sheet.sheet_name.to_lowercase()).collect();
+    let root_id = fragment.project.sheet_target().id();
+    for sheet in fragment.project.sheets.iter().filter(|sheet| sheet.sheet_id != root_id) {
+        unique_sheet_name(&sheet.sheet_name, &mut names)?;
+    }
     let root = Arc::make_mut(&mut fragment.project).sheet_mut();
+    root.sheet_name = unique_sheet_name(&root.sheet_name, &mut names)?;
     if root.page.is_none() {
         root.page = destination.page();
     }
