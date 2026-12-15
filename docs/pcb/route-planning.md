@@ -626,7 +626,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
    Clicked before the join, the centerline runs from the start pads' midpoint instead.
    **Enter** or **End** finishes at the fixed vertices without end pads; a double-click on a free
-   point fixes that point first and finishes there.
+   point past the join's stub fixes that point first and finishes there. A double-click on the
+   join or its stub, with nothing routed after it yet, finishes nothing.
    **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
 
 The preview draws both tracks, their clearance halo, the centerline and markers on the pads.
