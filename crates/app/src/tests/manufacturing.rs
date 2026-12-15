@@ -360,3 +360,198 @@ fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
     let shown = h.get_by_label_contains(reason).rect();
     assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
 }
+
+/// Output Setup publishes a saved, unmodified recipe as an atomic fabrication package folder on
+/// Linux: Create succeeds on a fresh destination, a second publish to the same destination shows
+/// the error and offers Replace, Replace atomically updates the package, and warning/error
+/// outcomes surface in the same status bar as ZIP exports.
+#[cfg(target_os = "linux")]
+#[test]
+fn output_setup_publishes_and_replaces_fabrication_package_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let outline = h
+        .state()
+        .session
+        .project()
+        .and_then(|p| p.board_view(p.board_target()?))
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.name == "Board Outline")
+        .unwrap()
+        .id;
+    let at = |x_nm, y_nm| json!({"x_nm": x_nm, "y_nm": y_nm});
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({
+                "layer": outline,
+                "points": [at(-4_000_000, -3_000_000), at(4_000_000, -3_000_000), at(4_000_000, 3_000_000), at(-4_000_000, 3_000_000)],
+                "closed": true,
+                "expected_revision": revision,
+            }),
+        )
+        .unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at": at(2_500_000, 1_000_000), "via_diameter_nm": 700_000, "via_drill_nm": 356_000, "expected_revision": revision}),
+        )
+        .unwrap();
+    h.run();
+
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    assert!(h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "unsaved draft cannot publish as folder");
+    h.get_by_label("Publish as folder…").hover();
+    h.run();
+    h.run();
+    assert!(h.query_by_label("Save the recipe first.").is_some(), "unsaved draft explains why folder publish is disabled");
+
+    click(&mut h, "Save recipe");
+    assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "saved unmodified recipe enables folder publish");
+
+    // Modifying a field disables folder publish until saved again.
+    click(&mut h, "Excellon drill files");
+    assert!(h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "modified recipe disables folder publish");
+    h.get_by_label("Publish as folder…").hover();
+    h.run();
+    h.run();
+    assert!(h.query_by_label("Save the recipe first.").is_some());
+    click(&mut h, "Excellon drill files");
+    assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled(), "reverting the edit re-enables folder publish");
+
+    let first_revision = h.state().session.revision();
+    let stem = h.state().session.project().unwrap().output_recipes()[0].content.file_stem.clone();
+    let parent = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let destination = parent.path().join(&stem);
+
+    let wait_idle = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..200 {
+            h.run();
+            if !h.state().fabrication_exports.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!h.state().fabrication_exports.busy(), "export worker did not finish in time");
+    };
+
+    // First publish uses PackageMode::Create into <chosen>/<file_stem>.
+    h.state_mut().fabrication_exports.next_package_parent = Some(Some(parent.path().to_path_buf()));
+    click(&mut h, "Publish as folder…");
+    assert!(matches!(h.state().dialog, Dialog::None), "starting folder publish closes Output Setup");
+    wait_idle(&mut h);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().file_notice.as_deref(), Some("Saved fabrication package folder"));
+    let first_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(first_manifest["revision"], json!(first_revision));
+
+    // Edit the board so the second publish has a new revision.
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at": at(-2_000_000, -1_000_000), "via_diameter_nm": 700_000, "via_drill_nm": 356_000, "expected_revision": revision}),
+        )
+        .unwrap();
+    let second_revision = h.state().session.revision();
+    assert_ne!(second_revision, first_revision);
+    h.run();
+
+    // Second publish to the same destination refuses Create, shows the error, and offers Replace.
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled());
+    h.state_mut().fabrication_exports.next_package_parent = Some(Some(parent.path().to_path_buf()));
+    click(&mut h, "Publish as folder…");
+    wait_idle(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)), "existing package opens the Replace prompt");
+    assert!(
+        h.state().message.as_deref().is_some_and(|error| error.contains("Atomic directory rename (Create) failed")),
+        "unexpected error: {:?}",
+        h.state().message
+    );
+    assert!(
+        h.query_all_by_label_contains("Atomic directory rename (Create) failed").any(|node| !node.accesskit_node().is_disabled()),
+        "Replace dialog shows the Create error"
+    );
+    let still_first: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(still_first["revision"], json!(first_revision), "Create refusal leaves the prior package intact");
+
+    // Clicking Replace runs PackageMode::Replace and atomically swaps in the second revision.
+    click(&mut h, "Replace");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    wait_idle(&mut h);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().file_notice.as_deref(), Some("Saved fabrication package folder"));
+    let replaced_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(replaced_manifest["revision"], json!(second_revision));
+
+    // PublishedWithWarning keeps the saved notice plus the warning; Err shows the error.
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Publish as folder…");
+    assert!(h.state().fabrication_exports.busy());
+    let warning = "Fabrication package published, but syncing the destination directory failed: io".to_owned();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::SavedWithWarning(warning.clone()))).unwrap();
+    h.run();
+    assert_eq!(h.state().message, None);
+    let notice = h.state().file_notice.as_deref().expect("warning notice");
+    assert!(notice.contains("Saved fabrication package folder") && notice.contains(&warning), "{notice}");
+
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Publish as folder…");
+    h.state_mut().fabrication_exports.complete_captured(Err("Fabrication package not published: permission denied".into())).unwrap();
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some("Fabrication package not published: permission denied"));
+}
+
+/// On non-Linux native targets, Output Setup keeps "Publish as folder…" visible but disabled
+/// with the platform stub's exact refusal reason as its tooltip, while Generate ZIP stays usable.
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
+#[test]
+fn output_setup_disables_folder_publish_with_platform_reason_on_other_targets() {
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Save recipe");
+    assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Publish as folder…").accesskit_node().is_disabled());
+    h.get_by_label("Publish as folder…").hover();
+    h.run();
+    h.run();
+    assert!(
+        h.query_by_label(crate::board_outputs::package::UNSUPPORTED_PLATFORM_REASON).is_some(),
+        "disabled action shows the platform stub reason as its tooltip"
+    );
+}

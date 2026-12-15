@@ -396,6 +396,8 @@ enum Dialog {
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
+    #[cfg(not(target_arch = "wasm32"))]
+    ReplacePackage(Box<output_setup::ReplacePackage>),
     BoardProperties(Box<board_properties::Edit>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
@@ -3349,6 +3351,8 @@ impl PcbApp {
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::ReplacePackage(replace) => self.replace_package_dialog(ctx, replace),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
@@ -3853,6 +3857,17 @@ impl PcbApp {
         self.sync_library_bindings();
         match self.fabrication_exports.poll() {
             Some((kind, Ok(board_outputs::Outcome::Saved(_)))) => self.file_notice = Some(format!("Saved {}", kind.label())),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some((kind, Ok(board_outputs::Outcome::SavedWithWarning(warning)))) => {
+                self.file_notice = Some(format!("Saved {}. {warning}", kind.label()));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Some((_, Ok(board_outputs::Outcome::PackageExists { view, opening, destination, run, error }))) => {
+                self.message = Some(error.clone());
+                if matches!(self.dialog, Dialog::None) {
+                    self.dialog = Dialog::ReplacePackage(Box::new(output_setup::ReplacePackage::new(view, opening, destination, *run, error)));
+                }
+            }
             #[cfg(any(test, target_arch = "wasm32"))]
             Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
                 self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
