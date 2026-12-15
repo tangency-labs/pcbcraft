@@ -23957,6 +23957,13 @@
           "dry_run": {
             "type": "boolean"
           },
+          "end_converge": {
+            "enum": [
+              "pads",
+              "pair"
+            ],
+            "type": "string"
+          },
           "end_negative": {
             "additionalProperties": false,
             "properties": {
@@ -24014,6 +24021,13 @@
               "const": "00000000-0000-0000-0000-000000000000"
             },
             "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+            "type": "string"
+          },
+          "start_converge": {
+            "enum": [
+              "pads",
+              "pair"
+            ],
             "type": "string"
           },
           "start_negative": {

@@ -156,7 +156,7 @@
   constant gap, with fan-in from the start pads and optional fan-out to end pads, in one undo
   step. Pads off the pair's nets, a gap below the nets' clearance, too-tight bends and copper
   within clearance are refused. **Route › Pair** (6) drives it from the canvas: start on a pair
-  pad, click centerline vertices and finish on the far pads, with a live dry-run preview, on the
+  pad, click where the pair joins (/ chooses where the tracks converge), click centerline vertices and finish on the far pads, with a live dry-run preview, on the
   active layer only. No vias or automatic path search yet. See
   [Differential pairs](../pcb/route-planning.md#differential-pairs) and
   [Interactive pair routing](../pcb/route-planning.md#interactive-pair-routing).

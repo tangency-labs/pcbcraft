@@ -10,10 +10,16 @@
 //! pads at exactly the same distance are ambiguous and refused with a status message; starting
 //! from the other member's pad resolves it. End pads are found the same way.
 //!
-//! **Centerline.** It starts midway between the two start pad centres and follows the pointer
-//! with the single-track route's posture: one straight leg and one 45° leg, swapped with `/`.
-//! Clicking fixes the vertices up to the pointer; clicking a pad of the pair finishes on that
-//! pad and its partner, at their midpoint. Enter, End or a double-click finishes at the fixed
+//! **Where the pair joins.** The first click after the start pads fixes where the tracks start
+//! running together. Until then the pair starts at the pointer, and each track fans out from its
+//! pad to it; `/` switches whether the tracks turn towards each other next to the pads or next
+//! to the pair (the command's `start_converge`). Without a choice the command converges at the
+//! pads unless that comes too close to other copper.
+//!
+//! **Centerline.** From the join it follows the pointer with the single-track route's posture:
+//! one straight leg and one 45° leg, swapped with `/`. Clicking fixes the vertices up to the
+//! pointer; clicking a pad of the pair finishes on that pad and its partner, at their midpoint.
+//! Before the join is fixed, such a click routes from the start pads' midpoint. Enter, End or a double-click finishes at the fixed
 //! vertices without end pads. Only the active copper layer is routed in this slice.
 //!
 //! **Grid.** Free centerline points snap to the view's grid laid from the start midpoint, not
@@ -73,7 +79,7 @@ struct Draft {
     layer: String,
     pair: BoardPair,
     start: Ends,
-    /// Fixed centerline vertices; the first is the midpoint of the start pads.
+    /// The midpoint of the start pads, then where the pair joins and the fixed centerline vertices.
     points: Vec<Point>,
     /// The larger class clearance of the two start pads, for the clearance halo.
     clearance_nm: i64,
@@ -123,8 +129,12 @@ pub(crate) struct PairTool {
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
-    /// Leave each vertex on a 45° diagonal first, then run straight. Toggled with `/`.
+    /// Leave each vertex on a 45° diagonal first, then run straight. Toggled with `/` once the
+    /// join is fixed.
     diagonal_first: bool,
+    /// Where the tracks from the start pads converge, as `start_converge` names it; `None` leaves it
+    /// to the command. Switched with `/` until the join is fixed.
+    converge: Option<&'static str>,
     /// Track width and edge-to-edge gap for the next request, from the pair's net-class rules
     /// at pickup unless chosen in the ribbon.
     width_nm: i64,
@@ -158,6 +168,14 @@ impl PairTool {
         self.target = None;
         self.requested = None;
         self.shown = None;
+        self.converge = None;
+    }
+
+    /// Switch where the tracks from the start pads converge: to the other place than the latest
+    /// preview shows, or next to the pair when there is none.
+    fn switch_converge(&mut self) {
+        let at_pads = self.shown.as_ref().is_some_and(|shown| converges_at_pads(&shown.positive));
+        self.converge = Some(if at_pads { "pair" } else { "pads" });
     }
 
     /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
@@ -273,6 +291,11 @@ impl PairTool {
         self.requested.as_ref()
     }
 
+    /// Whether the route in progress has fixed where the pair joins.
+    pub(crate) fn joined(&self) -> bool {
+        self.draft.as_ref().is_some_and(|draft| draft.points.len() > 1)
+    }
+
     /// Fixed centerline vertices of the draft.
     #[cfg(test)]
     pub(crate) fn fixed_centerline(&self) -> Option<&[Point]> {
@@ -323,6 +346,38 @@ fn settled(from: Point, to: Point, tolerance_nm: i64) -> Point {
 fn centerline_to(points: &[Point], to: Point, diagonal_first: bool, (width_nm, gap_nm): (i64, i64)) -> Vec<Point> {
     let to = points.last().map_or(to, |&last| settled(last, to, (width_nm + gap_nm) / 2));
     extended(points, to, diagonal_first)
+}
+
+/// Whether a previewed track turns towards its partner right at its start pad: its first leg is diagonal.
+fn converges_at_pads(track: &[Point]) -> bool {
+    track.len() > 2 && track[1].x_nm != track[0].x_nm && track[1].y_nm != track[0].y_nm
+}
+
+/// Where the pair joins, at `join`, while that is still chosen: a coupled stub one pitch long that
+/// runs on away from `middle`, the start pads' midpoint, in the nearest of the eight directions.
+/// `None` when the join is the midpoint itself.
+fn join_stub(middle: Point, join: Point, pitch_nm: i64) -> Option<Vec<Point>> {
+    let (dx, dy) = ((join.x_nm - middle.x_nm) as f64, (join.y_nm - middle.y_nm) as f64);
+    if dx == 0. && dy == 0. {
+        return None;
+    }
+    let octant = (dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round();
+    let (sx, sy) = ((octant * std::f64::consts::FRAC_PI_4).cos().round() as i64, (octant * std::f64::consts::FRAC_PI_4).sin().round() as i64);
+    // A diagonal step of `pitch_nm / √2` on each axis keeps the stub at 45°.
+    let step = if sx != 0 && sy != 0 { (pitch_nm as f64 / std::f64::consts::SQRT_2).ceil() as i64 } else { pitch_nm };
+    Some(vec![join, Point { x_nm: join.x_nm + sx * step, y_nm: join.y_nm + sy * step }])
+}
+
+/// The centerline that the command gets for the draft extended to `target`. Before the join is
+/// fixed it is [`join_stub`] at a free target, and the whole route from the start pads' midpoint
+/// to end pads. After it, the fixed vertices from the join on, extended as [`centerline_to`] does.
+fn centerline(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_nm): (i64, i64)) -> Vec<Point> {
+    let middle = draft.start.midpoint();
+    match (draft.points.len(), target) {
+        (1, Target::Free(join)) => join_stub(middle, *join, width_nm + gap_nm).unwrap_or_default(),
+        (1, Target::Pads(_)) => centerline_to(&draft.points, target.point(), diagonal_first, (width_nm, gap_nm)),
+        _ => centerline_to(&draft.points, target.point(), diagonal_first, (width_nm, gap_nm)).split_off(1),
+    }
 }
 
 /// The squared distance between two board points, exact for any board coordinates.
@@ -418,11 +473,19 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
     }
 }
 
-/// The `pcb.route_pair` parameters for the fixed centerline extended to `target` in the chosen
-/// posture (see [`centerline_to`]), with end pads when the target is a pad pair. `None` while
+/// The `pcb.route_pair` parameters for the draft's [`centerline`] to `target`, with end pads when
+/// the target is a pad pair and `converge` as `start_converge` when one was chosen. `None` while
 /// the centerline has a single point.
-fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_nm): (i64, i64), board: Uuid, dry_run: bool) -> Option<Value> {
-    let centerline = centerline_to(&draft.points, target.point(), diagonal_first, (width_nm, gap_nm));
+fn params(
+    draft: &Draft,
+    target: &Target,
+    (diagonal_first, converge): (bool, Option<&str>),
+    sizes: (i64, i64),
+    board: Uuid,
+    dry_run: bool,
+) -> Option<Value> {
+    let (width_nm, gap_nm) = sizes;
+    let centerline = centerline(draft, target, diagonal_first, sizes);
     if centerline.len() < 2 {
         return None;
     }
@@ -436,6 +499,9 @@ fn params(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_n
         params["end_positive"] = end.positive.address();
         params["end_negative"] = end.negative.address();
     }
+    if let Some(converge) = converge {
+        params["start_converge"] = json!(converge);
+    }
     if dry_run {
         params["dry_run"] = json!(true);
     }
@@ -448,8 +514,8 @@ fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command,
     let pair = &state.pair;
     let draft = pair.draft.as_ref().ok_or("No pair route to finish.")?;
     let target = target.unwrap_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())));
-    let params = params(draft, &target, pair.diagonal_first, (pair.width_nm, pair.gap_nm), board, false)
-        .ok_or("Fix at least one centerline vertex before finishing the pair.")?;
+    let params = params(draft, &target, (pair.diagonal_first, pair.converge), (pair.width_nm, pair.gap_nm), board, false)
+        .ok_or("Click where the pair starts running together, then where it runs, before finishing it.")?;
     Ok(Command::new(draft.source, ROUTE_PAIR, params))
 }
 
@@ -464,7 +530,7 @@ enum PairAction {
 
 /// Present the pair tool's commands in the shared canvas menu. Escape cancels the same step as
 /// the canvas shortcut.
-fn pair_menu(ui: &mut Ui, routing: bool) -> Option<PairAction> {
+fn pair_menu(ui: &mut Ui, routing: bool, joined: bool) -> Option<PairAction> {
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.close();
         return Some(PairAction::Cancel);
@@ -475,7 +541,8 @@ fn pair_menu(ui: &mut Ui, routing: bool) -> Option<PairAction> {
     if MenuItem::new("Remove last vertex").icon(MenuIcon::Undo).shortcut("Backspace").enabled(routing).show(ui) {
         return Some(PairAction::Back);
     }
-    if MenuItem::new("Flip pair posture").tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
+    let flip = if joined || !routing { "Flip pair posture" } else { "Switch where the tracks converge" };
+    if MenuItem::new(flip).tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
         return Some(PairAction::Posture);
     }
     menu::separator(ui);
@@ -485,7 +552,8 @@ fn pair_menu(ui: &mut Ui, routing: bool) -> Option<PairAction> {
 /// Pair-tool input on the active copper layer. The first click on a pad of a saved pair starts
 /// a route; later clicks fix centerline vertices, and a click on a pad of the pair finishes on
 /// it. Enter or End (`finish`), a double-click or the menu's Finish submits the fixed vertices,
-/// Backspace removes the last one and `/` flips the posture. A changed revision, view or layer,
+/// Backspace removes the last one and `/` flips the posture, or switches where the tracks
+/// converge until the join is fixed. A changed revision, view or layer,
 /// or disabled input, drops the draft without editing; a pending commit owns input until it is
 /// published or refused. Refusals come back in `error` for the status bar.
 #[allow(clippy::too_many_arguments)]
@@ -531,8 +599,9 @@ pub(super) fn interact(
     let Some(source) = source.filter(|_| enabled) else { return out };
     let menu_open = response.context_menu_opened();
     let routing = state.pair.draft.is_some();
-    let action =
-        menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| pair_menu(ui, routing)).and_then(|menu| menu.inner);
+    let joined = state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1);
+    let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| pair_menu(ui, routing, joined))
+        .and_then(|menu| menu.inner);
     if action == Some(PairAction::Cancel) {
         state.escape();
         return out;
@@ -541,7 +610,11 @@ pub(super) fn interact(
         return out;
     }
     if keys.posture || action == Some(PairAction::Posture) {
-        state.pair.diagonal_first = !state.pair.diagonal_first;
+        if routing && !joined {
+            state.pair.switch_converge();
+        } else {
+            state.pair.diagonal_first = !state.pair.diagonal_first;
+        }
     }
     if (keys.backspace || action == Some(PairAction::Back))
         && let Some(draft) = &mut state.pair.draft
@@ -609,10 +682,17 @@ pub(super) fn interact(
             let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
             let (diagonal_first, sizes) = (state.pair.diagonal_first, (state.pair.width_nm, state.pair.gap_nm));
             if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
-                draft.points = centerline_to(&draft.points, at, diagonal_first, sizes);
+                // The first click fixes where the pair joins; later ones extend it from there.
+                if draft.points.len() == 1 {
+                    if at != draft.start.midpoint() {
+                        draft.points.push(at);
+                    }
+                } else {
+                    draft.points = centerline_to(&draft.points, at, diagonal_first, sizes);
+                }
             }
-            // A double-click right after the start, with nothing fixed yet, finishes nothing.
-            if response.double_clicked() && state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1) {
+            // A double-click right after the start or the join, with nothing to route yet, finishes nothing.
+            if response.double_clicked() && state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 2) {
                 match commit(state, view.target.board, None) {
                     Ok(command) => out.command = Some(command),
                     Err(error) => out.error = Some(error),
@@ -638,8 +718,10 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         state.pair.target = Some(target_at(pointer, camera, rect, view, draft, snap_to_grid).0);
     }
     let pair = &state.pair;
-    let Some(params) =
-        pair.target.as_ref().and_then(|target| params(draft, target, pair.diagonal_first, (pair.width_nm, pair.gap_nm), view.target.board, true))
+    let Some(params) = pair
+        .target
+        .as_ref()
+        .and_then(|target| params(draft, target, (pair.diagonal_first, pair.converge), (pair.width_nm, pair.gap_nm), view.target.board, true))
     else {
         state.preparation.cancel();
         state.pair.requested = None;
@@ -695,9 +777,13 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             }
         }
         let target = pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())), Clone::clone);
-        let guide = centerline_to(&draft.points, target.point(), pair.diagonal_first, (pair.width_nm, pair.gap_nm));
+        let guide = centerline(draft, &target, pair.diagonal_first, (pair.width_nm, pair.gap_nm));
         for segment in guide.windows(2) {
             pcbcraft_chrome::board::airwire(painter, camera.screen(segment[0], rect), camera.screen(segment[1], rect));
+        }
+        // Where the pair joins, fixed or still following the pointer.
+        if let Some(join) = guide.first().filter(|_| !matches!(target, Target::Pads(_)) || draft.points.len() > 1) {
+            pcbcraft_chrome::board::drawing_target(painter, camera.screen(*join, rect));
         }
         let end = match &target {
             Target::Pads(end) => Some(end),

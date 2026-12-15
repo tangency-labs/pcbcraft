@@ -567,6 +567,11 @@ route, and the command turns it into two coupled tracks and checks them.
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
   way. Without them the tracks end beside the centerline's last point, half a pitch to each
   side; the last entry of each member's `points` is where to continue.
+- **Where the tracks converge.** A fan either turns towards its partner next to the pad and
+  then runs out with it (`pads`), or leaves the pad straight and turns in next to the coupled
+  run (`pair`). `start_converge` and `end_converge` choose one for each end. Without them the
+  command takes `pads` unless that fan comes within clearance of other copper, so close pads
+  of a small part leave straight and converge farther out.
 
 The command refuses, with the board, revision and history unchanged:
 
@@ -607,14 +612,18 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    two partner pads are exactly as near, the start is refused as ambiguous; start from the other
    member's pad instead. A pad on no saved pair, or on a pair awaiting review, is refused with a
    status-bar message.
-2. The centerline starts midway between the two pad centres and follows the pointer in the
-   single-track posture: a straight leg and a 45° leg, swapped with **/**. Click to fix the
-   vertices up to the pointer; **Backspace** removes the last one. Free points snap to the
+2. Until the next click, the pair starts at the pointer and each track fans out from its pad
+   to it. **/** switches whether the tracks converge next to the pads or next to the pair
+   (`start_converge`). Click where the pair should start running together.
+3. From there the centerline follows the pointer in the single-track posture: a straight leg
+   and a 45° leg, swapped with **/**. Click to fix the vertices up to the pointer;
+   **Backspace** removes the last one, the join last of all. Free points snap to the
    view's grid laid from that midpoint, not from the board origin, so a pair leaves pads whose
    midpoint is off the grid in whole grid steps. A leg whose 45° or straight part would be
    shorter than half the pair pitch runs without it; at end pads the fans take up that offset.
-3. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
+4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
+   Clicked before the join, the centerline runs from the start pads' midpoint instead.
    **Enter**, **End** or a double-click finishes at the fixed vertices without end pads.
    **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
 
@@ -623,7 +632,7 @@ When the command refuses the current centerline, its reason is shown in the stat
 last accepted preview stays dimmed; the pointer is never blocked. A result for an older
 pointer position or revision is not drawn as current, and an edit from another client drops the
 draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Flip pair posture**
-and **Cancel**.
+(**Switch where the tracks converge** before the join) and **Cancel**.
 
 **Pair width** and **Pair gap** appear in the ribbon while the tool is armed. At each start they
 take the wider class track width and the larger class clearance of the two start pads, otherwise
