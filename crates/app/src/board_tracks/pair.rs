@@ -755,6 +755,13 @@ pub(super) fn interact(
                 out.error = Some(reason.to_owned());
                 return out;
             }
+            // A convergence chosen with `/` fixes the join only once its own dry run has passed, so
+            // a refusal still arriving can switch it back.
+            let unchecked = request.is_none() || request != state.pair.requested || !state.preparation.ready();
+            if !on_start && draft.points.len() == 1 && state.pair.converge.is_some() && unchecked {
+                out.error = Some("Wait for the preview of the chosen convergence, then click.".into());
+                return out;
+            }
             if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
                 // The first click fixes where the pair joins; later ones extend it from there.
                 // The join is fixed with one pitch of coupled run that leads away from the pads, so
