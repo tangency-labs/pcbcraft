@@ -212,6 +212,7 @@ fn describe(capacitor: &Capacitor, rows: &[Value], unit: Unit) -> (String, Strin
             }
         }
         (Some("no_shared_net"), _) => ("not on the same net".into(), true),
+        (Some("unmeasured"), _) => ("cannot be measured".into(), true),
         (Some("part_missing"), _) => ("part deleted".into(), true),
         _ => ("not placed".into(), false),
     };
