@@ -586,10 +586,10 @@ fn net_class_ratsnest_color_visibility_ui_commands_and_persistence() {
         let conn = app.views.active.board.copper_connectivity(board, input, true).unwrap();
         let line = board.ratsnest().unwrap().lines.into_iter().find(|line| conn.airwire_net(line) == Some(net)).unwrap();
         let pad_id = format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap());
-        board.net_class_target_for_copper(&pad_id).unwrap().unwrap()
+        (board.net_class_target_for_copper(&pad_id).unwrap().unwrap(), [line.from.position, line.to.position])
     };
-    let na_target = net_target(&mut h, na);
-    let nb_target = net_target(&mut h, nb);
+    let (na_target, na_points) = net_target(&mut h, na);
+    let (nb_target, nb_points) = net_target(&mut h, nb);
     run_edit(&mut h, pcbcraft_engine::nets::SET_CLASSES, json!({"target":na_target,"classes":[signal_class]}));
     run_edit(&mut h, pcbcraft_engine::nets::SET_CLASSES, json!({"target":nb_target,"classes":[gnd_class]}));
     h.run();
@@ -626,13 +626,18 @@ fn net_class_ratsnest_color_visibility_ui_commands_and_persistence() {
         h.run();
     }
     let red = egui::Color32::from_rgb(0xFF, 0x00, 0x00);
-    assert_eq!(airwires_with_color(&h, Some(red)).len(), 1, "Signal airwire painted in custom red");
-    assert_eq!(airwires(&h).len(), 1, "GND airwire still uses default colour");
+    // Compare endpoints, not just stroke counts: swapping NA and NB would keep both counts.
+    let projected = |h: &Harness<'_, PcbApp>, points: [Point; 2]| {
+        let rect = h.get_by_label("PCB canvas").rect();
+        points.map(|point| h.state().views.active.camera.screen(point, rect))
+    };
+    assert_eq!(airwires_with_color(&h, Some(red)), [projected(&h, na_points)], "only NA is painted in Signal red");
+    assert_eq!(airwires(&h), [projected(&h, nb_points)], "only NB uses the default colour");
 
     // Hide GND class via the Net Inspector eye toggle.
     h.get_by_label("Show ratsnest for class GND").click();
     h.run();
-    assert_eq!(airwires_with_color(&h, Some(red)).len(), 1, "Signal red airwire stays drawn");
+    assert_eq!(airwires_with_color(&h, Some(red)), [projected(&h, na_points)], "NA stays red when NB is hidden");
     assert_eq!(airwires(&h).len(), 0, "GND class airwire is hidden");
     assert!(h.query_by_label("Show all ratsnest").is_some());
 
@@ -657,7 +662,7 @@ fn net_class_ratsnest_color_visibility_ui_commands_and_persistence() {
     let mut reopened =
         Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(30).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), fresh);
     reopened.run();
-    assert_eq!(airwires_with_color(&reopened, Some(red)).len(), 1, "custom class colour survives reopen");
+    assert_eq!(airwires_with_color(&reopened, Some(red)), [projected(&reopened, na_points)], "NA stays red on reopen");
     assert_eq!(airwires(&reopened).len(), 0, "hidden class survives reopen");
     assert_eq!(encode_documents(reopened.state().session.snapshot().unwrap()).unwrap(), before.2);
     assert!(!reopened.state().files.dirty(&reopened.state().session));
@@ -674,8 +679,8 @@ fn net_class_ratsnest_color_visibility_ui_commands_and_persistence() {
     );
     reopened.state_mut().run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":reopened_view,"action":"all"})).unwrap();
     reopened.run();
-    assert_eq!(airwires_with_color(&reopened, Some(red)).len(), 1, "All keeps custom class colour");
-    assert_eq!(airwires(&reopened).len(), 1, "GND airwire returns after All");
+    assert_eq!(airwires_with_color(&reopened, Some(red)), [projected(&reopened, na_points)], "All keeps NA red");
+    assert_eq!(airwires(&reopened), [projected(&reopened, nb_points)], "All restores NB in the default colour");
 
     reopened
         .state_mut()

@@ -1808,7 +1808,7 @@ fn ratsnest_target(
         let address = pad.inspect();
         connectivity.pad_identity(address["footprint"].as_str()?, address["pad"].as_str()?)
     });
-    let check_classes = classes.has_hidden_filter();
+    let mut class_hidden = classes.net_filter(project);
     let (net, membership) = pad
         .or_else(|| {
             crate::board_tracks::copper_choices(pointer, camera, rect, project, layers.0, crate::board_tracks::Kinds::ALL, active)
@@ -1822,7 +1822,7 @@ fn ratsnest_target(
                 .filter(|line| {
                     airwire_drawn(drawn.overlay, airwire_selected(line, drawn.selected), || {
                         let net = connectivity.airwire_net(line);
-                        filter.hides(net) || (check_classes && classes.hides(&net.map(|id| project.net_class_ids(id)).unwrap_or_default()))
+                        filter.hides(net) || class_hidden(net)
                     })
                 })
                 .map(|line| (segment_distance(pointer, camera.screen(line.from.position, rect), camera.screen(line.to.position, rect)), line))

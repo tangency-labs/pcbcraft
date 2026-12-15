@@ -1345,6 +1345,7 @@ mod tests {
         assert_eq!(p.via_layer(), Some(back.as_str()));
         assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_a));
         assert_eq!(p.preview_via_layer(&draft, sizes.0), None, "pending via must not attach to stale endpoint A");
+        assert!(draft.displayed_route(&p, sizes.0).changes.is_empty(), "neither paint pass should see a via at A");
 
         // Once B's plan is current and displayed, the pending via attaches to B.
         for _ in 0..100 {
@@ -1356,6 +1357,9 @@ mod tests {
         assert!(p.current_ready());
         assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_b));
         assert_eq!(p.preview_via_layer(&draft, sizes.0), Some(back.as_str()), "pending via should attach once B is displayed");
+        let route = draft.displayed_route(&p, sizes.0);
+        assert_eq!(route.changes, [(route.path.len() - 1, back.clone())]);
+        assert_eq!(route.path.last(), Some(&goal_b));
 
         // A one-point via request at a fixed vertex leaves stale multi-point `visible` on screen;
         // preview_via_layer must refuse to attach the via to that stale tail's endpoint, while

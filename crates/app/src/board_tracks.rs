@@ -92,7 +92,48 @@ struct Draft {
     via_rules: Option<Arc<Applied>>,
 }
 
+/// The retained on-screen path, including fixed copper and only the via eligible for this tail.
+/// Both the painter and the live ratsnest use this geometry, never the validation path.
+struct DisplayedRoute<'a> {
+    start: &'a str,
+    path: Vec<Point>,
+    changes: Vec<(usize, String)>,
+    widths: Option<Vec<i64>>,
+    width: i64,
+}
+
+impl DisplayedRoute<'_> {
+    /// Resolve each segment's layer after the preceding via changes.
+    fn layers(&self) -> Vec<&str> {
+        segment_layers(self.start, &self.changes, self.path.len())
+    }
+
+    /// Use the route width except where the planner specified a per-segment width.
+    fn width_at(&self, index: usize) -> i64 {
+        self.widths.as_ref().map_or(self.width, |widths| widths[index])
+    }
+}
+
 impl Draft {
+    /// Attach a requested via only to a nonempty route without a via at that vertex already.
+    fn changes_for_path(&self, points: usize, via_layer: Option<&str>) -> Vec<(usize, String)> {
+        let mut changes = self.changes.clone();
+        if let Some(next) = via_layer
+            && points > 1
+            && !changes.iter().any(|(at, _)| *at == points - 1)
+        {
+            changes.push((points - 1, next.to_owned()));
+        }
+        changes
+    }
+
+    /// A pending via belongs to the displayed path only once it reaches the requested target.
+    fn displayed_route(&self, planning: &planning::Planning, width: i64) -> DisplayedRoute<'_> {
+        let (path, widths) = planning.preview(self, width);
+        let changes = self.changes_for_path(path.len(), planning.preview_via_layer(self, width));
+        DisplayedRoute { start: &self.start, path, changes, widths, width }
+    }
+
     /// Extend this path's captured widths with the current width and any certified exception.
     fn widths(&self, points: usize, width: i64, narrowed: Option<NarrowedLeg>) -> Option<Vec<i64>> {
         if self.segment_widths.is_none() && narrowed.is_none() {
@@ -834,28 +875,19 @@ impl State {
     /// the displayed path matches the current reached via request.
     pub(super) fn live_route_preview(&self) -> Option<pcbcraft_engine::board::ratsnest::RoutePreview> {
         let draft = self.draft.as_ref()?;
-        let (path, widths) = self.planning.preview(draft, self.width_nm);
-        let tip = *path.last()?;
-        let mut changes = draft.changes.clone();
-        if let Some(next) = self.planning.preview_via_layer(draft, self.width_nm)
-            && path.len() > 1
-        {
-            let at = path.len() - 1;
-            if !changes.iter().any(|(existing, _)| *existing == at) {
-                changes.push((at, next.to_owned()));
-            }
-        }
-        let layers = segment_layers(&draft.start, &changes, path.len());
-        let segments = path
+        let route = draft.displayed_route(&self.planning, self.width_nm);
+        let tip = *route.path.last()?;
+        let layers = route.layers();
+        let segments = route
+            .path
             .windows(2)
             .enumerate()
             .filter_map(|(i, ends)| {
                 let layer = Uuid::try_parse(layers.get(i)?).ok()?;
-                let width = widths.as_ref().and_then(|w| w.get(i).copied()).unwrap_or(self.width_nm);
-                Some((layer, ends[0], ends[1], width))
+                Some((layer, ends[0], ends[1], route.width_at(i)))
             })
             .collect();
-        let vias = changes.iter().filter_map(|(at, _)| path.get(*at).copied().map(|pos| (pos, self.via_diameter_nm))).collect();
+        let vias = route.changes.iter().filter_map(|(at, _)| route.path.get(*at).copied().map(|pos| (pos, self.via_diameter_nm))).collect();
         let tip_layer = Uuid::try_parse(&draft.layer).ok();
         Some(pcbcraft_engine::board::ratsnest::RoutePreview { segments, vias, tip, tip_layer })
     }
@@ -2675,17 +2707,8 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             }
             return;
         };
-        let mut changes = draft.changes.clone();
-        if let Some(next) = state.planning.via_layer()
-            && path.len() > 1
-        {
-            let at = path.len() - 1;
-            if !changes.iter().any(|(existing, _)| *existing == at) {
-                changes.push((at, next.to_owned()));
-            }
-        }
-        // Queue the exact geometry already resolved for painting; do not project every pad
-        // a second time merely to prepare the same pointer request.
+        // Validation targets the current request even when the painter retains an older tail.
+        let changes = draft.changes_for_path(path.len(), state.planning.via_layer());
         if let Some(plan) = state.planning.current_plan()
             && (2..=MAX_PATH_POINTS).contains(&path.len())
             && Some(draft.layer.as_str()) == active
@@ -2884,26 +2907,27 @@ pub(super) fn paint_draft(
         (pointer, at, contacted)
     });
     if let Some(draft) = &state.draft {
-        let (path, widths) = state.planning.preview(draft, state.width_nm);
-        let mut changes = draft.changes.clone();
-        if let Some(next) = state.planning.via_layer()
-            && path.len() > 1
-        {
-            let at = path.len() - 1;
-            if !changes.iter().any(|(existing, _)| *existing == at) {
-                changes.push((at, next.to_owned()));
-            }
-        }
-        let layers = segment_layers(&draft.start, &changes, path.len());
-        let path: Vec<_> = path.into_iter().map(|point| camera.screen(point, rect)).collect();
-        let width_at = |i: usize| width_px(camera, rect, widths.as_ref().map_or(state.width_nm, |widths| widths[i]));
+        let route = draft.displayed_route(&state.planning, state.width_nm);
+        let layers = route.layers();
+        let path: Vec<_> = route.path.iter().map(|&point| camera.screen(point, rect)).collect();
+        let width_at = |i: usize| width_px(camera, rect, route.width_at(i));
         let clearance = width_px(camera, rect, draft.clearance_nm);
         let via_width = width_px(camera, rect, state.via_diameter_nm);
         let via_drill = width_px(camera, rect, state.via_drill_nm);
         let dim_tail = painter.ctx().input(|input| input.modifiers.shift) || state.next_section_hovered || state.next_section_menu_hovered;
-        paint_draft_groups(painter, &path, &layers, &changes, draft.points.len(), width_at, clearance, via_width, via_drill, dim_tail, |layer| {
-            layer_color(view, appearance, layer)
-        });
+        paint_draft_groups(
+            painter,
+            &path,
+            &layers,
+            &route.changes,
+            draft.points.len(),
+            width_at,
+            clearance,
+            via_width,
+            via_drill,
+            dim_tail,
+            |layer| layer_color(view, appearance, layer),
+        );
     }
     if menu_anchor.is_none()
         && let Some((pointer, at, contacted)) = cursor_target
