@@ -239,7 +239,8 @@ impl PcbApp {
     }
 
     /// Open the form for the selected capacitors. A selected part that they can serve is
-    /// chosen already, else the part they are all tied to. Does nothing without a capacitor or
+    /// chosen already, else the part they are all tied to. A stored part that no longer shares a
+    /// net is still offered with the stored pins it has. Does nothing without a capacitor or
     /// with another dialog open.
     pub(super) fn begin_decoupling(&mut self) {
         if !matches!(self.dialog, Dialog::None) {
@@ -259,10 +260,11 @@ impl PcbApp {
                 if let Some((part, pins)) = &tie
                     && !choices.iter().any(|choice| choice.part == *part)
                 {
-                    let name = project.components().find(|component| component.id() == *part).map(|component| component.reference().to_owned());
-                    if let Some(reference) = name {
+                    // Only the pins the part still has: the form lists the others as unavailable.
+                    if let Some(component) = project.components().find(|component| component.id() == *part) {
                         let pin = |number: &String| decoupling::PinChoice { number: number.clone(), name: None, supply: true, ground: false };
-                        choices.push(Choice { part: part.clone(), reference, pins: pins.iter().map(pin).collect() });
+                        let kept = pins.iter().filter(|number| component.definition.pin_index(number).is_some()).map(pin).collect();
+                        choices.push(Choice { part: part.clone(), reference: component.reference().to_owned(), pins: kept });
                     }
                 }
                 Capacitor { id, reference, choices, tie, limit_nm }
