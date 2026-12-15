@@ -26,7 +26,8 @@ published changes nothing. There is no PCB Layout tool for it yet.
   "side": "right"}}
 ```
 
-- `track` is one straight segment, not locked, on a board without arc tracks.
+- `track` is one straight segment, not locked. Arc tracks elsewhere on the board are checked as
+  other copper.
 - Give exactly one of:
   - `add_length_nm`: the centerline length to add;
   - `target_length_nm` with a net `target`: the routed length to reach, measured as
@@ -260,7 +261,6 @@ per track under `runs`.
 
 ## Not yet
 
-Rounded (arc) corners wait for curved copper in replacements; `pcb.replace_track_path`
-refuses boards with arc tracks. Tuning several segments at once, skew tuning within a pair,
+Rounded (arc) corners in the meander wait for curved copper in replacements. Tuning several segments at once, skew tuning within a pair,
 crosstalk rules between a meander and other signals, and an interactive tool are later
 slices.
