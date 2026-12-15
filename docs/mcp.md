@@ -665,6 +665,12 @@ are refused, naming the cause. The reply reports both paths, coupled and fan-in
 lengths and each net's routed length; see
 [Differential pairs](pcb/route-planning.md#differential-pairs).
 
+`pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`
+apart, in one undo step. `starts` lists a pad, via or track end for each net and
+`ends` optionally the matching far ends. Tracks keep the order of their starts; an
+order that would make two nets cross is refused and names them. See
+[Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).
+
 ## Board regions
 
 `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of
