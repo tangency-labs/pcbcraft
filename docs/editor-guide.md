@@ -1533,8 +1533,8 @@ above 65,536 tracks, the new route stays and the island keeps all its old
 tracks and vias. Previewing loop
 removals without changing the board requires both `remove_loops: true` and
 `dry_run: true`; the preview returns the same `loop_removal` diff (including
-`split_tracks` and `kept_vias`). On a board that stores circular arcs, loop
-removal plans no removals.
+`split_tracks` and `kept_vias`). Circular tracks can be removed whole
+(`removed_arcs`), but only straight segments can be split.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind

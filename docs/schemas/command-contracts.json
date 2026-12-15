@@ -14549,6 +14549,19 @@
         "type": "object"
       }
     },
+    "pcb.inspect_model_states": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.inspect_region": {
       "params": {
         "additionalProperties": false,
