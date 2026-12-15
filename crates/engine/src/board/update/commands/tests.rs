@@ -716,7 +716,7 @@ fn selective_apply_couples_multiland_package_and_net_changes_in_both_directions(
     let resistor = crate::board::definition::basic_components("resistor-0402").unwrap();
     let r1_addr = format!("component-{r1}");
     let r2_addr = format!("component-{r2}");
-    let pad_nets = |project: &Project| {
+    let pad_nets = |project: &crate::Project| {
         let board = project.boards().next().unwrap();
         let fp1 = board.footprints().find(|fp| fp.component == r1_addr).unwrap();
         let fp2 = board.footprints().find(|fp| fp.component == r2_addr).unwrap();

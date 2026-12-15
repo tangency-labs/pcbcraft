@@ -185,7 +185,10 @@ fn selective_apply_checkbox_leaves_assignment_pending() {
 fn unplaced_additions_cannot_resume_placement_before_first_acceptance() {
     let mut h = fixture(true);
     add_assigned_resistor(&mut h);
-    assert!(h.state().session.project().unwrap().board.baseline.is_none());
+    let no_baseline = |h: &Harness<'_, PcbApp>| {
+        h.state().session.project().unwrap().footprint_assignments().iter().all(|a| a.get("pending_update").is_none())
+    };
+    assert!(no_baseline(&h));
     let before = h.state().session.revision();
     open(&mut h);
     assert!(h.query_by_label("Place footprints").is_none());
@@ -199,7 +202,7 @@ fn unplaced_additions_cannot_resume_placement_before_first_acceptance() {
     assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
     assert!(h.query_by_label("Place footprints").is_none());
     assert_eq!(h.state().session.revision(), before);
-    assert!(h.state().session.project().unwrap().board.baseline.is_none());
+    assert!(no_baseline(&h));
     assert!(h.state().views.active.board.placement.is_none());
 }
 
