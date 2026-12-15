@@ -94,6 +94,9 @@ fn added_parts_merge_into_a_new_project() {
     let output = run(dir.path(), &["merge", "base", "ours", "theirs", "merged"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(parts(&path("merged")), parts(&path("merged.pc")));
+    // The folder was written under a hidden name and renamed into place; nothing else is left.
+    let names: Vec<_> = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(!names.iter().any(|name| name.contains(".merge-")), "{names:?}");
     let output = run(dir.path(), &["merge", "base", "ours", "theirs", "ours"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output.stderr).contains("needs an unused output folder"), "{}", text(&output.stderr));
@@ -161,6 +164,8 @@ fn git_merges_packages_with_the_driver() {
     let driver = format!("'{}' merge %O %A %B %A", env!("CARGO_BIN_EXE_pcbcraft-cli").replace('\\', "/"));
     git(&["config", "merge.pcbcraft.driver", &driver]);
     fs::write(dir.path().join(".gitattributes"), "*.pc merge=pcbcraft\n").unwrap();
+    // The writer lock that replacing a package takes stays beside it, as after the editor's Save.
+    fs::write(dir.path().join(".gitignore"), ".*.pcbcraft-lock\n").unwrap();
     save(&base, &package);
     git(&["add", "."]);
     commit(&base, "base");
@@ -191,4 +196,39 @@ fn git_merges_packages_with_the_driver() {
     assert!(message.contains("changed on both sides: value"), "{message}");
     assert_eq!(fs::read(&package).unwrap(), ours);
     assert!(git(&["status", "--porcelain"]).1.starts_with("UU board.pc"));
+}
+
+/// Replacing OURS takes the package's writer lock as the editor's Save does: while another program
+/// holds it, the merge is refused and the package keeps its bytes. Once free, the package is
+/// replaced and keeps its permissions.
+#[test]
+fn a_replaced_package_respects_its_writer_lock_and_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let base = base();
+    save(&base, &path("base.pc"));
+    let ours = save(&with_part(&base, 1, "R10"), &path("ours.pc"));
+    save(&with_part(&base, 2, "R20"), &path("theirs.pc"));
+    let arguments = ["merge", "base.pc", "ours.pc", "theirs.pc", "ours.pc"];
+    let lock = pcbcraft_storage::open_archive_save_lock(&fs::canonicalize(path("ours.pc")).unwrap()).unwrap();
+    lock.try_lock().unwrap();
+    let output = run(dir.path(), &arguments);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("Could not lock project for saving"), "{}", text(&output.stderr));
+    assert_eq!(fs::read(path("ours.pc")).unwrap(), ours);
+    drop(lock);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path("ours.pc"), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let output = run(dir.path(), &arguments);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(parts(&path("ours.pc")).len(), 3);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(path("ours.pc")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 }

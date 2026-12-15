@@ -4,7 +4,6 @@
 use std::{
     ffi::OsString,
     fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -17,7 +16,7 @@ use pcbcraft_engine::{
     },
     project_merge::{self, Refusal, Side},
 };
-use pcbcraft_storage::conversion;
+use pcbcraft_storage::{conversion, in_place};
 
 /// What a merge that could run ended with.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,7 +44,9 @@ pub fn preference(options: &[OsString]) -> Option<Option<Side>> {
 /// how Git calls a merge driver. With conflicts and no `prefer` nothing is written.
 ///
 /// Errors name the input that cannot be read, say why the copies cannot be merged, or report a
-/// failed write, which leaves `output` as it was.
+/// failed write, which leaves `output` as it was: a new folder is written under a hidden name
+/// beside it and renamed into place when complete, and a replaced package is published as the
+/// editor saves it, under its writer lock and with its permissions.
 pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Side>) -> Result<Outcome, String> {
     let replaced = replaced_package(ours, output)?;
     let our_documents = match &replaced {
@@ -61,7 +62,8 @@ pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Sid
         // Nothing to take over: the file stays byte for byte, whichever format it is in.
         Some(_) if merged.documents == our_documents => {}
         Some(package) => package.replace(merged.documents)?,
-        None => conversion::create(decode_documents(&merged.documents)?, output, conversion::encoding_for(output))?,
+        None if conversion::encoding_for(output) == Encoding::Zip => conversion::create(decode_documents(&merged.documents)?, output, Encoding::Zip)?,
+        None => create_folder(decode_documents(&merged.documents)?, output)?,
     }
     let side = if prefer == Some(Side::Theirs) { "theirs" } else { "ours" };
     let mut notes: Vec<_> = merged.settled.iter().map(|conflict| format!("settled for {side}: {conflict}")).collect();
@@ -110,30 +112,47 @@ fn replaced_package(ours: &Path, output: &Path) -> Result<Option<Package>, Strin
 }
 
 impl Package {
-    /// Replace the package with one that holds `documents`, compressed as before. The new file is
-    /// written beside it and renamed over it, so a failure leaves the old one. Refused when the
-    /// file changed since it was read.
+    /// Replace the package with one that holds `documents`, compressed as before, as the editor's
+    /// Save does: under the package's writer lock, the file still read as before is replaced in
+    /// one step by one with its permissions. Refused when another program holds the lock or the
+    /// file changed since it was read; a failure leaves the old file.
     fn replace(self, documents: Documents) -> Result<(), String> {
         let Self { path, bytes } = self;
         let packed = if decode_packed(&bytes)?.deflated { encode_deflated_packed_documents(documents) } else { encode_packed_documents(documents) }?;
-        let mut name = OsString::from(".");
-        name.push(path.file_name().unwrap_or_default());
-        name.push(format!(".merge-{}", std::process::id()));
-        let staged = path.with_file_name(name);
-        let failed = |error: std::io::Error| format!("could not write {}: {error}", path.display());
-        let mut file = fs::File::create_new(&staged).map_err(failed)?;
-        let written = file.write_all(&packed).and_then(|()| file.sync_all()).map_err(failed);
-        drop(file);
-        let published = written.and_then(|()| {
-            if fs::read(&path).map_err(failed)? != bytes {
-                return Err(format!("{} changed while it was merged; run the merge again", path.display()));
+        in_place::replace_archive(&path, &bytes, &packed).map_err(|error| {
+            if fs::read(&path).is_ok_and(|now| now != bytes) {
+                format!("{} changed while it was merged; run the merge again", path.display())
+            } else {
+                format!("could not write {}: {error}", path.display())
             }
-            fs::rename(&staged, &path).map_err(failed)
-        });
-        if published.is_err() {
-            // The first error says what went wrong; a leftover staging file is harmless.
-            let _ = fs::remove_file(&staged);
-        }
-        published
+        })
     }
+}
+
+/// Write `project` as a new project folder at the unused `output`. It is written into a hidden
+/// folder beside `output` and renamed into place only when complete, so a failure leaves no
+/// `output`; the hidden folder is removed in either case. Refused when `output` appeared meanwhile.
+fn create_folder(project: Arc<Project>, output: &Path) -> Result<(), String> {
+    let failed = |error: std::io::Error| format!("could not write {}: {error}", output.display());
+    let name = output.file_name().ok_or_else(|| format!("{} has no folder name", output.display()))?;
+    let mut hidden = OsString::from(".");
+    hidden.push(name);
+    hidden.push(format!(".merge-{}", std::process::id()));
+    let stage = output.with_file_name(hidden);
+    fs::create_dir(&stage).map_err(failed)?;
+    let staged = stage.join(name);
+    let written = conversion::create(project, &staged, Encoding::Json).and_then(|()| {
+        if fs::symlink_metadata(output).is_ok() {
+            return Err(format!("{} already exists; choose an unused output", output.display()));
+        }
+        fs::rename(&staged, output).map_err(failed)?;
+        // Make the rename durable where a folder can be synced; a failure here loses nothing.
+        #[cfg(unix)]
+        let _ = fs::File::open(output.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new(".")))
+            .and_then(|parent| parent.sync_all());
+        Ok(())
+    });
+    // The first error says what went wrong; a leftover hidden folder is harmless.
+    let _ = fs::remove_dir_all(&stage);
+    written
 }
