@@ -311,7 +311,10 @@ its old copper and still lists the reasons above (without returning
 limit after accounting for whole tracks removed on that island, the new route
 stays but none of that island's tracks or vias are removed. The external check
 conservatively includes earlier islands' original copper as well as accepted
-tails. Overly dense contact clusters that exceed the loop-removal
+tails. If a split tail enters a footprint rule area that forbids tracks on
+its layer and net, the entire route is refused, in preview and on apply.
+This check includes the effect of rounding the cut to whole nanometres.
+Overly dense contact clusters that exceed the loop-removal
 contact or expansion bound are refused with `cap_exceeded` without mutating the
 board.
 When `remove_loops` is true without `dry_run`, the response is `revision`,

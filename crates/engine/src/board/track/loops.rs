@@ -119,8 +119,8 @@ impl LoopRemovalReport {
     }
 }
 
-/// Resumable planner future returning either the updated candidate and report or a cap or
-/// identity-allocation error.
+/// Resumable planner future returning the updated candidate and report or a command
+/// error, including a cap, identity-allocation or footprint rule-area refusal.
 type PlannerFuture = Pin<Box<dyn Future<Output = Result<(Arc<Project>, LoopRemovalReport), CommandError>> + Send>>;
 
 /// Own candidate inputs while native or browser work queues advance loop removal in
@@ -170,8 +170,9 @@ impl Planner {
 ///
 /// Keep the island's old copper if its tails would break connectivity, risk an external
 /// contact, exhaust the external pair budget or exceed the track limit. Invalid arc geometry,
-/// graph contact/expansion limits and ID allocation failures instead fail the edit. Yield
-/// cooperatively so dropping the planner cancels the work without changing the session.
+/// graph contact/expansion limits, ID allocation failures and forbidden split tails instead
+/// fail the edit. Yield cooperatively so dropping the planner cancels the work without
+/// changing the session.
 async fn remove_redundant_loops_async(
     candidate: Arc<Project>,
     lands: Arc<Vec<Land>>,
@@ -501,6 +502,12 @@ async fn remove_redundant_loops_async(
         }
     }
 
+    // Rounding a cut can put new copper outside the original capsule. Check the actual
+    // tails with their final connectivity, without counting them as route additions.
+    if !split_origins.is_empty() {
+        check_split_tails_async(&project, &split_origins).await?;
+    }
+
     let removed_tracks_len = removed_tracks.len();
     let removed_arcs_len = removed_arcs.len();
     let removed_vias_len = removed_vias.len();
@@ -518,6 +525,29 @@ async fn remove_redundant_loops_async(
     report.kept_locked = into_vec_async(kept_locked, kept_locked_len).await;
     report.kept_vias = into_vec_async(kept_vias, kept_vias_len).await;
     Ok((Arc::new(project), report))
+}
+
+/// Refuse the private edit if a new tail enters a forbidden area. Share the route's
+/// track predicate and resolve pad-net exceptions once, on the post-cleanup board.
+/// Walk only fresh IDs, yielding between chunks even on boards with many splits.
+async fn check_split_tails_async(project: &Project, origins: &BTreeMap<Uuid, Uuid>) -> Result<(), CommandError> {
+    use crate::board::footprint_rule_area::{AddedCopper, CopperKeepouts, Restriction};
+    let view =
+        project.board_target().and_then(|target| project.board_view(target)).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+    let keepouts = CopperKeepouts::forbidding(view, &[Restriction::Tracks]).map_err(CommandError::Unavailable)?;
+    if !keepouts.has(Restriction::Tracks) {
+        return Ok(());
+    }
+    let copper = AddedCopper::new(view);
+    let tracks = view.tracks();
+    for (step, id) in origins.keys().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let index = tracks.binary_search_by_key(id, |track| track.id).map_err(|_| CommandError::Unavailable("split tail missing".into()))?;
+        copper.refuse_track(&keepouts, &tracks[index])?;
+    }
+    Ok(())
 }
 
 /// One materialized surviving tail of a split track with its precomputed bounding box.

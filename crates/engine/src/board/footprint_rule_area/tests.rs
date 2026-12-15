@@ -110,6 +110,66 @@ fn added_tracks_pass_only_on_the_nets_of_the_named_pads() {
     assert_eq!(decode_documents(&documents).unwrap().board, project.board);
 }
 
+/// Rounding the split moves the tail into a track exclusion by 0.28 nm. Check
+/// preview and apply, including a one-nanometre gap control, layer and net exceptions.
+#[test]
+fn rounded_split_tails_obey_placed_track_areas() {
+    for (shift_y, side, allowed_pad, forbidden) in
+        [(0, 0, None, true), (1, 0, None, false), (0, 1, None, false), (0, 0, Some("1"), true), (0, 0, Some("2"), false)]
+    {
+        let mut s = routed_fixture();
+        let layers = copper_layers(&s);
+        let layer = layers[side];
+        let origin = view(&s).footprints().find(|fp| fp.position.x_nm == 0).unwrap().position;
+        let mut start = pad(&s, 0, "2");
+        if allowed_pad.is_none() {
+            start.y_nm += 5 * MM; // Away from pads, so the route has no net.
+        }
+        let at = |x, y| Point { x_nm: start.x_nm + x, y_nm: start.y_nm + y };
+        // An unrelated old violation at the third placement must not block this edit.
+        route(&mut s, layers[0], &[at(18_200_000, 800_000), at(18_200_000, 1_500_000)]).unwrap();
+        let mut shield = area("shield", &[Restriction::Tracks], allowed_pad.as_slice());
+        shield.boundary = [(2_100_010, 1_010_421), (2_400_010, 1_135_421), (2_400_010, 1_335_421), (2_100_010, 1_210_421)]
+            .map(|(x, y)| at(x - origin.x_nm, y - origin.y_nm + shift_y))
+            .to_vec();
+        set_areas(&mut s, &[shield]);
+        let end = at(12_000_000, 5_000_000);
+        route(&mut s, layer, &[start, end]).expect("original clears the area by 2/13 nm");
+        let old = view(&s).tracks().iter().find(|t| t.start == start || t.end == start).unwrap().id;
+        let points = [at(2_650_001, 914_586), at(3_150_001, -285_414), end];
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        for dry_run in [true, false] {
+            let params =
+                json!({"layer":layer, "points":points, "width_nm":250_000, "remove_loops":true, "dry_run":dry_run, "expected_revision":revision});
+            let result = s.execute(crate::ADD_TRACKS, &params);
+            if forbidden {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("rule area SHIELD") && error.contains("which forbids tracks"), "{error}");
+            } else {
+                let result = result.unwrap();
+                let report = &result["loop_removal"];
+                assert_eq!(report["removed_tracks"], json!([old]));
+                assert_eq!(report["split_tracks"][0]["original"], json!(old));
+                let tails = report["split_tracks"][0]["kept_tracks"].as_array().unwrap();
+                assert_eq!(tails.len(), 1);
+                let added = report["added_tracks"].as_array().unwrap();
+                assert_eq!(added.len(), 2);
+                assert!(!added.contains(&tails[0]));
+                if !dry_run {
+                    let tail = view(&s).tracks().iter().find(|t| json!(t.id) == tails[0]).unwrap();
+                    assert!([tail.start, tail.end].contains(&at(2_582_694, 1_076_123)));
+                    assert_eq!(s.revision(), revision + 1);
+                }
+            }
+            if dry_run || forbidden {
+                assert_eq!(s.revision(), revision);
+                assert_eq!(s.snapshot().unwrap().board, before.board);
+            }
+        }
+    }
+}
+
 /// Compound edits judge the copper by the nets it ends up on: a track drawn from an allowed pad
 /// passes, and one that a drag joins to a second net does not.
 #[test]
