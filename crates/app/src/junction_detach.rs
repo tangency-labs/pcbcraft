@@ -172,11 +172,12 @@ impl PcbApp {
         }
     }
 
-    /// Show the branches and the preview of the chosen one. Up and Down choose, Enter or Detach
-    /// commits one undoable edit, and Esc or Cancel closes without changing anything. After any
-    /// other change the dialog says so and Detach stays disabled.
+    /// Show the chosen branch's preview. Changing branches with Up or Down takes precedence
+    /// over Enter in the same pass. Enter or Detach commits one undoable edit; Esc or Cancel
+    /// closes without editing. A closed source view or stale project disables Detach with a reason.
     pub(super) fn detach_branch_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
-        let current = self.views.view(edit.source.view()).is_some_and(|view| view.accepts(edit.source, &self.session));
+        let source = self.views.view(edit.source.view());
+        let current = source.is_some_and(|view| view.accepts(edit.source, &self.session));
         let rows = edit.rows();
         let last = edit.branches.len().saturating_sub(1);
         let (mut picked, mut enter) = (None, false);
@@ -188,7 +189,9 @@ impl PcbApp {
             "Detach",
             current && edit.preview.is_some(),
             |ui| {
-                if !current {
+                if source.is_none() {
+                    ui.label(shell::error("The source view closed. Cancel and reopen Detach Branch from a schematic view."));
+                } else if !current {
                     ui.label(shell::error("The project changed. Reopen to inspect current branches."));
                 }
                 ui.label(format!("{} wire ends meet at this junction. Choose the branch to detach.", edit.branches.len()));
@@ -198,8 +201,10 @@ impl PcbApp {
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
                     picked = Some(edit.selected.saturating_sub(1));
                 }
+                // Enter can click the old focused row before egui moves focus at the end of the pass.
+                let changing_branch = picked.is_some_and(|index| index != edit.selected);
                 let table_focused = library_workspace::table_with_reveal(ui, &["Branch"], &rows, std::mem::take(&mut edit.reveal), &[], |action| {
-                    if let ItemAction::Select(index) = action {
+                    if !changing_branch && let ItemAction::Select(index) = action {
                         picked = Some(index);
                     }
                 });

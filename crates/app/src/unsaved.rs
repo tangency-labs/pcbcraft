@@ -64,7 +64,8 @@ impl PcbApp {
     }
 
     /// Carry out `then` at once when nothing unsaved would be lost, otherwise ask first.
-    /// Displacing a remap form retires its review without editing either document.
+    /// Displacing a remap form retires its review without editing either document. Detach Branch
+    /// and its canvas mark are dismissed before asking; Cancel does not restore the preview.
     pub(crate) fn unless_unsaved(&mut self, then: Then, ctx: &egui::Context) {
         self.dismiss_library_pin_remap();
         self.dismiss_detach_branch(ctx);
@@ -95,6 +96,8 @@ impl PcbApp {
     /// Ask once before ending the project. Running file jobs retain their owner and captured
     /// decision; a repeated request cannot overwrite a pending Save or Don't Save answer.
     /// A displaced remap form loses its authority even if the close question is cancelled.
+    /// Closing also dismisses Detach Branch and clears its mark before any prompt. Cancelling
+    /// the close does not restore the preview.
     pub(super) fn begin_project_close(&mut self, ctx: &egui::Context) {
         self.dismiss_library_pin_remap();
         self.dismiss_detach_branch(ctx);
@@ -122,8 +125,9 @@ impl PcbApp {
     /// unsaved. A close that was waiting to decide asks now when there is. After a Save answer,
     /// unsaved work left behind (a cancelled or failed save, or edits made while it ran) keeps the
     /// project open; the save's own status explains why. After Don't Save, carry on regardless.
-    /// If the delayed prompt displaces a remap form, retire its captured review. An open report
-    /// draft holds the action until its own Close or Escape, so the action never discards it.
+    /// Before a delayed prompt opens, retire any remap review and dismiss Detach Branch with
+    /// its canvas mark. Cancelling the prompt does not restore the preview. An open report draft
+    /// holds the action until its own Close or Escape, so the action never discards it.
     pub(crate) fn finish_waiting(&mut self, ctx: &egui::Context) {
         if self.files.busy() || matches!(self.dialog, Dialog::Report(_)) {
             return;

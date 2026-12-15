@@ -1337,7 +1337,8 @@ impl PcbApp {
     /// edit made meanwhile (by an agent, say) makes it fail visibly instead of hitting the wrong
     /// leg. A successful edit clears the selection, whose wire may no longer exist. Select Wire
     /// only widens the local selection and Clean Up only opens its review; both are ignored
-    /// if their captured revision is stale.
+    /// if their captured revision is stale. Detach Branch opens a revision-bound review without
+    /// editing and returns before the shared edit path, reporting a stale menu instead of using it.
     fn edit_wire(&mut self, action: schematic_canvas::WireAction, leg: &schematic_canvas::LegTarget) {
         use schematic_canvas::WireAction;
         let (command, at) = match action {

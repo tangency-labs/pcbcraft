@@ -571,9 +571,12 @@ junction and what the branch separates; if the branch still reaches the junction
 another route, the dialog says so. Long pin and label lists show the first five names and a
 count of the rest. **Detach** gives only that wire end its own free end at the same point:
 nothing moves, the wire keeps its far-end connection and the junction keeps its other
-branches. It is one undoable edit. Up and Down choose a branch. After checking the new
-preview, press Enter to detach (unless Cancel or Close has focus) or Esc to cancel. If the project changes while the dialog is open, Detach
-is disabled until you reopen it. Agents use the read-only
+branches. It is one undoable edit. Up and Down choose a branch. Pressing Enter at the
+same time as you change branches does not detach either one. After checking the new
+preview, press Enter to detach (unless Cancel or Close has focus) or Esc to cancel.
+If the project changes or the view you started from closes, the dialog explains why
+Detach is disabled. Cancel and reopen **Detach Branch…** from an open schematic view
+to inspect the current branches. Agents use the read-only
 `schematic.inspect_junction` with `junction` (and optionally `wire`) for the same branch
 list and preview, then `schematic.detach_junction_branch` with `junction`, `wire` and
 `expected_revision` set to the inspection's `revision_exact` string. In multi-sheet

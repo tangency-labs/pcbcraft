@@ -324,26 +324,41 @@ fn the_keyboard_moves_the_choice_and_the_canvas_mark() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// An arrow and Enter in one pass only change the preview, even when Enter clicks the
+/// still-focused selected row. Neither branch is detached.
 #[test]
 fn simultaneous_choice_and_enter_only_changes_the_preview() {
-    let mut h = harness();
-    open(&mut h);
-    let revision = h.state().session.revision();
-    let before = chosen(&h);
-    let arrow = if edit(&h).selected == 0 { egui::Key::ArrowDown } else { egui::Key::ArrowUp };
-    // Queue both presses in one RawInput; separate harness key presses can span frames.
-    h.input_mut().events.extend([arrow, egui::Key::Enter].map(|key| egui::Event::Key {
-        key,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    }));
-    h.step();
-    h.run();
-    assert_eq!(h.state().session.revision(), revision);
-    assert_ne!(chosen(&h), before);
-    assert_eq!(edit(&h).preview.as_ref().unwrap().wire, chosen(&h));
+    for focus_selected in [false, true] {
+        let mut h = harness();
+        open(&mut h);
+        let revision = h.state().session.revision();
+        if focus_selected {
+            let row = edit(&h).rows()[0].key.clone();
+            click(&mut h, &row);
+            h.get_by_label(&row).focus();
+            h.run();
+            assert_eq!(edit(&h).selected, 0);
+            assert!(h.get_by_label(&row).is_focused());
+        }
+        let selected = edit(&h).selected;
+        let (arrow, expected) = if selected == 0 { (egui::Key::ArrowDown, 1) } else { (egui::Key::ArrowUp, selected - 1) };
+        let wire = edit(&h).branches[expected].wire.clone();
+        // Queue both presses in one RawInput; separate harness key presses can span frames.
+        h.input_mut().events.extend([arrow, egui::Key::Enter].map(|key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        h.step();
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(chosen(&h), wire);
+        h.run();
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(edit(&h).preview.as_ref().unwrap().wire, wire);
+        assert!(canvas_follows(&h, &wire));
+    }
 }
 
 /// Enter after a keyboard choice detaches that branch.
@@ -566,6 +581,8 @@ fn cancelling_close_does_not_restore_the_detach_mark() {
     assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(wire.as_str()));
 }
 
+/// Either Assistant settings request clears the detach mark without editing the project or
+/// dropping the wire selection.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn assistant_settings_replace_the_inspector_without_leaving_a_segment_selected() {
@@ -616,15 +633,11 @@ fn long_name_lists_are_capped() {
     assert_eq!(super::describe(&Side { wires: vec!["wire-1".into()], ..Side::default() }), "1 wire");
 }
 
-/// Opening Detach Branch from a detached window binds its originating source view while the
-/// dialog runs in the main window, so switching branches updates the detached canvas's free-end
-/// mark and Cancel clears it without touching the main window's canvas.
-#[test]
-fn detached_window_branch_changes_and_cancel_update_the_source_canvas() {
-    let mut h = harness();
+/// Open Detach Branch in a second window and return to the main window to draw the dialog.
+fn open_detached(h: &mut Harness<'_, PcbApp>) -> crate::editor_layout::HostId {
     let root = h.state().views.active.id();
-    let junction = junction(&h);
-    let branch = branch(&h);
+    let junction = junction(h);
+    let branch = branch(h);
     let revision = h.state().session.revision();
 
     let detached_host = h.state_mut().views.open_window(root).unwrap();
@@ -637,6 +650,47 @@ fn detached_window_branch_changes_and_cancel_update_the_source_canvas() {
     h.state_mut().begin_detach_branch(&leg);
     h.state_mut().views.bind(root);
     h.run();
+    detached_host
+}
+
+/// Closing the source window disables Detach without claiming the project changed. Enter
+/// cannot retarget the edit to the surviving window.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn closing_the_source_window_disables_detach_without_a_stale_project_warning() {
+    let mut h = harness();
+    let (junction, branch) = (junction(&h), branch(&h));
+    let revision = h.state().session.revision();
+    let host = open_detached(&mut h);
+    let source = edit(&h).source.view();
+    assert_eq!(source, h.state().views.hosts[&host].focused);
+    h.state_mut().close_editor_host(host, &egui::Context::default());
+    h.run();
+    assert!(h.state().views.view(source).is_none());
+    h.get_by_label("The source view closed. Cancel and reopen Detach Branch from a schematic view.");
+    assert!(h.query_by_label_contains("The project changed").is_none());
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Detach").accesskit_node().is_disabled());
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::DetachBranch(_)));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(attached(&h, &branch, junction));
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().views.active.schematic.selected_leg.is_none());
+}
+
+/// Opening Detach Branch from a detached window binds its originating source view while the
+/// dialog runs in the main window, so switching branches updates the detached canvas's free-end
+/// mark and Cancel clears it without touching the main window's canvas.
+#[test]
+fn detached_window_branch_changes_and_cancel_update_the_source_canvas() {
+    let mut h = harness();
+    let root = h.state().views.active.id();
+    let branch = branch(&h);
+    let revision = h.state().session.revision();
+    let host = open_detached(&mut h);
+    let detached = h.state().views.hosts[&host].focused;
 
     assert!(matches!(h.state().dialog, Dialog::DetachBranch(_)));
     assert_eq!(h.state().views.active.id(), root);
