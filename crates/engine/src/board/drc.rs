@@ -8,8 +8,9 @@
 //! copper when the effective rules set them. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
-//! Silkscreen clearance uses the plotted same-side solder-mask openings, and the optional
-//! minimum solder mask sliver measures the strips of mask left between those openings.
+//! Silkscreen clearance and solder-mask bridge checks use the plotted same-side solder-mask
+//! openings, and the optional minimum solder mask sliver measures the strips of mask left between
+//! those openings.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     footprint_rule_area::{CopperKeepouts, Restriction},
@@ -256,6 +257,9 @@ pub enum Kind {
     SilkscreenClearance,
     /// A mask opening could not be resolved or measured.
     SilkscreenUnavailable,
+    /// One solder-mask opening, or merged openings on the same face, exposes copper of two or more
+    /// different nets.
+    SolderMaskBridge,
     /// Two plotted openings on one mask face leave a strip of mask narrower than the optional
     /// minimum solder mask sliver, without overlapping or touching.
     MaskSliver,
@@ -294,9 +298,10 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, the one membership of an unconnected finding
-    /// when it resolves, or the two nets of a parallel run; absent from other kinds. Copper item references above and
-    /// logical terminals here belong to the checked board snapshot.
+    /// Conflicting memberships for short and solder-mask bridge findings, the one membership of an
+    /// unconnected finding when it resolves, or the two nets of a parallel run; absent from other
+    /// kinds. Copper item references above and logical terminals here belong to the checked board
+    /// snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
 }
@@ -821,7 +826,9 @@ impl BoardView<'_> {
         }
         let mut silk = silk.finish(self, self.silkscreen().pad_clearance_nm, &mut found);
         while !silk.step(4096, &mut found) {}
-        let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);
+        let mut mask_bridge = mask_bridge::Check::new(self, silk.into_openings(), &geometry, fill.as_deref(), &mut found);
+        while !mask_bridge.step(self, &geometry, fill.as_deref(), 4096, &mut found) {}
+        let mut slivers = mask::SliverCheck::new(mask_bridge.into_openings(), &effective.solder_mask);
         while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
@@ -1788,6 +1795,8 @@ pub(crate) mod short_tests;
 mod hole_tests;
 
 #[cfg(test)]
+mod mask_bridge_tests;
+#[cfg(test)]
 mod mask_tests;
 #[cfg(test)]
 mod parallel_tests;
@@ -1795,6 +1804,7 @@ mod parallel_tests;
 mod courtyard;
 mod holes;
 mod mask;
+mod mask_bridge;
 mod parallel;
 pub(crate) mod placement;
 mod silkscreen;

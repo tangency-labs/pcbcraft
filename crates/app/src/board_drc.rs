@@ -132,6 +132,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::CourtyardOverlap => "Courtyard overlap",
         Kind::SilkscreenClearance => "Silkscreen clearance",
         Kind::SilkscreenUnavailable => "Silkscreen check unavailable",
+        Kind::SolderMaskBridge => "Solder-mask bridge",
         Kind::MaskSliver => "Solder mask sliver",
         Kind::MaskSliverUnavailable => "Solder mask sliver check unavailable",
         Kind::ParallelRun => "Parallel run",

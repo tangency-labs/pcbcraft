@@ -1,0 +1,530 @@
+//! Solder-mask bridge DRC tests: single openings, merged openings, multi-net bridges, same-net
+//! and unassigned exclusions, opposite/inner faces, vias, slots, footprint graphics, filled zones,
+//! net ties, and resumable CheckJob parity.
+
+use super::*;
+use crate::{
+    ADD_DRAWING, ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM,
+    board::{
+        definition::USER_ARTWORK_FORMAT,
+        pad_groups::Group,
+        pad_process::Process,
+        setup::{LayerPurpose, Side},
+        slot::MechanicalSlot,
+        track::tests::{copper_layers, view},
+        update::{APPLY_UPDATE, INITIALIZE_BASELINE, PREVIEW_UPDATE},
+        user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        via_protection::{SET_VIA_PROTECTION, ViaProtection},
+        zones::ADD_ZONE,
+    },
+    library_graphics::{Fill, Geometry, Graphic},
+    net_labels,
+    persistence::{decode_documents, encode_documents},
+};
+use serde_json::json;
+use std::{collections::BTreeSet, sync::Arc};
+
+const MM: i64 = 1_000_000;
+
+/// Find a board layer UUID by purpose and optional side.
+fn layer_id(s: &Session, purpose: LayerPurpose, side: Option<Side>) -> Uuid {
+    view(s).layers().into_iter().find(|layer| layer.purpose == purpose && layer.side == side).unwrap().id
+}
+
+/// Snapshot owned pad item name (`footprint:pad`) and center without holding a borrow on `s`.
+fn pad_info(s: &Session, fp_index: usize, pad_index: usize) -> (String, String, Point, Option<String>) {
+    let fp = view(s).footprints().nth(fp_index).unwrap();
+    let pad = &fp.pads[pad_index];
+    (fp.id.clone(), format!("{}:{}", fp.id, pad.number), pad.center, pad.net.clone())
+}
+
+/// Add a stroked strip on a solder-mask layer and return its drawing UUID.
+fn add_mask_strip(s: &mut Session, side: Side, from: Point, to: Point, width_nm: i64) -> String {
+    let before: BTreeSet<_> = view(s).drawings().into_iter().map(|d| d.id).collect();
+    let layer = layer_id(s, LayerPurpose::Mask, Some(side));
+    s.apply(ADD_DRAWING, &json!({"layer":layer,"points":[from,to],"closed":false,"stroke_nm":width_nm,"expected_revision":s.revision()})).unwrap();
+    view(s).drawings().into_iter().find(|d| !before.contains(&d.id)).unwrap().id.to_string()
+}
+
+/// Set via protection for one via using the shared command.
+fn set_via_protection(s: &mut Session, via: Uuid, protection: &str) {
+    let board = view(s).target.board;
+    s.apply(SET_VIA_PROTECTION, &json!({"board":board,"vias":[via],"protection":protection,"expected_revision":s.revision()})).unwrap();
+}
+
+/// Add a straight 0.2 mm copper track and return its UUID.
+fn add_track(s: &mut Session, layer: Uuid, from: Point, to: Point) -> String {
+    let before: BTreeSet<_> = view(s).tracks().iter().map(|track| track.id).collect();
+    s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":200_000,"points":[from,to],"expected_revision":s.revision()})).unwrap();
+    view(s).tracks().iter().find(|track| !before.contains(&track.id)).unwrap().id.to_string()
+}
+
+/// Look up the derived net anchor for a named net in the net registry.
+fn net_anchor(s: &Session, name: &str) -> serde_json::Value {
+    s.project().unwrap().inspect_net_registry().unwrap()["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some(name))
+        .unwrap()["anchor"]
+        .clone()
+}
+
+/// Return all solder-mask bridge findings from synchronous DRC.
+fn bridges(s: &Session) -> Vec<Violation> {
+    view(s).check_design(Rules::default()).violations.into_iter().filter(|v| v.kind == Kind::SolderMaskBridge).collect()
+}
+
+/// Create a board with `count` resistors on separate named nets (or one shared global net)
+/// spaced along the X axis, initialized with `copper_layers` and a closed outline.
+fn resistors_board(count: usize, copper_layer_count: usize, spacing_nm: i64, same_net: bool) -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"board":board,"copper_layers":copper_layer_count,"expected_revision":s.revision()})).unwrap();
+    super::tests::outline(&mut s);
+    let sheet = s.project().unwrap().sheets().next().unwrap().target;
+    for index in 0..count {
+        let y_sch = (index as i64) * 10 * MM;
+        s.apply(PLACE_RESISTOR, &json!({"sheet":sheet.id(),"x_nm":0,"y_nm":y_sch,"expected_revision":s.revision()})).unwrap();
+        let (symbol_id, pin1) = {
+            let projection = s.project().unwrap().for_sheet(sheet).unwrap();
+            let symbol = projection.symbols().last().unwrap();
+            let pin1 = projection.terminal_position(symbol.terminals()[0]).unwrap();
+            (symbol.id(), pin1)
+        };
+        let label = if same_net { "COMMON".to_owned() } else { format!("NET_{index}") };
+        s.apply(
+            net_labels::ADD,
+            &json!({"sheet":sheet.id(),"name":label,"style":"global","x_nm":pin1.x_nm,"y_nm":pin1.y_nm,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        s.apply(
+            PLACE_FOOTPRINT,
+            &json!({"board":board,"sheet":sheet.id(),"symbol":symbol_id,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},
+            "x_nm":(index as i64) * spacing_nm,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    s.apply(INITIALIZE_BASELINE, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    s
+}
+
+/// One solder-mask opening spanning two pads (or two tracks) of different nets reports one
+/// `solder_mask_bridge` finding with both nets, terminals and involved items.
+#[test]
+fn single_mask_opening_bridging_two_nets_reports_solder_mask_bridge() {
+    let mut s = resistors_board(2, 2, 4 * MM, false);
+    assert!(bridges(&s).is_empty(), "separated pads start clean");
+    let (_, expected_a, pad_a, _) = pad_info(&s, 0, 0);
+    let (_, expected_b, pad_b, _) = pad_info(&s, 1, 0);
+    let drawing = add_mask_strip(&mut s, Side::Front, pad_a, pad_b, 400_000);
+
+    let found = bridges(&s);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let finding = &found[0];
+    assert!(finding.message.starts_with("Front solder-mask opening exposes copper of different nets "), "{}", finding.message);
+    assert_eq!(finding.nets.len(), 2);
+    assert!(finding.nets.windows(2).all(|pair| pair[0].net < pair[1].net));
+    assert_eq!(finding.nets.iter().map(|n| n.terminals.len()).sum::<usize>(), 2);
+    assert!(finding.items.contains(&drawing));
+    assert!(finding.items.contains(&expected_a));
+    assert!(finding.items.contains(&expected_b));
+    assert!(finding.items.windows(2).all(|pair| pair[0] < pair[1]));
+    for net in &finding.nets {
+        assert!(finding.message.contains(&format!("net {}", net.net + 1)), "{}", finding.message);
+    }
+    // The marker sits in the opening strip, between the two exposed pads.
+    let half = 200_000;
+    let inside = |v: i64, a: i64, b: i64| (a.min(b) - half..=a.max(b) + half).contains(&v);
+    assert!(inside(finding.at.x_nm, pad_a.x_nm, pad_b.x_nm) && inside(finding.at.y_nm, pad_a.y_nm, pad_b.y_nm), "{:?}", finding.at);
+
+    // Also check a single mask opening bridging two tracks of different nets away from the pads.
+    let mut s2 = resistors_board(2, 2, 4 * MM, false);
+    let front = copper_layers(&s2)[0];
+    let (_, _, a, _) = pad_info(&s2, 0, 0);
+    let (_, _, b, _) = pad_info(&s2, 1, 0);
+    let t_a = add_track(&mut s2, front, a, Point { x_nm: a.x_nm, y_nm: 6 * MM });
+    let t_b = add_track(&mut s2, front, b, Point { x_nm: b.x_nm, y_nm: 6 * MM });
+    assert!(bridges(&s2).is_empty(), "covered tracks do not bridge");
+    let draw_tracks = add_mask_strip(&mut s2, Side::Front, Point { x_nm: a.x_nm, y_nm: 5 * MM }, Point { x_nm: b.x_nm, y_nm: 5 * MM }, 400_000);
+    let found = bridges(&s2);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert_eq!(found[0].nets.len(), 2);
+    let mut expected = vec![draw_tracks, t_a, t_b];
+    expected.sort();
+    assert_eq!(found[0].items, expected);
+}
+
+/// Expanding pad solder-mask margins until two different-net openings meet merges them into a
+/// bridge, while leaving a positive solder-mask web passes cleanly.
+#[test]
+fn merged_pad_mask_openings_flag_bridge_while_positive_dam_passes() {
+    let mut s = resistors_board(2, 2, 4 * MM, false);
+    // Move footprint-2 directly above footprint-1 so pad 1 copper gap is 0.25 mm (clean copper clearance).
+    let (fp2_id, pad_height, board) = {
+        let fps: Vec<_> = view(&s).footprints().collect();
+        let [_, y0, _, y1] = fps[0].pads[0].copper_contour().unwrap().bounds();
+        (fps[1].id.clone(), (y1 - y0).round() as i64, view(&s).target.board)
+    };
+    let target_dy = pad_height + 250_000;
+    s.apply(
+        SET_FOOTPRINT_TRANSFORM,
+        &json!({"board":board,"footprint":fp2_id,"x_nm":0,"y_nm":target_dy,"rotation":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let set_margin = |s: &mut Session, margin_nm: i32| {
+        let mut project = s.snapshot().unwrap();
+        let native = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        for def in native.definitions.values_mut() {
+            let def = Arc::make_mut(def);
+            def.process = Some(Process { mask_margin_nm: Some(margin_nm), ..Process::default() });
+        }
+        s.open_snapshot(project);
+    };
+
+    // 0.10 mm expansion on each pad leaves a 0.05 mm solder-mask web -> clean.
+    set_margin(&mut s, 100_000);
+    assert!(bridges(&s).is_empty(), "positive solder-mask dam must not flag");
+
+    // 0.125 mm expansion on each pad leaves 0 mm web (exact tangency) -> merged bridge.
+    set_margin(&mut s, 125_000);
+    let tangent = bridges(&s);
+    assert_eq!(tangent.len(), 1, "{tangent:#?}");
+    assert_eq!(tangent[0].nets.len(), 2);
+
+    // 0.150 mm expansion overlaps openings -> merged bridge.
+    set_margin(&mut s, 150_000);
+    let overlap = bridges(&s);
+    assert_eq!(overlap.len(), 1, "{overlap:#?}");
+    assert_eq!(overlap[0].nets.len(), 2);
+}
+
+/// Transitive chains of touching openings and three-net bridges report one component finding
+/// listing every involved net and opening.
+#[test]
+fn transitive_chain_and_three_nets_produce_one_merged_finding() {
+    let mut s = resistors_board(3, 2, 4 * MM, false);
+    let (_, item0, p0, _) = pad_info(&s, 0, 0);
+    let (_, item1, p1, _) = pad_info(&s, 1, 0);
+    let (_, item2, p2, _) = pad_info(&s, 2, 0);
+    // Bridge opening 0 <-> opening 1 and opening 1 <-> opening 2 via two separate drawings.
+    let d1 = add_mask_strip(&mut s, Side::Front, p0, p1, 300_000);
+    let d2 = add_mask_strip(&mut s, Side::Front, p1, p2, 300_000);
+
+    let found = bridges(&s);
+    assert_eq!(found.len(), 1, "one merged component for all three nets: {found:#?}");
+    assert_eq!(found[0].nets.len(), 3);
+    assert!(found[0].nets.windows(2).all(|pair| pair[0].net < pair[1].net));
+    assert_eq!(found[0].nets.iter().map(|n| n.terminals.len()).sum::<usize>(), 3);
+    assert!(found[0].items.contains(&d1));
+    assert!(found[0].items.contains(&d2));
+    for item in [&item0, &item1, &item2] {
+        assert!(found[0].items.contains(item));
+    }
+}
+
+/// Same-net copper, unassigned copper, opposite board faces and inner copper layers must not
+/// trigger false solder-mask bridge findings, while a back-side bridge is reported on Back.
+#[test]
+fn same_net_unassigned_opposite_sides_and_inner_layers_behave_accurately() {
+    // 1. Same global net in one mask opening -> clean.
+    let mut same = resistors_board(2, 2, 4 * MM, true);
+    let (_, _, p0, _) = pad_info(&same, 0, 0);
+    let (_, _, p1, _) = pad_info(&same, 1, 0);
+    add_mask_strip(&mut same, Side::Front, p0, p1, 400_000);
+    assert!(bridges(&same).is_empty(), "same-net pads in one opening must not flag");
+
+    // 2. One netted pad and one unassigned pad (pad 2 of resistor-0402 has no net label) in one
+    //    opening -> only 1 resolved net -> clean.
+    let mut one_net = resistors_board(1, 2, 4 * MM, false);
+    let (_, _, p1, _) = pad_info(&one_net, 0, 0);
+    let (_, _, p2, _) = pad_info(&one_net, 0, 1);
+    add_mask_strip(&mut one_net, Side::Front, p1, p2, 400_000);
+    assert!(bridges(&one_net).is_empty(), "single net plus unassigned copper must not flag");
+
+    // 3. Opposite sides at identical XY -> clean.
+    let mut opp = short_tests::coincident_named_pads(2, "local", true);
+    let board = view(&opp).target.board;
+    opp.apply(INITIALIZE_BASELINE, &json!({"board":board,"expected_revision":opp.revision()})).unwrap();
+    assert!(bridges(&opp).is_empty(), "opposite-face SMD pads must not bridge");
+
+    // 4. Inner copper layer under a front mask opening -> clean; back-side mask opening bridging
+    //    two back tracks -> flagged on Back.
+    let mut four = resistors_board(2, 4, 4 * MM, false);
+    let layers = copper_layers(&four);
+    let front = layers[0];
+    let inner = layer_id(&four, LayerPurpose::Copper, None);
+    let back = layers[1];
+    let (_, _, a, _) = pad_info(&four, 0, 0);
+    let (_, _, b, _) = pad_info(&four, 1, 0);
+    // Drop net B onto inner layer via a tented via away from the front opening, then run inner
+    // copper directly beneath pad A's front opening.
+    let drop_at = Point { x_nm: b.x_nm, y_nm: 6 * MM };
+    add_track(&mut four, front, b, drop_at);
+    four.apply(ADD_VIA, &json!({"at":drop_at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":four.revision()})).unwrap();
+    let via_b = view(&four).vias().last().unwrap().id;
+    set_via_protection(&mut four, via_b, "tented");
+    add_track(&mut four, inner, drop_at, a);
+    assert!(bridges(&four).is_empty(), "inner copper beneath a front mask opening is not exposed");
+
+    // Also drop net A to the back layer and bridge both back tracks with a Back mask opening.
+    let drop_a = Point { x_nm: a.x_nm, y_nm: 6 * MM };
+    add_track(&mut four, front, a, drop_a);
+    four.apply(ADD_VIA, &json!({"at":drop_a,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":four.revision()})).unwrap();
+    let via_a = view(&four).vias().iter().find(|v| v.at == drop_a).unwrap().id;
+    set_via_protection(&mut four, via_a, "tented");
+    let back_a = add_track(&mut four, back, drop_a, Point { x_nm: drop_a.x_nm, y_nm: 10 * MM });
+    let back_b = add_track(&mut four, back, drop_at, Point { x_nm: drop_at.x_nm, y_nm: 10 * MM });
+    let back_mask =
+        add_mask_strip(&mut four, Side::Back, Point { x_nm: drop_a.x_nm, y_nm: 9 * MM }, Point { x_nm: drop_at.x_nm, y_nm: 9 * MM }, 400_000);
+    let found = bridges(&four);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(found[0].message.starts_with("Back solder-mask opening exposes copper of different nets "), "{}", found[0].message);
+    assert!(found[0].items.contains(&back_a));
+    assert!(found[0].items.contains(&back_b));
+    assert!(found[0].items.contains(&back_mask));
+}
+
+/// Open vias, mechanical slot mask openings, and footprint mask user graphics all drive bridge
+/// detection on their plotted faces.
+#[test]
+fn open_vias_mechanical_slots_and_footprint_mask_graphics_are_checked() {
+    // 1. Open vias bridged on both Front and Back.
+    let mut s = resistors_board(2, 2, 4 * MM, false);
+    let front = copper_layers(&s)[0];
+    let (_, _, a, _) = pad_info(&s, 0, 0);
+    let (_, _, b, _) = pad_info(&s, 1, 0);
+    let via_a_at = Point { x_nm: a.x_nm, y_nm: 6 * MM };
+    let via_b_at = Point { x_nm: a.x_nm + 800_000, y_nm: 6 * MM };
+    add_track(&mut s, front, a, via_a_at);
+    add_track(&mut s, front, b, Point { x_nm: b.x_nm, y_nm: 6 * MM });
+    add_track(&mut s, front, Point { x_nm: b.x_nm, y_nm: 6 * MM }, via_b_at);
+    s.apply(ADD_VIA, &json!({"at":via_a_at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    s.apply(ADD_VIA, &json!({"at":via_b_at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    let via_a = view(&s).vias().iter().find(|v| v.at == via_a_at).unwrap().id;
+    let via_b = view(&s).vias().iter().find(|v| v.at == via_b_at).unwrap().id;
+    set_via_protection(&mut s, via_a, "open");
+    set_via_protection(&mut s, via_b, "open");
+    assert!(bridges(&s).is_empty(), "separated open vias do not bridge");
+    add_mask_strip(&mut s, Side::Front, via_a_at, via_b_at, 200_000);
+    add_mask_strip(&mut s, Side::Back, via_a_at, via_b_at, 200_000);
+    let both = bridges(&s);
+    assert_eq!(both.len(), 2, "open vias bridged on both Front and Back: {both:#?}");
+    assert!(both.iter().any(|v| v.message.starts_with("Front ")));
+    assert!(both.iter().any(|v| v.message.starts_with("Back ")));
+    assert!(both[0].items.contains(&via_a.to_string()));
+    assert!(both[0].items.contains(&via_b.to_string()));
+    assert_eq!(view(&s).via_protection(&view(&s).vias()[0]), Some(ViaProtection::Open));
+
+    // 2. Footprint user_graphics on LayerPurpose::Mask bridging two pads of different nets.
+    let mut fp_mask = resistors_board(2, 2, 4 * MM, false);
+    let (fp0_id, _, _, _) = pad_info(&fp_mask, 0, 0);
+    let (_, _, p1, _) = pad_info(&fp_mask, 1, 0);
+    let mut project = fp_mask.snapshot().unwrap();
+    let native = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let key = native.footprints()[0].key().unwrap();
+    let def = Arc::make_mut(native.definitions.get_mut(&key).unwrap());
+    def.format = USER_ARTWORK_FORMAT.to_owned();
+    def.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Mask, side: LocalSide::Mounting },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: -MM, y_nm: -300_000 }, max: Point { x_nm: p1.x_nm + MM, y_nm: 300_000 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    fp_mask.open_snapshot(project);
+    let found = bridges(&fp_mask);
+    assert_eq!(found.len(), 1, "footprint mask graphic bridging two nets: {found:#?}");
+    assert!(found[0].items.contains(&fp0_id));
+
+    // 3. Mechanical slot mask opening bridging two different-net tracks on its mounting face.
+    let mut slot_board = resistors_board(2, 2, 4 * MM, false);
+    let front_slot = copper_layers(&slot_board)[0];
+    let (fp0_slot, _, a_slot, _) = pad_info(&slot_board, 0, 0);
+    let (_, _, b_slot, _) = pad_info(&slot_board, 1, 0);
+    add_track(&mut slot_board, front_slot, a_slot, Point { x_nm: a_slot.x_nm, y_nm: 3 * MM });
+    add_track(&mut slot_board, front_slot, b_slot, Point { x_nm: b_slot.x_nm, y_nm: 3 * MM });
+    let mut project = slot_board.snapshot().unwrap();
+    let native = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let key = native.footprints()[0].key().unwrap();
+    let def = Arc::make_mut(native.definitions.get_mut(&key).unwrap());
+    def.mechanical_slots.push(MechanicalSlot {
+        center: Point { x_nm: 2 * MM, y_nm: 3 * MM },
+        width_nm: 500_000,
+        length_nm: 5 * MM,
+        rotation_mdeg: 0,
+        mounting_mask: true,
+        opposite_mask: false,
+    });
+    slot_board.open_snapshot(project);
+    let found = bridges(&slot_board);
+    assert_eq!(found.len(), 1, "mechanical slot mounting_mask bridging two nets: {found:#?}");
+    assert!(found[0].items.contains(&format!("{fp0_slot}:slot:1")));
+}
+
+/// A solder-mask opening exposing a filled copper zone and copper of another net flags a bridge,
+/// while staying inside the zone cutout or sharing the same net stays clean.
+#[test]
+fn filled_zone_exposed_with_other_net_flags_and_same_net_zone_passes() {
+    let mut s = resistors_board(2, 2, 6 * MM, false);
+    let front = copper_layers(&s)[0];
+    let (_, pad_a_item, pad_a, _) = pad_info(&s, 0, 0);
+    let (_, _, _, net_b) = pad_info(&s, 1, 0);
+    let anchor_b = net_anchor(&s, net_b.as_deref().unwrap());
+    let zone_points = [
+        Point { x_nm: -3 * MM, y_nm: -3 * MM },
+        Point { x_nm: 9 * MM, y_nm: -3 * MM },
+        Point { x_nm: 9 * MM, y_nm: 3 * MM },
+        Point { x_nm: -3 * MM, y_nm: 3 * MM },
+    ];
+    s.apply(ADD_ZONE, &json!({"layer":front,"target":{"kind":"derived","anchor":anchor_b},"points":zone_points,"expected_revision":s.revision()}))
+        .unwrap();
+    let zone_id = view(&s).zones()[0].id.to_string();
+    assert!(bridges(&s).is_empty(), "pad mask inside zone clearance cutout must not flag");
+
+    // Draw a front mask opening spanning pad A (net A) out into the filled zone (net B).
+    let drawing = add_mask_strip(&mut s, Side::Front, pad_a, Point { x_nm: pad_a.x_nm + 2 * MM, y_nm: pad_a.y_nm }, 400_000);
+    let found = bridges(&s);
+    assert_eq!(found.len(), 1, "mask opening exposing pad A and zone B: {found:#?}");
+    assert_eq!(found[0].nets.len(), 2);
+    assert!(found[0].items.contains(&zone_id));
+    assert!(found[0].items.contains(&drawing));
+    assert!(found[0].items.contains(&pad_a_item));
+
+    // Same-net zone: a mask opening over pad B and zone B exposes only net B -> clean.
+    let mut same = resistors_board(2, 2, 6 * MM, false);
+    let front2 = copper_layers(&same)[0];
+    let (_, _, pad_b2, net_b2) = pad_info(&same, 1, 0);
+    let anchor_b2 = net_anchor(&same, net_b2.as_deref().unwrap());
+    same.apply(
+        ADD_ZONE,
+        &json!({"layer":front2,"target":{"kind":"derived","anchor":anchor_b2},"points":zone_points,"expected_revision":same.revision()}),
+    )
+    .unwrap();
+    add_mask_strip(&mut same, Side::Front, pad_b2, Point { x_nm: pad_b2.x_nm + 1_500_000, y_nm: pad_b2.y_nm }, 400_000);
+    assert!(bridges(&same).is_empty(), "mask opening over pad and same-net zone must not flag");
+}
+
+/// An authorized placed net-tie footprint whose tied pads share a mask opening is exempt, while
+/// exposing a third net or bridging those same two nets elsewhere still reports a violation.
+#[test]
+fn authorized_net_tie_is_exempt_while_third_net_or_remote_bridge_still_flags() {
+    let mut s = resistors_board(2, 2, 8 * MM, false);
+    // Give footprint-1 two netted pads by labeling pin 2 as NET_TIE_B and accepting update.
+    let sheet = s.project().unwrap().sheets().next().unwrap().target;
+    let pin2 = {
+        let projection = s.project().unwrap().for_sheet(sheet).unwrap();
+        projection.terminal_position(projection.symbols()[0].terminals()[1]).unwrap()
+    };
+    s.apply(
+        net_labels::ADD,
+        &json!({"sheet":sheet.id(),"name":"NET_TIE_B","style":"global","x_nm":pin2.x_nm,"y_nm":pin2.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let board = view(&s).target.board;
+    s.apply(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let token = s.cached_board_update().unwrap().plan_token;
+    s.apply(APPLY_UPDATE, &json!({"board":board,"plan_token":token,"expected_revision":s.revision()})).unwrap();
+
+    // Make footprint-1's definition a valid direct pad net-tie (touching pads 1 and 2).
+    let mut project = s.snapshot().unwrap();
+    let native = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let key = native.footprints()[0].key().unwrap();
+    let def = Arc::make_mut(native.definitions.get_mut(&key).unwrap());
+    let w = def.pads[0].width_nm;
+    def.pads[0].center = Point { x_nm: -w / 2, y_nm: 0 };
+    def.pads[1].center = Point { x_nm: w / 2, y_nm: 0 };
+    def.net_ties = vec![Group { id: "tie".into(), pads: vec!["1".into(), "2".into()] }];
+    s.open_snapshot(project);
+
+    assert!(bridges(&s).is_empty(), "valid net-tie pads sharing touching mask openings are exempt");
+
+    // Bridging those same two nets at a separate location away from the net tie still flags.
+    let front = copper_layers(&s)[0];
+    let (_, _, p_tie_1, _) = pad_info(&s, 0, 0);
+    let (_, _, p_tie_2, _) = pad_info(&s, 0, 1);
+    let (_, _, p_third, _) = pad_info(&s, 1, 0);
+    let mut remote = Session::default();
+    remote.open_snapshot(s.snapshot().unwrap());
+    add_track(&mut remote, front, p_tie_1, Point { x_nm: p_tie_1.x_nm - 2 * MM, y_nm: 5 * MM });
+    add_track(&mut remote, front, p_tie_2, Point { x_nm: p_tie_2.x_nm + 2 * MM, y_nm: 5 * MM });
+    add_mask_strip(
+        &mut remote,
+        Side::Front,
+        Point { x_nm: p_tie_1.x_nm - 2 * MM, y_nm: 5 * MM },
+        Point { x_nm: p_tie_2.x_nm + 2 * MM, y_nm: 5 * MM },
+        400_000,
+    );
+    let remote_found = bridges(&remote);
+    assert_eq!(remote_found.len(), 1, "remote mask bridge of tied nets must still flag: {remote_found:#?}");
+    assert_eq!(remote_found[0].nets.len(), 2);
+
+    // Exposing a third net (footprint-2 pad 1) in the same opening as the net tie still flags.
+    add_mask_strip(&mut s, Side::Front, p_tie_1, p_third, 400_000);
+    let found = bridges(&s);
+    assert_eq!(found.len(), 1, "third net in net-tie opening must still flag: {found:#?}");
+    assert_eq!(found[0].nets.len(), 3);
+}
+
+/// An already-shorted track connecting two far-apart pads must not falsely turn those separate
+/// pad solder-mask openings into solder-mask bridge findings.
+#[test]
+fn shorted_track_far_away_does_not_falsely_flag_separate_pad_openings() {
+    let s = short_tests::bridged_split(short_tests::Bridge::Track);
+    assert_eq!(short_tests::shorts(&s, 0).len(), 1);
+    assert!(bridges(&s).is_empty(), "separate pad openings on a shorted track are not mask bridges");
+}
+
+/// Synchronous DRC and the resumable CheckJob produce byte-identical reports across all step
+/// budgets, expose the Solder-mask bridges progress stage, and keep the project read-only.
+#[test]
+fn resumable_job_matches_sync_across_budgets_and_preserves_source() {
+    let mut s = resistors_board(3, 2, 4 * MM, false);
+    let front = copper_layers(&s)[0];
+    let back = copper_layers(&s)[1];
+    let (_, _, p0, _) = pad_info(&s, 0, 0);
+    let (_, _, p1, _) = pad_info(&s, 1, 0);
+    let (_, _, p2, _) = pad_info(&s, 2, 0);
+    // Front merged bridge across pads 0 and 1.
+    add_mask_strip(&mut s, Side::Front, p0, p1, 400_000);
+    // Back bridge across two back tracks connected to pads 1 and 2 via vias.
+    let v1 = Point { x_nm: p1.x_nm, y_nm: 5 * MM };
+    let v2 = Point { x_nm: p2.x_nm, y_nm: 5 * MM };
+    add_track(&mut s, front, p1, v1);
+    add_track(&mut s, front, p2, v2);
+    s.apply(ADD_VIA, &json!({"at":v1,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    s.apply(ADD_VIA, &json!({"at":v2,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    add_track(&mut s, back, v1, Point { x_nm: v1.x_nm, y_nm: 8 * MM });
+    add_track(&mut s, back, v2, Point { x_nm: v2.x_nm, y_nm: 8 * MM });
+    add_mask_strip(&mut s, Side::Back, Point { x_nm: v1.x_nm, y_nm: 7 * MM }, Point { x_nm: v2.x_nm, y_nm: 7 * MM }, 400_000);
+
+    let board = view(&s).target.board;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let sync = s.check_design(&json!({"board":board})).unwrap();
+    assert_eq!(sync["counts"]["solder_mask_bridge"], 2, "{sync:#}");
+
+    let mut saw_stage = false;
+    for budget in [1, 2, 7, 64, 4096] {
+        let mut job = s.design_check_job(&json!({"board":board})).unwrap();
+        assert!(!job.step(0), "zero budget must do no work");
+        while !job.step(budget) {
+            let progress = job.progress();
+            if progress.stage == "Solder-mask bridges" {
+                saw_stage = true;
+            }
+            assert!(progress.completed <= progress.total, "{progress:?}");
+        }
+        assert!(job.completed_source().is_some());
+        let report = json!(job.take_report().unwrap());
+        assert_eq!(report, sync, "budget {budget} must match synchronous DRC exactly");
+    }
+    assert!(saw_stage, "CheckJob must expose the Solder-mask bridges stage");
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    let reopened = decode_documents(&before).unwrap();
+    assert_eq!(serde_json::to_value(reopened.board_view(view(&s).target).unwrap().check_design(Rules::default())).unwrap(), sync);
+}
