@@ -456,6 +456,24 @@ struct Recorder {
     released_at: Option<f64>,
 }
 
+/// Native clipboard action translated by `egui-winit` before key events reach the recorder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardAction {
+    Copy,
+    Cut,
+    Paste,
+}
+
+impl ClipboardAction {
+    fn reserved_message(self) -> &'static str {
+        match self {
+            Self::Copy => "Copy shortcut is reserved by PCBCraft",
+            Self::Cut => "Cut shortcut is reserved by PCBCraft",
+            Self::Paste => "Paste shortcut is reserved by PCBCraft",
+        }
+    }
+}
+
 /// Outcome of advancing [`Recorder`] with one frame's input state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Recording {
@@ -463,6 +481,7 @@ enum Recording {
     Cancelled,
     MultipleKeys,
     UnsupportedMacControl,
+    ReservedClipboard(ClipboardAction),
     Complete(String),
 }
 
@@ -519,6 +538,7 @@ impl Recorder {
     /// physical-Control rejection) for testing.
     fn update_on(&mut self, input: &egui::InputState, windows: bool, mac: bool) -> Recording {
         if input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))) {
+            self.start();
             return Recording::Cancelled;
         }
         let mut altgr = altgr_at_start(input);
@@ -528,6 +548,21 @@ impl Recorder {
             }
             let chord = |modifiers: &egui::Modifiers| with_altgr(*modifiers, altgr, windows);
             match event {
+                // Translated clipboard events (Ctrl/Cmd+C/X/V, dedicated Copy/Cut/Paste keys,
+                // and Windows Shift+Delete / Ctrl+Insert / Shift+Insert aliases) never inspect or
+                // log clipboard contents; cancel any pending candidate and refuse them inline.
+                egui::Event::Copy => {
+                    self.start();
+                    return Recording::ReservedClipboard(ClipboardAction::Copy);
+                }
+                egui::Event::Cut => {
+                    self.start();
+                    return Recording::ReservedClipboard(ClipboardAction::Cut);
+                }
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) => {
+                    self.start();
+                    return Recording::ReservedClipboard(ClipboardAction::Paste);
+                }
                 egui::Event::ModifiersChanged(modifiers) => self.add_modifiers(chord(modifiers)),
                 // Physical modifier keys carry modifier state and must never occupy the
                 // ordinary-key slot of a chord.
@@ -553,10 +588,12 @@ impl Recorder {
                 egui::Event::Key { key, pressed, repeat, modifiers, .. } => {
                     let modifiers = chord(modifiers);
                     if *pressed && *key == egui::Key::Escape {
+                        self.start();
                         return Recording::Cancelled;
                     }
                     if *pressed && !repeat {
                         if self.key.is_some_and(|previous| previous != *key) {
+                            self.start();
                             return Recording::MultipleKeys;
                         }
                         if self.key.is_none() {
@@ -576,6 +613,7 @@ impl Recorder {
                 let released_at = *self.released_at.get_or_insert(input.time);
                 if input.time - released_at >= RECORD_SETTLE_SECONDS {
                     if mac && self.modifiers.ctrl && !self.modifiers.command {
+                        self.start();
                         return Recording::UnsupportedMacControl;
                     }
                     return Recording::Complete(key_name(key, self.modifiers));
@@ -1254,6 +1292,13 @@ impl Keymap {
                         self.message = Some("Use Command instead of Control alone on macOS, or combine Control+Command.".to_owned());
                         ctx.request_repaint();
                     }
+                    Recording::ReservedClipboard(clipboard) => {
+                        self.capturing = None;
+                        self.recorder.start();
+                        self.conflict = None;
+                        self.message = Some(clipboard.reserved_message().to_owned());
+                        ctx.request_repaint();
+                    }
                     Recording::Complete(name) => {
                         self.capturing = None;
                         self.recorder.start();
@@ -1277,7 +1322,17 @@ impl Keymap {
                     }
                 }
                 ctx.input_mut(|input| {
-                    input.events.retain(|event| !matches!(event, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)));
+                    input.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::Key { .. }
+                                | egui::Event::Text(_)
+                                | egui::Event::Copy
+                                | egui::Event::Cut
+                                | egui::Event::Paste(_)
+                                | egui::Event::PasteImage(_)
+                        )
+                    });
                 });
             }
         }
@@ -1305,7 +1360,7 @@ impl Keymap {
         }
 
         let query_key = if searching { global_query.trim().to_lowercase() } else { local_query };
-        let mut action: Option<(String, &'static str)> = None;
+        let mut action: Option<RowAction> = None;
         settings::custom_rows(ui, |ui| {
             shortcuts::scope(ui, |ui| {
                 let t = Tokens::get();
@@ -1319,11 +1374,11 @@ impl Keymap {
                         .inner;
                     automation::publish(ui, &filter, "keymap:filter");
                     if filter.clicked() || (filter.gained_focus() && self.capturing.is_some()) {
-                        action = Some((String::new(), "cancel"));
+                        action = Some(RowAction::Cancel);
                     }
                 }
                 if let Some(chosen) = self.outcome(ui) {
-                    action = Some((String::new(), chosen));
+                    action = Some(chosen);
                 }
                 if self.capturing.is_some() {
                     let hint = ctx.input(|input| self.recorder.hint(input));
@@ -1335,7 +1390,7 @@ impl Keymap {
                     .flat_map(|(_, rows)| rows)
                     .map(|(spec, keys)| {
                         let slots = self.shortcut_slots(spec, keys);
-                        self.shortcut_width(ui, spec, &slots)
+                        self.shortcut_width(ui, spec, &slots, keys)
                             + if spec.editable && !keys.is_empty() && keys.len() < MAX_KEYS { (t.control_height + t.space_8) * 2.0 } else { 0.0 }
                     })
                     .fold(0.0_f32, f32::max);
@@ -1396,33 +1451,44 @@ impl Keymap {
             self.recorder.start();
         }
         match action {
-            Some((pair, "capture")) => {
-                let (id, slot) = pair.split_once('\n').unwrap_or((&pair, "0"));
-                self.start_capture(id, slot.parse().unwrap_or(0));
+            Some(RowAction::Capture(id, slot)) => {
+                self.start_capture(&id, slot);
             }
-            Some((id, "remove")) => {
+            Some(RowAction::RemoveSlot(id, slot)) => {
+                let _ = self.bind_at(&id, Some(slot), "", false);
+                self.conflict = None;
+                self.message = None;
+            }
+            Some(RowAction::ClearAll(id)) => {
                 let _ = self.clear(&id);
                 self.conflict = None;
                 self.message = None;
             }
-            Some((id, "reset")) => {
+            Some(RowAction::Reset(id)) => {
                 // A default now held by another command is refused and leaves the row unchanged;
                 // say why rather than appearing to do nothing.
                 self.conflict = None;
                 self.message = self.reset(&id).err().map(|error| error.to_string());
             }
-            Some((_, "replace")) => {
+            Some(RowAction::ReplaceConflict) => {
                 if let Some((id, key, slot, _)) = self.conflict.take() {
                     let _ = self.bind_at(&id, Some(slot), &key, true);
                 }
                 self.message = None;
             }
-            Some((_, "cancel")) => {
+            Some(RowAction::Cancel) => {
                 self.conflict = None;
                 self.message = None;
             }
-            _ => {}
+            None => {}
         }
+    }
+
+    /// Whether binding `slot` renders its own inline per-slot remove icon next to its keycap.
+    /// Single-key rows keep the row-end `Remove` button; multi-key rows show an inline `×` beside
+    /// each non-capturing binding plus a distinct row-end `Clear all` button.
+    fn slot_removable(&self, spec: &ShortcutSpec, keys: &[String], slot: usize) -> bool {
+        spec.editable && keys.len() > 1 && slot < keys.len() && !(self.capturing.as_deref() == Some(spec.id) && slot == self.slot)
     }
 
     /// Build the visible binding slots for one command row, adding a spare slot only when
@@ -1440,24 +1506,29 @@ impl Keymap {
         slots
     }
 
-    /// Total horizontal width of all binding keycaps (or active capture button) in a row.
-    fn shortcut_width(&self, ui: &egui::Ui, spec: &ShortcutSpec, slots: &[(usize, String)]) -> f32 {
+    /// Total horizontal width of all binding keycaps (or active capture button) and per-slot
+    /// remove icons in a row.
+    fn shortcut_width(&self, ui: &egui::Ui, spec: &ShortcutSpec, slots: &[(usize, String)], keys: &[String]) -> f32 {
+        let t = Tokens::get();
+        let slot_gap = if keys.len() > 1 { t.space_8 } else { t.space_16 };
         slots
             .iter()
             .map(|(slot, text)| {
-                if self.capturing.as_deref() == Some(spec.id) && *slot == self.slot {
+                let base = if self.capturing.as_deref() == Some(spec.id) && *slot == self.slot {
                     shortcuts::ContentWidth::button(ui, text)
                 } else {
                     shortcuts::shortcut_binding_width(ui, text, "Not assigned")
-                }
+                };
+                if self.slot_removable(spec, keys, *slot) { base + SLOT_REMOVE_GAP + SLOT_REMOVE_SIZE } else { base }
             })
             .sum::<f32>()
-            + slots.len().saturating_sub(1) as f32 * Tokens::get().space_16
+            + slots.len().saturating_sub(1) as f32 * slot_gap
     }
 
     /// Draw the three cells of one shortcut row (command label + customization hint, clickable
-    /// binding keycaps + hover/focus `+` button, and row-end Remove/Reset icon actions).
-    fn shortcut_row(&self, row: &mut shortcuts::TableRow<'_>, spec: &ShortcutSpec, keys: &[String]) -> Option<(String, &'static str)> {
+    /// binding keycaps + per-slot remove icons + hover/focus `+` button, and row-end
+    /// Remove/Clear-all/Reset icon actions).
+    fn shortcut_row(&self, row: &mut shortcuts::TableRow<'_>, spec: &ShortcutSpec, keys: &[String]) -> Option<RowAction> {
         let t = Tokens::get();
         let row_capturing = self.capturing.as_deref() == Some(spec.id);
         let mut action = None;
@@ -1475,20 +1546,21 @@ impl Keymap {
         row.cell(|ui| {
             let cell = ui.max_rect();
             let slots = self.shortcut_slots(spec, keys);
-            let width = self.shortcut_width(ui, spec, &slots);
+            let width = self.shortcut_width(ui, spec, &slots, keys);
             let bounds = egui::Rect::from_min_size(
                 egui::pos2(cell.left() + (cell.width() - width).max(0.0) * 0.5, cell.center().y - t.control_height * 0.5),
                 egui::vec2(width, t.control_height),
             );
             let add_id = ui.make_persistent_id(("icon_button", "plus", "Add"));
             let mut focused = ui.memory(|memory| memory.has_focus(add_id));
+            let slot_gap = if keys.len() > 1 { t.space_8 } else { t.space_16 };
             ui.scope_builder(
                 egui::UiBuilder::new().id_salt("bindings").max_rect(bounds).layout(egui::Layout::left_to_right(egui::Align::Center)),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (slot, text) in slots {
                         if slot > 0 {
-                            ui.add_space(t.space_16);
+                            ui.add_space(slot_gap);
                         }
                         let capture = if row_capturing && slot == self.slot {
                             shortcuts::button(ui, &text, shortcuts::Button::Primary)
@@ -1505,7 +1577,27 @@ impl Keymap {
                         automation::publish_enabled(ui, &capture, name, spec.editable);
                         if spec.editable && capture.clicked() {
                             capture.surrender_focus();
-                            action = Some((format!("{}\n{slot}", spec.id), "capture"));
+                            action = Some(RowAction::Capture(spec.id.to_owned(), slot));
+                        }
+                        if self.slot_removable(spec, keys, slot) {
+                            ui.add_space(SLOT_REMOVE_GAP);
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(SLOT_REMOVE_SIZE, t.control_height), egui::Sense::hover());
+                            let button_rect = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(SLOT_REMOVE_SIZE));
+                            let label = format!("Remove {text}");
+                            let remove = ui
+                                .push_id(("slot_remove", slot), |ui| shortcuts::bare_icon_button_at(ui, button_rect, "close", &label))
+                                .inner;
+                            focused |= remove.has_focus();
+                            let remove_name = if slot == 0 {
+                                format!("keymap:remove:{}", spec.id)
+                            } else {
+                                format!("keymap:remove:{}:{slot}", spec.id)
+                            };
+                            automation::publish(ui, &remove, remove_name);
+                            if remove.clicked() {
+                                remove.surrender_focus();
+                                action = Some(RowAction::RemoveSlot(spec.id.to_owned(), slot));
+                            }
                         }
                     }
                 },
@@ -1516,7 +1608,7 @@ impl Keymap {
                 automation::publish(ui, &add, format!("keymap:add:{}", spec.id));
                 if add.clicked() {
                     add.surrender_focus();
-                    action = Some((format!("{}\n{}", spec.id, keys.len()), "capture"));
+                    action = Some(RowAction::Capture(spec.id.to_owned(), keys.len()));
                 }
             }
         });
@@ -1527,15 +1619,27 @@ impl Keymap {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = t.space_4;
                 let modified = !keys_match_defaults(keys, spec.defaults);
-                for (kind, icon, relevant, label) in [("remove", "close", !keys.is_empty(), "Remove"), ("reset", "undo", modified, "Reset")] {
-                    if !relevant {
-                        continue;
-                    }
+                if keys.len() == 1 {
                     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(t.control_height), egui::Sense::hover());
-                    let button = shortcuts::bare_icon_button_at(ui, rect, icon, label);
-                    automation::publish(ui, &button, format!("keymap:{kind}:{}", spec.id));
+                    let button = shortcuts::bare_icon_button_at(ui, rect, "close", "Remove");
+                    automation::publish(ui, &button, format!("keymap:remove:{}", spec.id));
                     if button.clicked() {
-                        action = Some((spec.id.to_owned(), kind));
+                        action = Some(RowAction::RemoveSlot(spec.id.to_owned(), 0));
+                    }
+                } else if keys.len() > 1 {
+                    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(t.control_height), egui::Sense::hover());
+                    let button = shortcuts::bare_icon_button_at(ui, rect, "close", "Clear all");
+                    automation::publish(ui, &button, format!("keymap:clear:{}", spec.id));
+                    if button.clicked() {
+                        action = Some(RowAction::ClearAll(spec.id.to_owned()));
+                    }
+                }
+                if modified {
+                    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(t.control_height), egui::Sense::hover());
+                    let button = shortcuts::bare_icon_button_at(ui, rect, "undo", "Reset");
+                    automation::publish(ui, &button, format!("keymap:reset:{}", spec.id));
+                    if button.clicked() {
+                        action = Some(RowAction::Reset(spec.id.to_owned()));
                     }
                 }
             });
@@ -1545,7 +1649,7 @@ impl Keymap {
 
     /// Draw the inline recording message (reserved key, multi-key error, or conflict notice)
     /// and, when a chord clashes with another command, the Move / Cancel resolution buttons.
-    fn outcome(&self, ui: &mut egui::Ui) -> Option<&'static str> {
+    fn outcome(&self, ui: &mut egui::Ui) -> Option<RowAction> {
         let mut chosen = None;
         if let Some(message) = &self.message {
             shortcuts::text(ui, message, shortcuts::Text::Report("keymap_message", true));
@@ -1563,17 +1667,31 @@ impl Keymap {
                 let replace = shortcuts::button(ui, label, shortcuts::Button::Primary);
                 automation::publish(ui, &replace, "keymap:conflict:move");
                 if replace.clicked() {
-                    chosen = Some("replace");
+                    chosen = Some(RowAction::ReplaceConflict);
                 }
                 let cancel = shortcuts::button(ui, "Cancel", shortcuts::Button::Normal);
                 automation::publish(ui, &cancel, "keymap:conflict:cancel");
                 if cancel.clicked() {
-                    chosen = Some("cancel");
+                    chosen = Some(RowAction::Cancel);
                 }
             });
         }
         chosen
     }
+}
+
+/// Compact inline per-slot remove icon sizing for multi-key shortcut rows.
+const SLOT_REMOVE_SIZE: f32 = 16.0;
+const SLOT_REMOVE_GAP: f32 = 2.0;
+
+/// User interaction picked while drawing [`Keymap::page`], applied after the table layout pass.
+enum RowAction {
+    Capture(String, usize),
+    RemoveSlot(String, usize),
+    ClearAll(String),
+    Reset(String),
+    ReplaceConflict,
+    Cancel,
 }
 
 /// Whether one shortcut catalog entry matches the local Shortcuts filter or the active global
@@ -2489,6 +2607,164 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
         assert_eq!(rec.update_on(&multi, false, false), Recording::MultipleKeys);
+    }
+
+    #[test]
+    fn recorder_refuses_translated_clipboard_events_when_idle_and_during_settle() {
+        let input_at = |time: f64, modifiers: egui::Modifiers| {
+            let mut input = egui::InputState::default();
+            input.time = time;
+            input.modifiers = modifiers;
+            input
+        };
+        let image = std::sync::Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]));
+        let shift = egui::Modifiers { shift: true, ..egui::Modifiers::NONE };
+        let mac_cmd = egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE };
+        let mac_ctrl = egui::Modifiers { ctrl: true, ..egui::Modifiers::NONE };
+        let mac_ctrl_cmd = egui::Modifiers { ctrl: true, mac_cmd: true, command: true, ..egui::Modifiers::NONE };
+        let mac_cmd_shift = egui::Modifiers { mac_cmd: true, command: true, shift: true, ..egui::Modifiers::NONE };
+
+        let cases: &[(&str, egui::Event, ClipboardAction, egui::Modifiers, bool, bool)] = &[
+            ("linux Ctrl+C", egui::Event::Copy, ClipboardAction::Copy, CTRL, false, false),
+            ("linux Ctrl+X", egui::Event::Cut, ClipboardAction::Cut, CTRL, false, false),
+            ("linux Ctrl+V text", egui::Event::Paste("never-inspect".to_owned()), ClipboardAction::Paste, CTRL, false, false),
+            ("linux Ctrl+V empty", egui::Event::Paste(String::new()), ClipboardAction::Paste, CTRL, false, false),
+            ("linux Ctrl+V image", egui::Event::PasteImage(image.clone()), ClipboardAction::Paste, CTRL, false, false),
+            ("windows Ctrl+Insert alias", egui::Event::Copy, ClipboardAction::Copy, CTRL, true, false),
+            ("windows Shift+Delete alias", egui::Event::Cut, ClipboardAction::Cut, shift, true, false),
+            ("windows Shift+Insert text alias", egui::Event::Paste("win-secret".to_owned()), ClipboardAction::Paste, shift, true, false),
+            ("windows Shift+Insert image alias", egui::Event::PasteImage(image.clone()), ClipboardAction::Paste, shift, true, false),
+            ("macOS Cmd+C", egui::Event::Copy, ClipboardAction::Copy, mac_cmd, false, true),
+            ("macOS Cmd+X", egui::Event::Cut, ClipboardAction::Cut, mac_cmd, false, true),
+            ("macOS Cmd+V text", egui::Event::Paste("mac-secret".to_owned()), ClipboardAction::Paste, mac_cmd, false, true),
+            ("macOS Cmd+V image", egui::Event::PasteImage(image), ClipboardAction::Paste, mac_cmd, false, true),
+            ("dedicated Copy key", egui::Event::Copy, ClipboardAction::Copy, egui::Modifiers::NONE, false, false),
+        ];
+
+        for (label, event, expected, mods, windows, mac) in cases {
+            // 1. Initial/idle capture: clipboard event is refused immediately and never settles.
+            let mut rec = Recorder::default();
+            if !mods.is_none() {
+                let mut mod_down = input_at(1.0, *mods);
+                mod_down.events.push(egui::Event::ModifiersChanged(*mods));
+                assert_eq!(rec.update_on(&mod_down, *windows, *mac), Recording::Waiting, "{label} idle mod");
+            }
+            let mut clip = input_at(1.05, *mods);
+            clip.events.push(event.clone());
+            assert_eq!(rec.update_on(&clip, *windows, *mac), Recording::ReservedClipboard(*expected), "{label} idle");
+            assert_eq!(rec.key, None, "{label} idle key cleared");
+            assert_eq!(rec.released_at, None, "{label} idle released_at cleared");
+            assert_eq!(rec.update_on(&input_at(1.1, egui::Modifiers::NONE), *windows, *mac), Recording::Waiting, "{label} idle release");
+            assert_eq!(
+                rec.update_on(&input_at(1.1 + RECORD_SETTLE_SECONDS + 0.5, egui::Modifiers::NONE), *windows, *mac),
+                Recording::Waiting,
+                "{label} idle after settle"
+            );
+
+            // 2. During J's post-release settle window: modifier + clipboard event cancels J and
+            // prevents J or <mod>+J from committing after the settle deadline.
+            let mut rec = Recorder::default();
+            let mut press_j = input_at(2.0, egui::Modifiers::NONE);
+            press_j.keys_down.insert(egui::Key::J);
+            press_j.events.push(pressed(egui::Key::J, egui::Modifiers::NONE));
+            assert_eq!(rec.update_on(&press_j, *windows, *mac), Recording::Waiting, "{label} press J");
+            assert_eq!(rec.update_on(&input_at(2.1, egui::Modifiers::NONE), *windows, *mac), Recording::Waiting, "{label} release J");
+            assert_eq!(rec.released_at, Some(2.1), "{label} J settling");
+            if !mods.is_none() {
+                let mut mod_down = input_at(2.4, *mods);
+                mod_down.events.push(egui::Event::ModifiersChanged(*mods));
+                assert_eq!(rec.update_on(&mod_down, *windows, *mac), Recording::Waiting, "{label} settle mod");
+            }
+            let mut clip = input_at(2.45, *mods);
+            clip.events.push(event.clone());
+            assert_eq!(rec.update_on(&clip, *windows, *mac), Recording::ReservedClipboard(*expected), "{label} during settle");
+            assert_eq!(rec.key, None, "{label} settle key cleared");
+            assert_eq!(rec.modifiers, egui::Modifiers::NONE, "{label} settle mods cleared");
+            assert_eq!(rec.released_at, None, "{label} settle released_at cleared");
+            assert_eq!(rec.update_on(&input_at(2.5, egui::Modifiers::NONE), *windows, *mac), Recording::Waiting, "{label} settle release");
+            assert_eq!(
+                rec.update_on(&input_at(2.5 + RECORD_SETTLE_SECONDS + 0.5, egui::Modifiers::NONE), *windows, *mac),
+                Recording::Waiting,
+                "{label} settle after deadline"
+            );
+        }
+
+        // Windows raw-key clipboard aliases stay reserved on Windows and bindable elsewhere.
+        for (mods, key, expected) in [
+            (shift, egui::Key::Delete, "Shift+Delete"),
+            (CTRL, egui::Key::Insert, "Ctrl+Insert"),
+            (shift, egui::Key::Insert, "Shift+Insert"),
+            (egui::Modifiers { ctrl: true, command: true, alt: true, ..egui::Modifiers::NONE }, egui::Key::Insert, "Ctrl+Alt+Insert"),
+        ] {
+            let mut rec = Recorder::default();
+            let mut press = input_at(10.0, mods);
+            press.keys_down.insert(key);
+            press.events.push(pressed(key, mods));
+            assert_eq!(rec.update_on(&press, true, false), Recording::Waiting);
+            assert_eq!(rec.update_on(&input_at(10.1, egui::Modifiers::NONE), true, false), Recording::Waiting);
+            assert_eq!(
+                rec.update_on(&input_at(10.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), true, false),
+                Recording::Complete(expected.to_owned())
+            );
+            assert!(is_reserved_on(expected, true), "{expected} reserved on Windows");
+            assert!(!is_reserved_on(expected, false), "{expected} bindable off Windows");
+        }
+
+        // macOS Command vs physical Control distinctions on clipboard letters C/X/V:
+        // - Physical Control alone -> UnsupportedMacControl.
+        // - Control+Command -> Complete("Ctrl+Cmd+C/X/V"), bindable and dispatches on macOS.
+        // - Command+Shift+V -> Complete("Ctrl+Shift+V"), not reserved.
+        for (key, letter) in [(egui::Key::C, "C"), (egui::Key::X, "X"), (egui::Key::V, "V")] {
+            let mut rec = Recorder::default();
+            let mut press = input_at(20.0, mac_ctrl);
+            press.keys_down.insert(key);
+            press.events.push(pressed(key, mac_ctrl));
+            assert_eq!(rec.update_on(&press, false, true), Recording::Waiting);
+            assert_eq!(rec.update_on(&input_at(20.1, egui::Modifiers::NONE), false, true), Recording::Waiting);
+            assert_eq!(
+                rec.update_on(&input_at(20.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, true),
+                Recording::UnsupportedMacControl,
+                "macOS physical Control+{letter}"
+            );
+
+            let mut rec = Recorder::default();
+            let mut press = input_at(21.0, mac_ctrl_cmd);
+            press.keys_down.insert(key);
+            press.events.push(pressed(key, mac_ctrl_cmd));
+            assert_eq!(rec.update_on(&press, false, true), Recording::Waiting);
+            assert_eq!(rec.update_on(&input_at(21.1, egui::Modifiers::NONE), false, true), Recording::Waiting);
+            let chord = format!("Ctrl+Cmd+{letter}");
+            assert_eq!(rec.update_on(&input_at(21.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, true), Recording::Complete(chord.clone()));
+            let mut km = Keymap::default();
+            assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, &chord, false), Ok(()));
+            let mut dispatch = input_at(22.0, mac_ctrl_cmd);
+            dispatch.events.push(pressed(key, mac_ctrl_cmd));
+            assert!(km.consume_with(&mut dispatch, SCHEMATIC_DRAW_WIRE, ConsumeOptions { mac: true, ..ConsumeOptions::new(&[]) }));
+            assert!(dispatch.events.is_empty());
+
+            // On non-macOS, untranslated Ctrl+C/X/V still resolves to a reserved chord.
+            let mut rec = Recorder::default();
+            let mut press = input_at(23.0, CTRL);
+            press.keys_down.insert(key);
+            press.events.push(pressed(key, CTRL));
+            assert_eq!(rec.update_on(&press, false, false), Recording::Waiting);
+            assert_eq!(rec.update_on(&input_at(23.1, egui::Modifiers::NONE), false, false), Recording::Waiting);
+            let raw = format!("Ctrl+{letter}");
+            assert_eq!(rec.update_on(&input_at(23.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, false), Recording::Complete(raw.clone()));
+            assert!(is_reserved_on(&raw, false));
+        }
+
+        let mut rec = Recorder::default();
+        let mut press = input_at(24.0, mac_cmd_shift);
+        press.keys_down.insert(egui::Key::V);
+        press.events.push(pressed(egui::Key::V, mac_cmd_shift));
+        assert_eq!(rec.update_on(&press, false, true), Recording::Waiting);
+        assert_eq!(rec.update_on(&input_at(24.1, egui::Modifiers::NONE), false, true), Recording::Waiting);
+        assert_eq!(
+            rec.update_on(&input_at(24.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, true),
+            Recording::Complete("Ctrl+Shift+V".to_owned())
+        );
+        assert!(!is_reserved_on("Ctrl+Shift+V", false));
     }
 
     fn pressed(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {

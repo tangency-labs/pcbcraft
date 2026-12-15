@@ -3,7 +3,7 @@
 //! reserved-key refusals, Escape/Cancel/Apply/Restore defaults lifecycle, global search, and
 //! live MCP automation targets.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use eframe::App as _;
 use egui::{Key, Modifiers, ViewportId, accesskit::Toggled};
@@ -174,55 +174,129 @@ fn custom_shortcuts_alternate_chords_up_to_max_remove_reset_and_changed_hint() -
     open_shortcuts_on_schematic(&mut h);
     set_filter(&mut h, "schematic.draw_wire")?;
 
-    // Hovering the binding cell reveals the `+` alternate-chord button.
-    let cap_rect = require_target(&h, "keymap:capture:schematic.draw_wire")?.rect;
-    h.hover_at(cap_rect.center());
-    h.run();
-    click_target(&mut h, "keymap:add:schematic.draw_wire")?;
-    record_and_settle(&mut h, Modifiers::NONE, Key::F6);
-
-    assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W", "F6"]);
-    h.get_by_label("Changed by you");
-    assert!(find_target(&h, "keymap:capture:schematic.draw_wire:1").is_some());
-    assert!(find_target(&h, "keymap:remove:schematic.draw_wire").is_some());
-    assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_some());
-
-    // Confirm with OK and verify both W and F6 dispatch Draw wire.
-    click(&mut h, "OK");
-    h.key_press(Key::F6);
-    h.run();
-    assert!(is_toggled(&h, "Draw wire (W)"));
-    h.key_press(Key::Escape);
-    h.run();
-    assert!(!is_toggled(&h, "Draw wire (W)"));
-    h.key_press(Key::W);
-    h.run();
-    assert!(is_toggled(&h, "Draw wire (W)"));
-    h.key_press(Key::Escape);
-    h.run();
-
-    // Fill up to MAX_KEYS and verify `+` is no longer offered once at the cap.
-    click(&mut h, "Preferences");
-    click(&mut h, "Shortcuts");
-    set_filter(&mut h, "schematic.draw_wire")?;
-    for key in [Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F7] {
+    // Hovering the binding cell reveals the `+` alternate-chord button; add two alternates so
+    // Draw wire has three bindings: [W, F6, J].
+    for key in [Key::F6, Key::J] {
         let cap_rect = require_target(&h, "keymap:capture:schematic.draw_wire")?.rect;
         h.hover_at(cap_rect.center());
         h.run();
         click_target(&mut h, "keymap:add:schematic.draw_wire")?;
         record_and_settle(&mut h, Modifiers::NONE, key);
     }
+
+    assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W", "F6", "J"]);
+    h.get_by_label("Changed by you");
+    assert!(find_target(&h, "keymap:capture:schematic.draw_wire:1").is_some());
+    assert!(find_target(&h, "keymap:capture:schematic.draw_wire:2").is_some());
+    assert!(find_target(&h, "keymap:remove:schematic.draw_wire").is_some());
+    assert!(find_target(&h, "keymap:remove:schematic.draw_wire:1").is_some());
+    assert!(find_target(&h, "keymap:remove:schematic.draw_wire:2").is_some());
+    assert!(find_target(&h, "keymap:clear:schematic.draw_wire").is_some());
+    assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_some());
+
+    // Removing the middle alternate (slot 1: F6) preserves the two survivors [W, J] in order.
+    click_target(&mut h, "keymap:remove:schematic.draw_wire:1")?;
+    assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W", "J"]);
+    assert!(find_target(&h, "keymap:capture:schematic.draw_wire:2").is_none());
+    assert!(find_target(&h, "keymap:remove:schematic.draw_wire:2").is_none());
+    assert!(find_target(&h, "keymap:remove:schematic.draw_wire:1").is_some());
+    assert!(find_target(&h, "keymap:clear:schematic.draw_wire").is_some());
+
+    // Confirm with OK: persisted JSON keeps [W, J] in order; both survivors dispatch and F6 stops.
+    click(&mut h, "OK");
+    let mut storage = MemoryStorage::default();
+    h.state_mut().save(&mut storage);
+    let saved = storage.0.get(keymap::STORAGE_KEY).cloned().unwrap_or_default();
+    assert_eq!(keymap::Keymap::parse(&saved).keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W", "J"]);
+
+    h.key_press(Key::F6);
+    h.run();
+    assert!(!is_toggled(&h, "Draw wire (W)"), "removed middle alternate F6 must not dispatch");
+    h.key_press(Key::J);
+    h.run();
+    assert!(is_toggled(&h, "Draw wire (W)"), "surviving alternate J must dispatch");
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(!is_toggled(&h, "Draw wire (W)"));
+    h.key_press(Key::W);
+    h.run();
+    assert!(is_toggled(&h, "Draw wire (W)"), "surviving primary W must dispatch");
+    h.key_press(Key::Escape);
+    h.run();
+
+    // Remove slot 0 (W) leaving only [J], then remove the final remaining key J.
+    click(&mut h, "Preferences");
+    click(&mut h, "Shortcuts");
+    set_filter(&mut h, "schematic.draw_wire")?;
+    click_target(&mut h, "keymap:remove:schematic.draw_wire")?;
+    assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["J"]);
+    assert!(find_target(&h, "keymap:clear:schematic.draw_wire").is_none(), "single-key row uses Remove, not Clear all");
+    assert!(find_target(&h, "keymap:remove:schematic.draw_wire").is_some());
+
+    click_target(&mut h, "keymap:remove:schematic.draw_wire")?;
+    assert!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE).is_empty());
+    h.get_by_label("Not assigned");
+    assert!(find_target(&h, "keymap:remove:schematic.draw_wire").is_none());
+    assert!(find_target(&h, "keymap:clear:schematic.draw_wire").is_none());
+    assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_some());
+
+    click(&mut h, "OK");
+    let mut unassigned_storage = MemoryStorage::default();
+    h.state_mut().save(&mut unassigned_storage);
+    let saved_empty = unassigned_storage.0.get(keymap::STORAGE_KEY).cloned().unwrap_or_default();
+    assert!(keymap::Keymap::parse(&saved_empty).keys(keymap::SCHEMATIC_DRAW_WIRE).is_empty());
+    for key in [Key::W, Key::J, Key::F6] {
+        h.key_press(key);
+        h.run();
+        assert!(!is_toggled(&h, "Draw wire"), "unassigned action must not dispatch on {key:?}");
+    }
+
+    // Reset back to W, then fill up to MAX_KEYS (8) and verify `+` disappears at the cap,
+    // per-slot removal drops one slot and re-enables `+`, and Clear all empties the rest.
+    click(&mut h, "Preferences");
+    click(&mut h, "Shortcuts");
+    set_filter(&mut h, "schematic.draw_wire")?;
+    click_target(&mut h, "keymap:reset:schematic.draw_wire")?;
+    assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W"]);
+    assert!(h.query_by_label("Changed by you").is_none());
+    assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_none());
+
+    for key in [Key::F6, Key::F1, Key::F2, Key::F3, Key::F4, Key::F5, Key::F7] {
+        let cap_rect = require_target(&h, "keymap:capture:schematic.draw_wire")?.rect;
+        h.hover_at(cap_rect.center());
+        h.run();
+        click_target(&mut h, "keymap:add:schematic.draw_wire")?;
+        record_and_settle(&mut h, Modifiers::NONE, key);
+    }
+    assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W", "F6", "F1", "F2", "F3", "F4", "F5", "F7"]);
     assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE).len(), keymap::MAX_KEYS);
     let cap_rect = require_target(&h, "keymap:capture:schematic.draw_wire")?.rect;
     h.hover_at(cap_rect.center());
     h.run();
     assert!(find_target(&h, "keymap:add:schematic.draw_wire").is_none());
+    for slot in 0..keymap::MAX_KEYS {
+        let name = if slot == 0 {
+            "keymap:remove:schematic.draw_wire".to_owned()
+        } else {
+            format!("keymap:remove:schematic.draw_wire:{slot}")
+        };
+        assert!(find_target(&h, &name).is_some(), "missing per-slot remove target {name}");
+    }
 
-    // Remove clears all bindings and shows "Not assigned".
-    click_target(&mut h, "keymap:remove:schematic.draw_wire")?;
+    // Remove one middle slot (slot 4: F3) from the 8-key row; 7 survive in order and `+` returns.
+    click_target(&mut h, "keymap:remove:schematic.draw_wire:4")?;
+    assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W", "F6", "F1", "F2", "F4", "F5", "F7"]);
+    let cap_rect = require_target(&h, "keymap:capture:schematic.draw_wire")?.rect;
+    h.hover_at(cap_rect.center());
+    h.run();
+    assert!(find_target(&h, "keymap:add:schematic.draw_wire").is_some(), "`+` must reappear below MAX_KEYS");
+
+    // Distinct Clear all removes every remaining binding and shows "Not assigned".
+    click_target(&mut h, "keymap:clear:schematic.draw_wire")?;
     assert!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE).is_empty());
     h.get_by_label("Not assigned");
     assert!(find_target(&h, "keymap:remove:schematic.draw_wire").is_none());
+    assert!(find_target(&h, "keymap:clear:schematic.draw_wire").is_none());
     assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_some());
 
     // Reset restores the default W and removes the "Changed by you" hint and Reset icon.
@@ -357,19 +431,23 @@ fn custom_shortcuts_mcp_automation_targets_cover_shortcuts_workflow() -> TestRes
     open_shortcuts_on_schematic(&mut h);
     set_filter(&mut h, "schematic.draw_wire")?;
 
-    // Base targets: filter, primary capture, remove.
+    // Base targets: filter, primary capture, remove (single-key row has no Clear all).
     assert!(find_target(&h, "keymap:filter").is_some_and(|t| t.enabled));
     let capture = require_target(&h, "keymap:capture:schematic.draw_wire")?;
     assert!(capture.enabled);
     assert!(find_target(&h, "keymap:remove:schematic.draw_wire").is_some_and(|t| t.enabled));
+    assert!(find_target(&h, "keymap:clear:schematic.draw_wire").is_none());
 
-    // Hovering publishes add; adding an alternate publishes slot :1 and reset.
+    // Hovering publishes add; adding an alternate publishes slot :1 capture/remove, clear, and reset.
     h.hover_at(capture.rect.center());
     h.run();
     assert!(find_target(&h, "keymap:add:schematic.draw_wire").is_some_and(|t| t.enabled));
     click_target(&mut h, "keymap:add:schematic.draw_wire")?;
     record_and_settle(&mut h, Modifiers::NONE, Key::F9);
     assert!(find_target(&h, "keymap:capture:schematic.draw_wire:1").is_some_and(|t| t.enabled));
+    assert!(find_target(&h, "keymap:remove:schematic.draw_wire").is_some_and(|t| t.enabled));
+    assert!(find_target(&h, "keymap:remove:schematic.draw_wire:1").is_some_and(|t| t.enabled));
+    assert!(find_target(&h, "keymap:clear:schematic.draw_wire").is_some_and(|t| t.enabled));
     assert!(find_target(&h, "keymap:reset:schematic.draw_wire").is_some_and(|t| t.enabled));
 
     // Conflict publishes both conflict action targets.
@@ -778,5 +856,83 @@ fn custom_shortcuts_global_search_cursor_and_enter_reveal_scroll_into_view() -> 
     assert!(find_target(&h, "keymap:capture:library.properties").is_some(), "Library Editors neighbors should be visible once search clears");
     assert!(find_target(&h, "keymap:filter").is_none());
     assert_eq!(repaint_delay(&h), Duration::ZERO);
+    Ok(())
+}
+
+#[test]
+fn custom_shortcuts_translated_clipboard_events_refused_without_leaking_or_committing() -> TestResult {
+    let mut h = new_harness(PcbApp::default());
+    open_shortcuts_on_schematic(&mut h);
+    set_filter(&mut h, "schematic.draw_wire")?;
+
+    let image = Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]));
+    let cases = [
+        ("Copy", egui::Event::Copy, "Copy shortcut is reserved by PCBCraft"),
+        ("Cut", egui::Event::Cut, "Cut shortcut is reserved by PCBCraft"),
+        ("Paste text", egui::Event::Paste("secret-clipboard-never-leak".to_owned()), "Paste shortcut is reserved by PCBCraft"),
+        ("Paste image", egui::Event::PasteImage(image), "Paste shortcut is reserved by PCBCraft"),
+    ];
+
+    for (label, event, expected_message) in &cases {
+        // 1. Initial capture: translated clipboard event stops capture, shows inline refusal,
+        // never leaks into the filter or UI, and leaves bindings untouched after settle.
+        click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+        h.get_by_label("Press a key...");
+        h.event(egui::Event::ModifiersChanged(Modifiers::COMMAND));
+        h.event(event.clone());
+        h.step();
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        for _ in 0..15 {
+            h.step();
+        }
+        h.run();
+
+        assert!(h.query_by_label("Press a key...").is_none(), "{label} idle should stop capture");
+        h.get_by_label(*expected_message);
+        assert!(h.query_by_label("secret-clipboard-never-leak").is_none());
+        assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W"], "{label} idle must not mutate bindings");
+        assert!(find_target(&h, "keymap:capture:schematic.draw_wire").is_some(), "{label} must not leak into filter");
+
+        // 2. During J's post-release settle interval: holding a modifier and sending a translated
+        // clipboard event cancels the pending J candidate so neither J nor Ctrl+J commits.
+        click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+        h.event(egui::Event::Key { key: Key::J, physical_key: Some(Key::J), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::Key { key: Key::J, physical_key: Some(Key::J), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+        for _ in 0..3 {
+            h.step();
+        }
+        h.get_by_label("Saving shortcut…");
+        assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W"]);
+
+        h.event(egui::Event::ModifiersChanged(Modifiers::COMMAND));
+        h.step();
+        h.event(event.clone());
+        h.step();
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        for _ in 0..15 {
+            h.step();
+        }
+        h.run();
+
+        assert!(h.query_by_label("Press a key...").is_none(), "{label} settle should stop capture");
+        h.get_by_label(*expected_message);
+        assert_eq!(
+            h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE),
+            vec!["W"],
+            "{label} during settle must not commit J or Ctrl+J"
+        );
+    }
+
+    // 3. Non-recording clipboard handling remains intact: pasting into the local filter works
+    // normally when capture is inactive.
+    click_target(&mut h, "keymap:filter")?;
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.key_press(Key::Backspace);
+    h.event(egui::Event::Paste("file.save".to_owned()));
+    h.run();
+    h.run();
+    assert!(find_target(&h, "keymap:capture:file.save").is_some(), "non-recording Paste should still populate the filter");
+    assert!(find_target(&h, "keymap:capture:schematic.draw_wire").is_none());
     Ok(())
 }
