@@ -1,9 +1,32 @@
 # Compare two versions of a board
 
+## In PCB Layout
+
+Open **Analyze → Reports → Compare** and choose an earlier copy of the project: the
+entry file of a project folder, or a `.pc` archive. The copy is only read. The card
+lists what changed on the board since then and updates after every edit, including
+edits that are not saved yet.
+
+- **Show** chooses what the canvas draws. *Both versions* draws the current board
+  with the old and new place of each change. *Current version* leaves out the old
+  places. *Earlier version* draws the earlier board itself, which cannot be edited;
+  starting a tool returns to the current board, and it cannot be chosen while a tool is
+  active. Copper fill and teardrops of the earlier board are not drawn.
+- New objects are green, removed ones red and changed ones in the highlight colour.
+  Places that the current board no longer has are dashed. Marks follow the layer
+  visibility of the pane, except vias and the box around a changed part.
+- Choosing a row moves the view to the object and lists its old and new values.
+- **Also changed** names other board data that differs, such as rules or the stackup.
+
+A live MCP session starts the same comparison with `app.compare_board`, which takes
+the pane and the path, and reads the result from `inspect_editor` under
+`board.compare`. It lists at most 256 changes; the card lists them all.
+
+## Over headless MCP
+
 A headless MCP session compares its board with an earlier copy of the project
 through [`file.compare_board`](../automation/headless-mcp.md). It opens the
-earlier copy read-only and changes neither version. The desktop app has no view
-for it yet ([#1457](https://github.com/tangency-labs/pcbcraft/issues/1457)).
+earlier copy read-only and changes neither version.
 
 The engine function behind it, `board::diff::compare`, takes two immutable
 project revisions and an explicit board address. The address must identify the
@@ -49,5 +72,6 @@ placements last, and sets `truncated` if any were left out. A limit of zero asks
 for counts only. Larger limits are refused.
 
 The comparison does not resolve geometry or connectivity, so it does not say
-which net a track belongs to. It does not compute copper fill or routed length,
-draw an overlay, or compare the schematic.
+which net a track belongs to. It does not compute copper fill or routed length, or
+compare the schematic. It cannot open a Git commit yet
+([#1457](https://github.com/tangency-labs/pcbcraft/issues/1457)).
