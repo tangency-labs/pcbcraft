@@ -4991,21 +4991,137 @@ fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
     ids
 }
 
-/// A single cleanup can trim both straight legs and remove the intervening arc whole.
+/// A single cleanup can trim both straight legs and remove the intervening arc whole, whether the
+/// arc spans a wide radius or collapses to a stub-sized corner inside the straight legs' round ends.
 #[test]
 fn split_straight_legs_around_a_removed_arc() {
-    let (mut s, front, _) = blank_two_layer_board();
-    let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], 2 * MM);
-    assert_eq!((straight.len(), arcs.len()), (2, 1));
+    for radius_nm in [2 * MM, DEFAULT_WIDTH_NM / 2] {
+        let (mut s, front, _) = blank_two_layer_board();
+        let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], radius_nm);
+        assert_eq!((straight.len(), arcs.len()), (2, 1), "radius {radius_nm}");
+        let route = [at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)];
+        let revision = s.revision();
+        let preview = reroute(&mut s, front, DEFAULT_WIDTH_NM, &route, true);
+        assert_eq!(s.revision(), revision, "dry run edits nothing for radius {radius_nm}");
+        let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &route, false);
+        assert_eq!(s.revision(), revision + 1, "single undo step for radius {radius_nm}");
+        for rep in [&preview, &report] {
+            assert_eq!(rep["changed"], true, "radius {radius_nm}: {rep}");
+            assert_eq!(ids(rep, "removed_arcs"), arcs, "radius {radius_nm}");
+            assert_eq!(ids(rep, "removed_tracks"), sorted(straight.clone()), "radius {radius_nm}");
+            assert_eq!(rep["split_tracks"].as_array().unwrap().len(), 2, "radius {radius_nm}");
+        }
+        assert_eq!((all_tracks(&s).len(), all_arcs(&s).len()), (4, 0), "radius {radius_nm}");
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(all_tracks(&s), sorted(straight), "radius {radius_nm}");
+        assert_eq!(all_arcs(&s), arcs, "radius {radius_nm}");
+        s.apply("edit.redo", &json!({})).unwrap();
+        assert_eq!((all_tracks(&s).len(), all_arcs(&s).len()), (4, 0), "radius {radius_nm}");
+    }
+}
+
+/// Splitting straight legs across a short straight corner stub deletes the stub when eligible, and
+/// cancels the island's cleanup with the stub reported when it is locked or wider (lock takes
+/// precedence over width).
+#[test]
+fn split_straight_legs_around_a_straight_corner_stub_respects_lock_and_width() {
+    let step = DEFAULT_WIDTH_NM / 4;
     let route = [at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)];
-    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &route, false);
-    assert_eq!(ids(&report, "removed_arcs"), arcs);
-    assert_eq!(ids(&report, "removed_tracks"), sorted(straight.clone()));
-    assert_eq!(report["split_tracks"].as_array().unwrap().len(), 2);
-    assert_eq!((all_tracks(&s).len(), all_arcs(&s).len()), (4, 0));
-    s.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(all_tracks(&s), sorted(straight));
-    assert_eq!(all_arcs(&s), arcs);
+    let cases = [(false, DEFAULT_WIDTH_NM), (true, DEFAULT_WIDTH_NM), (false, 2 * DEFAULT_WIDTH_NM), (true, 2 * DEFAULT_WIDTH_NM)];
+    for (locked, stub_width_nm) in cases {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM - step, 0)]);
+        let leg1 = all_tracks(&s)[0];
+        add(&mut s, front, stub_width_nm, &[at(20 * MM - step, 0), at(20 * MM, step)]);
+        let stub = all_tracks(&s).into_iter().find(|&id| id != leg1).unwrap();
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(20 * MM, step), at(20 * MM, 20 * MM)]);
+        let leg2 = all_tracks(&s).into_iter().find(|&id| id != leg1 && id != stub).unwrap();
+        let original = sorted(vec![leg1, stub, leg2]);
+        if locked {
+            let params = json!({"board":board(&s),"tracks":[stub],"locked":true,"expected_revision":s.revision()});
+            s.apply(SET_COPPER_LOCKED, &params).unwrap();
+        }
+        let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &route, false);
+        let wider = stub_width_nm > DEFAULT_WIDTH_NM;
+        if !locked && !wider {
+            assert_eq!(report["changed"], true, "{report}");
+            assert_eq!(ids(&report, "removed_tracks"), original);
+            assert_eq!(report["split_tracks"].as_array().unwrap().len(), 2);
+            assert_eq!(ids(&report, "kept_locked"), Vec::<Uuid>::new());
+            assert_eq!(ids(&report, "kept_narrower"), Vec::<Uuid>::new());
+            assert_eq!(all_tracks(&s).len(), 4);
+            s.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(all_tracks(&s), original);
+        } else {
+            assert_eq!(report["changed"], false, "locked={locked} wider={wider}: {report}");
+            assert_eq!(ids(&report, "removed_tracks"), Vec::<Uuid>::new());
+            assert_eq!(report["split_tracks"].as_array().unwrap().len(), 0);
+            assert_eq!(ids(&report, "kept_locked"), if locked { vec![stub] } else { Vec::new() });
+            assert_eq!(ids(&report, "kept_narrower"), if !locked && wider { vec![stub] } else { Vec::new() });
+            let after = all_tracks(&s);
+            assert!(original.iter().all(|id| after.contains(id)));
+            assert_eq!(after.len(), 5);
+        }
+    }
+}
+
+/// Displaced copper touching a corner stub keeps that stub intact even while the surrounding
+/// straight legs split.
+#[test]
+fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
+    let route = [at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)];
+
+    // 1) A displaced track connects the corner vertex to the new route: both straight legs split,
+    // while the displaced track keeps the stub-sized corner arc attached and intact.
+    {
+        let (mut s, front, _) = blank_two_layer_board();
+        let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], DEFAULT_WIDTH_NM / 2);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(30 * MM, 0), at(30 * MM, 16 * MM)]);
+        let displaced = all_tracks(&s).into_iter().find(|id| !straight.contains(id)).unwrap();
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": route,
+            "replacements": [{"track": displaced, "points": [at(20 * MM, 0), at(4 * MM, 16 * MM)]}],
+            "remove_loops": true,
+            "expected_revision": s.revision(),
+        });
+        let report = s.execute(ADD_TRACKS, &params).unwrap()["loop_removal"].clone();
+        assert_eq!(report["changed"], true, "{report}");
+        assert_eq!(ids(&report, "removed_tracks"), sorted(straight));
+        assert_eq!(ids(&report, "removed_arcs"), Vec::<Uuid>::new());
+        assert_eq!(report["split_tracks"].as_array().unwrap().len(), 2);
+        assert_eq!(all_arcs(&s), arcs);
+        assert!(all_tracks(&s).contains(&displaced));
+    }
+
+    // 2) A displaced via lands on the corner vertex: the corner stays pinned so one straight leg
+    // splits, the other leg remains to keep the displaced via connected, and the corner arc stays.
+    {
+        let (mut s, front, _) = blank_two_layer_board();
+        let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], DEFAULT_WIDTH_NM / 2);
+        s.apply(ADD_VIA, &json!({"board":board(&s),"at":at(30 * MM, 0),"expected_revision":s.revision()})).unwrap();
+        let via = all_vias(&s)[0];
+        let params = json!({
+            "board": board(&s),
+            "layer": front,
+            "width_nm": DEFAULT_WIDTH_NM,
+            "points": route,
+            "via_moves": [{"via": via, "at": at(20 * MM, 0)}],
+            "remove_loops": true,
+            "expected_revision": s.revision(),
+        });
+        let report = s.execute(ADD_TRACKS, &params).unwrap()["loop_removal"].clone();
+        assert_eq!(report["changed"], true, "{report}");
+        assert_eq!(ids(&report, "removed_tracks").len(), 1);
+        assert!(straight.contains(&ids(&report, "removed_tracks")[0]));
+        assert_eq!(ids(&report, "removed_arcs"), Vec::<Uuid>::new());
+        assert_eq!(ids(&report, "removed_vias"), Vec::<Uuid>::new());
+        assert_eq!(report["split_tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(all_arcs(&s), arcs);
+        assert_eq!(all_vias(&s), vec![via]);
+    }
 }
 
 /// An arc elsewhere on the board neither stops loop removal nor changes itself.

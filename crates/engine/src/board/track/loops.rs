@@ -1552,7 +1552,7 @@ impl IslandContext<'_> {
         // so any whole deletion of an island's only board-local assignment is caught here.
         let mut lost_local_net_tracks: Vec<Uuid> = Vec::new();
         let mut finalize_steps = 0usize;
-        for (local_ti, removed_subs) in removed_sub_edges {
+        for (&local_ti, removed_subs) in &removed_sub_edges {
             finalize_steps = finalize_steps.saturating_add(1);
             if finalize_steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
@@ -1624,7 +1624,7 @@ impl IslandContext<'_> {
             return Ok(IslandOutcome { kept_locked, kept_narrower, kept_vias, ..IslandOutcome::default() });
         }
 
-        let kept_stubs = self.remove_stubs_async(&stubs, &verts, &edges, &adj, &mut outcome).await;
+        let kept_stubs = self.remove_stubs_async(&stubs, &verts, &edges, &adj, &removed_sub_edges, &mut outcome).await;
 
         // Verify exact surviving-copper connectivity and split-tail isolation before publishing
         // removals: if deleting the planned old chains or split spans would split any surviving
@@ -1694,15 +1694,20 @@ impl IslandContext<'_> {
         verts: &[Vertex],
         edges: &[Edge],
         adj: &[Vec<(usize, usize)>],
+        removed_sub_edges: &BTreeMap<usize, BTreeSet<usize>>,
         outcome: &mut IslandOutcome,
     ) -> KeptStubs {
         let mut kept = KeptStubs::default();
-        if outcome.removed_tracks.is_empty() {
+        if removed_sub_edges.is_empty() {
             return kept;
         }
         let strand = |local: usize| self.island_tracks.get(local).and_then(|&index| self.tracks.get(index));
         let mut steps = 0usize;
         for (&vertex, stubs) in stubs {
+            steps = steps.saturating_add(1);
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
             let (Some(vert), Some(neighbors)) = (verts.get(vertex), adj.get(vertex)) else { continue };
             let mut used = vert.has_pad || vert.has_added || vert.has_displaced || neighbors.is_empty();
             for &(edge, _) in neighbors {
@@ -1712,7 +1717,9 @@ impl IslandContext<'_> {
                 }
                 used = used
                     || edges.get(edge).is_none_or(|edge| {
-                        edge.is_added || strand(edge.track_local).is_none_or(|track| !outcome.removed_tracks.contains(&track.id()))
+                        edge.is_added
+                            || edge.is_displaced
+                            || !removed_sub_edges.get(&edge.track_local).is_some_and(|subs| subs.contains(&edge.sub_index))
                     });
                 if used {
                     break;
@@ -1734,11 +1741,14 @@ impl IslandContext<'_> {
             if used {
                 continue;
             }
-            for stub in stubs.iter().filter_map(|&local| strand(local)) {
+            for &local in stubs {
                 steps = steps.saturating_add(1);
                 if steps.is_multiple_of(WORK_CHUNK) {
                     yield_unit().await;
                 }
+                let Some(stub) = strand(local) else {
+                    continue;
+                };
                 if self.is_protected_track(stub, false) {
                     kept.locked.push(stub.id());
                 } else if stub.width_nm() > self.new_width_nm {
