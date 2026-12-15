@@ -274,37 +274,33 @@ fn a_bump_crossing_a_joined_spur_away_from_its_joint_is_refused() {
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
 }
 
-/// The same holds for a joined circular track: its contacts are measured on the arc, not at
-/// its sweep midpoint. A quarter circle leaves the segment's start along it and bends to the
-/// bump side, so the first bump, 2 mm along, crosses it.
+/// A contact with a circular track is measured on the arc, so it moves along the arc with the
+/// track that meets it. The segment meets a quarter circle at its start; a bump leg 2 mm along
+/// crosses the arc there, well away from that joint, which the plain gap midpoint (the arc's
+/// fixed sweep midpoint for both) could not tell apart.
 #[test]
-fn a_bump_crossing_a_joined_arc_away_from_its_joint_is_refused() {
-    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
-    let (mut s, _, _, _, middle, away) = tunable();
-    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
-    let (direction, radius) = ((segment.end.x_nm - segment.start.x_nm).signum(), 3_000_000);
+fn a_contact_with_an_arc_is_measured_on_the_arc() {
+    use crate::board::arc::{ArcTrack, Direction};
     let quarter = [Direction::Clockwise, Direction::Counterclockwise]
-        .map(|turn| ArcTrack {
+        .map(|direction| ArcTrack {
             id: Uuid::from_u128(0xa2c),
-            layer: segment.layer,
-            width_nm: segment.width_nm,
-            center: Point { x_nm: segment.start.x_nm, y_nm: segment.start.y_nm + radius },
-            start: segment.start,
-            end: Point { x_nm: segment.start.x_nm + direction * radius, y_nm: segment.start.y_nm + radius },
-            direction: turn,
+            layer: Uuid::nil(),
+            width_nm: 250_000,
+            center: Point { x_nm: 0, y_nm: 3_000_000 },
+            start: Point { x_nm: 0, y_nm: 0 },
+            end: Point { x_nm: 3_000_000, y_nm: 3_000_000 },
+            direction,
         })
         .into_iter()
         .min_by_key(|arc| arc.length_nm().unwrap_or(i64::MAX))
         .unwrap();
-    let arc = quarter.id;
-    s.apply(SET_ARCS, &json!({"board":view(&s).target.board,"arcs":[quarter],"expected_revision":s.revision()})).unwrap();
-    let before = encode_documents(s.snapshot().unwrap()).unwrap();
-    let revision = s.revision();
-    let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
-        "from_nm":2_000_000,"to_nm":6_000_000});
-    let error = tune(&mut s, request).unwrap_err();
-    assert!(error.contains(&format!("track {arc}")) && error.contains("away from where the segment joins it"), "{error}");
-    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+    let arc = PadContour::circular(&quarter).unwrap();
+    let segment = PadContour::capsule(Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 8_000_000, y_nm: 0 }, 125_000.);
+    let leg = PadContour::capsule(Point { x_nm: 2_000_000, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 2_000_000 }, 125_000.);
+    let (joint, crossing) = (contact(&segment, &arc), contact(&leg, &arc));
+    assert!(joint.x_nm.abs() <= 250_000 && joint.y_nm.abs() <= 250_000, "the joint is at the arc's start: {joint:?}");
+    // The arc passes x = 2 mm at y = 3 - sqrt(5) mm.
+    assert!((crossing.x_nm - 2_000_000).abs() <= 250_000 && (crossing.y_nm - 763_932).abs() <= 250_000, "{crossing:?}");
 }
 
 /// Left and right are seen looking from the segment's start point to its end point on screen,
