@@ -1330,9 +1330,12 @@ destination; generation alone is not a successful save. On desktop,
 **Open in Manufacturing after an output run** is on by default and opens or
 focuses the Manufacturing workspace with the saved ZIP once saving completes.
 Automatic review waits for pending design rules and reference copper checks to
-finish or be canceled. If you switch projects while the ZIP is loading, the
-previous project's automatic read won't replace the displayed package or report
-an error. Clear the option to show only the save notice. This per-user preference is saved with
+finish or be canceled. It also waits while you edit a Pair width or gap, even
+before picking the first pad, or type a new length or zone value in PCB
+Properties. Press Enter to apply the value before review opens. If you switch
+projects while the ZIP is loading, the previous project's automatic read won't
+replace the displayed package or report an error. Clear the option to show only
+the save notice. This per-user preference is saved with
 your app settings, is never stored in the project, output recipes or archive,
 and does not change the exported ZIP. Run DRC first: outputs do not
 check the design. **Generate assembly drawing** in the same form saves the board's

@@ -986,12 +986,17 @@ pub(crate) fn queue_canvas_export(h: &mut Harness<'_, PcbApp>) {
     assert!(h.state().fabrication_exports.captured.is_some(), "{:?}", h.state().message);
 }
 
-/// Deliver the save while a canvas gesture still owns focus.
-pub(crate) fn finish_canvas_export(h: &mut Harness<'_, PcbApp>, dir: &std::path::Path) {
+/// Deliver a real ZIP without advancing the frame that decides whether to open it.
+fn deliver_canvas_export(h: &mut Harness<'_, PcbApp>, dir: &std::path::Path) {
     let path = dir.join("canvas.zip");
     std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
-    let view = h.state().views.active.id();
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+}
+
+/// Deliver the save while a canvas gesture still owns focus.
+pub(crate) fn finish_canvas_export(h: &mut Harness<'_, PcbApp>, dir: &std::path::Path) {
+    let view = h.state().views.active.id();
+    deliver_canvas_export(h, dir);
     h.run_steps(3);
     assert_eq!(h.state().views.active.id(), view);
     assert!(h.state().fabrication_exports.auto_open_pending());
@@ -1226,6 +1231,68 @@ fn automatic_review_waits_for_a_catalog_drop() {
         assert_canvas_review(&mut h, editor);
         assert_eq!(h.state().session.revision(), revision + 1);
     }
+}
+
+/// Pair can own uncommitted ribbon text before the first pad. Enter must apply it
+/// before review disarms the tool; explicit cancellation must not resurrect it.
+#[test]
+fn automatic_review_waits_for_pair_size_edits_before_pickup() {
+    use crate::board_tracks::pair::Size;
+    for (index, size, label) in [(0, Size::Width, "Differential pair track width"), (1, Size::Gap, "Differential pair gap")] {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut h = pending_canvas_export();
+            let editor = h.state().views.active.id();
+            h.state_mut().start_route_pair();
+            h.run();
+            h.get_by_label(label).focus();
+            h.run();
+            let focus = h.ctx.memory(|memory| memory.focused()).expect("pair size field has focus");
+            let pair = &h.state().views.active.board.tracks.pair;
+            assert!(pair.tool && !pair.routing() && pair.editing[index]);
+            assert!(!h.state().views.active.board.tracks.has_pending_edit(), "focus alone is idle");
+            clear_name(&mut h);
+            h.get_by_label(label).type_text("0.425 mm");
+            h.run();
+            finish_canvas_export(&mut h, dir.path());
+            assert_eq!(h.ctx.memory(|memory| memory.focused()), Some(focus));
+            let pair = &h.state().views.active.board.tracks.pair;
+            assert!(pair.tool && !pair.routing() && pair.editing[index] && pair.edited[index]);
+            assert_eq!(pair.text[index], "0.425 mm");
+            assert_eq!(pair.chosen(size), None);
+            if cancel {
+                h.state_mut().views.active.board.tracks.cancel();
+            } else {
+                h.key_press(Key::Enter);
+            }
+            assert_canvas_review(&mut h, editor);
+            assert_eq!(h.state().views.active.board.tracks.pair.chosen(size), (!cancel).then_some(425_000));
+            assert!(!h.state().fabrication_exports.auto_open_pending());
+        }
+    }
+}
+
+/// An old edit on one field and focus on the other are not a pending edit.
+#[test]
+fn automatic_review_opens_with_an_idle_pair_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let editor = h.state().views.active.id();
+    h.state_mut().start_route_pair();
+    h.run();
+    let width = "Differential pair track width";
+    h.get_by_label(width).focus();
+    h.run();
+    clear_name(&mut h);
+    h.get_by_label(width).type_text("0.425 mm");
+    h.run();
+    h.get_by_label("Differential pair gap").focus();
+    h.run();
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert!(pair.tool && pair.edited[0] && pair.editing[1] && !pair.edited[1]);
+    assert_eq!(pair.chosen(crate::board_tracks::pair::Size::Width), Some(425_000));
+    deliver_canvas_export(&mut h, dir.path());
+    assert_canvas_review(&mut h, editor);
 }
 
 #[test]

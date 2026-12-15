@@ -825,11 +825,11 @@ impl State {
     pub(super) fn busy(&self) -> bool {
         self.radius.active || self.tool || self.via_tool || self.pair.tool || self.has_pending_edit()
     }
-    /// Unlike an idle route, pair or via tool, these gestures lose work if focus moves away.
+    /// Unlike an idle tool, unfinished gestures and typed pair sizes lose work if focus moves away.
     pub(super) fn has_pending_edit(&self) -> bool {
         self.radius.has_pending_input()
             || self.draft.is_some()
-            || self.pair.routing()
+            || self.pair.has_pending_edit()
             || self.moving.is_some()
             || self.segment.is_some()
             || self.preparation.committing()

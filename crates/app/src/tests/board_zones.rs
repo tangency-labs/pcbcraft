@@ -141,6 +141,42 @@ fn zone_properties_edit_the_shared_options() {
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.priority, 7);
 }
 
+/// Neither the scalar nor the length draft survives a hidden Properties pass.
+/// Review must wait for Enter or Escape, then return focus to the editor only on request.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_live_zone_property_edits() {
+    for (label, text, key) in [("Priority", "7", Key::Enter), ("Thermal gap", "0.425 mm", Key::Escape)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = fixture();
+        draw(&mut h, true);
+        manufacturing::queue_canvas_export(&mut h);
+        let editor = h.state().views.active.id();
+        let edge = at(&h, 5_080_000, 0);
+        click_canvas_at(&mut h, edge);
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.run();
+        h.get_by_role_and_label(Role::TextInput, label).scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(Role::TextInput, label).click();
+        h.run();
+        let revision = h.state().session.revision();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.get_by_role_and_label(Role::TextInput, label).type_text(text);
+        h.run();
+        manufacturing::finish_canvas_export(&mut h, dir.path());
+        assert_eq!(h.get_by_role_and_label(Role::TextInput, label).value().as_deref(), Some(text));
+        h.key_press(key);
+        manufacturing::assert_canvas_review(&mut h, editor);
+        if key == Key::Enter {
+            assert_eq!(h.state().session.revision(), revision + 1);
+            assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.priority, 7);
+        } else {
+            assert_eq!(h.state().session.revision(), revision);
+        }
+    }
+}
+
 /// Escape belongs to each scalar field; it discards text and leaves the zone selected.
 #[test]
 fn zone_scalar_escape_discards_without_clearing_selection() {

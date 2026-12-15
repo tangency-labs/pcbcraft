@@ -12,12 +12,25 @@ use pcbcraft_engine::board::{
 pub(super) mod properties;
 use properties::{copper_properties, footprint_transform};
 
+/// One transient flag per host, consumed at the end of its Properties pass.
+fn property_edit_key(ui: &Ui) -> Id {
+    Id::unique(("board_property_edit", ui.ctx().viewport_id()))
+}
+
+/// Immediate Properties drafts expire after a hidden pass. Collect only this host's
+/// changed, focused fields while painting the panel, not retained dialog drafts.
+pub(super) fn mark_property_edit(ui: &Ui) {
+    let key = property_edit_key(ui);
+    ui.data_mut(|data| data.insert_temp(key, true));
+}
+
 impl PcbApp {
     /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
     /// Browsing explicitly selects and centers a placement; layer and collapse changes are local.
     /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
     /// Dock slots keep Layers, Properties, Router Settings and Selection filters separate on either edge.
     pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect) -> ([Rect; 4], Rect) {
+        self.views.active.board.editing_property = false;
         let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
         let Some(project) = self.session.snapshot() else {
             return ([Rect::NOTHING; 4], Rect::NOTHING);
@@ -453,6 +466,8 @@ impl PcbApp {
                 },
             )
         };
+        let key = property_edit_key(ui);
+        state.editing_property = ui.data_mut(|data| data.remove_temp::<bool>(key)).unwrap_or_default();
         if collapse {
             state.properties_collapsed = !state.properties_collapsed;
         }

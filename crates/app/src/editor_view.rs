@@ -439,6 +439,8 @@ pub(super) struct BoardState {
     pub(super) drawing: crate::board_drawing::State,
     pub(super) zones: crate::board_drawing::State,
     pub(super) tracks: crate::board_tracks::State,
+    /// A focused Properties field whose changed text expires if the panel is hidden.
+    pub(super) editing_property: bool,
     pub(super) router_settings_open: bool,
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
@@ -1280,7 +1282,7 @@ impl EditorView {
     }
 
     /// Input and checks that suspending this view would discard, including completed work
-    /// still waiting to be polled. An armed tool without points does not hold up review.
+    /// still waiting to be polled. Merely arming a tool does not hold up review.
     pub(super) fn has_pending_input(&self) -> bool {
         use crate::schematic_canvas::Tool;
         let board = &self.board;
@@ -1289,6 +1291,7 @@ impl EditorView {
             return true;
         }
         board.drc.pending()
+            || board.editing_property
             || board.draft.is_some()
             || board.reference_drag.is_some()
             || board.movement.has_pending_edit()
@@ -1327,6 +1330,7 @@ impl EditorView {
         self.board.tracks.cancel();
         self.board.measure.cancel();
         self.board.dimension.cancel();
+        self.board.editing_property = false;
         self.board.draft = None;
         self.board.reference_drag = None;
         self.board.placement = None;
