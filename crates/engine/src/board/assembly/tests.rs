@@ -535,7 +535,7 @@ fn placement_file_applies_a_named_adopted_profile() {
 
 /// Rewrite selected component references in native project documents and reopen them through the
 /// file reader, simulating an external merge that introduced duplicate references.
-fn reopen_with_rewritten_references(s: &Session, rewrites: &[(usize, &str)]) -> Session {
+pub(super) fn reopen_with_rewritten_references(s: &Session, rewrites: &[(usize, &str)]) -> Session {
     let mut docs = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let mut entry: Value = serde_json::from_slice(&docs[crate::persistence::ENTRY_POINT]).unwrap();
     for &(index, reference) in rewrites {

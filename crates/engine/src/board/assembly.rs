@@ -363,10 +363,23 @@ impl<'a> Tables<'a> {
     /// The per-part BOM, or the grouped BOM when `grouped`, refusing ambiguous references in the
     /// selected rows.
     pub(crate) fn grid(&self, grouped: bool) -> Result<Grid, CommandError> {
-        let selected =
-            self.parts.iter().map(Cow::as_ref).filter(|part| !part.metadata.attributes.exclude_from_bom && (!grouped || self.fitted(part)));
-        self.refuse_duplicate_references(selected)?;
+        self.check_bom_references(grouped)?;
         Ok(self.grid_unchecked(grouped))
+    }
+
+    /// Compare only fitted parts, but keep per-part rows so renumbered parts match by component
+    /// ID. The comparison discards DNP rows before matching.
+    fn comparison_grid(&self) -> Result<Grid, CommandError> {
+        self.check_bom_references(true)?;
+        Ok(self.grid_unchecked(false))
+    }
+
+    /// Refuse ambiguous references in BOM rows, ignoring unfitted parts for grouped output and
+    /// comparisons but not for a per-part export.
+    fn check_bom_references(&self, fitted_only: bool) -> Result<(), CommandError> {
+        let selected =
+            self.parts.iter().map(Cow::as_ref).filter(|part| !part.metadata.attributes.exclude_from_bom && (!fitted_only || self.fitted(part)));
+        self.refuse_duplicate_references(selected)
     }
 
     /// Build the per-part or grouped BOM once references in the selected output have been checked.
