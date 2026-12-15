@@ -95,7 +95,8 @@ allowed, while BOM and assembly exports refuse outputs that include duplicate
 references and name them until they are repaired. Project inspection reports the groups in `project.duplicate_references`,
 headless MCP startup describes them, live `file.open` includes them in
 `file.last.duplicate_references`, and the editor keeps a notice naming them
-until the duplicates are gone.
+until the duplicates are gone. `pcbcraft-cli mcp --project` also warns on
+stderr. If the warning cannot be written, the MCP session still starts.
 
 Ordinary annotation and **Renumber all unlocked part instances** leave
 duplicates unchanged. A duplicate involving the scope always reports

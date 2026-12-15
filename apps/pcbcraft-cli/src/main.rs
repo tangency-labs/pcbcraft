@@ -613,7 +613,8 @@ struct Opened {
 /// Edit scope opens through the desktop's reader and keeps the baseline for `file.save`. The
 /// writer lock is taken only while reading, and again only while a save checks the baseline
 /// and publishes; it is never held for the session, so the desktop can open and save the same
-/// project meanwhile, after which this session's `file.save` is refused.
+/// project meanwhile, after which this session's `file.save` is refused. Duplicate references
+/// warrant a warning, but a failed stderr write must not prevent MCP startup.
 fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
     let opened = match scope {
         SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None }),
@@ -624,7 +625,8 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
     if !duplicates.is_empty() {
         let listed =
             duplicates.iter().map(|group| format!("{} ({})", group.reference, group.part_instances.join(", "))).collect::<Vec<_>>().join("; ");
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "pcbcraft-cli: warning: {} has duplicate references: {listed}. Run `annotate.preview` with `options.reset_duplicates: true` and `annotate.apply` to repair them.",
             path.display()
         );
