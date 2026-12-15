@@ -212,7 +212,6 @@ fn commands_without_arc_support_keep_their_refusal() {
     assert_eq!(refusing, ["pcb.edit_teardrops", "pcb.merge_tracks", "pcb.unroute_connection", "pcb.voltage_drop_context"]);
 
     let (mut s, arc) = fixture();
-    let front = arc.layer;
     s.apply(SET_ARCS, &params(&s, &[arc])).unwrap();
     let board = view(&s).target.board;
     let [left, middle, _] = parts(&s);
