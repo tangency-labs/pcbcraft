@@ -210,6 +210,8 @@ pub enum Refusal {
     Behind { member: usize, end: bool },
     /// Two tracks come within the clearance between them.
     Close { members: [usize; 2], gap_nm: f64, at: Point, clearance_nm: i64 },
+    /// Two sections of the coupled run approach more closely than the requested lane gap.
+    RunGap { members: [usize; 2], gap_nm: f64, at: Point },
 }
 
 /// Whether the path runs straight on at `at`, neither bending nor turning back.
@@ -303,13 +305,21 @@ fn plan_course(
             candidates.push(fan_lanes(members, &order, &runs, late)?);
         }
     }
-    if let Some(index) = candidates.iter().position(|tracks| conflict(members, tracks, |a, b| laid_nm.max(between(a, b))).is_none()) {
+    if let Some(index) = candidates.iter().position(|tracks| conflict(members, tracks, false, |a, b| laid_nm.max(between(a, b))).is_none()) {
         return Ok(candidates.swap_remove(index));
     }
     let mut refusal = None;
     for tracks in candidates {
-        match conflict(members, &tracks, &between) {
-            None => return Ok(tracks),
+        match conflict(members, &tracks, false, &between) {
+            None => {
+                // Shorter spacing at the pads is useful, but a fan can never fix the coupled run.
+                if let Some(Refusal::Close { members, gap_nm, at, .. }) =
+                    conflict(members, &tracks, true, |a, b| if tracks[a].lane.abs_diff(tracks[b].lane) == 1 { gap_nm } else { 0 })
+                {
+                    return Err(Refusal::RunGap { members, gap_nm, at });
+                }
+                return Ok(tracks);
+            }
             Some(found) => refusal = refusal.or(Some(found)),
         }
     }
@@ -376,12 +386,23 @@ fn fan_lanes(members: &[Member], order: &[usize], runs: &[Vec<Point>], late: [bo
     Ok(tracks.into_iter().map(|(_, track)| track).collect())
 }
 
-/// The first two tracks with sharp bends that come within the clearance `between` gives for them.
-fn conflict(members: &[Member], tracks: &[Planned], between: impl Fn(usize, usize) -> i64) -> Option<Refusal> {
+/// The first two tracks that come within the clearance `between` gives for them, if any.
+/// Bounding boxes settle most segment pairs without measuring them.
+fn conflict(members: &[Member], tracks: &[Planned], coupled_only: bool, between: impl Fn(usize, usize) -> i64) -> Option<Refusal> {
     let copper: Vec<Vec<PadContour>> = members
         .iter()
         .zip(tracks)
-        .map(|(member, track)| track.points().windows(2).map(|pair| PadContour::capsule(pair[0], pair[1], member.width_nm as f64 / 2.)).collect())
+        .map(|(member, track)| {
+            let capsule = |pair: &[Point]| PadContour::capsule(pair[0], pair[1], member.width_nm as f64 / 2.);
+            let full;
+            let points = if coupled_only {
+                track.run.as_slice()
+            } else {
+                full = track.points();
+                &full
+            };
+            points.windows(2).map(capsule).collect()
+        })
         .collect();
     first_conflict(&copper, between)
 }
@@ -439,6 +460,13 @@ fn explain(refusal: Refusal, asked_nm: i64, lanes: &[Lane]) -> CommandError {
             "{}[{member}]: {} lies behind that end of the centerline, so its track would turn back; start or end the centerline farther from it",
             if end { "ends" } else { "starts" },
             name(member)
+        ),
+        Refusal::RunGap { members: [first, second], gap_nm, at } => format!(
+            "the coupled tracks of {} and {} would come {gap_nm:.0} nm apart near ({}, {}), below the requested {asked_nm} nm gap; separate the centerline sections or reduce the requested gap",
+            name(first),
+            name(second),
+            at.x_nm,
+            at.y_nm
         ),
         Refusal::Close { members: [first, second], clearance_nm, .. } if asked_nm < clearance_nm => format!(
             "gap_nm {asked_nm} is below the {clearance_nm} nm clearance between {} and {}; widen the gap or relax the rule",

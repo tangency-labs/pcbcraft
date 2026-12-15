@@ -286,6 +286,96 @@ pub(crate) fn via_at(track_end: Point, d: Vector, side: Side, spread_nm: i64) ->
     let sign = side.sign();
     let (x, y) = ((d.0 + sign * n.0) * spread_nm as f64, (d.1 + sign * n.1) * spread_nm as f64);
     Point { x_nm: track_end.x_nm + away(x), y_nm: track_end.y_nm + away(y) }
+
+/// How each vertex moves for every nanometre a track is offset to the left: along the normal at
+/// the two ends, and to the mitre point `(n1 + n2) / (1 + n1·n2)` in between, which stays the
+/// same distance from both adjacent segments' lines.
+fn mitres(points: &[Point]) -> Vec<Vector> {
+    let normals: Vec<Vector> = points.windows(2).map(|pair| left_normal(direction(pair[0], pair[1]))).collect();
+    (0..points.len())
+        .map(|index| match (index.checked_sub(1).map(|i| normals[i]), normals.get(index)) {
+            (Some(n1), Some(n2)) => {
+                let scale = 1. / (1. + dot(n1, *n2));
+                ((n1.0 + n2.0) * scale, (n1.1 + n2.1) * scale)
+            }
+            (Some(n), None) => n,
+            (None, Some(n)) => *n,
+            (None, None) => (0., 0.),
+        })
+        .collect()
+}
+
+/// Centerline segment `segment` is too short for a track offset around its bends, and the
+/// length it would need.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Tight {
+    pub(crate) segment: usize,
+    pub(crate) length_nm: i64,
+    pub(crate) needed_nm: i64,
+}
+
+/// Check that every segment of a track `left` nanometres to the left of `points` keeps at least
+/// `least` nanometres along its centerline segment's direction, more than rounding can take away.
+fn check_bends(points: &[Point], mitres: &[Vector], left: f64, least: f64) -> Result<(), Tight> {
+    for (segment, pair) in points.windows(2).enumerate() {
+        let length = distance(pair[0], pair[1]);
+        let step = (mitres[segment + 1].0 - mitres[segment].0, mitres[segment + 1].1 - mitres[segment].1);
+        let along = length + left * dot(step, direction(pair[0], pair[1]));
+        if along < least {
+            return Err(Tight { segment, length_nm: length.round() as i64, needed_nm: (length - along + least).ceil() as i64 });
+        }
+    }
+    Ok(())
+}
+
+/// Offset a checked centerline into side-by-side tracks, leftmost first, centred on it.
+/// `pitches_nm` gives the centre-to-centre distance between each track and the next, so there is
+/// one more track than pitches. Each track is placed from the one before it and rounded away
+/// from it. Rounding also tilts short segments a little, which can bring two neighbours a
+/// fraction of a nanometre too close, so the track is moved out by whole nanometres until its
+/// rounded segments keep the pitch. Refuses the first segment too short for the bundle.
+pub(crate) fn lanes(points: &[Point], pitches_nm: &[f64]) -> Result<Vec<Vec<Point>>, Tight> {
+    let mitres = mitres(points);
+    let half = pitches_nm.iter().sum::<f64>() / 2.;
+    // The outermost tracks have the tightest bends. Each step can round a segment 2 nm shorter.
+    let least = 2. * (pitches_nm.len() + 1) as f64;
+    check_bends(points, &mitres, half, least)?;
+    check_bends(points, &mitres, -half, least)?;
+    let shifted = |from: &[Point], left: f64| -> Vec<Point> {
+        let step = |point: &Point, mitre: &Vector| Point { x_nm: point.x_nm + away(mitre.0 * left), y_nm: point.y_nm + away(mitre.1 * left) };
+        from.iter().zip(&mitres).map(|(point, mitre)| step(point, mitre)).collect()
+    };
+    let mut tracks = vec![shifted(points, half)];
+    for pitch in pitches_nm {
+        let Some(previous) = tracks.last() else { break };
+        let mut asked = *pitch;
+        let mut next = shifted(previous, -asked);
+        for _ in 0..MAX_WIDENING_NM {
+            if separation(previous, &next) >= pitch - 1e-6 {
+                break;
+            }
+            asked += 1.;
+            next = shifted(previous, -asked);
+        }
+        // The extra nanometres come on top of what `least` allows for.
+        let backwards = |(line, track): (&[Point], &[Point])| dot(direction(line[0], line[1]), direction(track[0], track[1])) <= 0.;
+        if let Some(segment) = points.windows(2).zip(next.windows(2)).position(backwards) {
+            let length_nm = distance(points[segment], points[segment + 1]).round() as i64;
+            return Err(Tight { segment, length_nm, needed_nm: length_nm + least as i64 });
+        }
+        tracks.push(next);
+    }
+    Ok(tracks)
+}
+
+/// Most whole nanometres one track of a bundle is moved out to make up for rounding.
+const MAX_WIDENING_NM: usize = 64;
+
+/// The shortest distance between the matching segments of two tracks with the same number of
+/// points.
+fn separation(left: &[Point], right: &[Point]) -> f64 {
+    let contour = |pair: &[Point]| Contour::capsule(pair[0], pair[1], 0.);
+    left.windows(2).zip(right.windows(2)).map(|(left, right)| contour(left).gap(&contour(right))).fold(f64::INFINITY, f64::min)
 }
 
 /// How far past `pad` along the unit direction `d` the point `join` lies, and how far beside that
@@ -398,105 +488,18 @@ fn largest(least: i64, most: i64, fits: impl Fn(i64) -> bool) -> Option<i64> {
     Some(fitting)
 }
 
-/// How each vertex moves for every nanometre a track is offset to the left: along the normal at
-/// the two ends, and to the mitre point `(n1 + n2) / (1 + n1·n2)` in between, which stays the
-/// same distance from both adjacent segments' lines.
-fn mitres(points: &[Point]) -> Vec<Vector> {
-    let normals: Vec<Vector> = points.windows(2).map(|pair| left_normal(direction(pair[0], pair[1]))).collect();
-    (0..points.len())
-        .map(|index| match (index.checked_sub(1).map(|i| normals[i]), normals.get(index)) {
-            (Some(n1), Some(n2)) => {
-                let scale = 1. / (1. + dot(n1, *n2));
-                ((n1.0 + n2.0) * scale, (n1.1 + n2.1) * scale)
-            }
-            (Some(n), None) => n,
-            (None, Some(n)) => *n,
-            (None, None) => (0., 0.),
-        })
-        .collect()
-}
-
-/// Centerline segment `segment` is too short for a track offset around its bends, and the
-/// length it would need.
-#[derive(Debug, PartialEq)]
-pub(crate) struct Tight {
-    pub(crate) segment: usize,
-    pub(crate) length_nm: i64,
-    pub(crate) needed_nm: i64,
-}
-
-/// Check that every segment of a track `left` nanometres to the left of `points` keeps at least
-/// `least` nanometres along its centerline segment's direction, more than rounding can take away.
-fn check_bends(points: &[Point], mitres: &[Vector], left: f64, least: f64) -> Result<(), Tight> {
-    for (segment, pair) in points.windows(2).enumerate() {
-        let length = distance(pair[0], pair[1]);
-        let step = (mitres[segment + 1].0 - mitres[segment].0, mitres[segment + 1].1 - mitres[segment].1);
-        let along = length + left * dot(step, direction(pair[0], pair[1]));
-        if along < least {
-            return Err(Tight { segment, length_nm: length.round() as i64, needed_nm: (length - along + least).ceil() as i64 });
-        }
-    }
-    Ok(())
-}
-
-/// Offset a checked centerline into side-by-side tracks, leftmost first, centred on it.
-/// `pitches_nm` gives the centre-to-centre distance between each track and the next, so there is
-/// one more track than pitches. Each track is placed from the one before it and rounded away
-/// from it. Rounding also tilts short segments a little, which can bring two neighbours a
-/// fraction of a nanometre too close, so the track is moved out by whole nanometres until its
-/// rounded segments keep the pitch. Refuses the first segment too short for the bundle.
-pub(crate) fn lanes(points: &[Point], pitches_nm: &[f64]) -> Result<Vec<Vec<Point>>, Tight> {
-    let mitres = mitres(points);
-    let half = pitches_nm.iter().sum::<f64>() / 2.;
-    // The outermost tracks have the tightest bends. Each step can round a segment 2 nm shorter.
-    let least = 2. * (pitches_nm.len() + 1) as f64;
-    check_bends(points, &mitres, half, least)?;
-    check_bends(points, &mitres, -half, least)?;
-    let shifted = |from: &[Point], left: f64| -> Vec<Point> {
-        let step = |point: &Point, mitre: &Vector| Point { x_nm: point.x_nm + away(mitre.0 * left), y_nm: point.y_nm + away(mitre.1 * left) };
-        from.iter().zip(&mitres).map(|(point, mitre)| step(point, mitre)).collect()
-    };
-    let mut tracks = vec![shifted(points, half)];
-    for pitch in pitches_nm {
-        let Some(previous) = tracks.last() else { break };
-        let mut asked = *pitch;
-        let mut next = shifted(previous, -asked);
-        for _ in 0..MAX_WIDENING_NM {
-            if separation(previous, &next) >= pitch - 1e-6 {
-                break;
-            }
-            asked += 1.;
-            next = shifted(previous, -asked);
-        }
-        // The extra nanometres come on top of what `least` allows for.
-        let backwards = |(line, track): (&[Point], &[Point])| dot(direction(line[0], line[1]), direction(track[0], track[1])) <= 0.;
-        if let Some(segment) = points.windows(2).zip(next.windows(2)).position(backwards) {
-            let length_nm = distance(points[segment], points[segment + 1]).round() as i64;
-            return Err(Tight { segment, length_nm, needed_nm: length_nm + least as i64 });
-        }
-        tracks.push(next);
-    }
-    Ok(tracks)
-}
-
-/// Most whole nanometres one track of a bundle is moved out to make up for rounding.
-const MAX_WIDENING_NM: usize = 64;
-
-/// The shortest distance between the matching segments of two tracks with the same number of
-/// points.
-fn separation(left: &[Point], right: &[Point]) -> f64 {
-    let contour = |pair: &[Point]| Contour::capsule(pair[0], pair[1], 0.);
-    left.windows(2).zip(right.windows(2)).map(|(left, right)| contour(left).gap(&contour(right))).fold(f64::INFINITY, f64::min)
-}
-
 /// The points from `pad` to `join` in at most two segments at multiples of 45°, ending in the
 /// direction closest to `onward`, the unit direction of the track the fan joins. A diagonal and
 /// a straight leg can be taken in either order; the order whose last leg turns least into
 /// `onward` wins, the diagonal first on a tie. `[join]` when the pad centre is the join point.
 /// `None` when even the better order would turn back by more than 90° into the track.
-#[cfg(test)]
 pub(crate) fn fan(pad: Point, join: Point, onward: Vector) -> Option<Vec<Point>> {
     fans(pad, join, onward).into_iter().next()
+}
+
+/// Whether `way`, a fan from [`fans`], takes its 45° leg next to the pad: its first leg is diagonal.
+pub(crate) fn converges_at_pad(way: &[Point]) -> bool {
+    way.len() == 3 && way[1].x_nm != way[0].x_nm && way[1].y_nm != way[0].y_nm
 }
 
 /// Every way [`fan`] can take, best first: the one it takes, then the other order of its legs if

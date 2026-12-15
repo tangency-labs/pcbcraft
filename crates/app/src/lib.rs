@@ -432,6 +432,8 @@ enum Dialog {
     EditFields(Box<properties::Edit>),
     /// Closing a definition or quitting protects authoring documents separately from the project.
     LibraryClose(Option<u64>),
+    /// Ask before another placed part's library item replaces a changed one in the editor pane.
+    LibraryReplace(library_editors::placed::Replacement),
     LibraryProperties(u64, ViewId),
     LibraryArray(Box<library_editors::editing::ArrayDraft>),
     LibraryCourtyard(Box<library_editors::courtyard::CourtyardDraft>),
@@ -2735,6 +2737,7 @@ impl PcbApp {
                             &label,
                             edited.as_ref(),
                             &self.keymap,
+                            Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
                         );
                         #[cfg(not(target_arch = "wasm32"))]
                         if let Some(flow) = &self.views.active.simulation {
@@ -3031,6 +3034,10 @@ impl PcbApp {
 
             (None, Click::WireEdit(action, leg)) => self.edit_wire(action, &leg),
             (None, Click::JoinWires(join)) => self.join_wires(&join),
+            (None, Click::EditLibrarySymbol(symbol, ctx)) => {
+                self.select(Selection::one_symbol(symbol.clone()));
+                self.message = self.request_placed_library_item(&ctx, source.view(), library_editors::placed::Placed::Symbol(symbol)).err();
+            }
             (None, Click::Edit(action, symbol)) => {
                 self.select(Selection::one_symbol(symbol));
                 self.edit_selected(action);
@@ -3660,6 +3667,7 @@ impl PcbApp {
             }
             Dialog::EditFields(edit) => self.symbol_properties_dialog(ctx, *edit),
             Dialog::LibraryClose(id) => self.library_close_dialog(ctx, id),
+            Dialog::LibraryReplace(request) => self.library_replace_dialog(ctx, request),
             Dialog::LibraryProperties(id, view) => self.library_properties_dialog(ctx, id, view),
             Dialog::LibraryPublish(draft) => self.library_publish_dialog(ctx, draft),
             Dialog::PartReference(state) => self.part_reference_dialog(ctx, *state),

@@ -223,18 +223,29 @@ pub(super) fn join(pieces: &[&[Point]]) -> Vec<Point> {
     points
 }
 
+/// Where a fan may converge, as `start_converge` and `end_converge` name it: next to the pads, or
+/// next to the coupled run.
+pub const PAIR_CONVERGE: [&str; 2] = ["pads", "pair"];
+
 /// The track a fan reaches: `onward` is the unit direction from `join` into the coupled track.
-/// Of the ways [`geometry::fans`] offers, the first that `clear` accepts, else the first: the
-/// later checks then name what is in its way. Refuse a fan that would turn back by more than
-/// 90°, naming `key`: the pad parameter, or the via pair the track leaves or reaches.
+/// With `converge` given (`"pads"` or `"pair"`), the way that takes its 45° leg there, when the
+/// fan has two legs; the later checks then name anything in its way. Without, the first way
+/// [`geometry::fans`] offers that `clear` accepts, else the first. Refuse a fan that would turn
+/// back by more than 90°, naming `key`: the pad parameter, or the via pair the track leaves or
+/// reaches.
 fn fan_for(
     key: &str,
-    pad: Point,
+    (pad, converge): (Point, Option<&str>),
     join: Point,
     onward: geometry::Vector,
     clear: impl Fn(&[Point]) -> Result<bool, CommandError>,
 ) -> Result<Vec<Point>, CommandError> {
     let mut ways = geometry::fans(pad, join, onward);
+    if let Some(converge) = converge
+        && let Some(index) = ways.iter().position(|way| geometry::converges_at_pad(way) == (converge == "pads"))
+    {
+        return Ok(ways.swap_remove(index));
+    }
     for (index, way) in ways.iter().enumerate() {
         if ways.len() == 1 || clear(way)? {
             return Ok(ways.swap_remove(index));
@@ -757,22 +768,28 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     // the bends each track makes by itself there, as `(member, section, corner, radius, end)`,
     // with the end pads' index in `reaches` for the fans at pads.
     let least_radius_nm = (width_nm + 1) / 2;
-    // The way between a pad and the track's end `at` next to it, with the bends to round.
+    // The way between a pad and the track's end `at` next to it, with the bends to round. A
+    // convergence of `pair` skips the ways that step out just past the pad.
     let way = |land: &Option<PadContour>,
                at: Point,
                reach_nm: f64,
                coupled_end: Point,
                onward: geometry::Vector,
-               key: &str,
-               clear: &dyn Fn(&[Point]) -> Result<bool, CommandError>| match corner_radius_nm
-        .and_then(|radius| geometry::rounded_escape(at, reach_nm, coupled_end, onward, radius, least_radius_nm))
-        .filter(|(points, _)| stays_off(land.as_ref(), points, half_width_nm))
-    {
-        Some((points, radius)) => Ok((points.clone(), points[1..points.len() - 1].iter().map(|corner| (*corner, radius)).collect::<Vec<_>>())),
-        None => match way_out(land.as_ref(), (at, reach_nm), coupled_end, onward, half_width_nm) {
-            Some(points) => Ok((points, Vec::new())),
-            None => fan_for(key, at, coupled_end, onward, clear).map(|points| (points, Vec::new())),
-        },
+               (key, converge): (&str, Option<&str>),
+               clear: &dyn Fn(&[Point]) -> Result<bool, CommandError>| {
+        // Asked to converge next to the pair, the track skips the step just past the pad.
+        let near = converge != Some("pair");
+        let rounded = corner_radius_nm
+            .filter(|_| near)
+            .and_then(|radius| geometry::rounded_escape(at, reach_nm, coupled_end, onward, radius, least_radius_nm))
+            .filter(|(points, _)| stays_off(land.as_ref(), points, half_width_nm));
+        match rounded {
+            Some((points, radius)) => Ok((points.clone(), points[1..points.len() - 1].iter().map(|corner| (*corner, radius)).collect::<Vec<_>>())),
+            None => match near.then(|| way_out(land.as_ref(), (at, reach_nm), coupled_end, onward, half_width_nm)).flatten() {
+                Some(points) => Ok((points, Vec::new())),
+                None => fan_for(key, (at, converge), coupled_end, onward, clear).map(|points| (points, Vec::new())),
+            },
+        }
     };
     // The radius for the bend between a section's end and a via, whose leg is `fan`.
     let via_bend = |section: &Section, fan: &[Point], starting: bool| {
@@ -804,7 +821,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             let fan_in = match section.from_via {
                 Some(via) => {
                     let fan =
-                        fan_for(&via_key(via), via_pairs[via].centers[member_index], coupled[0], geometry::direction(coupled[0], coupled[1]), clear)?;
+                        fan_for(&via_key(via), (via_pairs[via].centers[member_index], None), coupled[0], geometry::direction(coupled[0], coupled[1]), clear)?;
                     steps_aside.extend(via_bend(section, &fan, true).map(|(corner, radius)| (member_index, index, corner, radius, None)));
                     fan
                 }
@@ -816,7 +833,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                         reaches[0][member_index],
                         coupled[0],
                         onward,
-                        &format!("start_{}", member.role),
+                        (&format!("start_{}", member.role), params["start_converge"].as_str()),
                         &clear,
                     )?;
                     steps_aside.extend(bends.into_iter().map(|(corner, radius)| (member_index, index, corner, radius, Some(0))));
@@ -827,7 +844,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 (Some(via), _) => {
                     let mut out = fan_for(
                         &via_key(via),
-                        via_pairs[via].centers[member_index],
+                        (via_pairs[via].centers[member_index], None),
                         coupled[tail],
                         geometry::direction(coupled[tail], coupled[tail - 1]),
                         clear,
@@ -839,7 +856,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 (None, Some((at, _))) => {
                     let onward = geometry::direction(coupled[tail], coupled[tail - 1]);
                     let (mut out, bends) =
-                        way(&member.lands[1], *at, reaches[1][member_index], coupled[tail], onward, &format!("end_{}", member.role), &clear)?;
+                        way(&member.lands[1], *at, reaches[1][member_index], coupled[tail], onward, (&format!("end_{}", member.role), params["end_converge"].as_str()), &clear)?;
                     steps_aside.extend(bends.into_iter().map(|(corner, radius)| (member_index, index, corner, radius, Some(1))));
                     out.reverse();
                     plan.fan_out_nm = geometry::path_length(&out);
