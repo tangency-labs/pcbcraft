@@ -34,6 +34,12 @@ Keyboard input reaches a canvas key binding only when all of these hold:
   the canvas, and the binding acts on what is under the pointer or on the
   current selection.
 
+On an idle sheet, an exact schematic or application shortcut on modified
+**Delete** or **Backspace** takes priority over deleting the selection or a
+hovered item. For example, if you assign **Shift+Backspace** to Draw wire,
+it starts a wire even with a symbol selected. Plain **Delete** and
+**Backspace** still delete. On Windows **Shift+Delete** remains Cut.
+
 **Esc** is layered rather than a single cancel. In order, it dismisses any open
 popup or card drag, closes the parts chooser or releases its search focus,
 cancels the active tool, and finally clears the selection. Pressing it
@@ -144,7 +150,7 @@ listed beside it.
 | E | `PcbApp::shortcuts` → `edit_requested`; labels/sheets route through `net_labels.rs`/`hierarchy.rs` `Action::Properties`/`Edit` | `tests/net_labels.rs`, `tests/hierarchy.rs` |
 | D | `PcbApp::shortcuts` → `datasheet_requested` → `open_datasheet` | — |
 | Q | `schematic_canvas.rs` → `Click::BeginNoConnect`/`NoConnect` | `tests/no_connect.rs` |
-| Delete/Backspace | `PcbApp::shortcuts` → `delete_selection`; labels/sheets route through `net_labels.rs`/`hierarchy.rs` `Action::Delete` | — |
+| Delete/Backspace | `Keymap::consume_schematic_delete` guards selection, bus, net label, text and hierarchy deletion | `clipboard/tests.rs` (recorded shortcuts and unbound deletion) |
 | Esc layers | `workspace_panels.rs` `take_panel_escape` → `parts_browser.rs` `take_escape` → `PcbApp::shortcuts` tool cancel → `select` clear | `tests/selection_move.rs` (`group_m_cancels_on_escape_…`) |
 | Alt+Backspace | `PcbApp::shortcuts` → `leave_sheet` (`hierarchy.rs`) | `tests/hierarchy.rs` |
 | Wire Space/Backspace/Enter | `PcbApp::shortcuts` toggles `wire_draft.horizontal_first` for Space, calls `Draft::back` for Backspace, and sets `finish_requested` for Enter; [schematic_canvas/wires.rs](../../crates/app/src/schematic_canvas/wires.rs) `pick` consumes the finish request using the pointer's in-canvas target | `tests/tool_modes.rs` (Enter finish, right-click cancel) |

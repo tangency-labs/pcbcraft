@@ -868,6 +868,18 @@ fn pad_stack_flip_preview_matches_committed_mounting_side() {
     assert_eq!(previewed.copper_land_on(layer), placed.pads[0].copper_land_on(layer));
 }
 
+/// Add a real bus entry clear of the resistor and select it for keyboard dispatch.
+fn select_bus_entry(h: &mut Harness<'_, PcbApp>) -> crate::bus::Item {
+    let g = pcbcraft_engine::schematic::GRID_NM;
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::buses::PLACE_ENTRY, &json!({"x_nm":-20 * g,"y_nm":-20 * g,"direction":"up_right","expected_revision":revision}));
+    h.run();
+    let item = crate::bus::Item::Entry(h.state().session.project().unwrap().bus_entries()[0].id);
+    h.state_mut().views.active.schematic.selected_bus = Some(item);
+    item
+}
+
 /// A selected bus entry kept beside an additive pin inspection still takes its own keys, so R
 /// turns the entry instead of being swallowed as an inspection-only shortcut.
 #[test]
@@ -877,21 +889,39 @@ fn additive_pin_inspection_keeps_bus_entry_keys() {
     let id = h.state().views.active.id();
     h.state_mut().set_selection_filters(id, &json!({"pins":true})).unwrap();
     h.run();
-    let g = pcbcraft_engine::schematic::GRID_NM;
-    let revision = h.state().session.revision();
-    h.state_mut()
-        .run(pcbcraft_engine::buses::PLACE_ENTRY, &json!({"x_nm":-20 * g,"y_nm":-20 * g,"direction":"up_right","expected_revision":revision}));
-    h.run();
-    let entry = h.state().session.project().unwrap().bus_entries()[0].id;
-    h.state_mut().views.active.schematic.selected_bus = Some(crate::bus::Item::Entry(entry));
+    let entry = select_bus_entry(&mut h);
     let (target, _) = pin(&h, 0);
     h.state_mut().select_inspection(id, vec![target], "add").unwrap();
     h.run();
     assert_eq!(h.state().views.active.inspection, vec![target]);
-    assert_eq!(h.state().views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(entry)));
+    assert_eq!(h.state().views.active.schematic.selected_bus, Some(entry));
     h.key_press(Key::R);
     h.run();
     assert_eq!(h.state().session.project().unwrap().bus_entries()[0].direction, pcbcraft_engine::buses::Direction::UpLeft);
+}
+
+/// Neither inspection-only suppression nor a selected bus entry may steal a drawing shortcut.
+#[test]
+fn modified_backspace_starts_wire_with_pin_inspection_or_bus_selection() {
+    for select_bus in [false, true] {
+        let mut h = harness();
+        resistor_at_origin(&mut h);
+        let id = h.state().views.active.id();
+        h.state_mut().set_selection_filters(id, &json!({"pins":true})).unwrap();
+        h.run();
+        if select_bus {
+            select_bus_entry(&mut h);
+        } else {
+            let (target, _) = pin(&h, 0);
+            h.state_mut().select_inspection(id, vec![target], "replace").unwrap();
+        }
+        h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_DRAW_WIRE, "Shift+Backspace", false).unwrap();
+        let before = document(&h);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::Backspace);
+        h.run();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { .. })));
+        assert_eq!(document(&h), before);
+    }
 }
 
 /// Inspection-only selections route edit-key suppression through `Keymap`: remapped edit keys

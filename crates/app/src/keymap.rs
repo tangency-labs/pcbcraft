@@ -1154,6 +1154,19 @@ impl Keymap {
         self.consume_unbound_key_on(input, key, egui::Modifiers::NONE, ids, WINDOWS)
     }
 
+    /// Idle selection and hover handlers share the same Delete/Backspace fallback. Leave each
+    /// exact schematic or application chord for its own dispatcher, even if it runs later.
+    /// Active tools handle their own Backspace gestures separately.
+    pub(super) fn consume_schematic_delete(&self, ctx: &egui::Context) -> bool {
+        ctx.input_mut(|input| {
+            if !input.key_pressed(egui::Key::Delete) && !input.key_pressed(egui::Key::Backspace) {
+                return false;
+            }
+            let actions = active_in(Scope::Schematic);
+            self.consume_unbound_key(input, egui::Key::Delete, &actions) || self.consume_unbound_key(input, egui::Key::Backspace, &actions)
+        })
+    }
+
     /// Raw Copy/Cut/Paste fallbacks tolerate extra Shift/Alt only when no editable action in
     /// this workspace owns that exact chord. Don't build the action list on idle frames.
     pub(super) fn consume_clipboard_key(&self, input: &mut egui::InputState, key: egui::Key, scope: Scope) -> bool {

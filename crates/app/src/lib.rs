@@ -3537,7 +3537,7 @@ impl PcbApp {
             if !hierarchy_hovered
                 && self.views.active.schematic.tool.is_none()
                 && !self.views.active.schematic.selection.is_empty()
-                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace))
+                && self.keymap.consume_schematic_delete(ctx)
             {
                 self.delete_selection();
             }

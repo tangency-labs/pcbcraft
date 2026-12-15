@@ -34,7 +34,7 @@ fn source() -> egui_kittest::Harness<'static, PcbApp> {
 /// Exercise the same native key translation as the desktop app, without a window or OS data.
 #[cfg(not(target_arch = "wasm32"))]
 fn native_press(key: Key, modifiers: Modifiers) -> Event {
-    use winit::keyboard::{Key as WinitKey, KeyCode, PhysicalKey};
+    use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};
 
     struct NoDisplay;
     impl winit::raw_window_handle::HasDisplayHandle for NoDisplay {
@@ -43,21 +43,18 @@ fn native_press(key: Key, modifiers: Modifiers) -> Event {
         }
     }
 
-    let code = match key {
-        Key::C => KeyCode::KeyC,
-        Key::X => KeyCode::KeyX,
-        Key::V => KeyCode::KeyV,
+    let (code, logical) = match key {
+        Key::C => (KeyCode::KeyC, WinitKey::Character("c".into())),
+        Key::X => (KeyCode::KeyX, WinitKey::Character("x".into())),
+        Key::V => (KeyCode::KeyV, WinitKey::Character("v".into())),
+        Key::Backspace => (KeyCode::Backspace, WinitKey::Named(NamedKey::Backspace)),
+        Key::Delete => (KeyCode::Delete, WinitKey::Named(NamedKey::Delete)),
         _ => unreachable!(),
     };
     let mut state = egui_winit::State::new(Context::default(), egui::ViewportId::ROOT, &NoDisplay, None, None, None);
     state.set_test_clipboard(None, None);
     state.set_modifiers_for_testing(modifiers);
-    state.translate_keyboard_input_for_testing(
-        PhysicalKey::Code(code),
-        &WinitKey::Character(key.name().into()),
-        None,
-        winit::event::ElementState::Pressed,
-    );
+    state.translate_keyboard_input_for_testing(PhysicalKey::Code(code), &logical, None, winit::event::ElementState::Pressed);
     let events = &state.egui_input().events;
     assert_eq!(events.len(), 1);
     events[0].clone()
@@ -86,14 +83,22 @@ fn record_wire(h: &mut egui_kittest::Harness<'_, PcbApp>, key: Key, modifiers: M
     assert!(!h.state().keymap.capturing());
 }
 
-/// Exact modified clipboard letters on a sheet must arm Wire without copying, cutting the
-/// selected resistor or requesting a paste. Shift+X still belongs to Place via on a board.
+/// Exact modified clipboard and deletion keys on a sheet must arm Wire without copying,
+/// cutting or deleting the selected resistor or requesting a paste.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn recorded_clipboard_letters_dispatch_the_confirmed_schematic_binding() {
+fn recorded_shortcuts_override_clipboard_and_delete_on_a_selected_symbol() {
     let command = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
     let shifted = Modifiers { shift: true, ..command };
-    for (key, modifiers) in [(Key::C, shifted), (Key::X, shifted), (Key::V, Modifiers { alt: true, ..command })] {
+    for (key, modifiers) in [
+        (Key::C, shifted),
+        (Key::X, shifted),
+        (Key::V, Modifiers { alt: true, ..command }),
+        (Key::Backspace, Modifiers::SHIFT),
+        (Key::Delete, Modifiers::ALT),
+        #[cfg(not(target_os = "windows"))] // Windows translates this to Cut, not a key press.
+        (Key::Delete, Modifiers::SHIFT),
+    ] {
         let mut h = source();
         record_wire(&mut h, key, modifiers, None);
         click(&mut h, "OK");
@@ -107,6 +112,27 @@ fn recorded_clipboard_letters_dispatch_the_confirmed_schematic_binding() {
         assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
         assert!(h.state().clipboard_request.is_none());
         assert!(!h.output().platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::CopyText(_))));
+    }
+}
+
+/// Application shortcuts win too, but a board-only binding cannot suppress deletion on a sheet.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn schematic_delete_fallback_respects_the_active_workspace() {
+    let mut h = source();
+    h.state_mut().keymap.bind(crate::keymap::FILE_PREFERENCES, "Alt+Delete", false).unwrap();
+    let before = h.state().session.snapshot().unwrap();
+    h.event(native_press(Key::Delete, Modifiers::ALT));
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    for (key, modifiers) in [(Key::Delete, Modifiers::NONE), (Key::Backspace, Modifiers::NONE), (Key::Backspace, Modifiers::SHIFT)] {
+        let mut h = source();
+        h.state_mut().keymap.bind(crate::keymap::BOARD_VIA, "Shift+Backspace", false).unwrap();
+        h.event(native_press(key, modifiers));
+        h.step();
+        assert!(h.state().session.project().unwrap().symbols().is_empty());
     }
 }
 
