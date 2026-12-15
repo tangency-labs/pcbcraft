@@ -1764,7 +1764,7 @@ impl PcbApp {
             workspace::RibbonLayout {
                 workspaces: workspace::Workspaces { entries: &entries, search: Some(&search), ..WORKSPACES },
                 quick: &quick,
-                pinned_fields: if board { if self.views.active.board.tracks.via_tool { 4 } else { 3 } } else { 0 },
+                pinned_fields: if board { self.pinned_board_fields() } else { 0 },
                 controls_label: "Layer & sizes",
             },
             |ui, section| match section {
@@ -1797,6 +1797,14 @@ impl PcbApp {
             self.pick_workspace(ui.ctx(), pick);
         }
         response.background
+    }
+
+    /// How many fields [`Self::board_ribbon_controls`] draws in the PCB ribbon's controls area,
+    /// so the ribbon reserves room for each: layer, track width and via size always, plus the via
+    /// net while the via tool is armed and the pair width and gap while Route › Pair is armed.
+    fn pinned_board_fields(&self) -> usize {
+        let tracks = &self.views.active.board.tracks;
+        3 + usize::from(tracks.via_tool) + if tracks.pair.tool { 2 } else { 0 }
     }
 
     /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
@@ -2323,6 +2331,17 @@ impl PcbApp {
                             "Route · Shift+Click next section · / flip · V via · Backspace undo · Enter finish · Esc cancel"
                         } else {
                             "Route · Click a start point · Esc cancel"
+                        }));
+                    }
+                    if self.views.active.board.tracks.pair.tool {
+                        ui.label(dim(if self.views.active.board.tracks.pair.routing() {
+                            if self.views.active.board.tracks.pair.joined() {
+                                "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · Backspace undo · Enter or End finish · Esc cancel"
+                            } else {
+                                "Route pair · Click where the tracks start running together · / switch where they converge · Backspace undo · Esc cancel"
+                            }
+                        } else {
+                            "Route pair · Click a pad of a saved differential pair · Esc cancel"
                         }));
                     }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
@@ -3248,7 +3267,8 @@ impl PcbApp {
                 return;
             }
             // Ctrl temporarily bypasses the routing grid while these tool controls stay available.
-            let routing = self.views.active.board.tracks.tool || self.views.active.board.tracks.bundle.active;
+            let routing =
+                self.views.active.board.tracks.tool || self.views.active.board.tracks.bundle.active || self.views.active.board.tracks.pair.tool;
             let route_keys = Modifiers { ctrl: routing && ctx.input(|i| i.modifiers.ctrl), ..Modifiers::NONE };
             if ctx.input_mut(|i| i.consume_key(route_keys, Key::Escape))
                 && (!board_clipboard::busy(&self.views.active.board)
@@ -3269,8 +3289,10 @@ impl PcbApp {
             // Backspace deletes like Delete (it is the delete key on Mac keyboards), except while a
             // route or line tool owns it for removing the last vertex below.
             let board = &self.views.active.board;
-            let backspace_deletes =
-                !routing && board.zones.tool != Some(board_drawing::Tool::Lines) && board.drawing.tool != Some(board_drawing::Tool::Lines);
+            let backspace_deletes = !board.tracks.route_tool_armed()
+                && !board.tracks.bundle.active
+                && board.zones.tool != Some(board_drawing::Tool::Lines)
+                && board.drawing.tool != Some(board_drawing::Tool::Lines);
             // A Delete/Backspace chord bound to an action that runs here (Shift+Delete, say) stays for
             // that action's own dispatch below.
             let board_actions = keymap::active_in(keymap::Scope::Board);
@@ -3294,8 +3316,19 @@ impl PcbApp {
             if !board_clipboard::busy(&self.views.active.board) && self.keymap.consume(ctx, keymap::EDIT_SELECT_ALL) {
                 self.select_all_board();
             }
+            // A pair route in progress has first access to its keys, before a shortcut saved for
+            // one of them could replace the tool and drop the route.
+            if self.views.active.board.tracks.pair.routing() && !self.views.active.board.tracks.tool {
+                let tracks = &mut self.views.active.board.tracks;
+                tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
+                tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
+                tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
+            }
             if self.keymap.consume(ctx, keymap::BOARD_ROUTE) {
                 self.start_route();
+            }
+            if self.keymap.consume(ctx, keymap::BOARD_ROUTE_PAIR) {
+                self.start_route_pair();
             }
             if !self.views.active.board.editing_footprint() {
                 if self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS) {
@@ -3321,6 +3354,12 @@ impl PcbApp {
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
+            } else if self.views.active.board.tracks.pair.tool && !self.views.active.board.tracks.pair.routing() {
+                // The pair tool finishes with Enter or End, as KiCad's does; it places no vias yet.
+                let tracks = &mut self.views.active.board.tracks;
+                tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
+                tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
+                tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
             }
             if self.views.active.board.zones.tool == Some(board_drawing::Tool::Lines) {
                 self.views.active.board.zones.finish_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));

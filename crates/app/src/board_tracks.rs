@@ -50,6 +50,7 @@ impl DragPolicy {
 
 use drag::{ClearanceStop, DragBoundary, DragDrop};
 mod bundle;
+pub(crate) mod pair;
 mod planning;
 mod preparation;
 mod radius;
@@ -329,6 +330,8 @@ pub(super) struct State {
     pub(super) corners_key: String,
     draft: Option<Draft>,
     committed: Option<Committed>,
+    /// Route › Pair (6): the differential-pair tool, sharing this view's copper worker.
+    pub(crate) pair: pair::PairTool,
 }
 
 impl Default for State {
@@ -387,6 +390,7 @@ impl Default for State {
             corners_key: String::new(),
             draft: None,
             committed: None,
+            pair: Default::default(),
         }
     }
 }
@@ -638,7 +642,17 @@ impl State {
             self.via_target = None;
             self.via_choices = None;
         }
-        if target_changed || key.1.is_some() || self.rules_source.as_ref().is_some_and(|(_, rules)| rules.is_some()) {
+        let reset = target_changed || key.1.is_some() || self.rules_source.as_ref().is_some_and(|(_, rules)| rules.is_some());
+        if reset || self.rules_source.is_none() {
+            // The pair tool starts from the board's preferred width and clearance until a pickup
+            // reads the pair's class rules or the ribbon chooses explicit values.
+            let values = board.effective_rules().values;
+            if reset {
+                self.pair.reset_sizes();
+            }
+            self.pair.defaults(values.preferred_track_width_nm, values.clearance_nm);
+        }
+        if reset {
             let values = board.effective_rules().values;
             self.width_nm = values.preferred_track_width_nm;
             self.via_diameter_nm = values.preferred_via_diameter_nm;
@@ -668,6 +682,17 @@ impl State {
         self.via_tool = true;
         self.selected.clear();
     }
+    /// Arm Route › Pair with no authored changes; the first click on a pad of a saved pair
+    /// captures revision and layer.
+    pub(super) fn start_pair(&mut self) {
+        self.cancel();
+        self.pair.start();
+        self.selected.clear();
+    }
+    /// Whether the single-track, circular or pair tool is armed, so its canvas menu owns the right click.
+    pub(super) fn route_tool_armed(&self) -> bool {
+        self.tool || self.radius.active || self.pair.tool
+    }
     /// Drop the tool, any unfinished route and pending key requests. Selection and sizes remain.
     pub(super) fn cancel(&mut self) {
         self.radius.reset();
@@ -687,6 +712,7 @@ impl State {
         self.committed_move = None;
         self.tool = false;
         self.via_tool = false;
+        self.pair.cancel();
         self.via_target = None;
         self.via_choices = None;
         self.draft = None;
@@ -700,6 +726,12 @@ impl State {
         if self.bundle.active {
             self.preparation.cancel();
             return self.bundle.escape();
+        }
+        if self.pair.tool {
+            // A pending pair commit is withdrawn first and keeps its draft for another try.
+            let committing = self.preparation.committing();
+            self.preparation.cancel();
+            return committing || self.pair.escape();
         }
         if self.radius.active {
             self.preparation.cancel();
@@ -805,6 +837,7 @@ impl State {
             || self.bundle.active
             || self.tool
             || self.via_tool
+            || self.pair.tool
             || self.draft.is_some()
             || self.moving.is_some()
             || self.segment.is_some()
@@ -824,6 +857,11 @@ impl State {
     /// Property controls remain read-only until the accepted copper edit is published or canceled.
     pub(super) fn committing(&self) -> bool {
         self.preparation.committing() || self.planning.committing()
+    }
+    /// Hold back or release the publication of finished copper edits.
+    #[cfg(test)]
+    pub(crate) fn pause_publication(&mut self, paused: bool) {
+        self.preparation.paused = paused;
     }
     /// New copper edits this view has handed to its preparation worker.
     #[cfg(test)]
@@ -1061,7 +1099,7 @@ fn route_target(
         let land = pad.copper_land_on(layer?)?;
         let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
         let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
-        let center = if pad.through_hole { pad.center } else { land.center };
+        let center = pad.contact_on(layer?)?;
         let distance = camera.screen(center, rect).distance(pointer);
         (over || distance <= SNAP_PX).then_some((if over { 0. } else { distance }, center, RouteContact::Pad(pad.net)))
     });
@@ -1375,6 +1413,14 @@ pub(super) fn interact(
     if state.bundle.active {
         let keys = state.take_key_requests();
         return bundle::interact(ui, response, camera, state, radius::Input { view, active, hidden, source, enabled, popup_suspended }, &keys);
+    }
+    if state.pair.tool {
+        let keys = state.take_key_requests();
+        let result = pair::interact(ui, response, camera, view, state, active, hidden, source, (enabled, popup_suspended), keys);
+        if let Some(error) = &result.error {
+            state.pair.notice = Some(error.clone());
+        }
+        return result;
     }
     match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended }) {
         Ok(true) => {
@@ -2561,6 +2607,10 @@ pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Cam
 /// Resolve requests before copper painting, keeping displaced originals and replacement
 /// paths in the same frame. Cold work stays in the bounded snapshot queue.
 pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
+    if state.pair.tool {
+        pair::prepare_preview(response, camera, view, state, active);
+        return;
+    }
     if state.radius.active && !state.radius.approaching() {
         return;
     }
@@ -2739,9 +2789,12 @@ fn paint_draft_groups(
 /// Hovering the status-bar Place next section button keeps the draft preview visible with tail
 /// sections dimmed while leaving the pointer outside the canvas unhidden.
 /// Paint the clearance envelope behind the draft copper at the same width used by DRC.
-/// The draft retains its layer color while preparation is pending; readiness is status, not
-/// a different copper material that flashes on every pointer change. Validation uses the
-/// current reached path and its endpoint via, independently of the retained display preview.
+/// A single-track draft retains its layer color while preparation is pending; readiness is
+/// status, not a different copper material that flashes on every pointer change. Validation uses
+/// the current reached path and its endpoint via, independently of the retained display preview.
+/// The pair tool paints with [`pair::paint`] instead: its tracks exist only as the command's
+/// validated preview, so the last accepted one is dimmed while a newer request is pending or
+/// refused.
 pub(super) fn paint_draft(
     painter: &egui::Painter,
     response: &Response,
@@ -2753,6 +2806,10 @@ pub(super) fn paint_draft(
 ) {
     if state.bundle.active {
         bundle::paint(painter, response, camera, view, state, appearance);
+        return;
+    }
+    if state.pair.tool {
+        pair::paint(painter, response, camera, view, state, appearance);
         return;
     }
     if state.radius.active {
