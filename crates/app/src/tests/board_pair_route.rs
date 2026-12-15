@@ -470,31 +470,32 @@ fn v_switches_the_pair_through_via_pairs_like_the_command() {
     start_pair(&mut h);
     click_board(&mut h, p(0, -1_270_000));
     let stub = stub(&h);
-    via_pair_at(&mut h, p(0, -2_540_000));
+    click_board(&mut h, p(0, -2_540_000));
+    via_pair_at(&mut h, p(2_540_000, -2_540_000));
     let pair = &h.state().views.active.board.tracks.pair;
-    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), p(0, -1_270_000), stub, p(0, -2_540_000)].as_slice()));
-    assert_eq!(pair.layer_changes(), Some([(3, bottom.clone())].as_slice()));
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), p(0, -1_270_000), stub, p(0, -2_540_000), p(2_540_000, -2_540_000)].as_slice()));
+    assert_eq!(pair.layer_changes(), Some([(4, bottom.clone())].as_slice()));
     assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()), "the view follows the via pair");
 
     // Backspace removes the via vertex and its pair, and the view returns to Top.
     h.key_press(Key::Backspace);
     h.run();
     let pair = &h.state().views.active.board.tracks.pair;
-    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), p(0, -1_270_000), stub].as_slice()));
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), p(0, -1_270_000), stub, p(0, -2_540_000)].as_slice()));
     assert!(pair.layer_changes().is_some_and(<[_]>::is_empty), "the via pair went with its vertex");
     assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(top.as_str()));
 
-    via_pair_at(&mut h, p(0, -2_540_000));
-    hover_until_previewed(&mut h, p(2_540_000, -2_540_000));
+    via_pair_at(&mut h, p(2_540_000, -2_540_000));
+    hover_until_previewed(&mut h, p(5_080_000, -2_540_000));
     assert_eq!(h.state().views.active.board.tracks.pair.preview_vias().map(<[Point]>::len), Some(2), "the preview shows the via pair");
-    via_pair_at(&mut h, p(5_080_000, -2_540_000));
+    via_pair_at(&mut h, p(7_620_000, -2_540_000));
     assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(top.as_str()));
     click_board(&mut h, p(PITCH, -2_540_000));
     let right = footprint_at(&h, PITCH);
     let end = pad_center(&h, &right, "1");
     hover_until_previewed(&mut h, end);
     let request = h.state().views.active.board.tracks.pair.requested().unwrap().clone();
-    assert_eq!(request["layer_changes"], json!([{"at":2,"layer":bottom},{"at":3,"layer":top}]), "counted from the join");
+    assert_eq!(request["layer_changes"], json!([{"at":3,"layer":bottom},{"at":4,"layer":top}]), "counted from the join");
     click_board(&mut h, end);
     for _ in 0..300 {
         if h.state().session.revision() != revision {

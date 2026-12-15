@@ -41,6 +41,7 @@
 use super::*;
 use pcbcraft_engine::board::round_corners::MAX_RADIUS_NM;
 use pcbcraft_engine::board::track::{BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, pair_for_membership};
+use pcbcraft_engine::schematic::MAX_CENTER_NM;
 use serde_json::Value;
 
 /// One pad the pair runs from or to: its `{footprint, pad}` address and centre.
@@ -289,9 +290,11 @@ pub(crate) struct PairTool {
     /// Corner radius of the inner track; zero keeps sharp corners. It follows no rule, so a board
     /// or rule change keeps it.
     radius_nm: i64,
-    /// Ribbon field text and whether the field is being edited, per [`Size`].
+    /// Ribbon field text, whether the field is being edited and whether its text was changed
+    /// since it took focus, per [`Size`].
     pub(crate) text: [String; 3],
     pub(crate) editing: [bool; 3],
+    pub(crate) edited: [bool; 3],
 }
 
 impl PairTool {
@@ -302,6 +305,7 @@ impl PairTool {
         self.cancel();
         self.tool = true;
         self.editing = [false; 3];
+        self.edited = [false; 3];
     }
 
     /// Drop the tool, its draft and preview. Size choices remain.
@@ -367,7 +371,7 @@ impl PairTool {
     /// rules; explicit choices keep priority.
     pub(super) fn defaults(&mut self, width_nm: i64, gap_nm: i64) {
         self.width_nm = self.width_override.unwrap_or(width_nm);
-        self.gap_nm = self.gap_override.unwrap_or(gap_nm);
+        self.gap_nm = self.gap_override.unwrap_or_else(|| default_gap(gap_nm));
     }
 
     /// The width, gap or corner radius the next request uses.
@@ -396,15 +400,16 @@ impl PairTool {
 
     /// Choose a width, gap or corner radius explicitly. It applies to the current draft at once and to
     /// later pickups: a width or gap until the board or its rules change, and a radius, which no rule
-    /// sets, until another is chosen. Refused, unchanged, outside the width
-    /// limits, for a gap that is not above zero, or for a radius below zero or above the command's
-    /// limit.
+    /// sets, until another is chosen. Refused, unchanged, outside the width limits, for a gap that is
+    /// not above zero or beyond the board coordinate range, which `pcb.route_pair` refuses, or for a
+    /// radius below zero or above the command's limit.
     pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
         match size {
             Size::Width if !(MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&value) => {
                 Err(format!("Pair width must be between {MIN_WIDTH_NM} nm and {MAX_WIDTH_NM} nm."))
             }
             Size::Gap if value <= 0 => Err("Pair gap must be above zero.".into()),
+            Size::Gap if value > MAX_CENTER_NM => Err(format!("Pair gap must be at most {MAX_CENTER_NM} nm.")),
             Size::Radius if !(0..=MAX_RADIUS_NM).contains(&value) => Err(format!("Corner radius must be between 0 and {MAX_RADIUS_NM} nm.")),
             Size::Radius => {
                 self.radius_nm = value;
@@ -413,20 +418,32 @@ impl PairTool {
             Size::Width => {
                 self.width_nm = value;
                 self.width_override = Some(value);
+                self.refit_stub();
                 Ok(())
             }
             Size::Gap => {
                 self.gap_nm = value;
                 self.gap_override = Some(value);
+                self.refit_stub();
                 Ok(())
             }
         }
     }
 
+    /// Rebuild the coupled stub fixed with the join at the current pitch, while nothing follows
+    /// it. Once later vertices are fixed the stub stays, and the command names a bend the new
+    /// pitch no longer fits.
+    fn refit_stub(&mut self) {
+        let pitch_nm = self.width_nm + self.gap_nm;
+        if let Some(draft) = self.draft.as_mut() {
+            refit_stub(&mut draft.points, pitch_nm);
+        }
+    }
+
     /// Adopt the pair's width and gap at pickup: the wider class track width and the larger
     /// class clearance at the two start pads, otherwise the board's preferred width and
-    /// clearance. Without any clearance the gap is the width, as the tracks may not touch. Explicit
-    /// choices keep priority. Returns the clearance for the halo.
+    /// clearance. Without any clearance the gap starts at [`default_gap`]'s fallback, as the tracks
+    /// may not touch. Explicit choices keep priority. Returns the clearance for the halo.
     fn adopt_defaults(&mut self, view: BoardView<'_>, ends: &Ends, layer: Uuid) -> Result<i64, String> {
         let base = view.effective_rules().values;
         let (mut width, mut clearance) = (None::<i64>, base.clearance_nm);
@@ -440,7 +457,7 @@ impl PairTool {
             }
         }
         self.width_nm = self.width_override.or(width).unwrap_or(base.preferred_track_width_nm);
-        self.gap_nm = self.gap_override.unwrap_or(if clearance > 0 { clearance } else { self.width_nm });
+        self.gap_nm = self.gap_override.unwrap_or_else(|| default_gap(clearance));
         Ok(clearance)
     }
 
@@ -573,6 +590,19 @@ fn converges_at_pads(track: &[Point]) -> bool {
     track.len() > 2 && track[1].x_nm != track[0].x_nm && track[1].y_nm != track[0].y_nm
 }
 
+/// The gap a pair starts with where no choice was made: the copper clearance, or
+/// [`FALLBACK_GAP_NM`] where the rules allow zero, a gap `pcb.route_pair` refuses. The clearance
+/// itself, zero included, still sets the halo and the checks.
+fn default_gap(clearance_nm: i64) -> i64 {
+    if clearance_nm > 0 { clearance_nm } else { FALLBACK_GAP_NM }
+}
+
+/// The most centerline points `pcb.route_pair` takes.
+const MAX_CENTERLINE_POINTS: usize = 256;
+
+/// The gap a pair starts with on a board whose rules allow zero copper clearance.
+const FALLBACK_GAP_NM: i64 = 100_000;
+
 /// Where the pair joins, at `join`, while that is still chosen: a coupled stub one pitch long that
 /// runs on away from `middle`, the start pads' midpoint, in the nearest of the eight directions.
 /// `None` when the join is the midpoint itself.
@@ -588,6 +618,17 @@ fn join_stub(middle: Point, join: Point, pitch_nm: i64) -> Option<Vec<Point>> {
     Some(vec![join, Point { x_nm: join.x_nm + sx * step, y_nm: join.y_nm + sy * step }])
 }
 
+/// Rebuild the stub of `points`, the draft's start midpoint, join and stub end, at `pitch_nm`;
+/// unchanged once later vertices follow the stub.
+fn refit_stub(points: &mut Vec<Point>, pitch_nm: i64) {
+    if let [middle, join, _] = points[..]
+        && let Some(stub) = join_stub(middle, join, pitch_nm)
+    {
+        points.truncate(1);
+        points.extend(stub);
+    }
+}
+
 /// The centerline that the command gets for the draft extended to `target`. Before the join is
 /// fixed it is [`join_stub`] at a free target, and the whole route from the start pads' midpoint
 /// to end pads. After it, the fixed vertices from the join on, extended as [`centerline_to`] does.
@@ -596,6 +637,7 @@ fn centerline(draft: &Draft, target: &Target, diagonal_first: bool, sizes: Sizes
     match (draft.points.len(), target) {
         (1, Target::Free(join)) => join_stub(middle, *join, sizes.0 + sizes.1).unwrap_or_default(),
         (1, Target::Pads(_)) => centerline_to(&draft.points, target.point(), diagonal_first, sizes),
+        (_, Target::Free(at)) if on_stub(&draft.points, *at) => draft.points[1..].to_vec(),
         _ => centerline_to(&draft.points[1..], target.point(), diagonal_first, sizes),
     }
 }
@@ -609,6 +651,15 @@ fn extend(points: &[Point], to: Point, diagonal_first: bool, sizes: Sizes) -> Ve
         }
         _ => centerline_to(points, to, diagonal_first, sizes),
     }
+}
+
+/// Whether `at` lies on the coupled stub fixed with the join, from the join to the stub's end,
+/// while nothing follows it: extending the route there would turn it back on itself.
+fn on_stub(points: &[Point], at: Point) -> bool {
+    let [_, join, end] = points else { return false };
+    let (dx, dy) = (i128::from(end.x_nm - join.x_nm), i128::from(end.y_nm - join.y_nm));
+    let (px, py) = (i128::from(at.x_nm - join.x_nm), i128::from(at.y_nm - join.y_nm));
+    dx * py == dy * px && (0..=dx * dx + dy * dy).contains(&(dx * px + dy * py))
 }
 
 /// The squared distance between two board points, exact for any board coordinates.
@@ -965,15 +1016,34 @@ pub(super) fn interact(
             // A click on a start pad, such as the second click of a double-click there, adds nothing.
             let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
             let (diagonal_first, sizes) = (state.pair.diagonal_first, state.pair.sizes());
+            // A point the latest dry run refused for this same request is not fixed: the route keeps
+            // its accepted vertices and the status bar keeps the reason.
+            let request = params(draft, &Target::Free(at), (diagonal_first, state.pair.converge), sizes, view.target.board, true);
+            if let Some(reason) = state.preparation.refusal().filter(|_| request.is_some() && request == state.pair.requested) {
+                out.error = Some(reason.to_owned());
+                return out;
+            }
             if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
                 // The first click fixes where the pair joins; later ones extend it from there.
                 // The join is fixed with one pitch of coupled run that leads away from the pads, so
-                // the pair can turn after it.
-                if draft.points.len() == 1 {
-                    draft.points.extend(join_stub(draft.start.midpoint(), at, sizes.0 + sizes.1).unwrap_or_default());
+                // the pair can turn after it. A click back on that stub adds nothing.
+                let points = if draft.points.len() == 1 {
+                    let mut points = draft.points.clone();
+                    points.extend(join_stub(draft.start.midpoint(), at, sizes.0 + sizes.1).unwrap_or_default());
+                    points
+                } else if on_stub(&draft.points, at) {
+                    draft.points.clone()
                 } else {
-                    draft.points = extend(&draft.points, at, diagonal_first, sizes);
+                    extend(&draft.points, at, diagonal_first, sizes)
+                };
+                // The command's centerline, from the join on, has at most this many points.
+                if points.len() > MAX_CENTERLINE_POINTS + 1 {
+                    out.error = Some(format!(
+                        "A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."
+                    ));
+                    return out;
                 }
+                draft.points = points;
             }
             // A double-click right after the start or the join, with nothing to route yet, finishes nothing.
             if response.double_clicked() && state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 3) {
@@ -1093,6 +1163,46 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
+    /// nothing follows the stub; points past it or beside it extend the route.
+    #[test]
+    fn a_point_on_the_join_stub_does_not_extend_the_route() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let points = [p(0, 0), p(0, -1_000_000), p(0, -1_450_000)];
+        for at in [p(0, -1_000_000), p(0, -1_200_000), p(0, -1_450_000)] {
+            assert!(on_stub(&points, at), "{at:?}");
+        }
+        for at in [p(0, -1_500_000), p(0, -900_000), p(10, -1_200_000)] {
+            assert!(!on_stub(&points, at), "{at:?}");
+        }
+        assert!(!on_stub(&[points[0], points[1], points[2], p(500_000, -1_450_000)], p(0, -1_200_000)), "only while nothing follows the stub");
+    }
+
+    /// A zero board clearance does not start the pair with a gap the command refuses, and a gap
+    /// beyond the board coordinate range is refused at the ribbon with the previous one kept.
+    #[test]
+    fn the_gap_starts_above_zero_and_stays_within_the_board_range() {
+        let mut tool = PairTool::default();
+        tool.defaults(250_000, 0);
+        assert_eq!(tool.size(Size::Gap), FALLBACK_GAP_NM);
+        tool.defaults(250_000, 150_000);
+        assert_eq!(tool.size(Size::Gap), 150_000);
+        assert!(tool.select(Size::Gap, MAX_CENTER_NM + 1).is_err());
+        assert_eq!(tool.size(Size::Gap), 150_000);
+    }
+
+    /// A new width or gap rebuilds the stub fixed with the join, at the new pitch.
+    #[test]
+    fn a_size_change_refits_the_join_stub() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let mut points = vec![p(0, 0), p(0, -1_000_000), p(0, -1_450_000)];
+        refit_stub(&mut points, 1_050_000);
+        assert_eq!(points, [p(0, 0), p(0, -1_000_000), p(0, -2_050_000)]);
+        points.push(p(1_000_000, -2_050_000));
+        refit_stub(&mut points, 450_000);
+        assert_eq!(points[2], p(0, -2_050_000), "a stub with vertices after it stays");
+    }
 
     /// A second `/` goes back even when the first choice was refused and the preview still shows
     /// the convergence it switched away from.
