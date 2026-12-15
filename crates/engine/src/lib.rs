@@ -4161,6 +4161,7 @@ const CATALOG: &[Command] = &[
     part_instances::commands::COMMANDS[1],
     part_instances::fields::COMMAND,
     part_instances::table::COMMAND,
+    board::model_states::COMMAND,
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
@@ -6766,6 +6767,10 @@ pub struct Project {
     asset_payloads: Arc<persistence::assets::Payloads>,
     /// Link or Embed for pinned 3D model records: the project default and per-model choices.
     model_storage: Arc<part_instances::model_storage::ModelStorage>,
+    /// Embedded model asset paths the open found but did not adopt, because their bytes differ
+    /// from every embedded record that names them. Model states report these as `hash_mismatch`
+    /// until the project is opened again; nothing saves them.
+    rejected_model_assets: Arc<std::collections::BTreeSet<String>>,
     /// Disposable technical graphics, keyed to immutable board and component allocations.
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
@@ -7268,6 +7273,8 @@ pub struct Session {
     /// The revision an edit published and its warnings for models it newly pins in Embed
     /// without their bytes; never part of a document or history snapshot.
     model_notices: (u64, Vec<Value>),
+    /// STEP verdicts of model bytes by SHA-256, shared with model state jobs; derived data only.
+    model_reads: board::model_states::ReadCache,
 }
 
 impl Default for Session {
@@ -7299,6 +7306,7 @@ impl Default for Session {
             net_names_lost: Vec::new(),
             model_refusals: std::sync::Mutex::new(Vec::new()),
             model_notices: (0, Vec::new()),
+            model_reads: Default::default(),
         }
     }
 }
@@ -7705,6 +7713,7 @@ impl Session {
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
+            | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::impedance::ESTIMATE_IMPEDANCE
@@ -8228,6 +8237,10 @@ impl Session {
         if id == board::placement_report::PLACEMENT_REPORT {
             self.validate_project_command(id, params)?;
             return self.placement_report_query(params);
+        }
+        // Returns its own report; running it through apply too would read every model twice.
+        if id == board::model_states::INSPECT_MODEL_STATES {
+            return self.inspect_model_states(params);
         }
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;
@@ -8891,6 +8904,8 @@ impl Session {
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
+                    // Reads model bytes only, never copper, so arcs and teardrops never block it.
+                    | board::model_states::INSPECT_MODEL_STATES
                     | board::via_nets::INSPECT_VIA_CONTACTS
                     | board::circular_guide::INSPECT_GUIDES
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
@@ -9027,6 +9042,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
+                | board::model_states::INSPECT_MODEL_STATES
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
                 | board::impedance::ESTIMATE_IMPEDANCE
@@ -9253,6 +9269,7 @@ impl Session {
                     named_graph: Arc::default(),
                     asset_payloads: Arc::default(),
                     model_storage: Arc::default(),
+                    rejected_model_assets: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     via_contacts: Arc::default(),
@@ -9607,6 +9624,9 @@ impl Session {
             }
             board::placement_report::PLACEMENT_REPORT => {
                 self.placement_report_query(params)?;
+            }
+            board::model_states::INSPECT_MODEL_STATES => {
+                self.inspect_model_states(params)?;
             }
             board::route_length::MEASURE_ROUTES => {
                 self.measure_routes_query(params)?;
