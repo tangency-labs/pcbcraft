@@ -687,7 +687,10 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    too near for the two bends, the next vertex moves ahead as far as they need. **O** again
    turns towards the pointer as before.
 4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
-   the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
+   the same rule): the centerline runs towards their midpoint and both tracks fan out to the pads.
+   Where the pads lie farther apart across the run than the pair pitch, the coupled run stops
+   short of the midpoint, so each track leaves it with a 45° leg and runs into its pad along the
+   run, as it leaves the start pads.
    Clicked before the join, the centerline runs from the start pads' midpoint instead.
    The pads the pair can end on are outlined while you route. On a pad of another net the pointer
    says which net it is, and a click there is refused instead of fixing a vertex.
