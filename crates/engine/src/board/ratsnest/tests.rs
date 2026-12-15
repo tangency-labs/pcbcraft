@@ -191,6 +191,9 @@ fn five_pad_cross_fixture() -> (Session, uuid::Uuid) {
     cross_with_bridge(false)
 }
 
+/// Build the 5-pad cross net fixture on Front copper; when `bridge` is `true`, also place a sixth
+/// resistor at `(0, 5 mm)` whose pad supplies a stationary copper land without adding its pad to
+/// the accepted cross net's terminals.
 fn cross_with_bridge(bridge: bool) -> (Session, uuid::Uuid) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
@@ -688,4 +691,115 @@ fn dist_sq_handles_extreme_i64_coordinates_without_overflow() {
     let c = Point { x_nm: i64::MAX, y_nm: i64::MIN };
     assert!(dist_sq(a, c) < dist_sq(a, b));
     assert_eq!(dist_sq(a, a), (0, 0));
+}
+
+/// Starting a route on an unmapped Front pad touching the side of a same-net track merges the
+/// starting island through the land's raw copper island even when the draft leaves from the pad
+/// centre without touching the track directly. Non-terminal lands stay out of MST endpoints and
+/// an opposite-layer draft does not merge through the Front land.
+#[test]
+fn live_route_preview_merges_non_terminal_land_on_routed_island() {
+    let (mut session, front) = cross_with_bridge(true);
+    session
+        .apply(
+            super::super::track::ADD_TRACKS,
+            &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":4_850_000}],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let back = view
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == super::super::setup::LayerPurpose::Copper && layer.side == Some(super::super::setup::Side::Back))
+        .unwrap()
+        .id;
+    let full = view.ratsnest().unwrap();
+    assert_eq!(full.lines.len(), 4);
+    let net = full.lines[0].net;
+    let bridge = view.footprints().find(|fp| fp.position.y_nm == 5_000_000).unwrap();
+    let copper = view.copper().unwrap();
+
+    // Draft starts at the unmapped pad centre (0, 5 mm) and runs to North (0, 10 mm) without
+    // touching the track ending at y = 4.85 mm (half-width 0.05 mm -> max y = 4.90 mm < 4.95 mm).
+    let front_preview = RoutePreview {
+        segments: vec![(front, Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 0, y_nm: 10_000_000 }, 100_000)],
+        vias: Vec::new(),
+        tip: Point { x_nm: 0, y_nm: 10_000_000 },
+        tip_layer: Some(front),
+    };
+    let live_front = view.ratsnest_live_for_net(&copper, net, &front_preview).unwrap();
+    assert_eq!(live_front.len(), 3, "Front draft from non-terminal land should merge Center and North");
+    assert!(
+        live_front.iter().all(|line| line.from.footprint != bridge.id && line.to.footprint != bridge.id),
+        "non-terminal land must not enter MST endpoints"
+    );
+
+    // Same draft on Back must not contact the Front-only unmapped land.
+    let back_preview = RoutePreview {
+        segments: vec![(back, Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 0, y_nm: 10_000_000 }, 100_000)],
+        vias: Vec::new(),
+        tip: Point { x_nm: 0, y_nm: 10_000_000 },
+        tip_layer: Some(back),
+    };
+    let live_back = view.ratsnest_live_for_net(&copper, net, &back_preview).unwrap();
+    assert_eq!(live_back.len(), 4, "Back draft must respect layer check on Front-only land");
+}
+
+/// Moving an unmapped footprint from clear space onto two separated tracks of the same net
+/// discovers that net through proposed-pose copper contact and drops the airwire live; moving
+/// it back off the bridge retains the old contact so the restored airwire is also detected.
+#[test]
+fn moved_footprint_nets_detects_unmapped_pad_bridging_tracks() {
+    let (mut session, front) = cross_with_bridge(true);
+    let (bridge_id, bridge_pos) = {
+        let project = session.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let bridge = view.footprints().find(|fp| fp.position.y_nm == 5_000_000).unwrap();
+        (bridge.id.clone(), bridge.position)
+    };
+    let clear_pos = Point { x_nm: 20_000_000, y_nm: 20_000_000 };
+    session
+        .apply(
+            "pcb.set_footprint_transform",
+            &json!({"footprint":bridge_id,"x_nm":clear_pos.x_nm,"y_nm":clear_pos.y_nm,"rotation":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    for (a, b) in [(0, 4_850_000), (5_150_000, 10_000_000)] {
+        session
+            .apply(
+                super::super::track::ADD_TRACKS,
+                &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":0,"y_nm":a},{"x_nm":0,"y_nm":b}],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let net = {
+        let project = session.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let full = view.ratsnest().unwrap();
+        assert_eq!(full.lines.len(), 4);
+        let net = full.lines[0].net;
+        let copper = view.copper().unwrap();
+        let affected = view.ratsnest_moved_footprint_nets(&copper, &bridge_id, bridge_pos, 0, false).unwrap();
+        assert_eq!(affected, vec![net], "gained contact with bridged tracks must include their net");
+        let live = view.ratsnest_live_for_moved_footprint(&copper, &affected, &bridge_id, bridge_pos, 0, false).unwrap();
+        assert_eq!(live.len(), 3, "bridging two same-net tracks with an unmapped pad merges islands live");
+        net
+    };
+
+    // Commit the bridge pose, then preview moving away into clear space: old contact stays covered.
+    session
+        .apply(
+            "pcb.set_footprint_transform",
+            &json!({"footprint":bridge_id,"x_nm":bridge_pos.x_nm,"y_nm":bridge_pos.y_nm,"rotation":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    assert_eq!(view.ratsnest().unwrap().lines.len(), 3);
+    let copper = view.copper().unwrap();
+    let affected = view.ratsnest_moved_footprint_nets(&copper, &bridge_id, clear_pos, 0, false).unwrap();
+    assert_eq!(affected, vec![net], "moving away from a bridged pose must still detect lost contact");
+    let live = view.ratsnest_live_for_moved_footprint(&copper, &affected, &bridge_id, clear_pos, 0, false).unwrap();
+    assert_eq!(live.len(), 4, "breaking the bridge restores the 4th airwire live");
 }

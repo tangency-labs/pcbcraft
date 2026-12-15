@@ -978,10 +978,60 @@ pub(super) fn show(
         let has_class_style = !state.ratsnest_classes.is_default();
         let has_class_filter = state.ratsnest_classes.has_hidden_filter();
         let mut class_cache = BTreeMap::<uuid::Uuid, Vec<uuid::Uuid>>::new();
+        // Selected references always draw their own footprint's airwires even when hidden or when
+        // the Ratsnest overlay is off, so live preview builds must not skip those nets.
+        let selected_reference_nets: Option<Option<BTreeSet<usize>>> = selected_reference.as_deref().map(|ref_id| {
+            footprints.iter().find(|fp| fp.id == ref_id).map(|ref_fp| {
+                let mut nets = BTreeSet::new();
+                nets.extend(ref_fp.pads.iter().filter_map(|pad| pad.net_membership));
+                if let Some(conn) = connectivity.as_deref() {
+                    nets.extend(ref_fp.pads.iter().filter_map(|pad| conn.pad_membership(ref_id, &pad.number)));
+                }
+                nets.extend(
+                    ratsnest.lines.iter().filter(|line| line.from.footprint == ref_id || line.to.footprint == ref_id).map(|line| line.net),
+                );
+                nets
+            })
+        });
+        let net_needs_live_build = |net_idx: usize,
+                                    ratsnest_nets: &crate::editor_view::RatsnestNets,
+                                    ratsnest_classes: &crate::editor_view::RatsnestClasses,
+                                    class_cache: &mut BTreeMap<uuid::Uuid, Vec<uuid::Uuid>>|
+         -> bool {
+            let needed_by_selected = match &selected_reference_nets {
+                None => false,
+                Some(Some(nets)) => nets.contains(&net_idx),
+                Some(None) => true,
+            };
+            if needed_by_selected {
+                return true;
+            }
+            if !overlay {
+                return false;
+            }
+            if !style_airwires {
+                return true;
+            }
+            let net_id = connectivity.as_deref().and_then(|conn| conn.membership_net(net_idx));
+            if ratsnest_nets.hides(net_id) {
+                return false;
+            }
+            if has_class_filter {
+                let classes = net_id.map(|id| class_cache.entry(id).or_insert_with(|| project.net_class_ids(id)).as_slice()).unwrap_or(&[]);
+                if ratsnest_classes.hides(classes) {
+                    return false;
+                }
+            }
+            true
+        };
 
         // Build live airwire overrides when routing a track or dragging a footprint so MST
-        // topology updates immediately before the edit is committed.
-        let live_route_lines = if let (Some(preview), Some(conn)) = (state.tracks.live_route_preview(), connectivity.as_deref()) {
+        // topology updates immediately before the edit is committed. Only substitute live route
+        // airwires when the track painter will actually paint the draft on this frame.
+        let route_draft_visible = route.consumed && state.tracks.route_draft_visible(&response);
+        let live_route_lines = if route_draft_visible
+            && let (Some(preview), Some(conn)) = (state.tracks.live_route_preview(), connectivity.as_ref())
+        {
             // Opposite-side pads can share a centre. Keep the layer-aware snap's identity.
             let routed_net = match state.tracks.route_contact() {
                 Some(crate::board_appearance::RouteContact::Copper(id)) => conn.copper_membership(id),
@@ -990,34 +1040,30 @@ pub(super) fn show(
                 }
                 None => None,
             };
-            routed_net.and_then(|net_idx| project.ratsnest_live_for_net(&conn.copper, net_idx, &preview).ok().map(|lines| (net_idx, lines)))
+            routed_net
+                .filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache))
+                .and_then(|net_idx| state.live_route_ratsnest(project, source, conn, net_idx, preview).map(|lines| (net_idx, lines)))
         } else {
+            state.live_route_ratsnest_cache = None;
             None
         };
 
         let live_move_lines = if let Some((draft, footprint)) = draft {
-            let mut moved_nets_set = BTreeSet::new();
-            moved_nets_set.extend(footprint.pads.iter().filter_map(|pad| pad.net_membership));
-            if let Some(conn) = connectivity.as_deref() {
-                moved_nets_set.extend(footprint.pads.iter().filter_map(|pad| conn.pad_membership(&footprint.id, &pad.number)));
-            }
-            moved_nets_set.extend(
-                ratsnest.lines.iter().filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id).map(|line| line.net),
-            );
-            let moved_nets: Vec<usize> = moved_nets_set.into_iter().collect();
-            if moved_nets.is_empty() {
+            let affected_nets = state.live_move_affected_nets(project, source, connectivity.as_ref(), footprint, draft, ratsnest);
+            let visible_nets: Vec<usize> = affected_nets
+                .iter()
+                .copied()
+                .filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache))
+                .collect();
+            if visible_nets.is_empty() {
                 None
             } else {
-                let copper_owned = if connectivity.is_none() { project.copper().ok() } else { None };
-                let copper_ref = connectivity.as_deref().map(|c| &c.copper).or(copper_owned.as_ref());
-                copper_ref.and_then(|copper| {
-                    project
-                        .ratsnest_live_for_moved_footprint(copper, &moved_nets, &footprint.id, draft.position, draft.rotation, draft.bottom)
-                        .ok()
-                        .map(|lines| (moved_nets, lines))
-                })
+                state
+                    .live_move_ratsnest(project, source, connectivity.as_ref(), &footprint.id, draft, &visible_nets)
+                    .map(|lines| (visible_nets, lines))
             }
         } else {
+            state.live_move_ratsnest_cache = None;
             None
         };
 
@@ -1063,17 +1109,20 @@ pub(super) fn show(
             paint_line(line, net_id, live_move_lines.is_none(), false);
         }
         if let Some((_, lines)) = &live_route_lines {
-            for line in lines {
+            for line in lines.iter() {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
                 paint_line(line, net_id, false, true);
             }
         }
         if let Some((_, lines)) = &live_move_lines {
-            for line in lines {
+            for line in lines.iter() {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
                 paint_line(line, net_id, false, false);
             }
         }
+    } else {
+        state.live_route_ratsnest_cache = None;
+        state.live_move_ratsnest_cache = None;
     }
     let (mut openings, mut slots) = (Vec::new(), Vec::new());
     let marquee = state.box_drag.as_ref().and_then(|drag| {

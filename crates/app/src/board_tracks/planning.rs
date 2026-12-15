@@ -594,6 +594,21 @@ impl Planning {
             _ => None,
         }
     }
+    /// Pending via layer only when `preview(draft, width)` targets the current reached via
+    /// request, preventing a pending via from attaching to a stale displayed path's endpoint
+    /// while a new via target is still planning.
+    pub(super) fn preview_via_layer(&self, draft: &Draft, width: i64) -> Option<&str> {
+        let layer = self.via_layer()?;
+        if !self.current_ready() {
+            return None;
+        }
+        let wanted = self.wanted.as_ref()?;
+        let matches_displayed = match self.visible.as_ref().filter(|_| self.displayed(draft, width).is_some()) {
+            Some(visible) => visible.key == wanted.key,
+            None => self.ready.as_ref().is_some_and(|ready| ready.plan.points.len() <= 1),
+        };
+        matches_displayed.then_some(layer)
+    }
     /// Request frames while searching or retiring a superseded worker, never after an error.
     pub(super) fn busy(&self) -> bool {
         self.queue.busy() || (self.wanted.is_some() && !self.submitted && self.error.is_none())
@@ -1265,5 +1280,69 @@ mod tests {
         assert_eq!(err, "First section cannot be placed as a single leg.");
         assert!(!p.committing());
         assert_eq!(p.wanted.as_ref().unwrap().key.request.target, first_end, "retry refusal must not retarget onto an unpreviewed bend");
+    }
+
+    /// A pending via must attach only when the displayed preview path matches the current reached
+    /// via request, never to a stale displayed path's endpoint while a new target is planning.
+    #[test]
+    fn pending_via_does_not_attach_to_stale_displayed_route_preview() {
+        let (s, view, draft) = fixture();
+        let back = s
+            .project()
+            .unwrap()
+            .board_view(view.board.target.unwrap())
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == LayerPurpose::Copper && l.id.to_string() != draft.layer)
+            .unwrap()
+            .id
+            .to_string();
+        let sizes = (250_000, 600_000, 300_000);
+        let goal_a = Point { x_nm: 5_000_000, y_nm: 0 };
+        let goal_b = Point { x_nm: 8_000_000, y_nm: 3_000_000 };
+
+        let mut p = Planning::default();
+        p.request(&draft, view.board.target.unwrap(), goal_a, false, sizes, None);
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.current_ready() {
+                break;
+            }
+        }
+        assert!(p.current_ready());
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_a));
+
+        // Request a via at B without completing it inline: visible still holds A while wanted is B.
+        p.inline_source = None;
+        p.request(&draft, view.board.target.unwrap(), goal_b, false, sizes, Some(Action::Via(back.clone())));
+        assert_eq!(p.via_layer(), Some(back.as_str()));
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_a));
+        assert_eq!(p.preview_via_layer(&draft, sizes.0), None, "pending via must not attach to stale endpoint A");
+
+        // Once B's plan is current and displayed, the pending via attaches to B.
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.current_ready() {
+                break;
+            }
+        }
+        assert!(p.current_ready());
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_b));
+        assert_eq!(p.preview_via_layer(&draft, sizes.0), Some(back.as_str()), "pending via should attach once B is displayed");
+
+        // A one-point via request at the fixed head leaves stale multi-point `visible` on screen;
+        // preview_via_layer must still refuse to attach the via to that stale tail's endpoint.
+        let head = draft.points[0];
+        p.request(&draft, view.board.target.unwrap(), head, false, sizes, Some(Action::Via(back.clone())));
+        for _ in 0..100 {
+            p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+            if p.current_ready() {
+                break;
+            }
+        }
+        assert!(p.current_ready());
+        assert_eq!(p.preview(&draft, sizes.0).0.last(), Some(&goal_b));
+        assert_eq!(p.preview_via_layer(&draft, sizes.0), None, "stale displayed tail must not receive fixed-head via");
     }
 }

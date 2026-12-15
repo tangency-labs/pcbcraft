@@ -519,6 +519,8 @@ fn airwires_with_color(h: &Harness<'_, PcbApp>, custom: Option<egui::Color32>) -
     airwire_strokes(h, pcbcraft_chrome::board::airwire_color(custom))
 }
 
+/// Extract 1-pt line segments painted inside the PCB canvas clip rect whose exact stroke colour
+/// matches `expected`, distinguishing emphasized airwires from dimmed context-layer strokes.
 fn airwire_strokes(h: &Harness<'_, PcbApp>, expected: egui::Color32) -> Vec<[egui::Pos2; 2]> {
     let canvas = h.get_by_label("PCB canvas").rect();
     h.output()
@@ -986,6 +988,10 @@ fn ratsnest_class_filters_net_inspector_all_and_deleted_class_cleanup() {
     assert!(!h.state().views.active.board.ratsnest_classes.hides_class(gnd_class));
 }
 
+/// Starting a route on Bottom at a pad whose centre coincides with an opposite-side Front pad
+/// must snap and recompute only the Back net: the emphasized Back airwire follows the live tip
+/// mid-route and disappears at the destination, with no dimmed stale Back stroke left behind
+/// under routing focus (as would happen if the canvas had recomputed the hidden Front net).
 #[test]
 fn route_from_coincident_bottom_pad_updates_only_the_snapped_net() {
     let (mut h, _) = two_nets();
@@ -1068,4 +1074,258 @@ fn board_tree_changes_layer_and_highlight_without_edits() {
     click(&mut h, &format!("Highlight net {name}"));
     assert_eq!(h.state().views.net_probe.as_ref().unwrap().board_membership, Some(member));
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Moving the pointer outside the canvas without hovering "Place next section" hides the route
+/// draft and restores the accepted airwire, while hovering "Place next section" deliberately
+/// keeps both the draft and the live airwire substitution active.
+#[test]
+fn hidden_route_draft_off_canvas_restores_accepted_airwire_unless_next_section_hovered() {
+    let (mut h, _) = two_nets();
+    let r2 = {
+        let p = h.state().session.project().unwrap();
+        p.board_view(p.board_target().unwrap()).unwrap().footprints().nth(1).unwrap().id.clone()
+    };
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":r2,"x_nm":10_000_000,"y_nm":4_000_000,"rotation":0,"expected_revision":rev}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+
+    // Hide NB so only NA's single airwire is in play.
+    let nb = ratsnest_nets(&mut h).into_iter().find(|row| row.1 == "NB").unwrap().0;
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view,"action":"hide","net":nb})).unwrap();
+    h.run();
+    assert_eq!(airwires(&h).len(), 1);
+
+    let (start_pt, end_pt) = {
+        let p = h.state().session.project().unwrap();
+        let fps: Vec<_> = p.board_view(p.board_target().unwrap()).unwrap().footprints().collect();
+        let pad2 = |idx: usize| fps[idx].pads.iter().find(|pad| pad.number == "2").unwrap().center;
+        (pad2(0), pad2(1))
+    };
+    let rect = h.get_by_label("PCB canvas").rect();
+    let start = h.state().views.active.camera.screen(start_pt, rect);
+    let end = h.state().views.active.camera.screen(end_pt, rect);
+    let dim = pcbcraft_chrome::board::copper_emphasis(pcbcraft_chrome::board::airwire_color(None), Some(false));
+
+    h.key_press(Key::X);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run();
+    h.hover_at(end);
+    h.run_steps(60);
+    assert!(airwires(&h).is_empty(), "live route reaching destination suppresses emphasized airwire");
+    assert!(airwire_strokes(&h, dim).is_empty(), "live route reaching destination suppresses dimmed airwire");
+
+    // Move pointer outside the canvas without hovering "Place next section": draft is hidden, so
+    // the accepted airwire must reappear rather than stay suppressed by the retained plan.
+    let off_canvas = egui::pos2(2., 2.);
+    assert!(!rect.contains(off_canvas));
+    h.hover_at(off_canvas);
+    h.run_steps(4);
+    assert_eq!(airwire_strokes(&h, dim).len(), 1, "hidden route draft must restore the accepted airwire");
+
+    // Hovering the status-bar "Place next section" button deliberately keeps the draft visible
+    // off-canvas, so the live airwire substitution stays active.
+    let button_center = h.get_by_label("Place next section").rect().center();
+    h.hover_at(button_center);
+    h.run_steps(4);
+    assert!(h.state().views.active.board.tracks.next_section_hovered);
+    assert!(airwires(&h).is_empty());
+    assert!(airwire_strokes(&h, dim).is_empty(), "Place next section hover must preserve live airwire substitution");
+}
+
+/// Live MST results for routing and footprint moves are cached across unchanged repaints,
+/// invalidated when preview geometry changes, skipped when filters hide every affected net,
+/// and still built when a selected reference needs a hidden net's airwire.
+#[test]
+fn live_ratsnest_cache_reuses_unchanged_preview_and_skips_hidden_nets() {
+    let (mut h, _) = two_nets();
+    let nets = ratsnest_nets(&mut h);
+    let na = nets.iter().find(|row| row.1 == "NA").unwrap().0;
+    let nb = nets.iter().find(|row| row.1 == "NB").unwrap().0;
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view,"action":"hide","net":nb})).unwrap();
+    h.run();
+
+    let (r1_id, start_pt, end_pt) = {
+        let p = h.state().session.project().unwrap();
+        let fps: Vec<_> = p.board_view(p.board_target().unwrap()).unwrap().footprints().collect();
+        let pad2 = |idx: usize| fps[idx].pads.iter().find(|pad| pad.number == "2").unwrap().center;
+        (fps[0].id.clone(), pad2(0), pad2(1))
+    };
+    let rect = h.get_by_label("PCB canvas").rect();
+    let start = h.state().views.active.camera.screen(start_pt, rect);
+    let mid_a = start.lerp(h.state().views.active.camera.screen(end_pt, rect), 0.35);
+    let mid_b = start.lerp(h.state().views.active.camera.screen(end_pt, rect), 0.65);
+    let mid_c = start.lerp(h.state().views.active.camera.screen(end_pt, rect), 0.80);
+
+    // 1. Live routing cache: reuse on unchanged repaints, invalidate on geometry change, skip when hidden.
+    h.key_press(Key::X);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run();
+    h.hover_at(mid_a);
+    h.run_steps(40);
+    let builds_after_a = h.state().views.active.board.live_route_ratsnest_builds;
+    assert!(builds_after_a >= 1);
+    h.run_steps(5);
+    assert_eq!(h.state().views.active.board.live_route_ratsnest_builds, builds_after_a, "unchanged route preview must reuse cached live MST");
+
+    h.hover_at(mid_b);
+    h.run_steps(40);
+    let builds_after_b = h.state().views.active.board.live_route_ratsnest_builds;
+    assert!(builds_after_b > builds_after_a, "changed route geometry must invalidate cached live MST");
+
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view,"action":"hide","net":na})).unwrap();
+    h.run();
+    let builds_hidden = h.state().views.active.board.live_route_ratsnest_builds;
+    h.hover_at(mid_c);
+    h.run_steps(40);
+    assert_eq!(h.state().views.active.board.live_route_ratsnest_builds, builds_hidden, "hidden routed net must skip live MST build");
+
+    h.key_press(Key::Escape);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+
+    // 2. Live move cache: reuse on unchanged pose, invalidate on pose change, skip when hidden,
+    //    and still build when a selected reference requires the hidden net.
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view,"action":"show","net":na})).unwrap();
+    h.run();
+    let r1_pos = {
+        let p = h.state().session.project().unwrap();
+        p.board_view(p.board_target().unwrap()).unwrap().footprints().next().unwrap().position
+    };
+    let to_screen = |h: &Harness<'_, PcbApp>, pt: Point| h.state().views.active.camera.screen(pt, rect);
+    h.hover_at(to_screen(&h, r1_pos));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.draft.is_some());
+    h.hover_at(to_screen(&h, Point { x_nm: 2_000_000, y_nm: 0 }));
+    h.run();
+    let move_builds_1 = h.state().views.active.board.live_move_ratsnest_builds;
+    assert!(move_builds_1 >= 1);
+    h.run_steps(5);
+    assert_eq!(h.state().views.active.board.live_move_ratsnest_builds, move_builds_1, "unchanged move pose must reuse cached live MST");
+
+    h.hover_at(to_screen(&h, Point { x_nm: 4_000_000, y_nm: 0 }));
+    h.run();
+    let move_builds_2 = h.state().views.active.board.live_move_ratsnest_builds;
+    assert!(move_builds_2 > move_builds_1, "new move pose must invalidate cache");
+
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view,"action":"hide","net":na})).unwrap();
+    h.hover_at(to_screen(&h, Point { x_nm: 6_000_000, y_nm: 0 }));
+    h.run();
+    assert_eq!(h.state().views.active.board.live_move_ratsnest_builds, move_builds_2, "hidden moved net must skip live MST build");
+
+    // Selecting R1's reference overrides the hidden net filter, so live move MST must build again.
+    let policy = h.state().preferences.selection_follow;
+    {
+        let app = h.state_mut();
+        app.views.select_board_reference(r1_id, &app.session, policy);
+    }
+    h.hover_at(to_screen(&h, Point { x_nm: 7_000_000, y_nm: 0 }));
+    h.run();
+    assert!(
+        h.state().views.active.board.live_move_ratsnest_builds > move_builds_2,
+        "selected reference on a hidden net must still build its live move MST"
+    );
+    h.key_press(Key::Escape);
+    h.run();
+}
+
+/// Moving an unmapped footprint from clear board space onto two separated tracks of the same net
+/// updates the canvas ratsnest live and hides the bridged airwire before commit.
+#[test]
+fn move_preview_bridges_two_tracks_with_unmapped_footprint_pad() {
+    let (mut h, _) = two_nets();
+    // Place an unmapped 5th resistor in clear board space and refresh accepted baseline.
+    let rev = h.state().session.revision();
+    h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":30_000_000,"y_nm":0,"expected_revision":rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let r5_symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        PLACE_FOOTPRINT,
+        &json!({"symbol":r5_symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":15_000_000,"expected_revision":rev}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+
+    // Hide NB so only NA's single airwire is painted.
+    let nb = ratsnest_nets(&mut h).into_iter().find(|row| row.1 == "NB").unwrap().0;
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view,"action":"hide","net":nb})).unwrap();
+
+    let (front, r1_pad2, r2_pad2, r5_pos, r5_pad2_dx) = {
+        let p = h.state().session.project().unwrap();
+        let board = p.board_view(p.board_target().unwrap()).unwrap();
+        let front = board
+            .layers()
+            .into_iter()
+            .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && l.side == Some(pcbcraft_engine::board::setup::Side::Front))
+            .unwrap()
+            .id;
+        let fps: Vec<_> = board.footprints().collect();
+        let pad2 = |idx: usize| fps[idx].pads.iter().find(|pad| pad.number == "2").unwrap().center;
+        let r5 = &fps[4];
+        let r5_pad2 = pad2(4);
+        assert!(r5.pads.iter().all(|pad| pad.net_membership.is_none()), "R5 must start unmapped");
+        (front, pad2(0), pad2(1), r5.position, r5_pad2.x_nm - r5.position.x_nm)
+    };
+
+    // Route two separated tracks of NA leaving a 0.30 mm gap around the bridge target pad centre
+    // when R5 is dragged to the 5 mm grid point `(5_000_000, y)`.
+    let bridge_fp_pos = Point { x_nm: 5_000_000, y_nm: r1_pad2.y_nm };
+    let bridge_pad_x = bridge_fp_pos.x_nm + r5_pad2_dx;
+    let y = r1_pad2.y_nm;
+    for (a, b) in [(r1_pad2.x_nm, bridge_pad_x - 150_000), (bridge_pad_x + 150_000, r2_pad2.x_nm)] {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::board::track::ADD_TRACKS,
+            &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":a,"y_nm":y},{"x_nm":b,"y_nm":y}],"expected_revision":rev}),
+        );
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    }
+    h.run();
+    assert_eq!(airwires(&h).len(), 1, "two separated NA tracks still leave 1 airwire");
+
+    // Drag unmapped R5 onto `bridge_fp_pos` so its pad 2 bridges the gap between the two NA tracks.
+    let rect = h.get_by_label("PCB canvas").rect();
+    let to_screen = |h: &Harness<'_, PcbApp>, pt: Point| h.state().views.active.camera.screen(pt, rect);
+    h.hover_at(to_screen(&h, r5_pos));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.draft.is_some());
+    h.hover_at(to_screen(&h, bridge_fp_pos));
+    h.run();
+    // Ensure exact pose even if viewport pixel rounding nudged the grid snap.
+    if let Some(draft) = h.state_mut().views.active.board.draft.as_mut() {
+        draft.position = bridge_fp_pos;
+    }
+    h.run();
+    assert!(airwires(&h).is_empty(), "bridging two NA tracks with an unmapped pad must hide the NA airwire live");
+    h.key_press(Key::Escape);
+    h.run();
 }

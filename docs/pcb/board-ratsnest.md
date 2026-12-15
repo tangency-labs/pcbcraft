@@ -26,8 +26,10 @@ to route. Each PCB view can hide the airwires of chosen nets while keeping the r
 - Right-click a pad, track, via or a drawn airwire and choose **Hide ratsnest for
   NET** or **Show ratsnest for NET**, **Show only ratsnest for NET**, or **Show all
   ratsnest**. If a class filter hides the net, the menu explains why instead of
-  offering per-net actions, and the inspector disables that net's eye. Change the
-  class filter or choose **Show all ratsnest** to clear both filters.
+  offering per-net actions, and the inspector disables that net's eye. Changing or
+  clearing the class filter restores nets hidden only by the class filter without
+  clearing the per-net filter; choose the net-level **Show all ratsnest** to clear
+  both filters.
 - `view.set_ratsnest_net` with `action` `hide`, `show`, `only` or `all` (and `net`,
   the persistent net UUID, except for `all`) changes the net filter from live MCP.
   Only `all` also clears the class filter; `show` cannot override a hidden class.

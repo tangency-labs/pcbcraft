@@ -765,14 +765,22 @@ impl State {
         self.draft.as_ref()?.contact.as_ref()
     }
 
+    /// Whether `paint_draft` will paint the active route draft for `response` on this frame,
+    /// including when hovering the status-bar Place next section button deliberately keeps the
+    /// draft visible while the pointer is outside the canvas.
+    pub(super) fn route_draft_visible(&self, response: &Response) -> bool {
+        self.draft.is_some() && !self.via_tool && (draft_pointer(response).is_some() || self.next_section_hovered)
+    }
+
     /// Current live route preview geometry for recomputing the routed net's MST ratsnest while
-    /// routing. Returns `None` when no route draft is active.
+    /// routing. Returns `None` when no route draft is active. Applies a pending via only when
+    /// the displayed path matches the current reached via request.
     pub(super) fn live_route_preview(&self) -> Option<pcbcraft_engine::board::ratsnest::RoutePreview> {
         let draft = self.draft.as_ref()?;
         let (path, widths) = self.planning.preview(draft, self.width_nm);
         let tip = *path.last()?;
         let mut changes = draft.changes.clone();
-        if let Some(next) = self.planning.via_layer()
+        if let Some(next) = self.planning.preview_via_layer(draft, self.width_nm)
             && path.len() > 1
         {
             let at = path.len() - 1;
@@ -2730,6 +2738,11 @@ fn paint_draft_groups(
     paint_copper_group(painter, groups.fixed_segments, &groups.fixed_vias);
 }
 
+/// Active canvas pointer driving route-draft visibility, anchored while a context menu is open.
+fn draft_pointer(response: &Response) -> Option<Pos2> {
+    menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| response.rect.contains(*point))
+}
+
 /// Preview routing or standalone via placement while the tool owns the hovered canvas. Routing
 /// replaces the system pointer with a live crosshair and marks the target used by the route leg.
 /// While the menu is open the preview stays at its opening point and the system pointer returns.
@@ -2756,7 +2769,7 @@ pub(super) fn paint_draft(
     }
     let rect = response.rect;
     let menu_anchor = menu_anchor(response);
-    let pointer = menu_anchor.or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
+    let pointer = draft_pointer(response);
     if state.via_tool {
         let Some(pointer) = pointer else { return };
         let at = camera.screen(copper_target(pointer, camera, rect, view), rect);
@@ -2772,7 +2785,7 @@ pub(super) fn paint_draft(
         pcbcraft_chrome::board::drawing_target(painter, at);
         return;
     }
-    if pointer.is_none() && !(state.draft.is_some() && state.next_section_hovered) {
+    if pointer.is_none() && !state.route_draft_visible(response) {
         return;
     }
     let Some(layer) = state.draft.as_ref().map(|draft| draft.layer.as_str()).or(active.filter(|_| state.tool)) else { return };

@@ -212,10 +212,22 @@ impl BoardView<'_> {
         let mut touched_nodes = Vec::new();
         let mut matched_pads = BTreeSet::new();
         for land in super::track::lands(self) {
-            if let Some(node_list) = pad_nodes.get(&land.key) {
+            let terminal_nodes = pad_nodes.get(&land.key);
+            // Non-terminal lands (for example an unmapped pad touching a routed track) can
+            // belong to the routed net's copper island without being MST endpoints themselves.
+            let copper_node = copper.pads.get(&land.key).and_then(|raw| islands.raw_to_node.get(raw)).copied();
+            if terminal_nodes.is_none() && copper_node.is_none() {
+                continue;
+            }
+            if terminal_nodes.is_some() {
                 matched_pads.insert(land.key.clone());
-                if touches_any(&land.layers, &land.contour()) {
+            }
+            if touches_any(&land.layers, &land.contour()) {
+                if let Some(node_list) = terminal_nodes {
                     touched_nodes.extend(node_list.iter().copied());
+                }
+                if let Some(node) = copper_node {
+                    touched_nodes.push(node);
                 }
             }
         }
@@ -272,11 +284,7 @@ impl BoardView<'_> {
                 };
                 for (zone_idx, zone) in fill.zones.iter().enumerate() {
                     for (island_idx, island) in zone.islands.iter().enumerate() {
-                        let raw = match fill.island_component(zone_idx, island_idx) {
-                            Some(super::fill::IslandComponent::Copper(raw)) => Some(raw),
-                            Some(super::fill::IslandComponent::Floating(_)) => None,
-                            None => island.contacts.iter().find_map(|obj| fill.members.iter().position(|nodes| nodes.binary_search(obj).is_ok())),
-                        };
+                        let raw = zone_island_raw(&fill, zone_idx, island_idx, &island.contacts);
                         let Some(&node) = raw.and_then(|raw| islands.raw_to_node.get(&raw)) else {
                             continue;
                         };
@@ -315,6 +323,152 @@ impl BoardView<'_> {
 
         let chosen = mst_edges_sync(&islands.endpoints, &islands.nodes, &mut islands.parent);
         Ok(chosen.into_iter().map(|(lo, hi)| Airwire { net, from: islands.endpoints[lo].clone(), to: islands.endpoints[hi].clone() }).collect())
+    }
+
+    /// Collect every accepted net index whose connectivity can change when `footprint` moves to
+    /// `(position, rotation, bottom)`: all nets previously touching the footprint or its carried
+    /// tracks (so lost contacts are detected), plus any nets whose stationary tracks, vias, arcs,
+    /// pads or ready zone fills intersect the moved footprint's lands or carried tracks at the
+    /// proposed pose (so newly gained contacts, such as an unmapped pad bridging two tracks, are
+    /// tested by [`Self::ratsnest_live_for_moved_footprint`]).
+    pub fn ratsnest_moved_footprint_nets(
+        self,
+        copper: &super::track::Copper,
+        footprint: &str,
+        position: Point,
+        rotation: u16,
+        bottom: bool,
+    ) -> Result<Vec<usize>, String> {
+        self.require_no_teardrops()?;
+        let board = &self.project().board;
+        let baseline = board
+            .baseline
+            .as_ref()
+            .filter(|baseline| baseline.project == self.target.project && baseline.board == self.target.board)
+            .ok_or_else(|| "board has no accepted connectivity".to_owned())?;
+        let moved_number = crate::schematic::wiring::parse_id(footprint, "footprint-");
+        let mut next = self.project().clone();
+        if let Some(number) = moved_number {
+            let next_board = std::sync::Arc::make_mut(&mut next.board);
+            if let Ok(index) = next_board.footprints.binary_search_by_key(&number, |f| f.id) {
+                let fp = &mut next_board.footprints[index];
+                (fp.x_nm, fp.y_nm, fp.rotation, fp.bottom) = (position.x_nm, position.y_nm, rotation, bottom);
+            }
+        }
+        let after = next.board_view(self.target).ok_or_else(|| "board is unavailable".to_owned())?;
+        let carried = if self.tracks().is_empty() {
+            Vec::new()
+        } else {
+            super::track::carry(self, after, &BTreeSet::from([footprint.to_owned()])).map_err(str::to_owned)?
+        };
+        let moved_lands = moved_number
+            .map(|number| super::track::lands_from_footprints(after.footprints_where(|f| f.id == number)))
+            .unwrap_or_default();
+        moved_lands.iter().try_for_each(super::track::Land::validate_material)?;
+        let carried_boxes: Vec<[f64; 4]> = carried.iter().map(track_bounds).collect();
+        let mut moved_boxes: Vec<[f64; 4]> = moved_lands.iter().map(|land| land.contour().bounds()).collect();
+        moved_boxes.extend(carried_boxes.iter().copied());
+        let near_moved = |b: [f64; 4]| moved_boxes.iter().any(|&m| boxes_overlap(b, m));
+
+        let mut touched_raw = BTreeSet::new();
+        // Keep pre-move copper islands on the moved footprint's pads so lost contacts stay covered.
+        for ((fp_id, _), &raw) in &copper.pads {
+            if fp_id == footprint {
+                touched_raw.insert(raw);
+            }
+        }
+        for track in &carried {
+            if let Some(raw) = copper.island_for(&track.id) {
+                touched_raw.insert(raw);
+            }
+        }
+        if !moved_boxes.is_empty() {
+            for track in self.tracks() {
+                if near_moved(track_bounds(track))
+                    && let Some(raw) = copper.island_for(&track.id)
+                {
+                    touched_raw.insert(raw);
+                }
+            }
+            for via in self.vias() {
+                if near_moved(via_bounds(via))
+                    && let Some(raw) = copper.island_for(&via.id)
+                {
+                    touched_raw.insert(raw);
+                }
+            }
+            for arc in self.arc_tracks() {
+                if ArcGeometry::from_track(arc).ok().map(|geom| PadContour::from_arc(geom).bounds()).is_some_and(&near_moved)
+                    && let Some(raw) = copper.island_for(&arc.id)
+                {
+                    touched_raw.insert(raw);
+                }
+            }
+            if let Some(Ok(fill)) = self.filled_zones().filter(|_| !self.zones().is_empty()) {
+                for (zone_idx, zone) in fill.zones.iter().enumerate() {
+                    for (island_idx, island) in zone.islands.iter().enumerate() {
+                        if moved_boxes.iter().any(|&b| island.region.may_intersect_box(b).unwrap_or(false))
+                            && let Some(raw) = zone_island_raw(&fill, zone_idx, island_idx, &island.contacts)
+                        {
+                            touched_raw.insert(raw);
+                        }
+                    }
+                }
+            }
+        }
+        let mut near_carried_pads = BTreeSet::new();
+        if !carried_boxes.is_empty() {
+            let near_carried = |b: [f64; 4]| carried_boxes.iter().any(|&c| boxes_overlap(b, c));
+            for land in super::track::lands(self) {
+                if land.key.0 != footprint && near_carried(land.contour().bounds()) {
+                    if let Some(&raw) = copper.pads.get(&land.key) {
+                        touched_raw.insert(raw);
+                    }
+                    near_carried_pads.insert(land.key);
+                }
+            }
+        }
+
+        let mut affected = BTreeSet::new();
+        for (net_idx, state) in baseline.nets.iter().enumerate() {
+            'terminals: for key in &state.terminals {
+                let Some(&idx) = board.by_component.get(&key.component) else { continue };
+                let Some(fp) = board.footprints.get(idx) else { continue };
+                if Some(fp.id) == moved_number {
+                    affected.insert(net_idx);
+                    break 'terminals;
+                }
+                if !touched_raw.is_empty() || !near_carried_pads.is_empty() {
+                    let fp_id = format!("footprint-{}", fp.id);
+                    for number in fp.pads_for(&key.terminal) {
+                        let pad_key = (fp_id.clone(), number.as_str().to_owned());
+                        if near_carried_pads.contains(&pad_key) || copper.pads.get(&pad_key).is_some_and(|raw| touched_raw.contains(raw)) {
+                            affected.insert(net_idx);
+                            break 'terminals;
+                        }
+                    }
+                }
+            }
+        }
+        if !touched_raw.is_empty() || !near_carried_pads.is_empty() || moved_number.is_some() {
+            for (&fp, sets) in &super::pad_groups::accepted_jumpers(self) {
+                let fp_id = format!("footprint-{fp}");
+                for set in sets {
+                    if affected.contains(&set.net) {
+                        continue;
+                    }
+                    if Some(fp) == moved_number
+                        || set.pads.iter().any(|pad| {
+                            let pad_key = (fp_id.clone(), (*pad).to_owned());
+                            near_carried_pads.contains(&pad_key) || copper.pads.get(&pad_key).is_some_and(|raw| touched_raw.contains(raw))
+                        })
+                    {
+                        affected.insert(set.net);
+                    }
+                }
+            }
+        }
+        Ok(affected.into_iter().collect())
     }
 
     /// Recompute exact Euclidean MST airwires for the given accepted nets while a footprint is
@@ -386,23 +540,10 @@ impl BoardView<'_> {
             net_lands.iter().try_for_each(super::track::Land::validate_material)?;
             let mut moved_boxes: Vec<[f64; 4]> =
                 net_lands.iter().filter(|land| land.key.0 == footprint).map(|land| land.contour().bounds()).collect();
-            let track_bounds = |t: &super::track::Track| -> [f64; 4] {
-                let half = t.width_nm.max(0) as f64 / 2.0;
-                [
-                    t.start.x_nm.min(t.end.x_nm) as f64 - half,
-                    t.start.y_nm.min(t.end.y_nm) as f64 - half,
-                    t.start.x_nm.max(t.end.x_nm) as f64 + half,
-                    t.start.y_nm.max(t.end.y_nm) as f64 + half,
-                ]
-            };
-            let via_bounds = |v: &super::track::Via| -> [f64; 4] {
-                let r = v.diameter_nm.max(0) as f64 / 2.0;
-                [v.at.x_nm as f64 - r, v.at.y_nm as f64 - r, v.at.x_nm as f64 + r, v.at.y_nm as f64 + r]
-            };
             for t in carried_by_id.values() {
                 moved_boxes.push(track_bounds(t));
             }
-            let near_moved = |b: [f64; 4]| moved_boxes.iter().any(|m| b[0] <= m[2] && m[0] <= b[2] && b[1] <= m[3] && m[1] <= b[3]);
+            let near_moved = |b: [f64; 4]| moved_boxes.iter().any(|&m| boxes_overlap(b, m));
             let mut relevant_raw = BTreeSet::new();
             for land in &net_lands {
                 if let Some(&raw) = copper.pads.get(&land.key) {
@@ -905,6 +1046,38 @@ fn find_root(parent: &mut [usize], mut node: usize) -> usize {
         }
     }
     node
+}
+
+/// Axis-aligned bounding box of a straight copper track segment including its half-width.
+fn track_bounds(t: &super::track::Track) -> [f64; 4] {
+    let half = t.width_nm.max(0) as f64 / 2.0;
+    [
+        t.start.x_nm.min(t.end.x_nm) as f64 - half,
+        t.start.y_nm.min(t.end.y_nm) as f64 - half,
+        t.start.x_nm.max(t.end.x_nm) as f64 + half,
+        t.start.y_nm.max(t.end.y_nm) as f64 + half,
+    ]
+}
+
+/// Axis-aligned bounding box of a through-via annular ring.
+fn via_bounds(v: &super::track::Via) -> [f64; 4] {
+    let r = v.diameter_nm.max(0) as f64 / 2.0;
+    [v.at.x_nm as f64 - r, v.at.y_nm as f64 - r, v.at.x_nm as f64 + r, v.at.y_nm as f64 + r]
+}
+
+/// Whether two `[min_x, min_y, max_x, max_y]` bounding boxes overlap or touch.
+fn boxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+/// Resolve the raw copper island index of one retained zone fill island, returning `None` for
+/// floating islands with no copper contact.
+fn zone_island_raw(fill: &super::fill::Fill, zone_idx: usize, island_idx: usize, contacts: &[usize]) -> Option<usize> {
+    match fill.island_component(zone_idx, island_idx) {
+        Some(super::fill::IslandComponent::Copper(raw)) => Some(raw),
+        Some(super::fill::IslandComponent::Floating(_)) => None,
+        None => contacts.iter().find_map(|obj| fill.members.iter().position(|nodes| nodes.binary_search(obj).is_ok())),
+    }
 }
 
 #[cfg(test)]
