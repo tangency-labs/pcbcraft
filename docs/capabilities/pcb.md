@@ -158,10 +158,15 @@
   lengths and skew that count the via barrels when the stackup gives their thickness. Pads off the pair's nets, a gap below the nets'
   clearance, too-tight bends, via pairs without room for their pitch and copper within clearance
   are refused. **Route › Pair** (6) drives it from the canvas: start on a pair pad, click
-  centerline vertices, press V for a via pair, and finish on the far pads, with a live dry-run
+  where the pair joins (/ chooses where the tracks converge), click centerline vertices, press V for a via pair, and finish on the far pads, with a live dry-run
   preview. No blind or buried via pairs or automatic path search yet. See
   [Differential pairs](../pcb/route-planning.md#differential-pairs) and
   [Interactive pair routing](../pcb/route-planning.md#interactive-pair-routing).
+- `pcb.route_bundle` routes 2 to 32 nets side by side along a 45° centerline at a constant gap,
+  from pads, vias or track ends and optionally out to matching ends, in one undo step. Orders
+  that would cross, too-tight bends and copper within clearance are refused. No canvas tool or
+  layer changes yet. See
+  [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
   layer and via pairs that hop to another layer and back, each with object IDs and a location.
