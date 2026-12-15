@@ -257,6 +257,28 @@ fn tracks_leave_close_pads_straight_and_converge_farther_out() {
     assert_eq!(clearance(&f), before);
 }
 
+/// `start_converge` chooses where the tracks turn towards each other, even when the other way
+/// would also be clear.
+#[test]
+fn the_tracks_converge_where_asked() {
+    let mut f = fixture();
+    let pads: Vec<Point> = f.start.iter().map(|address| pad_center(&f.s, address)).collect();
+    let (x, y) = (pads[0].x_nm, (pads[0].y_nm + pads[1].y_nm) / 2);
+    for (converge, diagonal_first) in [("pads", true), ("pair", false)] {
+        let mut req = request(&f, &[p(x + 2 * MM, y), p(x + 8 * MM, y)]);
+        req["start_converge"] = json!(converge);
+        req["dry_run"] = json!(true);
+        let reply = route(&mut f.s, req).unwrap();
+        for member in ["positive", "negative"] {
+            let track = points(&reply, member);
+            assert_eq!(track[1].y_nm != track[0].y_nm, diagonal_first, "{converge} {member}: {track:?}");
+        }
+    }
+    let mut req = request(&f, &[p(x + 2 * MM, y), p(x + 8 * MM, y)]);
+    req["start_converge"] = json!("middle");
+    assert!(route(&mut f.s, req).unwrap_err().contains("pads or pair"));
+}
+
 /// Foreign copper on the way is refused and named, with the board unchanged.
 #[test]
 fn refuses_and_names_a_foreign_obstacle() {

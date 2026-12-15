@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::*;
 
 mod annotation_review;
+mod arrange_circle;
 mod artwork_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod assembly_export;
@@ -66,6 +67,7 @@ mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]
 mod kicad_import;
+mod label_pins;
 #[cfg(not(target_arch = "wasm32"))]
 mod manufacturing;
 mod mirror;

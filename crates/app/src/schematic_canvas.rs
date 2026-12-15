@@ -5,6 +5,8 @@ mod overlaps;
 pub(crate) use overlaps::Cache as OverlapCache;
 mod selection;
 mod sheet;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
 mod tool_menu;
 pub(crate) use tool_menu::Action as ToolAction;
 mod thumbnail;
@@ -170,6 +172,8 @@ pub(crate) enum Click {
     InvalidNoConnect,
     CancelNoConnect,
     ToolAction(ToolAction, egui::Context),
+    /// Open the library symbol pinned by this placed symbol beside the schematic.
+    EditLibrarySymbol(String, egui::Context),
     GrabField(fields::Drag),
     RotateField(fields::Drag),
     EditField(fields::Drag),
@@ -316,6 +320,7 @@ pub(crate) enum SymbolAction {
     Mirror(pcbcraft_engine::schematic::MirrorAxis),
     EditFields,
     AssignFootprint,
+    LabelPins,
     Delete,
 }
 
@@ -369,6 +374,7 @@ pub(crate) enum SymbolAction {
 /// `filters` restricts item picking, boxes and context menus without disabling explicit drawing tools.
 /// Navigation authority is separate from authoring input, allowing a read-only clipboard ghost
 /// to pan/zoom without enabling picking, tools or model edits.
+/// `library` decides whether a symbol's menu can open its library item; without it the row is left out.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show(
     ui: &mut Ui,
@@ -401,6 +407,7 @@ pub(crate) fn show(
     label: &str,
     editing: Option<&crate::inline_text::Target>,
     keymap: &crate::keymap::Keymap,
+    library: Option<crate::library_editors::placed::Access<'_>>,
 ) -> Option<Click> {
     let rect = ui.available_rect_before_wrap();
     // Remember the committed snapshot before previews can shadow `project`, so a transient
@@ -1150,6 +1157,9 @@ pub(crate) fn show(
                 {
                     return Some(click);
                 }
+                if library.is_some() && !selected.symbols.is_empty() {
+                    crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Symbol, Some("Select one symbol first."));
+                }
                 return MenuItem::new("Delete selected items")
                     .tool_icon(ToolIcon::Delete)
                     .shortcut("Del")
@@ -1187,9 +1197,18 @@ pub(crate) fn show(
                 ),
                 ("Edit Fields…", ToolIcon::Settings, edit_key.as_str(), SymbolAction::EditFields),
                 ("Assign Footprint…", ToolIcon::Footprint, "", SymbolAction::AssignFootprint),
+                ("Label Pins…", ToolIcon::NetLabel, "", SymbolAction::LabelPins),
                 ("Delete", ToolIcon::Delete, "Del", SymbolAction::Delete),
             ];
             rows.into_iter().find_map(|(label, icon, key, action)| {
+                if action == SymbolAction::Delete
+                    && let Some(library) = library
+                {
+                    let refusal = library.symbol(project, &id).err();
+                    if crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Symbol, refusal.as_deref()) {
+                        return Some(Click::EditLibrarySymbol(id.clone(), ui.ctx().clone()));
+                    }
+                }
                 let row = MenuItem::new(label)
                     .tool_icon(icon)
                     .shortcut(key)
