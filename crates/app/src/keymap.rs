@@ -1391,7 +1391,7 @@ impl Keymap {
                     .map(|(spec, keys)| {
                         let slots = self.shortcut_slots(spec, keys);
                         self.shortcut_width(ui, spec, &slots, keys)
-                            + if spec.editable && !keys.is_empty() && keys.len() < MAX_KEYS { (t.control_height + t.space_8) * 2.0 } else { 0.0 }
+                            + if spec.editable && !keys.is_empty() && keys.len() < MAX_KEYS { t.control_height + t.space_8 } else { 0.0 }
                     })
                     .fold(0.0_f32, f32::max);
                 let name_width = groups
@@ -1547,8 +1547,11 @@ impl Keymap {
             let cell = ui.max_rect();
             let slots = self.shortcut_slots(spec, keys);
             let width = self.shortcut_width(ui, spec, &slots, keys);
+            let add_room = if spec.editable && !keys.is_empty() && keys.len() < MAX_KEYS { t.space_8 + t.control_height } else { 0.0 };
+            let centered_left = cell.left() + (cell.width() - width).max(0.0) * 0.5;
+            let max_left = (cell.right() - width - add_room).max(cell.left());
             let bounds = egui::Rect::from_min_size(
-                egui::pos2(cell.left() + (cell.width() - width).max(0.0) * 0.5, cell.center().y - t.control_height * 0.5),
+                egui::pos2(centered_left.min(max_left), cell.center().y - t.control_height * 0.5),
                 egui::vec2(width, t.control_height),
             );
             let add_id = ui.make_persistent_id(("icon_button", "plus", "Add"));
@@ -1681,7 +1684,7 @@ impl Keymap {
 }
 
 /// Compact inline per-slot remove icon sizing for multi-key shortcut rows.
-const SLOT_REMOVE_SIZE: f32 = 16.0;
+const SLOT_REMOVE_SIZE: f32 = 14.0;
 const SLOT_REMOVE_GAP: f32 = 2.0;
 
 /// User interaction picked while drawing [`Keymap::page`], applied after the table layout pass.

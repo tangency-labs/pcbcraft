@@ -278,6 +278,7 @@ fn custom_shortcuts_alternate_chords_up_to_max_remove_reset_and_changed_hint() -
         let name = if slot == 0 { "keymap:remove:schematic.draw_wire".to_owned() } else { format!("keymap:remove:schematic.draw_wire:{slot}") };
         assert!(find_target(&h, &name).is_some(), "missing per-slot remove target {name}");
     }
+    assert!(find_target(&h, "keymap:clear:schematic.draw_wire").is_some(), "Clear all should stay visible at MAX_KEYS");
 
     // Remove one middle slot (slot 4: F3) from the 8-key row; 7 survive in order and `+` returns.
     click_target(&mut h, "keymap:remove:schematic.draw_wire:4")?;
