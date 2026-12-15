@@ -332,7 +332,7 @@ fn driving_rows_combine_with_format_75_and_79_records() {
 
     edit(&mut s, &relation, json!({"driving":false})).unwrap();
     assert_eq!(board_format(&s), crate::persistence::RELATIONS_BOARD_FORMAT);
-    run(&mut s, crate::board::relations::DELETE, json!({"ids":[relation]})).unwrap();
+    run(&mut s, DELETE, json!({"ids":[relation]})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/75");
 }
 
@@ -448,6 +448,6 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     assert_eq!(board_format(&s), crate::persistence::RELATIONS_BOARD_FORMAT);
     s.execute("edit.undo", &Value::Null).unwrap();
     assert_eq!(bytes(&s), both);
-    run(&mut s, crate::board::relations::DELETE, json!({"ids":[relation]})).unwrap();
+    run(&mut s, DELETE, json!({"ids":[relation]})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/73");
 }

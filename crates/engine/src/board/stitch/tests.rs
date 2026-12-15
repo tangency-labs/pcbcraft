@@ -506,7 +506,7 @@ fn stitch_groups_coexist_with_driving_relations() {
     assert_eq!(board["format"], crate::persistence::RELATIONS_BOARD_FORMAT);
     assert!(!stores_driving(&after_remove) && !stores_stitch_group(&board));
     assert_eq!(encode_documents(decode_documents(&after_remove).unwrap()).unwrap(), after_remove);
-    relations::run(&mut s, crate::board::relations::DELETE, json!({"ids": [dimension]})).unwrap();
+    relations::run(&mut s, crate::board::relations::commands::DELETE, json!({"ids": [dimension]})).unwrap();
     let without_relation = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&without_relation).1["format"], MULTI_LAYER_ZONE_BOARD_FORMAT);
 }
