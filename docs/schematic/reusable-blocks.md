@@ -87,7 +87,14 @@ allocating IDs or modifying project state:
   destination sheet, and disjoint purely local buses sharing the same prefix
   still isolate. Wrapped child sheets likewise keep non-anchored members of
   anchored or overlapping buses isolated per sheet while isolating disjoint
-  purely local buses.
+  purely local buses. Only the new child needs room for the copied labels,
+  notes and drawings; the parent receives the sheet symbol.
+- When an automatic wrapper changes what a local label means, insertion binds
+  it to the electrical name it would have on the addressed sheet before
+  isolating local groups. For example, `G${#}` on page 1 stays connected to
+  `G1`, not `G2`, when inserted on a new page 2. Preview shows the final name.
+  If a required anchor would change meaning or a safe binding is impossible,
+  preview and insertion both refuse the block. Use a literal name in that case.
 - Global net labels, power-terminal names and exposed hierarchical port names
   keep their authored names.
 - Pass `dry_run: true` to run the same validation and preparation path without

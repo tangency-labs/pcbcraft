@@ -435,42 +435,92 @@ fn partition_bus_group(
     (expanded, parents, anchored_roots)
 }
 
-/// Report whether copied vector buses placed onto an existing destination sheet contain an
-/// anchored bus component that also carries any unanchored member name. Those selections are
-/// wrapped into a child sheet scope on insertion so unanchored members stay attached to their
-/// bus without shorting across copies or into the destination sheet.
-fn sheet_has_mixed_anchored_bus(context: &Project, sheet: &SchematicSheet, original: &SchematicSheet) -> bool {
-    let old_net_labels = original.net_labels.len();
-    if old_net_labels >= sheet.net_labels.len() {
+/// Decide the insertion scope before charging any objects to the parent. Only copied
+/// anchors count, but their names are electrical names on the addressed destination.
+/// An overlapping group is mixed iff some bus in it is mixed: two homogeneous buses
+/// sharing a member necessarily have the same anchor status. Decoded roots have no ports.
+fn mixed_bus_needs_child(root: &Project, destination: &Project) -> bool {
+    let mut buses = root.net_labels().iter().filter(|label| label.style == crate::net_labels::Style::Bus).peekable();
+    if buses.peek().is_none() {
         return false;
     }
-    let mut bus_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (offset, label) in sheet.net_labels[old_net_labels..].iter().enumerate() {
-        if label.style == crate::net_labels::Style::Bus
-            && let Some((prefix, _)) = label.name.split_once('[')
-        {
-            bus_groups.entry(prefix.to_owned()).or_default().push(old_net_labels + offset);
+    let anchors: HashSet<_> = root
+        .net_labels()
+        .iter()
+        .filter(|label| label.style.global())
+        .map(|label| label.name.as_str())
+        .chain(root.power_terminals().map(|(_, value, _)| value))
+        .map(|name| destination.resolved_net_name(name))
+        .collect();
+    !anchors.is_empty()
+        && buses.any(|bus| {
+            let members = crate::net_labels::bus::members(&bus.name).unwrap_or_default();
+            let anchored = members.iter().filter(|name| anchors.contains(name.as_str())).count();
+            anchored != 0 && anchored != members.len()
+        })
+}
+
+/// An implicit wrapper must not reinterpret a copied net. Compare against the flat
+/// insertion with the same freshly assigned references but without the extra page.
+/// Bind changed locals to their flat electrical name before isolation. Global, power
+/// and port spellings must survive, so refuse a change that cannot be represented.
+fn preserve_wrapped_names(next: &mut Project, destination: &Project) -> Result<(), CommandError> {
+    let parent = next.for_sheet(destination.sheet_target()).ok_or_else(|| invalid("missing block parent"))?;
+    let child = parent.sheet_symbols().last().ok_or_else(|| invalid("missing block wrapper"))?.child;
+    let order = parent.page_order();
+    let page = |id| order.iter().position(|target| target.id() == id).ok_or_else(|| invalid("missing block page"));
+    let error = || invalid("wrapping this mixed bus would change a copied electrical name; use a literal net name");
+    for sheet in &mut Arc::make_mut(&mut next.sheets)[destination.sheets.len()..] {
+        let view = parent.for_sheet(SheetTarget { project: parent.id(), sheet: sheet.sheet_id }).ok_or_else(|| invalid("missing block child"))?;
+        // Descendants follow the extra page in Browser order. The root itself would
+        // have shared the parent page, not necessarily the page preceding the child.
+        let (flat, number) =
+            if sheet.sheet_id == child { (&parent, page(destination.sheet_target().id())? + 1) } else { (&view, page(sheet.sheet_id)?) };
+        let before = |name: &str| flat.resolved_net_name_on_page(name, Some((number, order.len() - 1))).into_owned();
+        for name in view.hierarchical_labels().iter().map(|label| label.name.as_str()).chain(view.power_terminals().map(|(_, value, _)| value)) {
+            if before(name) != view.resolved_net_name(name) {
+                return Err(error());
+            }
         }
-    }
-    if bus_groups.is_empty() {
-        return false;
-    }
-    let Some(view) = context.for_sheet(SheetTarget { project: context.id(), sheet: sheet.sheet_id }) else {
-        return false;
-    };
-    let anchors = copied_sheet_anchors(context, &view, Some(original));
-    if anchors.is_empty() {
-        return false;
-    }
-    for indices in bus_groups.into_values() {
-        let (expanded, mut parents, anchored_roots) = partition_bus_group(&sheet.net_labels, &indices, &anchors);
-        for (slot, members) in expanded.iter().enumerate() {
-            if anchored_roots.contains(&find_root(&mut parents, slot)) && members.iter().any(|member| !anchors.contains(member)) {
-                return true;
+        for label in Arc::make_mut(&mut sheet.net_labels).iter_mut().filter(|label| label.style.contact()) {
+            let intended = before(&label.name);
+            if intended != view.resolved_net_name(&label.name) {
+                if label.style.global() || view.resolved_net_name(&intended) != intended {
+                    return Err(error());
+                }
+                label.name = intended;
             }
         }
     }
-    false
+    Ok(())
+}
+
+/// Select the scope before placement so a mixed selection consumes only a sheet symbol
+/// on the parent. If a fresh reference or a new descendant makes a previously unresolved
+/// anchor live, reconsider the scope before isolating or publishing the candidate.
+fn place_block(mut fragment: Fragment, destination: &Project, at: Point, first_id: u64) -> Result<Project, CommandError> {
+    let options = PasteOptions::default();
+    if !mixed_bus_needs_child(&fragment.project, destination) {
+        let (candidate, _) = if fragment.has_hierarchy() {
+            fragment.placed_hierarchy(destination, at, first_id, &options, true)?
+        } else {
+            fragment.placed(destination, at, first_id, &options)?
+        };
+        if !mixed_bus_needs_child(&fragment.project, &candidate) {
+            return Ok(candidate);
+        }
+    }
+    let root = Arc::make_mut(&mut fragment.project).sheet_mut();
+    if root.page.is_none() {
+        root.page = destination.page();
+    }
+    if root.parameters.is_empty() {
+        root.parameters = destination.sheets[destination.sheet_index].parameters.clone();
+    }
+    wrap(&mut fragment)?;
+    let (mut next, _) = fragment.placed_hierarchy(destination, at, first_id, &options, true)?;
+    preserve_wrapped_names(&mut next, destination)?;
+    Ok(next)
 }
 
 /// Reserve authored and resolved electrical names across `next` before allocating local suffixes.
@@ -621,29 +671,8 @@ impl Session {
         let (id, version, name, mut fragment) = BlockDocument::decode(params["text"].as_str().ok_or_else(|| invalid("block text is required"))?)?;
         reuse_pinned_footprints(&mut fragment, &destination)?;
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let first_id = self.next_object_id()?;
-        let options = PasteOptions::default();
-        let (mut next, _) = if fragment.has_hierarchy() {
-            fragment.placed_hierarchy(&destination, at, first_id, &options, true)?
-        } else {
-            fragment.placed(&destination, at, first_id, &options)?
-        };
+        let mut next = place_block(fragment, &destination, at, self.next_object_id()?)?;
         let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
-        let dest_id = destination.sheet_target().id();
-        if let Some(placed_dest) = next.sheets.iter().find(|sheet| sheet.sheet_id == dest_id)
-            && let Some(&original) = originals.get(&dest_id)
-            && sheet_has_mixed_anchored_bus(&next, placed_dest, original)
-        {
-            let root = Arc::make_mut(&mut fragment.project).sheet_mut();
-            if root.page.is_none() {
-                root.page = destination.page();
-            }
-            if root.parameters.is_empty() {
-                root.parameters = destination.sheets[destination.sheet_index].parameters.clone();
-            }
-            wrap(&mut fragment)?;
-            (next, _) = fragment.placed_hierarchy(&destination, at, first_id, &options, true)?;
-        }
         isolate_local_names(&mut next, &originals);
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;

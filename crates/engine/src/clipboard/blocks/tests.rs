@@ -183,6 +183,39 @@ fn destination_label_cap_exceeded_leaves_project_unchanged() {
     }
 }
 
+/// A mixed bus consumes labels on its child only. A parent one below the label cap
+/// can accept the sheet symbol even though it could not accept the three labels.
+#[test]
+fn mixed_bus_checks_the_child_label_budget_not_the_parent() {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({})).unwrap();
+    for (index, (name, style)) in [("G[0..1]", "bus"), ("G0", "global"), ("G1", "local")].into_iter().enumerate() {
+        apply(&mut source, net_labels::ADD, json!({"name":name,"style":style,"x_nm":index as i64*GRID_NM,"y_nm":0}));
+    }
+    let ids: Vec<_> = source.project().unwrap().net_labels().iter().map(|label| label.object_id()).collect();
+    let capture = json!({"name":"Mixed bus","items":{"symbols":[],"wires":[],"net_labels":ids},"expected_revision":source.revision()});
+    let block = source.execute(CAPTURE, &capture).unwrap();
+    let mut target = Session::default();
+    target.apply("project.new", &json!({})).unwrap();
+    for index in 0..net_labels::MAX_LABELS - 1 {
+        apply(&mut target, net_labels::ADD, json!({"name":format!("NET{index}"),"style":"local","x_nm":index as i64*GRID_NM,"y_nm":0}));
+    }
+    let before = target.snapshot().unwrap();
+    let mut insert = json!({"text":block["block"],"x_nm":0,"y_nm":20*GRID_NM,"dry_run":true,"expected_revision":target.revision()});
+    let preview = target.execute(INSERT, &insert).unwrap();
+    assert_eq!(preview["block_preview"]["counts"]["sheets"], 1);
+    assert_eq!(preview["block_preview"]["counts"]["net_labels"], 3);
+    assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+    insert["dry_run"] = json!(false);
+    target.execute(INSERT, &insert).unwrap();
+    let after = target.snapshot().unwrap();
+    assert_eq!(after.net_labels(), before.net_labels());
+    assert_eq!(after.sheet_symbols().len(), 1);
+    assert_eq!(after.sheets[1].net_labels.len(), 3);
+    target.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &target.snapshot().unwrap());
+}
+
 /// A flat selection keeps its value and label, while invalid `.pcblock` documents, legacy
 /// library-item envelopes, unknown fields and stale revisions leave the destination unchanged.
 #[test]
@@ -733,6 +766,128 @@ fn flat_block_keeps_mixed_anchored_bus_members_and_isolates_disjoint_same_prefix
     let electrical = project.electrical_connectivity();
     assert_eq!(electrical.net_index_for(root_symbols[1][0]).unwrap(), electrical.net_index_for(root_symbols[2][0]).unwrap());
     assert_eq!(electrical.net_index_for(root_symbols[1][1]).unwrap(), electrical.net_index_for(root_symbols[2][1]).unwrap());
+}
+
+/// Build the same flat source and destination name context. The page case needs no
+/// parameters; the other cases exercise a sheet rename and a nested title reference.
+fn bus_context(local: &str) -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let sheet = session.project().unwrap().sheet_target().id();
+    if local == "${SHEETNAME}" || local == "${TITLE}" {
+        apply(&mut session, crate::sheets::RENAME_SHEET, json!({"sheet":sheet,"name":"G1"}));
+    }
+    if local == "${TITLE}" {
+        apply(&mut session, crate::parameters::SET, json!({"scope":"sheet","sheet":sheet,"name":"Title","value":"${SHEETNAME}"}));
+    }
+    session
+}
+
+/// Three distinct wires: only name resolution joins the first two pins to G1.
+fn wired_mixed_bus(global: &str, local: &str) -> String {
+    let mut source = bus_context(local);
+    let root = source.project().unwrap().sheet_target();
+    apply(&mut source, net_labels::ADD, json!({"name":"G[1..2]","style":"bus","x_nm":0,"y_nm":-16*GRID_NM}));
+    for (index, (name, style)) in [(global, "global"), (local, "local"), ("G2", "local")].into_iter().enumerate() {
+        let x = index as i64 * 24 * GRID_NM;
+        apply(&mut source, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x,"y_nm":0}));
+        apply(&mut source, net_labels::ADD, json!({"name":name,"style":style,"x_nm":x,"y_nm":-8*GRID_NM}));
+        let view = source.snapshot().unwrap();
+        connect(
+            &mut source,
+            root,
+            WireEndpoint::Terminal(view.symbols()[index].terminals()[1]),
+            WireEndpoint::NetLabel(view.net_labels()[index + 1].id),
+        );
+    }
+    let view = source.snapshot().unwrap();
+    let graph = view.electrical_connectivity();
+    let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+    assert_eq!(net(0), net(1));
+    assert_ne!(net(0), net(2));
+    let items = json!({
+        "symbols":view.symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>(),
+        "net_labels":view.net_labels().iter().map(|label| label.object_id()).collect::<Vec<_>>(),
+        "wires":view.wires().iter().map(|wire| wire.id()).collect::<Vec<_>>()
+    });
+    let capture = json!({"name":"Wired bus","items":items,"expected_revision":source.revision()});
+    source.execute(CAPTURE, &capture).unwrap()["block"].as_str().unwrap().to_owned()
+}
+
+/// Check both real terminal groups and bus inspection, including cross-copy isolation.
+fn check_wired_copies(session: &mut Session) {
+    let project = session.snapshot().unwrap();
+    let graph = project.electrical_connectivity();
+    let mut groups = Vec::new();
+    for child in project.sheets().skip(1) {
+        let view = project.for_sheet(child.target).unwrap();
+        let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+        assert_eq!(net(0), net(1));
+        assert_ne!(net(0), net(2));
+        groups.push((net(0), net(2)));
+        let inspect = json!({"sheet":child.target.id(),"id":view.net_labels()[0].object_id()});
+        let bus = session.execute(net_labels::bus::INSPECT, &inspect).unwrap();
+        assert_eq!(bus["members"][0]["name"], "G1");
+        assert_eq!(bus["members"][1]["name"], "G2");
+        assert_eq!(bus["members"][0]["net"], graph.net_name(net(0)));
+        assert_eq!(bus["members"][1]["net"], graph.net_name(net(2)));
+    }
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].0, groups[1].0);
+    assert_ne!(groups[0].1, groups[1].1);
+}
+
+/// Binding an implicitly moved local preserves A=B≠C on pages two and three, in
+/// the preview, in the committed project and after a native save and reopen.
+#[test]
+fn mixed_bus_wrap_preserves_copied_electrical_groups() {
+    for local in ["G${#}", "${SHEETNAME}", "${TITLE}"] {
+        let text = wired_mixed_bus("G1", local);
+        let mut target = bus_context(local);
+        let root = target.project().unwrap().sheet_target();
+        let insert = |target: &mut Session, x: i64| {
+            let before = target.snapshot().unwrap();
+            let mut params = json!({"sheet":root.id(),"text":text,"x_nm":x,"y_nm":0,"expected_revision":target.revision(),"dry_run":true});
+            let preview = target.execute(INSERT, &params).unwrap();
+            assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            assert_eq!(preview["block_preview"]["labels"][2]["name"], "G1");
+            params["dry_run"] = json!(false);
+            target.execute(INSERT, &params).unwrap();
+            let after = target.snapshot().unwrap();
+            let child = after.sheets.last().unwrap();
+            let labels: Vec<_> =
+                child.net_labels.iter().map(|label| json!({"sheet":child.sheet_name,"name":label.name,"style":label.style})).collect();
+            assert_eq!(preview["block_preview"]["labels"], json!(labels));
+        };
+        insert(&mut target, 0);
+        let before = target.snapshot().unwrap();
+        insert(&mut target, 80 * GRID_NM);
+        check_wired_copies(&mut target);
+        let docs = crate::persistence::encode_documents(target.snapshot().unwrap()).unwrap();
+        let mut reopened = Session::default();
+        reopened.open_snapshot(crate::persistence::decode_documents(&docs).unwrap());
+        check_wired_copies(&mut reopened);
+        target.apply("edit.undo", &Value::Null).unwrap();
+        crate::assert_same_content(&before, &target.snapshot().unwrap());
+    }
+}
+
+/// Rewriting a global would change its authored interface. Reject a shifting anchor
+/// in preview and commit without publishing the disposable child or consuming history.
+#[test]
+fn mixed_bus_wrap_refuses_a_changed_global_anchor() {
+    let text = wired_mixed_bus("G${#}", "G1");
+    let mut target = bus_context("G1");
+    let before = target.snapshot().unwrap();
+    let revision = target.revision();
+    let history = (target.undo.len(), target.redo.len());
+    for dry_run in [true, false] {
+        let params = json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":revision,"dry_run":dry_run});
+        assert!(matches!(target.execute(INSERT, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("electrical name")));
+        assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+        assert_eq!(target.revision(), revision);
+        assert_eq!((target.undo.len(), target.redo.len()), history);
+    }
 }
 
 /// Build a native symbol source containing one published lifecycle assertion for adoption tests.
