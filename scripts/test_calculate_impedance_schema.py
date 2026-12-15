@@ -33,6 +33,12 @@ def request(topology, confirmed):
 
 
 class CalculationSchema(unittest.TestCase):
+    def test_command_examples(self):
+        cases = Path(__file__).with_name("calculate_impedance_cases.json")
+        for case in json.loads(cases.read_text(encoding="utf-8")):
+            with self.subTest(case=case):
+                self.assertEqual(VALIDATOR.is_valid(case["params"]), "status" in case)
+
     def test_trial_matrix(self):
         Draft202012Validator.check_schema(PARAMS)
         fields = ("width_nm", "gap_nm", "target_z0_milliohm", "target_zdiff_milliohm")

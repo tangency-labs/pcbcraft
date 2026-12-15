@@ -1,0 +1,116 @@
+[
+  {
+    "status": "missing_input",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001", "reference_layers": ["00000000-0000-0000-0000-000000000002"],
+      "topology": "surface_microstrip", "mode": "forward", "width_nm": 100000
+    }
+  },
+  {
+    "error": "width_nm",
+    "params": {
+      "signal_layer": "00000000-0000-0000-0000-000000000001", "reference_layers": ["00000000-0000-0000-0000-000000000002"],
+      "topology": "surface_microstrip", "mode": "forward"
+    }
+  },
+  {
+    "status": "unsupported",
+    "params": {
+      "mode": "forward", "width_nm": 100000,
+      "cross_section": {
+        "topology": "surface_microstrip", "signal_copper_thickness_nm": 35000, "dk_millionths": 4000000,
+        "reference_spans": [{"side": "back", "dielectric_thickness_nm": 100000}], "cover": "uncoated"
+      }
+    }
+  },
+  {
+    "error": "width_nm",
+    "params": {
+      "mode": "forward",
+      "cross_section": {
+        "topology": "surface_microstrip", "signal_copper_thickness_nm": 35000, "dk_millionths": 4000000,
+        "reference_spans": [{"side": "back", "dielectric_thickness_nm": 100000}], "cover": "uncoated"
+      }
+    }
+  },
+  {
+    "error": "cross_section.cover",
+    "params": {
+      "mode": "forward", "width_nm": 100000,
+      "cross_section": {
+        "topology": "surface_microstrip", "signal_copper_thickness_nm": 35000, "dk_millionths": 4000000,
+        "reference_spans": [{"side": "back", "dielectric_thickness_nm": 100000}]
+      }
+    }
+  },
+  {
+    "error": "cross_section.topology",
+    "params": {
+      "mode": "forward", "width_nm": 100000,
+      "cross_section": {
+        "topology": "embedded_microstrip", "signal_copper_thickness_nm": 35000, "dk_millionths": 4000000,
+        "reference_spans": [{"side": "back", "dielectric_thickness_nm": 100000}]
+      }
+    }
+  },
+  {
+    "status": "unsupported",
+    "params": {
+      "mode": "forward", "width_nm": 100000, "gap_nm": 50000,
+      "cross_section": {
+        "topology": "edge_coupled_stripline", "signal_copper_thickness_nm": 35000, "dk_millionths": 4000000,
+        "reference_spans": [{"side": "front", "dielectric_thickness_nm": 100000}, {"side": "back", "dielectric_thickness_nm": 100000}]
+      }
+    }
+  },
+  {
+    "error": "gap_nm",
+    "params": {
+      "mode": "forward", "width_nm": 100000,
+      "cross_section": {
+        "topology": "edge_coupled_stripline", "signal_copper_thickness_nm": 35000, "dk_millionths": 4000000,
+        "reference_spans": [{"side": "front", "dielectric_thickness_nm": 100000}, {"side": "back", "dielectric_thickness_nm": 100000}]
+      }
+    }
+  },
+  {
+    "error": "cross_section.cover",
+    "params": {
+      "mode": "forward", "width_nm": 100000, "gap_nm": 50000,
+      "cross_section": {
+        "topology": "edge_coupled_stripline", "signal_copper_thickness_nm": 35000, "dk_millionths": 4000000, "cover": "uncoated",
+        "reference_spans": [{"side": "front", "dielectric_thickness_nm": 100000}, {"side": "back", "dielectric_thickness_nm": 100000}]
+      }
+    }
+  },
+  {
+    "error": "cross_section.reference_spans",
+    "params": {
+      "mode": "forward", "width_nm": 100000, "gap_nm": 50000,
+      "cross_section": {
+        "topology": "edge_coupled_stripline", "signal_copper_thickness_nm": 35000, "dk_millionths": 4000000,
+        "reference_spans": [{"side": "back", "dielectric_thickness_nm": 100000}, {"side": "front", "dielectric_thickness_nm": 100000}]
+      }
+    }
+  },
+  {
+    "status": "unsupported",
+    "params": {
+      "mode": "inverse_width", "gap_nm": 50000, "target_zdiff_milliohm": 100000,
+      "cross_section": {
+        "topology": "edge_coupled_microstrip", "signal_copper_thickness_nm": 35000, "dk_millionths": 4000000,
+        "reference_spans": [{"side": "back", "dielectric_thickness_nm": 100000}], "cover": "uncoated"
+      }
+    }
+  },
+  {
+    "error": "target_z0_milliohm",
+    "params": {
+      "mode": "inverse_width", "gap_nm": 50000, "target_z0_milliohm": 50000,
+      "cross_section": {
+        "topology": "edge_coupled_microstrip", "signal_copper_thickness_nm": 35000, "dk_millionths": 4000000,
+        "reference_spans": [{"side": "back", "dielectric_thickness_nm": 100000}], "cover": "uncoated"
+      }
+    }
+  }
+]

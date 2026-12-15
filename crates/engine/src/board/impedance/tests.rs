@@ -336,6 +336,9 @@ impl ImpedanceSolver for StubRangeSolver {
         stub_method()
     }
 
+    /// Return 50 Ω only for a trial width and first reference span height with `0.5 <= w/h <= 5.0`.
+    /// A missing width or height is `Unsupported`, so inverse-width trials without a width test
+    /// dispatch, not a numeric result.
     fn solve(&self, section: &CrossSection, trial: &Trial) -> SolverOutput {
         let width = trial.width_nm.unwrap_or(0);
         let height = section.reference_spans.first().map_or(0, |span| span.dielectric_thickness_nm);
@@ -623,6 +626,27 @@ fn impedance_catalog_validates_topology_mode_reference_bounds_and_targets() {
         let mut invalid = params.clone();
         invalid[field] = value;
         assert!(matches!(crate::check_params(command, &invalid), Err(CommandError::InvalidParams(_))), "{invalid}");
+    }
+}
+
+/// Execute the same requests as the Draft 2020-12 discovery test. Without a stackup, a valid
+/// layer request reports missing input; a confirmed section needs no stackup, but has no model.
+/// Invalid requests must instead fail with the offending field, even without a stackup.
+#[test]
+fn command_matches_impedance_schema_examples() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!("../../../../../scripts/calculate_impedance_cases.json")).unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Impedance examples","create_board":true})).unwrap();
+    for case in cases {
+        let result = session.execute(CALCULATE_IMPEDANCE, &case["params"]);
+        if let Some(field) = case["error"].as_str() {
+            assert!(matches!(&result, Err(CommandError::InvalidParams(message)) if message.contains(field)), "{case}: {result:?}");
+        } else {
+            let report = &result.unwrap()["impedance"];
+            assert_eq!(report["status"], case["status"], "{case}");
+            assert!(report.get("estimate").is_none(), "{case}");
+            assert_eq!(report.get("cross_section"), case["params"].get("cross_section"), "{case}");
+        }
     }
 }
 
