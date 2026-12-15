@@ -880,7 +880,7 @@ pub(super) fn paint(
                     }));
                 }
                 if selected {
-                    pcbcraft_chrome::board::drawing_vertices(painter, screen);
+                    pcbcraft_chrome::board::drawing_vertices(painter, &screen, drawing.closed);
                 }
             }
         } else if selected {
