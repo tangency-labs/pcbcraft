@@ -565,4 +565,18 @@ fn a_change_at_the_last_point_ends_on_the_via_pair() {
         assert_eq!(report[member]["sections"].as_array().unwrap().len(), 1);
     }
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+
+/// An explicit convergence the fan cannot take is refused instead of answered with the other
+/// way; the way it can take is kept, and a straight fan ignores the choice.
+#[test]
+fn an_unavailable_convergence_is_refused() {
+    let clear = |_: &[Point]| Ok(true);
+    // Running on downwards, only the way with its 45° leg at the pad does not turn back.
+    let (pad, join, onward) = (p(0, 0), p(3 * MM, MM), (0., -1.));
+    let at_pads = fan_for("start", (pad, Some("pads")), join, onward, clear).unwrap();
+    assert!(geometry::converges_at_pad(&at_pads));
+    let error = fan_for("start", (pad, Some("pair")), join, onward, clear).unwrap_err();
+    assert!(error.to_string().contains("cannot converge next to the coupled run"), "{error}");
+    let straight = fan_for("start", (pad, Some("pair")), p(3 * MM, 0), (1., 0.), clear).unwrap();
+    assert_eq!(straight, vec![pad, p(3 * MM, 0)]);
 }
