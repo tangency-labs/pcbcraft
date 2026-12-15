@@ -5071,12 +5071,12 @@ fn split_straight_legs_around_a_straight_corner_stub_respects_lock_and_width() {
 fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
     let route = [at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)];
 
-    // 1) A displaced track bends to touch the corner vertex and the new route: both straight legs
-    // split, while the displaced track keeps the stub-sized corner arc attached and intact.
+    // 1) A same-island displaced track bends to touch the corner vertex: both straight legs split,
+    // while the displaced track keeps the stub-sized corner arc attached and intact.
     {
         let (mut s, front, _) = blank_two_layer_board();
         let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], DEFAULT_WIDTH_NM / 2);
-        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(26 * MM, 0), at(26 * MM, 16 * MM)]);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(20 * MM, 16 * MM), at(26 * MM, 16 * MM)]);
         let displaced = all_tracks(&s).into_iter().find(|id| !straight.contains(id)).unwrap();
         let params = json!({
             "board": board(&s),
@@ -5085,8 +5085,9 @@ fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
             "points": route,
             "replacements": [{
                 "track": displaced,
-                "points": [at(26 * MM, 0), at(20 * MM, 0), at(22 * MM, 8 * MM), at(20 * MM, 16 * MM), at(26 * MM, 16 * MM)],
+                "points": [at(20 * MM, 16 * MM), at(22 * MM, 8 * MM), at(20 * MM, 0), at(26 * MM, 0), at(26 * MM, 16 * MM)],
             }],
+            "merge_same_net": true,
             "remove_loops": true,
             "expected_revision": s.revision(),
         });
@@ -5099,31 +5100,36 @@ fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
         assert!(all_tracks(&s).contains(&displaced));
     }
 
-    // 2) A displaced via lands on the corner vertex: the corner stays pinned so one straight leg
-    // splits, the other leg remains to keep the displaced via connected, and the corner arc stays.
+    // 2) A same-island displaced via lands on the corner vertex (with a back-layer follower): both
+    // front straight legs split, the moved via stays at the corner, and the corner arc stub stays.
     {
-        let (mut s, front, _) = blank_two_layer_board();
+        let (mut s, front, back) = blank_two_layer_board();
         let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], DEFAULT_WIDTH_NM / 2);
-        s.apply(ADD_VIA, &json!({"board":board(&s),"at":at(30 * MM, 0),"expected_revision":s.revision()})).unwrap();
-        let via = all_vias(&s)[0];
+        s.apply(ADD_VIA, &json!({"board":board(&s),"at":at(20 * MM, 16 * MM),"expected_revision":s.revision()})).unwrap();
+        let anchor_via = all_vias(&s)[0];
+        add(&mut s, back, DEFAULT_WIDTH_NM, &[at(20 * MM, 16 * MM), at(26 * MM, 16 * MM)]);
+        let follower = all_tracks(&s).into_iter().find(|id| !straight.contains(id)).unwrap();
+        s.apply(ADD_VIA, &json!({"board":board(&s),"at":at(26 * MM, 16 * MM),"expected_revision":s.revision()})).unwrap();
+        let moved_via = all_vias(&s).into_iter().find(|&id| id != anchor_via).unwrap();
         let params = json!({
             "board": board(&s),
             "layer": front,
             "width_nm": DEFAULT_WIDTH_NM,
             "points": route,
-            "via_moves": [{"via": via, "at": at(20 * MM, 0)}],
+            "replacements": [{"track": follower, "points": [at(20 * MM, 16 * MM), at(22 * MM, 8 * MM), at(20 * MM, 0)]}],
+            "via_moves": [{"via": moved_via, "at": at(20 * MM, 0)}],
+            "merge_same_net": true,
             "remove_loops": true,
             "expected_revision": s.revision(),
         });
         let report = s.execute(ADD_TRACKS, &params).unwrap()["loop_removal"].clone();
         assert_eq!(report["changed"], true, "{report}");
-        assert_eq!(ids(&report, "removed_tracks").len(), 1);
-        assert!(straight.contains(&ids(&report, "removed_tracks")[0]));
+        assert_eq!(ids(&report, "removed_tracks"), sorted(straight));
         assert_eq!(ids(&report, "removed_arcs"), Vec::<Uuid>::new());
         assert_eq!(ids(&report, "removed_vias"), Vec::<Uuid>::new());
-        assert_eq!(report["split_tracks"].as_array().unwrap().len(), 1);
+        assert_eq!(report["split_tracks"].as_array().unwrap().len(), 2);
         assert_eq!(all_arcs(&s), arcs);
-        assert_eq!(all_vias(&s), vec![via]);
+        assert_eq!(all_vias(&s), sorted(vec![anchor_via, moved_via]));
     }
 }
 
