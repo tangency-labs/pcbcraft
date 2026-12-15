@@ -423,6 +423,7 @@ impl Fragment {
     /// on the addressed destination sheet, returning `CapExceeded` before mutating state. The
     /// error names the first limit exceeded, its scope, the present count and the pasted count.
     /// Report whether this placement inserted any locked owners, excluding reused owners.
+    /// Decoupling ties of capacitors already in `shared_parts` keep their current state here.
     fn placed_with_parts(
         &self,
         destination: &Project,
@@ -541,7 +542,7 @@ impl Fragment {
         }
         if !self.project.decoupling.ties.is_empty() {
             let pasted = Arc::make_mut(&mut next.decoupling);
-            pasted.paste(&self.project.decoupling, &components);
+            pasted.paste(&self.project.decoupling, &components, &retained_parts);
             pasted.validate().map_err(invalid)?;
         }
         for assignment in self.project.schematic_packages.assignments.values() {

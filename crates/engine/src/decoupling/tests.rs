@@ -173,6 +173,7 @@ fn ties_are_stored_one_per_line() {
     assert!(edited(&|entry| entry["decoupling"]["max_distance_nm"] = json!(0)).contains("distance"));
     assert!(edited(&|entry| entry["decoupling"]["ties"][0]["capacitor"] = json!(0)).contains("must name its capacitor"));
     assert!(edited(&|entry| entry["decoupling"]["ties"][1]["capacitor"] = json!(1_000_000)).contains("no existing capacitor"));
+    assert!(edited(&|entry| entry["decoupling"]["ties"][1]["part"] = json!(1_000_000)).contains("above the numeric ID watermark"));
     apply(&mut session, EDIT, json!({"remove":[ids[0],ids[2]],"default_max_distance_nm":null})).unwrap();
     let header = |text: &str| text.lines().nth(1).map(str::to_owned);
     assert_eq!(header(&entry(&save(&session))), header(&plain));
@@ -208,6 +209,32 @@ fn the_distance_uses_pad_stack_overrides() {
     apply(&mut session, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"1","properties":pad})).unwrap();
     let row = rows(&mut session).remove(0);
     assert_eq!(row["distance_nm"], json!(8_000_000 - width / 2 - wider / 2), "{row}");
+}
+
+/// A pad whose only copper is left out, keeping its solder mask opening, is not measured as if it
+/// were a centre marker; with no other pad on the net the tie cannot be measured.
+#[test]
+fn a_pad_without_copper_is_not_measured() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+    };
+    let mut session = routed_fixture();
+    let ids = parts(&session);
+    apply(&mut session, EDIT, json!({"ties":[{"capacitor":ids[1],"part":ids[2],"pins":["2"]}]})).unwrap();
+    let footprint = view(&session).footprints().find(|footprint| footprint.component == ids[1]).unwrap().id.clone();
+    let mut pad = view(&session).pad_properties(&footprint, "1").unwrap().effective.clone();
+    let geometry = LandGeometry { width_nm: 500_000, height_nm: 500_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+    let opening = LayerFeature::Shape { land: OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } } };
+    pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+        mounting_mask: Some(opening),
+        ..PadStack::default()
+    }));
+    apply(&mut session, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"1","properties":pad})).unwrap();
+    let row = rows(&mut session).remove(0);
+    assert_eq!(row["state"], json!("no_shared_net"), "{row}");
+    assert!(row.get("distance_nm").is_none(), "{row}");
 }
 
 /// Copying a capacitor together with its part copies the tie between the copies; a capacitor
