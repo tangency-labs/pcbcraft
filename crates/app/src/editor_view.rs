@@ -1291,6 +1291,8 @@ impl EditorView {
             || board.clipboard.active()
             || board.drawing.source().is_some()
             || board.zones.source().is_some()
+            || board.box_drag.is_some()
+            || board.measure.awaiting_end()
             || board.tracks.has_pending_edit()
             || board.dimension.first_name().is_some()
             || self.schematic.clipboard.active()

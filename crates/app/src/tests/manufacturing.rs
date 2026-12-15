@@ -1181,6 +1181,39 @@ fn automatic_review_waits_for_qr_placement_after_the_dialog_closes() {
 }
 
 #[test]
+fn automatic_review_waits_for_a_catalog_drop() {
+    for compact in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = pending_canvas_export();
+        click(&mut h, "Choose workspace");
+        click(&mut h, "Schematic");
+        let editor = h.state().views.active.id();
+        h.key_press(Key::P);
+        h.run();
+        if compact {
+            click(&mut h, "Dock Parts Catalog");
+        }
+        h.get_by_label("Capacitor").scroll_to_me();
+        h.run();
+        let from = h.get_by_label("Capacitor").rect().center();
+        let to = h.get_by_label("Schematic canvas").rect().center() + egui::vec2(100., 0.);
+        h.drag_at(from);
+        h.run();
+        h.hover_at(from + egui::vec2(8., 0.));
+        h.run();
+        h.hover_at(to);
+        h.run();
+        let revision = h.state().session.revision();
+        finish_canvas_export(&mut h, dir.path());
+        assert_eq!(h.state().parts.open, compact);
+        assert!(egui::DragAndDrop::payload::<crate::PartDrag>(&h.ctx).is_some());
+        h.drop_at(to);
+        assert_canvas_review(&mut h, editor);
+        assert_eq!(h.state().session.revision(), revision + 1);
+    }
+}
+
+#[test]
 fn automatic_review_waits_for_a_typed_inline_reference_to_commit() {
     let dir = tempfile::tempdir().unwrap();
     let storage = PreferencesStorage::default();

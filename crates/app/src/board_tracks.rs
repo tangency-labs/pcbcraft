@@ -770,7 +770,7 @@ impl State {
     }
     /// Unlike an idle route or via tool, these gestures lose work if focus moves away.
     pub(super) fn has_pending_edit(&self) -> bool {
-        self.radius.has_start()
+        self.radius.has_pending_input()
             || self.draft.is_some()
             || self.moving.is_some()
             || self.segment.is_some()

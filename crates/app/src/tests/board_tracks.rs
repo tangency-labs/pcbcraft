@@ -1566,6 +1566,41 @@ fn backspace_undoes_a_via_and_vias_select_and_delete() {
     assert_eq!(tracks(&h).len(), 2, "deleting the via keeps its tracks");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_marquee_release_or_ruler_end() {
+    for ruler in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = manufacturing::pending_canvas_export();
+        let board = h.state().views.active.id();
+        if ruler {
+            let line = airwires(&h)[0].clone();
+            h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
+            h.run();
+            assert!(!h.state().views.active.board.measure.awaiting_end());
+            let start = at(&h, line.from.position);
+            click_canvas_at(&mut h, start);
+            manufacturing::finish_canvas_export(&mut h, dir.path());
+            assert!(h.state().views.active.board.measure.awaiting_end());
+            let end = at(&h, line.to.position);
+            click_canvas_at(&mut h, end);
+        } else {
+            let from = at(&h, Point { x_nm: 2_540_000, y_nm: -1_270_000 });
+            let to = at(&h, Point { x_nm: 5_080_000, y_nm: -3_810_000 });
+            h.hover_at(from);
+            h.run();
+            h.drag_at(from);
+            h.run();
+            h.hover_at(to);
+            h.run();
+            manufacturing::finish_canvas_export(&mut h, dir.path());
+            assert!(h.state().views.active.board.box_drag.is_some());
+            h.drop_at(to);
+        }
+        manufacturing::assert_canvas_review(&mut h, board);
+    }
+}
+
 /// Delete pressed while track input is disabled is dropped, not replayed later. A box-selection
 /// drag disables track input but keeps the track selection: Delete during the drag, then release,
 /// must leave the track in place on the frames after.
@@ -9354,10 +9389,8 @@ fn circular_board_demo_routes_the_edge_and_the_hole() {
     assert_eq!(view.arc_tracks()[0].center, Point { x_nm: 20_000_000, y_nm: 20_000_000 });
 }
 
-/// Free clicks place concentric copper and continue from its endpoint without another
-/// source-selection gesture or a return to the settings/pickup stage.
-#[test]
-fn circular_board_free_pointer_continues_after_placement() {
+/// Fit the circular demo with the front copper layer active.
+fn circular_demo_board() -> Harness<'static, PcbApp> {
     let source = guide_fixture::demo().unwrap();
     let mut h = routable();
     let target = source.project().unwrap().board_target().unwrap();
@@ -9377,6 +9410,36 @@ fn circular_board_free_pointer_continues_after_placement() {
     h.run();
     h.query_all_by_label("Fit board").next().unwrap().click();
     h.run();
+    h
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_a_picked_circle_before_the_first_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = circular_demo_board();
+    let board = h.state().views.active.id();
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    h.state_mut().start_circle_route();
+    h.run();
+    h.state_mut().views.active.board.tracks.width_nm = 250_000;
+    click(&mut h, "Close");
+    assert!(!h.state().views.active.board.tracks.has_pending_edit());
+    click_route(&mut h, Point { x_nm: 52_000_000, y_nm: 14_000_000 });
+    manufacturing::finish_canvas_export(&mut h, dir.path());
+    assert!(h.state().views.active.board.tracks.has_pending_edit());
+    h.key_press(Key::Escape);
+    manufacturing::assert_canvas_review(&mut h, board);
+}
+
+/// Free clicks place concentric copper and continue from its endpoint without another
+/// source-selection gesture or a return to the settings/pickup stage.
+#[test]
+fn circular_board_free_pointer_continues_after_placement() {
+    let mut h = circular_demo_board();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
     h.state_mut().start_circle_route();
     h.run();
     h.state_mut().views.active.board.tracks.width_nm = 250_000;

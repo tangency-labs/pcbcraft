@@ -133,7 +133,7 @@ fn edge_picks_are_ranked_from_the_pointer_and_add_edge_dimensions() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn automatic_review_waits_for_the_dimension_reference_offer() {
-    for action in ["accept", "escape", "supersede"] {
+    for action in ["accept", "escape", "supersede", "detached"] {
         let dir = tempfile::tempdir().unwrap();
         let mut h = manufacturing::pending_canvas_export();
         let board = h.state().views.active.id();
@@ -149,6 +149,28 @@ fn automatic_review_waits_for_the_dimension_reference_offer() {
         h.run_steps(3);
         assert_eq!(h.state().views.active.id(), board);
         assert!(h.query_by_label("Add as reference").is_some());
+        if action == "detached" {
+            // Recreate the between-frames state: the child has the refused pair, but the
+            // render slot is back on main. Detaching itself normally cancels gestures.
+            let ctx = h.ctx.clone();
+            let app = h.state_mut();
+            let offer = std::mem::take(&mut app.views.active.board.dimension);
+            let main = app.views.main;
+            let child = app.views.detach_view(board).unwrap();
+            app.bind_editor_host(child);
+            app.views.active.board.dimension = offer;
+            app.bind_editor_host(main);
+            let root = app.views.active.id();
+            app.open_saved_fabrication_when_ready(&ctx);
+            assert!(app.fabrication_exports.auto_open_pending());
+            assert_eq!(app.views.active.id(), root);
+            app.bind_editor_host(child);
+            assert!(app.views.active.board.dimension.offered(app.message.as_deref().unwrap()));
+            assert!(app.dimension_escape());
+            app.bind_editor_host(main);
+            manufacturing::assert_canvas_review(&mut h, root);
+            continue;
+        }
         match action {
             "accept" => click(&mut h, "Add as reference"),
             "escape" => h.key_press(Key::Escape),

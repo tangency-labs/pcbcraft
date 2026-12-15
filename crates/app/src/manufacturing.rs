@@ -193,7 +193,11 @@ impl PcbApp {
         let choosing_file = false;
         let blocked = self.home
             || self.views.has_pending_input()
-            || self.message.as_deref().is_some_and(|message| self.views.active.board.dimension.offered(message))
+            || egui::DragAndDrop::payload::<crate::PartDrag>(ctx).is_some()
+            // The main render slot is restored between frames, even when a child owns the offer.
+            || self.message.as_deref().is_some_and(|message| {
+                self.views.hosts.values().filter_map(|host| self.views.view(host.focused)).any(|view| view.board.dimension.offered(message))
+            })
             || self.has_library_gesture()
             || self.files.busy()
             || choosing_file

@@ -31,6 +31,10 @@ impl Measure {
         }
         std::mem::take(&mut self.tool)
     }
+    /// Only a first snap awaiting its partner needs uninterrupted focus.
+    pub(super) fn awaiting_end(&self) -> bool {
+        self.start.is_some() && self.end.is_none()
+    }
     /// Whether the tool owns canvas input.
     pub(super) fn busy(&self) -> bool {
         self.tool
