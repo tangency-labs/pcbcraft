@@ -478,8 +478,9 @@ fn refusal(error: &CommandError) -> String {
 }
 
 /// Turn a preview reply into report rows: errors, each proposed rename, and placeholders that
-/// stay unnumbered because they are locked. Unchanged numbered parts are not listed. Returns
-/// `None` when the reply lacks its token or revision.
+/// stay unnumbered because they are locked. Direct users to project-wide repair for duplicates
+/// entirely outside the preview rows. Unchanged numbered parts are not listed. Returns `None`
+/// when the reply lacks its token or revision.
 fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bool) -> Option<Review> {
     let token = reply["token"].as_str()?.to_owned();
     let revision = reply["revision"].as_u64()?;
@@ -515,8 +516,9 @@ fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bo
         tests::count_lookup();
         rows_by_part.get(id).copied()
     };
-    let claimant_sheets = |ids: &[Value]| -> Vec<&str> {
+    let claimant_sheets = |ids: &[Value]| -> (Vec<&str>, bool) {
         let mut matched: Vec<(usize, &Value)> = ids.iter().filter_map(|id| id.as_str().and_then(&lookup)).collect();
+        let outside_scope = matched.is_empty();
         matched.sort_unstable_by_key(|&(index, _)| index);
         let mut seen = BTreeSet::new();
         let mut sheets: Vec<&str> = Vec::new();
@@ -527,7 +529,7 @@ fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bo
                 }
             }
         }
-        sheets
+        (sheets, outside_scope)
     };
     for error in errors {
         report.push(message(
@@ -535,7 +537,7 @@ fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bo
             match error["code"].as_str() {
                 Some("duplicate_reference") => {
                     let ids = error["part_instances"].as_array().map(Vec::as_slice).unwrap_or_default();
-                    let sheets = claimant_sheets(ids);
+                    let (sheets, outside_scope) = claimant_sheets(ids);
                     if reset_duplicates {
                         format!(
                             "{} is used by {} parts{}. Switch scope to Entire project or unlock the duplicate before repairing.",
@@ -543,13 +545,19 @@ fn review(project: &Project, reply: &Value, renumber: bool, reset_duplicates: bo
                             ids.len(),
                             listed(sheets)
                         )
+                    } else if outside_scope {
+                        format!(
+                            "{} is used by {} parts outside this scope. Choose Entire project and Reset duplicates only.",
+                            text(error, "reference"),
+                            ids.len()
+                        )
                     } else {
                         format!("{} is used by {} parts{}. Rename all but one by hand.", text(error, "reference"), ids.len(), listed(sheets))
                     }
                 }
                 Some("duplicate_locked_reference") => {
                     let ids = error["part_instances"].as_array().map(Vec::as_slice).unwrap_or_default();
-                    let sheets = claimant_sheets(ids);
+                    let (sheets, _) = claimant_sheets(ids);
                     format!(
                         "{} is locked on more than one of {} parts{}. Unlock all but one before repairing duplicates.",
                         text(error, "reference"),

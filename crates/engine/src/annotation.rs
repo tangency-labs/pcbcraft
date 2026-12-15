@@ -194,8 +194,8 @@ fn targets<'a>(project: &'a Project, scope: &Scope, options: &Options) -> Vec<Ta
 /// claimant is fixed (locked or out-of-scope), that claimant keeps the reference rather than the
 /// first claimant in annotation order; otherwise the first claimant in annotation order keeps it,
 /// and only the remaining claimants in the group are renamed. Without `reset_duplicates`,
-/// duplicate originals involving the scope produce a diagnostic and remain unchanged. Proposals
-/// only change display names.
+/// duplicates stay unchanged. Report any that involve the scope, plus all others if a proposed
+/// rename would trigger Apply's project-wide uniqueness check. Proposals only change display names.
 fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance>, options: &Options) -> Preview<'a> {
     let mut occupied: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for part in parts {
@@ -228,12 +228,6 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
                         to_rename.insert(part.ordinal);
                     }
                 }
-            }
-        }
-    } else {
-        for (&reference, parts) in &occupied {
-            if parts.len() > 1 && parts.iter().any(|part| target_rank.contains_key(&part.ordinal)) {
-                errors.push(Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() });
             }
         }
     }
@@ -275,6 +269,7 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
         }
     }
     let mut rows = Vec::with_capacity(targets.len());
+    let mut numbering_errors = Vec::new();
     for target in targets {
         #[cfg(test)]
         tests::count_work(|work| work.rows += 1);
@@ -290,8 +285,8 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
                 .unwrap_or_else(|| reserve_reference(prefix, suffix, cursors.entry(key).or_insert(1), false, &mut reserved));
             match result {
                 Ok(Some(reference)) => proposed = reference,
-                Ok(None) => errors.push(Finding::NoAvailableReference { part_instance: part.id() }),
-                Err(reference) => errors.push(Finding::StartCollision { part_instance: part.id(), reference, sheet: target.sheet }),
+                Ok(None) => numbering_errors.push(Finding::NoAvailableReference { part_instance: part.id() }),
+                Err(reference) => numbering_errors.push(Finding::StartCollision { part_instance: part.id(), reference, sheet: target.sheet }),
             }
         }
         rows.push(Row {
@@ -307,6 +302,16 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
             proposed,
         });
     }
+    if !options.reset_duplicates {
+        // Even an eligible part can get its current number back. Apply skips validation for a no-op.
+        let has_renames = rows.iter().any(|row| row.current != row.proposed);
+        for (&reference, parts) in &occupied {
+            if parts.len() > 1 && (has_renames || parts.iter().any(|part| target_rank.contains_key(&part.ordinal))) {
+                errors.push(Finding::DuplicateReference { reference, part_instances: parts.iter().map(|part| part.id()).collect() });
+            }
+        }
+    }
+    errors.extend(numbering_errors);
     Preview { rows, errors }
 }
 

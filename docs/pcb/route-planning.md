@@ -271,9 +271,7 @@ check reuses those contacts too, instead of walking the board's copper a second
 time. Some stages are still input-sized single steps: validating
 the arcs and land materials when projection ends, grouping the finished islands
 with direct pad contacts, projecting the final obstacle query or candidate
-geometry, and the checks that run on it. The PCB canvas does not yet
-route on arc boards, because picking circular copper is follow-up work in
-[#779](https://github.com/tangency-labs/pcbcraft/issues/779). Routes are still
+geometry, and the checks that run on it. Routes are still
 made of straight legs; numeric-radius route creation is tracked in
 [#261](https://github.com/tangency-labs/pcbcraft/issues/261).
 
@@ -569,6 +567,11 @@ route, and the command turns it into two coupled tracks and checks them.
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
   way. Without them the tracks end beside the centerline's last point, half a pitch to each
   side; the last entry of each member's `points` is where to continue.
+- **Where the tracks converge.** A fan either turns towards its partner next to the pad and
+  then runs out with it (`pads`), or leaves the pad straight and turns in next to the coupled
+  run (`pair`). `start_converge` and `end_converge` choose one for each end. Without them the
+  command takes `pads` unless that fan comes within clearance of other copper, so close pads
+  of a small part leave straight and converge farther out.
 
 The command refuses, with the board, revision and history unchanged:
 
@@ -593,9 +596,113 @@ the pad-to-pad path as [`pcb.measure_routes`](route-length.md) measures it on th
 minus the negative track length. `dry_run` runs every check and changes nothing.
 
 Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
-Not yet covered: a canvas tool, layer changes and vias within the pair, routing around
-obstacles, and length matching between the members (tune each net with
-[Length tuning](length-tuning.md)).
+Not yet covered: layer changes and vias within the pair, routing around obstacles, and length
+matching between the members (tune each net with [Length tuning](length-tuning.md)).
+
+### Interactive pair routing
+
+**Route › Pair** in the Layout ribbon's Route menu, or **6** as in KiCad, arms the pair tool on
+the active copper layer. It is the canvas client of `pcb.route_pair`: every preview is the
+command run as a `dry_run` on the view's copper worker, and finishing submits the same command
+with `expected_revision`, so the canvas and MCP add the same tracks in one undo step.
+
+1. Click a pad of either member of a saved pair. The tool finds the partner pad: the pad on the
+   other member's net, with copper on the active layer, nearest to the clicked pad. Pads of the
+   same footprint come first; otherwise the nearest such pad anywhere on the board is used. If
+   two partner pads are exactly as near, the start is refused as ambiguous; start from the other
+   member's pad instead. A pad on no saved pair, or on a pair awaiting review, is refused with a
+   status-bar message.
+2. Until the next click, the pair starts at the pointer and each track fans out from its pad
+   to it. **/** switches whether the tracks converge next to the pads or next to the pair
+   (`start_converge`). Click where the pair should start running together: the click fixes that
+   point and one pitch of the pair leading straight away from the pads, so the next leg can turn.
+3. From there the centerline follows the pointer in the single-track posture: a straight leg
+   and a 45° leg, swapped with **/**. Click to fix the vertices up to the pointer;
+   **Backspace** removes the last one, the join last of all. Free points snap to the
+   view's grid laid from the start pads' midpoint, not from the board origin, so a pair leaves pads whose
+   midpoint is off the grid in whole grid steps. A leg whose 45° or straight part would be
+   shorter than half the pair pitch runs without it; at end pads the fans take up that offset.
+4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
+   the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
+   Clicked before the join, the centerline runs from the start pads' midpoint instead.
+   **Enter** or **End** finishes at the fixed vertices without end pads; a double-click on a free
+   point past the join's stub fixes that point first and finishes there. A double-click on the
+   join or its stub, with nothing routed after it yet, finishes nothing.
+   **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
+
+The preview draws both tracks, their clearance halo, the centerline and markers on the pads.
+When the command refuses the current centerline, its reason is shown in the status bar and the
+last accepted preview stays dimmed. A clicked vertex stays pending until its check passes.
+**Backspace** cancels a pending click without removing an earlier vertex. A result for an older
+pointer position or revision is not drawn as current, and an edit from another client drops the
+draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Flip pair posture**
+(**Switch where the tracks converge** before the join) and **Cancel**.
+
+**Pair width** and **Pair gap** appear in the ribbon while the tool is armed. At each start they
+take the wider class track width and the larger class clearance of the two start pads, otherwise
+the board's preferred track width and clearance; a typed value is kept for this view until the
+board or its rules change. Once you place a vertex beyond the join, use **Backspace** to return
+to the join before changing either size. There is no pair width or gap rule yet (#302).
+
+This slice routes on the active layer only. Changing the active layer drops an unfinished pair
+route with a message; vias and layer changes within a pair are a later slice. The tool and both
+fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
+`routing_size:{view}:pair_gap` and the `canvas_menu:{view}:route_pair:…` rows.
+`inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
+`track`, `via`, `pair`, `follow_circle`, `radius` or null.
+
+## Several nets side by side
+
+`pcb.route_bundle` routes 2 to 32 nets next to each other along one centerline you give, in
+one undo step: a memory, display or connector bus. Like the pair router it does not search for
+a path.
+
+```json
+{"command": "pcb.route_bundle", "params": {
+  "layer": "<copper layer UUID>",
+  "starts": [
+    {"footprint": "footprint-1", "pad": "1"},
+    {"via": "<via UUID>"},
+    {"track": "<track UUID>", "at": "end"}
+  ],
+  "centerline": [{"x_nm": 7000000, "y_nm": 6000000}, {"x_nm": 23000000, "y_nm": 6000000}],
+  "gap_nm": 200000,
+  "dry_run": true, "expected_revision": 12
+}}
+```
+
+- **Starts and ends.** Each start is a pad, a via or one end of a track, on a net of its own.
+  `ends`, when given, lists one place for each start in the same order and on the same net.
+  Without it the tracks stop beside the centerline's last point.
+- **Order.** The tracks take their places from the left of the centerline to its right in the
+  order their starts lie across its first segment, so no two have to cross. `lane` in the
+  report counts them from 0. If the ends lie in another order, the command names two nets that
+  would cross and refuses. It does not choose another order or change pin assignments.
+- **Spacing.** Neighbouring tracks are `gap_nm` apart, edge to edge, along the whole
+  centerline, through 45° and 90° turns too. The bundle is centred on the centerline. Positions round to whole
+  nanometres, which can widen a gap by a few nanometres and never narrows one.
+- **Width.** `width_nm` applies to every track. Without it each net uses its preferred width
+  from its net classes or the board rules, so widths can differ within a bundle.
+- **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
+  straight one. The 45° legs go next to the pads, or next to the bundle when the pads are closer
+  together than the tracks. Where the pads do not leave room for `gap_nm`, the fans come closer
+  than that, but never within clearance.
+
+For a row of pads, start the centerline in front of the row and run it away from the pads. A
+centerline that runs along the row has every start at the same place across the route, and is
+usually refused because the tracks would cross neighbouring pads.
+
+The command refuses, with the board, revision and history unchanged, when a start is on no net,
+two starts share a net, a pad's copper on the layer lies beside the pad's own point, `gap_nm` is below the clearance between two neighbours, a bend is too
+short for the width of the bundle, or a track would come within clearance of another track, of
+other copper or of the board edge. The command also refuses when separate sections of the coupled run
+would bring neighbours closer than the requested gap. The message names the nets, the segment or the obstacle. The
+tracks then pass the same checks as `pcb.add_tracks`, and `dry_run` runs all of them without
+changing anything.
+
+`length_spread_nm` is the difference between the longest and the shortest track; even it out
+with [Length tuning](length-tuning.md). Not yet covered: a canvas tool and layer changes within
+the bundle. Two nets of a differential pair belong in [`pcb.route_pair`](#differential-pairs).
 
 ## Measurement
 

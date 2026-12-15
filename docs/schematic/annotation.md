@@ -10,9 +10,9 @@ The command does not need a PCB. Its query result is returned even with
 {"command":"annotate.preview","params":{},"inspect":false}
 ```
 
-Pass `sheet` with the sheet UUID from project inspection to limit the report to
-that sheet. Pass `part_instances` instead, a list of part instance IDs such as
-`["component-3","component-7"]`, to limit it to those parts on any sheet. A
+Pass `sheet` with the sheet UUID from project inspection to limit preview rows
+to that sheet. Pass `part_instances` instead, a list of part instance IDs such
+as `["component-3","component-7"]`, to limit rows to those parts on any sheet. A
 part with several units is chosen as a whole. The list must not be empty and
 must not repeat an ID; an unknown ID is refused, and `sheet` and
 `part_instances` cannot be combined. Omitting both covers the whole project,
@@ -97,12 +97,17 @@ headless MCP startup describes them, live `file.open` includes them in
 `file.last.duplicate_references`, and the editor keeps a notice naming them
 until the duplicates are gone.
 
-Without `options.reset_duplicates`, any duplicate group involving the preview
-scope reports `duplicate_reference` with all claimants and leaves the group
-unchanged. Set `options.reset_duplicates` to `true` (or turn on **Reset
-duplicates only** in the Annotate review) to repair duplicates while leaving
-every non-duplicate reference unchanged. `reset_duplicates` cannot be combined
-with `renumber_unlocked`.
+Ordinary annotation and **Renumber all unlocked part instances** leave
+duplicates unchanged. A duplicate involving the scope always reports
+`duplicate_reference` with all claimant IDs. If the preview proposes any
+rename, it also reports duplicates entirely outside the scope: Apply checks
+uniqueness across the project before publishing an edit. These errors disable
+**Annotate** without adding out-of-scope parts to `rows`.
+
+To repair those duplicates, choose **Entire project** and **Reset duplicates
+only** (omit `sheet` and `part_instances` and set `options.reset_duplicates`
+to `true`). This leaves every non-duplicate reference unchanged.
+`reset_duplicates` cannot be combined with `renumber_unlocked`.
 
 In each duplicate group intersecting the scope, one part keeps the displayed
 reference and the remaining parts receive the next free references using the
@@ -113,8 +118,8 @@ group with two or more locked parts reports `duplicate_locked_reference` with
 all claimants and stays unchanged until all but one are unlocked. Multi-unit
 physical parts move as a whole (one rename per part, never per unit).
 
-Apply checks the entire project. **Reset duplicates only** lists conflicts
-outside the selected scope too, but never proposes edits outside it. A part
+**Reset duplicates only** lists conflicts outside the selected scope even if
+no renames are proposed, but never proposes edits outside it. A part
 outside the scope keeps its reference. If two or more claimants are fixed
 (locked or outside the scope), the group cannot be repaired in that preview.
 Expand the scope or unlock parts as needed and preview again.

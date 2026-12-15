@@ -101,9 +101,10 @@ up only when DRC runs.
   refuses shorts.
 
 [Exact circular copper records](../pcb/circular-copper-records.md) support
-connectivity, clearance queries, DRC, zone refill and native Gerber export;
-interactive curved routing, canvas picking and straight-only edits remain
-separate work.
+connectivity, clearance queries, DRC, zone refill, native Gerber export, canvas
+editing and most other board edits. The
+[remaining refusals](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout)
+are separate work.
 
 **Model and commands.** The clearance-query slice itself makes no format change.
 The engine exposes one clearance query
@@ -204,9 +205,8 @@ ribbon's planned entries and the editor guide have a stated destination.
   are still planned. [Authored pair records](../pcb/net-class-editor.md#differential-pairs)
   identify members by persistent net IDs and do not enforce routing or length rules.
 - **Circular tracks and teardrops:** native [circular track records](../pcb/circular-copper-records.md)
-  support storage, connectivity, clearance queries, DRC, zone refill, view-only
-  rendering and native Gerber export; curved routing and canvas editing remain
-  separate work. [Straight via teardrop intents](../pcb/teardrop-records.md)
+  support storage, connectivity, clearance queries, DRC, zone refill, canvas
+  editing, curved routing and native Gerber export. [Straight via teardrop intents](../pcb/teardrop-records.md)
   are available through shared commands; native track and via edits regenerate
   straight-via teardrops in the same transaction, and browser copper edits refuse
   active teardrops. Teardrop rendering, manufacturing output and board DRC remain

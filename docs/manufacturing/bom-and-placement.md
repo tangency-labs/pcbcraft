@@ -253,7 +253,9 @@ then compare it with:
   semicolons or a byte order mark, is read too. Choosing a file needs the desktop app.
 
 Both sides are read as the grouped BOM lists them: only fitted parts, with equal parts on
-one line. Each row is one difference:
+one line. If a fitted BOM part in either project build shares its reference with another
+part in the project, Compare names the reference and refuses the comparison. Duplicates
+left out of both builds do not block it. Each row is one difference:
 
 | Change | Meaning |
 | --- | --- |

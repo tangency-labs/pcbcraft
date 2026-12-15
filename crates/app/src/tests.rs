@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use super::*;
 
 mod annotation_review;
+mod arrange_circle;
 mod artwork_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod assembly_export;
@@ -30,6 +31,7 @@ mod board_layers;
 mod board_nudge;
 mod board_outline_corners;
 mod board_outline_dimensions;
+mod board_pair_route;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;

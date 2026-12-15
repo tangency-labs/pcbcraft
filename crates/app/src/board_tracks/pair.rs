@@ -1,0 +1,1025 @@
+//! Interactive differential-pair routing, the canvas half of `pcb.route_pair` (KiCad's Route
+//! Differential Pair, hotkey 6). The tool owns only view-local state: the chosen pair, its start
+//! pads and the fixed centerline vertices. Every preview is the shared command run as a
+//! `dry_run` on the view's copper worker, and Finish submits the same command with
+//! `expected_revision`, so the canvas and MCP clients produce the same tracks and one undo step.
+//!
+//! **Partner pad.** A route starts on a pad of either member of a saved, non-review pair. Its
+//! partner is the pad on the other member's net, with copper on the active layer, nearest to the
+//! clicked pad: pads of the same footprint first, then any footprint on the board. Two partner
+//! pads at exactly the same distance are ambiguous and refused with a status message; starting
+//! from the other member's pad resolves it. End pads are found the same way.
+//!
+//! **Where the pair joins.** The first click after the start pads fixes where the tracks start
+//! running together, with one pitch of the pair that leads straight away from the pads, so the
+//! pair can turn right after it. Until then the pair starts at the pointer, and each track fans out from its
+//! pad to it; `/` switches whether the tracks turn towards each other next to the pads or next
+//! to the pair (the command's `start_converge`). Without a choice the command converges at the
+//! pads unless that comes too close to other copper.
+//!
+//! **Centerline.** From the join it follows the pointer with the single-track route's posture:
+//! one straight leg and one 45° leg, swapped with `/`. Clicking fixes the vertices up to the
+//! pointer; clicking a pad of the pair finishes on that pad and its partner, at their midpoint.
+//! Before the join is fixed, such a click routes from the start pads' midpoint. Enter, End or a double-click finishes at the fixed
+//! vertices without end pads. Only the active copper layer is routed in this slice.
+//!
+//! **Grid.** Free centerline points snap to the view's grid laid from the start midpoint, not
+//! from the board origin, so a pair leaves pads whose midpoint is off the grid in whole grid
+//! steps. A leg whose 45° or straight part would be shorter than half the pair pitch runs
+//! without it: such a sliver cannot carry two offset tracks, and at the end pads their fans
+//! take up the small offset instead.
+use super::*;
+use pcbcraft_engine::board::track::{BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, pair_for_membership};
+use pcbcraft_engine::schematic::MAX_CENTER_NM;
+use serde_json::Value;
+
+/// One pad the pair runs from or to: its `{footprint, pad}` address and centre.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pad {
+    footprint: String,
+    number: String,
+    center: Point,
+}
+
+impl Pad {
+    /// The command's pad address.
+    fn address(&self) -> Value {
+        json!({"footprint": self.footprint, "pad": self.number})
+    }
+}
+
+/// Both pads at one end of the pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Ends {
+    positive: Pad,
+    negative: Pad,
+}
+
+impl Ends {
+    /// The centerline point between the two pad centres, rounded toward negative infinity.
+    fn midpoint(&self) -> Point {
+        let (a, b) = (self.positive.center, self.negative.center);
+        Point { x_nm: (a.x_nm + b.x_nm).div_euclid(2), y_nm: (a.y_nm + b.y_nm).div_euclid(2) }
+    }
+
+    /// Whether `footprint`'s pad `number` is one of these pads.
+    fn contains(&self, footprint: &str, number: &str) -> bool {
+        [&self.positive, &self.negative].iter().any(|pad| pad.footprint == footprint && pad.number == number)
+    }
+}
+
+/// A pad under the pointer, with its board net membership.
+struct Hit {
+    pad: Pad,
+    membership: Option<usize>,
+}
+
+/// An unfinished pair route captured with its input authority and layer.
+#[derive(Clone, Debug)]
+struct Draft {
+    source: ViewInput,
+    layer: String,
+    pair: BoardPair,
+    start: Ends,
+    /// The midpoint of the start pads, then where the pair joins, the end of the coupled stub that
+    /// leaves the join (see [`join_stub`]) and the fixed centerline vertices.
+    points: Vec<Point>,
+    /// The larger class clearance of the two start pads, for the clearance halo.
+    clearance_nm: i64,
+}
+
+/// Where the centerline goes after its fixed vertices: a free point, or the pads it ends on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    Free(Point),
+    Pads(Ends),
+}
+
+impl Target {
+    /// The centerline's last point for this target.
+    fn point(&self) -> Point {
+        match self {
+            Self::Free(point) => *point,
+            Self::Pads(ends) => ends.midpoint(),
+        }
+    }
+}
+
+/// Both tracks of the last validated preview, with the request they answer.
+#[derive(Clone, Debug)]
+struct Shown {
+    params: Value,
+    positive: Vec<Point>,
+    negative: Vec<Point>,
+    width_nm: i64,
+}
+
+/// Which pair dimension a ribbon field edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Size {
+    Width,
+    Gap,
+}
+
+/// The Route Differential Pair tool of one board view, never saved in files.
+#[derive(Debug, Default)]
+pub(crate) struct PairTool {
+    /// The tool is armed; clicks start and extend pair routes.
+    pub(crate) tool: bool,
+    draft: Option<Draft>,
+    /// Free click and double-click intent held until this exact vertex passes its dry run.
+    pending: Option<(Point, bool)>,
+    /// Last refusal from this tool, so recovery never clears a different status message.
+    pub(crate) notice: Option<String>,
+    /// The latest pointer target, kept when the pointer leaves the canvas.
+    target: Option<Target>,
+    /// The latest dry-run request, so painting can tell a current preview from an older one.
+    requested: Option<Value>,
+    shown: Option<Shown>,
+    /// Leave each vertex on a 45° diagonal first, then run straight. Toggled with `/` once the
+    /// join is fixed.
+    diagonal_first: bool,
+    /// Where the tracks from the start pads converge, as `start_converge` names it; `None` leaves it
+    /// to the command. Switched with `/` until the join is fixed.
+    converge: Option<&'static str>,
+    /// Track width and edge-to-edge gap for the next request, from the pair's net-class rules
+    /// at pickup unless chosen in the ribbon.
+    width_nm: i64,
+    gap_nm: i64,
+    width_override: Option<i64>,
+    gap_override: Option<i64>,
+    /// Ribbon field text, whether the field is being edited and whether its text was changed
+    /// since it took focus, per [`Size`].
+    pub(crate) text: [String; 2],
+    pub(crate) editing: [bool; 2],
+    pub(crate) edited: [bool; 2],
+}
+
+impl PairTool {
+    /// Arm the tool with no draft; the first click on a pair pad captures revision and layer. The
+    /// size fields start from the current sizes: text left in one when the tool was put away,
+    /// and the field with it, is dropped.
+    pub(super) fn start(&mut self) {
+        self.cancel();
+        self.tool = true;
+        self.editing = [false; 2];
+        self.edited = [false; 2];
+    }
+
+    /// Drop the tool, its draft and preview. Size choices remain.
+    pub(super) fn cancel(&mut self) {
+        self.tool = false;
+        self.notice = None;
+        self.drop_draft();
+    }
+
+    /// Drop the draft and everything previewed for it, keeping the tool armed.
+    fn drop_draft(&mut self) {
+        self.pending = None;
+        self.draft = None;
+        self.target = None;
+        self.requested = None;
+        self.shown = None;
+        self.converge = None;
+    }
+
+    /// Switch where the tracks from the start pads converge: to the other place than the one
+    /// chosen last, or, before any choice, than the latest preview shows (next to the pads when
+    /// there is none). A refused choice keeps the last accepted preview on screen, so a second
+    /// switch must follow the choice and not the preview.
+    fn switch_converge(&mut self) {
+        let at_pads = match self.converge {
+            Some(converge) => converge == "pads",
+            None => self.shown.as_ref().is_some_and(|shown| converges_at_pads(&shown.positive)),
+        };
+        self.converge = Some(if at_pads { "pair" } else { "pads" });
+    }
+
+    /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
+    /// the tool was not armed.
+    pub(super) fn escape(&mut self) -> bool {
+        if !self.tool {
+            return false;
+        }
+        if self.draft.is_some() {
+            self.drop_draft();
+        } else {
+            self.tool = false;
+        }
+        true
+    }
+
+    /// The published route ends its draft; the tool stays armed for the next pair.
+    pub(super) fn published(&mut self) {
+        if self.tool {
+            self.drop_draft();
+        }
+    }
+
+    /// Whether a pair route is in progress.
+    pub(crate) fn routing(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    /// Forget explicit width and gap choices, after a board or rule change.
+    pub(super) fn reset_sizes(&mut self) {
+        self.width_override = None;
+        self.gap_override = None;
+    }
+
+    /// Show the board's preferred width and clearance until a pickup reads the pair's class
+    /// rules; explicit choices keep priority.
+    pub(super) fn defaults(&mut self, width_nm: i64, gap_nm: i64) {
+        self.width_nm = self.width_override.unwrap_or(width_nm);
+        self.gap_nm = self.gap_override.unwrap_or_else(|| default_gap(gap_nm));
+    }
+
+    /// The width or gap the next request uses.
+    pub(crate) fn size(&self, size: Size) -> i64 {
+        match size {
+            Size::Width => self.width_nm,
+            Size::Gap => self.gap_nm,
+        }
+    }
+
+    /// The explicit width or gap choice, if one was made.
+    #[cfg(test)]
+    pub(crate) fn chosen(&self, size: Size) -> Option<i64> {
+        match size {
+            Size::Width => self.width_override,
+            Size::Gap => self.gap_override,
+        }
+    }
+
+    /// Choose a width or gap explicitly. It applies to the current draft at once and to later
+    /// pickups until the board or its rules change. Refused, unchanged, outside the width
+    /// limits or for a gap that is not above zero or beyond the board coordinate range, which
+    /// `pcb.route_pair` refuses.
+    pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
+        if self.size(size) != value && self.draft.as_ref().is_some_and(|draft| draft.points.len() > 3) {
+            return Err("Backspace to the pair join before changing the width or gap.".into());
+        }
+        match size {
+            Size::Width if !(MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&value) => {
+                Err(format!("Pair width must be between {MIN_WIDTH_NM} nm and {MAX_WIDTH_NM} nm."))
+            }
+            Size::Gap if value <= 0 => Err("Pair gap must be above zero.".into()),
+            Size::Gap if value > MAX_CENTER_NM => Err(format!("Pair gap must be at most {MAX_CENTER_NM} nm.")),
+            Size::Width => {
+                self.width_nm = value;
+                self.width_override = Some(value);
+                self.refit_stub();
+                Ok(())
+            }
+            Size::Gap => {
+                self.gap_nm = value;
+                self.gap_override = Some(value);
+                self.refit_stub();
+                Ok(())
+            }
+        }
+    }
+
+    /// Rebuild the coupled stub fixed with the join at the current pitch, while nothing follows
+    /// it. Once later vertices are fixed the stub stays, and the command names a bend the new
+    /// pitch no longer fits.
+    fn refit_stub(&mut self) {
+        let pitch_nm = self.width_nm + self.gap_nm;
+        if let Some(draft) = self.draft.as_mut() {
+            refit_stub(&mut draft.points, pitch_nm);
+        }
+    }
+
+    /// Adopt the pair's width and gap at pickup: the wider class track width and the larger
+    /// class clearance at the two start pads, otherwise the board's preferred width and
+    /// clearance. Explicit choices keep priority. Returns the clearance for the halo.
+    fn adopt_defaults(&mut self, view: BoardView<'_>, ends: &Ends, layer: Uuid) -> Result<i64, String> {
+        let base = view.effective_rules().values;
+        let (mut width, mut clearance) = (None::<i64>, base.clearance_nm);
+        for pad in [&ends.positive, &ends.negative] {
+            if let Some(policy) =
+                view.route_rules_at(pad.center, Some(layer)).map_err(|error| error.to_string())?.filter(|policy| policy.has_dimensions())
+            {
+                let class_width = policy.track_width(self.width_override).map_err(|error| error.to_string())?;
+                width = Some(width.map_or(class_width, |width| width.max(class_width)));
+                clearance = clearance.max(policy.clearance_nm().map_err(|error| error.to_string())?);
+            }
+        }
+        self.width_nm = self.width_override.or(width).unwrap_or(base.preferred_track_width_nm);
+        self.gap_nm = self.gap_override.unwrap_or_else(|| default_gap(clearance));
+        Ok(clearance)
+    }
+
+    /// Both tracks of the preview validated for the latest request, positive then negative.
+    #[cfg(test)]
+    pub(crate) fn preview_tracks(&self) -> Option<[&[Point]; 2]> {
+        self.shown
+            .as_ref()
+            .filter(|shown| Some(&shown.params) == self.requested.as_ref())
+            .map(|shown| [shown.positive.as_slice(), shown.negative.as_slice()])
+    }
+
+    /// The latest dry-run request's parameters.
+    #[cfg(test)]
+    pub(crate) fn requested(&self) -> Option<&Value> {
+        self.requested.as_ref()
+    }
+
+    /// Whether the route in progress has fixed where the pair joins.
+    pub(crate) fn joined(&self) -> bool {
+        self.draft.as_ref().is_some_and(|draft| draft.points.len() > 1)
+    }
+
+    /// A successful pickup or extension advances the route past a previous refusal.
+    pub(crate) fn fixed_count(&self) -> usize {
+        self.draft.as_ref().map_or(0, |draft| draft.points.len())
+    }
+
+    /// Fixed centerline vertices of the draft.
+    #[cfg(test)]
+    pub(crate) fn fixed_centerline(&self) -> Option<&[Point]> {
+        self.draft.as_ref().map(|draft| draft.points.as_slice())
+    }
+}
+
+/// The pointer's free centerline point: the nearest point of the view's snap grid laid from
+/// `origin`, the start pads' midpoint, so every leg from the start spans whole grid steps even
+/// when that midpoint is off the board grid. As for single-track routing, the exact pointer
+/// position is used with Ctrl held (`snap_to_grid` false), with snapping off, or when the grid
+/// point is more than [`GRID_SNAP_PX`] away on screen.
+fn pair_grid_target(pointer: Pos2, camera: &Camera, rect: Rect, origin: Point, snap_to_grid: bool) -> Point {
+    let free = camera.unsnapped(pointer, rect);
+    if !snap_to_grid || !camera.snap_enabled() {
+        return free;
+    }
+    let step = camera.snap_nm().max(1);
+    let snap = |value: i64, origin: i64| origin + ((value - origin) as f64 / step as f64).round() as i64 * step;
+    let grid = Point { x_nm: snap(free.x_nm, origin.x_nm), y_nm: snap(free.y_nm, origin.y_nm) };
+    if camera.screen(grid, rect).distance(pointer) <= GRID_SNAP_PX { grid } else { free }
+}
+
+/// Move `to` so the posture leg from `from` has no part shorter than `tolerance_nm`: a 45° part
+/// that short is dropped by moving `to` onto the straight line from `from`, and a straight part
+/// that short by moving it onto the 45° line. Otherwise, or when the leg is already a single
+/// straight or 45° segment, `to` is returned unchanged. `to` moves by less than `tolerance_nm`
+/// along one axis, so a near-miss of the start or end midpoint never becomes a sliver leg that
+/// reverses the centerline or is too short to offset.
+fn settled(from: Point, to: Point, tolerance_nm: i64) -> Point {
+    let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
+    let (adx, ady) = (dx.abs(), dy.abs());
+    if adx == 0 || ady == 0 || adx == ady {
+        return to;
+    }
+    let diagonal = adx.min(ady);
+    if diagonal < tolerance_nm {
+        return if adx > ady { Point { x_nm: to.x_nm, y_nm: from.y_nm } } else { Point { x_nm: from.x_nm, y_nm: to.y_nm } };
+    }
+    if adx.max(ady) - diagonal < tolerance_nm {
+        return Point { x_nm: from.x_nm + dx.signum() * diagonal, y_nm: from.y_nm + dy.signum() * diagonal };
+    }
+    to
+}
+
+/// The fixed vertices extended in the chosen posture to `to`, settled (see [`settled`]) against
+/// half the pair pitch `(width_nm + gap_nm) / 2`. The fixed vertices themselves are unchanged.
+fn centerline_to(points: &[Point], to: Point, diagonal_first: bool, (width_nm, gap_nm): (i64, i64)) -> Vec<Point> {
+    let to = points.last().map_or(to, |&last| settled(last, to, (width_nm + gap_nm) / 2));
+    extended(points, to, diagonal_first)
+}
+
+/// Whether a previewed track turns towards its partner right at its start pad: its first leg is diagonal.
+fn converges_at_pads(track: &[Point]) -> bool {
+    track.len() > 2 && track[1].x_nm != track[0].x_nm && track[1].y_nm != track[0].y_nm
+}
+
+/// The gap a pair starts with where no choice was made: the copper clearance, or
+/// [`FALLBACK_GAP_NM`] where the rules allow zero, a gap `pcb.route_pair` refuses. The clearance
+/// itself, zero included, still sets the halo and the checks.
+fn default_gap(clearance_nm: i64) -> i64 {
+    if clearance_nm > 0 { clearance_nm } else { FALLBACK_GAP_NM }
+}
+
+/// The most centerline points `pcb.route_pair` takes.
+const MAX_CENTERLINE_POINTS: usize = 256;
+
+/// The gap a pair starts with on a board whose rules allow zero copper clearance.
+const FALLBACK_GAP_NM: i64 = 100_000;
+
+/// Where the pair joins, at `join`, while that is still chosen: a coupled stub one pitch long that
+/// runs on away from `middle`, the start pads' midpoint, in the nearest of the eight directions.
+/// `None` when the join is the midpoint itself.
+fn join_stub(middle: Point, join: Point, pitch_nm: i64) -> Option<Vec<Point>> {
+    let (dx, dy) = ((join.x_nm - middle.x_nm) as f64, (join.y_nm - middle.y_nm) as f64);
+    if dx == 0. && dy == 0. {
+        return None;
+    }
+    let octant = (dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round();
+    let (sx, sy) = ((octant * std::f64::consts::FRAC_PI_4).cos().round() as i64, (octant * std::f64::consts::FRAC_PI_4).sin().round() as i64);
+    // A diagonal step of `pitch_nm / √2` on each axis keeps the stub at 45°.
+    let step = if sx != 0 && sy != 0 { (pitch_nm as f64 / std::f64::consts::SQRT_2).ceil() as i64 } else { pitch_nm };
+    Some(vec![join, Point { x_nm: join.x_nm + sx * step, y_nm: join.y_nm + sy * step }])
+}
+
+/// Rebuild the stub of `points`, the draft's start midpoint, join and stub end, at `pitch_nm`;
+/// unchanged once later vertices follow the stub.
+fn refit_stub(points: &mut Vec<Point>, pitch_nm: i64) {
+    if let [middle, join, _] = points[..]
+        && let Some(stub) = join_stub(middle, join, pitch_nm)
+    {
+        points.truncate(1);
+        points.extend(stub);
+    }
+}
+
+/// The centerline that the command gets for the draft extended to `target`. Before the join is
+/// fixed it is [`join_stub`] at a free target, and the whole route from the start pads' midpoint
+/// to end pads. After it, the fixed vertices from the join on, extended as [`centerline_to`] does.
+fn centerline(draft: &Draft, target: &Target, diagonal_first: bool, (width_nm, gap_nm): (i64, i64)) -> Vec<Point> {
+    let middle = draft.start.midpoint();
+    match (draft.points.len(), target) {
+        (1, Target::Free(join)) => join_stub(middle, *join, width_nm + gap_nm).unwrap_or_default(),
+        (1, Target::Pads(_)) => centerline_to(&draft.points, target.point(), diagonal_first, (width_nm, gap_nm)),
+        (_, Target::Free(at)) if on_stub(&draft.points, *at) => draft.points[1..].to_vec(),
+        _ => centerline_to(&draft.points, target.point(), diagonal_first, (width_nm, gap_nm)).split_off(1),
+    }
+}
+
+/// Whether `at` lies on the coupled stub fixed with the join, from the join to the stub's end,
+/// while nothing follows it: extending the route there would turn it back on itself.
+fn on_stub(points: &[Point], at: Point) -> bool {
+    let [_, join, end] = points else { return false };
+    let (dx, dy) = (i128::from(end.x_nm - join.x_nm), i128::from(end.y_nm - join.y_nm));
+    let (px, py) = (i128::from(at.x_nm - join.x_nm), i128::from(at.y_nm - join.y_nm));
+    dx * py == dy * px && (0..=dx * dx + dy * dy).contains(&(dx * px + dy * py))
+}
+
+/// The squared distance between two board points, exact for any board coordinates.
+fn distance2(a: Point, b: Point) -> i128 {
+    let (dx, dy) = (i128::from(a.x_nm - b.x_nm), i128::from(a.y_nm - b.y_nm));
+    dx * dx + dy * dy
+}
+
+/// The pad with copper on `layer` under the pointer, or else the pad whose contact point is nearest within the
+/// snap radius. Pad copper actually under the pointer wins, as for single-track routing.
+fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, layer: Uuid) -> Option<Hit> {
+    let free = camera.unsnapped(pointer, rect);
+    let mut best: Option<(f32, Hit)> = None;
+    for footprint in view.footprints() {
+        let id = footprint.id.clone();
+        for pad in footprint.pads {
+            let Some(land) = pad.copper_land_on(layer) else { continue };
+            let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
+            let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
+            let Some(center) = pad.contact_on(layer) else { continue };
+            let distance = camera.screen(center, rect).distance(pointer);
+            let rank = if over { 0. } else { distance };
+            if (over || distance <= SNAP_PX) && best.as_ref().is_none_or(|(nearest, _)| rank < *nearest) {
+                let hit = Hit { pad: Pad { footprint: id.clone(), number: pad.number.clone(), center }, membership: pad.net_membership };
+                best = Some((rank, hit));
+            }
+        }
+    }
+    best.map(|(_, hit)| hit)
+}
+
+/// The partner of `pad`: the pad on board net `membership` with copper on `layer` nearest to
+/// it, among the same footprint's pads when it has any, otherwise among all pads. The start
+/// pads, when given, are never an end's partner. Refused when there is none, or when the two
+/// nearest are equally near.
+fn partner(view: BoardView<'_>, layer: Uuid, pad: &Pad, membership: usize, start: Option<&Ends>) -> Result<Pad, String> {
+    let (mut same, mut other) = (Vec::new(), Vec::new());
+    for footprint in view.footprints() {
+        let id = footprint.id.clone();
+        for candidate in footprint.pads {
+            let Some(center) = candidate.contact_on(layer).filter(|_| candidate.net_membership == Some(membership)) else { continue };
+            if start.is_some_and(|start| start.contains(&id, &candidate.number)) {
+                continue;
+            }
+            let found = (distance2(pad.center, center), Pad { footprint: id.clone(), number: candidate.number, center });
+            if id == pad.footprint { same.push(found) } else { other.push(found) }
+        }
+    }
+    let mut pool = if same.is_empty() { other } else { same };
+    pool.sort_by_key(|(distance, _)| *distance);
+    let name = view.net_membership_name(membership).unwrap_or_else(|| "the partner net".into());
+    match pool.as_slice() {
+        [] => Err(format!("No pad of {name} has copper on the active layer to pair with this pad.")),
+        [(first, a), (second, b), ..] if first == second => Err(format!(
+            "Pads {} and {} of {name} are equally near this pad, so its partner is ambiguous; start from the {name} pad instead.",
+            a.number, b.number
+        )),
+        [(_, nearest), ..] => Ok(nearest.clone()),
+    }
+}
+
+/// Place `hit` and `other` by their roles in the pair.
+fn ends(role: PairRole, hit: Pad, other: Pad) -> Ends {
+    match role {
+        PairRole::Positive => Ends { positive: hit, negative: other },
+        PairRole::Negative => Ends { positive: other, negative: hit },
+    }
+}
+
+/// Resolve a start click: the pad must be on a member of a saved pair that is not awaiting
+/// review, and its partner must be unambiguous. Each refusal is a status-bar message.
+fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, Ends), String> {
+    let membership = hit.membership.ok_or("This pad has no net. Start a differential pair on a pad of a saved pair.")?;
+    let (pair, role) = pair_for_membership(view, membership)?.ok_or_else(|| {
+        let name = view.net_membership_name(membership).unwrap_or_else(|| "This pad's net".into());
+        format!("{name} is not in a saved differential pair. Save the pair under Rules › Differential pairs, or start on a pad of a saved pair.")
+    })?;
+    let other = partner(view, layer, &hit.pad, pair.partner(role), None)?;
+    Ok((pair, ends(role, hit.pad, other)))
+}
+
+/// The target under the pointer: a pad of the pair other than the start pads ends the route on
+/// it and its partner; anything else is a point of the grid laid from the start midpoint (Ctrl
+/// bypasses the grid). The error explains
+/// a pair pad whose partner cannot be found, for a click to report.
+fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<String>) {
+    let free = Target::Free(pair_grid_target(pointer, camera, rect, draft.start.midpoint(), snap_to_grid));
+    let Ok(layer) = Uuid::parse_str(&draft.layer) else { return (free, None) };
+    let Some(hit) = pad_at(pointer, camera, rect, view, layer) else { return (free, None) };
+    if draft.start.contains(&hit.pad.footprint, &hit.pad.number) {
+        return (free, None);
+    }
+    let Some(role) = hit.membership.and_then(|membership| draft.pair.role(membership)) else { return (free, None) };
+    match partner(view, layer, &hit.pad, draft.pair.partner(role), Some(&draft.start)) {
+        Ok(other) => (Target::Pads(ends(role, hit.pad, other)), None),
+        Err(error) => (free, Some(error)),
+    }
+}
+
+/// The `pcb.route_pair` parameters for the draft's [`centerline`] to `target`, with end pads when
+/// the target is a pad pair and `converge` as `start_converge` when one was chosen. `None` while
+/// the centerline has a single point.
+fn params(
+    draft: &Draft,
+    target: &Target,
+    (diagonal_first, converge): (bool, Option<&str>),
+    sizes: (i64, i64),
+    board: Uuid,
+    dry_run: bool,
+) -> Option<Value> {
+    let (width_nm, gap_nm) = sizes;
+    let centerline = centerline(draft, target, diagonal_first, sizes);
+    if centerline.len() < 2 {
+        return None;
+    }
+    let mut params = json!({
+        "board": board, "pair": draft.pair.id, "layer": draft.layer, "centerline": centerline,
+        "width_nm": width_nm, "gap_nm": gap_nm,
+        "start_positive": draft.start.positive.address(), "start_negative": draft.start.negative.address(),
+        "expected_revision": draft.source.revision,
+    });
+    if let Target::Pads(end) = target {
+        params["end_positive"] = end.positive.address();
+        params["end_negative"] = end.negative.address();
+    }
+    if let Some(converge) = converge {
+        params["start_converge"] = json!(converge);
+    }
+    if dry_run {
+        params["dry_run"] = json!(true);
+    }
+    Some(params)
+}
+
+/// Build the committing `pcb.route_pair` for the draft ending at `target`, or at its fixed
+/// vertices when `target` is `None`. Refused while no vertex has been fixed.
+fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command, String> {
+    let pair = &state.pair;
+    let draft = pair.draft.as_ref().ok_or("No pair route to finish.")?;
+    let target = target.unwrap_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())));
+    let params = params(draft, &target, (pair.diagonal_first, pair.converge), (pair.width_nm, pair.gap_nm), board, false)
+        .ok_or("Click where the pair starts running together, then where it runs, before finishing it.")?;
+    Ok(Command::new(draft.source, ROUTE_PAIR, params))
+}
+
+/// Actions of the pair tool's context menu.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairAction {
+    Finish,
+    Back,
+    Posture,
+    Cancel,
+}
+
+/// Present the pair tool's commands in the shared canvas menu. Escape cancels the same step as
+/// the canvas shortcut.
+fn pair_menu(ui: &mut Ui, routing: bool, joined: bool) -> Option<PairAction> {
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        ui.close();
+        return Some(PairAction::Cancel);
+    }
+    if MenuItem::new("Finish pair").tool_icon(ToolIcon::Pair).shortcut("Enter").enabled(routing).show(ui) {
+        return Some(PairAction::Finish);
+    }
+    if MenuItem::new("Remove last vertex").icon(MenuIcon::Undo).shortcut("Backspace").enabled(routing).show(ui) {
+        return Some(PairAction::Back);
+    }
+    let flip = if joined || !routing { "Flip pair posture" } else { "Switch where the tracks converge" };
+    if MenuItem::new(flip).tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
+        return Some(PairAction::Posture);
+    }
+    menu::separator(ui);
+    MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(PairAction::Cancel)
+}
+
+/// Pair-tool input on the active copper layer. The first click on a pad of a saved pair starts
+/// a route; later clicks fix centerline vertices, and a click on a pad of the pair finishes on
+/// it. Enter or End (`finish`), a double-click or the menu's Finish submits the fixed vertices,
+/// Backspace removes the last one and `/` flips the posture, or switches where the tracks
+/// converge until the join is fixed. A changed revision, view or layer,
+/// or disabled input, drops the draft without editing; a pending commit owns input until it is
+/// published or refused. Refusals come back in `error` for the status bar.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn interact(
+    ui: &mut Ui,
+    response: &Response,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &mut State,
+    active: Option<&str>,
+    hidden: &BTreeSet<String>,
+    source: Option<ViewInput>,
+    (enabled, popup_suspended): (bool, bool),
+    keys: KeyRequests,
+) -> Interaction {
+    let mut out = Interaction { consumed: true, ..Interaction::default() };
+    let rect = response.rect;
+    if !can_route(view, active, hidden) {
+        state.cancel();
+        out.consumed = false;
+        return out;
+    }
+    let Some(layer) = active else { return out };
+    if (!enabled || source.is_none()) && response.context_menu_opened() {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
+    }
+    if let Some(draft) = &state.pair.draft
+        && (!(enabled || popup_suspended) || Some(draft.source) != source || draft.layer != layer)
+        && !state.preparation.committing()
+    {
+        if enabled && draft.layer != layer {
+            out.error = Some("The active layer changed, so the pair route was dropped. Pair routes stay on one layer for now.".into());
+        }
+        state.preparation.cancel();
+        state.pair.drop_draft();
+    }
+    if state.preparation.committing() {
+        if crate::board_canvas::secondary_pressed_here(response) {
+            state.escape();
+        }
+        return out;
+    }
+    let Some(source) = source.filter(|_| enabled) else { return out };
+    let menu_open = response.context_menu_opened();
+    let routing = state.pair.draft.is_some();
+    let joined = state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1);
+    let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| pair_menu(ui, routing, joined))
+        .and_then(|menu| menu.inner);
+    if action == Some(PairAction::Cancel) {
+        state.escape();
+        return out;
+    }
+    if action.is_none() && (menu_open || response.secondary_clicked()) {
+        return out;
+    }
+    if state.pair.pending.is_some() {
+        if keys.backspace || action == Some(PairAction::Back) {
+            state.pair.pending = None;
+            state.preparation.cancel();
+        } else {
+            settle_click(state, view.target.board, &mut out);
+        }
+        return out;
+    }
+    if keys.posture || action == Some(PairAction::Posture) {
+        if routing && !joined {
+            state.pair.switch_converge();
+        } else {
+            state.pair.diagonal_first = !state.pair.diagonal_first;
+        }
+    }
+    if (keys.backspace || action == Some(PairAction::Back))
+        && let Some(draft) = &mut state.pair.draft
+    {
+        state.preparation.cancel();
+        draft.points.pop();
+        // The join goes with the coupled stub that leaves it.
+        if draft.points.len() == 2 {
+            draft.points.pop();
+        }
+        if draft.points.is_empty() {
+            state.pair.drop_draft();
+        }
+        return out;
+    }
+    if keys.finish || action == Some(PairAction::Finish) {
+        if state.pair.draft.is_some() {
+            match commit(state, view.target.board, None) {
+                Ok(command) => out.command = Some(command),
+                Err(error) => out.error = Some(error),
+            }
+        }
+        return out;
+    }
+    // The tool owns this gesture, so a release beyond the click tolerance still places.
+    let place = action.is_none() && (response.clicked() || response.drag_stopped_by(PointerButton::Primary));
+    if !place {
+        return out;
+    }
+    let released = ui.input(|input| {
+        input.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers } => Some((*pos, *modifiers)),
+            _ => None,
+        })
+    });
+    let Some(pointer) = released.map(|(pos, _)| pos).or_else(|| response.interact_pointer_pos()).filter(|point| rect.contains(*point)) else {
+        return out;
+    };
+    let snap_to_grid = !released.map_or_else(|| ui.input(|input| input.modifiers.ctrl), |(_, modifiers)| modifiers.ctrl);
+    let Ok(layer_id) = Uuid::parse_str(layer) else { return out };
+    let Some(draft) = &state.pair.draft else {
+        // Start on a pad of a saved pair, or explain why not.
+        let started = pad_at(pointer, camera, rect, view, layer_id)
+            .ok_or_else(|| "Click a pad of a saved differential pair to start routing it.".to_owned())
+            .and_then(|hit| start_ends(view, layer_id, hit))
+            .and_then(|(pair, start)| state.pair.adopt_defaults(view, &start, layer_id).map(|clearance_nm| (pair, start, clearance_nm)));
+        match started {
+            Ok((pair, start, clearance_nm)) => {
+                let points = vec![start.midpoint()];
+                state.pair.drop_draft();
+                state.pair.draft = Some(Draft { source, layer: layer.to_owned(), pair, start, points, clearance_nm });
+            }
+            Err(error) => out.error = Some(error),
+        }
+        return out;
+    };
+    let (target, error) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+    if let Some(error) = error {
+        out.error = Some(error);
+        return out;
+    }
+    match target {
+        Target::Pads(_) => match commit(state, view.target.board, Some(target)) {
+            Ok(command) => out.command = Some(command),
+            Err(error) => out.error = Some(error),
+        },
+        Target::Free(at) => {
+            // A click on a start pad, such as the second click of a double-click there, adds nothing.
+            let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
+            if !on_start {
+                state.pair.pending = Some((at, response.double_clicked()));
+                settle_click(state, view.target.board, &mut out);
+                if state.pair.pending.is_some() {
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Only fix geometry checked by the worker for this click. Pointer motion must not
+/// substitute another target while validation runs. Refusal leaves the prior prefix intact.
+fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
+    let pair = &mut state.pair;
+    let (Some((at, finish)), Some(draft)) = (pair.pending, &mut pair.draft) else { return };
+    let sizes = (pair.width_nm, pair.gap_nm);
+    let target = Target::Free(at);
+    let Some(request) = params(draft, &target, (pair.diagonal_first, pair.converge), sizes, board, true) else {
+        pair.pending = None;
+        return;
+    };
+    if pair.requested.as_ref() != Some(&request) {
+        return;
+    }
+    if let Some(reason) = state.preparation.refusal() {
+        pair.pending = None;
+        out.error = Some(reason.to_owned());
+        return;
+    }
+    if state.preparation.ready_report().is_none() {
+        return;
+    }
+    pair.pending = None;
+    let points = centerline(draft, &target, pair.diagonal_first, sizes);
+    if points.len() > MAX_CENTERLINE_POINTS {
+        out.error = Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
+        return;
+    }
+    draft.points.truncate(1);
+    draft.points.extend(points);
+    if finish && draft.points.len() > 3 {
+        match commit(state, board, None) {
+            Ok(command) => out.command = Some(command),
+            Err(error) => out.error = Some(error),
+        }
+    }
+}
+
+/// Request the dry run for the pointer's current target on the view's copper worker, and adopt
+/// its validated tracks once they answer the latest request. A pointer outside the canvas keeps
+/// the last target. Nothing is requested while a commit is pending or before a second
+/// centerline point exists; a refusal stays in the worker's status for the status bar.
+pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
+    let rect = response.rect;
+    let Some(draft) = &state.pair.draft else { return };
+    if state.preparation.committing() || Some(draft.layer.as_str()) != active {
+        return;
+    }
+    if let Some((at, _)) = state.pair.pending {
+        state.pair.target = Some(Target::Free(at));
+    } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
+        let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
+        state.pair.target = Some(target_at(pointer, camera, rect, view, draft, snap_to_grid).0);
+    }
+    let pair = &state.pair;
+    let Some(params) = pair
+        .target
+        .as_ref()
+        .and_then(|target| params(draft, target, (pair.diagonal_first, pair.converge), (pair.width_nm, pair.gap_nm), view.target.board, true))
+    else {
+        state.preparation.cancel();
+        state.pair.requested = None;
+        return;
+    };
+    let command = Command::new(draft.source, ROUTE_PAIR, params.clone());
+    if state.preparation.request(command, active.map(str::to_owned), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), false).is_err() {
+        return;
+    }
+    let shown = state.preparation.ready_report().and_then(|report| {
+        let report = &report["route_pair"];
+        let points = |member: &str| serde_json::from_value::<Vec<Point>>(report[member]["points"].clone()).ok();
+        Some(Shown { params: params.clone(), positive: points("positive")?, negative: points("negative")?, width_nm: report["width_nm"].as_i64()? })
+    });
+    let pair = &mut state.pair;
+    pair.requested = Some(params);
+    if shown.is_some() {
+        pair.shown = shown;
+    }
+}
+
+/// Paint the draft: both tracks of the latest validated preview with their clearance halo
+/// (dimmed while a newer request is pending or was refused), the centerline guide, markers on
+/// the start and end pads, and the routing crosshair at the target. Before a route starts, only
+/// the crosshair follows the pointer.
+pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
+    let rect = response.rect;
+    let anchor = menu_anchor(response);
+    let pointer = anchor.or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
+    let pair = &state.pair;
+    if let Some(draft) = &pair.draft {
+        let color = layer_color(view, appearance, &draft.layer);
+        if let Some(shown) = &pair.shown {
+            let current = Some(&shown.params) == pair.requested.as_ref() && state.preparation.refusal().is_none();
+            let dimmed = pcbcraft_chrome::board::deferred_preview_painter(painter);
+            let p = if current { painter } else { &dimmed };
+            let width = width_px(camera, rect, shown.width_nm);
+            let clearance = width_px(camera, rect, draft.clearance_nm);
+            for track in [&shown.positive, &shown.negative] {
+                for segment in track.windows(2) {
+                    pcbcraft_chrome::board::routing_clearance(
+                        p,
+                        [camera.screen(segment[0], rect), camera.screen(segment[1], rect)],
+                        width,
+                        clearance,
+                    );
+                }
+            }
+            for track in [&shown.positive, &shown.negative] {
+                for segment in track.windows(2) {
+                    pcbcraft_chrome::board::track(p, [camera.screen(segment[0], rect), camera.screen(segment[1], rect)], width, color, false, true);
+                }
+            }
+        }
+        let target = pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())), Clone::clone);
+        let guide = centerline(draft, &target, pair.diagonal_first, (pair.width_nm, pair.gap_nm));
+        for segment in guide.windows(2) {
+            pcbcraft_chrome::board::airwire(painter, camera.screen(segment[0], rect), camera.screen(segment[1], rect));
+        }
+        // Where the pair joins, fixed or still following the pointer.
+        if let Some(join) = guide.first().filter(|_| !matches!(target, Target::Pads(_)) || draft.points.len() > 1) {
+            pcbcraft_chrome::board::drawing_target(painter, camera.screen(*join, rect));
+        }
+        let end = match &target {
+            Target::Pads(end) => Some(end),
+            Target::Free(_) => None,
+        };
+        for pad in [&draft.start.positive, &draft.start.negative].into_iter().chain(end.into_iter().flat_map(|end| [&end.positive, &end.negative])) {
+            pcbcraft_chrome::board::drawing_target(painter, camera.screen(pad.center, rect));
+        }
+        if anchor.is_none()
+            && let Some(pointer) = pointer
+        {
+            painter.ctx().set_cursor_icon(egui::CursorIcon::None);
+            pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(target.point(), rect), end.is_some());
+        }
+    } else if anchor.is_none()
+        && let Some(pointer) = pointer
+    {
+        let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
+        painter.ctx().set_cursor_icon(egui::CursorIcon::None);
+        pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(grid_target(pointer, camera, rect, snap_to_grid), rect), false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
+    /// nothing follows the stub; points past it or beside it extend the route.
+    #[test]
+    fn a_point_on_the_join_stub_does_not_extend_the_route() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let points = [p(0, 0), p(0, -1_000_000), p(0, -1_450_000)];
+        for at in [p(0, -1_000_000), p(0, -1_200_000), p(0, -1_450_000)] {
+            assert!(on_stub(&points, at), "{at:?}");
+        }
+        for at in [p(0, -1_500_000), p(0, -900_000), p(10, -1_200_000)] {
+            assert!(!on_stub(&points, at), "{at:?}");
+        }
+        assert!(!on_stub(&[points[0], points[1], points[2], p(500_000, -1_450_000)], p(0, -1_200_000)), "only while nothing follows the stub");
+    }
+
+    /// A zero board clearance does not start the pair with a gap the command refuses, and a gap
+    /// beyond the board coordinate range is refused at the ribbon with the previous one kept.
+    #[test]
+    fn the_gap_starts_above_zero_and_stays_within_the_board_range() {
+        let mut tool = PairTool::default();
+        tool.defaults(250_000, 0);
+        assert_eq!(tool.size(Size::Gap), FALLBACK_GAP_NM);
+        tool.defaults(250_000, 150_000);
+        assert_eq!(tool.size(Size::Gap), 150_000);
+        assert!(tool.select(Size::Gap, MAX_CENTER_NM + 1).is_err());
+        assert_eq!(tool.size(Size::Gap), 150_000);
+    }
+
+    /// A new width or gap rebuilds the stub fixed with the join, at the new pitch.
+    #[test]
+    fn a_size_change_refits_the_join_stub() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let mut points = vec![p(0, 0), p(0, -1_000_000), p(0, -1_450_000)];
+        refit_stub(&mut points, 1_050_000);
+        assert_eq!(points, [p(0, 0), p(0, -1_000_000), p(0, -2_050_000)]);
+        points.push(p(1_000_000, -2_050_000));
+        refit_stub(&mut points, 450_000);
+        assert_eq!(points[2], p(0, -2_050_000), "a stub with vertices after it stays");
+    }
+
+    /// A second `/` goes back even when the first choice was refused and the preview still shows
+    /// the convergence it switched away from.
+    #[test]
+    fn switching_convergence_follows_the_choice_not_the_preview() {
+        let mut tool = PairTool::default();
+        tool.switch_converge();
+        assert_eq!(tool.converge, Some("pads"));
+        tool.switch_converge();
+        assert_eq!(tool.converge, Some("pair"));
+        tool.switch_converge();
+        assert_eq!(tool.converge, Some("pads"));
+    }
+
+    /// A point in whole nanometres.
+    fn p(x_nm: i64, y_nm: i64) -> Point {
+        Point { x_nm, y_nm }
+    }
+
+    /// A leg whose 45° or straight part is under the tolerance loses that part; a whole leg,
+    /// a single straight or 45° segment and a coincident point are unchanged.
+    #[test]
+    fn settled_drops_sliver_parts_of_a_leg() {
+        let from = p(0, 0);
+        assert_eq!(settled(from, p(30_000, -2_540_000), 225_000), p(0, -2_540_000), "a 30 µm sideways step runs straight");
+        assert_eq!(settled(from, p(-2_540_000, 30_000), 225_000), p(-2_540_000, 0));
+        assert_eq!(settled(from, p(1_000_000, -1_030_000), 225_000), p(1_000_000, -1_000_000), "a 30 µm straight step stays on the 45° line");
+        assert_eq!(settled(from, p(500_000, -2_540_000), 225_000), p(500_000, -2_540_000), "a real jog is kept");
+        for to in [p(0, -2_540_000), p(1_000_000, -1_000_000), from] {
+            assert_eq!(settled(from, to, 225_000), to);
+        }
+    }
+
+    /// GUI regression (#85): the start midpoint 37 µm off a 0.127 mm grid with a vertex clicked
+    /// on the board grid above it. The old construction left a 37 µm 45° sliver at that vertex,
+    /// so turning 90° to the right reversed the centerline. Settled, it runs straight up, then
+    /// right, and passes the command's turn check.
+    #[test]
+    fn a_near_miss_vertex_does_not_reverse_the_centerline() {
+        let start = p(37_000, 21_000);
+        let sizes = (200_000, 250_000);
+        let fixed = centerline_to(&[start], p(0, -2_519_000), false, sizes);
+        assert_eq!(fixed, vec![start, p(37_000, -2_519_000)]);
+        let line = centerline_to(&fixed, p(5_080_000, -2_519_000), false, sizes);
+        assert_eq!(line, vec![start, p(37_000, -2_519_000), p(5_080_000, -2_519_000)]);
+        for triple in line.windows(3) {
+            let (a, b) = (
+                (triple[1].x_nm - triple[0].x_nm, triple[1].y_nm - triple[0].y_nm),
+                (triple[2].x_nm - triple[1].x_nm, triple[2].y_nm - triple[1].y_nm),
+            );
+            assert!(a.0 * b.0 + a.1 * b.1 >= 0, "no turn sharper than 90°: {line:?}");
+        }
+    }
+}
