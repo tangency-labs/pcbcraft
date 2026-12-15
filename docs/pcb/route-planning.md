@@ -271,9 +271,7 @@ check reuses those contacts too, instead of walking the board's copper a second
 time. Some stages are still input-sized single steps: validating
 the arcs and land materials when projection ends, grouping the finished islands
 with direct pad contacts, projecting the final obstacle query or candidate
-geometry, and the checks that run on it. The PCB canvas does not yet
-route on arc boards, because picking circular copper is follow-up work in
-[#779](https://github.com/tangency-labs/pcbcraft/issues/779). Routes are still
+geometry, and the checks that run on it. Routes are still
 made of straight legs; numeric-radius route creation is tracked in
 [#261](https://github.com/tangency-labs/pcbcraft/issues/261).
 
@@ -654,9 +652,10 @@ centerline that runs along the row has every start at the same place across the 
 usually refused because the tracks would cross neighbouring pads.
 
 The command refuses, with the board, revision and history unchanged, when a start is on no net,
-two starts share a net, a pad's copper on the layer lies beside the pad's own point, `gap_nm` is
-below the clearance between two neighbours, a bend is too short for the width of the bundle, or a
-track would come within clearance of another track, of other copper or of the board edge. The message names the nets, the segment or the obstacle. The
+two starts share a net, a pad's copper on the layer lies beside the pad's own point, `gap_nm` is below the clearance between two neighbours, a bend is too
+short for the width of the bundle, or a track would come within clearance of another track, of
+other copper or of the board edge. The command also refuses when separate sections of the coupled run
+would bring neighbours closer than the requested gap. The message names the nets, the segment or the obstacle. The
 tracks then pass the same checks as `pcb.add_tracks`, and `dry_run` runs all of them without
 changing anything.
 

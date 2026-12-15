@@ -656,7 +656,7 @@ impl PcbApp {
                 let area = ui.available_rect_before_wrap();
                 self.editor_workspace(ui, area);
                 if main {
-                    self.host_assistant(&ctx, Some(area), false, self.session.project().is_some());
+                    self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
                 }
                 area
             })
