@@ -218,7 +218,8 @@ pub const PAIR_CONVERGE: [&str; 2] = ["pads", "pair"];
 
 /// The track a fan reaches: `onward` is the unit direction from `join` into the coupled track.
 /// With `converge` given (`"pads"` or `"pair"`), the way that takes its 45° leg there, when the
-/// fan has two legs; the later checks then name anything in its way. Without, the way that
+/// fan has two legs; the later checks then name anything in its way. A two-leg fan without that
+/// way is refused, and a straight fan, where the choice has no effect, is kept. Without, the way that
 /// converges next to the pads when `clear` accepts it, then the other, else the first that
 /// [`geometry::fans`] offers. Refuse a fan that would turn back by more than 90°, naming `key`:
 /// the pad parameter, or the via pair the track leaves or reaches.
@@ -234,6 +235,14 @@ fn fan_for(
         && let Some(index) = ways.iter().position(|way| geometry::converges_at_pad(way) == (converge == "pads"))
     {
         return Ok(ways.swap_remove(index));
+    }
+    if let Some(converge) = converge
+        && ways.iter().any(|way| way.len() > 2)
+    {
+        let place = if converge == "pads" { "next to the pads" } else { "next to the coupled run" };
+        return Err(CommandError::InvalidParams(format!(
+            "{key}: the fan cannot converge {place} here, because that way would turn back; choose the other convergence or move the join"
+        )));
     }
     let mut order: Vec<usize> = (0..ways.len()).collect();
     order.sort_by_key(|index| !geometry::converges_at_pad(&ways[*index]));
