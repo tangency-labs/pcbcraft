@@ -529,7 +529,7 @@ impl PcbApp {
     pub(super) fn router_settings_panel(&mut self, ui: &Ui, area: egui::Rect, dock: egui::Rect) -> egui::Rect {
         use crate::board_tracks::DragPolicy;
         use pcbcraft_chrome::{controls, menu, settings, workspace::panels::Position};
-        use pcbcraft_engine::board::route::Mode;
+        use pcbcraft_engine::board::route::{Mode, Posture};
 
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
         let unit = self.preferences.units;
@@ -563,6 +563,17 @@ impl PcbApp {
                 }
                 return;
             }
+            ui.add_enabled_ui(enabled && !state.editing_footprint() && !state.tracks.committing(), |ui| {
+                let label = "Track corners";
+                ui.label(label);
+                menu::named_choice(
+                    ui,
+                    label,
+                    &mut state.tracks.corners,
+                    &[(Posture::Diagonal, "diagonal", "45°"), (Posture::Orthogonal, "orthogonal", "90°")],
+                    "router:corners",
+                );
+            });
             ui.add_enabled_ui(available, |ui| {
                 let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
                 let routing_label = "Routing new tracks";
@@ -1401,6 +1412,7 @@ impl PcbApp {
                         overlays,
                         self.preferences.units,
                         &self.keymap,
+                        Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
                         outline_preview.as_ref(),
                     )
                 })
@@ -1418,6 +1430,7 @@ impl PcbApp {
             self.message = None;
         }
         if (pick.properties.is_some()
+            || pick.library_footprint.is_some()
             || pick.inspection.is_some()
             || pick.clipboard.is_some()
             || pick.error.is_some()
@@ -1435,6 +1448,7 @@ impl PcbApp {
             && (enabled
                 || owner_enabled
                     && (pick.properties.is_some()
+                        || pick.library_footprint.is_some()
                         || pick.clipboard.is_some()
                         || pick.track_edit.is_some()
                         || pick.error.is_some()
@@ -1453,6 +1467,10 @@ impl PcbApp {
             if let Some(target) = pick.properties {
                 self.open_board_properties(target);
                 self.repaint_editors(ui.ctx());
+            }
+            if let Some(footprint) = pick.library_footprint {
+                let placed = crate::library_editors::placed::Placed::Footprint(footprint);
+                self.message = self.request_placed_library_item(ui.ctx(), id, placed).err();
             }
             if let Some((pad, modifiers)) = pick.inspection {
                 self.inspect_pad(pad, modifiers);
