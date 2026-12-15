@@ -737,7 +737,7 @@ pass every board check, which includes the limit of 4,096 arcs on a board:
   on it, and where no radius of at least half the track width fits. A vertex with a layer change has
   its via and is not a corner.
 
-The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `at` which the radius
+The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `vertex` (zero-based index into `points`) and position `at` where the radius
 is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
 radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
@@ -804,7 +804,8 @@ usually refused because the tracks would cross neighbouring pads.
 The command refuses, with the board, revision and history unchanged, when a start is on no net,
 two starts share a net, `gap_nm` is below the clearance between two neighbours, a bend is too
 short for the width of the bundle, or a track would come within clearance of another track, of
-other copper or of the board edge. The message names the nets, the segment or the obstacle. The
+other copper or of the board edge. The command also refuses when separate sections of the coupled run
+would bring neighbours closer than the requested gap. The message names the nets, the segment or the obstacle. The
 tracks then pass the same checks as `pcb.add_tracks`, and `dry_run` runs all of them without
 changing anything.
 

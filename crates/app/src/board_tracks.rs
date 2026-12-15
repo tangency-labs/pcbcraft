@@ -338,7 +338,7 @@ pub(super) struct State {
     pub(super) corner_radius_text: String,
     pub(super) corner_radius_editing: bool,
     /// The corners that the latest answer gave less than the requested radius, with that radius.
-    reduced_corners: (i64, Vec<(Point, i64)>),
+    reduced_corners: (Option<u64>, Vec<(usize, i64)>),
     /// What a key or the wheel just changed while routing a track.
     note: radius_step::Note,
     /// The keys of the larger and the smaller radius, as the routing menu shows them.
@@ -487,14 +487,18 @@ impl State {
     }
 
     /// The corners known to get less than the current radius.
-    fn known_corners(&self) -> &[(Point, i64)] {
-        if self.reduced_corners.0 == self.corner_radius.nm { &self.reduced_corners.1 } else { &[] }
+    fn known_corners(&self, points: &[Point]) -> &[(usize, i64)] {
+        let (generation, corners) = &self.reduced_corners;
+        if !corners.is_empty() && *generation == self.preparation.ready_generation() && self.preparation.ready_route_points_match(points) {
+            corners
+        } else {
+            &[]
+        }
     }
 
-    /// A path with the current corner radius, for drawing it.
     fn rounded(&self, points: &[Point], layers: &[&str], widths: Option<&[i64]>) -> rounded::RoundedPath {
         let width = |index: usize| widths.map_or(self.width_nm, |widths| widths[index]);
-        rounded::RoundedPath::new(points, layers, width, self.corner_radius.nm, self.known_corners())
+        rounded::RoundedPath::new(points, layers, width, self.corner_radius.nm, self.known_corners(points))
     }
 
     /// Change between 45° and 90° corners for the sections that follow. Returns the new choice.
@@ -2819,8 +2823,10 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             {
                 state.planning.mark_preparation_requested();
             }
-            if let Some(reduced) = state.preparation.ready_reduced_corners() {
-                state.reduced_corners = (state.corner_radius.nm, reduced);
+            if let Some(generation) = state.preparation.ready_generation()
+                && state.reduced_corners.0 != Some(generation)
+            {
+                state.reduced_corners = (Some(generation), state.preparation.ready_reduced_corners().unwrap_or_default());
             }
         } else if !state.preparation.committing() {
             state.preparation.cancel();
