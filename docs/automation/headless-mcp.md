@@ -332,6 +332,11 @@ each split track and `added_tracks` / `added_vias` list only the newly routed
 copper. `remove_loops` and `dry_run` also work alongside `replacements` and
 `via_moves` (including empty arrays): displaced neighbor tracks and moved vias
 are excluded from old-loop removal and from `added_tracks` / `added_vias`.
+When `replacements` is present (even empty) or `via_moves` is nonempty,
+compound clearance checks run before cleanup. If rounding any surviving tail
+endpoint moves it off the original segment, the island keeps all its old copper
+so the split cannot reduce clearance to other copper or the board edge. The
+route and displacements still apply. Exact subsegments remain eligible.
 Circular tracks participate in cleanup but can only be removed whole;
 `removed_arcs` lists their UUIDs.
 

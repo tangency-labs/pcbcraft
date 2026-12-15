@@ -132,12 +132,13 @@ pub(super) struct Planner {
 
 impl Planner {
     /// Capture owned candidate state; the first planning unit runs when polled.
+    /// `Some(displaced)` indicates compound clearance validation, even for an empty set.
     pub(super) fn new(
         candidate: Arc<Project>,
         lands: Arc<Vec<Land>>,
         members: Vec<Vec<usize>>,
         added: BTreeSet<Uuid>,
-        displaced: BTreeSet<Uuid>,
+        displaced: Option<BTreeSet<Uuid>>,
         remove_vias: bool,
     ) -> Self {
         Self {
@@ -169,7 +170,8 @@ impl Planner {
 /// an old internal via removed. Only straight tracks can split; remove arcs only whole.
 ///
 /// Keep the island's old copper if its tails would break connectivity, risk an external
-/// contact, exhaust the external pair budget or exceed the track limit. Invalid arc geometry,
+/// contact, escape the original copper after compound clearance validation, exhaust the
+/// external pair budget or exceed the track limit. Invalid arc geometry,
 /// graph contact/expansion limits, ID allocation failures and forbidden split tails instead
 /// fail the edit. Yield cooperatively so dropping the planner cancels the work without
 /// changing the session.
@@ -178,9 +180,11 @@ async fn remove_redundant_loops_async(
     lands: Arc<Vec<Land>>,
     members: Vec<Vec<usize>>,
     added: BTreeSet<Uuid>,
-    displaced: BTreeSet<Uuid>,
+    displaced: Option<BTreeSet<Uuid>>,
     remove_vias: bool,
 ) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
+    let compound = displaced.is_some();
+    let displaced = displaced.unwrap_or_default();
     let mut added_tracks = BTreeSet::new();
     let mut displaced_tracks = BTreeSet::new();
     let mut new_width_nm: Option<i64> = None;
@@ -322,6 +326,7 @@ async fn remove_redundant_loops_async(
             displaced_vias: &displaced_vias,
             pour_items: &pour_items,
             prior_split_tails: &accepted_split_tails,
+            compound,
             new_width_nm,
             remove_vias,
         };
@@ -1148,13 +1153,16 @@ struct IslandContext<'a> {
     pour_items: &'a BTreeSet<Uuid>,
     /// Materialized split tails already accepted on earlier islands in this edit.
     prior_split_tails: &'a [AcceptedSplitTail],
+    /// The edit checked compound clearance on the unsplit candidate.
+    compound: bool,
     new_width_nm: i64,
     remove_vias: bool,
 }
 
 impl IslandContext<'_> {
     /// Build the topological graph for one island and remove eligible redundant old chains
-    /// inside each `added`-containing biconnected block.
+    /// inside each `added`-containing biconnected block. Keep the island if a split
+    /// would invalidate the compound edit's clearance check.
     async fn solve_async(&self) -> Result<IslandOutcome, CommandError> {
         let lands = self.lands;
         let tracks = self.tracks;
@@ -1698,6 +1706,7 @@ impl IslandContext<'_> {
                     island_vias,
                     &outcome.planned_splits,
                     self.prior_split_tails,
+                    self.compound,
                 )
                 .await;
             }
@@ -4248,7 +4257,8 @@ async fn external_touches_any_tail_async(
 
 /// Verify that no materialized split tail creates a new geometric contact with copper outside
 /// the current island (external pads, tracks, vias, or split tails already accepted on earlier
-/// islands). Returns `false` if any new contact is detected or the narrow-phase cap is reached.
+/// islands). Return `false` on a new contact, pair cap, or a compound cut outside the
+/// original centerline: even a fraction of a nanometre can consume the clearance margin.
 #[allow(clippy::too_many_arguments)]
 async fn verify_split_tails_clear_external_copper_async(
     lands: &[Land],
@@ -4259,6 +4269,7 @@ async fn verify_split_tails_clear_external_copper_async(
     island_vias: &[usize],
     planned_splits: &[PlannedSplit],
     prior_split_tails: &[AcceptedSplitTail],
+    compound: bool,
 ) -> bool {
     let mut tail_layers: BTreeSet<Uuid> = BTreeSet::new();
     let mut tail_contours: Vec<PadContour> = Vec::new();
@@ -4277,6 +4288,12 @@ async fn verify_split_tails_clear_external_copper_async(
             steps = steps.saturating_add(1);
             if steps.is_multiple_of(WORK_CHUNK) {
                 yield_unit().await;
+            }
+            // Compound validation ran before cleanup. With unchanged width and layer,
+            // a closed subsegment's capsule is contained in the original, so no gap to
+            // other copper or the board edge can shrink. Test both rounded ends exactly.
+            if compound && ![start, end].into_iter().all(|p| crate::board::geometry::point_on_segment(p, split.original.start, split.original.end)) {
+                return false;
             }
             let contour = PadContour::capsule(start, end, radius);
             let b = contour.bounds();

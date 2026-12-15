@@ -1667,7 +1667,7 @@ fn interior_contact_on_added_segment_preserves_existing_via_and_matches_split_ro
     let mut ib = super::IslandBuilder::new(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
     while !ib.step(usize::MAX) {}
     let (_, members) = ib.finish(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
-    let mut planner = super::loops::Planner::new(cand_arc, lands, members, added, BTreeSet::new(), true);
+    let mut planner = super::loops::Planner::new(cand_arc, lands, members, added, None, true);
     let (cleaned, report_ml) = loop {
         if let Some(done) = planner.step(usize::MAX) {
             break done.unwrap();
@@ -2412,7 +2412,7 @@ fn general_peeling_matches_reference_greedy_removal_order() {
         let mut ib = super::IslandBuilder::new(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
         while !ib.step(usize::MAX) {}
         let (_, members) = ib.finish(&lands, &cand_arc.board.tracks, &cand_arc.board.vias);
-        let mut planner = super::loops::Planner::new(cand_arc, lands, members, added, BTreeSet::new(), true);
+        let mut planner = super::loops::Planner::new(cand_arc, lands, members, added, None, true);
         let (cleaned, report) = loop {
             if let Some(done) = planner.step(usize::MAX) {
                 break done.unwrap();
@@ -4418,6 +4418,73 @@ fn via_inspection_rebuilds_when_loop_removal_changes_candidate_and_reuses_when_u
     }
 }
 
+/// Moving a via leaves 200000.077 nm to the original but only 199999.637 nm to the
+/// rounded tail. Shift the pickup leg 7 nm in X for an exact cut at the same via gap.
+#[test]
+fn compound_loop_cleanup_preserves_moved_via_clearance() {
+    let start = at(0, 0);
+    let end = at(12_000_000, 5_000_000);
+    let before = at(2_200_003, 3_000_000);
+    let moved = at(2_200_003, 1_647_918);
+    let gap = |a, b| segment_distance(a, b, moved, moved) - 475_000.;
+    let clearance = crate::board::drc::DEFAULT_CLEARANCE_NM as f64;
+    assert!(gap(start, end) >= clearance);
+    assert!(gap(start, at(2_582_694, 1_076_123)) < clearance);
+
+    for (dx, split) in [(0, false), (7, true)] {
+        let (mut s, front, _) = blank_two_layer_board();
+        add(&mut s, front, 250_000, &[start, end]);
+        let original = all_tracks(&s)[0];
+        s.apply(
+            ADD_VIA,
+            &json!({
+                "board": board(&s), "at": before, "via_diameter_nm": 700_000, "via_drill_nm": 300_000, "expected_revision": s.revision(),
+            }),
+        )
+        .unwrap();
+        let via = all_vias(&s)[0];
+        let revision = s.revision();
+        let mut params = json!({
+            "board": board(&s), "layer": front, "width_nm": 250_000,
+            "points": [at(2_650_001 + dx, 914_586), at(3_150_001 + dx, -285_414), end],
+            "remove_loops": true, "dry_run": true, "expected_revision": revision,
+        });
+        if !split {
+            // An ordinary route may round this cut. Explicit empty replacements still
+            // request compound validation even though no neighbor ID was displaced.
+            assert_eq!(s.execute(ADD_TRACKS, &params).unwrap()["loop_removal"]["changed"], true);
+            let mut compound = params.clone();
+            compound["replacements"] = json!([]);
+            assert_eq!(s.execute(ADD_TRACKS, &compound).unwrap()["loop_removal"]["changed"], false);
+        }
+        params["via_moves"] = json!([{"via": via, "at": moved}]);
+        for dry_run in [true, false] {
+            params["dry_run"] = json!(dry_run);
+            let result = s.execute(ADD_TRACKS, &params).unwrap();
+            let report = &result["loop_removal"];
+            assert_eq!(report["changed"], split, "{report}");
+            assert_eq!(report["added_tracks"].as_array().unwrap().len(), 2);
+            assert_eq!(report["added_vias"], json!([]));
+            assert_eq!(report["removed_tracks"], if split { json!([original]) } else { json!([]) });
+            assert_eq!(report["split_tracks"].as_array().unwrap().len(), usize::from(split));
+            if dry_run {
+                assert_eq!(s.revision(), revision);
+                assert_eq!(all_tracks(&s), vec![original]);
+                assert_eq!(tests::view(&s).vias()[0].at, before);
+            }
+        }
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(all_vias(&s), vec![via]);
+        let view = tests::view(&s);
+        assert_eq!(view.vias()[0].at, moved);
+        assert_eq!(view.tracks().len(), 3);
+        let survivor = view.tracks().iter().find(|track| track.start == start).unwrap();
+        assert_eq!(survivor.id != original, split);
+        assert_eq!(survivor.end, if split { at(2_582_700, 1_076_125) } else { end });
+        assert!(view.tracks().iter().all(|track| gap(track.start, track.end) >= clearance));
+    }
+}
+
 /// Regression: `point_on_track` rounds split coordinates independently, so a rounded split tail
 /// can step off the original centerline and overlap nearby copper outside the original island.
 /// Loop removal must check materialized tail geometry against external copper (vias, tracks, pads)
@@ -4777,7 +4844,7 @@ fn rounded_split_tail_earlier_island_accepted_tail_cancels_later_island() {
         assert!(members[0].contains(&(lands.len() + t1_idx)), "island 1 must come first in members");
 
         let added: BTreeSet<Uuid> = [r1_a, r1_b, r2_a, r2_b].into_iter().collect();
-        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, BTreeSet::new(), true);
+        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, None, true);
         let (updated, report) = loop {
             if let Some(res) = planner.step(1) {
                 break res.unwrap();
@@ -5126,7 +5193,7 @@ fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
         let lands = super::lands(view);
         let total = lands.len() + view.tracks().len() + view.vias().len() + view.arc_tracks().len();
         let members = vec![(0..total).collect()];
-        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, displaced, true);
+        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, Some(displaced), true);
         let (updated, report) = loop {
             if let Some(res) = planner.step(64) {
                 break res.unwrap();
@@ -5159,7 +5226,7 @@ fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
         let lands = super::lands(view);
         let total = lands.len() + view.tracks().len() + view.vias().len() + view.arc_tracks().len();
         let members = vec![(0..total).collect()];
-        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, displaced, true);
+        let mut planner = loops::Planner::new(candidate, std::sync::Arc::new(lands), members, added, Some(displaced), true);
         let (updated, report) = loop {
             if let Some(res) = planner.step(64) {
                 break res.unwrap();

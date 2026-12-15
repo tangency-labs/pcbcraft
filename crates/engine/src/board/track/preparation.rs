@@ -1081,7 +1081,9 @@ impl CopperEditJob {
             return false;
         };
         let members = self.loop_members.take().unwrap_or_default();
-        self.loop_planner = Some(loops::Planner::new(candidate, lands, members, self.added.clone(), self.displaced.clone(), remove_vias));
+        // `replacements: []` also requests compound clearance, without displacing any IDs.
+        let displaced = self.displacements.as_ref().map(|_| self.displaced.clone());
+        self.loop_planner = Some(loops::Planner::new(candidate, lands, members, self.added.clone(), displaced, remove_vias));
         true
     }
     /// Advance loop removal in bounded units; dropping the job cancels unfinished work cleanly.
