@@ -7,9 +7,10 @@ use crate::native_sources::Registration;
 use pcbcraft_chrome::workspace::Placement;
 use pcbcraft_engine::library::sources::{self, Catalog, Key};
 
-/// When Updates takes a redrawn symbol. Both texts below appear for every placed symbol, so this
+/// What Updates takes into a placed symbol. Both texts below appear for every placed symbol, so this
 /// also covers one that belongs to a generic part, whose redrawn symbol Updates refuses.
-const SYMBOL_UPDATES: &str = "Updates accepts a new drawing when connections and pin names stay the same. A symbol that belongs to a generic part follows that part's revision instead.";
+const SYMBOL_UPDATES: &str =
+    "Updates accepts only a new drawing, name or default value. It refuses any other change, and redrawn symbols of generic parts.";
 
 /// What publishing does to placed parts of `kind`. It follows the notice that the library item
 /// opened, and is the hover text of the Properties actions that open it. Updates can replace a
