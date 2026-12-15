@@ -156,13 +156,55 @@ fn join(pieces: &[&[Point]]) -> Vec<Point> {
 }
 
 /// The track a fan reaches: `onward` is the unit direction from `join` into the coupled track.
-/// Refuse a fan that would turn back by more than 90°, naming the pad parameter.
-fn fan_for(key: &str, pad: Point, join: Point, onward: geometry::Vector) -> Result<Vec<Point>, CommandError> {
-    geometry::fan(pad, join, onward).ok_or_else(|| {
+/// Of the ways [`geometry::fans`] offers, the first that `clear` accepts, else the first: the
+/// later checks then name what is in its way. Refuse a fan that would turn back by more than
+/// 90°, naming the pad parameter.
+fn fan_for(
+    key: &str,
+    pad: Point,
+    join: Point,
+    onward: geometry::Vector,
+    clear: impl Fn(&[Point]) -> Result<bool, CommandError>,
+) -> Result<Vec<Point>, CommandError> {
+    let mut ways = geometry::fans(pad, join, onward);
+    for (index, way) in ways.iter().enumerate() {
+        if ways.len() == 1 || clear(way)? {
+            return Ok(ways.swap_remove(index));
+        }
+    }
+    ways.into_iter().next().ok_or_else(|| {
         CommandError::InvalidParams(format!(
             "{key}: the pad lies behind the pair's end of the centerline, so its fan-in would turn back; start or end the centerline farther from the pads"
         ))
     })
+}
+
+/// The first other copper, or board edge, that a track along `points` would come within
+/// clearance of, described for a refusal; `None` when the way is clear. The edge clearance is
+/// the net class's when one applies to the copper a segment joins, as DRC resolves it.
+fn obstacle(
+    (view, query, outline): (BoardView<'_>, &ClearanceQuery, &crate::board::drc::Outline),
+    rules: crate::board::rules::Values,
+    (layer, membership, radius): (Uuid, usize, f64),
+    points: &[Point],
+) -> Result<Option<String>, CommandError> {
+    for pair in points.windows(2) {
+        let contour = PadContour::capsule(pair[0], pair[1], radius);
+        let probe = query.probe_membership(&contour, &[layer], &[membership], None)?;
+        let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
+        if let Some(decision) = probe.decisions.iter().find(|decision| decision.conflicting_nets || decision.clearance_violation) {
+            let object = &query.objects()[decision.second];
+            return Ok(Some(format!(
+                "would {}, inside the {} nm clearance; route the centerline around it",
+                super::tune::approach(decision.gap_nm, &super::tune::describe(view, object)),
+                decision.clearance_nm
+            )));
+        }
+        if !outline.allows_copper(&contour, edge_clearance) {
+            return Ok(Some(format!("would leave the board or come within the {edge_clearance} nm edge clearance")));
+        }
+    }
+    Ok(None)
 }
 
 /// The `pcb.measure_routes` result for one member net on the candidate board: the net's
@@ -284,15 +326,20 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let positive_side = if cost(&right, &left) < cost(&left, &right) { Side::Right } else { Side::Left };
     let coupled = |side: Side| if side == Side::Left { &left } else { &right };
 
-    // Full tracks: fan-in, coupled run, fan-out.
+    // Full tracks: fan-in, coupled run, fan-out. Where a fan's diagonal next to the pad would come
+    // too close to other copper, such as the partner's pad, it leaves the pad straight and
+    // converges next to the coupled run instead.
+    let radius = width_nm as f64 / 2.;
+    let outline = view.outline_edges();
     let mut tracks = Vec::with_capacity(2);
     for (member, side) in members.iter().zip([positive_side, positive_side.other()]) {
         let run = coupled(side);
         let last = run.len() - 1;
-        let fan_in = fan_for(&format!("start_{}", member.role), member.start.0, run[0], geometry::direction(run[0], run[1]))?;
+        let clear = |points: &[Point]| Ok(obstacle((view, &query, &outline), rules, (layer, member.membership, radius), points)?.is_none());
+        let fan_in = fan_for(&format!("start_{}", member.role), member.start.0, run[0], geometry::direction(run[0], run[1]), clear)?;
         let fan_out = match &member.end {
             Some((at, _)) => {
-                let mut out = fan_for(&format!("end_{}", member.role), *at, run[last], geometry::direction(run[last], run[last - 1]))?;
+                let mut out = fan_for(&format!("end_{}", member.role), *at, run[last], geometry::direction(run[last], run[last - 1]), clear)?;
                 out.reverse();
                 out
             }
@@ -302,7 +349,6 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     }
 
     // The two tracks against each other, at the clearance between the pair's nets.
-    let radius = width_nm as f64 / 2.;
     let capsules = |points: &[Point]| points.windows(2).map(|pair| PadContour::capsule(pair[0], pair[1], radius)).collect::<Vec<_>>();
     let (positive_copper, negative_copper) = (capsules(&tracks[0].0), capsules(&tracks[1].0));
     for a in &positive_copper {
@@ -319,31 +365,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         }
     }
 
-    // Both tracks against all other copper and the board edge, as DRC checks them: the edge
-    // clearance is the net class's when one applies to the copper the segment joins.
-    let outline = view.outline_edges();
+    // Both tracks against all other copper and the board edge, as DRC checks them.
     for (member, (points, _, _)) in members.iter().zip(&tracks) {
-        for pair in points.windows(2) {
-            let contour = PadContour::capsule(pair[0], pair[1], radius);
-            let probe = query.probe_membership(&contour, &[layer], &[member.membership], None)?;
-            let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
-            for decision in probe.decisions {
-                if decision.conflicting_nets || decision.clearance_violation {
-                    let object = &query.objects()[decision.second];
-                    return Err(CommandError::InvalidParams(format!(
-                        "the {} track would {}, inside the {} nm clearance; route the centerline around it",
-                        member.role,
-                        super::tune::approach(decision.gap_nm, &super::tune::describe(view, object)),
-                        decision.clearance_nm
-                    )));
-                }
-            }
-            if !outline.allows_copper(&contour, edge_clearance) {
-                return Err(CommandError::InvalidParams(format!(
-                    "the {} track would leave the board or come within the {edge_clearance} nm edge clearance",
-                    member.role
-                )));
-            }
+        if let Some(obstacle) = obstacle((view, &query, &outline), rules, (layer, member.membership, radius), points)? {
+            return Err(CommandError::InvalidParams(format!("the {} track {obstacle}", member.role)));
         }
     }
     drop(query);
