@@ -1526,7 +1526,11 @@ pub(super) fn interact(
     state.sync_snap_source(source);
     if state.pair.tool {
         let keys = state.take_key_requests();
-        return pair::interact(ui, response, camera, view, state, active, hidden, source, (enabled, popup_suspended), keys);
+        let result = pair::interact(ui, response, camera, view, state, active, hidden, source, (enabled, popup_suspended), keys);
+        if let Some(error) = &result.error {
+            state.pair.notice = Some(error.clone());
+        }
+        return result;
     }
     if state.bundle.tool {
         let keys = state.take_key_requests();
