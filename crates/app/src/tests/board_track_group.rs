@@ -172,6 +172,20 @@ fn a_refused_vertex_keeps_the_route_so_far() {
     assert!(group(&h).fixed_centerline().0.len() > fixed.len(), "a valid click still extends the route");
 }
 
+/// Enter pressed while a clicked vertex still waits for its dry run finishes the route once the
+/// vertex is fixed, instead of being dropped with the wait.
+#[test]
+fn enter_while_a_click_waits_finishes_after_it() {
+    let mut h = armed();
+    pick_left(&mut h);
+    let revision = h.state().session.revision();
+    let pos = at(&h, p(0, -2_540_000));
+    click_canvas_at(&mut h, pos);
+    h.key_press(Key::Enter);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+}
+
 /// An accepted pick clears only the group's own earlier refusal, never another status message.
 #[test]
 fn a_pick_keeps_a_message_that_the_group_did_not_show() {

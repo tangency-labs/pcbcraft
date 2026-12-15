@@ -720,14 +720,14 @@ pub(super) fn interact(
     if action.is_none() && (menu_open || response.secondary_clicked()) {
         return out;
     }
-    // A click waiting for its dry run owns input: Backspace drops it, and a double-click while it
-    // waits finishes the route once it is fixed.
+    // A click waiting for its dry run owns input: Backspace drops it, and a double-click, Enter,
+    // End or the menu's Finish while it waits finishes the route once it is fixed.
     if let Some(pending) = &mut state.bundle.pending {
         if keys.backspace || action == Some(BundleAction::Back) {
             state.bundle.pending = None;
             state.preparation.cancel();
         } else {
-            pending.1 |= response.double_clicked();
+            pending.1 |= response.double_clicked() || keys.finish || action == Some(BundleAction::Finish);
             settle_click(state, view.target.board, &mut out);
             if state.bundle.pending.is_some() {
                 ui.ctx().request_repaint();

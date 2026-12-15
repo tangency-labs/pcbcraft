@@ -343,6 +343,8 @@ fn a_straight_route_with_a_radius_is_added_on_a_board_with_teardrops() {
 
     let straight = rounded(&mut s, &[p(-60., -35.), p(-50., -35.)], 2 * MM);
     assert_eq!(straight["track_ids"].as_array().unwrap().len(), 1, "{straight}");
+    // The radius report is kept: no arcs, no reduced corners.
+    assert_eq!((&straight["arc_ids"], &straight["reduced_corners"]), (&json!([]), &json!([])), "{straight}");
     assert!(view(&s).arc_tracks().is_empty());
 
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
