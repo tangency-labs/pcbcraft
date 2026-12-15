@@ -505,6 +505,9 @@ fn applying_a_promotion_keeps_the_net_and_its_tracks() {
         )
         .unwrap();
     // A track, so the comparisons below would notice Apply or Undo losing routing.
+    session
+        .apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
     let front = session
         .project()
         .unwrap()
