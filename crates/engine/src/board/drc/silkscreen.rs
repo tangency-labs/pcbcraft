@@ -45,6 +45,8 @@ pub(super) struct Ink {
 /// Collect the resolved openings and physical legend paths, grouped by face and object.
 pub(super) struct Capture {
     /// Leaves out artwork drawn on any other mask layer. Pads, slots and vias open both faces.
+    /// Set only for DXF output, which also keeps the exact edge of circular mask artwork;
+    /// design checks keep the sampled chords that the Gerber plots.
     mask_layer: Option<Uuid>,
     layers: Vec<Layer>,
     copper: [Option<Uuid>; 2],
@@ -208,7 +210,8 @@ impl Capture {
             };
             let mut shapes = Vec::new();
             let filled = !graphic.triangles.is_empty();
-            match graphic.curve.and_then(|curve| curve_ink(curve, &graphic.points, filled, graphic.stroke_nm)) {
+            let exact = graphic.curve.filter(|_| self.mask_layer.is_some());
+            match exact.and_then(|curve| curve_ink(curve, &graphic.points, filled, graphic.stroke_nm)) {
                 Some(curve) => shapes.extend(curve),
                 None => artwork(&mut shapes, &graphic.points, graphic.closed, filled, Some(graphic.stroke_nm)),
             }
