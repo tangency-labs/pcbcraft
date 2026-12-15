@@ -32,6 +32,8 @@ const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
 const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
 const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
+/// Carries any drawing, arcs included, and requires a code; older releases refuse the number.
+const CODE_DRAWING_FORMAT: &str = "pcbcraft-clipboard/15";
 
 /// Select the board format for the ratings and hole definitions carried by its circuits.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -328,6 +330,10 @@ fn transform_drawing(drawing: &mut Drawing, anchor: Point, at: Point, turns: u8)
         text.rotation_mdeg = (text.rotation_mdeg + u32::from(turns % 4) * 90_000) % 360_000;
         drawing.validate().map_err(invalid)?;
     }
+    if let Some(code) = &mut drawing.code {
+        code.rotation_deg = (code.rotation_deg + u16::from(turns % 4) * 90) % 360;
+        drawing.validate().map_err(invalid)?;
+    }
     Ok(())
 }
 
@@ -567,15 +573,26 @@ impl BoardFragment {
         let has_drawing_arcs = envelope.drawings.iter().any(|drawing| !drawing.arcs.is_empty());
         let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
         let has_arcs = !envelope.arcs.is_empty();
-        let arc_format = envelope.format == ARC_FORMAT;
+        let code = envelope.drawings.iter().any(|drawing| drawing.code.is_some());
+        let code_format = envelope.format == CODE_DRAWING_FORMAT;
+        // Both carry arcs, text and fills without requiring them.
+        let arc_format = envelope.format == ARC_FORMAT || code_format;
         let curved = has_arcs || has_drawing_arcs;
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if (has_drawing_arcs && !arc_format)
+        if code != code_format
+            || (has_drawing_arcs && !arc_format)
             || (!curved && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format
             || (!curved && !text && filled) != (envelope.format == FILLED_DRAWING_FORMAT) && !arc_format
             || (!matches!(
                 envelope.format.as_str(),
-                ARC_FORMAT | TEXT_DRAWING_FORMAT | FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT
+                ARC_FORMAT
+                    | CODE_DRAWING_FORMAT
+                    | TEXT_DRAWING_FORMAT
+                    | FILLED_DRAWING_FORMAT
+                    | NPTH_FORMAT
+                    | SLOT_FORMAT
+                    | RATED_CIRCUIT_FORMAT
+                    | RATED_SLOT_FORMAT
             ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
@@ -626,7 +643,7 @@ impl BoardFragment {
         if !arc_format && !text && !filled && envelope.format != pinned_format.unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
-        if arc_format != curved {
+        if !code_format && arc_format != curved {
             return Err(invalid("board clipboard format does not match its circular copper arcs or curved drawings"));
         }
         let mut owners = BTreeSet::new();
@@ -756,7 +773,9 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()?, source_page: c.source_page }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if has_arcs || self.drawings.iter().any(|drawing| !drawing.arcs.is_empty()) {
+            format: if self.drawings.iter().any(|drawing| drawing.code.is_some()) {
+                CODE_DRAWING_FORMAT
+            } else if has_arcs || self.drawings.iter().any(|drawing| !drawing.arcs.is_empty()) {
                 ARC_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
                 TEXT_DRAWING_FORMAT
@@ -1180,7 +1199,7 @@ impl Session {
         }
         super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change_with_checked_arcs(next)
+        self.change(next)
     }
     /// Revalidate a complete paste at the captured revision and publish one electrical/history
     /// transaction. No unrelated pending board update can be accepted by duplication.
@@ -1208,7 +1227,7 @@ impl Session {
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
         let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change_with_checked_arcs(next)
+        self.change(next)
     }
 }
 

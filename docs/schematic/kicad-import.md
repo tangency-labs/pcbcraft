@@ -49,12 +49,24 @@ Importing the same source files again gives the same project: the IDs the
 import creates for the project, sheets, board, layers, fields and records
 without a KiCad UUID are derived from the source content, so a second import
 into a fresh destination writes the same folder names, file names and bytes.
-A change to a schematic source file changes all of those derived IDs. A change
-only to the board source file changes the board-derived IDs, including the
-library that pins the imported footprints, and leaves the project, sheet and
-schematic IDs unchanged. The board-derived IDs also cover what the importer
-resolves outside the source text: a change to the bytes of a referenced local
-3D model file (its SHA-256) changes the footprint library pin too. The guarantee covers imports into a
+A change to a schematic source file changes all of those derived IDs.
+
+A change only to the board file, imported with the same schematic, leaves the
+project, sheet and schematic IDs unchanged and keeps every board ID it doesn't
+touch, so the saved files differ only where the board does
+([#1110](https://github.com/tangency-labs/pcbcraft/issues/1110)):
+
+| ID | Changes when |
+| --- | --- |
+| Board (and its folder name), rule set | The project ID changes |
+| Layers, stackup, materials | The copper layers, physical stackup, finished thickness or use of adhesive layers change |
+| Tracks, arcs, vias and zones with a KiCad ID | That KiCad ID changes; older 8-digit IDs count too |
+| Other tracks, arcs, vias and zones; board drawings | That record's own content changes. Identical records are told apart by their order |
+| Nets saved for zones and vias | The pad that identifies the net changes |
+| Footprint library pin | Any imported footprint, or the bytes (SHA-256) of a resolved 3D model, changes. Moving a footprint or track does not change it |
+
+A standalone board import derives its project ID from the whole board text, so
+there every derived ID changes with any edit. The guarantee covers imports into a
 fresh destination: importing into an open session keeps that session's ID
 allocation watermark, so IDs are never reused after Undo. IDs created by later
 edits stay random.
@@ -82,8 +94,8 @@ A standalone board keeps its footprint placements, outline, copper layers, pad
 net assignments, tracks, arcs and supported vias. The project has an empty
 schematic. Board nets remain assigned even when copper is physically disconnected,
 and the native project reopens offline. Standalone copper zones are listed in
-the conversion report. Boards with circular tracks currently open in a view-only
-PCB canvas.
+the conversion report. Circular tracks can be edited after import, within the
+[limits for boards with arcs](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout).
 
 The board importer resolves solder-mask and paste clearances from the pad,
 footprint and board setup, in that order. For board formats older than
@@ -172,8 +184,7 @@ an unsupported via span or an arc that cannot be represented within native
 precision stops the import with the routing record's address.
 
 Open the imported board in PCB Layout to inspect its tracks and vias, toggle
-layers, and use Fit. If the board contains circular tracks, the canvas supports
-navigation and display while picking and editing remain disabled.
+layers, and use Fit. Circular tracks can be picked and edited too.
 
 Board-level Edge.Cuts lines, rectangles, polygons, arcs, and circles become
 closed drawings on Board Outline. The importer joins paths at their written

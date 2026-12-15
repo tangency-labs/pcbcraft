@@ -17,7 +17,7 @@ use pcbcraft_engine::{
     board::{
         drc,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
-        reference_check,
+        model_states, reference_check,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -46,6 +46,8 @@ use crate::{
 mod connection_file;
 #[cfg(test)]
 mod logic_only_tests;
+#[cfg(test)]
+mod model_states_tests;
 #[cfg(test)]
 mod reference_tests;
 #[cfg(test)]
@@ -405,6 +407,7 @@ impl Waits {
 enum CheckKind {
     Design,
     Reference,
+    Models,
 }
 
 impl CheckKind {
@@ -416,6 +419,7 @@ impl CheckKind {
         match body["params"]["command"].as_str()? {
             pcbcraft_engine::CHECK_DESIGN => Some(Self::Design),
             reference_check::CHECK => Some(Self::Reference),
+            model_states::INSPECT_MODEL_STATES => Some(Self::Models),
             _ => None,
         }
     }
@@ -425,6 +429,7 @@ impl CheckKind {
         match self {
             Self::Design => pcbcraft_engine::CHECK_DESIGN,
             Self::Reference => reference_check::CHECK,
+            Self::Models => model_states::INSPECT_MODEL_STATES,
         }
     }
 
@@ -433,6 +438,7 @@ impl CheckKind {
         match self {
             Self::Design => "Design check",
             Self::Reference => "Reference copper check",
+            Self::Models => "Model state check",
         }
     }
 
@@ -444,6 +450,7 @@ impl CheckKind {
                 session.design_check_job(params).map(|job| RemoteCheckJob::Design(Box::new(job)))
             }
             Self::Reference => session.reference_check_job(params).map(|job| RemoteCheckJob::Reference(Box::new(job))),
+            Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
         }
     }
 }
@@ -652,11 +659,13 @@ impl PendingCheck {
 enum RemoteCheckJob {
     Design(Box<drc::CheckJob>),
     Reference(Box<reference_check::Job>),
+    Models(Box<model_states::Job>),
 }
 
 enum RemoteCheckReport {
     Design(Box<drc::Report>),
     Reference(reference_check::Report),
+    Models(model_states::Report),
 }
 
 impl RemoteCheckReport {
@@ -665,6 +674,7 @@ impl RemoteCheckReport {
         match self {
             Self::Design(report) => json!({"revision":source.revision(),"design_check":report.as_ref()}),
             Self::Reference(report) => report.reply(source),
+            Self::Models(report) => report.reply(source),
         }
     }
 }
@@ -678,6 +688,7 @@ impl Work for RemoteCheckJob {
         match self {
             Self::Design(job) => Work::source(job.as_ref()),
             Self::Reference(job) => Work::source(job.as_ref()),
+            Self::Models(job) => Work::source(job.as_ref()),
         }
     }
 
@@ -686,6 +697,7 @@ impl Work for RemoteCheckJob {
         match self {
             Self::Design(job) => Work::progress(job.as_ref()),
             Self::Reference(job) => Work::progress(job.as_ref()),
+            Self::Models(job) => Work::progress(job.as_ref()),
         }
     }
 
@@ -694,6 +706,7 @@ impl Work for RemoteCheckJob {
         match self {
             Self::Design(job) => Work::step(job.as_mut(), budget),
             Self::Reference(job) => Work::step(job.as_mut(), budget),
+            Self::Models(job) => Work::step(job.as_mut(), budget),
         }
     }
 
@@ -702,6 +715,7 @@ impl Work for RemoteCheckJob {
         match self {
             Self::Design(job) => Work::take_output(job.as_mut()).map(|report| report.map(|report| RemoteCheckReport::Design(Box::new(report)))),
             Self::Reference(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Reference)),
+            Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
         }
     }
 
@@ -710,6 +724,7 @@ impl Work for RemoteCheckJob {
         match self {
             Self::Design(job) => Work::cancellation(job.as_ref()),
             Self::Reference(job) => Work::cancellation(job.as_ref()),
+            Self::Models(job) => Work::cancellation(job.as_ref()),
         }
     }
 }
@@ -3335,6 +3350,19 @@ mod copper_tests {
         authority.cancel();
         assert!(!authority.cancelled());
         assert!(!authority.grant_commit(Instant::now() + Duration::from_secs(10)));
+    }
+
+    /// Live `pcb.route_pair` and `pcb.route_bundle` previews and applies are copper jobs, so the
+    /// tracks are planned and validated on the copper worker and the editor thread only publishes
+    /// them.
+    #[test]
+    fn route_pair_and_bundle_previews_and_applies_run_on_the_copper_worker() {
+        for command in [pcbcraft_engine::ROUTE_PAIR, pcbcraft_engine::ROUTE_BUNDLE] {
+            for dry_run in [true, false] {
+                let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
+                assert!(is_copper_job(&body), "{command}, dry_run {dry_run}");
+            }
+        }
     }
 
     /// Numeric-radius authoring uses deferred live copper publication and retains its report

@@ -110,6 +110,9 @@ pub struct Report {
     pub total_markers: usize,
     pub findings: Vec<Finding>,
     pub total_findings: usize,
+    /// How many of `total_findings` are errors, counted past the detailed list. Not serialized.
+    #[serde(skip)]
+    pub total_errors: usize,
     pub truncated: bool,
     pub wire_markers: Vec<WireMarker>,
     pub wire_findings: Vec<WireFinding>,
@@ -118,12 +121,14 @@ pub struct Report {
 impl Report {
     /// Count every finding while retaining a bounded detailed prefix for UI/MCP consumers.
     fn finding(&mut self, rule: &'static str, target: &Target, appearances: Vec<Appearance>) {
+        let severity = if rule == "unconnected_pin" { "warning" } else { "error" };
         self.total_findings += 1;
+        self.total_errors += usize::from(severity == "error");
         if self.findings.len() < MAX_FINDINGS {
             self.findings.push(Finding {
                 key: format!("{rule}/{}/{}", target.part, target.terminal),
                 rule,
-                severity: if rule == "unconnected_pin" { "warning" } else { "error" },
+                severity,
                 target: target.clone(),
                 appearances,
             });
@@ -179,6 +184,12 @@ impl Project {
         Some(Target { part: symbol.component_id(), terminal: terminal.number().into() })
     }
 
+    /// The nets of `graph`, this project's whole graph, that a wire attaches to on any sheet.
+    pub(crate) fn wired_nets(&self, graph: &crate::schematic::Connectivity) -> BTreeSet<usize> {
+        let wires = self.sheets.iter().flat_map(|sheet| sheet.wires.iter());
+        wires.flat_map(|wire| wire.terminals()).filter_map(|terminal| graph.net_index_for(terminal)).collect()
+    }
+
     /// Check current connectivity without modifying graph caches' semantic contents or authored
     /// state. A wire stub or named contact counts as a connection; repeated bare appearances
     /// alone do not. Missing/type-changed records produce findings instead of suppressing others.
@@ -186,13 +197,7 @@ impl Project {
         let mut locations = BTreeMap::new();
         let graph = self.borrowed_electrical_connectivity();
         // A shared symbol contact is a net even when it has no external connection.
-        let wired_nets: BTreeSet<_> = self
-            .sheets
-            .iter()
-            .flat_map(|sheet| sheet.wires.iter())
-            .flat_map(|wire| wire.terminals())
-            .filter_map(|terminal| graph.net_index_for(terminal))
-            .collect();
+        let wired_nets = self.wired_nets(graph);
         for sheet in self.sheets.iter() {
             let target = SheetTarget { project: self.id(), sheet: sheet.sheet_id };
             let Some(view) = self.for_sheet(target) else { continue };
@@ -221,6 +226,7 @@ impl Project {
             total_markers: 0,
             findings: Vec::new(),
             total_findings: 0,
+            total_errors: 0,
             truncated: false,
             wire_markers: Vec::new(),
             wire_findings: Vec::new(),

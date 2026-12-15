@@ -3,12 +3,12 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, net_label as chrome, shell};
 use pcbcraft_engine::{
     Project, SheetTarget,
     net_labels::{self as engine, Label, Style},
-    schematic::Point,
+    schematic::{Point, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -206,7 +206,7 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, a
 /// outlines follow the owning view's input/filter state and do not change electrical selection.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
-    ui: &Ui,
+    painter: &Painter,
     rect: Rect,
     camera: &Camera,
     project: &Project,
@@ -216,13 +216,24 @@ pub(super) fn paint(
     net: Option<&std::collections::BTreeSet<pcbcraft_engine::schematic::WireEndpoint>>,
     editing: Option<&crate::inline_text::Target>,
 ) {
-    let painter = ui.painter_at(rect);
     let attached = attached(project);
     let moving = match tool {
         Some(Tool::NetLabel { label, .. }) => Some(label),
         _ => None,
     };
+    let step = camera.unit_step();
+    let references = crate::page_references::Shown::of(project, step);
+    let refer = |label: &Label, at: Pos2, rotation: u16| {
+        if let Some(references) = references.as_ref().filter(|_| label.style.global()) {
+            let end = chrome::tag_end(painter, at, &project.resolved_net_name(&label.name), rotation, step);
+            // Text stays upright, so it runs back towards the tag on the far sides.
+            let align = if matches!(rotation, 180 | 270) { TextAlign::End } else { TextAlign::Start };
+            let end = end + (end - at).normalized() * (step / 2.);
+            references.paint(painter, WireEndpoint::NetLabel(label.id), end, align, rotation % 180 == 90, Tokens::drawing().text);
+        }
+    };
     for label in project.net_labels().iter().filter(|label| moving.is_none_or(|m| m.id != label.id)) {
+        refer(label, camera.screen(label.at, rect), label.rotation);
         let mut appearance = visual_text(label, camera.unit_step());
         if matches!(editing,Some(crate::inline_text::Target::NetName(id)) if *id==label.id) {
             let hidden = label.text.clone().unwrap_or_default();
@@ -230,7 +241,7 @@ pub(super) fn paint(
             appearance = visual_text(&hidden_label, camera.unit_step());
         }
         chrome::paint_with_text(
-            &painter,
+            painter,
             camera.screen(label.at, rect),
             &project.resolved_net_name(&label.name),
             visual(label),
@@ -250,8 +261,9 @@ pub(super) fn paint(
     if let Some(label) = moving
         && let Some(Placement { at, rotation }) = placement
     {
+        refer(label, camera.screen(at, rect), rotation);
         chrome::paint_with_text(
-            &painter,
+            painter,
             camera.screen(at, rect),
             &project.resolved_net_name(&label.name),
             visual(label),

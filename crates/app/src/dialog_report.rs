@@ -196,6 +196,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::SplitSheet(edit) => ("split_sheet", Some("Move to New Sheet"), owned(edit.dismiss_target())),
         Dialog::MergeSheet(edit) => ("merge_sheet", Some("Merge into Parent Sheet"), owned(edit.dismiss_target())),
         Dialog::WireCleanup(edit) => ("wire_cleanup", Some("Clean Up Wires"), owned(edit.dismiss_target())),
+        Dialog::LabelPins(edit) => ("label_pins", Some("Label Pins"), owned(edit.dismiss_target())),
         Dialog::NetLabel(_) => ("net_label", None, fixed("net_label_properties:cancel")),
         Dialog::Text(_) => ("text", None, fixed("sheet_text_properties:cancel")),
         Dialog::Footprint(_) => ("footprint_assignment", Some("Assign Footprint"), fixed("footprint_assignment:close")),
@@ -208,7 +209,12 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::CopperPour(_) => ("copper_pour", Some("Pouring copper"), fixed(dialog_target!("copper_pour", "cancel"))),
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), fixed("via_net_picker:cancel")),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
+        Dialog::ViewPreset(edit) => ("view_preset", None, owned(edit.dismiss_target())),
+        Dialog::Code(_) => ("board_code", Some("New QR Code"), fixed(dialog_target!("board_code", "cancel"))),
         Dialog::OutlineCorners(edit) => ("outline_corners", Some("Chamfer Outline Corners"), owned(edit.dismiss_target())),
+        Dialog::ArrangeCircle(edit) => ("arrange_circle", Some("Arrange on Circle"), owned(edit.dismiss_target())),
+        Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
+        Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
@@ -221,6 +227,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
             Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }),
             fixed(dialog_target!("library_close", "cancel")),
         ),
+        Dialog::LibraryReplace(_) => ("library_replace", Some("Unpublished changes"), fixed(dialog_target!("library_replace", "cancel"))),
         Dialog::LibraryProperties(_, view) => {
             ("library_properties", Some("Library Properties"), owned(format!("definition_properties:{}:close", view.0)))
         }
@@ -355,6 +362,7 @@ mod tests {
             | Dialog::SaveEncoding
             | Dialog::Name { .. }
             | Dialog::LibraryClose(_)
+            | Dialog::LibraryReplace(_)
             | Dialog::LibraryProperties(..)
             | Dialog::SaveChanges(_)
             | Dialog::NewLibrary(_)
@@ -389,13 +397,19 @@ mod tests {
             | Dialog::SplitSheet(_)
             | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
+            | Dialog::LabelPins(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)
             | Dialog::Zone(_)
             | Dialog::CopperPour(_)
             | Dialog::ViaNet(_)
             | Dialog::RoutingSize(_)
+            | Dialog::ViewPreset(_)
             | Dialog::OutlineCorners(_)
+            | Dialog::SelectMatching(_)
+            | Dialog::Code(_)
+            | Dialog::ArtworkImport(_)
+            | Dialog::ArrangeCircle(_)
             | Dialog::OutputSetup(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)
@@ -429,6 +443,7 @@ mod tests {
             Dialog::SaveChanges(crate::unsaved::Then::Close),
             Dialog::NewLibrary(Default::default()),
             Dialog::Report(Box::default()),
+            Dialog::LibraryReplace(crate::library_editors::placed::Replacement::for_test()),
         ];
         dialogs.push(Dialog::Updates);
         #[cfg(not(target_arch = "wasm32"))]
@@ -452,8 +467,18 @@ mod tests {
                 kinds.push(kind);
             }
         }
-        let shared =
-            ["about", "save_as", "library_close", "rename_project", "name", "library_properties", "save_changes", "new_library", "report_issue"];
+        let shared = [
+            "about",
+            "save_as",
+            "library_close",
+            "rename_project",
+            "name",
+            "library_properties",
+            "save_changes",
+            "new_library",
+            "report_issue",
+            "library_replace",
+        ];
         assert_eq!(kinds[..shared.len()], shared);
         assert!(describe(&Dialog::None).is_none());
         assert_eq!(checked(&Dialog::None), Checked::NotOpen);

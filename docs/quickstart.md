@@ -294,6 +294,13 @@ changes leave snapping and each view's spacing unchanged. Schematic and PCB view
 remember their snap spacing separately, so changing one editor's grid does not
 replace the other's startup choice.
 
+Use **+** beside the project title to open
+another view. Select a tab to focus its pane or use **View layout** to arrange
+the panes in columns, rows or a grid. Double-click a split header to maximize
+that pane. **Restore split panes** returns to the previous layout.
+To close a pane, click **×** on its tab or middle-click the tab. The last
+view in the main window stays open.
+
 To compare views, choose **View → Split**, pan one pane, and select a symbol:
 the other pane highlights it while keeping its own selection. **View → Preferences**
 can also pan other views to reveal a selection. On desktop, **View → New window**
@@ -488,14 +495,13 @@ that view and leaves the other views in place. Select a symbol or a footprint ma
 check the counterpart's amber highlight. Each view keeps its own edit selection,
 zoom and position, with optional panning under **View → Preferences**.
 
-Both workspaces use the same **Browser**, with **Sheets** and **Boards** under the
-project. Ordinary clicks stay in the current workspace: document rows from the
-other workspace expand or collapse for inspection. To switch from a Browser row,
-right-click and choose **Open in Schematic** or **Open in PCB layout**. Object
-rows select and center within their workspace. On symbol, net and footprint rows, a
-double click or the **Zoom to Selection** context action also frames the object (a net
-row frames one of its wires, if the net has a wire on the sheet). Their **Show in…** context action explicitly opens another
-workspace. The workspace picker remains available.
+The **Browser** follows the focused pane. In Schematic, expand **Sheets** to find
+symbols and nets. In PCB Layout, expand **Boards** to find footprints, highlight
+nets or activate a board layer. Use the workspace picker to switch editors.
+Double-click a symbol, schematic net or footprint to frame it, or choose
+**Zoom to Selection** from its context menu. A schematic net frames one of its
+wires when available.
+
 In the board workspace, Properties shows its stored reference, value, definition
 and unit-aware coordinate readouts.
 
@@ -658,22 +664,19 @@ Saving retains drawing and layer identities without moving footprints or creatin
 a copper stackup. Open paths are editing geometry, and this slice does not check
 closure across drawings, edge clearance or manufacturing validity.
 
-The interactive route tool supports straight segments only. `pcb.set_arc_tracks`
+The Track tool routes straight segments. `pcb.set_arc_tracks`
 replaces the board's complete list of exact circular records in the open project.
-Save the project separately to write those changes to disk. Boards containing
-arcs support viewing and navigation in PCB Layout when they have no saved
-teardrop intents; a board containing both displays an unsupported-geometry
-notice. The shared clearance query, DRC and zone refill handle arcs on their
+Save the project separately to write those changes to disk. A board cannot hold
+arcs and saved teardrop intents together. The shared clearance query, DRC and zone refill handle arcs on their
 copper layers, and fabrication writes
 [native Gerber arcs](pcb/circular-copper-records.md#gerber-export).
 Board clipboard commands and `pcb.transform_arc_tracks` support arcs; a
 clipboard selection may include footprints, but a fragment cannot combine arcs
 with pinned non-plated holes, plated slots or device supply ranges.
-`pcb.move_items` supports arcs only when no footprint is selected. Canvas
-editing remains unavailable on arc boards.
+Other board edits work beside arcs, but a footprint cannot move while an arc ends
+on one of its pads.
 See [circular copper records](pcb/circular-copper-records.md) for these
-commands and their limits. Undo or remove the records to resume ordinary PCB
-editing.
+commands and the few edits that are still refused.
 
 To route a track, activate a copper layer and press **X**. The crosshair follows
 the pointer, and the target marker shows nearby grid points and copper contacts.
@@ -865,8 +868,8 @@ part rather than separately updating its drawing dependencies. See
 for the result contract. For one placed instance, pass the reported `board`
 and `part_instance` to `library.preview_footprint_revision`. The
 [pad preview](libraries/native-library-sources.md#preview-footprint-pad-changes) shows what
-would change and which straight track ends or through vias would lose contact;
-standalone circular track ends are not checked. Nothing changes until you
+would change and which straight or circular track ends or through vias would lose
+contact. Nothing changes until you
 [apply the reviewed revision](libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
 with `pcb.apply_footprint_revision`. Pass the successful unfiltered preview's
 board, instance, revision and acceptance digest plus a complete terminal map.

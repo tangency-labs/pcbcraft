@@ -741,17 +741,25 @@ fn four_thousand_ninety_six_disjoint_courtyards_use_indexed_pairs_without_key_ta
         }
         Courtyard::capture(&fp).unwrap()
     };
-    let mut courtyards: Vec<_> = (0..4_096).map(|i| make(i, (i % 64) as i64 * 10 * MM, (i / 64) as i64 * 10 * MM, i % 2 == 1)).collect();
+    let grid = |i: usize| ((i % 64) as i64 * 10 * MM, (i / 64) as i64 * 10 * MM);
+    let mut courtyards: Vec<_> = (0..4_096)
+        .map(|i| {
+            let (x, y) = grid(i);
+            make(i, x, y, i % 2 == 1)
+        })
+        .collect();
     let initial = Courtyards::full(courtyards.clone());
     assert!(initial.pairs.iter().all(Vec::is_empty), "4,096 disjoint courtyards report no overlaps");
 
     // Move later front courtyard 4000 onto unchanged earlier front courtyard 10 (endpoint order stays 10 before 4000),
     // move both back courtyards 21 and 31 onto each other (both changed, reported once with 21 before 31),
     // and move front courtyard 100 onto opposite-face back courtyard 101 (no overlap).
-    courtyards[4_000] = make(4_000, (10 % 64) as i64 * 10 * MM + 200_000, (10 / 64) as i64 * 10 * MM, false);
+    let (x10, y10) = grid(10);
+    let (x101, y101) = grid(101);
+    courtyards[4_000] = make(4_000, x10 + 200_000, y10, false);
     courtyards[21] = make(21, 500 * MM, 500 * MM, true);
     courtyards[31] = make(31, 500 * MM + 200_000, 500 * MM, true);
-    courtyards[100] = make(100, (101 % 64) as i64 * 10 * MM, (101 / 64) as i64 * 10 * MM, false);
+    courtyards[100] = make(100, x101, y101, false);
 
     let (updated, reused) = initial.update(courtyards.clone());
     assert_eq!(reused, 4_096 - 4);

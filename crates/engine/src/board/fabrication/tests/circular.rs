@@ -19,7 +19,8 @@ fn set_arcs(s: &mut Session, arcs: &[ArcTrack]) {
 
 /// The Ucamco Gerber 2026.05 §4.7.2 reader recovers both sweeps, signed centers, radii and
 /// widths at 4.6 precision, with existing linear strokes and other fabrication members intact.
-/// The catalog and archive paths agree and retain board-address and unsupported-geometry checks.
+/// The catalog and archive paths agree and retain board-address checks. The netlist export
+/// reads no copper and runs on the same board.
 /// Manufacturing review reconstructs the arc strokes from the same archive.
 #[test]
 fn circular_tracks_read_back_on_their_copper_layers() {
@@ -140,10 +141,8 @@ fn circular_tracks_read_back_on_their_copper_layers() {
     assert_eq!(error.code(), crate::error_codes::ErrorCode::NotFound);
     assert_eq!(s.apply(EXPORT_FABRICATION, &foreign).unwrap_err().to_string(), error.to_string());
     let board_netlist = crate::netlist::EXPORT_BOARD_NETLIST;
-    let error = s.execute(board_netlist, &addressed).unwrap_err();
-    assert!(matches!(&error, CommandError::Unavailable(_)), "{error:?}");
-    assert!(error.to_string().contains(crate::board::arc::UNSUPPORTED));
-    assert_eq!(s.apply(board_netlist, &addressed).unwrap_err().to_string(), error.to_string());
+    s.execute(board_netlist, &addressed).unwrap();
+    assert_eq!(s.apply(board_netlist, &addressed).unwrap(), revision);
     assert_eq!(s.revision(), revision);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), documents);
 }
@@ -445,9 +444,8 @@ fn circular_export_groups_arcs_once_across_sixty_four_copper_layers() {
     assert_eq!(read.arcs.iter().map(|arc| arc.center.x_nm).collect::<Vec<_>>(), expected_xs);
 }
 
-/// Setup edits are refused while a board has circular tracks, and SET_ARCS and project open
-/// check each arc's copper layer, so no command leaves a circular track off the setup's copper
-/// stack. If such a snapshot reaches export anyway, every copper export entry point refuses,
+/// Setup edits, SET_ARCS and project open check each arc's copper layer, so no command leaves a
+/// circular track off the setup's copper stack. If such a snapshot reaches export anyway, every copper export entry point refuses,
 /// naming the track, instead of writing copper without it, and leaves the session unchanged.
 #[test]
 fn circular_export_refuses_tracks_whose_copper_layer_left_the_setup() {
@@ -477,12 +475,12 @@ fn circular_export_refuses_tracks_whose_copper_layer_left_the_setup() {
     let outputs = view(&s).fabrication_outputs().unwrap();
     assert_eq!(try_read_gerber(&outputs[1].contents, "Copper,L2,Inr", "Positive").unwrap().arcs.len(), 1);
 
-    // The setup command cannot remove the arc's layer on an arc board.
+    // The setup command cannot remove the arc's layer.
     let authored = s.snapshot().unwrap();
     let reduced = view(&s).setup().unwrap().with_copper_count(2).unwrap();
     let refused = s.apply(crate::SET_BOARD_SETUP, &json!({"setup":reduced,"expected_revision":s.revision()})).unwrap_err();
-    assert!(matches!(&refused, CommandError::Unavailable(_)), "{refused:?}");
-    assert!(refused.to_string().contains(crate::board::arc::UNSUPPORTED), "{refused}");
+    assert!(matches!(&refused, CommandError::InvalidParams(_)), "{refused:?}");
+    assert!(refused.to_string().contains("arcs need a copper layer"), "{refused}");
     assert!(std::sync::Arc::ptr_eq(&s.snapshot().unwrap(), &authored));
 
     // Install that otherwise unreachable snapshot directly to pin the writer's own guard.
