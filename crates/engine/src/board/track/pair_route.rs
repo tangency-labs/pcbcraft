@@ -585,9 +585,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 Ok(obstacle((view, &query, &outline), rules, (section.layer, member.membership, width_nm as f64 / 2.), points)?.is_none())
             };
             let fan_in = match section.from_via {
-                Some(via) => {
-                    fan_for(&via_key(via), (via_pairs[via].centers[member_index], None), coupled[0], geometry::direction(coupled[0], coupled[1]), clear)?
-                }
+                Some(via) => fan_for(
+                    &via_key(via),
+                    (via_pairs[via].centers[member_index], None),
+                    coupled[0],
+                    geometry::direction(coupled[0], coupled[1]),
+                    clear,
+                )?,
                 None => fan_for(
                     &format!("start_{}", member.role),
                     (member.start.0, params["start_converge"].as_str()),
@@ -609,8 +613,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                     out
                 }
                 (None, Some((at, _))) => {
-                    let mut out =
-                        fan_for(&format!("end_{}", member.role), (*at, params["end_converge"].as_str()), coupled[tail], geometry::direction(coupled[tail], coupled[tail - 1]), clear)?;
+                    let mut out = fan_for(
+                        &format!("end_{}", member.role),
+                        (*at, params["end_converge"].as_str()),
+                        coupled[tail],
+                        geometry::direction(coupled[tail], coupled[tail - 1]),
+                        clear,
+                    )?;
                     out.reverse();
                     plan.fan_out_nm = geometry::path_length(&out);
                     out
