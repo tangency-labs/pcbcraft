@@ -19,7 +19,7 @@ use pcbcraft_engine::{
     },
 };
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 /// Length text that keeps its stored integer while the displayed text is unchanged, so a unit
@@ -114,9 +114,15 @@ pub(super) struct Edit {
     index: Option<Arc<choices::Index>>,
     pages: Option<choices::Pages>,
     query_key: Option<String>,
+    /// The draft members the last submitted filter left out of the pages.
+    query_excluded: BTreeSet<Uuid>,
     choice_generation: u64,
     choices: jobs::Queue<choices::Job>,
     choice_failed: bool,
+    /// A capture or filter was refused for worker capacity and runs again on a later frame.
+    retry_choices: bool,
+    /// Why the choices could not be prepared, kept apart from an Apply refusal in `error`.
+    choice_error: Option<String>,
     search: String,
     selected: Option<Uuid>,
     draft: Draft,
@@ -158,9 +164,12 @@ impl Edit {
             index: None,
             pages: None,
             query_key: None,
+            query_excluded: BTreeSet::new(),
             choice_generation: 0,
             choices,
             choice_failed: false,
+            retry_choices: false,
+            choice_error: None,
             search: String::new(),
             selected,
             draft,
@@ -190,8 +199,30 @@ impl Edit {
         self.draft != Draft::new(self.current(), self.unit)
     }
 
-    /// Poll one choice slice and start a new filter only when the query text changes, as the
-    /// differential pair editor does. A stale form cancels its pending capture.
+    /// The nets and pairs already in the draft, which the choosers leave out.
+    fn excluded(&self) -> BTreeSet<Uuid> {
+        self.draft
+            .members
+            .iter()
+            .filter_map(|member| match *member {
+                Member::Net { net } => Some(net),
+                Member::Pair { pair } => Some(pair),
+                Member::Path { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Whether the last submitted filter matches the search text and the draft's members.
+    fn pages_current(&self) -> bool {
+        self.query_key.as_ref() == Some(&self.search) && self.query_excluded == self.excluded()
+    }
+
+    /// Poll one choice slice and start a new filter when the query text or the draft's members
+    /// change. The filter leaves the draft's members out before it limits the pages; a changed
+    /// search clears the pages, a changed member list keeps them until the new ones arrive. A
+    /// capture or filter refused for worker capacity runs again on a later frame; any other
+    /// failure stops the choosers until the query or the members change. A result clears the
+    /// chooser error, never the Apply error. A stale form cancels its pending job.
     fn poll_choices(&mut self, current: bool) {
         if !current {
             if self.choices.busy() {
@@ -200,26 +231,47 @@ impl Edit {
             }
             return;
         }
+        if self.retry_choices && !self.choices.busy() {
+            self.retry_choices = false;
+            if self.index.is_none() {
+                self.choice_generation += 1;
+                self.choices.submit(jobs::Request { id: self.choice_generation, job: choices::Job::capture(self.project.clone()) });
+            } else {
+                self.query_key = None;
+            }
+        }
+        let excluded = self.excluded();
         if let Some(index) = &self.index
-            && self.query_key.as_ref() != Some(&self.search)
+            && (self.query_key.as_ref() != Some(&self.search) || self.query_excluded != excluded)
         {
-            self.pages = None;
+            if self.query_key.as_ref() != Some(&self.search) {
+                self.pages = None;
+            }
             self.query_key = Some(self.search.clone());
             self.choice_generation += 1;
-            self.choices
-                .submit(jobs::Request { id: self.choice_generation, job: choices::Job::filter(index.clone(), &self.search, None, [None, None]) });
+            let job = choices::Job::filter(index.clone(), &self.search, None, [None, None]).excluding(excluded.clone());
+            self.choices.submit(jobs::Request { id: self.choice_generation, job });
+            self.query_excluded = excluded;
             self.choice_failed = false;
         }
         if let Some(done) = self.choices.poll()
             && done.id == self.choice_generation
         {
+            let retryable = done.retryable();
             match done.report {
-                Ok(Some(choices::Output::Index(index))) => self.index = Some(index),
-                Ok(Some(choices::Output::Pages(pages))) => self.pages = Some(pages),
+                Ok(Some(choices::Output::Index(index))) => {
+                    self.index = Some(index);
+                    self.choice_error = None;
+                }
+                Ok(Some(choices::Output::Pages(pages))) => {
+                    self.pages = Some(pages);
+                    self.choice_error = None;
+                }
                 Ok(None) => {}
+                Err(_) if retryable => self.retry_choices = true,
                 Err(error) => {
                     self.choice_failed = true;
-                    self.error = Some(error);
+                    self.choice_error = Some(error);
                 }
             }
         }
@@ -318,14 +370,16 @@ fn member_status(row: Option<&Value>) -> (String, Vec<String>) {
     (status.into(), detail.into_iter().chain(reasons).collect())
 }
 
-/// The table cells of one member: kind, name (marked when it is the reference), routed
-/// length, deviation from the target, the pair's own skew and the status. Lengths are the
-/// report's, labelled in `unit`; a missing value is a dash.
-fn member_cells(name: String, member: &Member, reference: bool, row: Option<&Value>, unit: units::Unit) -> Vec<String> {
+/// The table cells of one member: kind, name (marked when the report measured it as the
+/// saved group's reference), routed length, deviation from the target, the pair's own skew and
+/// the status. Every value but the name comes from the report of the saved group, so an edited
+/// reference is not marked until it is applied. Lengths are labelled in `unit`; a missing value
+/// is a dash.
+fn member_cells(name: String, member: &Member, row: Option<&Value>, unit: units::Unit) -> Vec<String> {
     let length = |value: &Value| value.as_i64().map_or_else(|| "—".to_owned(), |nm| units::label(nm, unit));
     let row_value = |field: &str| row.map_or(&Value::Null, |row| &row[field]);
     let skew = if matches!(member, Member::Pair { .. }) { length(&row_value("pair")["skew_nm"]) } else { String::new() };
-    let name = if reference { format!("{name} (reference)") } else { name };
+    let name = if row_value("reference") == &Value::Bool(true) { format!("{name} (reference)") } else { name };
     vec![kind_label(member).into(), name, length(row_value("length_nm")), length(row_value("deviation_nm")), skew, member_status(row).0]
 }
 
@@ -427,9 +481,15 @@ fn group_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str) {
 }
 
 /// Draw the members across the window's width: the table with the report's values, the
-/// selected row's details, Remove member, the add-member choosers and Discard changes.
-fn members_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str, actions: &mut Actions) {
+/// selected row's details, Remove member, the add-member choosers and Discard changes. Over a
+/// changed draft of a saved group, a note says the values are the saved group's. Discard stays
+/// enabled over a stale snapshot, so a changed draft can be dropped and the window reloaded;
+/// only a queued edit disables it.
+fn members_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, preparing: bool, scope: &str, actions: &mut Actions) {
     form::section(ui, "Members", |ui| {
+        if edit.changed() && edit.current().is_some() {
+            ui.label(shell::dim("Length, deviation, pair skew and status are for the saved group, not these changes."));
+        }
         ui.add_enabled_ui(enabled, |ui| {
             let rows: Vec<form::TableRow> = edit
                 .draft
@@ -441,7 +501,7 @@ fn members_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str, 
                     form::TableRow {
                         name: format!("{} {}", kind_label(member), edit.member_name(member)),
                         target: member_key(member),
-                        cells: member_cells(edit.member_name(member), member, edit.draft.reference == Some(*member), row, edit.unit),
+                        cells: member_cells(edit.member_name(member), member, row, edit.unit),
                         selected: edit.member == Some(*member),
                         hover: (!details.is_empty()).then(|| details.join("\n")),
                     }
@@ -468,9 +528,9 @@ fn members_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str, 
                 }
             });
             properties::label_column(ui, ui.available_width() * 0.4, |ui| add_members(ui, edit, scope));
-            let discard = controls::named_button(ui, edit.changed(), "Discard changes", format!("{scope}:discard"));
-            actions.discard = discard.clicked();
         });
+        let discard = controls::named_button(ui, edit.changed() && !preparing, "Discard changes", format!("{scope}:discard"));
+        actions.discard = discard.clicked();
     });
 }
 
@@ -531,6 +591,16 @@ fn tolerance_fields(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
 }
 
 impl PcbApp {
+    /// Whether [`PcbApp::begin_matching_groups`] would open the window: a board is open, and no
+    /// dialog, file job or pending project action is in the way. The ribbon enables Matching
+    /// Groups by this, so it is disabled while a file job runs and enabled again after.
+    pub(super) fn matching_groups_available(&self) -> bool {
+        matches!(self.dialog, Dialog::None)
+            && !self.files.busy()
+            && !self.project_action_pending()
+            && self.session.project().and_then(|project| project.board_target()).is_some()
+    }
+
     /// Open Matching groups from the active view, as the PCB Analyze ribbon does. A busy file
     /// job, pending project action or another dialog leaves it closed; a project without a
     /// board reports why.
@@ -606,6 +676,9 @@ impl PcbApp {
                     if let Some(error) = &edit.error {
                         ui.label(shell::error(error));
                     }
+                    if let Some(error) = &edit.choice_error {
+                        ui.label(shell::error(format!("Choices unavailable: {error}")));
+                    }
                     if preparing && current {
                         ui.label("Checking native document capacity…");
                     }
@@ -620,7 +693,7 @@ impl PcbApp {
                             group_form(ui, &mut edit, enabled, &scope);
                         }
                     });
-                    members_form(ui, &mut edit, enabled, &scope, &mut actions);
+                    members_form(ui, &mut edit, enabled, preparing, &scope, &mut actions);
                 });
             });
         });
@@ -672,8 +745,10 @@ impl PcbApp {
                 edit.submitted = None;
                 ctx.request_repaint();
             }
-        } else if current && (actions.discard || actions.pick.is_some()) {
+        } else if actions.discard || (current && actions.pick.is_some()) {
+            // Discard also works over a stale snapshot; the unchanged form then reloads.
             edit.select(actions.pick.unwrap_or(edit.selected));
+            ctx.request_repaint();
         } else if current && ((actions.remove && !dirty) || (action.primary && can_apply)) {
             match self.prepare_matching_group(&edit, actions.remove) {
                 Ok((command, job)) => {
@@ -686,7 +761,10 @@ impl PcbApp {
         }
         if edit.preparation.busy() || edit.choices.busy() {
             ctx.request_repaint_after(Duration::from_millis(8));
-        } else if current && !edit.choice_failed && edit.query_key.as_ref() != Some(&edit.search) {
+        } else if current && edit.retry_choices {
+            // Worker capacity frees as other jobs finish; try again shortly.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if current && !edit.choice_failed && !edit.pages_current() {
             ctx.request_repaint();
         }
         self.dialog = Dialog::MatchingGroups(edit);

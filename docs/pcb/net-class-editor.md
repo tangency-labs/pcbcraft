@@ -154,12 +154,16 @@ unchanged value keeps its stored nanometres.
 The **Members** table across the window shows each member's kind, routed length,
 deviation from the target and, for a pair, its own skew, with a status of
 **Pass**, **Fail**, **Not measured**, **Not judged** or, for members added since
-the last Apply, **Not applied**. Hover over a row, or select it, to read what
+the last Apply, **Not applied**. The values and the **(reference)** mark are
+those of the saved group, so a changed tolerance, limit or reference shows
+only after Apply; a note above the table says so while the draft differs.
+Hover over a row, or select it, to read what
 failed and the measurement reasons. All values come from
 [`pcb.matching_group_report`](../formats/matching-groups.md#evaluating-groups).
 Columns widen to fit their values; a narrow window scrolls the table sideways
 rather than shortening them. Add members with **Add net** or **Add pair**;
-**Filter choices** narrows both lists by name or UUID. The net list shows active
+**Filter choices** narrows both lists by name or UUID. Both lists leave out the
+draft's members before they are limited to 50 entries. The net list shows active
 nets that belong to no differential pair, so a pair's nets are matched through
 the pair. Select a member row and use **Remove member** to drop it. Signal-path
 members are listed and can be removed, but are added through the
@@ -174,4 +178,6 @@ engine refusal, such as a reference basis without a reference, is shown in the
 window and keeps the draft. **Discard changes** restores the stored group, and
 group selection waits until the draft is applied or discarded. When the board
 changes elsewhere, an unchanged window reloads; a changed draft can no longer
-apply and must be discarded.
+apply, and **Discard changes** stays available to drop it and reload.
+**Matching Groups** on the Analyze ribbon is disabled while a file job is
+running.

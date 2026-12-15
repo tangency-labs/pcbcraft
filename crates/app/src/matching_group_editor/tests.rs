@@ -196,7 +196,7 @@ fn open(h: &mut Harness<'_, PcbApp>) -> String {
 fn wait_for_choices(h: &mut Harness<'_, PcbApp>) {
     for _ in 0..64 {
         if matches!(&h.state().dialog, Dialog::MatchingGroups(edit)
-            if edit.pages.is_some() && !edit.choices.busy() && edit.query_key.as_ref() == Some(&edit.search))
+            if edit.pages.is_some() && !edit.choices.busy() && edit.pages_current())
         {
             return;
         }
@@ -255,11 +255,8 @@ fn window_texts(h: &Harness<'_, PcbApp>) -> (Vec<String>, Vec<String>) {
         cells.extend([group.name.clone(), status_label(edit.group_report(group.id))]);
     }
     for member in &edit.draft.members {
-        let reference = edit.draft.reference == Some(*member);
         cells.extend(
-            member_cells(edit.member_name(member), member, reference, edit.member_report(member), edit.unit)
-                .into_iter()
-                .filter(|cell| !cell.is_empty()),
+            member_cells(edit.member_name(member), member, edit.member_report(member), edit.unit).into_iter().filter(|cell| !cell.is_empty()),
         );
     }
     (labels, cells)
@@ -345,7 +342,7 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
         let length = units::label(row["length_nm"].as_i64().unwrap(), unit);
         assert!(h.query_all_by_label(&length).next().is_some(), "length {length} is shown for {row}");
         let member: Member = serde_json::from_value(row["member"].clone()).unwrap();
-        let cells = member_cells(window(h).member_name(&member), &member, false, window(h).member_report(&member), unit);
+        let cells = member_cells(window(h).member_name(&member), &member, window(h).member_report(&member), unit);
         assert_eq!(cells[2], length);
         assert_eq!(cells[3], units::label(row["deviation_nm"].as_i64().unwrap(), unit));
         assert_eq!(cells[5], member_status(Some(row)).0);
@@ -436,4 +433,50 @@ fn an_engine_refusal_shows_in_the_window_and_changes_nothing() {
     assert!(window(h).draft.relative, "the draft is kept");
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(bytes(h.state()), before);
+}
+
+/// The reference marker follows the report of the saved group, not the draft: a row the report
+/// measured as the reference is marked, any other row and a member without a row are not.
+#[test]
+fn the_reference_marker_follows_the_saved_report() {
+    let member = Member::Net { net: Uuid::from_u128(1) };
+    let unit = units::Unit::Mm;
+    let row = |reference: bool| json!({"member": member, "reference": reference, "status": "measured", "length_nm": MM});
+    assert_eq!(member_cells("A".into(), &member, Some(&row(true)), unit)[1], "A (reference)");
+    assert_eq!(member_cells("A".into(), &member, Some(&row(false)), unit)[1], "A");
+    assert_eq!(member_cells("A".into(), &member, None, unit)[1], "A");
+}
+
+/// When the board changes under a changed draft, the window is stale and only Discard stays
+/// enabled; Discard drops the draft and the window reloads the new board.
+#[test]
+fn discard_drops_a_changed_draft_over_a_changed_board() {
+    let mut fixture = fixture();
+    let created = mipi(&fixture);
+    edit(&mut fixture.h, matching_groups::CREATE, created.clone());
+    let group = stored(&fixture.h, fixture.target)[0]["id"].clone();
+    let h = &mut fixture.h;
+    // Tall enough that Discard stays in view when the stale-board line appears above the form.
+    h.set_size(egui::vec2(1600., 1600.));
+    let scope = open(h);
+    let unit = window(h).unit;
+    type_into(h, &format!("{scope}:tolerance"), &units::edit_label(2 * MM, unit));
+    assert!(window(h).changed());
+    reveal(h, &format!("{scope}:discard"));
+
+    let mut renamed = created;
+    renamed["group"] = group;
+    renamed["name"] = json!("Renamed");
+    edit(h, matching_groups::UPDATE, renamed);
+    h.run();
+    assert!(!std::ptr::eq(h.state().session.project().unwrap(), window(h).project.as_ref()), "the window is stale");
+    let handles = command(h, "ui.handles", json!({"window": 0, "prefix": format!("{scope}:discard")})).unwrap();
+    let discard = handles["handles"].as_array().unwrap().iter().find(|item| item["name"] == format!("{scope}:discard")).cloned();
+    assert_eq!(discard.map(|item| item["enabled"].clone()), Some(json!(true)), "{handles}");
+
+    click(h, &format!("{scope}:discard"));
+    h.run();
+    assert!(!window(h).changed(), "the draft is dropped");
+    assert!(std::ptr::eq(h.state().session.project().unwrap(), window(h).project.as_ref()), "the window reloads the changed board");
+    assert_eq!(window(h).draft.name, "Renamed");
 }

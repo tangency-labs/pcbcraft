@@ -799,7 +799,7 @@ impl PcbApp {
                 label: "Matching Groups",
                 description: "Match routed lengths of nets and differential pairs",
                 shortcut: "",
-                enabled,
+                enabled: self.matching_groups_available(),
                 active: false,
                 menu_check: None,
             },
