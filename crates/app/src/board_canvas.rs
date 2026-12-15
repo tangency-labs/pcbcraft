@@ -129,6 +129,14 @@ impl PropertiesTarget {
             Self::Pad(_) => "Pad Properties…",
         }
     }
+
+    /// ID of the targeted footprint, or of the one that owns the targeted pad.
+    fn footprint(&self) -> Option<String> {
+        match self {
+            Self::Footprint(id) => Some(id.clone()),
+            Self::Pad(pad) => pad.inspect()["footprint"].as_str().map(str::to_owned),
+        }
+    }
 }
 
 /// Selection and authored intent are handled after the renderer releases its view/session borrows.
@@ -140,6 +148,8 @@ pub(super) struct Interaction {
     pub(super) ratsnest_applied: Option<ViewInput>,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
     pub(super) properties: Option<PropertiesTarget>,
+    /// The placed footprint whose library item the context menu asked to edit.
+    pub(super) library_footprint: Option<String>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
     pub(super) zone_edit: Option<crate::board_drawing::Command>,
     pub(super) outline_corners: Option<crate::board_outline_corners::OpenRequest>,
@@ -261,6 +271,8 @@ fn paint_reference_location(
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
 /// through the visible selectable items at the pointer.
 /// `navigation_enabled` grants pan and zoom alone, so an unfocused pane follows the pointer.
+/// `library` decides whether a footprint's menu can open its library item; without it the row
+/// is left out.
 /// Inspection overlays are paint-only; they cannot select an object or take canvas input.
 /// A footprint drag also takes every part that placement dimensions tie to the dragged parts,
 /// selects them and hands the group to the group move; when a tied part is not visible it stays
@@ -287,6 +299,7 @@ pub(super) fn show(
     overlays: Overlays<'_>,
     unit: pcbcraft_chrome::units::Unit,
     keymap: &crate::keymap::Keymap,
+    library: Option<crate::library_editors::placed::Access<'_>>,
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
     if !overlays.read_only
@@ -1222,6 +1235,19 @@ pub(super) fn show(
                 if MenuItem::new(target.menu_label()).tool_icon(ToolIcon::Settings).show(ui) {
                     out.properties = Some(target.clone());
                     return;
+                }
+                if let Some(library) = library
+                    && let Some(id) = target.footprint()
+                {
+                    let refusal = if state.selection.contains(&id) && crate::board_clipboard::single_footprint(state).is_none() {
+                        Some("Select one footprint first.".to_owned())
+                    } else {
+                        library.footprint(project, &id).err()
+                    };
+                    if crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Footprint, refusal.as_deref()) {
+                        out.library_footprint = Some(id);
+                        return;
+                    }
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }
@@ -2908,6 +2934,7 @@ mod tests {
                     pcbcraft_chrome::units::Unit::Mm,
                     &crate::keymap::Keymap::default(),
                     None,
+                    None,
                 );
                 projected = hole_circle(&opening, &camera, rect);
             });
@@ -2994,6 +3021,7 @@ mod tests {
                     Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
                     &crate::keymap::Keymap::default(),
+                    None,
                     None,
                 );
                 center = camera.screen(opening, rect);
@@ -3134,6 +3162,7 @@ mod tests {
                 Overlays::default(),
                 pcbcraft_chrome::units::Unit::Mm,
                 &crate::keymap::Keymap::default(),
+                None,
                 None,
             );
             let moved = |point: Point| {
