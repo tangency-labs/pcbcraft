@@ -317,7 +317,7 @@ pub(super) fn show(
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     let enabled = owner_enabled && !popup_open;
-    let route_menu_open = (state.tracks.tool || state.tracks.radius.active) && response.context_menu_opened();
+    let route_menu_open = state.tracks.route_tool_armed() && response.context_menu_opened();
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
@@ -540,6 +540,7 @@ pub(super) fn show(
         && state.zones.source().is_none()
         && state.drawing.tool.is_none()
         && state.drawing.source().is_none();
+    state.tracks.corners_key = keymap.display_or_empty(crate::keymap::BOARD_ROUTE_CORNERS);
     let route = crate::board_tracks::interact(
         ui,
         &response,
