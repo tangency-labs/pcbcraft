@@ -181,9 +181,11 @@ pub(crate) struct BundleTool {
     note: Note,
     /// The keys of the larger and the smaller radius and of the sideways step, as the menu shows them.
     keys: [String; 3],
-    /// Ribbon field text and whether the field is being edited, per [`Size`].
+    /// Ribbon field text, whether the field is being edited and whether its text was changed
+    /// since it took focus, per [`Size`].
     pub(crate) text: [String; 3],
     pub(crate) editing: [bool; 3],
+    pub(crate) edited: [bool; 3],
 }
 
 impl BundleTool {
@@ -192,6 +194,7 @@ impl BundleTool {
         self.cancel();
         self.tool = true;
         self.editing = [false; 3];
+        self.edited = [false; 3];
     }
 
     /// Drop the tool, its draft and preview. Size choices remain.
