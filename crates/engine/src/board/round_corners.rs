@@ -398,8 +398,9 @@ struct Bend {
 /// Decide whether `b` bends in parallel with `a`: on the same layer, along parallel segments
 /// (in either travel direction), at one pitch on both legs within [`PITCH_TOLERANCE_NM`] and what
 /// [`ENDS_ROUNDING_NM`] turns legs of their lengths, with `b` wholly inside or wholly outside `a`'s
-/// turn. Returns `b` oriented like `a`, the pitch on the longer leg, where rounding matters least,
-/// and whether `b` is the inner conductor.
+/// turn. Returns `b` oriented like `a`, the pitch, and whether `b` is the inner conductor. The
+/// pitch is the average of both legs' pitches when the legs' end rounding turns the offset by
+/// less than 1 nm, and otherwise the pitch on the longer leg, where rounding matters least.
 fn partner(a: &Corner, b: &Corner) -> Option<(Corner, f64, bool)> {
     if a.layer != b.layer {
         return None;
