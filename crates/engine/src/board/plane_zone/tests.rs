@@ -139,11 +139,11 @@ fn reviewed_replay_uses_ordinary_fill_history_and_native_reopen() {
     assert_eq!(view(&s).zones().len(), 1);
 }
 
-/// A distant arc does not invalidate an exact authored match. It does not grant this
-/// generator permission to write a new zone, or let Apply reuse a stale review.
+/// A distant arc does not invalidate an exact authored match, and a whole-board zone can be
+/// created on the arc's layer. Neither lets Apply reuse a stale review.
 #[test]
-fn circular_board_confirms_an_exact_existing_zone_without_editing() {
-    use crate::board::arc::{SET_ARCS, UNSUPPORTED};
+fn circular_board_confirms_an_exact_existing_zone_and_creates_a_new_one() {
+    use crate::board::arc::SET_ARCS;
 
     let (mut s, layer, _, _) = fixture();
     let [_, other]: [Uuid; 2] = copper_layers(&s).try_into().unwrap();
@@ -193,9 +193,9 @@ fn circular_board_confirms_an_exact_existing_zone_without_editing() {
     let mismatch = params(&s, layer, Options { priority: options.priority + 1, ..options.clone() });
     assert!(refuses(&mut s, PREVIEW_PLANE_ZONE, &mismatch).to_string().contains(&original.zone.to_string()));
     let mut empty = params(&s, other, options);
-    assert!(matches!(refuses(&mut s, PREVIEW_PLANE_ZONE, &empty), CommandError::Unavailable(reason) if reason == UNSUPPORTED));
+    let fresh = empty.clone();
     empty["acceptance"] = json!(would_create.acceptance);
-    assert!(matches!(refuses(&mut s, APPLY_PLANE_ZONE, &empty), CommandError::Unavailable(reason) if reason == UNSUPPORTED));
+    assert!(refuses(&mut s, APPLY_PLANE_ZONE, &empty).to_string().contains("Preview again"));
     assert_eq!(s.revision(), revision);
     assert_eq!((s.undo.len(), s.redo.len()), history);
     assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
@@ -203,6 +203,14 @@ fn circular_board_confirms_an_exact_existing_zone_without_editing() {
     let (generation, current) = view(&s).completed_zone_fill().unwrap();
     assert_eq!(generation, stamp);
     assert!(Arc::ptr_eq(&current, &retained));
+
+    let arcs = view(&s).arc_tracks().to_vec();
+    let review = preview(&mut s, &fresh);
+    assert!(accept(&mut s, fresh, &review).created);
+    assert_eq!(s.undo.len(), history.0 + 1);
+    assert_eq!((view(&s).zones().len(), view(&s).arc_tracks()), (2, arcs.as_slice()));
+    let fill = s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(fill["zone_fill"]["result"]["state"], "ready", "the new zone pours around the arc: {fill}");
 }
 
 /// Expanding stock changes edge clipping, not the generated zone's authored envelope.
