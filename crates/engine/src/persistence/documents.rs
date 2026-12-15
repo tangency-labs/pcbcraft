@@ -2827,6 +2827,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.page_reference_settings = page_references;
+    // A tie goes with its capacitor, so one without it is damaged. Its part may be gone: the
+    // design check reports that.
+    if let Some(tie) = decoupling.ties.iter().find(|tie| !project_data.components.contains_key(&tie.capacitor)) {
+        return Err(format!("{ENTRY_POINT}: the decoupling tie of component-{} names no existing capacitor.", tie.capacitor));
+    }
     project_data.decoupling = Arc::new(decoupling);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;

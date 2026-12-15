@@ -17,7 +17,8 @@ Each capacitor has at most one tie. Nothing is tied automatically.
 ## How the distance is measured
 
 From pad edge to pad edge, in a straight line, between a pad of the capacitor and a pad of the pin
-that are on the same net. Pads that touch or overlap are at distance zero. The other side of the
+that are on the same net. A pad's copper on every layer counts, including a pad-stack override
+that replaces its shared land. Pads that touch or overlap are at distance zero. The other side of the
 board counts like the same side: the thickness of the board is not added. It is a
 distance for placement, not the length of the track or the inductance of the connection.
 

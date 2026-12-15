@@ -192,6 +192,26 @@ fn complete_subtree_copy_preserves_interfaces_and_excludes_siblings() {
     crate::assert_same_content(&before, &s.snapshot().unwrap());
 }
 
+/// A decoupling tie between a root part and a part on a copied child sheet is pasted between
+/// their copies, although each sheet is placed on its own.
+#[test]
+fn subtree_copy_keeps_ties_across_sheets() {
+    let mut s = fixture();
+    let (root, capacitor, part) = {
+        let p = s.project().unwrap();
+        let power = p.sheets().find(|sheet| sheet.name == "Power").unwrap().target;
+        (p.sheet_target(), p.symbols()[0].component, p.for_sheet(power).unwrap().symbols()[0].component)
+    };
+    let tie = json!({"capacitor":format!("component-{capacitor}"),"part":format!("component-{part}"),"pins":["1"]});
+    apply(&mut s, crate::decoupling::EDIT, json!({"ties":[tie]}));
+    let high = s.project().unwrap().allocation_high_water();
+    let text = s.execute(COPY, &selection(&s, true)).unwrap()["clipboard"].as_str().unwrap().to_owned();
+    s.apply(PASTE, &paste(&s, &text, root)).unwrap();
+    let ties = &s.project().unwrap().decoupling().ties;
+    assert_eq!(ties.len(), 2, "{ties:?}");
+    assert!(ties[1].capacitor > high && ties[1].part > high, "{ties:?}");
+}
+
 /// A hierarchy Cut retains child content and the exact unselected parent route at its old
 /// coordinates; relocation to another root reuses current sheet/component identities.
 #[test]

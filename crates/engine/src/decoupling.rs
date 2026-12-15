@@ -73,8 +73,9 @@ impl Decoupling {
         tie.max_distance_nm.or(self.max_distance_nm)
     }
 
-    /// Check stored or edited ties: sorted with one per capacitor, pins sorted without repeats,
-    /// limits positive, and no capacitor that serves itself.
+    /// Check stored or edited ties: sorted with one per capacitor, nonzero component numbers, pins
+    /// sorted without repeats, limits positive, and no capacitor that serves itself. Whether the
+    /// capacitor exists is checked by the caller that knows the components.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.ties.len() > MAX_TIES {
             return Err(format!("a project has at most {MAX_TIES} decoupling ties"));
@@ -88,6 +89,9 @@ impl Decoupling {
         }
         for tie in &self.ties {
             let name = format!("the decoupling tie of component-{}", tie.capacitor);
+            if tie.capacitor == 0 {
+                return Err("a decoupling tie must name its capacitor".into());
+            }
             if tie.part == tie.capacitor || tie.part == 0 {
                 return Err(format!("{name} must name another part"));
             }
@@ -246,9 +250,16 @@ fn pads<'p>(placed: &'p Placed<'_>, pins: &[String]) -> Vec<(String, &'p PadView
     found
 }
 
-/// The copper a distance is measured to: the pad's land, or its centre for a marker without copper.
-fn land(pad: &PadView) -> Contour {
-    pad.default_copper_land().map_or_else(|| Contour::capsule(pad.center, pad.center, 0.), |land| land.contour())
+/// The copper a distance is measured to: every effective land of the pad, so a pad-stack override
+/// that replaces the shared land counts instead of it, or its centre for a marker without copper.
+fn lands(pad: &PadView) -> Vec<Contour> {
+    let lands: Vec<Contour> = pad.copper_lands().map(|land| land.contour()).collect();
+    if lands.is_empty() { vec![Contour::capsule(pad.center, pad.center, 0.)] } else { lands }
+}
+
+/// The least edge-to-edge gap between any land of `a` and any land of `b`, never below zero.
+fn least_gap(a: &[Contour], b: &[Contour]) -> f64 {
+    a.iter().flat_map(|one| b.iter().map(move |other| one.gap(other).max(0.))).fold(f64::INFINITY, f64::min)
 }
 
 impl<'a> BoardView<'a> {
@@ -287,14 +298,14 @@ impl<'a> BoardView<'a> {
                     pin: pin.to_owned(),
                     at: pad.center,
                 };
-                let theirs: Vec<_> = theirs.into_iter().map(|(pin, pad)| (pin, pad, land(pad))).collect();
+                let theirs: Vec<_> = theirs.into_iter().map(|(pin, pad)| (pin, pad, lands(pad))).collect();
                 let mut best: Option<(f64, State)> = None;
                 for (pin, pad) in &ours {
-                    let copper = land(pad);
+                    let copper = lands(pad);
                     for (other_pin, other, other_copper) in
                         theirs.iter().filter(|(_, other, _)| pad.net_membership.is_some() && other.net_membership == pad.net_membership)
                     {
-                        let gap = copper.gap(other_copper).max(0.);
+                        let gap = least_gap(&copper, other_copper);
                         if best.as_ref().is_none_or(|(least, _)| gap < *least) {
                             let (capacitor, pin) = (Box::new(end(&from.view, pin, pad)), Box::new(end(&to.view, other_pin, other)));
                             best = Some((gap, State::Measured { distance_nm: gap.round() as i64, capacitor, pin }));
