@@ -442,11 +442,12 @@ fn enter_on_a_focused_cancel_detaches_nothing() {
 fn enter_on_a_focused_cancel_still_cancels_when_preview_grows() {
     let mut app = tee();
     // Loop the trunk's left and right ends around above the junction so branches 0 and 1 stay
-    // connected while branch 2 (the down branch) separates with its own labels.
+    // connected while branch 2 (the down branch) separates with its own labels far from (1, 2).
     let project = app.session.project().unwrap();
     let end_at = |at: Point| project.junctions().find(|(_, point)| *point == at).map(|(id, _)| format!("junction-{id}")).unwrap();
-    let (left_end, right_end) = (end_at(grid(-4, 0)), end_at(grid(6, 0)));
+    let (left_end, right_end, foot) = (end_at(grid(-4, 0)), end_at(grid(6, 0)), end_at(grid(1, 6)));
     draw(&mut app, json!({"from":{"junction":left_end},"to":{"junction":right_end},"bends":[grid(-4, -4), grid(6, -4)],"auto_heal":false}));
+    draw(&mut app, json!({"from":{"junction":foot},"to":grid(6, 6),"bends":[],"auto_heal":false}));
     for (offset, x) in (-4..=0).enumerate() {
         let at = grid(x, 0);
         let revision = app.session.revision();
@@ -459,8 +460,8 @@ fn enter_on_a_focused_cancel_still_cancels_when_preview_grows() {
         });
         app.session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
     }
-    for (offset, y) in (2..=6).enumerate() {
-        let at = grid(1, y);
+    for (offset, x) in (2..=6).enumerate() {
+        let at = grid(x, 6);
         let revision = app.session.revision();
         let params = json!({
             "name": format!("DETACH_PREVIEW_GROWTH_DOWN_BRANCH_SIGNAL_LABEL_{:02}", offset + 1),
