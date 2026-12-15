@@ -253,9 +253,11 @@ fn capture(project: &Project, params: &Value) -> Result<Fragment, CommandError> 
     if project.units.iter().any(|(unit, _)| fragment.project.components.contains_key(&unit.0) && !fragment.project.units.contains_key(unit)) {
         return Err(invalid("a reusable block must include all placed units of each captured part"));
     }
-    if params.get("items").is_none() || !fragment.project.labels.is_empty() {
+    let wrapped = params.get("items").is_none() || !fragment.project.labels.is_empty();
+    if wrapped {
         wrap(&mut fragment)?;
     }
+    check_capture_groups(project, &fragment.project, wrapped)?;
     Ok(fragment)
 }
 
@@ -713,7 +715,6 @@ fn isolate_local_names(next: &mut Project, originals: &HashMap<Uuid, &SchematicS
 /// new ones disconnects it; two old names mapping to one new one short them.
 #[derive(Default)]
 struct CopiedGroups {
-    original: HashMap<String, String>,
     forward: HashMap<String, String>,
     reverse: HashMap<String, String>,
 }
@@ -722,16 +723,67 @@ impl CopiedGroups {
     /// Refuse if the same group has already been mapped to a different name.
     fn bind(names: &mut HashMap<String, String>, from: &str, to: &str) -> Result<(), CommandError> {
         if names.entry(from.into()).or_insert_with(|| to.into()) != to {
-            return Err(invalid("inserting this block would change a copied electrical group; use literal net names"));
+            return Err(invalid("this block would change a copied electrical group; use literal net names"));
         }
         Ok(())
     }
 
-    fn record(&mut self, original: &str, before: &str, after: &str) -> Result<(), CommandError> {
-        Self::bind(&mut self.original, original, after)?;
+    /// A valid rename maps each group one-to-one in both directions.
+    fn record(&mut self, before: &str, after: &str) -> Result<(), CommandError> {
         Self::bind(&mut self.forward, before, after)?;
         Self::bind(&mut self.reverse, after, before)
     }
+}
+
+/// Check only retained markers, but resolve them first on their actual source
+/// pages. Omitting siblings or adding an empty container can renumber any page
+/// or change the total. An insertion cannot reconstruct these discarded inputs.
+fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> Result<(), CommandError> {
+    let missing = || invalid("missing captured block sheet or marker");
+    let original = source.page_order();
+    let order = envelope.page_order();
+    let mut globals = CopiedGroups::default();
+    for (index, &target) in order.iter().enumerate() {
+        if wrapped && target == envelope.sheet_target() {
+            continue; // Only the synthetic container has no source sheet.
+        }
+        let before = source.for_sheet(target).ok_or_else(missing)?;
+        let number = original.iter().position(|&t| t == target).ok_or_else(missing)? + 1;
+        let mut copy = envelope.for_sheet(target).ok_or_else(missing)?;
+        // Evaluate caller-supplied variables without serializing project metadata.
+        copy.parameters = source.parameters.clone();
+        if target == source.sheet_target() && copy.sheets[copy.sheet_index].parameters.is_empty() {
+            copy.sheet_mut().parameters = source.sheets[source.sheet_index].parameters.clone();
+        }
+        let mut local = CopiedGroups::default();
+        let mut marker = |name: &str, global: bool| -> Result<(), CommandError> {
+            let old = before.resolved_net_name_on_page(name, Some((number, original.len())));
+            let new = copy.resolved_net_name_on_page(name, Some((index + 1, order.len())));
+            local.record(&old, &new)?;
+            if global {
+                globals.record(&old, &new)?;
+            }
+            Ok(())
+        };
+        for label in copy.net_labels().iter().filter(|label| label.style.contact()) {
+            marker(&label.name, label.style.global())?;
+        }
+        for port in copy.hierarchical_labels() {
+            marker(&port.name, false)?;
+        }
+        for (_, value, _) in copy.power_terminals() {
+            marker(value, true)?;
+        }
+        // Literal vector members are not contacts, but must keep their anchors.
+        for label in copy.net_labels().iter().filter(|label| label.style == crate::net_labels::Style::Bus) {
+            for member in crate::net_labels::bus::members(&label.name).map_err(|_| missing())? {
+                if local.forward.contains_key(&member) || local.reverse.contains_key(&member) {
+                    local.record(&member, &member)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Compare the untouched template with the isolated copy, not two projections of
@@ -759,7 +811,7 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
     let order = next.page_order();
     let page = |target| order.iter().position(|&t| t == target).map(|i| i + 1).ok_or_else(mismatch);
     let mut globals = CopiedGroups::default();
-    let mut global_origins = HashMap::new();
+    let mut global_origins = CopiedGroups::default();
     for (offset, index) in sources.enumerate() {
         let mut before = template.clone();
         before.sheet_index = index;
@@ -771,20 +823,22 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
         if labels.len() != before.net_labels().len() {
             return Err(mismatch());
         }
-        // A selection takes the addressed page. Preserve joins even before the
-        // destination supplies its page count and descendant positions. Those
-        // inputs can complete a template; subsequent remapping must be bijective.
+        // The flat selection root takes the addressed page. Descendants retain
+        // their own saved positions for the first comparison: a new page number
+        // or count must not merge distinct groups before isolation even starts.
         let number = page(after.sheet_target())?;
         let flat_number = if offset == 0 { page(destination.sheet_target())? } else { number - usize::from(wrapped) };
         let flat = (flat_number, order.len() - usize::from(wrapped));
         let captured_number = original_order.iter().position(|&t| t == before.sheet_target()).ok_or_else(mismatch)? + 1;
         let original = (if offset == 0 { flat_number } else { captured_number }, original_order.len());
         let mut local = CopiedGroups::default();
+        let mut local_origins = CopiedGroups::default();
         let mut marker = |old: &str, new: &str, global: bool| -> Result<(), CommandError> {
             let saved = before.resolved_net_name_on_page(old, Some(original));
             let intended = before.resolved_net_name_on_page(old, Some(flat));
             let placed = after.resolved_net_name_on_page(new, Some((number, order.len())));
-            local.record(&saved, &intended, &placed)?;
+            local_origins.record(&saved, &placed)?;
+            local.record(&intended, &placed)?;
             // Like build_net_topology, include the selection root in the same
             // global map as every child, even when the root lands on the host.
             // Page rebinding must neither split nor merge captured global nets.
@@ -794,8 +848,8 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
                 } else {
                     saved
                 };
-                globals.record(&captured, &intended, &placed)?;
-                CopiedGroups::bind(&mut global_origins, &placed, &captured)?;
+                global_origins.record(&captured, &placed)?;
+                globals.record(&intended, &placed)?;
             }
             Ok(())
         };
@@ -817,8 +871,9 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
             let from = crate::net_labels::bus::members(&old.name).map_err(|_| mismatch())?;
             let to = crate::net_labels::bus::members(&new.name).map_err(|_| mismatch())?;
             for (member, copy) in from.iter().zip(to) {
-                if local.forward.contains_key(member) || local.reverse.contains_key(&copy) {
-                    local.record(member, member, &copy)?;
+                if local_origins.forward.contains_key(member) || local.forward.contains_key(member) || local.reverse.contains_key(&copy) {
+                    local_origins.record(member, &copy)?;
+                    local.record(member, &copy)?;
                 }
             }
         }

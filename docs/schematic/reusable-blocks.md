@@ -56,6 +56,12 @@ and package choice.
   A selection exposing a port also keeps the source sheet's page and sheet
   parameters on its new child, so a port such as `${TITLE}` can still use the
   captured title. Insertion does not replace the destination parent's settings.
+- Adding a container or leaving out other sheets can change the page number
+  `${#}` or page count `${##}`. Capture compares the retained markers on their
+  original pages with the block's pages. If this would break a connection or
+  join separate groups, capture refuses the block. For example, a global
+  `P${#}` must not switch from `P1` to `P2` when the container becomes page 1.
+  Use literal names for connections that must stay fixed.
 - Capturing never mutates the source project, revision or undo history, and is
   available in `--read-only` headless sessions.
 
@@ -112,8 +118,9 @@ allocating IDs or modifying project state:
   default `${TITLE}`. Global labels and power terminals on the selection root
   share nets with those on copied descendants, whether the root lands on the
   destination sheet or in an automatic wrapper. A new sheet name or page
-  number must not split or merge those global nets. Use literal names for
-  connections that should stay fixed.
+  number must not split or merge those global nets. The same check applies
+  within each copied descendant: a local `P${#}` must not join a separate
+  global `P3` just because a later insertion puts the child on page 3.
   Project parameters still come from the destination, and a flat selection
   uses the page you address.
 - Preview and insertion also refuse a block if it changes the resolved name

@@ -317,7 +317,8 @@ fn assert_name_refusal(target: &mut Session, text: &str, x: i64, expected: &str)
     let revision = target.revision();
     let history = (target.undo.len(), target.redo.len());
     for dry_run in [true, false] {
-        let params = json!({"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
+        let params =
+            json!({"sheet":before.sheet_target().id(),"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
         assert!(matches!(target.execute(INSERT, &params), Err(CommandError::InvalidParams(reason)) if reason.contains(expected)));
         assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
         assert_eq!(target.revision(), revision);
@@ -1115,6 +1116,103 @@ fn check_marker_group(project: &Project, sheet: SheetTarget) {
     assert_ne!(net(1), net(2));
 }
 
+/// A failed capture must not publish a block or change the source session.
+fn assert_capture_group_refusal(source: &mut Session, mut params: Value) {
+    let before = source.snapshot().unwrap();
+    let revision = source.revision();
+    let history = (source.undo.len(), source.redo.len());
+    params["expected_revision"] = json!(revision);
+    assert!(matches!(source.execute(CAPTURE, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("copied electrical group")));
+    assert!(Arc::ptr_eq(&before, &source.snapshot().unwrap()));
+    assert_eq!(source.revision(), revision);
+    assert_eq!((source.undo.len(), source.redo.len()), history);
+}
+
+/// A container would turn page one into page two and retarget the middle wire.
+#[test]
+fn whole_sheet_capture_checks_the_unwrapped_source() {
+    for alias in ["P${#}", "P${##}"] {
+        let mut source = bus_context("");
+        let sheet = source.project().unwrap().sheet_target();
+        for (i, name) in ["P1", alias, "P2"].into_iter().enumerate() {
+            wired_marker(&mut source, sheet, i as i64 * 24 * GRID_NM, name, "global");
+        }
+        check_marker_group(source.project().unwrap(), sheet);
+        assert_capture_group_refusal(&mut source, json!({"name":"Whole","sheet":sheet.id()}));
+        check_marker_group(source.project().unwrap(), sheet);
+    }
+}
+
+/// Excluding an earlier sibling renumbers the selected child from three to two,
+/// whether captured through its parent, as a whole sheet, or with an exposed port.
+#[test]
+fn capture_checks_omitted_siblings_and_exposed_selections() {
+    let mut source = bus_context("");
+    let root = source.project().unwrap().sheet_target();
+    for (x, name) in [(0, "Omitted"), (48, "Kept")] {
+        apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":name,"x_nm":x*GRID_NM,"y_nm":0}));
+    }
+    let child = source.project().unwrap().sheets().find(|s| s.name == "Kept").unwrap().target;
+    wired_markers(&mut source, child, ["P3", "P${#}", "P2"]);
+    apply(&mut source, hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"Port","direction":"input","x_nm":0,"y_nm":16*GRID_NM}));
+    let before = source.snapshot().unwrap();
+    check_marker_group(&before, child);
+    assert_capture_group_refusal(&mut source, json!({"name":"Whole child","sheet":child.id()}));
+    let symbol = before.sheet_symbols().iter().find(|s| s.child == child.id()).unwrap();
+    let selected = json!({
+        "name":"Subtree","sheet":root.id(),"objects":[format!("sheet-symbol-{}",symbol.id)],
+        "items":{"symbols":[],"wires":[],"net_labels":[]}
+    });
+    assert_capture_group_refusal(&mut source, selected);
+    let view = before.for_sheet(child).unwrap();
+    let exposed = json!({
+        "name":"Exposed","sheet":child.id(),"objects":[format!("label-{}",view.labels[0].id)],
+        "items":{"symbols":view.symbols().iter().map(|s| s.id()).collect::<Vec<_>>(),
+                 "wires":view.wires().iter().map(|w| w.id()).collect::<Vec<_>>(),
+                 "net_labels":view.net_labels().iter().map(|l| l.object_id()).collect::<Vec<_>>()}
+    });
+    assert_capture_group_refusal(&mut source, exposed);
+}
+
+/// A second selected descendant must not acquire a global (including a link to
+/// the first copy) just because its page number now matches a literal anchor.
+#[test]
+fn repeat_descendant_cannot_join_local_to_global() {
+    for (wrapped, load) in [(false, 0), (true, 0), (true, net_labels::MAX_LABELS)] {
+        let mut source = bus_context("");
+        let root = source.project().unwrap().sheet_target();
+        if wrapped {
+            for (i, (name, style)) in [("G[0..1]", "bus"), ("G0", "global"), ("G1", "local")].into_iter().enumerate() {
+                apply(&mut source, net_labels::ADD, json!({"name":name,"style":style,"x_nm":i as i64*24*GRID_NM,"y_nm":-16*GRID_NM}));
+            }
+        }
+        apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Filter","x_nm":0,"y_nm":0}));
+        let child = source.project().unwrap().sheets().find(|s| s.name == "Filter").unwrap().target;
+        wired_marker(&mut source, child, 0, "P${#}", "local");
+        wired_marker(&mut source, child, 24 * GRID_NM, if wrapped { "P4" } else { "P3" }, "global");
+        let view = source.project().unwrap().for_sheet(root).unwrap();
+        let capture = json!({
+            "name":"Page alias","sheet":root.id(),"expected_revision":source.revision(),
+            "objects":[format!("sheet-symbol-{}",view.sheet_symbols()[0].id)],
+            "items":{"symbols":[],"wires":[],"net_labels":view.net_labels().iter().map(|l| l.object_id()).collect::<Vec<_>>()}
+        });
+        let block = source.execute(CAPTURE, &capture).unwrap();
+        let mut target = bus_context("");
+        for i in 0..load {
+            apply(&mut target, net_labels::ADD, json!({"name":format!("NET{i}"),"style":"local","x_nm":i as i64*GRID_NM,"y_nm":0}));
+        }
+        let parent = target.project().unwrap().sheet_target();
+        apply(&mut target, INSERT, json!({"sheet":parent.id(),"text":block["block"],"x_nm":0,"y_nm":40*GRID_NM}));
+        let first = target.snapshot().unwrap();
+        let filter = first.sheets().find(|s| s.name == "Filter").unwrap();
+        let view = first.for_sheet(filter.target).unwrap();
+        let graph = first.electrical_connectivity();
+        let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+        assert_ne!(net(0), net(1));
+        assert_name_refusal(&mut target, block["block"].as_str().unwrap(), 80 * GRID_NM, "copied electrical group");
+    }
+}
+
 /// A collision with either the first copy or the host must not retarget B to C.
 /// A safe rename that moves A and B together must still work, including the
 /// implicit Title default, which resolves through the sheet name.
@@ -1136,7 +1234,9 @@ fn whole_sheet_rename_checks_original_wired_groups() {
                     break;
                 }
                 let before = target.snapshot().unwrap();
-                let mut params = json!({"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true});
+                let mut params = json!({
+                    "sheet":before.sheet_target().id(),"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true
+                });
                 let preview = target.execute(INSERT, &params).unwrap();
                 assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
                 params["dry_run"] = json!(false);
@@ -1213,7 +1313,9 @@ fn selected_root_and_descendant_share_global_groups() {
         let literal = root_global_block(wrapped, "Filter");
         for (x, text) in [(0, &dynamic), (96 * GRID_NM, &literal)] {
             let before = target.snapshot().unwrap();
-            let mut params = json!({"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true});
+            let mut params = json!({
+                "sheet":before.sheet_target().id(),"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true
+            });
             let preview = target.execute(INSERT, &params).unwrap();
             assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
             assert_eq!(preview["block_preview"]["counts"]["sheets"], 1 + usize::from(wrapped));
