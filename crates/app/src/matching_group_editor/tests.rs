@@ -145,7 +145,34 @@ fn interact(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) {
 
 /// Click a named live target.
 fn click(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    reveal(h, handle);
     interact(h, "ui.click", json!({"window": 0, "target": {"handle": handle}}));
+}
+
+/// Scroll the window's form until `handle` is painted, as a person scrolls before clicking.
+/// The form scrolls vertically, so a control above or below the visible part has no handle
+/// until it is in view. Handles outside the form (footer, ribbon) are returned unchanged.
+/// Scrolls down first, then up; panics if the handle never appears.
+fn reveal(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    if !handle.starts_with("matching_groups:") {
+        return;
+    }
+    for step in 0..24 {
+        let handles = command(h, "ui.handles", json!({"window": 0, "prefix": "matching_groups:"})).unwrap();
+        let list = handles["handles"].as_array().cloned().unwrap_or_default();
+        if list.iter().any(|item| item["name"] == handle) {
+            return;
+        }
+        let anchor = list
+            .iter()
+            .find(|item| item["enabled"] == true)
+            .and_then(|item| item["name"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no painted control to scroll from: {handles}"));
+        let delta = if step < 8 { -200 } else { 200 };
+        interact(h, "ui.scroll", json!({"window": 0, "target": {"handle": anchor}, "delta_x": 0, "delta_y": delta}));
+    }
+    panic!("{handle} never scrolled into view");
 }
 
 /// Replace the text of a named field through ordinary focused input.
@@ -271,10 +298,9 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
     let expected = mipi(&fixture);
     let h = &mut fixture.h;
     let scope = open(h);
-    let handles = command(h, "ui.handles", json!({"window": 0, "prefix": "matching_groups:"})).unwrap();
-    let names: BTreeSet<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|handle| handle["name"].as_str()).collect();
+    // Members sit below the group's fields; `reveal` scrolls each control into view.
     for control in ["name", "filter", "add_net", "add_pair", "basis", "reference", "tolerance", "skew:enabled", "skew", "remove_member", "discard"] {
-        assert!(names.contains(format!("{scope}:{control}").as_str()), "{control}: {handles}");
+        reveal(h, &format!("{scope}:{control}"));
     }
     // Apply stays disabled until the draft changes, so the footer is checked through the handle list.
     let footer = command(h, "ui.handles", json!({"window": 0, "prefix": "dialog:matching_groups:"})).unwrap();
@@ -304,6 +330,8 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
     assert_eq!(window(h).selected, Some(id), "the created group stays selected");
 
     let evaluated = report(h).into_iter().find(|group| group["group"] == json!(id)).unwrap();
+    assert!(h.query_all_by_label(&status_label(Some(&evaluated))).next().is_some(), "the group list shows {}", evaluated["status"]);
+    reveal(h, &format!("{scope}:remove_member"));
     for row in evaluated["members"].as_array().unwrap() {
         assert_eq!(row["status"], "measured", "every member is routed: {row}");
         let length = units::label(row["length_nm"].as_i64().unwrap(), unit);
@@ -317,7 +345,6 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
             assert_eq!(cells[4], units::label(row["pair"]["skew_nm"].as_i64().unwrap(), unit));
         }
     }
-    assert!(h.query_all_by_label(&status_label(Some(&evaluated))).next().is_some(), "the group list shows {}", evaluated["status"]);
     assert_unelided(h);
     h.set_size(egui::vec2(1000., 700.));
     h.run();
