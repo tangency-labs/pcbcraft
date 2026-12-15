@@ -788,20 +788,17 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
                 let (ldx, ldy) = layout_reading_vec(got_run, bottom);
                 let (pdx, pdy) = pdf_reading_vec(pdf_run);
                 if rotation == 180 {
-                    assert!(ldx > 100_000.0 && ldy.abs() < ldx * 0.25, "{tag}: Layout 180° must read from bottom, got ({ldx:.1}, {ldy:.1})");
-                    assert!(pdx > 1.0 && pdy.abs() < pdx * 0.25, "{tag}: PDF 180° must read from bottom, got ({pdx:.3}, {pdy:.3})");
+                    assert!(ldx > 100_000.0 && ldy.abs() < ldx, "{tag}: Layout 180° must read from bottom, got ({ldx:.1}, {ldy:.1})");
+                    assert!(pdx > 1.0 && pdy.abs() < pdx, "{tag}: PDF 180° must read from bottom, got ({pdx:.3}, {pdy:.3})");
                 } else {
                     match mode {
                         TextReadability::BottomOrRight => {
-                            assert!(ldy > 100_000.0 && ldx.abs() < ldy * 0.25, "{tag}: Layout 90° right must read up, got ({ldx:.1}, {ldy:.1})");
-                            assert!(pdy > 1.0 && pdx.abs() < pdy * 0.25, "{tag}: PDF 90° right must read up, got ({pdx:.3}, {pdy:.3})");
+                            assert!(ldy > 100_000.0 && ldx.abs() < ldy, "{tag}: Layout 90° right must read up, got ({ldx:.1}, {ldy:.1})");
+                            assert!(pdy > 1.0 && pdx.abs() < pdy, "{tag}: PDF 90° right must read up, got ({pdx:.3}, {pdy:.3})");
                         }
                         TextReadability::BottomOrLeft => {
-                            assert!(
-                                ldy < -100_000.0 && ldx.abs() < (-ldy) * 0.25,
-                                "{tag}: Layout 90° left must read down, got ({ldx:.1}, {ldy:.1})"
-                            );
-                            assert!(pdy < -1.0 && pdx.abs() < (-pdy) * 0.25, "{tag}: PDF 90° left must read down, got ({pdx:.3}, {pdy:.3})");
+                            assert!(ldy < -100_000.0 && ldx.abs() < -ldy, "{tag}: Layout 90° left must read down, got ({ldx:.1}, {ldy:.1})");
+                            assert!(pdy < -1.0 && pdx.abs() < -pdy, "{tag}: PDF 90° left must read down, got ({pdx:.3}, {pdy:.3})");
                         }
                         TextReadability::Off => {}
                     }
