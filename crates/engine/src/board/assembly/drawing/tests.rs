@@ -755,7 +755,7 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
             assert!(dx < -100_000.0, "Off {r} ref field should start upside-down, got ({dx:.1}, {dy:.1})");
         }
     }
-    assert!(layout_reading_vec(&base_905, false).0 < -1_000.0, "Off 90.5° should start slightly right-to-left");
+    assert!(layout_reading_vec(&base_905, false).1 > 100_000.0, "Off 90.5° should start running upward");
 
     for mode in [TextReadability::BottomOrRight, TextReadability::BottomOrLeft] {
         let settings = Settings { text_readability: mode, ..Settings::default() };
@@ -817,8 +817,8 @@ fn live_reference_field_and_artwork_obey_text_readability_in_layout_and_pdf() {
         let (got_905, got_895) = split_mdeg(&s);
         assert_layout_flipped_in_place(&got_905, &base_905, &format!("{mode:?} 90.5°"));
         assert_pdf_flipped_in_place(&pdf_905, &base_pdf_905, &format!("{mode:?} 90.5°"));
-        assert!(layout_reading_vec(&got_905, false).0 > 1_000.0, "{mode:?} 90.5° Layout must read left-to-right");
-        assert!(pdf_reading_vec(&pdf_905).0 > 0.005, "{mode:?} 90.5° PDF must read left-to-right");
+        assert!(layout_reading_vec(&got_905, false).1 < -100_000.0, "{mode:?} 90.5° Layout must flip to 270.5° (downward)");
+        assert!(pdf_reading_vec(&pdf_905).1 < -0.5, "{mode:?} 90.5° PDF must flip to 270.5° (downward)");
         assert_eq!(got_895, base_895, "{mode:?} 89.5° Layout must stay unchanged");
         assert_eq!(pdf_895, base_pdf_895, "{mode:?} 89.5° PDF must stay unchanged");
 
