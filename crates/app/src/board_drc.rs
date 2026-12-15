@@ -774,12 +774,13 @@ impl crate::PcbApp {
     /// Select the objects a report names in the active board view and frame them, or center on
     /// `at` when they have no drawable bounds. Filters, tools in use and hidden layers are
     /// treated as for a design check finding. A view that shows another board is left alone.
-    /// A frame that must wait for uncovered canvas is owned by the DRC card, which cancels it
-    /// when it closes, reruns or goes out of date.
-    pub(super) fn focus_reported_items(&mut self, at: Point, board: BoardTarget, items: &[String]) {
-        let Some(view) = self.session.project().and_then(|project| project.board_view(board)) else { return };
+    /// Returns whether the frame waits for uncovered canvas; the DRC card's own caller records
+    /// that, so closing, rerunning or invalidating the card cancels it, while other reports keep
+    /// their frame.
+    pub(super) fn focus_reported_items(&mut self, at: Point, board: BoardTarget, items: &[String]) -> bool {
+        let Some(view) = self.session.project().and_then(|project| project.board_view(board)) else { return false };
         if self.views.active.board.target != Some(board) {
-            return;
+            return false;
         }
         let mut editable = finding_selection(items, view);
         let bounds = self.views.active.camera.board_finding_bounds(view, items);
@@ -797,10 +798,10 @@ impl crate::PcbApp {
         } else {
             !camera.frame_bounds(bounds) && camera.request_frame(bounds)
         };
-        self.views.active.board.drc.set_deferred_frame_hint(deferred);
         if !hidden.is_empty() {
             self.message = Some(format!("Shown objects are on hidden layers: {}.", hidden.join(", ")));
         }
+        deferred
     }
 
     /// Select a finding's objects in the active board view, which owns the results card, and

@@ -1947,7 +1947,8 @@ impl PcbApp {
                     self.repaint_editors(ui.ctx());
                 }
                 crate::board_drc::Action::FocusItems { at, board, items } => {
-                    self.focus_reported_items(at, board, &items);
+                    let deferred = self.focus_reported_items(at, board, &items);
+                    self.views.active.board.drc.set_deferred_frame_hint(deferred);
                     self.repaint_editors(ui.ctx());
                 }
                 crate::board_drc::Action::Waive { index } => self.open_waive(index),
