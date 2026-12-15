@@ -94,15 +94,12 @@ impl Connectivity {
     /// Persistent net UUID for an accepted net membership index, matching [`Self::airwire_net`]
     /// so visibility checks can skip building live MST airwires for hidden nets.
     pub(super) fn membership_net(&self, membership: usize) -> Option<Uuid> {
-        self.pad_nets
-            .values()
-            .find_map(|&(net, pad_membership)| (pad_membership == membership).then_some(net))
-            .or_else(|| {
-                self.net_memberships
-                    .iter()
-                    .zip(&self.net_ids)
-                    .find_map(|(island_membership, id)| (*island_membership == Some(membership)).then_some(*id).flatten())
-            })
+        self.pad_nets.values().find_map(|&(net, pad_membership)| (pad_membership == membership).then_some(net)).or_else(|| {
+            self.net_memberships
+                .iter()
+                .zip(&self.net_ids)
+                .find_map(|(island_membership, id)| (*island_membership == Some(membership)).then_some(*id).flatten())
+        })
     }
 
     /// Every persistent net with pads on this board, with its accepted membership and pad count.

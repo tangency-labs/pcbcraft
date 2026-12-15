@@ -1202,11 +1202,7 @@ fn live_ratsnest_cache_reuses_unchanged_preview_and_skips_hidden_nets() {
     let builds_after_a = h.state().views.active.board.live_ratsnest_cache.route_builds;
     assert!(builds_after_a >= 1);
     h.run_steps(5);
-    assert_eq!(
-        h.state().views.active.board.live_ratsnest_cache.route_builds,
-        builds_after_a,
-        "unchanged route preview must reuse cached live MST"
-    );
+    assert_eq!(h.state().views.active.board.live_ratsnest_cache.route_builds, builds_after_a, "unchanged route preview must reuse cached live MST");
 
     h.hover_at(mid_b);
     h.run_steps(40);

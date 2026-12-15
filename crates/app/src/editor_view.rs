@@ -678,8 +678,7 @@ impl LiveRatsnestCache {
         {
             self.route_builds += 1;
         }
-        let lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]> =
-            board.ratsnest_live_for_net(&connectivity.copper, net, &preview).ok()?.into();
+        let lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]> = board.ratsnest_live_for_net(&connectivity.copper, net, &preview).ok()?.into();
         if let Some(input) = source {
             self.route = Some(LiveRouteRatsnestCache {
                 key: LiveRouteRatsnestKey { source: input, board: board.target, net, preview },
@@ -735,8 +734,7 @@ impl LiveRatsnestCache {
         );
         let copper_owned = if connectivity.is_none() { board.copper().ok() } else { None };
         if let Some(copper_ref) = connectivity.map(|c| &c.copper).or(copper_owned.as_ref())
-            && let Ok(contacted) =
-                board.ratsnest_moved_footprint_nets(copper_ref, &footprint.id, draft.position, draft.rotation, draft.bottom)
+            && let Ok(contacted) = board.ratsnest_moved_footprint_nets(copper_ref, &footprint.id, draft.position, draft.rotation, draft.bottom)
         {
             nets.extend(contacted);
         }

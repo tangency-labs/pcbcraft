@@ -788,10 +788,7 @@ fn moved_footprint_nets_detects_unmapped_pad_bridging_tracks() {
         ]),
     ] {
         session
-            .apply(
-                super::super::track::ADD_TRACKS,
-                &json!({"layer":front,"width_nm":100_000,"points":points,"expected_revision":session.revision()}),
-            )
+            .apply(super::super::track::ADD_TRACKS, &json!({"layer":front,"width_nm":100_000,"points":points,"expected_revision":session.revision()}))
             .unwrap();
     }
     let net = {

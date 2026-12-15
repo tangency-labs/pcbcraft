@@ -361,9 +361,8 @@ impl BoardView<'_> {
         } else {
             super::track::carry(self, after, &BTreeSet::from([footprint.to_owned()])).map_err(str::to_owned)?
         };
-        let moved_lands = moved_number
-            .map(|number| super::track::lands_from_footprints(after.footprints_where(|f| f.id == number)))
-            .unwrap_or_default();
+        let moved_lands =
+            moved_number.map(|number| super::track::lands_from_footprints(after.footprints_where(|f| f.id == number))).unwrap_or_default();
         moved_lands.iter().try_for_each(super::track::Land::validate_material)?;
         let carried_boxes: Vec<[f64; 4]> = carried.iter().map(track_bounds).collect();
         let mut moved_boxes: Vec<[f64; 4]> = moved_lands.iter().map(|land| land.contour().bounds()).collect();

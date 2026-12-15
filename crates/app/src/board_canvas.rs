@@ -987,9 +987,7 @@ pub(super) fn show(
                 if let Some(conn) = connectivity.as_deref() {
                     nets.extend(ref_fp.pads.iter().filter_map(|pad| conn.pad_membership(ref_id, &pad.number)));
                 }
-                nets.extend(
-                    ratsnest.lines.iter().filter(|line| line.from.footprint == ref_id || line.to.footprint == ref_id).map(|line| line.net),
-                );
+                nets.extend(ratsnest.lines.iter().filter(|line| line.from.footprint == ref_id || line.to.footprint == ref_id).map(|line| line.net));
                 nets
             })
         });
@@ -1029,8 +1027,7 @@ pub(super) fn show(
         // topology updates immediately before the edit is committed. Only substitute live route
         // airwires when the track painter will actually paint the draft on this frame.
         let route_draft_visible = route.consumed && state.tracks.route_draft_visible(&response);
-        let live_route_lines = if route_draft_visible
-            && let (Some(preview), Some(conn)) = (state.tracks.live_route_preview(), connectivity.as_ref())
+        let live_route_lines = if route_draft_visible && let (Some(preview), Some(conn)) = (state.tracks.live_route_preview(), connectivity.as_ref())
         {
             // Opposite-side pads can share a centre. Keep the layer-aware snap's identity.
             let routed_net = match state.tracks.route_contact() {
@@ -1049,8 +1046,7 @@ pub(super) fn show(
         };
 
         let live_move_lines = if let Some((draft, footprint)) = draft {
-            let affected_nets =
-                state.live_ratsnest_cache.move_affected_nets(project, source, connectivity.as_ref(), footprint, draft, ratsnest);
+            let affected_nets = state.live_ratsnest_cache.move_affected_nets(project, source, connectivity.as_ref(), footprint, draft, ratsnest);
             let visible_nets: Vec<usize> = affected_nets
                 .iter()
                 .copied()
