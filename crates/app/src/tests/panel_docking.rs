@@ -550,6 +550,7 @@ fn automatic_review_waits_for_a_panel_drag_and_resize() {
     for cancel in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut h = fixture(true);
+        manufacturing::prepare_resistor_board_for_export(&mut h);
         manufacturing::queue_canvas_export(&mut h);
         let editor = h.state().views.active.id();
         assert_eq!(h.state().views.active.panels[FILTERS].position(), Position::Right);
@@ -585,6 +586,7 @@ fn automatic_review_waits_for_a_panel_drag_and_resize() {
     let mut h = fixture(true);
     h.set_size(egui::vec2(1800., 950.));
     h.run();
+    manufacturing::prepare_resistor_board_for_export(&mut h);
     manufacturing::queue_canvas_export(&mut h);
     let ctx = h.ctx.clone();
     h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();

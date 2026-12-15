@@ -953,6 +953,21 @@ pub(crate) fn pending_canvas_export() -> Harness<'static, PcbApp> {
     h
 }
 
+/// Place the starter resistor footprint and initialize 2-layer board setup so Output Setup can export.
+pub(crate) fn prepare_resistor_board_for_export(h: &mut Harness<'_, PcbApp>) {
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":2,"x_nm":0,"y_nm":0,"expected_revision":revision}),
+    );
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    h.run();
+}
+
 /// Give a configured canvas fixture a closed outline and start its real fabrication save.
 pub(crate) fn queue_canvas_export(h: &mut Harness<'_, PcbApp>) {
     let outline = super::board_tracks::layer_named(h, "Board Outline");

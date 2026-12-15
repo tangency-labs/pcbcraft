@@ -1281,6 +1281,7 @@ fn automatic_review_waits_for_a_pane_drag_to_finish_or_cancel() {
     for mode in ["detach", "dock_back", "escape"] {
         let dir = tempfile::tempdir().unwrap();
         let (mut h, peers) = many_windows();
+        manufacturing::prepare_resistor_board_for_export(&mut h);
         click(&mut h, "Choose workspace");
         click(&mut h, "PCB Layout");
         let ctx = h.ctx.clone();
