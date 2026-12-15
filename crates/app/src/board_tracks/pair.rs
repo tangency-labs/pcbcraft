@@ -1075,7 +1075,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         out.error = Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
         return;
     }
-    let fixed: Vec<Point> = draft.points[..1].iter().copied().chain(points).collect();
+    let fixed: Vec<Point> = draft.points.first().copied().into_iter().chain(points).collect();
     out.advanced = fixed != draft.points;
     draft.points = fixed;
     // The checked steps count from the join; the draft's count from the start pads' midpoint.
