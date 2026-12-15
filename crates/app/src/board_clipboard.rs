@@ -126,6 +126,11 @@ fn classify(state: &BoardState, via: impl Fn(&Uuid) -> bool, arc: impl Fn(&Uuid)
 pub(super) fn any_selected(state: &BoardState) -> bool {
     !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
 }
+/// The selected footprint when nothing else on the board is selected with it.
+pub(super) fn single_footprint(state: &BoardState) -> Option<&String> {
+    let alone = state.selection.len() == 1 && state.tracks.selected.is_empty() && !state.drawing.any_selected() && !state.zones.any_selected();
+    state.selection.iter().next().filter(|_| alone)
+}
 /// A single actionable straight track for width editing. Its lock is not a read-only constraint.
 pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -> Option<Uuid> {
     selected_visible_track(view, board).filter(|track| !track.locked).map(|track| track.id)
@@ -551,6 +556,7 @@ impl PcbApp {
             Default::default(),
             self.preferences.units,
             &self.keymap,
+            None,
             None,
         );
         if pointer.is_some() {
