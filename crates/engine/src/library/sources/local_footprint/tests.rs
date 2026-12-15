@@ -734,15 +734,8 @@ fn packaged_reference_image_footprint_previews_and_applies_while_standalone_expo
     }
 }
 
-/// Preview runs the same non-publishing candidate preparation checks as Apply, so a board with a
-/// circular track refuses the footprint change on both Preview and Apply without mutating state.
-#[test]
-fn preview_and_apply_both_refuse_footprint_change_beside_unchanged_arc() {
-    use crate::{
-        board::arc::{ArcTrack, Direction, SET_ARCS, UNSUPPORTED},
-        schematic::Point,
-    };
-
+/// Place the two connectors on a configured board and return the target instance and front copper layer.
+fn configured_connector_board() -> (Session, String, uuid::Uuid) {
     let (mut session, _, first, _) = two_connector_board(false);
     if session.project().unwrap().boards().next().unwrap().setup().is_none() {
         session
@@ -752,19 +745,28 @@ fn preview_and_apply_both_refuse_footprint_change_beside_unchanged_arc() {
             )
             .unwrap();
     }
-    let (board_id, front) = {
-        let project = session.project().unwrap();
-        let board = project.boards().next().unwrap();
-        let front = board
-            .setup()
-            .unwrap()
-            .layers()
-            .iter()
-            .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper && layer.side == Some(crate::board::setup::Side::Front))
-            .unwrap()
-            .id;
-        (project.board_target().unwrap().board, front)
+    let board = session.project().unwrap().boards().next().unwrap();
+    let front = board
+        .setup()
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper && layer.side == Some(crate::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    (session, first, front)
+}
+
+/// An unrelated circular track stays in place across preview, the one-step footprint edit and Undo.
+#[test]
+fn preview_and_apply_preserve_an_unrelated_arc() {
+    use crate::{
+        board::arc::{ArcTrack, Direction, SET_ARCS},
+        schematic::Point,
     };
+
+    let (mut session, first, front) = configured_connector_board();
+    let board_id = session.project().unwrap().board_target().unwrap().board;
     let arc = ArcTrack {
         id: uuid::Uuid::from_u128(0xa11c),
         layer: front,
@@ -776,13 +778,79 @@ fn preview_and_apply_both_refuse_footprint_change_beside_unchanged_arc() {
     };
     session.apply(SET_ARCS, &json!({"board":board_id,"expected_revision":session.revision(),"arcs":[arc]})).unwrap();
 
-    let draft_json = serde_json::to_value(forked_widened_footprint(&session, &first, 250_000)).unwrap();
     let before = session.snapshot().unwrap();
-    let rev = session.revision();
+    assert_eq!(before.board.arcs, [arc]);
+    let (rev, steps) = (session.revision(), session.undo.len());
+    let draft = forked_widened_footprint(&session, &first, 250_000);
+    let params = json!({"part_instance":first,"item":draft,"expected_revision":rev});
+    let preview = session.execute(PREVIEW_LOCAL_FOOTPRINT, &params).unwrap();
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["delta"]["pads"][0]["number"], "1");
+    assert_eq!(preview["delta"]["pads"][0]["loose_ends"], json!([]));
+    assert_eq!((session.revision(), session.undo.len()), (rev, steps));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+
+    let applied = session.execute(APPLY_LOCAL_FOOTPRINT, &params).unwrap();
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["delta"], preview["delta"]);
+    assert_eq!((session.revision(), session.undo.len()), (rev + 1, steps + 1));
+    let after = session.snapshot().unwrap();
+    assert_eq!(after.board.arcs, before.board.arcs);
+    let placement = after.board.footprint_for_part_instance(part_instance_key(&first).unwrap()).unwrap();
+    let definition = after.board.definition_for(placement).unwrap();
+    assert_eq!(definition.id, applied["local_footprint"]["id"]);
+    assert_eq!(definition.pads.iter().find(|pad| pad.number == "1").unwrap().width_nm, 1_250_000);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(session.project().unwrap().board == before.board);
+}
+
+/// Candidate preparation still refuses changing a footprint beside stored teardrops. Preview
+/// must report the same refusal as Apply without publishing the candidate or changing history.
+#[test]
+fn preview_and_apply_both_refuse_footprint_change_beside_unchanged_teardrop() {
+    use crate::{
+        board::{
+            setup::LayerPurpose,
+            teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED},
+        },
+        schematic::Point,
+    };
+
+    let (mut session, first, front) = configured_connector_board();
+    let view = session.project().unwrap().boards().next().unwrap();
+    let board = view.target.board;
+    let outline = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [(-5_000_000, -5_000_000), (25_000_000, -5_000_000), (25_000_000, 45_000_000), (-5_000_000, 45_000_000)]
+        .map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    session
+        .apply(crate::ADD_DRAWING, &json!({"board":board,"layer":outline,"points":corners,"closed":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let at = Point { x_nm: 0, y_nm: 20_000_000 };
+    let end = Point { x_nm: 600_000, ..at };
+    session
+        .apply(
+            crate::ADD_VIA,
+            &json!({"board":board,"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.apply(crate::ADD_TRACKS, &json!({"layer":front,"width_nm":100_000,"points":[at,end],"expected_revision":session.revision()})).unwrap();
+    let view = session.project().unwrap().boards().next().unwrap();
+    let record = Record {
+        id: uuid::Uuid::from_u128(0x7ea1),
+        via: view.vias()[0].id,
+        track: view.tracks()[0].id,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    session.apply(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":session.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
+    let before = session.snapshot().unwrap();
+    assert_eq!(before.board.teardrops, [record]);
+    let (rev, steps) = (session.revision(), session.undo.len());
+    let draft = forked_widened_footprint(&session, &first, 250_000);
+    let params = json!({"part_instance":first,"item":draft,"expected_revision":rev});
     for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
-        let err = session.execute(command, &json!({"part_instance":first,"item":draft_json,"expected_revision":rev})).unwrap_err();
-        assert!(matches!(&err, CommandError::Unavailable(msg) if msg.contains(UNSUPPORTED)), "{command}: {err:?}");
-        assert_eq!(session.revision(), rev);
+        let err = session.execute(command, &params).unwrap_err();
+        assert!(matches!(&err, CommandError::Unavailable(msg) if msg == UNSUPPORTED), "{command}: {err:?}");
+        assert_eq!((session.revision(), session.undo.len()), (rev, steps));
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     }
 }
