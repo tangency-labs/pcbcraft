@@ -1162,20 +1162,20 @@ fn user_graphics(
     };
     let mut graphics: Vec<_> =
         super::user_artwork::placed_paths(&artwork, &fields, (reference, &value), readability, |layer| resolve(layer).is_some())
-        .filter_map(|(local_layer, path)| {
-            Some(UserGraphicView {
-                layer: resolve(local_layer)?,
-                copper_owner: match local_layer {
-                    super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
-                    _ => None,
-                },
-                points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
-                closed: path.closed,
-                stroke_nm: path.stroke_nm,
-                triangles: path.triangles,
+            .filter_map(|(local_layer, path)| {
+                Some(UserGraphicView {
+                    layer: resolve(local_layer)?,
+                    copper_owner: match local_layer {
+                        super::user_artwork::LayerRef::Copper { owner, .. } => Some(owner.clone()),
+                        _ => None,
+                    },
+                    points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
+                    closed: path.closed,
+                    stroke_nm: path.stroke_nm,
+                    triangles: path.triangles,
+                })
             })
-        })
-        .collect();
+            .collect();
     if (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
         && let Some(layer) =
             project.boards().next().and_then(|board| board.layers().into_iter().find(|layer| layer.purpose == super::setup::LayerPurpose::Outline))
