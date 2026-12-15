@@ -5711,7 +5711,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::reference_check::CHECK,
         title: "Check Reference Copper",
-        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net references, optionally checking a minimum edge margin. Does not refill or certify terminal continuity.",
+        summary: "Check retained reference copper under one straight track. Optionally checks minimum edge margin and return-via distance without refilling or certifying terminal continuity.",
         params: &[
             Param { required: true, summary: "Physical board UUID from inspection", ..BOARD },
             Param { name: "track", required: true, summary: "Straight track UUID on the addressed board", kind: ParamKind::TrackId },
@@ -5738,6 +5738,12 @@ const CATALOG: &[Command] = &[
                 name: "minimum_edge_margin_nm",
                 required: false,
                 summary: "Request-local minimum separation from the conductor edge to the united expected-net reference copper boundary",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "maximum_return_via_distance_nm",
+                required: false,
+                summary: "Request-local maximum center distance to a through return via joining the reference planes at a straight-route layer change",
                 kind: ParamKind::RuleLength,
             },
         ],
