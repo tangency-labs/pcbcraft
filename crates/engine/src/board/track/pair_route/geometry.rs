@@ -152,7 +152,8 @@ pub(crate) fn check_turns(points: &[Point], numbers: &[usize]) -> Result<(), Str
 }
 
 /// Both [`check_segments`] and [`check_turns`] for a centerline without sideways steps, naming
-/// points and segments by their own indices.
+/// points and segments by their own indices. Only the tests check a whole centerline at once.
+#[cfg(test)]
 pub(crate) fn check_centerline(points: &[Point]) -> Result<(), String> {
     check_segments(points, |_| false)?;
     check_turns(points, &(0..points.len()).collect::<Vec<_>>())
