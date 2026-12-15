@@ -500,7 +500,7 @@ impl PcbApp {
                 self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 ctx.request_repaint();
             }
-            let awaiting_preview = (tracks.segment.is_some() || tracks.planning.validation_current())
+            let awaiting_preview = (tracks.segment.is_some() || tracks.planning.validation_current() || tracks.pair.routing())
                 && !tracks.preparation.ready()
                 && tracks.preparation.refusal().is_none();
             let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes);
