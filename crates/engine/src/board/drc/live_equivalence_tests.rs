@@ -369,12 +369,8 @@ impl LiveHarness {
                 "{step_tag}: combined live total differs from full DRC"
             );
             if copper.report().total == copper.report().violations.len() {
-                let mut combined = Findings::new(Page {
-                    offset: 0,
-                    after: None,
-                    limit: (copper.report().total + placement_all.len()).max(1),
-                    fingerprint: None,
-                });
+                let mut combined =
+                    Findings::new(Page { offset: 0, after: None, limit: (copper.report().total + placement_all.len()).max(1), fingerprint: None });
                 for violation in copper.report().violations.iter().chain(&placement_all) {
                     combined.push(violation.clone());
                 }
@@ -670,16 +666,10 @@ fn scripted_edit_sequence_matches_full_drc_across_all_live_kinds() {
     harness.step("resize via drill", SET_VIA_SIZE, json!({"vias": [v_hole], "via_diameter_nm": 700_000, "via_drill_nm": 450_000}), false);
 
     let nets = harness.session.project().unwrap().inspect_net_registry().unwrap()["nets"].as_array().unwrap().clone();
-    let same_net = nets
-        .iter()
-        .find(|r| r["name"].as_str() == Some(h0_pad1_net.as_str()))
-        .map(|r| json!({"kind": "derived", "anchor": r["anchor"]}))
-        .unwrap();
-    let other_net = nets
-        .iter()
-        .find(|r| r["name"].as_str() != Some(h0_pad1_net.as_str()))
-        .map(|r| json!({"kind": "derived", "anchor": r["anchor"]}))
-        .unwrap();
+    let same_net =
+        nets.iter().find(|r| r["name"].as_str() == Some(h0_pad1_net.as_str())).map(|r| json!({"kind": "derived", "anchor": r["anchor"]})).unwrap();
+    let other_net =
+        nets.iter().find(|r| r["name"].as_str() != Some(h0_pad1_net.as_str())).map(|r| json!({"kind": "derived", "anchor": r["anchor"]})).unwrap();
     harness.step("assign via to same net", SET_VIA_NET, json!({"vias": [v_hole], "target": same_net}), false);
     harness.step("assign via to other net", SET_VIA_NET, json!({"vias": [v_hole], "target": other_net}), false);
     harness.step("return via to automatic net", SET_VIA_NET, json!({"vias": [v_hole], "automatic": true}), false);
