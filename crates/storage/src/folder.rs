@@ -14,6 +14,10 @@ use std::{
 };
 
 const TRANSACTION: &str = ".pcbcraft-save";
+
+/// The refusal for a folder whose interrupted save has not been recovered, which a reader that
+/// must not write, such as [`crate::preview`], returns instead of recovering it.
+pub const RECOVERY_PENDING: &str = "Project folder needs recovery, but its save lock is not writable. Open a writable copy to recover it.";
 const JOURNAL_LIMIT: usize = 4 * 1024 * 1024;
 /// Names that Windows reads as a device, not a file, when they come before the first dot of a
 /// file or folder name in a usual (not `\\?\`) path, so `C:\…\con.r2.json` means the console
@@ -707,7 +711,7 @@ fn require_no_journal(root: &Path) -> Result<(), String> {
     match fs::symlink_metadata(root.join(TRANSACTION)) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(error(e)),
-        Ok(_) => Err("Project folder needs recovery, but its save lock is not writable. Open a writable copy to recover it.".to_owned()),
+        Ok(_) => Err(RECOVERY_PENDING.to_owned()),
     }
 }
 

@@ -110,3 +110,56 @@ fn a_live_client_starts_a_project_from_a_template() {
     click_handle(&mut h, "home:new_from_template");
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::NewFromTemplate)));
 }
+
+/// An edit made while the template is read, after the unsaved-work question, refuses the form, so
+/// Create cannot replace work that question did not cover. The job reports failed with the reason.
+#[test]
+fn an_edit_while_the_template_is_read_refuses_the_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = template(dir.path());
+    let mut h = home();
+    let ctx = h.ctx.clone();
+    h.state_mut().session.apply("project.new", &json!({"name":"Current"})).unwrap();
+    h.state_mut().files.open_project_source = Some(path);
+    h.state_mut().pick_template(&ctx);
+    assert!(h.state().files.busy());
+    let revision = h.state().session.revision();
+    let edit = json!({"scope":"project","name":"Company","value":"Edited","expected_revision":revision});
+    h.state_mut().session.apply("parameter.set", &edit).unwrap();
+    finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let files = h.state().files.inspect(&h.state().session);
+    assert_eq!((&files["last"]["operation"], &files["last"]["status"]), (&json!("pick_template"), &json!("failed")), "{files}");
+    let message = h.state().message.clone().unwrap_or_default();
+    assert!(message.contains("changed while the template was being read"), "{message}");
+    assert_eq!(h.state().session.project().unwrap().name, "Current");
+}
+
+/// A template folder with an interrupted save is refused with a reason that says how to recover
+/// it, and choosing it writes nothing: its journal and documents stay as they were.
+#[test]
+fn a_template_awaiting_recovery_is_refused_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("Base board");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Base board"})).unwrap();
+    let documents = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    pcbcraft_storage::save(&root, None, &documents, &mut |_| Ok(())).unwrap();
+    let journal = root.join(".pcbcraft-save");
+    std::fs::write(&journal, b"interrupted").unwrap();
+    let listing = |root: &std::path::Path| {
+        let mut names: Vec<_> = std::fs::read_dir(root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = listing(&root);
+    let mut h = home();
+    h.state_mut().files.open_project_source = Some(root.clone());
+    click_handle(&mut h, "home:new_from_template");
+    finish_file(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let message = h.state().message.clone().unwrap_or_default();
+    assert!(message.contains("has an interrupted save. Open it with File › Open to recover it"), "{message}");
+    assert_eq!(std::fs::read(&journal).unwrap(), b"interrupted");
+    assert_eq!(listing(&root), before);
+}

@@ -44,6 +44,13 @@ impl Edit {
         let values = PROJECT_STANDARD.map(|name| kept.get(name).cloned().unwrap_or_default());
         Self { template, revision, name: String::new(), values, focused: false, creating: false, error: None }
     }
+
+    /// Whether Create started a copy that the form still waits for. Cancel and closing are
+    /// refused meanwhile; the caller also checks that the file job still runs, because the flag
+    /// is only cleared when the form is next drawn.
+    pub(crate) fn creating(&self) -> bool {
+        self.creating
+    }
 }
 
 /// The standard project parameters a new project starts with: the template's, except its

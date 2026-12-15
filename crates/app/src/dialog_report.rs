@@ -32,10 +32,10 @@ pub(crate) struct DialogReport {
     /// A named UI target the dialog publishes to cancel or close it without applying anything.
     /// Dialogs bound to a view, sheet or document name it from that identity, so the target is
     /// unique while the dialog is drawn. The Add library action menu has none, and neither has
-    /// a KiCad import while it loads; see `describe`.
+    /// a KiCad import while it loads or New from Template while it copies; see `describe`.
     pub(crate) dismiss: Option<Cow<'static, str>>,
-    /// While a KiCad import loads, the `file.operation.id` that `file.abandon` takes to stop
-    /// waiting for it; UI input is refused while the file job runs, so no click can close it.
+    /// While a KiCad import loads, or New from Template makes its copy, the `file.operation.id`
+    /// that `file.abandon` takes to stop waiting for it; no click can close the dialog meanwhile.
     pub(crate) abandon: Option<u64>,
     /// A window command that closes the dialog without UI input, for a client whose editor
     /// window lacks the focus `ui.click` needs: the finished KiCad import report has one.
@@ -83,8 +83,9 @@ pub(crate) enum Blocker {
 
 impl Blocker {
     /// The refusal for `command`, naming the blocker and how to clear it: the dialog's dismiss
-    /// target, `file.abandon` with the operation ID for a loading import, or Escape for the Add
-    /// library menu, the via net menu and command search, which have no target to click.
+    /// target, `file.abandon` with the operation ID for a loading import or a template copy, or
+    /// Escape for the Add library menu, the via net menu and command search, which have no target
+    /// to click.
     pub(crate) fn message(&self, command: &str) -> String {
         match self {
             Self::Dialog(report) if report.kind == ADD_LIBRARY => format!(
@@ -99,8 +100,13 @@ impl Blocker {
                 "Command search is open in window {window}. Press Escape to close it (`ui.key` in window {window}) before running `{command}`",
                 window = report.window
             ),
-            Self::Dialog(DialogReport { dismiss: None, abandon: Some(operation), window, .. }) => format!(
+            Self::Dialog(DialogReport { kind: "kicad_import", dismiss: None, abandon: Some(operation), window, .. }) => format!(
                 "A KiCad import is loading in window {window}; stop waiting for it with `file.abandon` and `operation` {operation}, or let it finish, before running `{command}`"
+            ),
+            Self::Dialog(report @ DialogReport { dismiss: None, abandon: Some(operation), .. }) => format!(
+                "The {} dialog in window {} is waiting for a file operation; stop waiting for it with `file.abandon` and `operation` {operation}, or let it finish, before running `{command}`",
+                report.name(),
+                report.window
             ),
             Self::Dialog(report) => {
                 let close = match (report.dismiss.as_deref(), report.close_command) {
@@ -290,9 +296,18 @@ impl PcbApp {
         if matches!(self.dialog, Dialog::Recovery) && self.recovery.confirming_discard() {
             dismiss = fixed("startup_recovery:confirm_back");
         }
+        // While New from Template copies, its Cancel is disabled and closing is refused, so the
+        // running job is what a client can release instead.
         #[cfg(not(target_arch = "wasm32"))]
-        let abandon =
-            matches!(self.dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading)).then(|| self.files.abandonable_operation()).flatten();
+        let copying = matches!(&self.dialog, Dialog::Template(edit) if edit.creating()) && self.files.busy();
+        #[cfg(not(target_arch = "wasm32"))]
+        if copying {
+            dismiss = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let abandon = (copying || matches!(self.dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading)))
+            .then(|| self.files.abandonable_operation())
+            .flatten();
         #[cfg(target_arch = "wasm32")]
         let abandon = None;
         #[cfg(not(target_arch = "wasm32"))]
@@ -530,6 +545,23 @@ mod tests {
         assert_eq!(
             loading.message("view.fit"),
             "A KiCad import is loading in window 2; stop waiting for it with `file.abandon` and `operation` 7, or let it finish, before running `view.fit`"
+        );
+        // A template copy names its own dialog, not a KiCad import.
+        let copying = Blocker::Dialog(DialogReport {
+            kind: "project_template",
+            title: Some("New from Template"),
+            window: 0,
+            dismiss: None,
+            abandon: Some(9),
+            close_command: None,
+        });
+        assert_eq!(
+            copying.details()["dialog"],
+            json!({"kind": "project_template", "title": "New from Template", "window": 0, "abandon_operation": 9})
+        );
+        assert_eq!(
+            copying.message("view.fit"),
+            "The New from Template dialog in window 0 is waiting for a file operation; stop waiting for it with `file.abandon` and `operation` 9, or let it finish, before running `view.fit`"
         );
         let report = Blocker::Dialog(DialogReport {
             kind: "kicad_import",

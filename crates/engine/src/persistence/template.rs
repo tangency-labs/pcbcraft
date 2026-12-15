@@ -31,6 +31,10 @@ pub fn start_from_template(template: &Arc<Project>, name: &str, parameters: &Par
 /// Write the project's documents with another project ID and read them back, so that the copy
 /// passes the same validation as an opened file. A board from before boards had stored IDs has
 /// an ID derived from the project's, so references to that one change with it.
+///
+/// Identity references are saved as JSON strings that hold the ID alone, so only such strings and
+/// object keys change. Text that merely contains the ID, such as a parameter value
+/// `source:<ID>`, is kept as written.
 fn with_id(project: &Arc<Project>, id: uuid::Uuid) -> Result<Arc<Project>, String> {
     let swaps = [(project.id(), id), (legacy_board_id(project.id()), legacy_board_id(id))].map(|(old, new)| (old.to_string(), new.to_string()));
     let mut documents = encode_documents(Arc::clone(project))?;
@@ -40,14 +44,34 @@ fn with_id(project: &Arc<Project>, id: uuid::Uuid) -> Result<Arc<Project>, Strin
         }
         let mut text = std::str::from_utf8(bytes).map_err(|error| format!("{path}: {error}"))?.to_owned();
         for (old, new) in &swaps {
-            if text.contains(old) {
-                text = text.replace(old, new);
-            }
+            text = replace_id_strings(&text, old, new);
         }
         *bytes = text.into_bytes();
     }
     let documents = documents.into_iter().map(|(path, bytes)| (swaps.iter().fold(path, |path, (old, new)| path.replace(old, new)), bytes)).collect();
     decode_documents(&documents)
+}
+
+/// Replace every JSON string token of `json` whose whole content is `old` with `new`. A match
+/// counts only when its opening quote is not escaped, which in valid JSON makes it the start of a
+/// string: an escaped quote belongs to the text of a longer string, as in `"a\"<ID>"`. IDs need
+/// no escaping, so the token is spelled the same in every document.
+fn replace_id_strings(json: &str, old: &str, new: &str) -> String {
+    let token = format!("\"{old}\"");
+    let mut replaced = String::with_capacity(json.len());
+    let mut kept = 0;
+    for (at, _) in json.match_indices(&token) {
+        let escapes = json[..at].bytes().rev().take_while(|byte| *byte == b'\\').count();
+        if escapes % 2 == 0 {
+            replaced.push_str(&json[kept..at]);
+            replaced.push('"');
+            replaced.push_str(new);
+            replaced.push('"');
+            kept = at + token.len();
+        }
+    }
+    replaced.push_str(&json[kept..]);
+    replaced
 }
 
 #[cfg(test)]

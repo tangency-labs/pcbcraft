@@ -42,6 +42,24 @@ fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl F
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
 }
 
+/// Read a template without writing to it: no save lock is taken and an interrupted save is not
+/// recovered, so choosing a template and then cancelling the form leaves its files as they were.
+///
+/// # Errors
+///
+/// A sentence naming `path`: a template whose interrupted save still needs recovery asks for it
+/// to be opened once, and any other unreadable, busy or invalid project gives the reader's reason.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_template(path: &std::path::Path) -> Result<Arc<Project>, String> {
+    pcbcraft_storage::preview(path).map_err(|error| {
+        if error.contains(pcbcraft_storage::RECOVERY_PENDING) {
+            format!("{} has an interrupted save. Open it with File › Open to recover it, then use it as a template.", path.display())
+        } else {
+            format!("Could not open {}: {error}", path.display())
+        }
+    })
+}
+
 /// Suggest a file name, without extension, for a project's first desktop save or a browser
 /// download. Characters that can't appear in a file name on common desktops become `-`; a name
 /// with nothing left suggests `project`.
@@ -544,9 +562,9 @@ impl ProjectFiles {
                 picked
             };
             let Some(path) = path else { return Ok(Outcome::Cancelled) };
-            let saved = native::load(&path).map_err(|error| format!("Could not open {}: {error}", path.display()))?;
-            let directory = saved.target.project_directory().map(std::path::Path::to_owned);
-            Ok(Outcome::Template { project: saved.content(), directory })
+            let project = read_template(&path)?;
+            let directory = if path.is_dir() { Some(path) } else { path.parent().map(std::path::Path::to_owned) };
+            Ok(Outcome::Template { project, directory })
         })
     }
 
@@ -568,7 +586,7 @@ impl ProjectFiles {
         };
         self.start_template_job("new_from_template", destination, revision, ctx, move || {
             let template = match template {
-                Template::Path(path) => native::load(&path).map_err(|error| format!("Could not open {}: {error}", path.display()))?.content(),
+                Template::Path(path) => read_template(&path)?,
                 Template::Read(project) => project,
             };
             let parameters = parameters.unwrap_or_else(|| crate::project_template::starting_values(&template));
@@ -848,10 +866,18 @@ impl ProjectFiles {
             Ok(Outcome::Example(_)) => {
                 Some(Update::Error("The current project changed while the example was opening. Open the example again to replace it.".to_owned()))
             }
+            // The unsaved-work decision was made at the job's revision. An edit during the read,
+            // such as Undo, would otherwise be bound into the form and replaced on Create.
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Template { project, directory }) => {
                 self.template_directory = directory.filter(|path| path.to_str().is_some()).or(self.template_directory.take());
-                Some(Update::Template(project))
+                if session.revision() == revision {
+                    Some(Update::Template(project))
+                } else {
+                    Some(Update::Error(
+                        "The current project changed while the template was being read. Choose New from Template again to replace it.".to_owned(),
+                    ))
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Started(project)) if session.revision() == revision => {

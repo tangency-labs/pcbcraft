@@ -80,3 +80,28 @@ fn name_and_parameters_are_checked_and_set_on_the_copy() {
     assert!(start_from_template(&template, "  ", &Parameters::new()).is_err());
     assert!(start_from_template(&template, "Copy", &given(&[("not a name", "x")])).is_err());
 }
+
+/// Text that contains the template's ID without being an identity reference is copied as written,
+/// while the project's own references to it follow the copy.
+#[test]
+fn literal_text_naming_the_template_is_kept() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let id = session.project().unwrap().id();
+    let literal = format!("source:{id}");
+    session
+        .apply(crate::parameters::SET, &json!({"scope":"project","name":"SourceID","value":literal,"expected_revision":session.revision()}))
+        .unwrap();
+    let template = session.snapshot().unwrap();
+    let copy = start_from_template(&template, "Copy", &Parameters::new()).unwrap();
+    assert_ne!(copy.id(), id);
+    assert_eq!(copy.parameters().get("SourceID"), Some(&literal));
+}
+
+/// Only JSON strings and keys that hold the ID alone change; an ID inside longer text, or after
+/// an escaped quote within a string, is text.
+#[test]
+fn only_whole_id_strings_are_replaced() {
+    let replaced = replace_id_strings(r#"{"a":"X","X":["X"],"b":"x:X","c":"q\"X","d":"e\\","f":"X"}"#, "X", "Y");
+    assert_eq!(replaced, r#"{"a":"Y","Y":["Y"],"b":"x:X","c":"q\"X","d":"e\\","f":"Y"}"#);
+}
