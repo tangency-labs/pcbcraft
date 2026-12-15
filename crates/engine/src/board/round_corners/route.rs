@@ -76,9 +76,7 @@ pub(in crate::board) fn round_route(
     radius_nm: i64,
 ) -> Result<(Option<Project>, RouteCorners), CommandError> {
     let mut result = RouteCorners::default();
-    let all = &candidate.board.tracks;
-    let segments: Vec<Track> =
-        route.iter().filter_map(|id| all.binary_search_by_key(id, |track| track.id).ok().map(|index| all[index].clone())).collect();
+    let segments = route_segments(candidate, route);
     let corners = corners(&segments, &mut result.reduced);
     let largest = fitting_radii(&segments, &corners, radius_nm);
     if corners.is_empty() {
@@ -149,6 +147,19 @@ pub fn preview(segments: &[Track], radius_nm: i64, known: &[(usize, i64)]) -> Ro
         segments: (0..segments.len()).map(|index| if dropped.contains_key(&index) { None } else { left.next() }).collect(),
         arcs: planned.into_iter().map(|plan| (plan.corner.outgoing.0, plan.arc)).collect(),
     }
+}
+
+/// The segments of `route` on `candidate`, in path order; an identity that is not on the board is
+/// skipped.
+fn route_segments(candidate: &Project, route: &[Uuid]) -> Vec<Track> {
+    let all = &candidate.board.tracks;
+    route.iter().filter_map(|id| all.binary_search_by_key(id, |track| track.id).ok().map(|index| all[index].clone())).collect()
+}
+
+/// Whether `route` on `candidate` has a corner that [`round_route`] could round: a straight path,
+/// a straight joint and a change of layer have none, so a radius has nothing to change there.
+pub(in crate::board) fn has_corner(candidate: &Project, route: &[Uuid]) -> bool {
+    !corners(&route_segments(candidate, route), &mut Vec::new()).is_empty()
 }
 
 /// The corners of a path that can be rounded, with those that cannot added to `sharp`. A straight
