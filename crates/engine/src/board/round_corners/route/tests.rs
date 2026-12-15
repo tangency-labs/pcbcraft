@@ -326,6 +326,10 @@ fn a_straight_route_with_a_radius_is_added_on_a_board_with_teardrops() {
     use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED, ViaTeardrop};
     let mut s = routed_fixture();
     let layer = copper_layers(&s)[0];
+    // Teardrops need a closed Board Outline; this one encloses the fixture and the routes below.
+    let edge = view(&s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    let corners = [p(-100., -100.), p(100., -100.), p(100., 100.), p(-100., 100.)];
+    run(&mut s, crate::ADD_DRAWING, json!({"layer": edge, "points": corners, "closed": true})).unwrap();
     run(&mut s, ADD_VIA, json!({"at": p(-60., -40.), "via_diameter_nm": 500_000, "via_drill_nm": 300_000})).unwrap();
     run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 100_000, "points": [p(-60., -40.), p(-59.4, -40.)]})).unwrap();
     let board = view(&s);
