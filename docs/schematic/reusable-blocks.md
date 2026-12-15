@@ -125,8 +125,15 @@ allocating IDs or modifying project state:
   number must not split or merge those global nets. The same check applies
   within each copied descendant: a local `P${#}` must not join a separate
   global `P3` just because a later insertion puts the child on page 3.
-  Project parameters still come from the destination, and a flat selection
-  uses the page you address.
+  Project parameters still come from the destination. The selection root
+  uses the addressed page, but its connections are checked against its saved
+  page number and count together. For example, two locals `P${#}` and
+  `P${##}` can move together from page 1 of 1 to page 2 of 2. A local `P${#}`
+  cannot leave a copied `P1` anchor to join `P2` instead.
+- An automatic rename must not connect a copied global or power terminal to
+  an unrelated existing net. If a child `Filter` uses `${TITLE}` as a global,
+  renaming it `Filter copy 1` is refused when that would join a host global
+  of that name. A literal `Filter` still joins the intended host global.
 - Preview and insertion also refuse a block if it changes the resolved name
   of an existing local or global label, hierarchical port or power terminal
   on any sheet, including earlier copies. For example, adding `R3` can turn

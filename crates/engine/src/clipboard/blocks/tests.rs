@@ -313,12 +313,17 @@ fn assert_existing_name_refusal(target: &mut Session, text: &str) {
 }
 
 fn assert_name_refusal(target: &mut Session, text: &str, x: i64, expected: &str) {
+    let sheet = target.project().unwrap().sheet_target();
+    assert_name_refusal_on(target, sheet, text, x, expected);
+}
+
+/// Refusal must be atomic on a non-first destination too.
+fn assert_name_refusal_on(target: &mut Session, sheet: SheetTarget, text: &str, x: i64, expected: &str) {
     let before = target.snapshot().unwrap();
     let revision = target.revision();
     let history = (target.undo.len(), target.redo.len());
     for dry_run in [true, false] {
-        let params =
-            json!({"sheet":before.sheet_target().id(),"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
+        let params = json!({"sheet":sheet.id(),"text":text,"x_nm":x,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
         assert!(matches!(target.execute(INSERT, &params), Err(CommandError::InvalidParams(reason)) if reason.contains(expected)));
         assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
         assert_eq!(target.revision(), revision);
@@ -1114,6 +1119,91 @@ fn check_marker_group(project: &Project, sheet: SheetTarget) {
     let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
     assert_eq!(net(0), net(1));
     assert_ne!(net(1), net(2));
+}
+
+/// Select the wired root and any child symbols without adding a container.
+fn capture_wired_selection(source: &mut Session, sheet: SheetTarget) -> String {
+    let view = source.project().unwrap().for_sheet(sheet).unwrap();
+    let capture = json!({
+        "name":"Page binding","sheet":sheet.id(),"expected_revision":source.revision(),
+        "objects":view.sheet_symbols().iter().map(|s| format!("sheet-symbol-{}", s.id)).collect::<Vec<_>>(),
+        "items":{"symbols":view.symbols().iter().map(|s| s.id()).collect::<Vec<_>>(),
+                 "wires":view.wires().iter().map(|w| w.id()).collect::<Vec<_>>(),
+                 "net_labels":view.net_labels().iter().map(|l| l.object_id()).collect::<Vec<_>>()}
+    });
+    source.execute(CAPTURE, &capture).unwrap()["block"].as_str().unwrap().to_owned()
+}
+
+/// On page two, a root local must not switch between its two global anchors.
+/// Two locals moving together from page 1 of 1 to page 2 of 2 are safe.
+#[test]
+fn addressed_root_keeps_real_page_pairs() {
+    let mut target = bus_context("");
+    let parent = target.project().unwrap().sheet_target();
+    apply(&mut target, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"Panel","x_nm":0,"y_nm":0}));
+    let panel = target.project().unwrap().sheets().find(|s| s.name == "Panel").unwrap().target;
+    apply(&mut target, crate::parameters::SET, json!({"scope":"sheet","sheet":panel.id(),"name":"Title","value":"P${#}"}));
+    for alias in ["P${#}", "${TITLE}"] {
+        let mut source = bus_context("");
+        let root = source.project().unwrap().sheet_target();
+        apply(&mut source, crate::sheets::RENAME_SHEET, json!({"sheet":root.id(),"name":"Panel"}));
+        apply(&mut source, crate::parameters::SET, json!({"scope":"sheet","sheet":root.id(),"name":"Title","value":"P${#}"}));
+        wired_marker(&mut source, root, 0, "P1", "global");
+        wired_marker(&mut source, root, 24 * GRID_NM, alias, "local");
+        wired_marker(&mut source, root, 48 * GRID_NM, "P2", "global");
+        apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Filter","x_nm":72*GRID_NM,"y_nm":0}));
+        let child = source.project().unwrap().sheets().find(|s| s.name == "Filter").unwrap().target;
+        wired_marker(&mut source, child, 0, "P1", "global");
+        wired_marker(&mut source, child, 24 * GRID_NM, "P2", "global");
+        check_marker_group(source.project().unwrap(), root);
+        let text = capture_wired_selection(&mut source, root);
+        assert_name_refusal_on(&mut target, panel, &text, 0, "copied electrical group");
+    }
+    let mut source = bus_context("");
+    let root = source.project().unwrap().sheet_target();
+    wired_marker(&mut source, root, 0, "P${#}", "local");
+    wired_marker(&mut source, root, 24 * GRID_NM, "P${##}", "local");
+    let text = capture_wired_selection(&mut source, root);
+    let before = target.snapshot().unwrap();
+    let mut params = json!({"sheet":panel.id(),"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true});
+    let preview = target.execute(INSERT, &params).unwrap();
+    assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+    params["dry_run"] = json!(false);
+    target.execute(INSERT, &params).unwrap();
+    let view = target.project().unwrap().for_sheet(panel).unwrap();
+    let graph = view.electrical_connectivity();
+    let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+    assert_eq!(net(0), net(1));
+    for (i, label) in view.net_labels().iter().enumerate() {
+        assert_eq!(label.name, "P2~1");
+        assert_eq!(preview["block_preview"]["labels"][i]["name"], label.name);
+    }
+    target.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &target.snapshot().unwrap());
+}
+
+/// The first child may join Filter. A second child must not attach to an
+/// unrelated host net just because its generated name is Filter copy 1.
+#[test]
+fn renamed_child_cannot_pick_up_an_existing_host_net() {
+    let mut source = bus_context("");
+    let root = source.project().unwrap().sheet_target();
+    apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Filter","x_nm":0,"y_nm":0}));
+    let child = source.project().unwrap().sheets().find(|s| s.name == "Filter").unwrap().target;
+    wired_marker(&mut source, child, 0, "${TITLE}", "global");
+    let text = capture_wired_selection(&mut source, root);
+    let mut target = bus_context("");
+    let parent = target.project().unwrap().sheet_target();
+    wired_marker(&mut target, parent, 0, "Filter", "global");
+    wired_marker(&mut target, parent, 24 * GRID_NM, "Filter copy 1", "global");
+    apply(&mut target, INSERT, json!({"sheet":parent.id(),"text":text,"x_nm":0,"y_nm":40*GRID_NM}));
+    let first = target.snapshot().unwrap();
+    let copied = first.for_sheet(SheetTarget { project: first.id(), sheet: first.sheet_symbols()[0].child }).unwrap();
+    let graph = first.electrical_connectivity();
+    let net = |sheet: &Project, i: usize| graph.net_index_for(sheet.symbols()[i].terminals()[1]).unwrap();
+    assert_eq!(net(&first, 0), net(&copied, 0));
+    assert_ne!(net(&first, 1), net(&copied, 0));
+    assert_name_refusal_on(&mut target, parent, &text, 80 * GRID_NM, "copied electrical group");
 }
 
 /// A failed capture must not publish a block or change the source session.

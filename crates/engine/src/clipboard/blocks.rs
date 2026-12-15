@@ -786,6 +786,35 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
     Ok(())
 }
 
+/// A global or power marker can reach existing globals on any sheet, but local
+/// labels and ports only on the parent when the selection is placed flat. Use
+/// resolved contacts, not the wider set reserved for suffixes and bus members.
+#[derive(Default)]
+struct HostContacts {
+    globals: HashSet<String>,
+    parent: HashSet<String>,
+}
+
+impl HostContacts {
+    /// Collect once, only if a copied global changes its electrical name. The
+    /// existing-name guard has already ruled out changes to the host itself.
+    fn collect(destination: &Project) -> Self {
+        let mut names = Self::default();
+        for info in destination.sheets() {
+            let Some(view) = destination.for_sheet(info.target) else { continue };
+            let globals = view.net_labels().iter().filter(|label| label.style.global()).map(|label| label.name.as_str());
+            for name in globals.chain(view.power_terminals().map(|(_, value, _)| value)) {
+                names.globals.insert(view.resolved_net_name(name).into_owned());
+            }
+        }
+        let locals = destination.net_labels().iter().filter(|label| label.style == crate::net_labels::Style::Local);
+        for name in locals.map(|label| &label.name).chain(destination.hierarchical_labels().iter().map(|port| &port.name)) {
+            names.parent.insert(destination.resolved_net_name(name).into_owned());
+        }
+        names
+    }
+}
+
 /// Compare the untouched template with the isolated copy, not two projections of
 /// an already renamed child. Only project variables are supplied by the caller;
 /// the envelope name is not a project name. An empty sheet parameter map means
@@ -809,6 +838,7 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
     let page = |target| order.iter().position(|&t| t == target).map(|i| i + 1).ok_or_else(mismatch);
     let mut globals = CopiedGroups::default();
     let mut global_origins = CopiedGroups::default();
+    let mut host = None;
     for (offset, index) in sources.enumerate() {
         let mut before = template.clone();
         before.sheet_index = index;
@@ -820,14 +850,14 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
         if labels.len() != before.net_labels().len() {
             return Err(mismatch());
         }
-        // The flat selection root takes the addressed page. Descendants retain
-        // their own saved positions for the first comparison: a new page number
-        // or count must not merge distinct groups before isolation even starts.
+        // Keep each number with its own total, including at the root. The
+        // addressed page is the intended flat context, not the saved context:
+        // page 1 of 1 may become 2 of 2, but it was never page 2 of 1.
         let number = page(after.sheet_target())?;
         let flat_number = if offset == 0 { page(destination.sheet_target())? } else { number - usize::from(wrapped) };
         let flat = (flat_number, order.len() - usize::from(wrapped));
         let captured_number = original_order.iter().position(|&t| t == before.sheet_target()).ok_or_else(mismatch)? + 1;
-        let original = (if offset == 0 { flat_number } else { captured_number }, original_order.len());
+        let original = (captured_number, original_order.len());
         let mut local = CopiedGroups::default();
         let mut local_origins = CopiedGroups::default();
         let mut bound_root = None;
@@ -856,12 +886,15 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
                         return Err(invalid("destination sheet parameters would change a copied electrical group; use literal net names"));
                     }
                 }
-                let captured = if offset == 0 && flat_number != captured_number {
-                    before.resolved_net_name_on_page(old, Some((captured_number, original_order.len())))
-                } else {
-                    saved
-                };
-                global_origins.record(&captured, &placed)?;
+                // A whole group can move together, but a fresh child name or
+                // page must not bind it to a different existing net.
+                if saved != placed {
+                    let existing = host.get_or_insert_with(|| HostContacts::collect(destination));
+                    if existing.globals.contains(placed.as_ref()) || (on_parent && existing.parent.contains(placed.as_ref())) {
+                        return Err(invalid("renaming a copied electrical group would join an existing net; use literal net names"));
+                    }
+                }
+                global_origins.record(&saved, &placed)?;
                 globals.record(&intended, &placed)?;
             }
             Ok(())
