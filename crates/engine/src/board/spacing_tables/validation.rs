@@ -453,26 +453,15 @@ fn validate_rationalised_voltages(rows: Vec<RationalisedVoltageRow>) -> Result<V
     indexed.sort_by_key(|item| (item.row.system, item.row.nominal_rms_v, item.row.nominal_line_to_neutral_v, item.index));
     for pair in indexed.windows(2) {
         let (prev, curr) = (&pair[0], &pair[1]);
-        if prev.row.system == curr.row.system
-            && prev.row.nominal_rms_v == curr.row.nominal_rms_v
-            && prev.row.nominal_line_to_neutral_v == curr.row.nominal_line_to_neutral_v
-        {
-            return Err(duplicate_key_error(
-                table,
-                curr,
-                prev,
-                format!("system={}, nominal_rms_v={}", curr.row.system.name(), curr.row.nominal_rms_v),
-            ));
-        }
-    }
-
-    let mut by_ln_presence: Vec<&IndexedRow<RationalisedVoltageRow>> = indexed.iter().collect();
-    by_ln_presence.sort_by_key(|item| {
-        (item.row.system, item.row.nominal_line_to_neutral_v.is_some(), item.row.nominal_rms_v, item.row.nominal_line_to_neutral_v, item.index)
-    });
-    for pair in by_ln_presence.windows(2) {
-        let (prev, curr) = (pair[0], pair[1]);
-        if prev.row.system == curr.row.system && prev.row.nominal_line_to_neutral_v.is_some() == curr.row.nominal_line_to_neutral_v.is_some() {
+        if prev.row.system == curr.row.system {
+            if prev.row.nominal_rms_v == curr.row.nominal_rms_v && prev.row.nominal_line_to_neutral_v == curr.row.nominal_line_to_neutral_v {
+                return Err(duplicate_key_error(
+                    table,
+                    curr,
+                    prev,
+                    format!("system={}, nominal_rms_v={}", curr.row.system.name(), curr.row.nominal_rms_v),
+                ));
+            }
             if curr.row.rationalised_line_to_line_v < prev.row.rationalised_line_to_line_v {
                 return Err(monotonicity_error(
                     table,
@@ -484,24 +473,45 @@ fn validate_rationalised_voltages(rows: Vec<RationalisedVoltageRow>) -> Result<V
                     ),
                 ));
             }
-            if let (Some(prev_ln), Some(curr_ln), Some(prev_earth), Some(curr_earth)) = (
-                prev.row.nominal_line_to_neutral_v,
-                curr.row.nominal_line_to_neutral_v,
-                prev.row.rationalised_line_to_earth_v,
-                curr.row.rationalised_line_to_earth_v,
-            ) && prev_ln <= curr_ln
-                && curr_earth < prev_earth
-            {
-                return Err(monotonicity_error(
-                    table,
-                    curr,
-                    prev,
-                    format!(
-                        "rationalised_line_to_earth_v {} V at nominal L-N {} V drops below {} V at nominal L-N {} V",
-                        curr_earth, curr_ln, prev_earth, prev_ln
-                    ),
-                ));
-            }
+        }
+    }
+
+    let mut earth_with_ln: Vec<(&IndexedRow<RationalisedVoltageRow>, u32, u32)> = indexed
+        .iter()
+        .filter_map(|item| Some((item, item.row.nominal_line_to_neutral_v?, item.row.rationalised_line_to_earth_v?)))
+        .collect();
+    earth_with_ln.sort_by_key(|(item, ln, _)| (item.row.system, *ln, item.row.nominal_rms_v, item.index));
+    for pair in earth_with_ln.windows(2) {
+        let ((prev, prev_ln, prev_earth), (curr, curr_ln, curr_earth)) = (pair[0], pair[1]);
+        if prev.row.system == curr.row.system && curr_earth < prev_earth {
+            return Err(monotonicity_error(
+                table,
+                curr,
+                prev,
+                format!(
+                    "rationalised_line_to_earth_v {curr_earth} V at nominal L-N {curr_ln} V drops below {prev_earth} V at nominal L-N {prev_ln} V"
+                ),
+            ));
+        }
+    }
+
+    let earth_without_ln: Vec<(&IndexedRow<RationalisedVoltageRow>, u32)> = indexed
+        .iter()
+        .filter(|item| item.row.nominal_line_to_neutral_v.is_none())
+        .filter_map(|item| Some((item, item.row.rationalised_line_to_earth_v?)))
+        .collect();
+    for pair in earth_without_ln.windows(2) {
+        let ((prev, prev_earth), (curr, curr_earth)) = (pair[0], pair[1]);
+        if prev.row.system == curr.row.system && curr_earth < prev_earth {
+            return Err(monotonicity_error(
+                table,
+                curr,
+                prev,
+                format!(
+                    "rationalised_line_to_earth_v {curr_earth} V at nominal {} V drops below {prev_earth} V at nominal {} V",
+                    curr.row.nominal_rms_v, prev.row.nominal_rms_v
+                ),
+            ));
         }
     }
 

@@ -467,7 +467,7 @@ fn monotonicity_and_cross_column_invariants_reject_corrupted_rows() {
     assert_eq!(err.table, Some(TableKind::ImpulseClearance));
     assert_eq!(err.row_index, Some(2));
 
-    // 3. rationalised_voltages drops even across an interleaved None L-N row.
+    // 3a. rationalised_voltages drops even across an interleaved None L-N row.
     let mut rv_drop = synthetic_table_set();
     rv_drop.rationalised_voltages.push(RationalisedVoltageRow {
         system: SupplySystem::ThreePhaseFourWire,
@@ -483,6 +483,184 @@ fn monotonicity_and_cross_column_invariants_reject_corrupted_rows() {
     assert_eq!(err.table, Some(TableKind::RationalisedVoltages));
     assert_eq!(err.row_index, Some(1));
     assert_eq!(err.row_ref.as_deref(), Some("SYN-RV-2"));
+
+    // 3b. rationalised_line_to_earth_v drop across an interleaved earth=None row is refused.
+    let mut rv_earth_gap = synthetic_table_set();
+    rv_earth_gap.rationalised_voltages = vec![
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 205,
+            nominal_line_to_neutral_v: Some(117),
+            rationalised_line_to_line_v: 223,
+            rationalised_line_to_earth_v: Some(149),
+            provenance: prov("S.3", "SYN-RV-G1"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 305,
+            nominal_line_to_neutral_v: Some(171),
+            rationalised_line_to_line_v: 327,
+            rationalised_line_to_earth_v: None,
+            provenance: prov("S.3", "SYN-RV-G2"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 405,
+            nominal_line_to_neutral_v: Some(231),
+            rationalised_line_to_line_v: 429,
+            rationalised_line_to_earth_v: Some(109),
+            provenance: prov("S.3", "SYN-RV-G3"),
+        },
+    ];
+    let err = LoadedSpacingTableSet::from_table_set(rv_earth_gap).unwrap_err();
+    assert_eq!(err.kind, TableLoadErrorKind::CorruptedRow);
+    assert_eq!(err.table, Some(TableKind::RationalisedVoltages));
+    assert_eq!(err.row_index, Some(2));
+    assert_eq!(err.row_ref.as_deref(), Some("SYN-RV-G3"));
+    assert!(err.to_string().contains("rationalised_line_to_earth_v"));
+
+    // 3c. rationalised_line_to_earth_v drop when L-N is non-monotonic in RMS order is refused.
+    let mut rv_earth_ln_order = synthetic_table_set();
+    rv_earth_ln_order.rationalised_voltages = vec![
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 205,
+            nominal_line_to_neutral_v: Some(121),
+            rationalised_line_to_line_v: 223,
+            rationalised_line_to_earth_v: Some(151),
+            provenance: prov("S.3", "SYN-RV-L1"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 255,
+            nominal_line_to_neutral_v: Some(103),
+            rationalised_line_to_line_v: 277,
+            rationalised_line_to_earth_v: Some(113),
+            provenance: prov("S.3", "SYN-RV-L2"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 305,
+            nominal_line_to_neutral_v: Some(143),
+            rationalised_line_to_line_v: 329,
+            rationalised_line_to_earth_v: Some(131),
+            provenance: prov("S.3", "SYN-RV-L3"),
+        },
+    ];
+    let err = LoadedSpacingTableSet::from_table_set(rv_earth_ln_order).unwrap_err();
+    assert_eq!(err.kind, TableLoadErrorKind::CorruptedRow);
+    assert_eq!(err.table, Some(TableKind::RationalisedVoltages));
+    assert_eq!(err.row_index, Some(2));
+    assert_eq!(err.row_ref.as_deref(), Some("SYN-RV-L3"));
+    assert!(err.to_string().contains("rationalised_line_to_earth_v"));
+
+    // 3d. rationalised_line_to_earth_v drop on rows with nominal_line_to_neutral_v=None is refused.
+    let mut rv_earth_no_ln = synthetic_table_set();
+    rv_earth_no_ln.rationalised_voltages = vec![
+        RationalisedVoltageRow {
+            system: SupplySystem::SinglePhaseTwoWire,
+            nominal_rms_v: 205,
+            nominal_line_to_neutral_v: None,
+            rationalised_line_to_line_v: 223,
+            rationalised_line_to_earth_v: Some(151),
+            provenance: prov("S.3", "SYN-RV-N1"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::SinglePhaseTwoWire,
+            nominal_rms_v: 305,
+            nominal_line_to_neutral_v: None,
+            rationalised_line_to_line_v: 327,
+            rationalised_line_to_earth_v: None,
+            provenance: prov("S.3", "SYN-RV-N2"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::SinglePhaseTwoWire,
+            nominal_rms_v: 405,
+            nominal_line_to_neutral_v: None,
+            rationalised_line_to_line_v: 429,
+            rationalised_line_to_earth_v: Some(109),
+            provenance: prov("S.3", "SYN-RV-N3"),
+        },
+    ];
+    let err = LoadedSpacingTableSet::from_table_set(rv_earth_no_ln).unwrap_err();
+    assert_eq!(err.kind, TableLoadErrorKind::CorruptedRow);
+    assert_eq!(err.table, Some(TableKind::RationalisedVoltages));
+    assert_eq!(err.row_index, Some(2));
+    assert_eq!(err.row_ref.as_deref(), Some("SYN-RV-N3"));
+    assert!(err.to_string().contains("rationalised_line_to_earth_v"));
+
+    // 3e. rationalised_line_to_line_v drop across Some/None nominal_line_to_neutral_v rows is refused.
+    let mut rv_ll_mixed_ln = synthetic_table_set();
+    rv_ll_mixed_ln.rationalised_voltages = vec![
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 205,
+            nominal_line_to_neutral_v: Some(117),
+            rationalised_line_to_line_v: 253,
+            rationalised_line_to_earth_v: Some(149),
+            provenance: prov("S.3", "SYN-RV-M1"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 405,
+            nominal_line_to_neutral_v: None,
+            rationalised_line_to_line_v: 109,
+            rationalised_line_to_earth_v: None,
+            provenance: prov("S.3", "SYN-RV-M2"),
+        },
+    ];
+    let err = LoadedSpacingTableSet::from_table_set(rv_ll_mixed_ln).unwrap_err();
+    assert_eq!(err.kind, TableLoadErrorKind::CorruptedRow);
+    assert_eq!(err.table, Some(TableKind::RationalisedVoltages));
+    assert_eq!(err.row_index, Some(1));
+    assert_eq!(err.row_ref.as_deref(), Some("SYN-RV-M2"));
+    assert!(err.to_string().contains("rationalised_line_to_line_v"));
+
+    // 3f. monotonic rationalised_voltages with interleaved earth=None and ln=None+earth=Some rows are accepted.
+    let mut rv_valid_mixed = synthetic_table_set();
+    rv_valid_mixed.rationalised_voltages = vec![
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 205,
+            nominal_line_to_neutral_v: Some(117),
+            rationalised_line_to_line_v: 223,
+            rationalised_line_to_earth_v: Some(149),
+            provenance: prov("S.3", "SYN-RV-V1"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 305,
+            nominal_line_to_neutral_v: Some(171),
+            rationalised_line_to_line_v: 327,
+            rationalised_line_to_earth_v: None,
+            provenance: prov("S.3", "SYN-RV-V2"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::ThreePhaseFourWire,
+            nominal_rms_v: 405,
+            nominal_line_to_neutral_v: Some(231),
+            rationalised_line_to_line_v: 429,
+            rationalised_line_to_earth_v: Some(189),
+            provenance: prov("S.3", "SYN-RV-V3"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::SinglePhaseTwoWire,
+            nominal_rms_v: 205,
+            nominal_line_to_neutral_v: None,
+            rationalised_line_to_line_v: 223,
+            rationalised_line_to_earth_v: Some(151),
+            provenance: prov("S.3", "SYN-RV-V4"),
+        },
+        RationalisedVoltageRow {
+            system: SupplySystem::SinglePhaseTwoWire,
+            nominal_rms_v: 405,
+            nominal_line_to_neutral_v: None,
+            rationalised_line_to_line_v: 429,
+            rationalised_line_to_earth_v: Some(191),
+            provenance: prov("S.3", "SYN-RV-V5"),
+        },
+    ];
+    LoadedSpacingTableSet::from_table_set(rv_valid_mixed).unwrap();
 
     // 4a. creepage `other` surface without material_group is refused.
     let mut cr_other = synthetic_table_set();

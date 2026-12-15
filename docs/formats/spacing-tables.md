@@ -16,7 +16,7 @@ table selection are deferred to later slices.
 A spacing table document is a UTF-8 JSON object with:
 
 - `format`: exact string `"pcbcraft-spacing-table/1"`.
-- `metadata`: required [`TableMetadata`] object:
+- `metadata`: required `TableMetadata` object:
   - `id`: short identifier (1–80 characters, trimmed, no control characters).
   - `standard`: standard identifier the user transcribed from (for example, an organisation's licensed
     copy of an insulation standard, or `"SYNTHETIC-TEST"` for test data).
@@ -50,8 +50,8 @@ A spacing table document is a UTF-8 JSON object with:
 
 All numeric fields use exact integers (floating-point tokens such as `1.0` are rejected):
 
-- Voltages (`*_v`): whole volts, `1..=1_000_000`.
-- Distances (`clearance_nm`, `creepage_nm`): whole nanometres, `1..=1_000_000_000_000` (1 nm to 1000 m).
+- Voltages (`*_v`): whole volts, `1..=10_000_000`.
+- Distances (`clearance_nm`, `creepage_nm`): whole nanometres, `1..=1_000_000_000` (1 nm to 1,000 mm / 1 m).
 - Altitudes (`altitude_m`, `reference_altitude_m`): whole metres, `0..=100_000`.
 - Altitude factors (`factor_ppm`): parts per million, `1_000_000..=100_000_000` (`1.0×` to `100.0×`).
 - Payload size limit: `MAX_TABLE_BYTES = 1_048_576` (1 MiB), enforced both before parsing and on
