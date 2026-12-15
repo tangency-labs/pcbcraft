@@ -173,10 +173,15 @@ impl PairTool {
         self.converge = None;
     }
 
-    /// Switch where the tracks from the start pads converge: to the other place than the latest
-    /// preview shows, or next to the pair when there is none.
+    /// Switch where the tracks from the start pads converge: to the other place than the one
+    /// chosen last, or, before any choice, than the latest preview shows (next to the pads when
+    /// there is none). A refused choice keeps the last accepted preview on screen, so a second
+    /// switch must follow the choice and not the preview.
     fn switch_converge(&mut self) {
-        let at_pads = self.shown.as_ref().is_some_and(|shown| converges_at_pads(&shown.positive));
+        let at_pads = match self.converge {
+            Some(converge) => converge == "pads",
+            None => self.shown.as_ref().is_some_and(|shown| converges_at_pads(&shown.positive)),
+        };
         self.converge = Some(if at_pads { "pair" } else { "pads" });
     }
 
@@ -816,6 +821,19 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second `/` goes back even when the first choice was refused and the preview still shows
+    /// the convergence it switched away from.
+    #[test]
+    fn switching_convergence_follows_the_choice_not_the_preview() {
+        let mut tool = PairTool::default();
+        tool.switch_converge();
+        assert_eq!(tool.converge, Some("pads"));
+        tool.switch_converge();
+        assert_eq!(tool.converge, Some("pair"));
+        tool.switch_converge();
+        assert_eq!(tool.converge, Some("pads"));
+    }
 
     /// A point in whole nanometres.
     fn p(x_nm: i64, y_nm: i64) -> Point {
