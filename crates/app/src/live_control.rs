@@ -3352,13 +3352,16 @@ mod copper_tests {
         assert!(!authority.grant_commit(Instant::now() + Duration::from_secs(10)));
     }
 
-    /// Live `pcb.route_pair` previews and applies are copper jobs, so the pair is planned and
-    /// validated on the copper worker and the editor thread only publishes it.
+    /// Live `pcb.route_pair` and `pcb.route_bundle` previews and applies are copper jobs, so the
+    /// tracks are planned and validated on the copper worker and the editor thread only publishes
+    /// them.
     #[test]
-    fn route_pair_previews_and_applies_run_on_the_copper_worker() {
-        for dry_run in [true, false] {
-            let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::ROUTE_PAIR,"params":{"dry_run":dry_run}}});
-            assert!(is_copper_job(&body), "dry_run {dry_run}");
+    fn route_pair_and_bundle_previews_and_applies_run_on_the_copper_worker() {
+        for command in [pcbcraft_engine::ROUTE_PAIR, pcbcraft_engine::ROUTE_BUNDLE] {
+            for dry_run in [true, false] {
+                let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
+                assert!(is_copper_job(&body), "{command}, dry_run {dry_run}");
+            }
         }
     }
 
