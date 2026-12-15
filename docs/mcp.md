@@ -634,7 +634,8 @@ kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 
 `pcb.tune_track_length` replaces one straight track segment with a meander of
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
-to `target_length_nm`, in one undo step through `pcb.replace_track_path`.
+to `target_length_nm`, or a matching-group `member` to its `group`'s target as
+`pcb.matching_group_report` computes it, in one undo step through `pcb.replace_track_path`.
 `side` is seen looking from the segment's start point to its end point on
 screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
 that would break clearance, the spacing to same-net copper the segment does not

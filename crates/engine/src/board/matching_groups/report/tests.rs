@@ -1,7 +1,7 @@
 //! Matching-group evaluation through the shared command path. Every net, footprint, track and
 //! group enters through the ordinary commands.
 
-use super::{REPORT, evaluate};
+use super::{REPORT, evaluate, measure_members};
 use crate::{
     ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
     board::{
@@ -302,6 +302,9 @@ fn absolute_mismatch_is_proven_without_every_member() {
         with_vias_nm: length_nm,
         stubs: 0,
         series_parts: Vec::new(),
+        objects: Vec::new(),
+        objects_complete: false,
+        nets: Vec::new(),
         pair: None,
     };
     let group = MatchingGroup {
@@ -688,6 +691,227 @@ fn pair_skew_limit_fails_a_skewed_pair() {
         let net_row = evaluated["members"].as_array().unwrap().iter().find(|row| row["member"]["kind"] == "net").unwrap().clone();
         assert_eq!(net_row["pair_skew"], Value::Null, "net members have no skew check");
     }
+}
+
+/// Horizontal front-copper tracks above `y_nm` (toward negative y), left to right.
+fn tracks_above(session: &Session, y_nm: i64) -> Vec<Uuid> {
+    let mut tracks: Vec<_> =
+        view(session).tracks().iter().filter(|track| track.start.y_nm == track.end.y_nm && track.start.y_nm < y_nm).cloned().collect();
+    tracks.sort_by_key(|track| track.start.x_nm.min(track.end.x_nm));
+    tracks.into_iter().map(|track| track.id).collect()
+}
+
+/// Tune toward a group at the current revision; bumps rise toward negative y, away from pads.
+fn tune_to_group(session: &mut Session, track: Uuid, group: &Value, member: Value) -> Result<Value, crate::CommandError> {
+    session.execute(
+        crate::TUNE_TRACK_LENGTH,
+        &json!({"expected_revision":session.revision(),"track":track,"group":group,"member":member,
+            "amplitude_max_nm":3_000_000,"side":"left"}),
+    )
+}
+
+/// The report's row for `member` in one group.
+fn member_row(session: &mut Session, group: &Value, member: &Value) -> Value {
+    let reply = session.execute(REPORT, &json!({"group":group})).unwrap();
+    let evaluated = &reply["matching_group_report"]["groups"][0];
+    evaluated["members"].as_array().unwrap().iter().find(|row| &row["member"] == member).cloned().unwrap()
+}
+
+/// A net member tuned toward its group reaches the group's target, the longest member, in one
+/// undo step; the group report then passes with the member's deviation within 1 µm.
+#[test]
+fn tuning_a_net_member_reaches_the_group_target() {
+    let (mut session, nets) = two_nets();
+    let short = route(&mut session, &nets[0], 3_000_000);
+    let long = route(&mut session, &nets[1], 4_500_000);
+    let group = json!(create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":100_000})));
+    let member = json!({"kind":"net","net":nets[0].net});
+    let track = tracks_above(&session, nets[0].ends[0].y_nm)[0];
+    let revision = session.revision();
+
+    let reply = tune_to_group(&mut session, track, &group, member.clone()).unwrap();
+    assert_eq!(session.revision(), revision + 1, "one tuning is one edit");
+    let length = &reply["tune_track_length"]["length"];
+    assert_eq!(
+        (length["scope"].clone(), length["before_nm"].clone(), length["target_nm"].clone()),
+        (json!("group_member"), json!(short), json!(long))
+    );
+    assert_eq!(length["matching_group"]["group"], group);
+    assert_eq!(length["matching_group"]["member"], member);
+    assert_eq!(length["matching_group"]["basis"], "longest_member");
+    assert_eq!(reply["tune_track_length"]["requested_added_nm"], long - short);
+    let row = member_row(&mut session, &group, &member);
+    assert!(row["deviation_nm"].as_i64().unwrap().abs() <= 1_000, "{row:#}");
+    assert_eq!(row["within_tolerance"], true);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(member_row(&mut session, &group, &member)["length_nm"], short, "one Undo restores the member");
+}
+
+/// A path member tuned toward its group gets the group target less the member's full path
+/// length, through its series resistor, added to one of its segments; the group report then
+/// measures it at the target within 1 µm.
+#[test]
+fn tuning_a_path_member_reaches_the_group_target() {
+    let (mut session, ends, lengths) = two_paths(1_000_000);
+    let created = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"RGMII TX","members":[path(&ends[0]),path(&ends[1])],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = created["matching_group"]["id"].clone();
+    let track = tracks_above(&session, 0)[0];
+    let reply = tune_to_group(&mut session, track, &group, path(&ends[0])).unwrap();
+    let length = &reply["tune_track_length"]["length"];
+    assert_eq!((length["before_nm"].clone(), length["target_nm"].clone()), (json!(lengths[0]), json!(lengths[1])));
+    assert_eq!(reply["tune_track_length"]["requested_added_nm"], lengths[1] - lengths[0]);
+    let row = member_row(&mut session, &group, &path(&ends[0]));
+    assert!((row["length_nm"].as_i64().unwrap() - lengths[1]).abs() <= 1_000, "{row:#}");
+    assert_eq!(row["series_parts"].as_array().unwrap().len(), 1);
+    let reply = session.execute(REPORT, &json!({"group":group})).unwrap();
+    assert_eq!(reply["matching_group_report"]["groups"][0]["status"], "pass");
+}
+
+/// Tuning toward a group is refused, with the board unchanged, for an unknown group, a member
+/// outside the group, a track off the member's path, a target given as well, a member already
+/// within tolerance and a member longer than the target.
+#[test]
+fn tuning_toward_a_group_refuses_bad_requests() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 4_500_000);
+    let absolute = json!(create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":100_000})));
+    let relative =
+        json!(create(&mut session, &[nets[0].net, nets[1].net], Some(nets[0].net), json!({"kind":"relative_to_reference","length_nm":100_000})));
+    let (short, long) = (json!({"kind":"net","net":nets[0].net}), json!({"kind":"net","net":nets[1].net}));
+    let tracks = tracks_above(&session, nets[0].ends[0].y_nm);
+    let revision = session.revision();
+    let before = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+
+    let error = tune_to_group(&mut session, tracks[0], &json!(Uuid::from_u128(7)), short.clone()).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NotFound, "{error}");
+    let stranger = json!({"kind":"net","net":Uuid::from_u128(8)});
+    let error = tune_to_group(&mut session, tracks[0], &absolute, stranger).unwrap_err();
+    assert!(error.to_string().contains("is not in matching group"), "{error}");
+    let error = tune_to_group(&mut session, tracks[1], &absolute, short.clone()).unwrap_err();
+    assert!(error.to_string().contains("is not on the member's measured path"), "{error}");
+    let error = tune_to_group(&mut session, tracks[0], &absolute, long.clone()).unwrap_err();
+    assert!(error.to_string().contains("is not on the member's measured path"), "{error}");
+    let error = tune_to_group(&mut session, tracks[1], &absolute, long.clone()).unwrap_err();
+    assert!(error.to_string().contains("already within the group's 100000 nm tolerance"), "{error}");
+    let error = tune_to_group(&mut session, tracks[1], &relative, long).unwrap_err();
+    assert!(error.to_string().contains("longer than the group's"), "{error}");
+    for extra in [json!({"target_length_nm":50_000_000}), json!({"add_length_nm":1_000_000}), json!({"member":null})] {
+        let mut params =
+            json!({"expected_revision":session.revision(),"track":tracks[0],"group":absolute,"member":short,"amplitude_max_nm":3_000_000});
+        for (key, value) in extra.as_object().unwrap() {
+            match value {
+                Value::Null => drop(params.as_object_mut().unwrap().remove(key)),
+                value => params[key] = value.clone(),
+            }
+        }
+        let error = session.execute(crate::TUNE_TRACK_LENGTH, &params).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams, "{extra}: {error}");
+        assert!(error.to_string().contains("exactly one") || error.to_string().contains("given together"), "{extra}: {error}");
+    }
+    assert_eq!(session.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before, "refusals change nothing");
+}
+
+/// A track that a longer, target-deciding member also uses is refused: both members would grow by
+/// the same amount, so the group would stay as far apart. A longer member elsewhere is no obstacle.
+#[test]
+fn tuning_a_track_shared_with_the_target_member_is_refused() {
+    let (mut session, ends, lengths) = two_paths(1_000_000);
+    let project = session.snapshot().unwrap();
+    let member: Member = serde_json::from_value(path(&ends[0])).unwrap();
+    let crossed = measure_members(&project, view(&session), [member].iter())[&member].nets.clone();
+    assert_eq!(crossed.len(), 2, "the path crosses a net on each side of its resistor");
+    // The path runs through the net, so it is the longer of the two and shares the net's copper.
+    let net = json!({"kind":"net","net":crossed[0]});
+    let track = tracks_above(&session, 0)[0];
+    let new_group = |session: &mut Session, members: Value, reference: Value, tolerance: &str| {
+        let mut params = json!({"expected_revision":session.revision(),"name":"shared","members":members,
+            "tolerance":{"kind":tolerance,"length_nm":100_000}});
+        if !reference.is_null() {
+            params["reference"] = reference;
+        }
+        session.execute(CREATE, &params).unwrap()["matching_group"]["id"].clone()
+    };
+    let absolute = new_group(&mut session, json!([net, path(&ends[0])]), Value::Null, "absolute");
+    let relative = new_group(&mut session, json!([net, path(&ends[0])]), path(&ends[0]), "relative_to_reference");
+    let apart = new_group(&mut session, json!([net, path(&ends[0]), path(&ends[1])]), path(&ends[1]), "relative_to_reference");
+    let revision = session.revision();
+    for group in [&absolute, &relative] {
+        let error = tune_to_group(&mut session, track, group, net.clone()).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InvalidParams);
+        assert!(error.to_string().contains("also on the longer member"), "{error}");
+        assert_eq!(session.revision(), revision, "a refusal changes nothing");
+    }
+    // The reference of the last group is the other path, which does not use this track.
+    tune_to_group(&mut session, track, &apart, path(&ends[0])).unwrap();
+    let row = member_row(&mut session, &apart, &path(&ends[0]));
+    assert!((row["length_nm"].as_i64().unwrap() - lengths[1]).abs() <= 1_000, "{row:#}");
+}
+
+/// A group request is checked in order: membership, the member's measurement, then the group
+/// target. A member outside the group, an unmeasured member and a group without a known target
+/// each get their own refusal, and an unmeasured member is named before the unknown target it
+/// causes. The catalog checks `amplitude_max_nm` first, so every request here carries one.
+#[test]
+fn tuning_toward_a_group_checks_the_member_before_the_target() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    let group = json!(create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":100_000})));
+    let (routed, unrouted) = (json!({"kind":"net","net":nets[0].net}), json!({"kind":"net","net":nets[1].net}));
+    let track = tracks_above(&session, nets[0].ends[0].y_nm)[0];
+    let revision = session.revision();
+    let tune = |session: &mut Session, track: Uuid, member: &Value| {
+        let params = json!({"expected_revision":session.revision(),"track":track,"group":group,"member":member,"amplitude_max_nm":3_000_000});
+        session.execute(crate::TUNE_TRACK_LENGTH, &params).unwrap_err().to_string()
+    };
+
+    let stranger = json!({"kind":"net","net":Uuid::from_u128(8)});
+    assert!(tune(&mut session, track, &stranger).contains("is not in matching group"));
+    let error = tune(&mut session, track, &unrouted);
+    assert!(error.contains("the member's length is not_connected"), "the member is named before the target: {error}");
+    let error = tune(&mut session, track, &routed);
+    assert!(error.contains("has no target length"), "{error}");
+
+    // With both members routed the target is known; a member already within tolerance is
+    // refused as such.
+    route(&mut session, &nets[1], 4_500_000);
+    let long_track = tracks_above(&session, nets[1].ends[0].y_nm)[1];
+    let error = tune(&mut session, long_track, &unrouted);
+    assert!(error.contains("already within the group's 100000 nm tolerance"), "{error}");
+    assert_eq!(session.revision(), revision + 1, "only the second route changed the board");
+}
+
+/// `pcb.tune_track_length` refuses a pair member with the board unchanged and points at the pair
+/// tuner: meandering one side alone would add skew and only half its length to the pair's mean.
+#[test]
+fn tuning_one_track_toward_a_pair_member_is_refused() {
+    let (mut session, nets) = pad_nets(3);
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 3_000_000);
+    route(&mut session, &nets[2], 4_500_000);
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    let pair_member = json!({"kind":"pair","pair":pair});
+    let reply = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"CSI","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = reply["matching_group"]["id"].clone();
+    let track = tracks_above(&session, nets[0].ends[0].y_nm)[0];
+    let revision = session.revision();
+    let error = tune_to_group(&mut session, track, &group, pair_member).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams, "{error}");
+    assert!(error.to_string().contains("pcb.tune_pair_length"), "{error}");
+    assert_eq!(session.revision(), revision, "a refusal changes nothing");
 }
 
 /// Adding paths chooses their series chains without reading copper, whatever the number of paths;

@@ -11,10 +11,15 @@
 //! unless the measured members already prove a mismatch.
 
 use super::{MatchingGroup, Member, Tolerance};
-use crate::{CommandError, Session, board::route_length::MemberLength, nets::Pair, nets::PairState};
+use crate::{
+    CommandError, Project, Session,
+    board::{route_length::MemberLength, view::BoardView},
+    nets::{Pair, PairState},
+};
 use serde_json::{Value, json};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use uuid::Uuid;
 
 /// Evaluate a board's matching groups, or one group, against the routed lengths.
 pub const REPORT: &str = "pcb.matching_group_report";
@@ -143,7 +148,9 @@ fn pair_skew_check(member: &Member, measurement: Option<&MemberLength>, limit: O
 /// and a pair that needs review is still measured with its review reason listed. `pads` lists
 /// the positive side's two pads, then the negative side's, and `stubs` adds both sides. The
 /// `pair` detail holds the pair's name, the signed skew (positive minus negative) when both
-/// sides are measured, and each side's net, name, status, lengths and reasons.
+/// sides are measured, and each side's net, name, status, lengths and reasons. `objects` lists
+/// the positive side's measured objects, then the negative side's, and is complete only when both
+/// are; `nets` lists both sides' nets once the pair is measured.
 pub(crate) fn pair_length(pair: &Pair, positive: MemberLength, negative: MemberLength) -> MemberLength {
     let both = |side: fn(&MemberLength) -> Option<i64>| side(&positive).zip(side(&negative));
     let lengths = both(|side| side.length_nm);
@@ -175,6 +182,9 @@ pub(crate) fn pair_length(pair: &Pair, positive: MemberLength, negative: MemberL
         with_vias_nm: both(|side| side.with_vias_nm).filter(|_| measured).map(|(p, n)| (p + n).div_euclid(2)),
         stubs: positive.stubs + negative.stubs,
         series_parts: Vec::new(),
+        objects: positive.objects.iter().chain(&negative.objects).copied().collect(),
+        objects_complete: positive.objects_complete && negative.objects_complete,
+        nets: if measured { positive.nets.iter().chain(&negative.nets).copied().collect() } else { Vec::new() },
         pair: Some(detail),
     }
 }
@@ -183,8 +193,8 @@ pub(crate) fn pair_length(pair: &Pair, positive: MemberLength, negative: MemberL
 /// board `copper` and net `counterparts`. A pair no longer stored in the board's registry is
 /// `unavailable` with no sides; otherwise see [`pair_length`].
 fn measure_pair(
-    project: &crate::Project,
-    view: crate::board::view::BoardView<'_>,
+    project: &Project,
+    view: BoardView<'_>,
     copper: Result<&crate::board::power::voltage_drop::graph::BoardCopper<'_>, &CommandError>,
     counterparts: &crate::board::view::NetCounterparts,
     id: uuid::Uuid,
@@ -199,6 +209,9 @@ fn measure_pair(
             with_vias_nm: None,
             stubs: 0,
             series_parts: Vec::new(),
+            objects: Vec::new(),
+            objects_complete: false,
+            nets: Vec::new(),
             pair: Some(json!({"name": null, "skew_nm": null, "positive": null, "negative": null})),
         };
     };
@@ -220,6 +233,48 @@ fn conventions() -> Value {
     })
 }
 
+/// Measure each distinct member once, a net between its two pads, a path through its
+/// series parts and a pair as the mean of its two sides ([`measure_pair`]), on the board
+/// `view` shows. The board copper and net correspondence are prepared once, on the first
+/// member, and shared by every member; no members prepare nothing.
+fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Iterator<Item = &'a Member>) -> BTreeMap<Member, MemberLength> {
+    let inputs = OnceCell::new();
+    let mut lengths: BTreeMap<Member, MemberLength> = BTreeMap::new();
+    for member in members {
+        lengths.entry(*member).or_insert_with(|| {
+            let (copper, counterparts) =
+                inputs.get_or_init(|| (crate::board::power::voltage_drop::graph::BoardCopper::prepare(view), view.net_counterparts()));
+            match *member {
+                Member::Net { net } => crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), counterparts, net),
+                Member::Path { from, to } => crate::board::route_length::measure_path_member(
+                    project,
+                    view,
+                    copper.as_ref(),
+                    counterparts,
+                    &from.geometry_name(),
+                    &to.geometry_name(),
+                ),
+                Member::Pair { pair } => measure_pair(project, view, copper.as_ref(), counterparts, pair),
+            }
+        });
+    }
+    lengths
+}
+
+/// The group with UUID `id` on the project's board, or `NotFound`. Groups are found by their
+/// stable UUID only, never by name.
+pub(crate) fn find_group(project: &Project, id: Uuid) -> Result<&MatchingGroup, CommandError> {
+    project.board.matching_groups.iter().find(|group| group.id == id).ok_or_else(|| CommandError::NotFound("Unknown matching group.".into()))
+}
+
+/// Evaluate one group exactly as `pcb.matching_group_report` does, returning its report row
+/// and the measurement of each member, so a caller such as the length tuner reads the same
+/// target and member lengths the report shows.
+pub(crate) fn evaluate_group(project: &Project, view: BoardView<'_>, group: &MatchingGroup) -> (Value, BTreeMap<Member, MemberLength>) {
+    let lengths = measure_members(project, view, group.members.iter());
+    (evaluate(group, &lengths), lengths)
+}
+
 impl Session {
     /// Evaluate every matching group on the addressed board, or one `group`, against routed
     /// lengths without changing revision, history or saved bytes.
@@ -235,36 +290,11 @@ impl Session {
         let groups: Vec<&MatchingGroup> = match params.get("group").filter(|group| !group.is_null()) {
             Some(_) => {
                 let id = super::group_id(params)?;
-                let group = project
-                    .board
-                    .matching_groups
-                    .iter()
-                    .find(|group| group.id == id)
-                    .ok_or_else(|| CommandError::NotFound("Unknown matching group.".into()))?;
-                vec![group]
+                vec![find_group(project, id)?]
             }
             None => project.board.matching_groups.iter().collect(),
         };
-        let inputs = OnceCell::new();
-        let mut lengths: BTreeMap<Member, MemberLength> = BTreeMap::new();
-        for member in groups.iter().flat_map(|group| group.members.iter()) {
-            lengths.entry(*member).or_insert_with(|| {
-                let (copper, counterparts) =
-                    inputs.get_or_init(|| (crate::board::power::voltage_drop::graph::BoardCopper::prepare(view), view.net_counterparts()));
-                match *member {
-                    Member::Net { net } => crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), counterparts, net),
-                    Member::Path { from, to } => crate::board::route_length::measure_path_member(
-                        project,
-                        view,
-                        copper.as_ref(),
-                        counterparts,
-                        &from.geometry_name(),
-                        &to.geometry_name(),
-                    ),
-                    Member::Pair { pair } => measure_pair(project, view, copper.as_ref(), counterparts, pair),
-                }
-            });
-        }
+        let lengths = measure_members(project, view, groups.iter().flat_map(|group| group.members.iter()));
         let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths)).collect();
         Ok(json!({
             "revision": self.revision(),
