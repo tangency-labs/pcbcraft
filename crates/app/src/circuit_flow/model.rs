@@ -34,7 +34,8 @@ pub(super) struct Run {
     /// The DC axis represents amperes when the selected sweep source supplies current.
     pub sweep_current: bool,
     pub wires: BTreeMap<String, WireResult>,
-    pub components: BTreeMap<String, String>,
+    /// ASCII-folded references. A present but ambiguous name must not fall back to a dotted pin.
+    pub components: BTreeMap<String, Option<String>>,
     net_names: BTreeMap<String, usize>,
     terminals: BTreeMap<TerminalRef, usize>,
 }
@@ -91,17 +92,21 @@ impl Run {
         self.data.component_amps.get(component)?.get(sample).copied()
     }
 
-    /// Resolve a SPICE expression target by schematic reference or unambiguous net name.
+    /// Resolve only unambiguous schematic references or net names. An exact branch name
+    /// takes precedence over pin shorthand even when the branch reference is ambiguous.
     pub fn lookup(&self, signal: Signal<'_>, name: &str, sample: usize) -> Option<Complex64> {
+        let resolve_pin = |part: &str, terminal: &str| {
+            Some(TerminalRef { part: self.components.get(&part.to_ascii_uppercase())?.as_ref()?.clone(), terminal: terminal.into() })
+        };
         let pin_current = |part: &str, terminal: &str| {
-            let pin = TerminalRef { part: self.components.get(&part.to_ascii_uppercase())?.clone(), terminal: terminal.into() };
+            let pin = resolve_pin(part, terminal)?;
             self.data.terminal_amps.get(&pin)?.get(sample).copied()
         };
         match signal {
             Signal::PinCurrent(terminal) => pin_current(name, terminal),
             Signal::Current => {
                 if let Some(component) = self.components.get(&name.to_ascii_uppercase()) {
-                    self.component_current(component, sample)
+                    self.component_current(component.as_deref()?, sample)
                 } else {
                     let (part, terminal) = name.split_once('.')?;
                     pin_current(part, terminal)
@@ -115,12 +120,7 @@ impl Run {
                     return self.net_voltage(*net, sample);
                 }
                 let (part, terminal) = name.split_once('.')?;
-                let terminal = TerminalRef { part: self.components.get(&part.to_ascii_uppercase())?.clone(), terminal: terminal.into() };
-                if let Some(index) = self.terminals.get(&terminal) {
-                    self.net_voltage(*index, sample)
-                } else {
-                    self.data.bare_pin_volts.get(&terminal)?.get(sample).copied()
-                }
+                self.pin_voltage(&resolve_pin(part, terminal)?, sample)
             }
         }
     }
@@ -223,7 +223,18 @@ fn simulation_netlist(project: &Project, excluded: &BTreeSet<String>) -> Result<
     Ok(netlist)
 }
 
+/// Each participating component contributes one reference. Keep collisions unresolved
+/// for the whole run, including when a third component has the same spelling.
+fn component_references<'a>(parts: impl IntoIterator<Item = (&'a str, &'a str)>) -> BTreeMap<String, Option<String>> {
+    let mut references = BTreeMap::new();
+    for (reference, id) in parts {
+        references.entry(reference.to_ascii_uppercase()).and_modify(|known| *known = None).or_insert_with(|| Some(id.to_owned()));
+    }
+    references
+}
+
 /// Resolve the analysis from the project snapshot and return samples mapped to schematic IDs.
+/// Duplicate references prevent name lookup, not solving or probing the individual components.
 pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
     let excluded: BTreeSet<_> = project
         .components()
@@ -231,7 +242,7 @@ pub(super) fn solve(project: &Project, setup: &Setup) -> Result<Run, String> {
         .map(|part| part.id())
         .collect();
     let netlist = simulation_netlist(project, &excluded)?;
-    let components: BTreeMap<_, _> = netlist.components.iter().map(|part| (part.reference.to_ascii_uppercase(), part.id.clone())).collect();
+    let components = component_references(netlist.components.iter().map(|part| (part.reference.as_str(), part.id.as_str())));
     let terminals: BTreeMap<_, _> =
         netlist.nets.iter().enumerate().flat_map(|(net, data)| data.terminals.iter().cloned().map(move |terminal| (terminal, net))).collect();
     let mut names = BTreeMap::new();
@@ -490,6 +501,41 @@ mod tests {
     use crate::circuit_flow::{Mode, VoltageSource, Wave};
     use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, Session, library::sources::symbol_digest};
     use serde_json::json;
+
+    /// Ambiguous expressions must not borrow one claimant's samples or suppress ID-based probes.
+    #[test]
+    fn duplicate_references_leave_expression_targets_unresolved() {
+        let parts = [("R1", "a"), ("r1", "b"), ("R1", "c"), ("R2", "d"), ("R2.1", "e"), ("r2.1", "f")];
+        let pin = |id: &str| TerminalRef { part: id.into(), terminal: "1".into() };
+        let value = Complex64::new(0.005, 0.0);
+        let run = Run {
+            data: Samples {
+                axis: vec![0.0],
+                net_volts: vec![],
+                bare_pin_volts: parts.map(|(_, id)| (pin(id), vec![value])).into(),
+                component_amps: parts.map(|(_, id)| (id.to_owned(), vec![value])).into(),
+                terminal_amps: parts.map(|(_, id)| (pin(id), vec![value])).into(),
+            },
+            log_frequency: false,
+            first_fall: None,
+            sweep_current: false,
+            wires: BTreeMap::new(),
+            components: component_references(parts),
+            net_names: BTreeMap::new(),
+            terminals: BTreeMap::new(),
+        };
+        let evaluate = |text| pcbcraft_simulation::expression::evaluate(text, |signal, name| run.lookup(signal, name, 0));
+        for text in ["I(R1)", "I(r1,1)", "I(R1.1)", "V(r1.1)", "I(R2.1)"] {
+            assert!(evaluate(text).is_err(), "{text} must not resolve");
+        }
+        for text in ["I(r2)", "I(R2,1)", "V(R2.1)"] {
+            assert_eq!(evaluate(text), Ok(value), "{text}");
+        }
+        for (_, id) in parts {
+            assert_eq!(run.component_current(id, 0), Some(value));
+            assert_eq!(run.pin_voltage(&pin(id), 0), Some(value));
+        }
+    }
 
     /// Power symbols and named wires carry DC through separate drawn islands in either direction.
     #[test]
@@ -750,6 +796,11 @@ mod tests {
         result.components.insert("R1.2".into(), result.components["R2"].clone());
         assert_eq!(result.lookup(Signal::Current, "R1.2", 0), Some(branch));
         assert_eq!(result.lookup(Signal::PinCurrent("2"), "R1", 0), Some(pin_current));
+
+        let mut sources = named_sources(project);
+        assert_eq!(Setup::parse_directive(".dc v1 0 1 1", &sources).unwrap().1.unwrap().id, sources[0].id);
+        sources[1].reference = "v1".into();
+        assert!(matches!(Setup::parse_directive(".dc V1 0 1 1", &sources), Err(message) if message.contains("ambiguous")));
     }
 
     #[test]
