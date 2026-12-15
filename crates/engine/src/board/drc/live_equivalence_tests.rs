@@ -511,37 +511,34 @@ fn comparator_fails_on_every_kind_of_difference() {
     base.total = 1;
     assert!(compare_reports("identical", &base, &base).is_ok());
 
-    let cases: Vec<(&str, Box<dyn Fn(&mut Report)>)> = vec![
-        ("missing violation", Box::new(|r| { r.violations.clear(); })),
-        (
-            "extra violation",
-            Box::new(|r| {
-                r.violations.push(Violation {
-                    kind: Kind::HoleToHole,
-                    message: "extra".into(),
-                    at: point(0, 0),
-                    items: vec!["v1".into()],
-                    nets: Vec::new(),
-                });
-            }),
-        ),
-        ("shifted point", Box::new(|r| r.violations[0].at.x_nm += 1)),
-        ("changed message", Box::new(|r| r.violations[0].message.push('!'))),
-        ("changed items", Box::new(|r| r.violations[0].items.push("footprint-3".into()))),
-        (
-            "changed nets",
-            Box::new(|r| {
-                r.violations[0].nets.push(super::ShortNet { net: 0, name: "N1".into(), terminals: Vec::new() });
-            }),
-        ),
-        ("changed kind", Box::new(|r| r.violations[0].kind = Kind::Clearance)),
-        ("changed counts", Box::new(|r| { r.counts.insert(Kind::CourtyardOverlap, 2); })),
-        ("changed total", Box::new(|r| r.total = 2)),
-        ("changed rules", Box::new(|r| r.rules.clearance_nm += 1)),
-        ("changed hole_spacing", Box::new(|r| r.hole_spacing.hole_to_hole_nm = Some(2 * MM))),
-        ("changed sources", Box::new(|r| { r.sources.clear(); })),
-        ("changed offset", Box::new(|r| r.offset = 1)),
-        ("changed next_offset", Box::new(|r| r.next_offset = Some(1))),
+    let cases: [(&str, fn(&mut Report)); 15] = [
+        ("missing violation", |r| r.violations.clear()),
+        ("extra violation", |r| {
+            r.violations.push(Violation {
+                kind: Kind::HoleToHole,
+                message: "extra".into(),
+                at: point(0, 0),
+                items: vec!["v1".into()],
+                nets: Vec::new(),
+            });
+        }),
+        ("shifted point", |r| r.violations[0].at.x_nm += 1),
+        ("changed message", |r| r.violations[0].message.push('!')),
+        ("changed items", |r| r.violations[0].items.push("footprint-3".into())),
+        ("changed nets", |r| {
+            r.violations[0].nets.push(super::ShortNet { net: 0, name: "N1".into(), terminals: Vec::new() });
+        }),
+        ("changed kind", |r| r.violations[0].kind = Kind::Clearance),
+        ("changed counts", |r| {
+            r.counts.insert(Kind::CourtyardOverlap, 2);
+        }),
+        ("changed total", |r| r.total = 2),
+        ("changed fingerprint", |r| r.fingerprint = super::Fingerprint::parse("0123456789abcdef0123456789abcdef").unwrap()),
+        ("changed rules", |r| r.rules.clearance_nm += 1),
+        ("changed hole_spacing", |r| r.hole_spacing.hole_to_hole_nm = Some(2 * MM)),
+        ("changed sources", |r| r.sources.clear()),
+        ("changed offset", |r| r.offset = 1),
+        ("changed next_offset", |r| r.next_offset = Some(1)),
     ];
     for (name, mutate) in cases {
         let mut altered = base.clone();
@@ -571,15 +568,41 @@ fn scripted_edit_sequence_matches_full_drc_across_all_live_kinds() {
     let h0_pad1_net = view(&harness.session).footprints().next().unwrap().pads[0].net.clone().unwrap();
 
     // 1. Courtyard overlap: move fp1 onto fp0, rotate, flip to back (clears overlap), restore.
-    harness.step("courtyard overlap", SET_FOOTPRINT_TRANSFORM, json!({"footprint": fp1, "x_nm": 500_000, "y_nm": 0, "rotation": 0, "side": "front"}), true);
+    harness.step(
+        "courtyard overlap",
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint": fp1, "x_nm": 500_000, "y_nm": 0, "rotation": 0, "side": "front"}),
+        true,
+    );
     assert!(harness.placement.report().counts.get(&Kind::CourtyardOverlap).is_some_and(|&n| n > 0));
-    harness.step("courtyard rotate", SET_FOOTPRINT_TRANSFORM, json!({"footprint": fp1, "x_nm": 500_000, "y_nm": 0, "rotation": 90, "side": "front"}), false);
-    harness.step("courtyard flip back", SET_FOOTPRINT_TRANSFORM, json!({"footprint": fp1, "x_nm": 500_000, "y_nm": 0, "rotation": 90, "side": "back"}), false);
+    harness.step(
+        "courtyard rotate",
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint": fp1, "x_nm": 500_000, "y_nm": 0, "rotation": 90, "side": "front"}),
+        false,
+    );
+    harness.step(
+        "courtyard flip back",
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint": fp1, "x_nm": 500_000, "y_nm": 0, "rotation": 90, "side": "back"}),
+        false,
+    );
     assert_eq!(harness.placement.report().counts.get(&Kind::CourtyardOverlap), None);
-    harness.step("courtyard restore", SET_FOOTPRINT_TRANSFORM, json!({"footprint": fp1, "x_nm": 10 * MM, "y_nm": 0, "rotation": 0, "side": "front"}), false);
+    harness.step(
+        "courtyard restore",
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint": fp1, "x_nm": 10 * MM, "y_nm": 0, "rotation": 0, "side": "front"}),
+        false,
+    );
 
     // 2. Silkscreen + mask drawings + via protection toggling mask openings near silkscreen.
-    let silk_d = add_drawing_id(&mut harness, "add silk drawing near pad", front_silk, &[[h0_pad1.x_nm, h0_pad1.y_nm - 200_000], [h0_pad1.x_nm, h0_pad1.y_nm + 200_000]], false);
+    let silk_d = add_drawing_id(
+        &mut harness,
+        "add silk drawing near pad",
+        front_silk,
+        &[[h0_pad1.x_nm, h0_pad1.y_nm - 200_000], [h0_pad1.x_nm, h0_pad1.y_nm + 200_000]],
+        false,
+    );
     assert!(harness.placement.report().counts.get(&Kind::SilkscreenClearance).is_some_and(|&n| n > 0));
     harness.step(
         "move silk drawing to open space",
@@ -606,8 +629,23 @@ fn scripted_edit_sequence_matches_full_drc_across_all_live_kinds() {
     harness.step("delete silk test via", DELETE_TRACKS, json!({"vias": [via_silk]}), false);
 
     // 3. Straight tracks + copper clearance + track width resize + multi-net short + remote split.
-    let t_net1 = add_track_ids(&mut harness, "route net1 trunk", front, 250_000, &[[h0_pad1.x_nm, h0_pad1.y_nm], [h0_pad1.x_nm, 12 * MM], [12 * MM, 12 * MM]], false);
-    let t_net2 = add_track_ids(&mut harness, "route net2 trunk", front, 250_000, &[[h0_pad2.x_nm, h0_pad2.y_nm], [h0_pad2.x_nm, 14 * MM], [12 * MM, 14 * MM]], false);
+    // Route pad1 (left) higher than pad2 (right) so the two trunks do not cross before the bridge.
+    let t_net1 = add_track_ids(
+        &mut harness,
+        "route net1 trunk",
+        front,
+        250_000,
+        &[[h0_pad1.x_nm, h0_pad1.y_nm], [h0_pad1.x_nm, 14 * MM], [12 * MM, 14 * MM]],
+        false,
+    );
+    let t_net2 = add_track_ids(
+        &mut harness,
+        "route net2 trunk",
+        front,
+        250_000,
+        &[[h0_pad2.x_nm, h0_pad2.y_nm], [h0_pad2.x_nm, 12 * MM], [12 * MM, 12 * MM]],
+        false,
+    );
     let t_probe = add_track_ids(&mut harness, "add clearance track", front, 250_000, &[[6 * MM, 12_350_000], [10 * MM, 12_350_000]], true);
     assert!(harness.copper.as_ref().unwrap().report().counts.get(&Kind::Clearance).is_some_and(|&n| n > 0));
     harness.step("move clearance track clear", MOVE_TRACKS, json!({"tracks": t_probe, "dx_nm": 0, "dy_nm": 650_000}), false);
@@ -632,8 +670,16 @@ fn scripted_edit_sequence_matches_full_drc_across_all_live_kinds() {
     harness.step("resize via drill", SET_VIA_SIZE, json!({"vias": [v_hole], "via_diameter_nm": 700_000, "via_drill_nm": 450_000}), false);
 
     let nets = harness.session.project().unwrap().inspect_net_registry().unwrap()["nets"].as_array().unwrap().clone();
-    let same_net = nets.iter().find(|r| r["name"].as_str() == Some(h0_pad1_net.as_str())).map(|r| json!({"kind": "derived", "anchor": r["anchor"]})).unwrap();
-    let other_net = nets.iter().find(|r| r["name"].as_str() != Some(h0_pad1_net.as_str())).map(|r| json!({"kind": "derived", "anchor": r["anchor"]})).unwrap();
+    let same_net = nets
+        .iter()
+        .find(|r| r["name"].as_str() == Some(h0_pad1_net.as_str()))
+        .map(|r| json!({"kind": "derived", "anchor": r["anchor"]}))
+        .unwrap();
+    let other_net = nets
+        .iter()
+        .find(|r| r["name"].as_str() != Some(h0_pad1_net.as_str()))
+        .map(|r| json!({"kind": "derived", "anchor": r["anchor"]}))
+        .unwrap();
     harness.step("assign via to same net", SET_VIA_NET, json!({"vias": [v_hole], "target": same_net}), false);
     harness.step("assign via to other net", SET_VIA_NET, json!({"vias": [v_hole], "target": other_net}), false);
     harness.step("return via to automatic net", SET_VIA_NET, json!({"vias": [v_hole], "automatic": true}), false);
@@ -648,6 +694,7 @@ fn scripted_edit_sequence_matches_full_drc_across_all_live_kinds() {
     harness.step("delete added footprint", DELETE_FOOTPRINTS, json!({"footprints": [added]}), false);
 
     // 6. Board rules (`SET_RULES`, `SET_SILKSCREEN`, zero limits) and request-local rule overrides.
+    harness.set_query_rules("clear overrides before board rule edits", json!({}), false);
     let saved_defaults = view(&harness.session).effective_rules().values;
     let mut tighter = saved_defaults;
     tighter.clearance_nm = 500_000;
@@ -657,14 +704,28 @@ fn scripted_edit_sequence_matches_full_drc_across_all_live_kinds() {
         json!({"rules": tighter, "hole_spacing": {"hole_to_hole_nm": 3 * MM, "hole_to_copper_nm": 2 * MM}}),
         true,
     );
+    let mut zero_rules = saved_defaults;
+    zero_rules.clearance_nm = 0;
+    harness.step(
+        "save zero clearance and hole spacing",
+        SET_RULES,
+        json!({"rules": zero_rules, "hole_spacing": {"hole_to_hole_nm": 0, "hole_to_copper_nm": 0}}),
+        false,
+    );
+    harness.set_query_rules(
+        "tighten via request-local rule overrides",
+        json!({"clearance_nm": 400_000, "hole_to_hole_nm": 2 * MM, "hole_to_copper_nm": 2 * MM}),
+        false,
+    );
+    harness.set_query_rules("clear request-local overrides", json!({}), false);
     harness.step(
         "increase silkscreen pad clearance",
         SET_SILKSCREEN,
         json!({"settings": {"text_height_nm": 1_000_000, "stroke_width_nm": 150_000, "pad_clearance_nm": 2 * MM}}),
         false,
     );
-    harness.set_query_rules("override zero clearance and hole spacing", json!({"clearance_nm": 0, "hole_to_hole_nm": 0, "hole_to_copper_nm": 0}), false);
     harness.step("undo silkscreen clearance", "edit.undo", json!({}), false);
+    harness.step("undo zero rules", "edit.undo", json!({}), false);
     harness.step("undo tighter board rules", "edit.undo", json!({}), true);
     harness.set_query_rules("restore query rules", rules, false);
 
@@ -672,7 +733,12 @@ fn scripted_edit_sequence_matches_full_drc_across_all_live_kinds() {
     harness.step("nudge fp0", SET_FOOTPRINT_TRANSFORM, json!({"footprint": fp0, "x_nm": 200_000, "y_nm": 0, "rotation": 0, "side": "front"}), false);
 
     for kind in [Kind::Short, Kind::Clearance, Kind::CourtyardOverlap, Kind::SilkscreenClearance, Kind::HoleToHole, Kind::HoleToCopper] {
-        assert_eq!(harness.seen.get(&kind), Some(&BTreeSet::from([false, true])), "{kind:?} must be observed both absent and present: {:?}", harness.seen);
+        assert_eq!(
+            harness.seen.get(&kind),
+            Some(&BTreeSet::from([false, true])),
+            "{kind:?} must be observed both absent and present: {:?}",
+            harness.seen
+        );
     }
     assert!(harness.copper_reused_steps > 0, "CopperCheck must take its incremental reuse path during copper edits");
     assert!(
@@ -726,7 +792,12 @@ fn randomized_mixed_edit_sequence_matches_full_drc_every_step() {
                 let y = i64::from(next() % 17) * MM / 2 - 4 * MM;
                 let rot = [0, 90, 180, 270, 45][next() as usize % 5];
                 let side = if next() % 5 == 0 { "back" } else { "front" };
-                harness.step(&format!("rand[{step}] footprint {fp}"), SET_FOOTPRINT_TRANSFORM, json!({"footprint": fp, "x_nm": x, "y_nm": y, "rotation": rot, "side": side}), check_job);
+                harness.step(
+                    &format!("rand[{step}] footprint {fp}"),
+                    SET_FOOTPRINT_TRANSFORM,
+                    json!({"footprint": fp, "x_nm": x, "y_nm": y, "rotation": rot, "side": side}),
+                    check_job,
+                );
             }
             // Move a track.
             4..=6 => {
@@ -735,7 +806,12 @@ fn randomized_mixed_edit_sequence_matches_full_drc_every_step() {
                     let dx = (i64::from(next() % 7) - 3) * 300_000;
                     let dy = (i64::from(next() % 7) - 3) * 300_000;
                     if dx != 0 || dy != 0 {
-                        harness.step(&format!("rand[{step}] move track"), MOVE_TRACKS, json!({"tracks": [track], "dx_nm": dx, "dy_nm": dy}), check_job);
+                        harness.step(
+                            &format!("rand[{step}] move track"),
+                            MOVE_TRACKS,
+                            json!({"tracks": [track], "dx_nm": dx, "dy_nm": dy}),
+                            check_job,
+                        );
                     }
                 }
             }
@@ -745,11 +821,21 @@ fn randomized_mixed_edit_sequence_matches_full_drc_every_step() {
                 if view(&harness.session).vias().iter().any(|v| v.id == via) {
                     if next() % 3 == 0 {
                         let prot = protections[next() as usize % protections.len()];
-                        harness.step(&format!("rand[{step}] via protection {prot}"), SET_VIA_PROTECTION, json!({"vias": [via], "protection": prot}), check_job);
+                        harness.step(
+                            &format!("rand[{step}] via protection {prot}"),
+                            SET_VIA_PROTECTION,
+                            json!({"vias": [via], "protection": prot}),
+                            check_job,
+                        );
                     } else if next() % 2 == 0 {
                         let drill = 250_000 + i64::from(next() % 4) * 50_000;
                         let diam = drill + 300_000 + i64::from(next() % 3) * 50_000;
-                        harness.step(&format!("rand[{step}] resize via"), SET_VIA_SIZE, json!({"vias": [via], "via_diameter_nm": diam, "via_drill_nm": drill}), check_job);
+                        harness.step(
+                            &format!("rand[{step}] resize via"),
+                            SET_VIA_SIZE,
+                            json!({"vias": [via], "via_diameter_nm": diam, "via_drill_nm": drill}),
+                            check_job,
+                        );
                     } else {
                         let dx = (i64::from(next() % 9) - 4) * 400_000;
                         let dy = (i64::from(next() % 9) - 4) * 400_000;
@@ -783,7 +869,12 @@ fn randomized_mixed_edit_sequence_matches_full_drc_every_step() {
     }
 
     for kind in [Kind::Clearance, Kind::CourtyardOverlap, Kind::SilkscreenClearance, Kind::HoleToHole, Kind::HoleToCopper] {
-        assert_eq!(harness.seen.get(&kind), Some(&BTreeSet::from([false, true])), "{kind:?} should appear and clear in randomized sequence: {:?}", harness.seen);
+        assert_eq!(
+            harness.seen.get(&kind),
+            Some(&BTreeSet::from([false, true])),
+            "{kind:?} should appear and clear in randomized sequence: {:?}",
+            harness.seen
+        );
     }
     assert!(harness.copper_reused_steps > 0, "randomized sequence must exercise CopperCheck reuse");
     assert!(
@@ -804,7 +895,12 @@ fn silkscreen_unavailable_and_setup_transition_match_full_drc() {
 
     let mut harness = LiveHarness::new(session, json!({}));
     assert!(harness.placement.report().counts.get(&Kind::SilkscreenUnavailable).is_some_and(|&n| n > 0));
-    harness.step("move footprint before setup", SET_FOOTPRINT_TRANSFORM, json!({"footprint": fp, "x_nm": 4 * MM, "y_nm": 0, "rotation": 90, "side": "front"}), false);
+    harness.step(
+        "move footprint before setup",
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint": fp, "x_nm": 4 * MM, "y_nm": 0, "rotation": 90, "side": "front"}),
+        false,
+    );
     harness.step("initialize setup", INITIALIZE_BOARD_SETUP, json!({"board": board, "copper_layers": 2, "resolve_existing_footprints": true}), true);
     assert_eq!(harness.placement.report().counts.get(&Kind::SilkscreenUnavailable), None);
     harness.step("undo setup restores unavailable", "edit.undo", json!({}), false);
@@ -827,11 +923,25 @@ fn four_layer_inner_copper_and_net_classes_match_full_drc() {
     let mut harness = LiveHarness::new(session, rules);
 
     let h0_pad1 = view(&harness.session).footprints().next().unwrap().pads[0].center;
-    let t_inner = add_track_ids(&mut harness, "add inner track near through-hole", inner, 250_000, &[[h0_pad1.x_nm, h0_pad1.y_nm + 1_200_000], [h0_pad1.x_nm + 6 * MM, h0_pad1.y_nm + 1_200_000]], true);
+    let t_inner = add_track_ids(
+        &mut harness,
+        "add inner track near through-hole",
+        inner,
+        250_000,
+        &[[h0_pad1.x_nm, h0_pad1.y_nm + 1_200_000], [h0_pad1.x_nm + 6 * MM, h0_pad1.y_nm + 1_200_000]],
+        true,
+    );
     assert!(harness.placement.report().counts.get(&Kind::HoleToCopper).is_some_and(|&n| n > 0));
     assert!(harness.placement.reused().courtyards > 0 && harness.placement.reused().inks > 0);
 
-    let t_inner_2 = add_track_ids(&mut harness, "add second inner track violating clearance", inner, 250_000, &[[h0_pad1.x_nm, h0_pad1.y_nm + 1_550_000], [h0_pad1.x_nm + 6 * MM, h0_pad1.y_nm + 1_550_000]], false);
+    let t_inner_2 = add_track_ids(
+        &mut harness,
+        "add second inner track violating clearance",
+        inner,
+        250_000,
+        &[[h0_pad1.x_nm, h0_pad1.y_nm + 1_550_000], [h0_pad1.x_nm + 6 * MM, h0_pad1.y_nm + 1_550_000]],
+        false,
+    );
     assert!(harness.copper.as_ref().unwrap().report().counts.get(&Kind::Clearance).is_some_and(|&n| n > 0));
     harness.step("move second inner track away", MOVE_TRACKS, json!({"tracks": t_inner_2, "dx_nm": 0, "dy_nm": 2 * MM}), false);
 
@@ -849,8 +959,18 @@ fn four_layer_inner_copper_and_net_classes_match_full_drc() {
         object: comp0,
         terminal: "1".into(),
     };
-    harness.step("assign Power class to net 1", crate::nets::SET_CLASSES, json!({"target": ClassTarget::Derived { anchor }, "classes": [power]}), true);
-    harness.step("update Power class clearance", net_classes::UPDATE, json!({"class": power, "name": "Power", "rules": {"clearance_nm": 900_000}}), true);
+    harness.step(
+        "assign Power class to net 1",
+        crate::nets::SET_CLASSES,
+        json!({"target": ClassTarget::Derived { anchor }, "classes": [power]}),
+        true,
+    );
+    harness.step(
+        "update Power class clearance",
+        net_classes::UPDATE,
+        json!({"class": power, "name": "Power", "rules": {"clearance_nm": 900_000}}),
+        true,
+    );
     harness.step("move inner track clear of pad", MOVE_TRACKS, json!({"tracks": t_inner, "dx_nm": 0, "dy_nm": 5 * MM}), false);
     harness.step("undo inner track move", "edit.undo", json!({}), false);
 }
@@ -881,9 +1001,19 @@ fn zones_and_circular_arcs_keep_placement_live_and_preserve_copper_on_refusal() 
         false,
     );
     assert!(!harness.copper.as_ref().unwrap().authority().is_current(&harness.session));
-    harness.step("move footprint while zone present", SET_FOOTPRINT_TRANSFORM, json!({"footprint": fp1, "x_nm": 500_000, "y_nm": 0, "rotation": 0, "side": "front"}), true);
+    harness.step(
+        "move footprint while zone present",
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint": fp1, "x_nm": 500_000, "y_nm": 0, "rotation": 0, "side": "front"}),
+        true,
+    );
     assert!(harness.placement.report().counts.get(&Kind::CourtyardOverlap).is_some_and(|&n| n > 0));
-    harness.step("restore footprint while zone present", SET_FOOTPRINT_TRANSFORM, json!({"footprint": fp1, "x_nm": 10 * MM, "y_nm": 0, "rotation": 0, "side": "front"}), false);
+    harness.step(
+        "restore footprint while zone present",
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint": fp1, "x_nm": 10 * MM, "y_nm": 0, "rotation": 0, "side": "front"}),
+        false,
+    );
     harness.step("undo restore", "edit.undo", json!({}), false);
     harness.step("undo move", "edit.undo", json!({}), false);
     harness.step("undo zone restores copper live", "edit.undo", json!({}), true);
@@ -902,7 +1032,12 @@ fn zones_and_circular_arcs_keep_placement_live_and_preserve_copper_on_refusal() 
     harness.step("add circular arc near through-hole", SET_ARCS, json!({"board": board, "arcs": [arc]}), true);
     assert!(!harness.copper.as_ref().unwrap().authority().is_current(&harness.session));
     assert!(harness.placement.report().counts.get(&Kind::HoleToCopper).is_some_and(|&n| n > 0));
-    harness.step("move footprint while arc present", SET_FOOTPRINT_TRANSFORM, json!({"footprint": fp1, "x_nm": 500_000, "y_nm": 0, "rotation": 0, "side": "front"}), false);
+    harness.step(
+        "move footprint while arc present",
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint": fp1, "x_nm": 500_000, "y_nm": 0, "rotation": 0, "side": "front"}),
+        false,
+    );
     harness.step("remove circular arc restores copper live", SET_ARCS, json!({"board": board, "arcs": []}), true);
     assert!(harness.copper.as_ref().unwrap().authority().is_current(&harness.session));
 }
@@ -921,13 +1056,13 @@ fn over_cap_multi_page_live_results_match_full_drc_across_edits() {
     // for both copper clearance and hole-to-hole spacing.
     let mut vias = Vec::with_capacity(47);
     for index in 0..47_i64 {
-        let x = (index % 8) * MM;
-        let y = (index / 8) * MM;
+        let x = (index % 8) * 500_000;
+        let y = (index / 8) * 500_000;
         let before: BTreeSet<_> = view(&session).vias().iter().map(|v| v.id).collect();
-        apply_cmd(&mut session, ADD_VIA, json!({"at": point(x, y), "via_diameter_nm": 600_000, "via_drill_nm": 300_000}));
+        apply_cmd(&mut session, ADD_VIA, json!({"at": point(x, y), "via_diameter_nm": 400_000, "via_drill_nm": 200_000}));
         vias.push(view(&session).vias().iter().map(|v| v.id).find(|id| !before.contains(id)).unwrap());
     }
-    let rules = json!({"clearance_nm": 10 * MM, "hole_to_hole_nm": 10 * MM});
+    let rules = json!({"clearance_nm": 5 * MM, "hole_to_hole_nm": 5 * MM});
     let mut harness = LiveHarness::new(session, rules);
     assert_eq!(harness.copper.as_ref().unwrap().report().total, 1_081);
     assert_eq!(harness.copper.as_ref().unwrap().report().violations.len(), MAX_LISTED);
