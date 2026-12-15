@@ -494,7 +494,7 @@ fn a_value_typed_with_the_click_keeps_footprint_properties_open() {
 
 /// The editor line names the destination and that the placed part stays as it is; the Publish
 /// sentence adds who can use the revision and that the part keeps its own. A symbol also warns that
-/// Updates takes only text changes. A document under another identity is no longer this item's.
+/// Updates refuses changed pins. A document under another identity is no longer this item's.
 #[test]
 fn origin_texts_name_the_destination_and_the_kept_revision() {
     let key = |kind| Key { library: "workshop".into(), kind, id: "connector".into(), revision: 4 };
@@ -505,7 +505,7 @@ fn origin_texts_name_the_destination_and_the_kept_revision() {
         effect.starts_with("Projects that load Workshop can use the new revision. J1 in this project keeps the revision it pins until"),
         "{effect}"
     );
-    assert!(effect.contains("only name and default-value changes"), "{effect}");
+    assert!(effect.contains("a new drawing, name or default value to placed symbols, but not changed pins"), "{effect}");
     let footprint = Origin { reference: String::new(), key: key(sources::Kind::Footprint) };
     assert_eq!(footprint.editor_line("Workshop"), "Library footprint · Publish writes to Workshop, not to the placed part in this project");
     assert!(!footprint.publish_effect("Workshop").contains("default-value"));

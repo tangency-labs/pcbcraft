@@ -108,9 +108,10 @@ project** action.
   newer revisions (`library.available_revisions`) and a read-only footprint pad
   preview exist today; see
   [Query available revisions](../libraries/native-library-sources.md#query-available-revisions).
-  [Reviewed text-only adoption](https://github.com/tangency-labs/pcbcraft/pull/526)
+  [Reviewed adoption](../libraries/native-library-sources.md#adopt-compatible-revisions)
   lets users preview a loaded symbol or generic-part revision and apply the
-  reviewed changes to selected instances in one undoable edit. Broader
+  reviewed changes to selected instances in one undoable edit. A redrawn symbol is
+  accepted when its connections stay the same. Broader
   compatible revision adoption remains tracked in
   [#312](https://github.com/tangency-labs/pcbcraft/issues/312).
 

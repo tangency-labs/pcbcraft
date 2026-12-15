@@ -9,11 +9,11 @@ use pcbcraft_engine::library::sources::{self, Catalog, Key};
 
 /// What publishing does to placed parts of `kind`. It follows the notice that the library item
 /// opened, and is the hover text of the Properties actions that open it. Updates can replace a
-/// placed footprint with a reviewed pad map, but takes only a new name or default value into a
-/// placed symbol, so a redrawn symbol never reaches one.
+/// placed footprint with a reviewed pad map. It takes a new drawing, name or default value into a
+/// placed symbol, but refuses changed pins.
 pub(crate) fn publish_hint(kind: sources::Kind) -> &'static str {
     if kind == sources::Kind::Symbol {
-        "Publishing adds a library revision. Placed symbols keep theirs: Libraries → Updates can apply only name and default-value changes to them."
+        "Publishing adds a library revision. Placed symbols keep theirs: Libraries → Updates can apply a new drawing, name or default value to them, but not changed pins."
     } else {
         "Publishing adds a library revision. Placed footprints keep theirs until you review Libraries → Updates."
     }
@@ -51,7 +51,7 @@ impl Origin {
             "Projects that load {library} can use the new revision. {reference} in this project keeps the revision it pins until you review Libraries → Updates."
         );
         if self.key.kind == sources::Kind::Symbol {
-            text.push_str(" Updates can apply only name and default-value changes to placed symbols.");
+            text.push_str(" Updates can apply a new drawing, name or default value to placed symbols, but not changed pins.");
         }
         text
     }
