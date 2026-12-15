@@ -835,6 +835,7 @@ impl CopperEditJob {
         self.fanout = None;
         self.regeneration = None;
         self.finalize = None;
+        self.loop_planner = None;
         self.replacement_validation = None;
         self.arc_contacts = None;
         self.inspection_copper = None;
@@ -3051,6 +3052,26 @@ mod tests {
         assert_eq!(s.revision(), revision);
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    }
+
+    /// Cancellation releases the suspended planner even while the host retains the finished job.
+    #[test]
+    fn canceling_pending_loop_removal_drops_planner_without_a_result() {
+        let s = routed_fixture();
+        let mut input = params(&s);
+        input["remove_loops"] = json!(true);
+        let mut job = s.prepare_copper_edit(ADD_TRACKS, &input).unwrap();
+        while job.phase != PHASE_LOOP_REMOVAL {
+            assert!(!job.step(1));
+        }
+        assert!(!job.step(1)); // Poll the planner through its first yield.
+        assert!(job.loop_planner.is_some());
+
+        job.cancellation().store(true, Ordering::Release);
+        assert!(job.step(1));
+        assert_eq!(job.phase, PHASE_DONE);
+        assert!(job.loop_planner.is_none());
+        assert!(job.take_result().unwrap().is_none());
     }
 
     /// Loop-removal and dry-run flags apply only to `pcb.add_tracks` edits, including Phase 0 no-ops.
