@@ -123,8 +123,9 @@ impl PcbApp {
     /// unsaved. A close that was waiting to decide asks now when there is. After a Save answer,
     /// unsaved work left behind (a cancelled or failed save, or edits made while it ran) keeps the
     /// project open; the save's own status explains why. After Don't Save, carry on regardless.
-    /// If the delayed prompt displaces a remap form, retire its captured review. An open report
-    /// draft holds the action until its own Close or Escape, so the action never discards it.
+    /// If the delayed prompt displaces Preferences, roll back unapplied shortcuts. If it displaces
+    /// a remap form, retire its captured review. An open report draft holds the action until its
+    /// own Close or Escape, so the action never discards it.
     pub(crate) fn finish_waiting(&mut self, ctx: &egui::Context) {
         if self.files.busy() || matches!(self.dialog, Dialog::Report(_)) {
             return;
@@ -141,8 +142,8 @@ impl PcbApp {
         if !self.files.dirty(&self.session) {
             self.carry_on(then, ctx);
         } else if ask {
-            self.dismiss_library_pin_remap();
             self.dismiss_unapplied_preferences();
+            self.dismiss_library_pin_remap();
             self.dialog = Dialog::SaveChanges(then);
         }
     }
