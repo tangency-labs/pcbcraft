@@ -12,13 +12,24 @@ use std::{
 use pcbcraft_engine::{Session, persistence::encode_documents};
 use serde_json::json;
 
+/// Report each operation to [`observe`] in order, only after it succeeds. Use live paths
+/// including the traced root prefix for both ends of a rename and all other traced entries.
+/// Creates need an unused name in an existing directory. Pass the entire file buffer in one
+/// [`Self::Write`] before its [`Self::SyncFile`]; the model does not assemble partial writes.
 pub(super) enum Op<'a> {
+    /// Created a new directory at this path.
     Directory(&'a Path),
+    /// Created a new empty regular file at this path.
     File(&'a Path),
+    /// Wrote the full staged byte slice to an existing file with no prior unsynced write.
     Write(&'a Path, &'a [u8]),
+    /// Flushed the pending write on this file to durable storage.
     SyncFile(&'a Path),
+    /// Moved an existing live entry from the first path to the second path.
     Rename(&'a Path, &'a Path),
+    /// Unlinked an existing live file or empty directory at this path.
     Remove(&'a Path),
+    /// Flushed the live directory entries of this directory to durable storage.
     SyncDir(&'a Path),
 }
 
