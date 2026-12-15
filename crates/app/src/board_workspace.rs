@@ -1484,6 +1484,13 @@ impl PcbApp {
         if pick.clears_message.is_some_and(|source| self.views.active.accepts(source, &self.session)) {
             self.message = None;
         }
+        // A click accepted into an unfinished route clears only the tool's own earlier refusal.
+        if let Some((source, notice)) = &pick.clears_notice
+            && self.views.active.accepts(*source, &self.session)
+            && self.message.as_ref() == Some(notice)
+        {
+            self.message = None;
+        }
         if (pick.properties.is_some()
             || pick.library_footprint.is_some()
             || pick.inspection.is_some()

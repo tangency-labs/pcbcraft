@@ -141,6 +141,18 @@ fn pads_are_picked_with_a_box_and_taken_back() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// An accepted pick clears only the group's own earlier refusal, never another status message.
+#[test]
+fn a_pick_keeps_a_message_that_the_group_did_not_show() {
+    let mut h = armed();
+    h.state_mut().message = Some("Save failed.".into());
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "1");
+    click_board(&mut h, pad);
+    assert_eq!(group(&h).progress(), (1, false));
+    assert_eq!(h.state().message.as_deref(), Some("Save failed."), "another tool's message stays");
+}
+
 /// The radius keys round the bends of every track, the sideways key keeps the direction of the route,
 /// and Enter finishes at the last vertex.
 #[test]

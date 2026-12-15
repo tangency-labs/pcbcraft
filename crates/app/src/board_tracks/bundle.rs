@@ -150,6 +150,8 @@ pub(crate) struct BundleTool {
     off_route: Option<String>,
     /// Where a drag that picks pads started.
     box_start: Option<Pos2>,
+    /// Last refusal from this tool, so an accepted click never clears a different status message.
+    pub(crate) notice: Option<String>,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
@@ -186,6 +188,7 @@ impl BundleTool {
     /// Drop the tool, its draft and preview. Size choices remain.
     pub(super) fn cancel(&mut self) {
         self.tool = false;
+        self.notice = None;
         self.drop_draft();
     }
 

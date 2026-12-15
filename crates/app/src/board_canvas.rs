@@ -143,10 +143,12 @@ impl PropertiesTarget {
 #[derive(Default)]
 pub(super) struct Interaction {
     pub(super) error: Option<(ViewInput, String)>,
-    /// The view where a context-menu ratsnest filter change was applied or a click was accepted
-    /// into an unfinished route, so the host clears a stale status message (such as the
-    /// retained-net cap) as the Net Inspector path does.
+    /// The view where a context-menu ratsnest filter change was applied, so the host clears a
+    /// stale status message (such as the retained-net cap) as the Net Inspector path does.
     pub(super) clears_message: Option<ViewInput>,
+    /// The view and the routing tool's own earlier refusal that a click accepted into an
+    /// unfinished route made stale; the host clears the status message only while it shows it.
+    pub(super) clears_notice: Option<(ViewInput, String)>,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
     pub(super) properties: Option<PropertiesTarget>,
     /// The placed footprint whose library item the context menu asked to edit.
@@ -622,7 +624,7 @@ pub(super) fn show(
         inspection: inspection_pick.map(|pad| (pad, modifiers)),
         extend_inspection: extend_selection,
         error: source.zip(route.error),
-        clears_message: source.filter(|_| route.advanced),
+        clears_notice: source.zip(route.clears_notice),
         drawing_edit: edge.command,
         zone_edit: zone.command,
         track_edit: route.command,
