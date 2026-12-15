@@ -17,10 +17,9 @@ use pcbcraft_engine::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Footprint transforms carry attached straight track ends, which the engine cannot yet do on a
-/// board with circular tracks; the canvas refuses the gesture before it starts a preview.
-pub(super) const ARC_FOOTPRINT_NOTICE: &str =
-    "Footprints can't be moved, rotated or flipped on a board with circular tracks yet. Arcs, tracks and vias can still be moved.";
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
+
 /// Contact-preserving moves cover straight copper only, so on an arc board a via leaves what is attached.
 pub(super) const ARC_VIA_NOTICE: &str = "On a board with circular tracks, a moved via can't carry the track or arc attached to it. Select the attached copper as well, or select the connected copper with U.";
 /// Drag Track reshapes straight tracks; a circular arc moves as a whole instead.
@@ -130,6 +129,14 @@ impl PropertiesTarget {
             Self::Pad(_) => "Pad Properties…",
         }
     }
+
+    /// ID of the targeted footprint, or of the one that owns the targeted pad.
+    fn footprint(&self) -> Option<String> {
+        match self {
+            Self::Footprint(id) => Some(id.clone()),
+            Self::Pad(pad) => pad.inspect()["footprint"].as_str().map(str::to_owned),
+        }
+    }
 }
 
 /// Selection and authored intent are handled after the renderer releases its view/session borrows.
@@ -141,6 +148,8 @@ pub(super) struct Interaction {
     pub(super) ratsnest_applied: Option<ViewInput>,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
     pub(super) properties: Option<PropertiesTarget>,
+    /// The placed footprint whose library item the context menu asked to edit.
+    pub(super) library_footprint: Option<String>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
     pub(super) zone_edit: Option<crate::board_drawing::Command>,
     pub(super) outline_corners: Option<crate::board_outline_corners::OpenRequest>,
@@ -191,6 +200,11 @@ pub(super) struct Overlays<'a> {
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
+    /// Changes since an earlier version of the board.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) compare: Option<crate::board_compare::Overlay>,
+    /// The canvas only draws this board, so saved teardrops do not stop it.
+    pub(super) read_only: bool,
 }
 
 /// Project the engine's outward-rounded AABB through the shared camera. Sorting the projected
@@ -251,12 +265,14 @@ fn paint_reference_location(
 /// Circular arcs are picked, box-selected, moved, rotated and deleted like other copper, beside
 /// ordinary straight-track and via edits. On a board with arcs, footprint transforms are refused
 /// with a notice, because the engine carries only straight copper there; saved teardrops refuse
-/// all editing. Track placement publishes only through the checked copper job.
+/// all editing, and the canvas with it unless the overlays mark it read-only. Track placement publishes only through the checked copper job.
 /// Pad presses cannot start footprint/track drags; captured reference moves retain their
 /// ordinary source, enabled-input and focus checks while crossing pad copper.
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
 /// through the visible selectable items at the pointer.
 /// `navigation_enabled` grants pan and zoom alone, so an unfocused pane follows the pointer.
+/// `library` decides whether a footprint's menu can open its library item; without it the row
+/// is left out.
 /// Inspection overlays are paint-only; they cannot select an object or take canvas input.
 /// A footprint drag also takes every part that placement dimensions tie to the dragged parts,
 /// selects them and hands the group to the group move; when a tied part is not visible it stays
@@ -283,9 +299,12 @@ pub(super) fn show(
     overlays: Overlays<'_>,
     unit: pcbcraft_chrome::units::Unit,
     keymap: &crate::keymap::Keymap,
+    library: Option<crate::library_editors::placed::Access<'_>>,
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
-    if let Err(error) = project.require_no_teardrops() {
+    if !overlays.read_only
+        && let Err(error) = project.require_no_teardrops()
+    {
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
         state.tracks.take_key_requests();
@@ -521,6 +540,7 @@ pub(super) fn show(
         && state.zones.source().is_none()
         && state.drawing.tool.is_none()
         && state.drawing.source().is_none();
+    state.tracks.corners_key = keymap.display_or_empty(crate::keymap::BOARD_ROUTE_CORNERS);
     let route = crate::board_tracks::interact(
         ui,
         &response,
@@ -723,10 +743,13 @@ pub(super) fn show(
             } else if let Some((press, items)) = group {
                 state.movement.request_drag(source, camera.snap(press, rect), items);
                 ui.ctx().request_repaint();
-            } else if let Some(footprint) = picked.filter(|_| !project.arc_tracks().is_empty()) {
-                // Footprint transforms carry straight track ends, which the engine refuses on arc boards.
+            } else if let Some((footprint, message)) = picked.and_then(|footprint| {
+                let moved = BTreeSet::from([footprint.id.clone()]);
+                Some((footprint, project.require_no_attached_arcs(&moved).err()?))
+            }) {
+                // Refuse before a preview starts: the engine would refuse the finished move.
                 out.selection = Some(BTreeSet::from([footprint.id.clone()]));
-                out.error = Some((source, ARC_FOOTPRINT_NOTICE.to_owned()));
+                out.error = Some((source, message));
             } else if let Some(footprint) = picked {
                 state.drawing.select(None);
                 out.selection = Some(BTreeSet::from([footprint.id.clone()]));
@@ -1223,6 +1246,10 @@ pub(super) fn show(
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(compare) = &overlays.compare {
+        compare.paint(&p, camera, rect, &state.hidden_layers);
+    }
     if let Some((window, crossing, hits, released)) = marquee
         && let Some(drag) = &state.box_drag
     {
@@ -1337,6 +1364,19 @@ pub(super) fn show(
                 if MenuItem::new(target.menu_label()).tool_icon(ToolIcon::Settings).show(ui) {
                     out.properties = Some(target.clone());
                     return;
+                }
+                if let Some(library) = library
+                    && let Some(id) = target.footprint()
+                {
+                    let refusal = if state.selection.contains(&id) && crate::board_clipboard::single_footprint(state).is_none() {
+                        Some("Select one footprint first.".to_owned())
+                    } else {
+                        library.footprint(project, &id).err()
+                    };
+                    if crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Footprint, refusal.as_deref()) {
+                        out.library_footprint = Some(id);
+                        return;
+                    }
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }
@@ -3050,6 +3090,7 @@ mod tests {
                     pcbcraft_chrome::units::Unit::Mm,
                     &crate::keymap::Keymap::default(),
                     None,
+                    None,
                 );
                 projected = hole_circle(&opening, &camera, rect);
             });
@@ -3136,6 +3177,7 @@ mod tests {
                     Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
                     &crate::keymap::Keymap::default(),
+                    None,
                     None,
                 );
                 center = camera.screen(opening, rect);
@@ -3276,6 +3318,7 @@ mod tests {
                 Overlays::default(),
                 pcbcraft_chrome::units::Unit::Mm,
                 &crate::keymap::Keymap::default(),
+                None,
                 None,
             );
             let moved = |point: Point| {
