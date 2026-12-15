@@ -127,6 +127,10 @@ pub(crate) struct PairTool {
     /// The tool is armed; clicks start and extend pair routes.
     pub(crate) tool: bool,
     draft: Option<Draft>,
+    /// Free click and double-click intent held until this exact vertex passes its dry run.
+    pending: Option<(Point, bool)>,
+    /// Last refusal from this tool, so recovery never clears a different status message.
+    pub(crate) notice: Option<String>,
     /// The latest pointer target, kept when the pointer leaves the canvas.
     target: Option<Target>,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
@@ -165,11 +169,13 @@ impl PairTool {
     /// Drop the tool, its draft and preview. Size choices remain.
     pub(super) fn cancel(&mut self) {
         self.tool = false;
+        self.notice = None;
         self.drop_draft();
     }
 
     /// Drop the draft and everything previewed for it, keeping the tool armed.
     fn drop_draft(&mut self) {
+        self.pending = None;
         self.draft = None;
         self.target = None;
         self.requested = None;
@@ -250,6 +256,9 @@ impl PairTool {
     /// limits or for a gap that is not above zero or beyond the board coordinate range, which
     /// `pcb.route_pair` refuses.
     pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
+        if self.size(size) != value && self.draft.as_ref().is_some_and(|draft| draft.points.len() > 3) {
+            return Err("Backspace to the pair join before changing the width or gap.".into());
+        }
         match size {
             Size::Width if !(MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&value) => {
                 Err(format!("Pair width must be between {MIN_WIDTH_NM} nm and {MAX_WIDTH_NM} nm."))
@@ -319,6 +328,11 @@ impl PairTool {
     /// Whether the route in progress has fixed where the pair joins.
     pub(crate) fn joined(&self) -> bool {
         self.draft.as_ref().is_some_and(|draft| draft.points.len() > 1)
+    }
+
+    /// A successful pickup or extension advances the route past a previous refusal.
+    pub(crate) fn fixed_count(&self) -> usize {
+        self.draft.as_ref().map_or(0, |draft| draft.points.len())
     }
 
     /// Fixed centerline vertices of the draft.
@@ -629,7 +643,7 @@ pub(super) fn interact(
     active: Option<&str>,
     hidden: &BTreeSet<String>,
     source: Option<ViewInput>,
-    enabled: bool,
+    (enabled, popup_suspended): (bool, bool),
     keys: KeyRequests,
 ) -> Interaction {
     let mut out = Interaction { consumed: true, ..Interaction::default() };
@@ -644,7 +658,7 @@ pub(super) fn interact(
         egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
     }
     if let Some(draft) = &state.pair.draft
-        && (!enabled || Some(draft.source) != source || draft.layer != layer)
+        && (!(enabled || popup_suspended) || Some(draft.source) != source || draft.layer != layer)
         && !state.preparation.committing()
     {
         if enabled && draft.layer != layer {
@@ -670,6 +684,15 @@ pub(super) fn interact(
         return out;
     }
     if action.is_none() && (menu_open || response.secondary_clicked()) {
+        return out;
+    }
+    if state.pair.pending.is_some() {
+        if keys.backspace || action == Some(PairAction::Back) {
+            state.pair.pending = None;
+            state.preparation.cancel();
+        } else {
+            settle_click(state, view.target.board, &mut out);
+        }
         return out;
     }
     if keys.posture || action == Some(PairAction::Posture) {
@@ -747,53 +770,54 @@ pub(super) fn interact(
         Target::Free(at) => {
             // A click on a start pad, such as the second click of a double-click there, adds nothing.
             let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
-            let (diagonal_first, sizes) = (state.pair.diagonal_first, (state.pair.width_nm, state.pair.gap_nm));
-            // A point the latest dry run refused for this same request is not fixed: the route keeps
-            // its accepted vertices and the status bar keeps the reason.
-            let request = params(draft, &Target::Free(at), (diagonal_first, state.pair.converge), sizes, view.target.board, true);
-            if let Some(reason) = state.preparation.refusal().filter(|_| request.is_some() && request == state.pair.requested) {
-                out.error = Some(reason.to_owned());
-                return out;
-            }
-            // A convergence chosen with `/` fixes the join only once its own dry run has passed, so
-            // a refusal still arriving can switch it back.
-            let unchecked = request.is_none() || request != state.pair.requested || !state.preparation.ready();
-            if !on_start && draft.points.len() == 1 && state.pair.converge.is_some() && unchecked {
-                out.error = Some("Wait for the preview of the chosen convergence, then click.".into());
-                return out;
-            }
-            if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
-                // The first click fixes where the pair joins; later ones extend it from there.
-                // The join is fixed with one pitch of coupled run that leads away from the pads, so
-                // the pair can turn after it. A click back on that stub adds nothing.
-                let points = if draft.points.len() == 1 {
-                    let mut points = draft.points.clone();
-                    points.extend(join_stub(draft.start.midpoint(), at, sizes.0 + sizes.1).unwrap_or_default());
-                    points
-                } else if on_stub(&draft.points, at) {
-                    draft.points.clone()
-                } else {
-                    centerline_to(&draft.points, at, diagonal_first, sizes)
-                };
-                // The command's centerline, from the join on, has at most this many points.
-                if points.len() > MAX_CENTERLINE_POINTS + 1 {
-                    out.error = Some(format!(
-                        "A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."
-                    ));
-                    return out;
-                }
-                draft.points = points;
-            }
-            // A double-click right after the start or the join, with nothing to route yet, finishes nothing.
-            if response.double_clicked() && state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 3) {
-                match commit(state, view.target.board, None) {
-                    Ok(command) => out.command = Some(command),
-                    Err(error) => out.error = Some(error),
+            if !on_start {
+                state.pair.pending = Some((at, response.double_clicked()));
+                settle_click(state, view.target.board, &mut out);
+                if state.pair.pending.is_some() {
+                    ui.ctx().request_repaint();
                 }
             }
         }
     }
     out
+}
+
+/// Only fix geometry checked by the worker for this click. Pointer motion must not
+/// substitute another target while validation runs. Refusal leaves the prior prefix intact.
+fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
+    let pair = &mut state.pair;
+    let (Some((at, finish)), Some(draft)) = (pair.pending, &mut pair.draft) else { return };
+    let sizes = (pair.width_nm, pair.gap_nm);
+    let target = Target::Free(at);
+    let Some(request) = params(draft, &target, (pair.diagonal_first, pair.converge), sizes, board, true) else {
+        pair.pending = None;
+        return;
+    };
+    if pair.requested.as_ref() != Some(&request) {
+        return;
+    }
+    if let Some(reason) = state.preparation.refusal() {
+        pair.pending = None;
+        out.error = Some(reason.to_owned());
+        return;
+    }
+    if state.preparation.ready_report().is_none() {
+        return;
+    }
+    pair.pending = None;
+    let points = centerline(draft, &target, pair.diagonal_first, sizes);
+    if points.len() > MAX_CENTERLINE_POINTS {
+        out.error = Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
+        return;
+    }
+    draft.points.truncate(1);
+    draft.points.extend(points);
+    if finish && draft.points.len() > 3 {
+        match commit(state, board, None) {
+            Ok(command) => out.command = Some(command),
+            Err(error) => out.error = Some(error),
+        }
+    }
 }
 
 /// Request the dry run for the pointer's current target on the view's copper worker, and adopt
@@ -806,7 +830,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     if state.preparation.committing() || Some(draft.layer.as_str()) != active {
         return;
     }
-    if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
+    if let Some((at, _)) = state.pair.pending {
+        state.pair.target = Some(Target::Free(at));
+    } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         state.pair.target = Some(target_at(pointer, camera, rect, view, draft, snap_to_grid).0);
     }
