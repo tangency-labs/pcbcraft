@@ -552,6 +552,8 @@ impl Reserved {
                         ))
                     })?);
                 }
+                // A pair's nets are already kept as differential-pair copper above.
+                Member::Pair { .. } => {}
             }
         }
         Ok(reserved)
