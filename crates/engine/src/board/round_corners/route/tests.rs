@@ -97,6 +97,9 @@ fn corners_share_a_short_segment() {
     assert!(islands.iter().all(|island| island.is_some() && *island == islands[0]), "{islands:?}");
 }
 
+/// A branch that meets the straight remainder between two arcs, a few nanometres from where they
+/// touch, stays joined to the route, both when the route is added with a radius and when its
+/// corners are rounded afterwards.
 #[test]
 fn a_straight_remainder_preserves_a_tangent_branch_between_arcs() {
     let path = [p(-60., -30.), p(-50., -30.), p(-50., -27.999996), p(-60., -27.999996)];
@@ -142,6 +145,29 @@ fn an_obstacle_inside_the_bend_takes_a_smaller_radius() {
     assert!(gap >= clearance as f64, "{gap} nm");
     assert!(gap < clearance as f64 + 5_000., "the largest radius that fits: {gap} nm");
     assert_eq!(reply["reduced_corners"], json!([{"vertex": 1, "at": p(-50., -30.), "radius_nm": radius(&made[0])}]));
+}
+
+/// Review of #1523: copper that blocks a middle radius does not rule out a larger one. Here the
+/// requested 10 mm arc hits one via and a 5 mm arc another, while an 8 mm arc passes between them.
+#[test]
+fn a_larger_radius_past_copper_that_blocks_a_middle_one_is_found() {
+    let mut s = routed_fixture();
+    let corner = p(-50., -30.);
+    let vias = [p(-52.928932, -27.071068), p(-51.482929, -28.517071)];
+    for at in vias {
+        run(&mut s, ADD_VIA, json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
+    }
+    let layer = copper_layers(&s)[0];
+    let path = [p(-62., -30.), corner, p(-50., -18.)];
+    let reply = run(&mut s, ADD_TRACKS, json!({"layer": layer, "points": path, "width_nm": 250_000, "corner_radius_nm": 10 * MM})).unwrap();
+    let made = arcs(&s, &reply);
+    assert_eq!(made.len(), 1, "{reply}");
+    assert!(radius(&made[0]) > 6 * MM, "an arc beyond the blocked middle radius: {}", radius(&made[0]));
+    let clearance = s.project().unwrap().board.rules.as_ref().map_or_else(crate::board::rules::Values::default, |rules| rules.values).clearance_nm;
+    for at in vias {
+        let gap = Contour::circular(&made[0]).unwrap().gap(&Contour::capsule(at, at, 300_000.));
+        assert!(gap >= clearance as f64, "{gap} nm from the via at {at:?}");
+    }
 }
 
 /// A corner stays sharp where other copper ends on it, where the width changes and where there is
@@ -235,6 +261,8 @@ fn the_preview_draws_the_route_the_command_adds() {
     assert_eq!(known.arcs[0].0, 2, "a corner known to stay sharp has no arc");
 }
 
+/// A reduction belongs to a vertex of the path, not to its position: the path passes the same
+/// point twice on different layers, and only the vertex named in the reduction changes.
 #[test]
 fn a_reduced_vertex_on_one_layer_does_not_change_a_revisited_point() {
     let path = [p(0., 0.), p(5., 0.), p(5., 5.), p(5., 0.), p(10., 0.)];
