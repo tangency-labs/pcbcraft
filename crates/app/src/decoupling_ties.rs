@@ -149,7 +149,7 @@ impl Edit {
                 let pins = |capacitor: &Capacitor| if single { Some(self.pins.clone()) } else { capacitor.pins(part) };
                 let own = |capacitor: &Capacitor| if self.mixed { capacitor.limit_nm } else { limit };
                 let unserved: Vec<&str> =
-                    self.capacitors.iter().filter(|capacitor| pins(*capacitor).is_none()).map(|capacitor| capacitor.reference.as_str()).collect();
+                    self.capacitors.iter().filter(|capacitor| pins(capacitor).is_none()).map(|capacitor| capacitor.reference.as_str()).collect();
                 if !unserved.is_empty() {
                     return Err(format!("This part shares no net with {}. Choose another part or select fewer capacitors.", unserved.join(", ")));
                 }
@@ -160,7 +160,7 @@ impl Edit {
                     .capacitors
                     .iter()
                     .filter_map(|capacitor| Some((capacitor, pins(capacitor)?)))
-                    .filter(|(capacitor, pins)| !capacitor.is_stored(part, pins, own(*capacitor)))
+                    .filter(|(capacitor, pins)| !capacitor.is_stored(part, pins, own(capacitor)))
                     .map(|(capacitor, pins)| json!({"capacitor":capacitor.id,"part":part,"pins":pins,"max_distance_nm":own(capacitor)}))
                     .collect();
                 params["ties"] = json!(ties);
