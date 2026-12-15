@@ -9,7 +9,7 @@ use super::{
     clearance::ClearanceQuery,
     fabrication::{DrillPlating, written_drill_nm},
     setup::LayerPurpose,
-    view::BoardView,
+    view::{BoardView, CopperLayers},
 };
 use crate::{CommandError, Session, schematic::Point};
 use serde::Serialize;
@@ -21,6 +21,9 @@ pub const STATISTICS: &str = "pcb.board_statistics";
 
 /// Format version of the `statistics` object.
 pub const REPORT_VERSION: u32 = 1;
+
+/// Why the annular ring is absent when a drilled or slotted pad was placed before board setup.
+pub const UNCONFIGURED_COPPER: &str = "The board's copper layers are not set up, so drilled pads have no copper to measure.";
 
 /// A value that may be missing for a stated reason, so one unavailable figure leaves the rest.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -389,6 +392,11 @@ impl BoardView<'_> {
     /// The smallest copper left around a plated hole, over vias, drilled and slotted pads on
     /// every layer that keeps a land, and the mouths of plated recesses. It can be negative
     /// where the hole breaks out of its land.
+    ///
+    /// # Errors
+    ///
+    /// [`UNCONFIGURED_COPPER`] when a drilled or slotted pad has no copper layers because the
+    /// board is not set up, and the plated recess census's reason when it fails.
     fn smallest_ring(self) -> Result<Option<Feature>, String> {
         let mut best = None;
         for via in self.vias() {
@@ -398,6 +406,10 @@ impl BoardView<'_> {
             for pad in footprint.pads {
                 if pad.drill_nm.is_none() && pad.plated_slot.is_none() {
                     continue;
+                }
+                // Before board setup the pad has no copper layers, so no land to measure.
+                if matches!(pad.copper_layers, Some(CopperLayers::Unconfigured { .. })) {
+                    return Err(UNCONFIGURED_COPPER.into());
                 }
                 let (center, drill, slot) = (pad.center, pad.drill_nm, pad.plated_slot);
                 let item = format!("{}:{}", footprint.id, pad.number);

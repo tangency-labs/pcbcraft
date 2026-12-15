@@ -26,7 +26,8 @@ millimetres and square millimetres.
 `value`. When the figure cannot be derived, `value` is `null` and `unavailable`
 gives the reason, and the other figures are still reported. A `null` without a
 reason means the board has nothing of that kind. On a board with teardrops, only
-the clearance is unavailable.
+the clearance is unavailable. Before board setup, drilled pads have no copper
+layers, so the annular ring is unavailable with that reason.
 
 ## How the figures are derived
 
