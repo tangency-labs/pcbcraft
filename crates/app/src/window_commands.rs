@@ -740,6 +740,20 @@ mod live {
             params: &[VIEW],
         },
         WindowCommand {
+            id: "app.compare_board",
+            title: "Compare Board",
+            summary: "Compare the board in the addressed PCB Layout pane with an earlier copy of the project, which is only read. Opens the Compare boards card; inspect_editor reports the changes as `board.compare` once `busy` is false.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "path",
+                    summary: "Absolute path of the earlier project folder, entry file or archive",
+                    required: true,
+                    kind: Kind::Path,
+                },
+            ],
+        },
+        WindowCommand {
             id: "app.open_fabrication_package",
             title: "Open Fabrication Package",
             summary: "Start reading a PCBcraft fabrication ZIP in the addressed Manufacturing pane. Inspect the pane for the verified package or a read error.",
@@ -1086,6 +1100,12 @@ mod live {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
             summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
+        },
+        WindowCommand {
+            id: "app.library_edit_selected",
+            title: "Edit Library Item of Selection",
+            summary: "Open the library item pinned by the view's single selected symbol or footprint beside that view, at the pinned revision. An already open item is shown with its edits kept, and a changed document it replaces stays open. Refuses read-only, missing and conflicting items; the project does not change.",
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {
@@ -2291,11 +2311,24 @@ mod live {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
                     board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
                     board.insert("relations_visible".into(), json!(view.board.relations_visible()));
+                    board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
                 entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    // The armed routing tool, as `drawing_tool` names the drawing one: `track`
+                    // (Route › Track), `via`, `pair`, `follow_circle`, `radius` or null.
+                    let tracks = &view.board.tracks;
+                    entry["board"]["route_tool"] = json!(if tracks.pair.tool {
+                        Some("pair")
+                    } else if tracks.radius.active {
+                        Some(if tracks.radius.guided { "follow_circle" } else { "radius" })
+                    } else if tracks.via_tool {
+                        Some("via")
+                    } else {
+                        tracks.tool.then_some("track")
+                    });
                     // `only` lists the nets still drawn; otherwise `nets` lists the hidden ones.
                     entry["board"]["ratsnest_nets"] =
                         json!({"only": view.board.ratsnest_nets.only(), "nets": view.board.ratsnest_nets.nets()});
@@ -2418,6 +2451,12 @@ mod live {
         pub(crate) fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
             let command = CATALOG.iter().find(|command| command.id == id).ok_or_else(|| format!("unknown command `{id}`"))?;
             command.check(params)?;
+            if id == "app.compare_board" {
+                let view = ViewId(params["view"].as_u64().ok_or("Choose a PCB Layout pane.")?);
+                self.view_window(view)?;
+                let path = std::path::PathBuf::from(params["path"].as_str().ok_or("Choose a project path.")?);
+                return self.compare_board(ctx, view, Some(path));
+            }
             if id == "app.open_fabrication_package" || id == "app.set_fabrication_layer" {
                 let id_view = ViewId(params["view"].as_u64().ok_or("Choose a Manufacturing pane.")?);
                 self.view_window(id_view)?;
