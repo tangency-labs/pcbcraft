@@ -1036,3 +1036,210 @@ fn schematic_pasted_hierarchical_label_hatches_when_enabled() {
     assert!(hatch_strokes_in(&h, pasted_box, None) >= 2, "ON: pasted hierarchical label must render hatched");
     assert_eq!(hatch_strokes_in(&h, orig_box, None), 0, "ON: existing stationary hierarchical label stays solid");
 }
+
+fn mesh_colors_in(h: &Harness<'_, PcbApp>, region: egui::Rect) -> Vec<egui::Color32> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty() => {
+                let bounds = egui::Rect::from_points(&mesh.vertices.iter().map(|v| v.pos).collect::<Vec<_>>());
+                region.intersects(bounds).then_some(mesh.vertices[0].color)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// F1: Click-to-place silkscreen QR code preview (`Tool::Code`) keeps its translucent solid
+/// mesh when OFF, renders hatched in layer color (bounded by MAX_HATCH_STROKES_PER_PRIMITIVE)
+/// when ON, and becomes solid once placed on click.
+#[test]
+fn pcb_qr_code_placement_preview_hatches_when_enabled() {
+    use pcbcraft_chrome::preview_style::{HATCH_FILL_OPACITY, MAX_HATCH_STROKES_PER_PRIMITIVE};
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
+
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev}));
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.run();
+    click_tab(&mut h, "Draw");
+
+    let silk_color = {
+        let project = h.state().session.project().unwrap();
+        let view = project.boards().next().unwrap();
+        let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap();
+        h.state().board_appearance.color(view, &layer)
+    };
+
+    click(&mut h, "Place a QR code on silkscreen");
+    assert!(matches!(h.state().dialog, Dialog::Code(_)));
+    h.get_by_role_and_label(egui::accesskit::Role::MultilineTextInput, "Text").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::MultilineTextInput, "Text").type_text("SN-01");
+    h.run();
+    click(&mut h, "Place");
+    assert_eq!(h.state().views.active.board.drawing.tool, Some(crate::board_drawing::Tool::Code));
+
+    let origin = pcb_at(&h, Point { x_nm: 0, y_nm: 0 });
+    h.hover_at(origin);
+    h.run();
+    let code_box = egui::Rect::from_center_size(origin, egui::vec2(260.0, 260.0));
+
+    // OFF: translucent solid mesh, zero hatch strokes.
+    assert_eq!(hatch_strokes_in(&h, code_box, Some(silk_color)), 0, "OFF: QR placement preview must not hatch");
+    assert!(
+        mesh_colors_in(&h, code_box).contains(&silk_color.gamma_multiply(0.7)),
+        "OFF: QR placement preview keeps legacy translucent solid ink"
+    );
+
+    // ON: hatched in layer color with translucent fill, strictly bounded.
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    let hatches = hatch_strokes_in(&h, code_box, Some(silk_color));
+    assert!(hatches >= 2, "ON: QR placement preview must render hatched (got {hatches})");
+    assert!(hatches <= MAX_HATCH_STROKES_PER_PRIMITIVE, "ON: QR placement preview hatch strokes must stay bounded (got {hatches})");
+    assert!(
+        mesh_colors_in(&h, code_box).contains(&silk_color.gamma_multiply(HATCH_FILL_OPACITY)),
+        "ON: QR placement preview uses translucent HATCH_FILL_OPACITY module mesh"
+    );
+
+    // Click to place: committed QR code must paint solid even while preference is ON.
+    click_canvas_at(&mut h, origin);
+    assert!(h.state().views.active.board.drawing.tool.is_none());
+    assert_eq!(hatch_strokes_in(&h, code_box, Some(silk_color)), 0, "ON: committed QR code must render solid");
+    assert!(mesh_colors_in(&h, code_box).contains(&silk_color), "ON: committed QR code renders in full solid layer color");
+}
+
+/// F2: Moving (`state.edit` drag) or clipboard-pasting (`preview_selection`) an existing QR code
+/// drawing renders hatched in layer color when ON while stationary QR codes remain solid, and
+/// keeps existing solid selection rendering when OFF.
+#[test]
+fn pcb_qr_code_move_and_paste_previews_hatch_when_enabled() {
+    use pcbcraft_chrome::preview_style::{HATCH_FILL_OPACITY, MAX_HATCH_STROKES_PER_PRIMITIVE};
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
+
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev}));
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.state_mut().views.active.camera.set_zoom(0.5);
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.run();
+
+    let (silk_layer, silk_color) = {
+        let project = h.state().session.project().unwrap();
+        let view = project.boards().next().unwrap();
+        let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap();
+        (layer.id, h.state().board_appearance.color(view, &layer))
+    };
+    let selection_color = pcbcraft_chrome::canvas_scheme::active().selection;
+
+    let add_code = |h: &mut Harness<'_, PcbApp>, text: &str, at: Point| {
+        let rev = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({
+                "layer": silk_layer,
+                "points": [at],
+                "closed": false,
+                "code": {
+                    "symbology": "qr",
+                    "content": text,
+                    "error_correction": "medium",
+                    "module_nm": 400_000,
+                    "rotation_deg": 0,
+                    "mirrored": false,
+                    "inverted": true
+                },
+                "expected_revision": rev
+            }),
+        );
+        assert_eq!(h.state().message, None);
+        h.run();
+    };
+
+    let left_pt = Point { x_nm: -25_000_000, y_nm: 0 };
+    let right_pt = Point { x_nm: 25_000_000, y_nm: 0 };
+    let paste_pt = Point { x_nm: 0, y_nm: 0 };
+    add_code(&mut h, "A1", left_pt);
+    add_code(&mut h, "B2", right_pt);
+
+    let left_screen = pcb_at(&h, left_pt);
+    let right_screen = pcb_at(&h, right_pt);
+    let paste_screen = pcb_at(&h, paste_pt);
+    let box_at = |center: egui::Pos2| egui::Rect::from_center_size(center, egui::vec2(140.0, 140.0));
+
+    // 1. Clipboard paste preview (`preview_selection && selected`).
+    click_canvas_at(&mut h, left_screen);
+    assert!(h.state().views.active.board.drawing.selected.is_some(), "clicking left QR code must select it");
+    h.event(egui::Event::Copy);
+    h.step();
+    let copied = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| if let egui::OutputCommand::CopyText(s) = c { Some(s.clone()) } else { None })
+        .expect("copy QR code to clipboard");
+    h.event(egui::Event::Paste(copied));
+    h.run();
+    assert!(crate::board_clipboard::busy(&h.state().views.active.board), "board paste preview must be active");
+    h.hover_at(paste_screen);
+    h.run();
+
+    // OFF: pasted QR code renders solid in selection color; stationary right QR stays solid in silk color.
+    assert_eq!(hatch_strokes_in(&h, box_at(paste_screen), None), 0, "OFF: pasted QR code must not hatch");
+    assert!(mesh_colors_in(&h, box_at(paste_screen)).contains(&selection_color), "OFF: pasted QR code uses solid selection color");
+    assert_eq!(hatch_strokes_in(&h, box_at(right_screen), None), 0, "OFF: stationary QR code stays solid");
+
+    // ON: pasted QR code renders hatched in silk layer color; stationary right QR stays solid.
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    let paste_hatches = hatch_strokes_in(&h, box_at(paste_screen), Some(silk_color));
+    assert!(paste_hatches >= 2, "ON: pasted QR code must render hatched in layer color (got {paste_hatches})");
+    assert!(paste_hatches <= MAX_HATCH_STROKES_PER_PRIMITIVE, "ON: pasted QR code hatch strokes stay bounded");
+    assert!(mesh_colors_in(&h, box_at(paste_screen)).contains(&silk_color.gamma_multiply(HATCH_FILL_OPACITY)));
+    assert_eq!(hatch_strokes_in(&h, box_at(right_screen), None), 0, "ON: stationary QR code stays solid during paste");
+    assert!(mesh_colors_in(&h, box_at(right_screen)).contains(&silk_color), "ON: stationary QR code keeps solid silk color");
+
+    // 2. Dragging an existing QR code (`state.edit`).
+    h.key_press(Key::Escape);
+    h.run();
+    h.state_mut().preferences.hatch_unconfirmed_previews = false;
+    h.run();
+
+    let drag_to = pcb_at(&h, Point { x_nm: -25_000_000, y_nm: 16_000_000 });
+    h.drag_at(left_screen);
+    h.run();
+    h.hover_at(drag_to);
+    h.run();
+
+    // OFF: dragged QR code renders solid in selection color.
+    assert_eq!(hatch_strokes_in(&h, box_at(drag_to), None), 0, "OFF: dragged QR code must not hatch");
+    assert!(mesh_colors_in(&h, box_at(drag_to)).contains(&selection_color), "OFF: dragged QR code keeps solid selection color");
+
+    // ON: dragged QR code renders hatched in silk layer color while stationary right QR stays solid.
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run();
+    let drag_hatches = hatch_strokes_in(&h, box_at(drag_to), Some(silk_color));
+    assert!(drag_hatches >= 2, "ON: dragged QR code must render hatched in layer color (got {drag_hatches})");
+    assert!(drag_hatches <= MAX_HATCH_STROKES_PER_PRIMITIVE, "ON: dragged QR code hatch strokes stay bounded");
+    assert!(mesh_colors_in(&h, box_at(drag_to)).contains(&silk_color.gamma_multiply(HATCH_FILL_OPACITY)));
+    assert_eq!(hatch_strokes_in(&h, box_at(right_screen), None), 0, "ON: stationary QR code stays solid during drag");
+}

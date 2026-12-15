@@ -684,12 +684,15 @@ fn paint_code(
     code: &Code,
     centre: Point,
     color: egui::Color32,
+    state: pcbcraft_chrome::board::PreviewState,
 ) {
     let cached = inks.entry(id).or_insert_with(|| (code.clone(), code.ink(Point { x_nm: 0, y_nm: 0 })));
     if cached.0 != *code {
         *cached = (code.clone(), code.ink(Point { x_nm: 0, y_nm: 0 }));
     }
-    crate::board_code::paint(painter, &cached.1, color, |at| camera.screen(Point { x_nm: centre.x_nm + at.x_nm, y_nm: centre.y_nm + at.y_nm }, rect));
+    crate::board_code::paint_with_state(painter, &cached.1, color, state, |at| {
+        camera.screen(Point { x_nm: centre.x_nm + at.x_nm, y_nm: centre.y_nm + at.y_nm }, rect)
+    });
 }
 
 /// Paint only visible layer graphics and disposable previews; selected vertices are handles,
@@ -764,8 +767,8 @@ pub(super) fn paint(
         if let (Some(code), Some(&centre)) = (&drawing.code, drawing.points.first()) {
             visible_codes.insert(drawing.id);
             let code = view.resolved_code(code, Some(centre));
-            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
-            paint_code(painter, rect, camera, &mut state.code_inks, drawing.id, &code, centre, color);
+            let color = if selected && preview_state == PreviewState::Solid { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            paint_code(painter, rect, camera, &mut state.code_inks, drawing.id, &code, centre, color, preview_state);
             continue;
         }
         if let Some((center, radius)) = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing) {
@@ -845,7 +848,9 @@ pub(super) fn paint(
             .find(|layer| layer.id == placement.layer)
             .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer));
         let code = view.resolved_code(&placement.code, Some(snap.point));
-        paint_code(painter, rect, camera, &mut state.code_inks, uuid::Uuid::nil(), &code, snap.point, color.gamma_multiply(0.7));
+        let preview_state = PreviewState::commit(hatch_unconfirmed_previews);
+        let code_color = if hatch_unconfirmed_previews { color } else { color.gamma_multiply(0.7) };
+        paint_code(painter, rect, camera, &mut state.code_inks, uuid::Uuid::nil(), &code, snap.point, code_color, preview_state);
         (Canvas { camera, rect }).paint_guides(painter, snap);
     }
     state.code_inks.retain(|id, _| visible_codes.contains(id));
