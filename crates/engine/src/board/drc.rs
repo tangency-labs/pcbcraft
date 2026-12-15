@@ -268,7 +268,8 @@ pub enum Kind {
     ParallelRunUnavailable,
     /// A decoupling capacitor is farther from its supply pin than its tie or the project allows.
     DecouplingDistance,
-    /// A decoupling tie names a part or pin that is gone, or no pads that share a net.
+    /// A decoupling tie names a part or pin that is gone, or no pads that share a net, or pads
+    /// whose distance cannot be measured.
     DecouplingUnavailable,
     RuleArea,
 }

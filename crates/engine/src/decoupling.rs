@@ -184,6 +184,9 @@ pub enum State {
     PartMissing,
     /// None of the capacitor's pads is on the net of one of the pins.
     NoSharedNet,
+    /// The pads share a net, but the geometry refused to compare some of their copper, so the
+    /// distance is unknown.
+    Unmeasured,
     /// The shortest distance between a pad of the capacitor and a pad of one of the pins on the
     /// same net, from edge to edge. Zero where they touch or overlap.
     /// [`Row`] writes these fields next to its own, so the two pads need keys of their own.
@@ -251,15 +254,30 @@ fn pads<'p>(placed: &'p Placed<'_>, pins: &[String]) -> Vec<(String, &'p PadView
 }
 
 /// The copper a distance is measured to: every effective land of the pad, so a pad-stack override
-/// that replaces the shared land counts instead of it, or its centre for a marker without copper.
+/// that replaces the shared land counts instead of it, or its centre for a legacy marker. A
+/// physical pad whose copper is omitted on every layer has none, so it is not measured.
 fn lands(pad: &PadView) -> Vec<Contour> {
-    let lands: Vec<Contour> = pad.copper_lands().map(|land| land.contour()).collect();
-    if lands.is_empty() { vec![Contour::capsule(pad.center, pad.center, 0.)] } else { lands }
+    if pad.copper.is_none() {
+        return vec![Contour::capsule(pad.center, pad.center, 0.)];
+    }
+    pad.copper_lands().map(|land| land.contour()).collect()
 }
 
 /// The least edge-to-edge gap between any land of `a` and any land of `b`, never below zero.
-fn least_gap(a: &[Contour], b: &[Contour]) -> f64 {
-    a.iter().flat_map(|one| b.iter().map(move |other| one.gap(other).max(0.))).fold(f64::INFINITY, f64::min)
+/// `None` when the geometry refuses to compare one pair, so the least gap is unknown.
+fn least_gap(a: &[Contour], b: &[Contour]) -> Option<f64> {
+    let mut least = f64::INFINITY;
+    for one in a {
+        for other in b {
+            let gap = one.gap(other);
+            // `Contour::gap` answers a refused comparison with this value instead of a distance.
+            if gap == f64::MIN_POSITIVE {
+                return None;
+            }
+            least = least.min(gap.max(0.));
+        }
+    }
+    Some(least)
 }
 
 impl<'a> BoardView<'a> {
@@ -285,6 +303,8 @@ impl<'a> BoardView<'a> {
     }
 
     /// Measure one tie between the placements in `placed`. `None` when the capacitor itself is gone.
+    /// Pads without copper are left out; when any pair on a shared net cannot be compared the tie
+    /// is [`State::Unmeasured`] instead of reporting a distance.
     fn measure(self, tie: &Tie, placed: &BTreeMap<u64, Placed<'_>>) -> Option<Row> {
         let capacitor = self.project().components.get(&tie.capacitor)?;
         let state = match (placed.get(&tie.capacitor), placed.get(&tie.part)) {
@@ -298,21 +318,30 @@ impl<'a> BoardView<'a> {
                     pin: pin.to_owned(),
                     at: pad.center,
                 };
-                let theirs: Vec<_> = theirs.into_iter().map(|(pin, pad)| (pin, pad, lands(pad))).collect();
+                let theirs: Vec<_> =
+                    theirs.into_iter().map(|(pin, pad)| (pin, pad, lands(pad))).filter(|(_, _, copper)| !copper.is_empty()).collect();
                 let mut best: Option<(f64, State)> = None;
+                let mut refused = false;
                 for (pin, pad) in &ours {
                     let copper = lands(pad);
+                    if copper.is_empty() {
+                        continue;
+                    }
                     for (other_pin, other, other_copper) in
                         theirs.iter().filter(|(_, other, _)| pad.net_membership.is_some() && other.net_membership == pad.net_membership)
                     {
-                        let gap = least_gap(&copper, other_copper);
+                        let Some(gap) = least_gap(&copper, other_copper) else {
+                            refused = true;
+                            continue;
+                        };
                         if best.as_ref().is_none_or(|(least, _)| gap < *least) {
                             let (capacitor, pin) = (Box::new(end(&from.view, pin, pad)), Box::new(end(&to.view, other_pin, other)));
                             best = Some((gap, State::Measured { distance_nm: gap.round() as i64, capacitor, pin }));
                         }
                     }
                 }
-                best.map_or(State::NoSharedNet, |(_, state)| state)
+                // A refused pair may be the nearest one, so no distance is reported at all.
+                if refused { State::Unmeasured } else { best.map_or(State::NoSharedNet, |(_, state)| state) }
             }
             _ => State::NotPlaced,
         };
@@ -320,7 +349,8 @@ impl<'a> BoardView<'a> {
     }
 
     /// The design check findings of all ties: a capacitor too far from its pins, and one whose
-    /// part or pins are gone or on another net. A tie without a limit is only checked for those.
+    /// part or pins are gone or on another net, or whose distance cannot be measured. A tie without
+    /// a limit is only checked for those.
     /// Parts that are not placed yet give no finding.
     pub(crate) fn decoupling_violations(self) -> Vec<Violation> {
         let placed = self.tied_placements();
@@ -342,6 +372,10 @@ impl<'a> BoardView<'a> {
                 }
                 State::NoSharedNet if row.missing_pins.len() < row.pins.len() => {
                     push(Kind::DecouplingUnavailable, format!("{name} has no pad on the net of {}", row.target()), footprint.position, own());
+                }
+                State::Unmeasured => {
+                    let message = format!("{name} cannot be measured against {}", row.target());
+                    push(Kind::DecouplingUnavailable, message, footprint.position, own());
                 }
                 State::Measured { distance_nm, capacitor, pin } if row.too_far() => {
                     let message = format!(

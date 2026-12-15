@@ -18,9 +18,9 @@ Each capacitor has at most one tie. Nothing is tied automatically.
 
 From pad edge to pad edge, in a straight line, between a pad of the capacitor and a pad of the pin
 that are on the same net. A pad's copper on every layer counts, including a pad-stack override
-that replaces its shared land. Pads that touch or overlap are at distance zero. The other side of the
-board counts like the same side: the thickness of the board is not added. It is a
-distance for placement, not the length of the track or the inductance of the connection.
+that replaces its shared land. A pad whose copper is left out on every layer is not measured.
+Pads that touch or overlap are at distance zero. The other side of the board counts like the
+same side: the thickness of the board is not added. It is a distance for placement, not the length of the track or the inductance of the connection.
 
 Nets come from the board's [accepted connectivity](board-ratsnest.md).
 
@@ -31,7 +31,8 @@ Inspect › DRC and `pcb.check_design` report:
 - `decoupling_distance` when a capacitor is farther from its pin than allowed. A distance equal to
   the limit passes. The finding is marked halfway between the two pads;
 - `decoupling_unavailable` when the tie cannot be checked: the part was deleted, the part no longer
-  has the pin, or no pad of the capacitor is on the net of the pins.
+  has the pin, no pad of the capacitor is on the net of the pins, or the pads' copper is too
+  complex to compare, so no distance is reported.
 
 Ties between parts that are not both placed give no finding.
 
@@ -49,7 +50,7 @@ A tie replaces the capacitor's earlier one. `remove` lists capacitors whose ties
 anything. If one entry is wrong, nothing changes and the error names the entry.
 
 `decoupling.inspect` lists every tie with its limit and a `state`: `measured` with `distance_nm`,
-`capacitor_pad` and `pin_pad`, `no_shared_net`, `not_placed` or `part_missing`. `missing_pins` lists
+`capacitor_pad` and `pin_pad`, `no_shared_net`, `unmeasured`, `not_placed` or `part_missing`. `missing_pins` lists
 pins that the part does not have. `decoupling.edit` answers with the same list.
 
 There are no controls for ties in the editor yet.
