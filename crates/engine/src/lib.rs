@@ -2531,6 +2531,12 @@ const CATALOG: &[Command] = &[
         params: &[],
     },
     Command {
+        id: erc::power_tree::POWER_TREE,
+        title: "Power Tree",
+        summary: "Read-only deterministic power tree derived strictly from declared pin electrical types, authored working-voltage rules and pinned library part supply ranges. Never guesses roles, voltages or ground from names; edits nothing.",
+        params: &[],
+    },
+    Command {
         id: schematic::overlaps::CHECK,
         title: "Check Symbol Overlaps",
         summary: "Read-only check grouping symbols whose drawings overlap on each sheet, by the editor's overlap badge rule. Pin leads, fields and drawing text extents are excluded. Edits nothing.",
@@ -7370,6 +7376,7 @@ impl Session {
             | no_connect::CHECK
             | erc::RUN
             | erc::REPORT
+            | erc::power_tree::POWER_TREE
             | schematic::overlaps::CHECK
             | net_classes::CREATE
             | net_classes::UPDATE
@@ -8191,6 +8198,9 @@ impl Session {
         if matches!(id, erc::RUN | erc::REPORT) {
             return self.erc_reply();
         }
+        if id == erc::power_tree::POWER_TREE {
+            return self.power_tree_reply();
+        }
         if id == schematic::overlaps::CHECK {
             return self.symbol_overlap_report();
         }
@@ -8854,6 +8864,7 @@ impl Session {
                 | no_connect::CHECK
                 | erc::RUN
                 | erc::REPORT
+                | erc::power_tree::POWER_TREE
                 | schematic::overlaps::CHECK
                 | net_classes::CREATE
                 | net_classes::UPDATE
@@ -9029,7 +9040,7 @@ impl Session {
             pin_functions::SET => {
                 self.set_pin_function(params)?;
             }
-            no_connect::CHECK | erc::REPORT | schematic::overlaps::CHECK => {
+            no_connect::CHECK | erc::REPORT | erc::power_tree::POWER_TREE | schematic::overlaps::CHECK => {
                 self.open_project()?;
             }
             erc::RUN => self.run_erc()?,

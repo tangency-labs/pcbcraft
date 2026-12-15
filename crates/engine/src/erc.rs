@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 pub mod conflict_table;
 pub mod hierarchy_pairing;
+pub mod power_tree;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
 /// Run every registered rule on the current revision and keep the result as the session's report.

@@ -104,6 +104,7 @@ mod path_edit;
 #[cfg(feature = "performance-harness")]
 pub mod performance;
 mod placement_filters;
+mod power_tree;
 mod preferences;
 mod project_browser;
 mod project_files;
@@ -346,6 +347,8 @@ enum Dialog {
     #[default]
     None,
     NoConnects(Box<no_connect::Inspection>),
+    /// Read-only schematic power tree view and deterministic JSON.
+    PowerTree(Box<power_tree::View>),
     #[cfg(not(target_arch = "wasm32"))]
     KiCadImport(kicad_import_ui::Status),
     /// Project-wide component rows with a previewed grouped field edit.
@@ -3525,6 +3528,7 @@ impl PcbApp {
         }
         match std::mem::take(&mut self.dialog) {
             Dialog::NoConnects(inspection) => self.no_connect_dialog(ctx, inspection),
+            Dialog::PowerTree(view) => self.power_tree_dialog(ctx, view),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(status) => self.kicad_import_dialog(ctx, status),
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),

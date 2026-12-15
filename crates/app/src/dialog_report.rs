@@ -154,6 +154,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
         Dialog::NoConnects(_) => ("no_connect_check", Some("Electrical rules check"), fixed(dialog_target!("no_connect_check", "close"))),
+        Dialog::PowerTree(_) => ("power_tree", Some("Power Tree"), fixed(dialog_target!("power_tree", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::KiCadImport(status) => {
             use crate::kicad_import_ui::Status;
@@ -374,6 +375,7 @@ mod tests {
             | Dialog::Variants(_)
             | Dialog::Bom(_)
             | Dialog::NoConnects(_)
+            | Dialog::PowerTree(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)
             | Dialog::NetLabel(_)

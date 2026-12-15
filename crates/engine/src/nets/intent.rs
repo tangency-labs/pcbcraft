@@ -373,31 +373,38 @@ impl IntentV1 {
         json!({"working_voltage": voltage})
     }
 
+    /// Read one authored working voltage with its review state, without guessing inheritance.
+    pub(crate) fn working_voltage_view(&self, project: &Project, owner_net: Option<Uuid>) -> Option<WorkingVoltageView> {
+        let voltage = self.voltage.as_ref()?;
+        let reasons = voltage.review_reasons(project, owner_net);
+        let basis = match voltage.basis {
+            VoltageBasis::Dc => "dc",
+            VoltageBasis::PeakAc => "peak_ac",
+        };
+        let reference = match voltage.reference {
+            Reference::Earth {} => VoltageReference::Earth,
+            Reference::Net { net } => VoltageReference::Net(net),
+        };
+        Some(WorkingVoltageView {
+            magnitude_volts: voltage.magnitude_volts.0.clone(),
+            basis,
+            reference,
+            review: if reasons.is_empty() { "current" } else { "needs_review" },
+            reasons,
+        })
+    }
+
     /// Report where an authored requirement came from and whether it still describes current
     /// nets. Nothing verifies the value yet. An owner or reference that was split (even when
     /// one branch kept its UUID), merged, left ambiguous, retired by resolution or removed
     /// keeps the original declaration and reference but flags it for review; nothing is redirected.
     fn requirement(&self, project: &Project, target: Target) -> Value {
         let Some(voltage) = &self.voltage else { return Value::Null };
-        let mut reasons = Vec::new();
-        let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
-            Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
-            Some(State::Active {}) => {}
-            Some(State::Ambiguous { .. }) => reasons.push(format!("{role}_ambiguous")),
-            Some(State::Retired { reason: Retirement::Merged, .. }) => reasons.push(format!("{role}_merged")),
-            Some(State::Retired { reason: Retirement::Resolution, .. }) => reasons.push(format!("{role}_resolved")),
-            Some(State::Retired { reason: Retirement::Removed, .. }) | None => reasons.push(format!("{role}_retired")),
+        let (owner_net, source) = match target {
+            Target::Net { address } => (Some(address.net), "authored_on_net"),
+            Target::NetClass { .. } => (None, "authored_on_net_class"),
         };
-        let source = match target {
-            Target::Net { address } => {
-                check(address.net, voltage.net_splits_seen, "net");
-                "authored_on_net"
-            }
-            Target::NetClass { .. } => "authored_on_net_class",
-        };
-        if let Reference::Net { net } = voltage.reference {
-            check(net, voltage.reference_splits_seen, "reference");
-        }
+        let reasons = voltage.review_reasons(project, owner_net);
         json!({
             "source": source,
             "verification": "unverified",
@@ -417,6 +424,47 @@ impl IntentV1 {
             Reference::Net { net } => Some(net),
             Reference::Earth {} => None,
         }
+    }
+}
+
+/// Read-only projection of one authored working voltage for internal consumers such as the
+/// power tree, reusing the exact review rules of [`IntentV1::requirement`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkingVoltageView {
+    pub magnitude_volts: String,
+    pub basis: &'static str,
+    pub reference: VoltageReference,
+    pub review: &'static str,
+    pub reasons: Vec<String>,
+}
+
+/// Voltage reference identity without formatting it into a full command address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum VoltageReference {
+    Earth,
+    Net(Uuid),
+}
+
+impl WorkingVoltage {
+    /// Collect review reasons using the exact same net/reference state checks as
+    /// `electrical_intent.inspect`.
+    fn review_reasons(&self, project: &Project, owner_net: Option<Uuid>) -> Vec<String> {
+        let mut reasons = Vec::new();
+        let mut check = |net: Uuid, seen: u32, role: &str| match project.net_registry.record(net).map(|record| &record.state) {
+            Some(State::Active {}) if splits_of(project, net) > seen => reasons.push(format!("{role}_split")),
+            Some(State::Active {}) => {}
+            Some(State::Ambiguous { .. }) => reasons.push(format!("{role}_ambiguous")),
+            Some(State::Retired { reason: Retirement::Merged, .. }) => reasons.push(format!("{role}_merged")),
+            Some(State::Retired { reason: Retirement::Resolution, .. }) => reasons.push(format!("{role}_resolved")),
+            Some(State::Retired { reason: Retirement::Removed, .. }) | None => reasons.push(format!("{role}_retired")),
+        };
+        if let Some(net) = owner_net {
+            check(net, self.net_splits_seen, "net");
+        }
+        if let Reference::Net { net } = self.reference {
+            check(net, self.reference_splits_seen, "reference");
+        }
+        reasons
     }
 }
 

@@ -360,6 +360,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("variants", |h| h.state_mut().open_variants()),
     ("bom", |h| h.state_mut().open_bom()),
     ("no_connect_check", |h| h.state_mut().run_erc()),
+    ("power_tree", |h| h.state_mut().open_power_tree()),
     ("sheet", |h| {
         let app = h.state_mut();
         app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
