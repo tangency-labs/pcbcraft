@@ -89,7 +89,8 @@ board's net registry and have active intent, not `needs_review`. The pair
 records live in the registry of the board the group belongs to, so a pair UUID
 from another board's or project's registry is `unknown_pair`. A pair that is
 later removed, or whose sides change, stays in the group by its UUID. A removed
-pair is listed under `historical_members` and reported as unmeasured; a pair
+pair is listed under `historical_members` and reported as unmeasured, and
+`nets.create_pair` refuses its UUID while a group lists it; a pair
 that later needs review is still measured, with the review reason listed. Every
 create and update checks that no pair is listed with one of its own nets, so a
 group that a later pair edit made overlap must drop one of them at its next

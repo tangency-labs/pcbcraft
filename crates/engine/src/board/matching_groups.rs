@@ -77,7 +77,8 @@ pub enum Member {
 }
 
 impl Member {
-    /// The persistent net this member measures, or `None` for a signal path.
+    /// The persistent net this member measures, or `None` for a signal path or a pair; a
+    /// pair's nets are read from the registry through [`Member::pair`].
     fn net(self) -> Option<Uuid> {
         match self {
             Self::Net { net } => Some(net),
@@ -92,6 +93,13 @@ impl Member {
             Self::Net { .. } | Self::Path { .. } => None,
         }
     }
+}
+
+/// Whether any stored group on the board lists this pair UUID as a member, whether or not the
+/// pair still exists. `nets.create_pair` refuses such a UUID so a group never starts measuring
+/// a different pair under a removed pair's identity.
+pub(crate) fn references_pair(groups: &[MatchingGroup], pair: Uuid) -> bool {
+    groups.iter().any(|group| group.members.iter().any(|member| member.pair() == Some(pair)))
 }
 
 /// The stored pair with this UUID in the registry, if it still exists. Pairs are kept in
@@ -366,9 +374,10 @@ fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && name.chars().count() <= MAX_NAME_CHARS && !name.chars().any(char::is_control)
 }
 
-/// Check one group's own rules against the registry. Retired and ambiguous members stay valid,
-/// as they do in differential pairs; [`check_added_members`] limits new members to current nets
-/// and placed, chained pads.
+/// Check one group's own rules against the registry: unique members, a reference among them, a
+/// tolerance within range and, when set, a pair skew limit within range. Retired and ambiguous
+/// members stay valid, as they do in differential pairs; [`check_added_members`] limits new
+/// members to current nets, existing pairs and placed, chained pads.
 /// The members must already be sorted, so duplicates are adjacent. Net membership is looked up
 /// by binary search in the registry's canonical UUID order, so Save's validation of the largest
 /// supported board stays cheap in one step; historical identities count as registered.
@@ -616,7 +625,7 @@ fn member_variants() -> Vec<Value> {
     ]
 }
 
-/// One member object of either kind.
+/// One member object of any of the three kinds: net, path or pair.
 pub(crate) fn member_schema() -> Value {
     json!({"oneOf": member_variants()})
 }
