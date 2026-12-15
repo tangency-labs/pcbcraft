@@ -819,8 +819,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             };
             let fan_in = match section.from_via {
                 Some(via) => {
-                    let fan =
-                        fan_for(&via_key(via), (via_pairs[via].centers[member_index], None), coupled[0], geometry::direction(coupled[0], coupled[1]), clear)?;
+                    let fan = fan_for(
+                        &via_key(via),
+                        (via_pairs[via].centers[member_index], None),
+                        coupled[0],
+                        geometry::direction(coupled[0], coupled[1]),
+                        clear,
+                    )?;
                     steps_aside.extend(via_bend(section, &fan, true).map(|(corner, radius)| (member_index, index, corner, radius, None)));
                     fan
                 }
@@ -854,8 +859,15 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 }
                 (None, Some((at, _))) => {
                     let onward = geometry::direction(coupled[tail], coupled[tail - 1]);
-                    let (mut out, bends) =
-                        way(&member.lands[1], *at, reaches[1][member_index], coupled[tail], onward, (&format!("end_{}", member.role), params["end_converge"].as_str()), &clear)?;
+                    let (mut out, bends) = way(
+                        &member.lands[1],
+                        *at,
+                        reaches[1][member_index],
+                        coupled[tail],
+                        onward,
+                        (&format!("end_{}", member.role), params["end_converge"].as_str()),
+                        &clear,
+                    )?;
                     steps_aside.extend(bends.into_iter().map(|(corner, radius)| (member_index, index, corner, radius, Some(1))));
                     out.reverse();
                     plan.fan_out_nm = geometry::path_length(&out);
