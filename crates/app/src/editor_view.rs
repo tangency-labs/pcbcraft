@@ -172,6 +172,13 @@ pub(super) struct ViewInput {
 }
 
 impl ViewInput {
+    /// The input of a board picture, which belongs to no editor view. The canvas reports its
+    /// errors only for an addressed input.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn picture(target: BoardTarget) -> Self {
+        Self { view: ViewId::default(), target: Some(DocumentTarget::Board(target)), definition: None, input_epoch: 0, revision: 0 }
+    }
+
     /// Address the view independently of where the host currently paints it.
     pub(super) fn view(self) -> ViewId {
         self.view
@@ -395,6 +402,30 @@ pub(super) fn side_layers(
         .collect()
 }
 
+/// The layers a new board view hides: fabrication and courtyard.
+pub(super) fn default_hidden_layers(setup: &pcbcraft_engine::board::setup::BoardSetup) -> impl Iterator<Item = String> + '_ {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    setup
+        .layers()
+        .iter()
+        .filter(|layer| matches!(layer.purpose, LayerPurpose::Fabrication | LayerPurpose::Courtyard))
+        .map(|layer| layer.id.to_string())
+}
+
+/// A board's copper layers from top to bottom.
+pub(super) fn copper_layers(setup: &pcbcraft_engine::board::setup::BoardSetup) -> impl DoubleEndedIterator<Item = uuid::Uuid> + '_ {
+    use pcbcraft_engine::board::setup::Stratum;
+    setup.stackup().strata.iter().filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
+}
+
+/// The layer a new board view activates: the top copper layer, or the outline before copper
+/// exists.
+pub(super) fn default_active_layer(board: pcbcraft_engine::board::view::BoardView<'_>) -> Option<String> {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    let copper = board.setup().and_then(|setup| copper_layers(setup).next());
+    copper.or_else(|| board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id)).map(|id| id.to_string())
+}
+
 /// Board interaction state. Layer visibility and selection are local, never authored edits.
 /// New views hide fabrication/courtyard layers once setup exists; restores preserve user choices.
 #[derive(Debug, Default)]
@@ -415,6 +446,9 @@ pub(super) struct BoardState {
     /// View-scoped, disposable geometry report and native worker.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference_check: crate::board_reference_check::State,
+    /// The comparison with an earlier copy of the project.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) compare: crate::board_compare::State,
     /// A request-local voltage-drop trial and result, tied to this board view.
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
@@ -1454,35 +1488,14 @@ impl EditorView {
             if !self.board.layer_defaults_applied
                 && let Some(setup) = setup
             {
-                use pcbcraft_engine::board::setup::LayerPurpose;
-                self.board.hidden_layers.extend(
-                    setup
-                        .layers()
-                        .iter()
-                        .filter(|layer| matches!(layer.purpose, LayerPurpose::Fabrication | LayerPurpose::Courtyard))
-                        .map(|layer| layer.id.to_string()),
-                );
+                self.board.hidden_layers.extend(default_hidden_layers(setup));
                 self.board.layer_defaults_applied = true;
             }
             self.board.hidden_layers.retain(|id| view_overlay(id) || layers.contains(id));
             // Setup now preserves the outline ID. Release the temporary default when copper
             // becomes available, while retaining an outline the user explicitly activated.
             if (self.board.default_outline_active && setup.is_some()) || self.board.active_layer.as_ref().is_none_or(|id| !layers.contains(id)) {
-                self.board.active_layer = setup
-                    .and_then(|setup| {
-                        setup.stackup().strata.iter().find_map(|stratum| {
-                            if let pcbcraft_engine::board::setup::Stratum::Copper { layer, .. } = stratum { Some(layer.to_string()) } else { None }
-                        })
-                    })
-                    .or_else(|| {
-                        self.board
-                            .target
-                            .and_then(|target| project.board_view(target))
-                            .and_then(|board| {
-                                board.layers().into_iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
-                            })
-                            .map(|layer| layer.id.to_string())
-                    });
+                self.board.active_layer = board.and_then(default_active_layer);
                 self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
         }

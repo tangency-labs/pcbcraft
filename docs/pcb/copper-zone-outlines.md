@@ -130,9 +130,12 @@ wider copper and inside corners are unchanged. Thermal spokes narrower than the
 minimum width are removed as well, so keep the spoke width at least as large.
 Copper exactly as wide as the minimum width is kept; at an odd width in
 nanometres, copper 1 nm narrower is kept too. Where such copper leaves
-the geometry kernel too thin a core to work with, that island is trimmed with a
-radius up to 3 µm smaller, so copper up to 6 µm narrower than the width can
-also stay there.
+the geometry kernel too thin a core to work with, that part of the island is
+trimmed with a radius up to 3 µm smaller, so copper up to 6 µm narrower than
+the width can also stay there. Holes far enough apart not to
+affect each other are handled separately, so a large island with many holes can
+be trimmed as long as each part is within the geometry kernel's limits. An
+island that cannot be divided this way is trimmed as a whole, under the same limits.
 A thermal zone whose minimum width exceeds its spoke width is still accepted,
 but Properties shows a warning beside the field and fill inspection lists it
 under the zone's `warnings` with reason `min_width_exceeds_spoke_width`. The
@@ -250,7 +253,8 @@ cut-ins, pairs of coincident segments, as the Gerber specification requires
 (§4.10), so no clear polarity is written. Cut-ins are horizontal; when one would
 meet a circular edge tangentially, which the specification forbids, or would leave
 an arc piece that cannot be written within tolerance, all cut-ins of that contour
-turn to another direction. Circular boundary pieces stay
+turn to another direction. When no direction suits every hole, the cut-ins that would be
+refused start up to 0.256 mm beside their hole's corner instead. Circular boundary pieces stay
 circular arcs (`G75` with `G02`/`G03`), split at quarter turns. Every vertex and arc
 centre is rounded once to the file's 1 nm resolution, so lines and the arcs that
 stay arcs lie within about 2 nm of the fill. Arcs whose end points are less than

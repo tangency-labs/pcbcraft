@@ -12,7 +12,7 @@ use crate::board::{clearance, clearance::ClearanceQuery, route_length, work::Sou
 use crate::nets::{ClassTarget, PairState};
 use geometry::{Offset, Side};
 
-mod geometry;
+pub(super) mod geometry;
 
 /// Route both tracks of a saved differential pair along one centerline, with fan-in from
 /// their start pads and optional fan-out to end pads, in one undo step.
@@ -145,7 +145,7 @@ fn pad_on_net(
 }
 
 /// Concatenate polyline pieces, dropping a point equal to the one before it.
-fn join(pieces: &[&[Point]]) -> Vec<Point> {
+pub(super) fn join(pieces: &[&[Point]]) -> Vec<Point> {
     let mut points: Vec<Point> = Vec::new();
     for point in pieces.iter().flat_map(|piece| piece.iter()) {
         if points.last() != Some(point) {
