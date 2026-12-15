@@ -2101,8 +2101,9 @@ To try it on a host where abrupt VM termination is permitted:
 1. Prepare an offline, disposable x86-64 Linux qcow2 image with a BIOS-bootable
    virtio disk, `/run` on tmpfs, and a QEMU guest agent on
    `org.qemu.guest_agent.0`. Enable its `guest-exec`, status and file operations.
-   The image must not contain the fixture directory `/var/tmp/pcbcraft-power-cut-fixture`
-   or the marker `/run/pcbcraft-power-cut-ready`. Do not use a disk with real data.
+   The image must not contain the guest fixture directory (defined by `ROOT` in
+   `crates/storage/src/power_cut_guest.rs`) or the marker
+   `/run/pcbcraft-power-cut-ready`. Do not use a disk with real data.
 2. In a guest-compatible Linux environment, run
    `cargo test --locked -p pcbcraft-storage --lib --no-run` and install the test
    executable reported by Cargo as `/usr/local/bin/pcbcraft-storage-tests` in the
