@@ -13,6 +13,7 @@ pub(super) mod land_pattern;
 pub(super) mod pin_list;
 pub(super) mod pin_table;
 mod pin_type_labels;
+pub(crate) mod placed;
 pub(super) mod publishing;
 mod reference_images;
 pub(super) mod remap;
@@ -61,6 +62,8 @@ type ReferencePaths = std::sync::Arc<[Vec<pcbcraft_engine::schematic::Point>]>;
 struct Document {
     session: Session,
     publish_source: Option<String>,
+    /// The placed part this document was opened from, if any (#1310).
+    origin: Option<placed::Origin>,
     /// The library reference preview is derived once per authoring revision: the unclipped
     /// strokes and whether the default pad clearance trims them (#613).
     reference_preview: Option<(u64, ReferencePaths, bool)>,
@@ -222,6 +225,20 @@ impl Editors {
             doc.publish_source = source;
         }
     }
+    /// Record that document `id` was opened from the placed part `origin`, replacing an earlier one.
+    pub(crate) fn set_origin(&mut self, id: u64, origin: placed::Origin) {
+        if let Some(doc) = self.documents.get_mut(&id) {
+            doc.origin = Some(origin);
+        }
+    }
+    /// The placed part document `id` was opened from, with the source it publishes to. `None`
+    /// once the document edits another item, as after publishing a copy under a new identity.
+    pub(crate) fn origin(&self, id: u64) -> Option<(&placed::Origin, Option<&str>)> {
+        let doc = self.documents.get(&id)?;
+        let origin = doc.origin.as_ref()?;
+        let item = doc.session.snapshot();
+        origin.edits(&item.library, &item.id).then_some((origin, doc.publish_source.as_deref()))
+    }
     /// Shared service notices remain visible when creation finishes in the Parts Library workspace.
     pub(crate) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
@@ -239,6 +256,11 @@ impl Editors {
         self.publisher.unconfirmed() == Some(id)
             || self.parts.get(&id).is_some_and(crate::part_documents::Document::dirty)
             || self.documents.get(&id).is_some_and(Document::unsaved)
+    }
+    /// Whether closing this document would lose work: unsaved edits, unapplied fields, an
+    /// unconfirmed publication, or a drawing saved only as a draft and never published.
+    fn has_unpublished_work(&self, id: u64) -> bool {
+        self.document_unsaved(id) || self.documents.get(&id).is_some_and(|doc| doc.session.publication_dirty())
     }
     /// Unpublished geometry and unapplied fields both prevent deleting their origin library.
     pub(crate) fn unpublished_in(&self, library: &str) -> bool {
@@ -343,7 +365,7 @@ impl Editors {
                         "unit_count": staged.plan.units.len(),
                     })
                 });
-                let mut entry = json!({"document":id,"publish_source":doc.publish_source,"state":doc.session.inspect(),"staged_pin_table":staged_pin_table,"selected":doc.selected,"selection":doc.selection,"pending_fields":doc.pending(),"view":{"ribbon_tab":(["draw","library","view"][doc.ribbon_tab]),"browser":!doc.collapsed[0],"properties":!doc.collapsed[1],"zoom_percent":(doc.camera.zoom()*100.0).round(),"center":doc.camera.center(),"grid_spacing_nm":doc.camera.snap_nm()}});
+                let mut entry = json!({"document":id,"publish_source":doc.publish_source,"opened_from":self.origin(*id).map(|(origin, _)| json!({"reference":origin.reference,"library":origin.key.library,"id":origin.key.id,"revision":origin.key.revision})),"state":doc.session.inspect(),"staged_pin_table":staged_pin_table,"selected":doc.selected,"selection":doc.selection,"pending_fields":doc.pending(),"view":{"ribbon_tab":(["draw","library","view"][doc.ribbon_tab]),"browser":!doc.collapsed[0],"properties":!doc.collapsed[1],"zoom_percent":(doc.camera.zoom()*100.0).round(),"center":doc.camera.center(),"grid_spacing_nm":doc.camera.snap_nm()}});
                 if let Some(change) = &doc.last_change
                     && let Some(object) = entry.as_object_mut()
                 {
@@ -357,7 +379,14 @@ impl Editors {
     /// Admit a validated item with fresh runtime identity; duplicate portable IDs never replace
     /// unsaved open documents. Opening files and forks use this same ownership boundary.
     fn open(&mut self, item: Item, saved: bool) -> Result<u64, String> {
-        if self.documents.len() >= 4 || self.documents.len() + self.parts.len() >= 8 {
+        self.open_replacing(item, saved, None)
+    }
+    /// [`Self::open`] for an item that takes the place of the document `replacing`. The caller
+    /// closes that document right after this succeeds, so it does not count towards the limit.
+    fn open_replacing(&mut self, item: Item, saved: bool, replacing: Option<u64>) -> Result<u64, String> {
+        let documents = self.documents.keys().filter(|id| Some(**id) != replacing).count();
+        let parts = self.parts.keys().filter(|id| Some(**id) != replacing).count();
+        if documents >= 4 || documents + parts >= 8 {
             return Err("Close a library document before opening another (maximum four).".into());
         }
         if self.open_definition_with(&item).is_some() {
@@ -377,6 +406,7 @@ impl Editors {
                 assembly_label_preview: None,
                 session: Session::new(item, saved)?,
                 publish_source: None,
+                origin: None,
                 bound_view: None,
                 presentations: BTreeMap::new(),
                 selected: None,
@@ -1400,6 +1430,11 @@ impl PcbApp {
                 let result = self.fork_library_selection(kind());
                 self.bind_editor_host(previous);
                 result?;
+            }
+            "app.library_edit_selected" => {
+                let view = crate::ViewId(params["view"].as_u64().ok_or("A source view ID is required.")?);
+                let placed = self.selected_placed_item(view, kind())?;
+                self.edit_placed_library_item(ctx, view, &placed)?;
             }
             "app.library_edit" => {
                 let revision = params["expected_revision"].as_u64().ok_or("A library revision is required.")?;
