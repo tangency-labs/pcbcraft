@@ -399,7 +399,9 @@ offline with them. The project default and a mode for single models are saved in
   An asset that is empty, whose bytes differ from its name, or that no embedded
   record uses, never blocks the open and is left out of the next save. Its model
   keeps its Embed setting without bytes until `project.set_model_storage` embeds it
-  again. An asset over 64 MiB, or files over the folder or archive totals, still
+  again. Until the project is opened again, `pcb.inspect_model_states` reports a
+  model whose embedded asset was present with different bytes as `hash_mismatch`,
+  and one whose asset is absent as `geometry_unavailable`. An asset over 64 MiB, or files over the folder or archive totals, still
   fail the open.
 - **Limits.** One model asset is at most 64 MiB, the model record's own limit, and
   all model assets of a project at most 256 MiB. They count apart from the 48 MiB
@@ -1967,8 +1969,9 @@ exact circular geometry. Explicit engine and MCP arc transforms, group moves, an
 board clipboard operations also preserve exact records. The board clipboard uses
 `pcbcraft-clipboard/14` for fragments containing arcs. Fabrication emits native
 Gerber strokes. The PCB Layout Track tool can route around the exact arc sweep
-with Walkaround or Shove. Canvas picking and other straight-only PCB editing
-tools still refuse arc boards.
+with Walkaround or Shove. The
+[circular copper guide](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout)
+lists the few edits that still refuse arc boards.
 
 Board format 12 adds a `tracks` array and may carry every earlier field, so routing
 a board never drops its baseline, pending intent, graphics or setup. Each record is
