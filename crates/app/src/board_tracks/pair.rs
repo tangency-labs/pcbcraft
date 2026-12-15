@@ -740,26 +740,29 @@ fn target_at(
 }
 
 /// The pointer's free centerline point: the grid point (see [`grid_from`]) moved onto the middle of
-/// a pair of end pads, or onto the horizontal or vertical line through one, when the pointer is
-/// within [`SNAP_PX`] of it on screen, so the pair runs straight into its end pads. With
-/// `snap_to_grid` false (Ctrl held) the exact pointer position is used.
+/// a pair of end pads, or onto the horizontal or vertical line through one or through the middle of
+/// the start pads, when the pointer is within [`SNAP_PX`] of it on screen, so the pair leaves its
+/// start pads and runs into its end pads straight. With `snap_to_grid` false (Ctrl held) the exact
+/// pointer position is used.
 fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> Point {
-    let at = grid_from(pointer, camera, rect, draft.start.midpoint(), snap_to_grid);
-    if snap_to_grid { to_middles(pointer, camera, rect, at, &draft.middles) } else { at }
+    let start = draft.start.midpoint();
+    let at = grid_from(pointer, camera, rect, start, snap_to_grid);
+    if snap_to_grid { to_middles(pointer, camera, rect, at, (&draft.middles, &[start])) } else { at }
 }
 
 /// `at` moved onto the middle nearest the pointer within [`SNAP_PX`] on screen, else onto the
-/// nearest horizontal or vertical line through a middle within that distance, keeping its other
-/// coordinate; unchanged when none is that near. Distances are measured on screen from the
-/// pointer, so a rotated or mirrored view aligns the same way.
-fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, middles: &[Point]) -> Point {
+/// nearest horizontal or vertical line through a middle or a point of `lines` within that distance,
+/// keeping its other coordinate; unchanged when none is that near. A point of `lines` is never
+/// snapped onto, only lined up with. Distances are measured on screen from the pointer, so a
+/// rotated or mirrored view aligns the same way.
+fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> Point {
     let near = |point: Point| camera.screen(point, rect).distance(pointer);
     if let Some(middle) = middles.iter().copied().filter(|middle| near(*middle) <= SNAP_PX).min_by(|a, b| near(*a).total_cmp(&near(*b))) {
         return middle;
     }
     let free = camera.unsnapped(pointer, rect);
     let mut best: Option<(f32, Point)> = None;
-    for middle in middles {
+    for middle in middles.iter().chain(lines) {
         let lines = [
             (Point { x_nm: middle.x_nm, y_nm: free.y_nm }, Point { x_nm: middle.x_nm, y_nm: at.y_nm }),
             (Point { x_nm: free.x_nm, y_nm: middle.y_nm }, Point { x_nm: at.x_nm, y_nm: middle.y_nm }),
@@ -1253,9 +1256,10 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         {
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));
         }
-        // A free point lined up with the middle of a pair of end pads shows the line it is on.
+        // A free point lined up with the middle of a pair of end or start pads shows the line it is on.
         if let (Target::Free(at), Some(aim)) = (&target, guide.last()) {
-            for middle in draft.middles.iter().filter(|middle| *middle != at && (middle.x_nm == at.x_nm || middle.y_nm == at.y_nm)) {
+            let start = draft.start.midpoint();
+            for middle in draft.middles.iter().chain([&start]).filter(|middle| *middle != at && (middle.x_nm == at.x_nm || middle.y_nm == at.y_nm)) {
                 pcbcraft_chrome::board::airwire(painter, camera.screen(*aim, rect), camera.screen(*middle, rect));
                 pcbcraft_chrome::board::drawing_target(painter, camera.screen(*middle, rect));
             }
@@ -1297,7 +1301,7 @@ mod tests {
         let camera = Camera::default();
         let rect = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1000., 800.));
         let middle = camera.unsnapped(egui::pos2(600., 400.), rect);
-        let at = |pointer: Pos2| to_middles(pointer, &camera, rect, camera.unsnapped(pointer, rect), &[middle]);
+        let at = |pointer: Pos2| to_middles(pointer, &camera, rect, camera.unsnapped(pointer, rect), (&[middle], &[]));
         assert_eq!(at(egui::pos2(603., 402.)), middle, "onto the middle");
         let level = at(egui::pos2(300., 404.));
         assert_eq!(level.y_nm, middle.y_nm, "onto the line through it");
@@ -1306,6 +1310,11 @@ mod tests {
         assert_eq!(plumb.x_nm, middle.x_nm);
         let away = camera.unsnapped(egui::pos2(300., 300.), rect);
         assert_eq!(at(egui::pos2(300., 300.)), away, "too far from both lines");
+        // The start pads' middle is lined up with but never snapped onto.
+        let start = camera.unsnapped(egui::pos2(100., 200.), rect);
+        let from_start = |pointer: Pos2| to_middles(pointer, &camera, rect, camera.unsnapped(pointer, rect), (&[], &[start]));
+        assert_eq!(from_start(egui::pos2(400., 203.)).y_nm, start.y_nm, "level with the start pads");
+        assert_ne!(from_start(egui::pos2(101., 201.)), start, "not onto the start pads' middle");
     }
 
     /// A pointer or click on the stub fixed with the join, the join included, adds nothing while

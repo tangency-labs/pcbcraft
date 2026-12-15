@@ -688,7 +688,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    turns towards the pointer as before. Near the midpoint between a pair of pads the route can
    end on, a free point snaps to it, and near the horizontal or vertical line through that
    midpoint it snaps onto the line, which is drawn to the midpoint, so the pair runs straight
-   into its end pads. **Ctrl** turns this snapping off along with the grid.
+   into its end pads. The horizontal and vertical lines through the midpoint of the start pads
+   snap the same way, so the pair can leave them straight. **Ctrl** turns this snapping off along
+   with the grid.
 4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
    Clicked before the join, the centerline runs from the start pads' midpoint instead.
