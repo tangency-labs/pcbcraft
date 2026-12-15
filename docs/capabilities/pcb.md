@@ -126,10 +126,11 @@
   single-ended topologies or `gap_nm` and `target_zdiff_milliohm` for differential topologies, and
   `inverse_gap` requires a differential topology with `width_nm` and `target_zdiff_milliohm`. A missing
   or invalid request parameter, such as `width_nm` in `forward` mode, an inverse target, or an
-  unknown copper layer UUID, is refused with an invalid-parameters error naming it. Missing or
+  unknown copper layer UUID, is refused with an invalid-parameters error. Missing or
   ambiguous stackup, material or cover inputs return `missing_input` with `reasons`, structured
   `missing_inputs` and no `estimate`. A request gives either `cross_section` or `signal_layer`,
-  `reference_layers` and `topology`, never both; the published schema states the two forms.
+  `reference_layers` and `topology`, never both. The
+  [published command contract](../schemas/command-contracts.json) describes both forms.
   The command also checks relationships the schema cannot express. For a stackup request,
   `signal_layer` must not occur in `reference_layers`. For a confirmed `symmetric_stripline`
   section, the front and back spans must have equal `dielectric_thickness_nm`. Violating either
@@ -146,8 +147,9 @@
   solver. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
   dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
   back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
-  replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs, and a
-  missing or invalid field is refused by name. For a coated surface in a stackup request, the cover
+  replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs.
+  The error names a missing required field in `cross_section`, but a value of the wrong type
+  can produce an error without the field name. For a coated surface in a stackup request, the cover
   height and Dk come from `cover_height_nm` and `cover_dk_millionths` when given (source `request`),
   otherwise from that side's
   solder mask recorded in the [stackup](../pcb/board-materials.md) (source `stackup_mask`, rule
