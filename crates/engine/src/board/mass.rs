@@ -127,7 +127,8 @@ fn parse_mg(text: &str) -> Result<f64, &'static str> {
 /// The mass of one part as `variant` lists it. `None` for a part that is left out of the BOM and
 /// has no mass: a test point or a fiducial is not missing one. Where `variant` substitutes the
 /// part, its **Mass** counts only when the variant overrides that field; otherwise the part is
-/// reported without a mass and with the reason.
+/// reported without a mass and with the reason. A variant can override only a field Base has, so
+/// when the Mass comes from the substitute's library alone, the reason says to add one to Base.
 ///
 /// # Errors
 ///
@@ -150,7 +151,13 @@ fn part_mass(base: &PartInstance, variant: Option<&Variant>) -> Result<Option<Pa
     };
     let mass = match field {
         None => Err(format!("No {FIELD} field")),
-        Some((id, _)) if replaced(id) => Err(format!("The variant substitutes this part. Override its {FIELD} field.")),
+        // A variant overrides only fields that Base has, so a substitute's own Mass needs one on Base first.
+        Some((id, _)) if replaced(id) && base.metadata.fields.contains_key(id) => {
+            Err(format!("The variant substitutes this part. Override its {FIELD} field."))
+        }
+        Some((id, _)) if replaced(id) => {
+            Err(format!("The variant substitutes this part. Add a {FIELD} field to the Base part, then override it in the variant."))
+        }
         Some((_, field)) => parse_mg(&field.value).map(Some).map_err(|reason| format!("{FIELD} {:?} {reason}", field.value)),
     };
     let mass_mg = Figure::from_result(mass);
