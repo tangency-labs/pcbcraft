@@ -319,13 +319,12 @@ fn bound_model<'a>(
     // Verify the physically placed footprint definition and pending-update state so a live
     // schematic package edit never renders the proposed body onto the still-installed pads.
     let placed_def = board.footprint_definition(&footprint.id)?;
+    let placed_key = (placed_def.library.as_str(), placed_def.id.as_str(), placed_def.revision);
     let assignment = assignments.get(&footprint.component)?;
     if !assignment.placed
         || assignment.pending_update
         || assignment.pending_removal
-        || assignment.library != placed_def.library
-        || assignment.definition != placed_def.id
-        || assignment.revision != placed_def.revision
+        || (assignment.library.as_str(), assignment.definition.as_str(), assignment.revision) != placed_key
     {
         return None;
     }
@@ -333,10 +332,7 @@ fn bound_model<'a>(
     let selection = part.part.as_ref()?;
     let package_id = selection.package.as_deref()?;
     let package = selection.resolved.definition.packages.get(package_id)?;
-    if package.footprint.library != placed_def.library
-        || package.footprint.id != placed_def.id
-        || package.footprint.revision != placed_def.revision
-    {
+    if (package.footprint.library.as_str(), package.footprint.id.as_str(), package.footprint.revision) != placed_key {
         return None;
     }
     let ModelBinding::Library { definition, alignment } = package.model.as_ref()? else {
@@ -1183,7 +1179,7 @@ mod tests {
         assert_eq!(cache.load_count(), 0);
 
         let (_, gpu_before) = preview.scene(&project, board, request_before, None, &colors, models).unwrap();
-        assert!(gpu_before.tris.len() > gpu_empty_roots.tris.len(), "switching roots at the same library generation must invalidate empty cached pass");
+        assert!(gpu_before.tris.len() > gpu_empty_roots.tris.len(), "switching roots at same library generation must invalidate empty pass");
         let traced_before = raytrace::build_scene(&project, request_before, None, &colors, models, &CancelToken::default()).unwrap();
         let comp_before = traced_before.meshes.iter().find(|mesh| mesh.name == "Component").unwrap();
         assert_eq!(comp_before.mesh.triangles.len(), 12, "only the present STEP file renders initially");
