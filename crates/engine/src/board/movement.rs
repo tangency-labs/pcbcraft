@@ -42,15 +42,11 @@ fn invalid(message: impl ToString) -> CommandError {
 }
 impl MovePlan {
     /// Capture existing IDs on the explicit board and refuse empty, foreign or locked targets.
-    /// Teardrop intents block moves; on an arc board, footprint selections are refused because
-    /// attached pad ends can only carry straight tracks.
+    /// Teardrop intents block moves, and so does a circular track that ends on a pad of a
+    /// selected footprint: pads carry straight track ends only.
     pub fn new(source: Arc<Project>, target: BoardTarget, items: BoardSelection) -> Result<Self, CommandError> {
         let view = source.board_view(target).ok_or_else(|| invalid("Unknown board move target."))?;
-        if items.footprints.is_empty() {
-            view.require_no_teardrops().map_err(CommandError::Unavailable)?;
-        } else {
-            view.require_linear_copper().map_err(CommandError::Unavailable)?;
-        }
+        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         if items.is_empty()
             || view.drawings().iter().filter(|d| items.drawings.contains(&d.id)).count() != items.drawings.len()
             || view.zones().iter().filter(|z| items.zones.contains(&z.id)).count() != items.zones.len()
@@ -67,6 +63,7 @@ impl MovePlan {
                 error => error,
             },
         )?;
+        view.require_no_attached_arcs(&items.footprints).map_err(invalid)?;
         let carried = super::track::carried_ends(view, &items.footprints);
         if view.tracks().iter().any(|t| t.locked && (items.tracks.contains(&t.id) || carried.contains_key(&t.id)))
             || view.vias().iter().any(|v| v.locked && items.vias.contains(&v.id))
@@ -167,6 +164,7 @@ impl MovePlan {
     /// track ends that sat on their pads in the source with them. Ownership comes from the source:
     /// an end the selection already moved (a selected track, or an end on a selected pad) is not
     /// moved again, and an end that only reached a follower's pad by the move does not follow it.
+    /// Refuses when a circular track ended on a follower's pad in the source.
     /// Returns the follower footprint IDs and the tracks whose ends followed them.
     fn follow_selection(&self, next: &mut Project) -> Result<(BTreeSet<String>, BTreeSet<Uuid>), CommandError> {
         if next.board.relations.is_none() {
@@ -180,6 +178,7 @@ impl MovePlan {
             return Ok((followers, BTreeSet::new()));
         }
         let view = self.source.board_view(self.target).ok_or_else(|| invalid("Board is unavailable."))?;
+        view.require_no_attached_arcs(&followers).map_err(invalid)?;
         let owned = super::track::carried_ends(view, &followers);
         let dragged = super::track::install_carried_tracks(&placed, next, &followers)?;
         let tracks = &mut Arc::make_mut(&mut next.board).tracks;
@@ -340,7 +339,7 @@ impl Session {
         self.check_revision(params)?;
         let source = self.snapshot().ok_or_else(|| invalid("No project is open."))?;
         let Some((next, footprints)) = move_candidate(&source, params)? else { return Ok(()) };
-        self.change_with_checked_arcs_and_poses(next, footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
+        self.change_with_native_poses(next, footprints.iter().filter_map(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
     }
 }
 
