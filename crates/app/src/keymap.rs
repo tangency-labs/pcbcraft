@@ -2734,7 +2734,10 @@ mod tests {
             assert_eq!(rec.update_on(&press, false, true), Recording::Waiting);
             assert_eq!(rec.update_on(&input_at(21.1, egui::Modifiers::NONE), false, true), Recording::Waiting);
             let chord = format!("Ctrl+Cmd+{letter}");
-            assert_eq!(rec.update_on(&input_at(21.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, true), Recording::Complete(chord.clone()));
+            assert_eq!(
+                rec.update_on(&input_at(21.1 + RECORD_SETTLE_SECONDS, egui::Modifiers::NONE), false, true),
+                Recording::Complete(chord.clone())
+            );
             let mut km = Keymap::default();
             assert_eq!(km.bind(SCHEMATIC_DRAW_WIRE, &chord, false), Ok(()));
             let mut dispatch = input_at(22.0, mac_ctrl_cmd);

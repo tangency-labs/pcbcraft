@@ -275,11 +275,7 @@ fn custom_shortcuts_alternate_chords_up_to_max_remove_reset_and_changed_hint() -
     h.run();
     assert!(find_target(&h, "keymap:add:schematic.draw_wire").is_none());
     for slot in 0..keymap::MAX_KEYS {
-        let name = if slot == 0 {
-            "keymap:remove:schematic.draw_wire".to_owned()
-        } else {
-            format!("keymap:remove:schematic.draw_wire:{slot}")
-        };
+        let name = if slot == 0 { "keymap:remove:schematic.draw_wire".to_owned() } else { format!("keymap:remove:schematic.draw_wire:{slot}") };
         assert!(find_target(&h, &name).is_some(), "missing per-slot remove target {name}");
     }
 
@@ -888,7 +884,7 @@ fn custom_shortcuts_translated_clipboard_events_refused_without_leaking_or_commi
         h.run();
 
         assert!(h.query_by_label("Press a key...").is_none(), "{label} idle should stop capture");
-        h.get_by_label(*expected_message);
+        h.get_by_label(expected_message);
         assert!(h.query_by_label("secret-clipboard-never-leak").is_none());
         assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W"], "{label} idle must not mutate bindings");
         assert!(find_target(&h, "keymap:capture:schematic.draw_wire").is_some(), "{label} must not leak into filter");
@@ -916,12 +912,8 @@ fn custom_shortcuts_translated_clipboard_events_refused_without_leaking_or_commi
         h.run();
 
         assert!(h.query_by_label("Press a key...").is_none(), "{label} settle should stop capture");
-        h.get_by_label(*expected_message);
-        assert_eq!(
-            h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE),
-            vec!["W"],
-            "{label} during settle must not commit J or Ctrl+J"
-        );
+        h.get_by_label(expected_message);
+        assert_eq!(h.state().keymap().keys(keymap::SCHEMATIC_DRAW_WIRE), vec!["W"], "{label} during settle must not commit J or Ctrl+J");
     }
 
     // 3. Non-recording clipboard handling remains intact: pasting into the local filter works
