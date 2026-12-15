@@ -112,8 +112,10 @@ The ratsnest is recomputed after every committed edit (placement, routing, unrou
 accepted updates and Undo/Redo), and updated live while routing a track or dragging a
 footprint: an active route draft merges any islands its copper touches and rubber-bands
 the routed net's MST from its moving tip, and a footprint drag recomputes the affected
-nets' MST topology in real time before commit. Routing follows the snapped pad's
-net even when pads on opposite sides share a center. During a drag, the preview
+nets' MST topology in real time before commit. Crossing a legacy marker or an
+unconfigured pad with no copper land leaves its airwire outstanding, just as it
+does after commit. Routing follows the snapped pad's net even when pads on
+opposite sides share a center. During a drag, the preview
 checks contacts against the existing ready fill regions without repouring them.
 Airwire counts do not establish
 fabrication readiness.

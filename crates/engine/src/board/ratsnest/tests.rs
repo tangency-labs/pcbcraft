@@ -379,6 +379,63 @@ fn live_route_preview_rubber_bands_and_merges_islands() {
     assert!((total_length_nm(&reanchored) - expected).abs() <= 1_000.0, "expected {expected} nm, got {}", total_length_nm(&reanchored));
 }
 
+/// A Front route joins two real lands but not the legacy marker midway between them.
+/// The remaining airwire must match the committed track's, including the marker endpoint.
+#[test]
+fn live_route_crossing_legacy_marker_keeps_its_airwire() {
+    use crate::board::track::{
+        DEFAULT_WIDTH_NM,
+        tests::{copper_layers, route, view},
+    };
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    // Align terminal 1 (pad 2) on x = 0 for all three placements.
+    let smd = super::super::definition::basic_components("resistor-0402").unwrap();
+    let offset = smd.pads.iter().find(|pad| pad.number.as_str() == "2").unwrap().center.x_nm;
+    let mut symbols = Vec::new();
+    for (definition, x_nm, y_nm) in [
+        ("resistor-0402", -offset, 0),
+        (super::super::FOOTPRINT_DEFINITION, -super::super::HALF_PAD_PITCH_NM, 5_000_000),
+        ("resistor-0402", -offset, 10_000_000),
+    ] {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":2 * y_nm,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let symbol = session.project().unwrap().symbols().last().unwrap().id();
+        session
+            .apply(
+                crate::PLACE_FOOTPRINT,
+                &json!({"symbol":symbol,"definition":definition,"pin_1_pad":2,"x_nm":x_nm,"y_nm":y_nm,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        symbols.push(symbol);
+    }
+    for symbol in &symbols[1..] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbol,"terminal":"1"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session
+        .apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+
+    let board = view(&session);
+    let before = board.ratsnest().unwrap();
+    assert_eq!(before.lines.len(), 2);
+    let start = Point { x_nm: 0, y_nm: 0 };
+    let tip = Point { x_nm: 0, y_nm: 10_000_000 };
+    let front = copper_layers(&session)[0];
+    let preview = RoutePreview { segments: vec![(front, start, tip, DEFAULT_WIDTH_NM)], vias: Vec::new(), tip, tip_layer: Some(front) };
+    let live = board.ratsnest_live_for_net(&board.copper().unwrap(), before.lines[0].net, &preview).unwrap();
+    assert_eq!(live.len(), 1);
+    assert!([live[0].from.position, live[0].to.position].contains(&Point { x_nm: 0, y_nm: 5_000_000 }));
+    route(&mut session, front, &[start, tip]).unwrap();
+    assert_eq!(live, view(&session).ratsnest().unwrap().lines);
+}
+
 /// Live footprint-move preview recomputes MST topology for the moving footprint's nets.
 #[test]
 fn live_footprint_move_preview_updates_mst_topology() {

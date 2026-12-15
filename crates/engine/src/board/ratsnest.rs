@@ -152,7 +152,9 @@ impl BoardView<'_> {
     /// Recompute exact Euclidean MST airwires for one accepted net with an uncommitted active
     /// route preview. Islands of `net` contacted by the preview's segments or vias merge live,
     /// and the active route tip acts as a live anchor on the merged island so airwires rubber-band
-    /// and disappear before the route is committed. Other nets and authored state are untouched.
+    /// and disappear before the route is committed. Legacy markers and unconfigured pads remain
+    /// logical endpoints, but their centers are not copper contacts. Other nets and authored state
+    /// are untouched.
     pub fn ratsnest_live_for_net(self, copper: &super::track::Copper, net: usize, preview: &RoutePreview) -> Result<Vec<Airwire>, String> {
         self.require_no_teardrops()?;
         let board = &self.project().board;
@@ -210,7 +212,6 @@ impl BoardView<'_> {
         }
 
         let mut touched_nodes = Vec::new();
-        let mut matched_pads = BTreeSet::new();
         for land in super::track::lands(self) {
             let terminal_nodes = pad_nodes.get(&land.key);
             // Non-terminal lands (for example an unmapped pad touching a routed track) can
@@ -219,25 +220,12 @@ impl BoardView<'_> {
             if terminal_nodes.is_none() && copper_node.is_none() {
                 continue;
             }
-            if terminal_nodes.is_some() {
-                matched_pads.insert(land.key.clone());
-            }
             if touches_any(&land.layers, &land.contour()) {
                 if let Some(node_list) = terminal_nodes {
                     touched_nodes.extend(node_list.iter().copied());
                 }
                 if let Some(node) = copper_node {
                     touched_nodes.push(node);
-                }
-            }
-        }
-        // Fallback for unconfigured pads that have no resolved copper land.
-        for (idx, endpoint) in islands.endpoints.iter().enumerate() {
-            let key = (endpoint.footprint.clone(), endpoint.pad.number.as_str().to_owned());
-            if !matched_pads.contains(&key) {
-                let point_contour = PadContour::capsule(endpoint.position, endpoint.position, 0.0);
-                if touches_all_layers(&point_contour) {
-                    touched_nodes.push(islands.nodes[idx]);
                 }
             }
         }
