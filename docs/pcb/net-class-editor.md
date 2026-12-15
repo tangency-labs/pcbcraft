@@ -178,6 +178,8 @@ engine refusal, such as a reference basis without a reference, is shown in the
 window and keeps the draft. **Discard changes** restores the stored group, and
 group selection waits until the draft is applied or discarded. When the board
 changes elsewhere, an unchanged window reloads; a changed draft can no longer
-apply, and **Discard changes** stays available to drop it and reload.
+apply, and **Discard changes** stays available to drop it and reload. If the
+board changes while **Apply** is being prepared, the preparation is cancelled and
+**Discard changes** becomes available once the cancelled job has finished.
 **Matching Groups** on the Analyze ribbon is disabled while a file job is
 running.
