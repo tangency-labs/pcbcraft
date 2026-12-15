@@ -93,6 +93,8 @@ pub const BOARD_RADIUS_UP: &str = "board.corner_radius_up";
 /// Make the corner radius smaller while routing a differential pair; below half the track width the
 /// corners are sharp.
 pub const BOARD_RADIUS_DOWN: &str = "board.corner_radius_down";
+/// Switch between 45° and 90° corners while routing.
+pub const BOARD_ROUTE_CORNERS: &str = "board.route_corners";
 pub const BOARD_VIEW_PRESET_ALL: &str = "board.view_preset_all";
 pub const BOARD_VIEW_PRESET_TOP: &str = "board.view_preset_top";
 pub const BOARD_VIEW_PRESET_BOTTOM: &str = "board.view_preset_bottom";
@@ -369,6 +371,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_DRAG_TRACK, "Board", "Drag track segment", &["D"], Scope::Board),
     spec(BOARD_RADIUS_UP, "Board", "Larger corner radius while routing", &["Period"], Scope::Board),
     spec(BOARD_RADIUS_DOWN, "Board", "Smaller corner radius while routing", &["Comma"], Scope::Board),
+    spec(BOARD_ROUTE_CORNERS, "Board", "Switch 45° and 90° corners while routing", &["Ctrl+Slash"], Scope::Board),
     spec(BOARD_VIEW_PRESET_ALL, "Board", "View preset: all layers", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_TOP, "Board", "View preset: top side", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_BOTTOM, "Board", "View preset: bottom side", &[], Scope::Board),
@@ -1273,12 +1276,17 @@ mod tests {
         assert_eq!(canonical_key("Ctrl+NotAKey"), None);
         assert_eq!(canonical_key(&"A".repeat(MAX_KEY_BYTES + 1)), None);
 
-        // Platform chord formatting via solidcraft_ui_kit::chord_label_for_platform.
+        // Platform chord formatting via pcbcraft_chrome::chord_label_for_platform.
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Shift+S", true), "Cmd+Shift+S");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Alt+Backspace", true), "Option+Backspace");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Cmd+K", true), "Ctrl+Cmd+K");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Shift+S", false), "Ctrl+Shift+S");
         assert_eq!(pcbcraft_chrome::chord_label_for_platform("Alt+Backspace", false), "Alt+Backspace");
+        // Punctuation keys show their character.
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Slash", false), "Ctrl+/");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Slash", true), "Cmd+/");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Period", false), ".");
+        assert_eq!(pcbcraft_chrome::chord_label_for_platform("Ctrl+Plus", false), "Ctrl+Plus");
     }
 
     #[test]
