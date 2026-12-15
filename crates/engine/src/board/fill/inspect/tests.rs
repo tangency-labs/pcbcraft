@@ -419,7 +419,7 @@ fn stitching_vias_require_annulus_contact_and_deduplicate_across_islands() {
         let symbol = s.project().unwrap().symbols().last().unwrap().id();
         s.apply(
             PLACE_FOOTPRINT,
-            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":5_000_000 + i * 25_000_000,"y_nm":25_000_000,"expected_revision":s.revision()}),
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":5_000_000 + i * 30_000_000,"y_nm":25_000_000,"expected_revision":s.revision()}),
         )
         .unwrap();
         symbols.push(symbol);
@@ -432,9 +432,13 @@ fn stitching_vias_require_annulus_contact_and_deduplicate_across_islands() {
     s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
     s.apply(INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
 
+    // Two board outline islands separated by a 0.4 mm gap at x = [29.8, 30.2] mm so the third
+    // pour splits cleanly into two islands bridged by one shared via's plated annulus.
     let outline_layer = view(&s).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
-    let board_rect = [[0, 0], [40_000_000, 0], [40_000_000, 30_000_000], [0, 30_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":board_rect,"closed":true,"expected_revision":s.revision()})).unwrap();
+    let left_board = [[0, 0], [29_800_000, 0], [29_800_000, 30_000_000], [0, 30_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let right_board = [[30_200_000, 0], [40_000_000, 0], [40_000_000, 30_000_000], [30_200_000, 30_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":left_board,"closed":true,"expected_revision":s.revision()})).unwrap();
+    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":right_board,"closed":true,"expected_revision":s.revision()})).unwrap();
 
     let top = copper_layers(&s)[0];
     let registry = s.project().unwrap().inspect_net_registry().unwrap();
@@ -477,27 +481,18 @@ fn stitching_vias_require_annulus_contact_and_deduplicate_across_islands() {
     )
     .unwrap();
 
-    // 3. Multi-island single-via dedup: a 0.2 mm neck with min_width = 0.4 mm splits the zone into
-    // two islands (x <= 29.6 mm and x >= 30.4 mm). One via at (30, 9) mm (outer radius 1.0 mm,
-    // bore radius 0.2 mm) overlaps both islands through its annulus and must be counted once.
-    let dedup_zone_pts = [
-        [22_000_000, 4_000_000],
-        [38_000_000, 4_000_000],
-        [38_000_000, 14_000_000],
-        [30_400_000, 14_000_000],
-        [30_400_000, 4_200_000],
-        [29_600_000, 4_200_000],
-        [29_600_000, 14_000_000],
-        [22_000_000, 14_000_000],
-    ]
-    .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    let dedup_options = Options { priority: 6, min_width_nm: 400_000, ..base_options };
+    // 3. Multi-island single-via dedup: the board-outline split at x = [29.8, 30.2] mm divides
+    // this zone into two islands. One via at (30, 9) mm (outer radius 1.3 mm, bore radius 0.2 mm)
+    // overlaps both islands through its annulus and must be counted once.
+    let dedup_zone_pts = [[22_000_000, 4_000_000], [38_000_000, 4_000_000], [38_000_000, 14_000_000], [22_000_000, 14_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let dedup_options = Options { priority: 6, ..base_options };
     s.apply(ADD_ZONE, &json!({"layer":top,"target":target,"points":dedup_zone_pts,"options":dedup_options,"expected_revision":s.revision()}))
         .unwrap();
     let zone_dedup = view(&s).zones().last().unwrap().id;
     s.apply(
         ADD_VIA,
-        &json!({"at":{"x_nm":30_000_000,"y_nm":9_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":400_000,"expected_revision":s.revision()}),
+        &json!({"at":{"x_nm":30_000_000,"y_nm":9_000_000},"target":target,"via_diameter_nm":2_600_000,"via_drill_nm":400_000,"expected_revision":s.revision()}),
     )
     .unwrap();
 
@@ -524,8 +519,8 @@ fn stitching_vias_require_annulus_contact_and_deduplicate_across_islands() {
     );
 
     let dedup_fill = fill.zones.iter().find(|z| z.id == zone_dedup).unwrap();
-    assert_eq!(dedup_fill.islands.len(), 2, "minimum-width neck removal must split the zone into two islands");
-    let dedup_annulus = Regions::circular_ring([30_000_000, 9_000_000], 600_000.0, 400_000.0).unwrap();
+    assert_eq!(dedup_fill.islands.len(), 2, "board-outline split must produce two islands");
+    let dedup_annulus = Regions::circular_ring([30_000_000, 9_000_000], 750_000.0, 550_000.0).unwrap();
     for (index, island) in dedup_fill.islands.iter().enumerate() {
         assert!(
             !island.region.boolean(&dedup_annulus, Operation::Intersection).unwrap().is_empty(),

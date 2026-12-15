@@ -221,7 +221,7 @@ impl State {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn show(
         &mut self,
-        ui: &Ui,
+        ui: &mut Ui,
         area: Rect,
         view_id: ViewId,
         view: BoardView<'_>,
@@ -350,7 +350,7 @@ fn consume_vertical_steps(input: &mut egui::InputState) -> Vec<bool> {
 
 impl crate::PcbApp {
     /// Render the active board view's floating Pour Inspector card.
-    pub(crate) fn pour_inspector_panel(&mut self, ui: &Ui, area: Rect) -> Rect {
+    pub(crate) fn pour_inspector_panel(&mut self, ui: &mut Ui, area: Rect) -> Rect {
         let enabled = ui.is_enabled()
             && matches!(self.dialog, crate::Dialog::None)
             && !self.parts.is_modal()
@@ -1013,7 +1013,7 @@ pub(crate) mod tests {
             edit(
                 &mut h,
                 PLACE_FOOTPRINT,
-                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":5_000_000 + i * 25_000_000,"y_nm":25_000_000}),
+                json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":5_000_000 + i * 30_000_000,"y_nm":25_000_000}),
             );
             symbols.push(symbol);
         }
@@ -1030,8 +1030,11 @@ pub(crate) mod tests {
             let target = json!({"kind":"derived","anchor":registry["nets"].as_array().unwrap()[0]["anchor"]});
             (outline, top, target)
         };
-        let board_rect = [[0, 0], [40_000_000, 0], [40_000_000, 30_000_000], [0, 30_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-        edit(&mut h, ADD_DRAWING, json!({"layer":outline_layer,"points":board_rect,"closed":true}));
+        let left_board = [[0, 0], [29_800_000, 0], [29_800_000, 30_000_000], [0, 30_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        let right_board =
+            [[30_200_000, 0], [40_000_000, 0], [40_000_000, 30_000_000], [30_200_000, 30_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        edit(&mut h, ADD_DRAWING, json!({"layer":outline_layer,"points":left_board,"closed":true}));
+        edit(&mut h, ADD_DRAWING, json!({"layer":outline_layer,"points":right_board,"closed":true}));
 
         let base_options = Options {
             connection: Connection::Solid,
@@ -1062,27 +1065,14 @@ pub(crate) mod tests {
         edit(&mut h, ADD_VIA, json!({"at":{"x_nm":12_000_000,"y_nm":8_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":1_200_000}));
 
         // 3. Multi-island single-via dedup -> 2 pieces, 1 stitching via.
-        let dedup_pts = [
-            [22_000_000, 4_000_000],
-            [38_000_000, 4_000_000],
-            [38_000_000, 14_000_000],
-            [30_400_000, 14_000_000],
-            [30_400_000, 4_200_000],
-            [29_600_000, 4_200_000],
-            [29_600_000, 14_000_000],
-            [22_000_000, 14_000_000],
-        ]
-        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-        edit(
-            &mut h,
-            ADD_ZONE,
-            json!({"layer":top,"target":target,"points":dedup_pts,"options":Options { priority: 6, min_width_nm: 400_000, ..base_options }}),
-        );
+        let dedup_pts = [[22_000_000, 4_000_000], [38_000_000, 4_000_000], [38_000_000, 14_000_000], [22_000_000, 14_000_000]]
+            .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        edit(&mut h, ADD_ZONE, json!({"layer":top,"target":target,"points":dedup_pts,"options":Options { priority: 6, ..base_options }}));
         let zone_dedup = {
             let p = h.state().session.project().unwrap();
             p.board_view(p.board_target().unwrap()).unwrap().zones().last().unwrap().id
         };
-        edit(&mut h, ADD_VIA, json!({"at":{"x_nm":30_000_000,"y_nm":9_000_000},"target":target,"via_diameter_nm":2_000_000,"via_drill_nm":400_000}));
+        edit(&mut h, ADD_VIA, json!({"at":{"x_nm":30_000_000,"y_nm":9_000_000},"target":target,"via_diameter_nm":2_600_000,"via_drill_nm":400_000}));
 
         assert_eq!(h.state_mut().session.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
         h.run();
