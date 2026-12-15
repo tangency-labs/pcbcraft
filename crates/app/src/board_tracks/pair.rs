@@ -448,6 +448,7 @@ impl PairTool {
             return;
         }
         self.radius_nm = radius_step::stepped(self.radius_nm, steps, self.width_nm, unit);
+        self.refit_stub();
         self.text[2] = units::edit_label(self.radius_nm, unit);
         let label = if self.radius_nm == 0 { "Sharp corners".into() } else { format!("Radius {}", units::label(self.radius_nm, unit)) };
         self.note = Some((label, response.ctx.input(|input| input.time) + NOTE_S));
@@ -555,6 +556,7 @@ impl PairTool {
             Size::Radius if !(0..=MAX_RADIUS_NM).contains(&value) => Err(format!("Corner radius must be between 0 and {MAX_RADIUS_NM} nm.")),
             Size::Radius => {
                 self.radius_nm = value;
+                self.refit_stub();
                 Ok(())
             }
             Size::Width => {
@@ -572,13 +574,13 @@ impl PairTool {
         }
     }
 
-    /// Rebuild the coupled stub fixed with the join at the current pitch, while nothing follows
-    /// it. Once later vertices are fixed the stub stays, and the command names a bend the new
-    /// pitch no longer fits.
+    /// Rebuild the coupled stub fixed with the join at the current pitch and radius, while nothing
+    /// follows it. Once later vertices are fixed the stub stays, and the command names a bend the
+    /// new sizes no longer fit.
     fn refit_stub(&mut self) {
-        let pitch_nm = self.width_nm + self.gap_nm;
+        let length_nm = stub_nm(self.sizes());
         if let Some(draft) = self.draft.as_mut() {
-            refit_stub(&mut draft.points, pitch_nm);
+            refit_stub(&mut draft.points, length_nm);
         }
     }
 
@@ -864,26 +866,32 @@ const MAX_CENTERLINE_POINTS: usize = 256;
 /// The gap a pair starts with on a board whose rules allow zero copper clearance.
 const FALLBACK_GAP_NM: i64 = 100_000;
 
-/// Where the pair joins, at `join`, while that is still chosen: a coupled stub one pitch long that
-/// runs on away from `middle`, the start pads' midpoint, in the nearest of the eight directions.
-/// `None` when the join is the midpoint itself.
-fn join_stub(middle: Point, join: Point, pitch_nm: i64) -> Option<Vec<Point>> {
+/// How long the coupled stub after the join is: one pitch, and with rounded corners room for a
+/// corner at each end, so the inner track can turn at the join and again right after the stub.
+fn stub_nm((width_nm, gap_nm, radius_nm): Sizes) -> i64 {
+    width_nm + gap_nm + 2 * radius_nm
+}
+
+/// Where the pair joins, at `join`, while that is still chosen: a coupled stub `length_nm` long
+/// (see [`stub_nm`]) that runs on away from `middle`, the start pads' midpoint, in the nearest of
+/// the eight directions. `None` when the join is the midpoint itself.
+fn join_stub(middle: Point, join: Point, length_nm: i64) -> Option<Vec<Point>> {
     let (dx, dy) = ((join.x_nm - middle.x_nm) as f64, (join.y_nm - middle.y_nm) as f64);
     if dx == 0. && dy == 0. {
         return None;
     }
     let octant = (dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round();
     let (sx, sy) = ((octant * std::f64::consts::FRAC_PI_4).cos().round() as i64, (octant * std::f64::consts::FRAC_PI_4).sin().round() as i64);
-    // A diagonal step of `pitch_nm / √2` on each axis keeps the stub at 45°.
-    let step = if sx != 0 && sy != 0 { (pitch_nm as f64 / std::f64::consts::SQRT_2).ceil() as i64 } else { pitch_nm };
+    // A diagonal step of `length_nm / √2` on each axis keeps the stub at 45°.
+    let step = if sx != 0 && sy != 0 { (length_nm as f64 / std::f64::consts::SQRT_2).ceil() as i64 } else { length_nm };
     Some(vec![join, Point { x_nm: join.x_nm + sx * step, y_nm: join.y_nm + sy * step }])
 }
 
-/// Rebuild the stub of `points`, the draft's start midpoint, join and stub end, at `pitch_nm`;
+/// Rebuild the stub of `points`, the draft's start midpoint, join and stub end, `length_nm` long;
 /// unchanged once later vertices follow the stub.
-fn refit_stub(points: &mut Vec<Point>, pitch_nm: i64) {
+fn refit_stub(points: &mut Vec<Point>, length_nm: i64) {
     if let [middle, join, _] = points[..]
-        && let Some(stub) = join_stub(middle, join, pitch_nm)
+        && let Some(stub) = join_stub(middle, join, length_nm)
     {
         points.truncate(1);
         points.extend(stub);
@@ -895,7 +903,7 @@ fn refit_stub(points: &mut Vec<Point>, pitch_nm: i64) {
 /// start pads' midpoint to end pads. After it, [`Draft::course_after_join`].
 fn centerline(draft: &Draft, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
     match (draft.points.as_slice(), target) {
-        ([middle], Target::Free(join)) => (join_stub(*middle, *join, style.sizes.0 + style.sizes.1).unwrap_or_default(), Vec::new()),
+        ([middle], Target::Free(join)) => (join_stub(*middle, *join, stub_nm(style.sizes)).unwrap_or_default(), Vec::new()),
         ([_, from_join @ ..], Target::Free(at)) if on_stub(&draft.points, *at) => (from_join.to_vec(), shifted(&draft.steps, -1)),
         _ => draft.course_after_join(target.point(), style, matches!(target, Target::Free(_))),
     }
@@ -1543,7 +1551,8 @@ mod tests {
         assert_eq!(tool.size(Size::Gap), 150_000);
     }
 
-    /// A new width or gap rebuilds the stub fixed with the join, at the new pitch.
+    /// A new width, gap or radius rebuilds the stub fixed with the join; a radius lengthens it by
+    /// room for a corner at each end.
     #[test]
     fn a_size_change_refits_the_join_stub() {
         let p = |x_nm, y_nm| Point { x_nm, y_nm };
@@ -1553,6 +1562,11 @@ mod tests {
         points.push(p(1_000_000, -2_050_000));
         refit_stub(&mut points, 450_000);
         assert_eq!(points[2], p(0, -2_050_000), "a stub with vertices after it stays");
+        let mut tool = PairTool::default();
+        tool.defaults(250_000, 200_000);
+        assert_eq!(stub_nm(tool.sizes()), 450_000);
+        tool.select(Size::Radius, 300_000).unwrap();
+        assert_eq!(stub_nm(tool.sizes()), 1_050_000);
     }
 
     /// A second `/` goes back even when the first choice was refused and the preview still shows
