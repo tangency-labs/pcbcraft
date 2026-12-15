@@ -757,9 +757,16 @@ fn bend_fits(line: &[Point], at: usize, radius_nm: f64) -> bool {
     bend_length(line, at, radius_nm) == 0. || before + bend_length(line, at, radius_nm) <= length
 }
 
-/// Whether a previewed track turns towards its partner right at its start pad: its first leg is diagonal.
+/// Whether a previewed track turns towards its partner next to its start pad rather than next to
+/// the pair: its first diagonal leg starts nearer the pad than the far end of the track. A straight
+/// way out of the pad copper may come before it. Used before the join is fixed, while the track
+/// ends one stub past the join.
 fn converges_at_pads(track: &[Point]) -> bool {
-    track.len() > 2 && track[1].x_nm != track[0].x_nm && track[1].y_nm != track[0].y_nm
+    let Some(&start) = track.first() else { return false };
+    let along = |point: Point| (point.x_nm - start.x_nm).abs().max((point.y_nm - start.y_nm).abs());
+    let diagonal = track.windows(2).position(|leg| leg[0].x_nm != leg[1].x_nm && leg[0].y_nm != leg[1].y_nm);
+    let end = track.last().map_or(0, |last| along(*last));
+    diagonal.is_some_and(|index| 2 * along(track[index]) < end)
 }
 
 /// The gap a pair starts with where no choice was made: the copper clearance, or
