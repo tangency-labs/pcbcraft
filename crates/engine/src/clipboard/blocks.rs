@@ -723,7 +723,8 @@ impl Session {
 
     /// Plan a validated disposable insertion on the addressed sheet. Neither preview nor a failed
     /// insertion consumes object IDs, history, or the saved `.pcblock` document.
-    /// Only the execute dry-run needs the rendered preview; apply skips the snapshot scan.
+    /// Refuse changes to existing electrical names on any sheet, including earlier block copies.
+    /// Only the execute dry-run needs the rendered preview; apply skips preview collection.
     pub(crate) fn block_candidate(&self, params: &Value, render_preview: bool) -> Result<(crate::board::relations::Prepared, Value), CommandError> {
         self.check_revision(params)?;
         let destination = self.open_project()?;
@@ -735,6 +736,11 @@ impl Session {
         let mut next = place_block(fragment, &destination, at, self.next_object_id()?)?;
         let originals: HashMap<Uuid, &SchematicSheet> = destination.sheets.iter().map(|sheet| (sheet.sheet_id, sheet)).collect();
         isolate_local_names(&mut next, &originals);
+        // Both wrapper projections already include the new parts. Compare with the
+        // untouched project too: even a flat insertion can activate `${R3:REFERENCE}`.
+        if destination.electrical_names_change(&next) {
+            return Err(invalid("inserting this block would change an existing electrical name; use a literal net name"));
+        }
         let mut next = validate_candidate(next)?;
         next.sheet_index = 0;
         let prepared = self.prepare_change(next)?;

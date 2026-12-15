@@ -304,15 +304,91 @@ fn fresh_references_complete_anchors_without_changing_existing_nets() {
     }
     // Even a genuinely mixed bus may not silently reconnect those existing terminals.
     let mixed = late_bus([("R[1..2]", "bus"), ("${R1:REFERENCE}", "global"), ("R2", "local")], 1, false);
+    assert_existing_name_refusal(&mut target, &mixed);
+}
+
+/// Both paths must refuse before publishing or consuming an edit, including after undo.
+fn assert_existing_name_refusal(target: &mut Session, text: &str) {
     let before = target.snapshot().unwrap();
     let revision = target.revision();
     let history = (target.undo.len(), target.redo.len());
     for dry_run in [true, false] {
-        let params = json!({"text":mixed,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
+        let params = json!({"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
         assert!(matches!(target.execute(INSERT, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("existing electrical name")));
         assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
         assert_eq!(target.revision(), revision);
         assert_eq!((target.undo.len(), target.redo.len()), history);
+    }
+}
+
+/// Attach each local to a separate terminal of a two-pin part, extending away from the body.
+fn wired_locals(definition: &str, names: &[&str]) -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    apply(&mut session, crate::PLACE_SYMBOL, json!({"definition":definition,"x_nm":0,"y_nm":0}));
+    let project = session.snapshot().unwrap();
+    let symbol = &project.symbols()[0];
+    for (i, name) in names.iter().enumerate() {
+        let pin = symbol.pins()[i];
+        let x = pin.x_nm + pin.x_nm.signum() * 8 * GRID_NM;
+        let y = pin.y_nm + pin.y_nm.signum() * 8 * GRID_NM;
+        apply(&mut session, net_labels::ADD, json!({"name":name,"style":"local","x_nm":x,"y_nm":y}));
+        let label = session.project().unwrap().net_labels()[i].id;
+        connect(&mut session, project.sheet_target(), WireEndpoint::Terminal(symbol.terminals()[i]), WireEndpoint::NetLabel(label));
+    }
+    session
+}
+
+/// The third copy would activate R3 in the first two copies, joining one terminal
+/// to the host and another to a different copy despite all five wires being separate.
+#[test]
+fn repeated_flat_block_cannot_reconnect_earlier_copies() {
+    let mut source = wired_locals("resistor", &["R3", "${R3:REFERENCE}"]);
+    let view = source.snapshot().unwrap();
+    let items = json!({
+        "symbols":[view.symbols()[0].id()],
+        "net_labels":view.net_labels().iter().map(|label| label.object_id()).collect::<Vec<_>>(),
+        "wires":view.wires().iter().map(|wire| wire.id()).collect::<Vec<_>>()
+    });
+    let capture = json!({"name":"Flat pair","items":items,"expected_revision":source.revision()});
+    let block = source.execute(CAPTURE, &capture).unwrap();
+    let text = block["block"].as_str().unwrap();
+    let mut target = wired_locals("capacitor", &["R3~1"]);
+    for (x, reference) in [(40, "R1"), (80, "R2")] {
+        let mut params = json!({"text":text,"x_nm":x*GRID_NM,"y_nm":0,"expected_revision":target.revision(),"dry_run":true});
+        let preview = target.execute(INSERT, &params).unwrap();
+        assert_eq!(preview["block_preview"]["references"], json!([reference]));
+        params["dry_run"] = json!(false);
+        target.execute(INSERT, &params).unwrap();
+        let after = target.snapshot().unwrap();
+        assert_eq!(after.reference(after.symbols().last().unwrap()), reference);
+    }
+    let view = target.snapshot().unwrap();
+    let graph = view.electrical_connectivity();
+    let mut nets = BTreeSet::new();
+    for (i, pin) in [(0, 0), (1, 0), (1, 1), (2, 0), (2, 1)] {
+        assert!(nets.insert(graph.net_index_for(view.symbols()[i].terminals()[pin]).unwrap()));
+    }
+    assert_existing_name_refusal(&mut target, text);
+}
+
+/// A resistor in the implicit child can complete a project-wide reference even
+/// when the parent is too full to perform the flat trial. Without it the bus fits.
+#[test]
+fn mixed_bus_cannot_reconnect_parent_via_fresh_reference() {
+    let labels = [("G[0..1]", "bus"), ("G0", "global"), ("G1", "local")];
+    let safe = late_bus(labels, 0, false);
+    let unsafe_block = late_bus(labels, 1, false);
+    let mut target = wired_locals("capacitor", &["R1", "${R1:REFERENCE}"]);
+    for load in [2, net_labels::MAX_LABELS - 1, net_labels::MAX_LABELS] {
+        for i in target.project().unwrap().net_labels().len()..load {
+            apply(&mut target, net_labels::ADD, json!({"name":format!("NET{i}"),"style":"local","x_nm":i as i64*GRID_NM,"y_nm":-32*GRID_NM}));
+        }
+        let after = insert_late_bus(&mut target, &safe, 1);
+        let graph = after.electrical_connectivity();
+        let pins = after.symbols()[0].terminals();
+        assert_ne!(graph.net_index_for(pins[0]).unwrap(), graph.net_index_for(pins[1]).unwrap());
+        assert_existing_name_refusal(&mut target, &unsafe_block);
     }
 }
 

@@ -103,6 +103,11 @@ allocating IDs or modifying project state:
   If that extra page would change an existing electrical name, a required
   anchor would change meaning or a safe binding is impossible, preview and
   insertion both refuse the block. Use a literal name in that case.
+- Preview and insertion also refuse a block if it changes the resolved name
+  of an existing local or global label, hierarchical port or power terminal
+  on any sheet, including earlier copies. For example, adding `R3` can turn
+  a previously literal `${R3:REFERENCE}~1` into `R3~1` and join two nets.
+  Use a literal name for the affected marker before inserting the block.
 - Global net labels, power-terminal names and exposed hierarchical port names
   keep their authored names.
 - Pass `dry_run: true` to run the same validation and preparation path without
