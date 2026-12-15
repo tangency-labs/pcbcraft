@@ -186,7 +186,7 @@ fn compact(seed: &End, levels: &[Vec<End>]) -> Option<Vec<End>> {
     let distance = |end: &End| super::course::distance2(seed.at, end.at);
     let count = levels.iter().try_fold(1_usize, |count, ends| count.checked_mul(ends.len()).filter(|count| *count <= COMBINATIONS));
     let Some(count) = count else {
-        return std::iter::once(Some(*seed)).chain(levels.iter().map(|ends| ends.iter().min_by_key(|end| distance(*end)).copied())).collect();
+        return std::iter::once(Some(*seed)).chain(levels.iter().map(|ends| ends.iter().min_by_key(|end| distance(end)).copied())).collect();
     };
     let cost = |group: &Vec<End>| {
         let across = group.iter().map(|end| along_and_beside(seed.at, end.at, seed.onward).1);
