@@ -304,7 +304,6 @@ impl BundleTool {
     }
 
     /// Whether pads are picked or a route is in progress.
-    #[cfg(test)]
     pub(crate) fn routing(&self) -> bool {
         self.draft.is_some()
     }
