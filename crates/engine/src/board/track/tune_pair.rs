@@ -306,10 +306,11 @@ fn closest_approach(a: &[Point], b: &[Point]) -> f64 {
 }
 
 /// Refuse a new track path whose bumps come within clearance of another net's copper, within
-/// `spacing_nm` of same-net copper the track did not already touch, or within the edge clearance
-/// of the board outline, naming the track's role and the object. Segments on the track's own
-/// line were copper already and are not checked. Both of the pair's original tracks are being
-/// replaced, so neither is an obstacle, and the two new tracks keep the pair's gap by
+/// `spacing_nm` of same-net copper the track did not already touch, reach into a pad or via the
+/// track already joins, or come within the edge clearance of the board outline, naming the track's
+/// role and the object. Segments on the track's own line were copper already and are not
+/// checked. Both of the pair's original tracks are being replaced, so neither is an obstacle nor
+/// contributes its net to the probe, and the two new tracks keep the pair's gap by
 /// construction, so they are not checked against each other.
 fn check_lane(
     view: BoardView<'_>,
@@ -327,16 +328,27 @@ fn check_lane(
     let edge_clearance = query.authority().rules().values.edge_clearance_nm;
     for pair in points.windows(2).filter(|pair| !single::on_line(track.start, track.end, pair)) {
         let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
-        for decision in query.probe(&contour, &[track.layer], Some(lane.index))?.decisions {
-            if pair_indexes.contains(&decision.second) {
-                continue;
-            }
+        // Both original tracks leave the candidate set before contacted memberships are
+        // combined, so a bump crossing the other side's old track does not merge its net into
+        // the probe and report a short against copper that stays.
+        let probe = query.probe_membership_excluding(&contour, &[track.layer], &lane.nets, |index| pair_indexes.contains(&index))?;
+        for decision in probe.decisions {
             if decision.conflicting_nets || decision.clearance_violation {
                 return Err(CommandError::InvalidParams(format!(
                     "the {} track's meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side or tune another run",
                     lane.role,
                     single::approach(decision.gap_nm, &single::describe(view, &query.objects()[decision.second])),
                     decision.clearance_nm
+                )));
+            }
+            // As for one track: a pad or via the track already joins would join a bump that
+            // reaches into it, and the route would bypass part of the meander.
+            let object = &query.objects()[decision.second];
+            if decision.touches && touching.contains(&decision.second) && single::joins_through(object) {
+                return Err(CommandError::InvalidParams(format!(
+                    "the {} track's meander would reach into {}, which the track already joins, so the route would bypass part of the meander; lower amplitude_max_nm, change side or tune another run",
+                    lane.role,
+                    single::describe(view, object)
                 )));
             }
         }

@@ -415,6 +415,35 @@ fn bumps_on_both_sides_packed_keep_the_gap() {
     check_tuned(&f.s, &reply, original, 5);
 }
 
+/// A positive-net spur meeting the positive track where its first bump leaves the line stays,
+/// although that bump crosses the old negative track: both old tracks leave the probe before
+/// it combines the nets it touches, so the spur is not taken for a short to the negative net.
+#[test]
+fn a_spur_at_a_bump_base_stays_while_the_bump_crosses_the_old_negative_track() {
+    let (mut f, tracks) = routed();
+    let request =
+        tuning(f.pair, tracks, json!({"add_length_nm":5 * MM,"amplitude_max_nm":4 * MM,"spacing_nm":600_000,"chamfer_nm":600_000,"layout":"packed"}));
+    let reply = tune(&mut f.s, request.clone()).unwrap();
+    let line = 5_800_000;
+    let base = segments(&f.s, &reply["tune_pair_length"]["replace_track_path"]["runs"][0]["added"])
+        .into_iter()
+        .filter_map(|(a, b)| match (a.y_nm == line, b.y_nm == line) {
+            (true, false) => Some(a),
+            (false, true) => Some(b),
+            _ => None,
+        })
+        .min_by_key(|point| point.x_nm)
+        .unwrap();
+    f.s.apply("edit.undo", &json!({})).unwrap();
+
+    let tip = p(base.x_nm, line - MM / 2);
+    draw(&mut f, &[base, tip]);
+    let spur = segment(&f.s, base, tip);
+    let reply = tune(&mut f.s, request).unwrap();
+    assert!(reply["tune_pair_length"]["bumps"].as_u64().unwrap() >= 1, "{reply:#}");
+    assert!(view(&f.s).tracks().iter().any(|track| track.id == spur), "the spur stays");
+}
+
 /// The fixture's start pads, positive then negative.
 fn start_pads(f: &Fixture) -> [Point; 2] {
     [pad_centre(&f.s, &f.start[0]), pad_centre(&f.s, &f.start[1])]
