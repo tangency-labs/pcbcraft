@@ -267,6 +267,13 @@ fn moving_target(
     })
 }
 
+/// Whether a bump touching this copper, when the segment already joins it, would let the route
+/// cut through it: a pad or via joins a track anywhere in its land. A track only joins where it
+/// meets, so a same-net spur at a bump's base stays allowed.
+pub(super) fn joins_through(object: &clearance::Object) -> bool {
+    matches!(object.kind, clearance::ObjectKind::Pad | clearance::ObjectKind::Via)
+}
+
 /// Plan one tune against the snapshot a copper job captured, on the job's worker: resolve the
 /// length to add, plan the meander and check its bumps against other copper and the board
 /// edge. Returns the replacement that applies it and the report; see
@@ -361,12 +368,12 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
                     decision.clearance_nm
                 )));
             }
-            // Copper the segment already joins (an end pad, a via, a track) would join a bump
-            // that touches it too, and the route would then cut across to that bump, so the
+            // A pad or via the segment already joins would join a bump that reaches into it
+            // too, and the route would then cut through its copper to that bump, so the
             // measured length would not grow by the planned amount.
-            if decision.touches && touching.contains(&decision.second) {
+            if decision.touches && touching.contains(&decision.second) && joins_through(object) {
                 return Err(CommandError::InvalidParams(format!(
-                    "the meander would touch {}, which the segment already joins, so the route would bypass part of the meander; set from_nm and to_nm to keep the bumps clear of it",
+                    "the meander would reach into {}, which the segment already joins, so the route would bypass part of the meander; set from_nm and to_nm to keep the bumps clear of it",
                     describe(view, object)
                 )));
             }
@@ -449,8 +456,8 @@ impl Session {
     /// planned. A target at or below the current length is refused. `spacing_nm` defaults to [`default_spacing`]; `layout`
     /// defaults to spread. A bump that would come within the pair clearance of
     /// another net's copper, within `spacing_nm` of same-net copper the segment did not already
-    /// touch, touch copper the segment already joins (an end pad, a via or a track, which would
-    /// shortcut the meander), or come within the edge clearance of the board outline is refused
+    /// touch, reach into a pad or via the segment already joins (which would shortcut the
+    /// meander), or come within the edge clearance of the board outline is refused
     /// and the object named.
     /// Every refusal leaves board, revision and history unchanged; `dry_run` plans and checks
     /// the same way and publishes nothing. The reply carries `revision` and

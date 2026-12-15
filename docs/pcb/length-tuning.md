@@ -145,9 +145,9 @@ Each refusal names the limit or object and leaves the board, revision and histor
   non-plated opening is named without a net, as `opening <name>`. It
   gives the real edge-to-edge gap and the required clearance or spacing in nanometres, or says
   the bump would overlap it;
-- a bump would touch copper the segment already joins, such as its end pad, a via or a track
-  meeting it. The route would join the bump there and bypass part of the meander, so the
-  length would not grow as planned. The refusal names the object;
+- a bump would reach into a pad or via the segment already joins, such as its end pad. The
+  route would join the bump there and bypass part of the meander, so the length would not
+  grow as planned. The refusal names the pad or via;
 - a bump would leave the board or come within the edge clearance of the board outline. This
   refusal gives only the required edge clearance in nanometres;
 - any check of [`pcb.replace_track_path`](../automation/headless-mcp.md) fails.
