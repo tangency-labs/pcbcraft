@@ -123,7 +123,7 @@ fn poured_triangles(h: &Harness<'_, PcbApp>) -> usize {
     let canvas = h.get_by_label("PCB canvas").rect();
     let project = h.state().session.project().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();
-    let layer = view.layers().into_iter().find(|layer| layer.id == view.zones()[0].layer).unwrap();
+    let layer = view.layers().into_iter().find(|layer| layer.id == view.zones()[0].layers[0]).unwrap();
     let ink = h.state().board_appearance.color(view, &layer).gamma_multiply(0.32);
     h.output()
         .shapes
@@ -150,8 +150,7 @@ fn ribbon_pour_and_remove_change_physical_copper_without_deleting_zones() {
         let hidden = h.state().views.active.board.hidden_layers.clone();
         assert!(poured_triangles(&h) > 0);
         click(&mut h, "Layout");
-        click(&mut h, "Remove poured copper and keep zone outlines");
-        h.run();
+        click_ribbon(&mut h, "Remove poured copper and keep zone outlines", "Board", "Remove pours");
         assert_eq!(poured_triangles(&h), 0);
         let project = h.state().session.project().unwrap();
         let view = project.board_view(project.board_target().unwrap()).unwrap();
@@ -159,10 +158,9 @@ fn ribbon_pour_and_remove_change_physical_copper_without_deleting_zones() {
         assert!(!view.ratsnest().unwrap().lines.is_empty());
         assert!(!view.zone_fill_enabled());
         assert_eq!(h.state().views.active.board.hidden_layers, hidden);
-        assert!(h.get_by_label("Remove poured copper and keep zone outlines").accesskit_node().is_disabled());
-        assert!(!h.get_by_label("Fill zone outlines with copper").accesskit_node().is_disabled());
-        click(&mut h, "Fill zone outlines with copper");
-        h.run();
+        assert!(!ribbon_enabled(&mut h, "Remove poured copper and keep zone outlines", "Board", "Remove pours"));
+        assert!(ribbon_enabled(&mut h, "Fill zone outlines with copper", "Board", "Pour copper"));
+        click_ribbon(&mut h, "Fill zone outlines with copper", "Board", "Pour copper");
         assert!(poured_triangles(&h) > 0);
         let project = h.state().session.project().unwrap();
         let view = project.board_view(project.board_target().unwrap()).unwrap();

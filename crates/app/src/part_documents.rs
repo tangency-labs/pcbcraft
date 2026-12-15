@@ -15,7 +15,99 @@ use pcbcraft_engine::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+/// Derived package-map review, sorted pad inventory, and terminal options cached across frames
+/// until the document revision, selected package, or resolved symbol/footprint changes.
+#[derive(Debug)]
+struct PackageMapCache {
+    session_revision: u64,
+    package_id: String,
+    symbol: Arc<pcbcraft_engine::schematic::SymbolDefinition>,
+    footprint: Arc<pcbcraft_engine::board::definition::FootprintDefinition>,
+    review: pcbcraft_engine::library::parts::PackageMapReview,
+    footprint_pad_set: BTreeSet<String>,
+    pads: Vec<String>,
+    removed: BTreeSet<String>,
+    pad_terminal: BTreeMap<String, String>,
+    options: Vec<(String, String)>,
+    option_labels: BTreeMap<String, String>,
+}
+
+impl PackageMapCache {
+    /// Return whether this cached review and pad index still match the current revision and definitions.
+    fn matches(
+        &self,
+        session_revision: u64,
+        package_id: &str,
+        symbol: &Arc<pcbcraft_engine::schematic::SymbolDefinition>,
+        footprint: &Arc<pcbcraft_engine::board::definition::FootprintDefinition>,
+    ) -> bool {
+        self.session_revision == session_revision
+            && self.package_id == package_id
+            && Arc::ptr_eq(&self.symbol, symbol)
+            && Arc::ptr_eq(&self.footprint, footprint)
+    }
+
+    /// Compute the bounded package-map review, sorted pad inventory, and terminal options once per change.
+    fn build(
+        session_revision: u64,
+        package_id: &str,
+        symbol: &Arc<pcbcraft_engine::schematic::SymbolDefinition>,
+        footprint: &Arc<pcbcraft_engine::board::definition::FootprintDefinition>,
+        package: &pcbcraft_engine::library::parts::Package,
+    ) -> Self {
+        let review = package.review_definitions(symbol, footprint);
+        let footprint_pad_set: BTreeSet<String> = footprint.pads.iter().map(|pad| pad.number.clone()).collect();
+        let mut pads: Vec<String> = footprint.pads.iter().map(|pad| pad.number.clone()).collect();
+        let removed: BTreeSet<String> = package
+            .mapping
+            .values()
+            .flatten()
+            .chain(&package.unconnected_pads)
+            .filter(|pad| !footprint_pad_set.contains(pad.as_str()))
+            .cloned()
+            .collect();
+        pads.extend(removed.iter().cloned());
+        pcbcraft_engine::authoring::natural_sort(&mut pads);
+        let mut pad_terminal: BTreeMap<String, String> = BTreeMap::new();
+        for (id, mapped) in &package.mapping {
+            for pad in mapped {
+                pad_terminal.entry(pad.clone()).or_insert_with(|| id.clone());
+            }
+        }
+        for pad in &package.unconnected_pads {
+            pad_terminal.entry(pad.clone()).or_insert_with(|| "__nc".into());
+        }
+        let mut options = vec![(String::new(), "Unassigned".into()), ("__nc".into(), "Unconnected".into())];
+        options.extend(
+            symbol
+                .pins()
+                .iter()
+                .map(|pin| (pin.number.clone(), format!("{}{}", pin.number, pin.name.as_ref().map(|name| format!(" · {name}")).unwrap_or_default()))),
+        );
+        if let Some(rest) = options.get_mut(2..) {
+            rest.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(&a.0, &b.0));
+        }
+        let option_labels: BTreeMap<String, String> = options.iter().cloned().collect();
+        Self {
+            session_revision,
+            package_id: package_id.to_owned(),
+            symbol: Arc::clone(symbol),
+            footprint: Arc::clone(footprint),
+            review,
+            footprint_pad_set,
+            pads,
+            removed,
+            pad_terminal,
+            options,
+            option_labels,
+        }
+    }
+}
 
 /// Authored records and field input survive pane changes until publication or explicit discard.
 #[derive(Debug)]
@@ -28,6 +120,7 @@ pub(crate) struct Document {
     error: Option<String>,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
+    package_map_cache: Option<PackageMapCache>,
 }
 impl Document {
     /// Admit a bounded session document while keeping navigation and invalid field input disposable.
@@ -45,6 +138,7 @@ impl Document {
             error: None,
             symbol_camera: Default::default(),
             footprint_camera: Default::default(),
+            package_map_cache: None,
         })
     }
     /// Invalid typed input participates in close/deletion protection even before it is applied.
@@ -59,6 +153,7 @@ impl Document {
         }
         self.session.history(revision, redo)?;
         self.pending.clear();
+        self.package_map_cache = None;
         Ok(())
     }
 }
@@ -331,27 +426,28 @@ impl PcbApp {
         self.place_part_document(ctx, id)
     }
     /// A compact ordinary disclosure keeps the update offer present until reviewed or dismissed.
+    /// It sits on the panel surface (see [`panel_row`]) in the editors and Parts Library alike,
+    /// and its title names a single part in the singular.
     pub(crate) fn part_update_actions(&mut self, ui: &mut egui::Ui) {
         if self.part_updates.is_empty() {
             return;
         }
         let mut selected = None;
         let mut dismiss = false;
-        controls::collapsing(
-            ui,
-            "part_updates",
-            &format!("{} part definitions reference earlier drawings", self.part_updates.len()),
-            true,
-            None,
-            |ui| {
+        let title = match self.part_updates.len() {
+            1 => "1 part definition references an earlier drawing".to_owned(),
+            count => format!("{count} part definitions reference earlier drawings"),
+        };
+        panel_row(ui, |ui| {
+            controls::collapsing(ui, "part_updates", &title, true, None, |ui| {
                 for (index, update) in self.part_updates.iter().enumerate() {
                     if controls::button(ui, format!("Review {} · r{} → r{}", update.name, update.old.revision, update.new.revision)).clicked() {
                         selected = Some(index);
                     }
                 }
                 dismiss = controls::button(ui, "Dismiss updates").clicked();
-            },
-        );
+            });
+        });
         if dismiss {
             self.part_updates.clear();
         } else if let Some(index) = selected {
@@ -361,8 +457,19 @@ impl PcbApp {
             }
         }
     }
-    /// Geometry editors expose computed users and the same part document creation path.
+    /// Geometry editors expose computed users and the same part document creation path, then
+    /// the offer to update parts that still use an earlier revision ([`Self::part_update_actions`]).
+    /// A document opened from a placed part first names where Publish writes, even when it is a
+    /// reused draft without a published revision; users, part creation and the update offer need one.
     pub(crate) fn part_drawing_actions(&mut self, ui: &mut egui::Ui, document: u64) {
+        // The strip paints its own surface, so it needs no panel frame behind it.
+        if let Some((origin, source)) = self.library_editors.origin(document) {
+            use pcbcraft_chrome::workspace::ToolIcon;
+            let registered = source.and_then(|source| self.library_sources.registered.iter().find(|entry| entry.source == source));
+            let line = origin.editor_line(registered.map_or(origin.key.library.as_str(), |entry| entry.name.as_str()));
+            let icon = if origin.key.kind == Kind::Symbol { ToolIcon::Symbol } else { ToolIcon::Footprint };
+            pcbcraft_chrome::workspace::info_strip(ui, icon, &line);
+        }
         let Some((kind, address)) = self.library_editors.published_drawing(document) else { return };
         let used: Vec<_> = self
             .session
@@ -377,11 +484,7 @@ impl PcbApp {
             })
             .map(|part| part.name.clone())
             .collect();
-        // The pane paints nothing behind this row, so it brings the panel surface itself;
-        // otherwise the window's clear colour shows through as a black band.
-        let t = pcbcraft_chrome::Tokens::get();
-        egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_row(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Used by: {}", if used.is_empty() { "No loaded parts".into() } else { used.join(", ") }));
                 if kind == Kind::Symbol && controls::button(ui, "Create part from this symbol").clicked() {
@@ -391,4 +494,15 @@ impl PcbApp {
         });
         self.part_update_actions(ui);
     }
+}
+
+/// A full-width row on the panel surface. Library panes paint nothing behind the rows above
+/// their content, such as "Used by" and the part update notice, so each brings the surface
+/// itself; otherwise the window's clear colour shows through as a black band.
+fn panel_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let t = pcbcraft_chrome::Tokens::get();
+    egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
 }

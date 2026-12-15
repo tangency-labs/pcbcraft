@@ -106,6 +106,10 @@ pub struct LibSymbol {
     pub power_local: bool,
     /// The symbol's own fields: reference prefix, value, footprint and the rest.
     pub properties: Vec<Property>,
+    /// Keywords (`ki_keywords`) and footprint filters (`ki_fp_filters`) the symbol doesn't write
+    /// itself, each from the nearest symbol up its `extends` chain that does, shared with that
+    /// symbol rather than copied. Empty for a symbol that extends none.
+    pub inherited: Vec<Arc<Property>>,
     /// Whether the symbol hides its pins' names.
     pub pin_names_hidden: bool,
     /// Pin-name offset into the body; zero places names beside the leads.
@@ -133,9 +137,9 @@ pub struct LibSymbol {
 }
 
 impl LibSymbol {
-    /// The value of the field named `key`.
+    /// The value of the field named `key`: the symbol's own, else one it inherits.
     pub fn property(&self, key: &str) -> Option<&str> {
-        property(&self.properties, key)
+        property(&self.properties, key).or_else(|| self.inherited.iter().find(|p| p.key == key).map(|p| p.value.as_str()))
     }
 }
 
@@ -347,6 +351,8 @@ pub struct Label {
     /// The file's identity for this item, lowercase.
     pub uuid: Option<String>,
     pub kind: LabelKind,
+    /// Whether object-local fields could shadow project text variables.
+    pub has_fields: bool,
     pub name: String,
     /// The connection point.
     pub at: Point,
@@ -426,6 +432,21 @@ pub struct Graphic {
     pub stroke_nm: i64,
     /// How the shape is filled; only closed shapes are filled.
     pub fill: Fill,
+    /// The stroke's line style, from `(stroke (type ...))`.
+    pub stroke_type: StrokeType,
+}
+
+/// A drawing's line style. The format names `default`, `solid`, `dash`, `dot`, `dash_dot` and
+/// `dash_dot_dot`; a missing or unknown type reads as [`StrokeType::Default`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrokeType {
+    #[default]
+    Default,
+    Solid,
+    Dash,
+    Dot,
+    DashDot,
+    DashDotDot,
 }
 
 /// The geometry of a drawing.
@@ -521,9 +542,9 @@ struct State {
     items: usize,
 }
 
-/// A library symbol as written, before its `extends` is resolved.
-struct RawLibSymbol {
-    extends: Option<String>,
+/// A library symbol as written, before its `extends` is resolved, with what reading it left out.
+pub(crate) struct RawLibSymbol {
+    pub(crate) extends: Option<String>,
     power: bool,
     power_local: bool,
     properties: Vec<Property>,
@@ -536,6 +557,18 @@ struct RawLibSymbol {
     duplicate_pin_numbers_are_jumpers: bool,
     /// Whether the symbol itself says `(body_styles demorgan)`.
     de_morgan: bool,
+    /// Each of [`INHERITED_FIELDS`] the symbol writes, held once and shared with every symbol
+    /// that inherits it, which finds it without searching every field.
+    inherited: [Option<Arc<Property>>; INHERITED_FIELDS.len()],
+    /// What was left out that doesn't change connections, as [`Schematic::notes`] counts it;
+    /// shared with every symbol that extends this one.
+    pub(crate) notes: Arc<Notes>,
+    /// What was left out that can carry connections, as [`Schematic::lost`] counts it; shared
+    /// with every symbol that extends this one.
+    pub(crate) lost: Arc<Notes>,
+    /// How many items (units, drawings, texts, pins and fields) the symbol holds, for a reader's
+    /// item limit.
+    pub(crate) items: usize,
 }
 
 impl State {
@@ -662,164 +695,13 @@ impl State {
                 self.schematic.lost.add("library symbol named twice: the first kept");
                 continue;
             }
-            let raw = self.raw_lib_symbol(symbol)?;
+            let raw = raw_lib_symbol(symbol);
+            self.count(raw.items)?;
+            self.schematic.notes.merge(&raw.notes);
+            self.schematic.lost.merge(&raw.lost);
             self.raw_lib.insert(name.to_owned(), raw);
         }
         Ok(())
-    }
-
-    /// A library symbol as written: its fields and flags, and its units by `NAME_UNIT_STYLE`.
-    /// A setting or unit item this reader doesn't know, a list without a name, or a pin outside
-    /// a unit is counted in [`Schematic::lost`], since it could change which pins connect;
-    /// drawings outside a unit are noted.
-    fn raw_lib_symbol(&mut self, node: &Node) -> Result<RawLibSymbol, Error> {
-        for part in node.args() {
-            match part.head() {
-                // Read below, or settings that only show, list or export the part.
-                Some(
-                    "symbol"
-                    | "property"
-                    | "extends"
-                    | "power"
-                    | "pin_names"
-                    | "pin_numbers"
-                    | "in_bom"
-                    | "on_board"
-                    | "exclude_from_sim"
-                    | "in_pos_files"
-                    | "dnp"
-                    | "jumper_pin_groups"
-                    | "duplicate_pin_numbers_are_jumpers"
-                    | "embedded_fonts"
-                    | "embedded_files",
-                ) => {}
-                Some("polyline" | "rectangle" | "circle" | "arc" | "bezier" | "text" | "text_box") => {
-                    self.schematic.notes.add("symbol drawing outside a unit left out")
-                }
-                Some("pin") => self.schematic.lost.add("pin outside a unit left out"),
-                // A De Morgan alternate body is read; any other list of body styles could give a
-                // placed part other pins, so it is named by its value.
-                Some("body_styles") if is_de_morgan(part) => {}
-                Some("body_styles") => {
-                    let value: Vec<&str> = part.args().iter().map(|arg| arg.word().unwrap_or("(…)")).collect();
-                    let value = if value.is_empty() { "body_styles".to_owned() } else { format!("body_styles {}", value.join(" ")) };
-                    self.schematic.lost.add(&format!("library symbol setting `{}` left out", short(&value)));
-                }
-                Some(other) => self.schematic.lost.add(&format!("library symbol setting `{}` left out", short(other))),
-                // The name and bare words such as `power`.
-                None if part.word().is_some() => {}
-                None => self.schematic.lost.add("library symbol item without a name left out"),
-            }
-        }
-        let mut units = Vec::new();
-        for unit in node.all("symbol") {
-            let Some((number, style)) = unit.text(0).and_then(unit_and_style) else {
-                self.schematic.lost.add("symbol unit whose name gives no unit left out");
-                continue;
-            };
-            let mut out = SymbolUnit {
-                unit: number,
-                style,
-                name: unit.child("unit_name").and_then(|n| n.text(0)).map(str::to_owned),
-                graphics: Vec::new(),
-                texts: Vec::new(),
-                pins: Vec::new(),
-            };
-            for part in unit.args() {
-                if part.word().is_some() {
-                    // The unit's name.
-                    continue;
-                }
-                match part.head().unwrap_or_default() {
-                    kind @ ("polyline" | "rectangle" | "circle" | "arc" | "bezier") => match graphic(part, kind) {
-                        Some(g) => out.graphics.push(g),
-                        None => self.schematic.notes.add("symbol drawing out of range left out"),
-                    },
-                    "text" => match text(part, true) {
-                        Some(t) => out.texts.push(t),
-                        None => self.schematic.notes.add("symbol text that is blank or out of range left out"),
-                    },
-                    "pin" => match self.pin(part) {
-                        Some(p) => out.pins.push(p),
-                        None => self.schematic.lost.add("pin without a number or out of range left out"),
-                    },
-                    "text_box" => self.schematic.notes.add("text box left out"),
-                    "unit_name" => {}
-                    "" => self.schematic.lost.add("symbol unit item without a name left out"),
-                    // An item this reader doesn't know could carry a connection.
-                    other => self.schematic.lost.add(&format!("symbol unit item `{}` left out", short(other))),
-                }
-            }
-            self.count(out.graphics.len().saturating_add(out.texts.len()).saturating_add(out.pins.len()).saturating_add(1))?;
-            units.push(out);
-        }
-        let properties = properties(node);
-        self.count(properties.len())?;
-        let power = node.child("power");
-        // Every list counts, should a symbol carry more than one.
-        let jumper_pin_groups: Vec<Vec<String>> = node
-            .all("jumper_pin_groups")
-            .flat_map(|groups| groups.args())
-            .map(|group| group.head().into_iter().chain(group.args().iter().filter_map(Node::word)).map(str::to_owned).collect::<Vec<_>>())
-            .filter(|group| !group.is_empty())
-            .collect();
-        Ok(RawLibSymbol {
-            extends: node.child("extends").and_then(|e| e.text(0)).map(str::to_owned),
-            power: power.is_some() || node.flag("power"),
-            power_local: power.is_some_and(|p| p.flag("local")),
-            properties,
-            pin_names_hidden: node.child("pin_names").is_some_and(hidden),
-            pin_name_offset_nm: node
-                .child("pin_names")
-                .and_then(|names| names.child("offset"))
-                .and_then(|offset| offset.number(0))
-                .and_then(nm)
-                .unwrap_or(508_000),
-            pin_numbers_hidden: node.child("pin_numbers").is_some_and(hidden),
-            units: Arc::new(units),
-            jumper_pin_groups: Arc::new(jumper_pin_groups),
-            duplicate_pin_numbers_are_jumpers: node.all("duplicate_pin_numbers_are_jumpers").any(|n| n.text(0) == Some("yes")),
-            de_morgan: node.all("body_styles").any(is_de_morgan),
-        })
-    }
-
-    /// A pin of a symbol unit; `None` without a number or a position in range.
-    fn pin(&mut self, node: &Node) -> Option<Pin> {
-        let electrical = match node.text(0)? {
-            "input" => Electrical::Input,
-            "output" => Electrical::Output,
-            "bidirectional" => Electrical::Bidirectional,
-            "tri_state" => Electrical::TriState,
-            "passive" => Electrical::Passive,
-            "free" => Electrical::Free,
-            "unspecified" => Electrical::Unspecified,
-            "power_in" => Electrical::PowerIn,
-            "power_out" => Electrical::PowerOut,
-            "open_collector" => Electrical::OpenCollector,
-            "open_emitter" => Electrical::OpenEmitter,
-            "no_connect" => Electrical::NoConnect,
-            _ => {
-                self.schematic.notes.add("pin of an unknown electrical type read as unspecified");
-                Electrical::Unspecified
-            }
-        };
-        let at = node.child("at")?;
-        let number = node.child("number").and_then(|n| n.text(0))?;
-        if number.trim().is_empty() {
-            return None;
-        }
-        Some(Pin {
-            electrical,
-            style: node.text(1).unwrap_or("line").to_owned(),
-            at: xy(at, 0)?,
-            rotation_mdeg: millidegrees(at.number(2).unwrap_or(0.0)),
-            length_nm: nm(node.child("length").and_then(|l| l.number(0)).unwrap_or(0.0)).filter(|l| *l >= 0)?,
-            name: node.child("name").and_then(|n| n.text(0)).map(|n| if n == "~" { String::new() } else { n.to_owned() }).unwrap_or_default(),
-            number: number.to_owned(),
-            name_height_nm: node.child("name").map_or(1_270_000, text_size),
-            number_height_nm: node.child("number").map_or(1_270_000, text_size),
-            hidden: hidden(node),
-        })
     }
 
     /// A net label, global label or hierarchical label; blank or out-of-range ones are noted.
@@ -838,6 +720,7 @@ impl State {
                 "hierarchical_label" => LabelKind::Hierarchical,
                 _ => LabelKind::Local,
             },
+            has_fields: node.child("property").is_some(),
             name: name.to_owned(),
             at: position,
             rotation_mdeg: millidegrees(at.and_then(|a| a.number(2)).unwrap_or(0.0)),
@@ -962,10 +845,12 @@ impl State {
 
     /// Resolve every library symbol's `extends` and every placed symbol's reference and unit.
     fn finish(mut self) -> Result<Schematic, Error> {
-        let names: Vec<String> = self.raw_lib.keys().cloned().collect();
-        for name in names {
-            if let Some(symbol) = self.resolved(&name) {
-                self.schematic.lib_symbols.insert(name, symbol);
+        for name in self.raw_lib.keys() {
+            match chain(name, &self.raw_lib) {
+                Ok(chain) => {
+                    self.schematic.lib_symbols.insert(name.clone(), resolve(name, &chain));
+                }
+                Err(_) => self.schematic.notes.add("library symbol whose `extends` chain is broken left out"),
             }
         }
         // A file's own place in the hierarchy is its identity; KiCad 6 keys a top-level symbol
@@ -1006,55 +891,252 @@ impl State {
         self.schematic.legacy_instances = self.legacy;
         Ok(self.schematic)
     }
+}
 
-    /// A library symbol with its drawing taken from the end of its `extends` chain and its own
-    /// fields kept. Jumper settings are gathered from every symbol on the chain: its jumper pin
-    /// groups are all of theirs, and it joins duplicate pin numbers when any of them says so.
-    /// Likewise it has a De Morgan alternate body when any of them declares one.
-    /// `None`, with a note, when the chain breaks or is longer than [`MAX_EXTENDS`]. Symbols
-    /// extending one parent share its drawing and its jumper pin groups, so however many there
-    /// are, each is held once: a derived symbol costs one pointer per symbol on its chain.
-    /// A power symbol's scope is its own when it says `power` itself, else that of the symbol
-    /// it draws with.
-    fn resolved(&mut self, name: &str) -> Option<LibSymbol> {
-        let own = self.raw_lib.get(name)?;
-        let mut drawn = own;
-        // Pins joined inside the part anywhere up the chain stay joined.
-        let mut jumper_pin_groups = Vec::new();
-        let mut duplicate_pin_numbers_are_jumpers = false;
-        let mut de_morgan = false;
-        for _ in 0..=MAX_EXTENDS {
-            if !drawn.jumper_pin_groups.is_empty() {
-                jumper_pin_groups.push(Arc::clone(&drawn.jumper_pin_groups));
+/// A library symbol as written: its fields and flags, and its units by `NAME_UNIT_STYLE`.
+/// A setting or unit item this reader doesn't know, a list without a name, or a pin outside
+/// a unit is counted in its `lost`, since it could change which pins connect; drawings outside
+/// a unit are counted in its `notes`. A caller adds both to its own counts and checks `items`
+/// against its item limit.
+pub(crate) fn raw_lib_symbol(node: &Node) -> RawLibSymbol {
+    let mut notes = Notes::default();
+    let mut lost = Notes::default();
+    let mut items: usize = 0;
+    for part in node.args() {
+        match part.head() {
+            // Read below, or settings that only show, list or export the part.
+            Some(
+                "symbol"
+                | "property"
+                | "extends"
+                | "power"
+                | "pin_names"
+                | "pin_numbers"
+                | "in_bom"
+                | "on_board"
+                | "exclude_from_sim"
+                | "in_pos_files"
+                | "dnp"
+                | "jumper_pin_groups"
+                | "duplicate_pin_numbers_are_jumpers"
+                | "embedded_fonts"
+                | "embedded_files",
+            ) => {}
+            Some("polyline" | "rectangle" | "circle" | "arc" | "bezier" | "text" | "text_box") => notes.add("symbol drawing outside a unit left out"),
+            Some("pin") => lost.add("pin outside a unit left out"),
+            // A De Morgan alternate body is read; any other list of body styles could give a
+            // placed part other pins, so it is named by its value.
+            Some("body_styles") if is_de_morgan(part) => {}
+            Some("body_styles") => {
+                let value: Vec<&str> = part.args().iter().map(|arg| arg.word().unwrap_or("(…)")).collect();
+                let value = if value.is_empty() { "body_styles".to_owned() } else { format!("body_styles {}", value.join(" ")) };
+                lost.add(&format!("library symbol setting `{}` left out", short(&value)));
             }
-            duplicate_pin_numbers_are_jumpers |= drawn.duplicate_pin_numbers_are_jumpers;
-            de_morgan |= drawn.de_morgan;
-            let Some(parent) = &drawn.extends else {
-                let power = own.power || drawn.power;
-                return Some(LibSymbol {
-                    name: name.to_owned(),
-                    power,
-                    // The symbol's own word counts; one that doesn't say takes its drawing's.
-                    power_local: power && if own.power { own.power_local } else { drawn.power_local },
-                    properties: own.properties.clone(),
-                    pin_names_hidden: drawn.pin_names_hidden,
-                    pin_name_offset_nm: drawn.pin_name_offset_nm,
-                    pin_numbers_hidden: drawn.pin_numbers_hidden,
-                    units: Arc::clone(&drawn.units),
-                    jumper_pin_groups,
-                    duplicate_pin_numbers_are_jumpers,
-                    de_morgan,
-                });
-            };
-            // A parent is named by its full name, or by its entry name within the same library.
-            let full = name.rsplit_once(':').map(|(library, _)| format!("{library}:{parent}"));
-            match self.raw_lib.get(parent.as_str()).or_else(|| full.and_then(|f| self.raw_lib.get(&f))) {
-                Some(next) => drawn = next,
-                None => break,
+            Some(other) => lost.add(&format!("library symbol setting `{}` left out", short(other))),
+            // The name and bare words such as `power`.
+            None if part.word().is_some() => {}
+            None => lost.add("library symbol item without a name left out"),
+        }
+    }
+    let mut units = Vec::new();
+    for unit in node.all("symbol") {
+        let Some((number, style)) = unit.text(0).and_then(unit_and_style) else {
+            lost.add("symbol unit whose name gives no unit left out");
+            continue;
+        };
+        let mut out = SymbolUnit {
+            unit: number,
+            style,
+            name: unit.child("unit_name").and_then(|n| n.text(0)).map(str::to_owned),
+            graphics: Vec::new(),
+            texts: Vec::new(),
+            pins: Vec::new(),
+        };
+        for part in unit.args() {
+            if part.word().is_some() {
+                // The unit's name.
+                continue;
+            }
+            match part.head().unwrap_or_default() {
+                kind @ ("polyline" | "rectangle" | "circle" | "arc" | "bezier") => match graphic(part, kind) {
+                    Some(g) => out.graphics.push(g),
+                    None => notes.add("symbol drawing out of range left out"),
+                },
+                "text" => match text(part, true) {
+                    Some(t) => out.texts.push(t),
+                    None => notes.add("symbol text that is blank or out of range left out"),
+                },
+                "pin" => match pin(part, &mut notes) {
+                    Some(p) => out.pins.push(p),
+                    None => lost.add("pin without a number or out of range left out"),
+                },
+                "text_box" => notes.add("text box left out"),
+                "unit_name" => {}
+                "" => lost.add("symbol unit item without a name left out"),
+                // An item this reader doesn't know could carry a connection.
+                other => lost.add(&format!("symbol unit item `{}` left out", short(other))),
             }
         }
-        self.schematic.notes.add("library symbol whose `extends` chain is broken left out");
-        None
+        items = items.saturating_add(out.graphics.len()).saturating_add(out.texts.len()).saturating_add(out.pins.len()).saturating_add(1);
+        units.push(out);
+    }
+    let properties = properties(node);
+    items = items.saturating_add(properties.len());
+    let inherited = INHERITED_FIELDS.map(|key| properties.iter().find(|p| p.key == key).cloned().map(Arc::new));
+    let power = node.child("power");
+    // Every list counts, should a symbol carry more than one.
+    let jumper_pin_groups: Vec<Vec<String>> = node
+        .all("jumper_pin_groups")
+        .flat_map(|groups| groups.args())
+        .map(|group| group.head().into_iter().chain(group.args().iter().filter_map(Node::word)).map(str::to_owned).collect::<Vec<_>>())
+        .filter(|group| !group.is_empty())
+        .collect();
+    RawLibSymbol {
+        extends: node.child("extends").and_then(|e| e.text(0)).map(str::to_owned),
+        power: power.is_some() || node.flag("power"),
+        power_local: power.is_some_and(|p| p.flag("local")),
+        properties,
+        pin_names_hidden: node.child("pin_names").is_some_and(hidden),
+        pin_name_offset_nm: node
+            .child("pin_names")
+            .and_then(|names| names.child("offset"))
+            .and_then(|offset| offset.number(0))
+            .and_then(nm)
+            .unwrap_or(508_000),
+        pin_numbers_hidden: node.child("pin_numbers").is_some_and(hidden),
+        units: Arc::new(units),
+        jumper_pin_groups: Arc::new(jumper_pin_groups),
+        duplicate_pin_numbers_are_jumpers: node.all("duplicate_pin_numbers_are_jumpers").any(|n| n.text(0) == Some("yes")),
+        de_morgan: node.all("body_styles").any(is_de_morgan),
+        inherited,
+        notes: Arc::new(notes),
+        lost: Arc::new(lost),
+        items,
+    }
+}
+
+/// A pin of a symbol unit; `None` without a number or a position in range.
+fn pin(node: &Node, notes: &mut Notes) -> Option<Pin> {
+    let electrical = match node.text(0)? {
+        "input" => Electrical::Input,
+        "output" => Electrical::Output,
+        "bidirectional" => Electrical::Bidirectional,
+        "tri_state" => Electrical::TriState,
+        "passive" => Electrical::Passive,
+        "free" => Electrical::Free,
+        "unspecified" => Electrical::Unspecified,
+        "power_in" => Electrical::PowerIn,
+        "power_out" => Electrical::PowerOut,
+        "open_collector" => Electrical::OpenCollector,
+        "open_emitter" => Electrical::OpenEmitter,
+        "no_connect" => Electrical::NoConnect,
+        _ => {
+            notes.add("pin of an unknown electrical type read as unspecified");
+            Electrical::Unspecified
+        }
+    };
+    let at = node.child("at")?;
+    let number = node.child("number").and_then(|n| n.text(0))?;
+    if number.trim().is_empty() {
+        return None;
+    }
+    Some(Pin {
+        electrical,
+        style: node.text(1).unwrap_or("line").to_owned(),
+        at: xy(at, 0)?,
+        rotation_mdeg: millidegrees(at.number(2).unwrap_or(0.0)),
+        length_nm: nm(node.child("length").and_then(|l| l.number(0)).unwrap_or(0.0)).filter(|l| *l >= 0)?,
+        name: node.child("name").and_then(|n| n.text(0)).map(|n| if n == "~" { String::new() } else { n.to_owned() }).unwrap_or_default(),
+        number: number.to_owned(),
+        name_height_nm: node.child("name").map_or(1_270_000, text_size),
+        number_height_nm: node.child("number").map_or(1_270_000, text_size),
+        hidden: hidden(node),
+    })
+}
+
+/// Fields a symbol that `extends` another takes from the nearest symbol up its chain that writes
+/// them, when it doesn't write them itself. KiCad 10, run as a black box, writes a derived
+/// symbol's keywords and footprint filters as its parent's when it saves the library, and leaves
+/// its other fields as the derived symbol writes them, a field it doesn't write being empty.
+const INHERITED_FIELDS: [&str; 2] = ["ki_keywords", "ki_fp_filters"];
+
+/// Why an `extends` chain can't be followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BrokenChain {
+    /// A symbol on the chain extends one that isn't there; names the missing parent.
+    Missing(String),
+    /// The chain loops, or is longer than [`MAX_EXTENDS`].
+    TooLong,
+}
+
+/// A library symbol as written and the symbols up its `extends` chain.
+pub(crate) struct Chain<'r> {
+    /// The symbol itself.
+    pub(crate) own: &'r RawLibSymbol,
+    /// Each symbol up its chain by the name it is filed under, nearest first, ending with the
+    /// one that draws them all; empty for a symbol that extends none.
+    pub(crate) up: Vec<(&'r str, &'r RawLibSymbol)>,
+}
+
+/// The symbol named `name` with its `extends` chain. A parent is named by its full name, or by its
+/// entry name within the same library (`Lib:Parent` for a symbol named `Lib:Child`). Fails when
+/// `name` or a parent is missing, or when the chain loops or takes more than [`MAX_EXTENDS`] steps.
+pub(crate) fn chain<'r>(name: &str, raw: &'r BTreeMap<String, RawLibSymbol>) -> Result<Chain<'r>, BrokenChain> {
+    let own = raw.get(name).ok_or_else(|| BrokenChain::Missing(name.to_owned()))?;
+    let library = name.rsplit_once(':').map(|(library, _)| library);
+    let mut up = Vec::new();
+    let mut drawn = own;
+    while let Some(parent) = &drawn.extends {
+        if up.len() >= MAX_EXTENDS {
+            return Err(BrokenChain::TooLong);
+        }
+        let full = library.map(|library| format!("{library}:{parent}"));
+        let (name, next) = raw
+            .get_key_value(parent.as_str())
+            .or_else(|| full.and_then(|f| raw.get_key_value(&f)))
+            .ok_or_else(|| BrokenChain::Missing(parent.clone()))?;
+        up.push((name.as_str(), next));
+        drawn = next;
+    }
+    Ok(Chain { own, up })
+}
+
+/// A library symbol from its [`chain`]: the drawing from the end of the chain, its own fields,
+/// and [`INHERITED_FIELDS`] it doesn't write from the nearest symbol up the chain that does.
+/// Jumper settings are gathered from every symbol on the chain: its jumper pin groups are all of
+/// theirs, and it joins duplicate pin numbers when any of them says so. Likewise it has a De
+/// Morgan alternate body when any of them declares one. Symbols extending one parent share its
+/// drawing and its jumper pin groups, so however many there are, each is held once: a derived
+/// symbol costs one pointer per symbol on its chain. A power symbol's scope is its own when it
+/// says `power` itself, else that of the symbol it draws with.
+pub(crate) fn resolve(name: &str, chain: &Chain<'_>) -> LibSymbol {
+    let own = chain.own;
+    let drawn = chain.up.last().map_or(own, |(_, up)| *up);
+    let every = || std::iter::once(own).chain(chain.up.iter().map(|(_, up)| *up));
+    // Inherited fields are shared, so a large one costs a pointer per symbol extending it.
+    let inherited = own
+        .inherited
+        .iter()
+        .enumerate()
+        .filter(|(_, written)| written.is_none())
+        .filter_map(|(field, _)| chain.up.iter().find_map(|(_, up)| up.inherited.get(field)?.clone()))
+        .collect();
+    let power = own.power || drawn.power;
+    LibSymbol {
+        name: name.to_owned(),
+        power,
+        // The symbol's own word counts; one that doesn't say takes its drawing's.
+        power_local: power && if own.power { own.power_local } else { drawn.power_local },
+        properties: own.properties.clone(),
+        inherited,
+        pin_names_hidden: drawn.pin_names_hidden,
+        pin_name_offset_nm: drawn.pin_name_offset_nm,
+        pin_numbers_hidden: drawn.pin_numbers_hidden,
+        units: Arc::clone(&drawn.units),
+        // Pins joined inside the part anywhere up the chain stay joined.
+        jumper_pin_groups: every().filter(|up| !up.jumper_pin_groups.is_empty()).map(|up| Arc::clone(&up.jumper_pin_groups)).collect(),
+        duplicate_pin_numbers_are_jumpers: every().any(|up| up.duplicate_pin_numbers_are_jumpers),
+        de_morgan: every().any(|up| up.de_morgan),
     }
 }
 
@@ -1198,7 +1280,15 @@ fn graphic(node: &Node, kind: &str) -> Option<Graphic> {
         Some("color") => Fill::Color,
         _ => Fill::None,
     };
-    Some(Graphic { shape, stroke_nm, fill })
+    let stroke_type = match node.child("stroke").and_then(|s| s.child("type")).and_then(|t| t.text(0)) {
+        Some("solid") => StrokeType::Solid,
+        Some("dash") => StrokeType::Dash,
+        Some("dot") => StrokeType::Dot,
+        Some("dash_dot") => StrokeType::DashDot,
+        Some("dash_dot_dot") => StrokeType::DashDotDot,
+        _ => StrokeType::Default,
+    };
+    Some(Graphic { shape, stroke_nm, fill, stroke_type })
 }
 
 /// Text on a sheet or in a symbol; `None` when blank or out of range.

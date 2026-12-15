@@ -438,6 +438,18 @@ impl Session {
         inspect: bool,
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
     ) -> Result<Value, E> {
+        self.complete_pair_edit_with_reply_check_and_inspector(prepared, inspect, check_reply, Self::inspect)
+    }
+
+    /// Like [`Self::complete_pair_edit_with_reply_check`], building any post-edit project
+    /// inspection through `inspect_fn` so callers can time post-edit inspection separately.
+    pub fn complete_pair_edit_with_reply_check_and_inspector<E: From<CommandError>>(
+        &mut self,
+        prepared: PreparedPairEdit,
+        inspect: bool,
+        check_reply: impl FnOnce(&Value) -> Result<(), E>,
+        mut inspect_fn: impl FnMut(&Self) -> Value,
+    ) -> Result<Value, E> {
         self.authorize_command(prepared.command)?;
         if !prepared.source.is_current(self) {
             return Err(CommandError::StaleRevision { current: self.revision() }.into());
@@ -455,7 +467,7 @@ impl Session {
         let created = if prepared.command == CREATE_PAIR && !inspect { prepared.edit.after.clone() } else { None };
         let check = |session: &Self| -> Result<(), E> {
             let value = if inspect {
-                session.inspect()
+                inspect_fn(session)
             } else if let Some(pair) = &created {
                 json!({"revision":session.revision(),"pair":pair})
             } else {

@@ -328,13 +328,13 @@ fn arc_and_footprint_lock_edits_keep_current_format_and_bytes() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), lock_docs);
 }
 
-/// Relations are an optional record beside arcs and footprint locks: the board saves board/69
+/// Relations are an optional record beside arcs and footprint locks: the board saves board/93
 /// while it has one, and relations are not an edit permission.
 #[test]
 fn a_format_f1_composes_with_native_arc_lock_corpus() {
     use crate::board::relations::{
         commands::{DELETE, EDIT, LIST},
-        tests::{add, bytes, origin, pick, run, unchanged},
+        tests::{add, bytes, origin, pick, run},
     };
     for (arcs, lock) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut s = track::tests::routed_fixture();
@@ -388,9 +388,9 @@ fn a_format_f1_composes_with_native_arc_lock_corpus() {
         assert_eq!(bytes(&s), saved);
         assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "suppressed");
         if arcs {
-            let e = unchanged(&mut s, |s| run(s, DELETE, json!({"ids":[id]})));
-            assert_eq!(e.details()["reason"], "arc_board");
-            assert_eq!(bytes(&s), saved);
+            run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
+            s.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(bytes(&s), saved, "the relation edit runs beside the arc and undoes exactly");
             let target = s.project().unwrap().board_target().unwrap().board;
             run(&mut s, arc::SET_ARCS, json!({"board":target,"arcs":[]})).unwrap();
         }
@@ -401,7 +401,7 @@ fn a_format_f1_composes_with_native_arc_lock_corpus() {
 }
 
 /// Check via net assignments and material reports independently of the arc/lock corpus; both
-/// save in the current format, and board/69 while a relation exists.
+/// save in the current format, and board/93 while a relation exists.
 #[test]
 fn a_format_f1_composes_with_assigned_via_and_material_report() {
     use crate::board::relations::{
@@ -456,7 +456,7 @@ fn a_format_f1_composes_with_assigned_via_and_material_report() {
     }
 }
 
-/// Relations ride beside named layer groups under board/69 without changing the groups; an empty
+/// Relations ride beside named layer groups under board/93 without changing the groups; an empty
 /// group list is still refused, and deleting the last relation returns the exact native bytes.
 #[test]
 fn a_format_f1_composes_with_named_layer_groups() {
@@ -498,7 +498,7 @@ fn a_format_f1_composes_with_named_layer_groups() {
     assert_eq!(bytes(&s), native);
 }
 
-/// Relations ride beside teardrops under board/69. Relation edits on a teardrop board are refused like every
+/// Relations ride beside teardrops under board/93. Relation edits on a teardrop board are refused like every
 /// other non-teardrop board edit, so the exact teardrop control is reached by removing the teardrop.
 #[test]
 fn a_format_f1_composes_with_teardrops() {
@@ -1119,6 +1119,7 @@ fn locked_placements_refuse_direct_edits_atomically() {
         (ALIGN_FOOTPRINTS, json!({"board":board,"footprints":ids,"mode":"left"})),
         (ALIGN_FOOTPRINTS, json!({"board":board,"footprints":ids,"mode":"distribute_x"})),
         (ALIGN_FOOTPRINTS, json!({"board":board,"footprints":ids,"mode":"distribute_x","pitch_nm":5_080_000})),
+        (crate::SWAP_FOOTPRINTS, json!({"board":board,"footprints":[ids[0], ids[1]]})),
         (DELETE_FOOTPRINTS, json!({"board":board,"footprints":ids})),
         (DELETE, json!({"board":board,"items":items})),
     ];

@@ -168,8 +168,13 @@ fn native_reader_refuses_malformed_protection() {
         })
         .is_ok()
     );
-    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/69")).unwrap_err().contains("format 69 requires a relations record"));
-    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/70")).unwrap_err().contains("newer"));
+    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/69")).is_err());
+    assert!(
+        edit(&protected, &|board| board["format"] = json!(persistence::RELATIONS_BOARD_FORMAT))
+            .unwrap_err()
+            .contains("format 93 requires a relations record")
+    );
+    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/9999")).unwrap_err().contains("newer"));
     assert_eq!(persistence::CURRENT_BOARD_FORMAT, plain_format, "unprotected boards keep the current write format");
 }
 

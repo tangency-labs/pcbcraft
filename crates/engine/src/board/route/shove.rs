@@ -79,8 +79,9 @@ impl FixedCopper {
             Self::Via { .. } => None,
         }
     }
-    /// Resolve supported exact copper and explicit layers without mutating a board.
-    fn geometry(&self, query: &ClearanceQuery) -> Result<(Contour, Vec<Uuid>), CommandError> {
+    /// Resolve supported exact copper and explicit layers without mutating a board. `nets` are
+    /// the gesture's nets at its pickup, which a footprint rule area can let through.
+    fn geometry(&self, query: &ClearanceQuery, nets: &[usize]) -> Result<(Contour, Vec<Uuid>), CommandError> {
         use crate::board::footprint_rule_area::Restriction;
         let (shape, layers, restriction): (_, Vec<_>, _) = match *self {
             Self::Segment { start, end, layer, width_nm } => {
@@ -98,7 +99,7 @@ impl FixedCopper {
                 (Contour::segment(at, at, diameter_nm)?, layers, Restriction::Vias)
             }
         };
-        if let Some(area) = query.authority().restricted_area(&shape, &layers, restriction)? {
+        if let Some(area) = query.authority().restricted_area(&shape, &layers, restriction, nets)? {
             return Err(CommandError::InvalidParams(format!("Fixed route copper violates {area}.")));
         }
         Ok((shape, layers))
@@ -142,12 +143,17 @@ const REFINEMENT_BUDGET_DIVISOR: usize = 8;
 
 /// Validate fixed geometry before starting a continuation; bounded count and explicit layers
 /// prevent callers from growing work outside ordinary gesture/model limits.
-pub(super) fn validate_fixed(query: &ClearanceQuery, fixed: &[FixedCopper]) -> Result<(), CommandError> {
+pub(super) fn validate_fixed(query: &ClearanceQuery, request: &Request) -> Result<(), CommandError> {
+    let fixed = &request.fixed;
     if fixed.len() > super::super::track::MAX_PATH_POINTS * 2 {
         return Err(CommandError::InvalidParams("Too much fixed route geometry.".into()));
     }
+    if fixed.is_empty() {
+        return Ok(());
+    }
+    let nets = pickup(query, request)?.nets;
     for piece in fixed {
-        let (_, layers) = piece.geometry(query)?;
+        let (_, layers) = piece.geometry(query, &nets)?;
         query.validate_layers(&layers)?;
     }
     Ok(())
@@ -421,20 +427,22 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         ..request.clone()
     };
     let mut picker = super::walkaround::Walker::new(query, &start, budget, progress.clone())?;
-    let rejected = match picker.displacement_anchor(point).await {
-        Ok(true) => None,
-        Ok(false) => Some((Outcome::Blocked { last_legal: request.head }, true)),
-        Err(super::walkaround::Stop::Exhausted) => Some((Outcome::Incomplete, false)),
+    let rejected = match picker.displacement_pickup(point).await {
+        Ok((true, _)) => None,
+        Ok((false, blocker)) => Some((Outcome::Blocked { last_legal: request.head }, true, blocker)),
+        Err(super::walkaround::Stop::Exhausted) => Some((Outcome::Incomplete, false, None)),
         Err(super::walkaround::Stop::Failed(error)) => return Err(error),
     };
-    if let Some((outcome, start_blocked)) = rejected {
+    if let Some((outcome, start_blocked, start_blocker)) = rejected {
         return Ok(Plan {
             adjusted_target: None,
             start_blocked,
+            start_blocker,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(ShoveStats::default()),
             points: vec![request.head],
+            narrowed: None,
             outcome,
             blocker: None,
             collisions: Default::default(),
@@ -447,10 +455,12 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
             return Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                start_blocker: None,
                 via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: Some(ShoveStats::default()),
                 points: vec![request.head],
+                narrowed: None,
                 outcome: Outcome::Incomplete,
                 blocker: None,
                 collisions: Default::default(),
@@ -461,7 +471,6 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
     };
     let pickup = pickup(query, request)?;
     if request.mode == Mode::ShoveVias
-        && !query.authority().view().is_some_and(crate::board::route::has_enabled_zone_pours)
         && let Some(plan) = joints::Motion::route(query, &chains, request, &pickup, budget, progress.clone()).await?
     {
         return Ok(plan);
@@ -529,7 +538,7 @@ impl<'a> Search<'a> {
         pickup: Pickup,
         frozen: &BTreeSet<usize>,
     ) -> Result<Self, CommandError> {
-        let fixed: Vec<_> = request.fixed.iter().map(|p| p.geometry(query)).collect::<Result<_, _>>()?;
+        let fixed: Vec<_> = request.fixed.iter().map(|p| p.geometry(query, &pickup.nets)).collect::<Result<_, _>>()?;
         let relevant_layers: BTreeSet<_> =
             std::iter::once(request.layer).chain(fixed.iter().flat_map(|(_, layers)| layers.iter().copied())).collect();
         let movable: BTreeSet<_> = chains
@@ -628,9 +637,11 @@ impl<'a> Search<'a> {
                 }
                 Approach::Drag(points) => Plan {
                     points,
+                    narrowed: None,
                     outcome: Outcome::Reached,
                     adjusted_target: None,
                     start_blocked: false,
+                    start_blocker: None,
                     replacements: Vec::new(),
                     via_moves: Vec::new(),
                     shove: None,
@@ -669,7 +680,7 @@ impl<'a> Search<'a> {
                     return Ok(refused);
                 }
                 incomplete |= proposed.outcome == Outcome::Incomplete;
-                blocker = proposed.blocker.or(blocker);
+                blocker = self.prefer_stationary(proposed.blocker, blocker);
                 continue;
             }
             if tested.contains(&proposed.points) {
@@ -721,7 +732,7 @@ impl<'a> Search<'a> {
                     return Ok(attempt);
                 }
                 incomplete |= attempt.outcome == Outcome::Incomplete;
-                blocker = attempt.blocker.or(blocker);
+                blocker = self.prefer_stationary(attempt.blocker, blocker);
                 if !could_retry {
                     break;
                 }
@@ -732,10 +743,12 @@ impl<'a> Search<'a> {
         Ok(Plan {
             adjusted_target: None,
             start_blocked: false,
+            start_blocker: None,
             via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(stats),
             points: vec![request.head],
+            narrowed: None,
             outcome: if incomplete { Outcome::Incomplete } else { Outcome::Blocked { last_legal: request.head } },
             blocker: if incomplete { None } else { blocker },
             collisions: Default::default(),
@@ -743,7 +756,45 @@ impl<'a> Search<'a> {
         })
     }
 
-    /// Run a nested walk with inherited source intent; its probes charge the global gesture budget.
+    /// Whether `index` addresses a captured board object this search never moves: a via,
+    /// pad, arc, zone, locked or out-of-scope track. Anchor caps appended to the search
+    /// geometry carry a movable track's identity and do not count.
+    fn stationary(&self, index: usize) -> bool {
+        index < self.query.objects().len() && !self.movable.contains(&index)
+    }
+
+    /// Whether `name` identifies a stationary board object (see [`Self::stationary`]).
+    fn names_stationary(&self, name: &str) -> bool {
+        self.query.objects().iter().enumerate().any(|(index, object)| object.name == name && self.stationary(index))
+    }
+
+    /// Combine the blocker of a newer failed attempt with the one kept so far. The newer
+    /// name wins unless only the kept one is stationary: an obstacle the user must move is
+    /// more useful than a track the shove could not displace, whichever attempt found it.
+    fn prefer_stationary(&self, newer: Option<String>, kept: Option<String>) -> Option<String> {
+        match (newer, kept) {
+            (Some(newer), Some(kept)) if newer != kept && !self.names_stationary(&newer) && self.names_stationary(&kept) => Some(kept),
+            (newer, kept) => newer.or(kept),
+        }
+    }
+
+    /// Attribute a blocked displacement walk to what stopped it. A stationary blocker the
+    /// walk already named is kept; otherwise the first stationary object any of its probes
+    /// met replaces a movable or missing name. With none (only the outline, a keepout or
+    /// planner copper stood in the way) the walk's own blocker is left for the caller,
+    /// which then names the pushed track.
+    fn attribute_displacement(&self, walker: &super::walkaround::Walker<'_>, plan: &mut Plan) {
+        if !matches!(plan.outcome, Outcome::Blocked { .. }) || plan.blocker.as_deref().is_some_and(|name| self.names_stationary(name)) {
+            return;
+        }
+        if let Some(name) = walker.first_met(|index| self.stationary(index)) {
+            plan.blocker = Some(name);
+        }
+    }
+
+    /// Run a nested walk with inherited source intent; its probes charge the global gesture
+    /// budget. A blocked result names the stationary obstacle that stopped the displacement
+    /// when one was met (see [`Self::attribute_displacement`]).
     async fn displace(
         &self,
         query: RouteObstacles<'_>,
@@ -761,7 +812,10 @@ impl<'a> Search<'a> {
             Ok(plan) if plan.outcome == Outcome::Reached => {
                 return walker.polish_displacement(plan, request, refinement_remaining, true).await;
             }
-            Ok(plan) if plan.start_blocked => return Ok(plan),
+            Ok(mut plan) if plan.start_blocked => {
+                self.attribute_displacement(&walker, &mut plan);
+                return Ok(plan);
+            }
             Err(super::walkaround::Stop::Failed(error)) => return Err(error),
             first => first,
         };
@@ -773,10 +827,12 @@ impl<'a> Search<'a> {
                     return Ok(Plan {
                         adjusted_target: None,
                         start_blocked: false,
+                        start_blocker: None,
                         via_moves: Vec::new(),
                         replacements: Vec::new(),
                         shove: None,
                         points: vec![request.head],
+                        narrowed: None,
                         outcome: Outcome::Incomplete,
                         blocker: None,
                         collisions: Default::default(),
@@ -789,15 +845,18 @@ impl<'a> Search<'a> {
         match first {
             Ok(mut plan) => {
                 plan.probes = walker.probes();
+                self.attribute_displacement(&walker, &mut plan);
                 Ok(plan)
             }
             Err(super::walkaround::Stop::Exhausted) => Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                start_blocker: None,
                 via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: None,
                 points: vec![request.head],
+                narrowed: None,
                 outcome: Outcome::Incomplete,
                 blocker: None,
                 collisions: Default::default(),
@@ -977,6 +1036,8 @@ impl<'a> Search<'a> {
                     let mut result = self.displace(obstacles, &displaced, object, contacts.clone(), incoming, &mut refinement_remaining).await?;
                     if result.outcome != Outcome::Reached {
                         incomplete |= result.outcome == Outcome::Incomplete;
+                        // `displace` names the stationary obstacle it met; a displacement
+                        // stopped only by the outline or keepouts names the pushed track.
                         plan.blocker = result.blocker.or_else(|| Some(object.name.clone()));
                         legal = false;
                         break;

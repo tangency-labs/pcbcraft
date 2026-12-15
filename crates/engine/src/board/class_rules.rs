@@ -176,9 +176,10 @@ impl BoardView<'_> {
     /// Resolve an exact selected pad/track/via address to current class-assignment authority.
     /// Unknown objects fail, unknown membership returns None, and conflicting physical islands
     /// or pending splits refuse assignment. No class/net name or arbitrary first member is used.
+    /// Circular arcs join copper by their exact sweep. An invalid arc and stored teardrops are refused.
     pub fn net_class_target_for_copper(self, object: &str) -> Result<Option<crate::nets::ClassTarget>, CommandError> {
-        self.require_linear_copper().map_err(CommandError::Unavailable)?;
-        let geometry = BoardGeometry::new(self);
+        self.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        let geometry = BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?;
         let index = geometry
             .items
             .iter()
@@ -204,8 +205,10 @@ impl BoardView<'_> {
     /// Resolve classes of copper actually touching a point on an addressed copper layer. No
     /// assignments means no geometry preparation. Unknown free space has board defaults only;
     /// through-via queries omit the layer and combine contacts across all copper layers.
+    /// Circular arcs contribute their exact swept contact; an invalid arc or stored teardrop
+    /// intents refuse rather than omitting copper.
     pub fn route_rules_at(self, at: crate::schematic::Point, layer: Option<Uuid>) -> Result<Option<Applied>, CommandError> {
-        self.require_linear_copper().map_err(CommandError::Unavailable)?;
+        self.require_no_teardrops().map_err(CommandError::Unavailable)?;
         if !crate::wire::valid_point(&at) {
             return Err(CommandError::InvalidParams("Route contact is out of range.".into()));
         }
@@ -215,7 +218,11 @@ impl BoardView<'_> {
             return Err(CommandError::InvalidParams("Route rules require a copper layer of the addressed board.".into()));
         }
         let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(None) };
-        let geometry = BoardGeometry::new(self);
+        let geometry = if self.arc_tracks().is_empty() {
+            BoardGeometry::new(self)
+        } else {
+            BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?
+        };
         let contact = super::geometry::Contour::capsule(at, at, 0.);
         let members: Vec<_> = geometry
             .items

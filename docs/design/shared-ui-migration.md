@@ -1,14 +1,17 @@
 # Shared Craft UI migration
 
-The current pin is SolidCraft revision `de3c68956eebed3aa0ac0ba26e91492fa6adaea8`
-(workspace version 0.50.0). The UI kit, look, theme, registry, text, renderer,
-window patches and kernel crates move together.
+The current pin is [SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+revision `dd93d97dabb9425838c3523bcd2a2a827ea37c09`. The UI kit, look, theme,
+registry, text, viewport/renderer, egui/winit patches and direct kernel crates
+use the same release. Local eframe and egui-winit patches remain explicit
+exceptions, with their source and behavior recorded in `vendor/*/PATCH.md`.
+The geometry worker's compatibility fingerprint also names this release.
 
-This revision includes the [tree badge fix](https://github.com/tangency-labs/solidcraft/pull/22363)
-and the [fractional-scale table fix](https://github.com/tangency-labs/solidcraft/pull/22383)
-used by the Parts Library. The empty-state note also follows the snapped table header width. Part document tabs leave the new view-collapse handle
-empty and continue to show plain document tabs. The notes below
-record the earlier pins.
+This replaces the split `de3c6895` UI and `f8c2d0d9` geometry pins. It includes
+the tree badge and fractional-scale table fixes previously used by the Parts
+Library. The sections below retain the history and host boundaries of the
+initial migration; they do not assert that every later toolkit capability has
+been adopted by PCBcraft.
 
 ## Initial migration
 
@@ -100,7 +103,57 @@ unmodified font data, preserving portable glyph coverage for project names and
 metadata in headless tests as well as desktop/browser hosts.
 
 PCBcraft's theme facade synchronizes the shared dark/light state while retaining
-its existing schematic, board and material tokens. Control adapters migrate
+its existing schematic and material tokens. It also installs the look's
+built-in theme files (`solidcraft_look::themes::install`) before preferences are
+read, and Preferences › Appearance composes the kit's theme browser parts
+(`theme_toolbar`, `theme_import_button`, `theme_segments`, `theme_empty`,
+`theme_browser`, `theme_card`) in `crates/chrome/src/theme_picker.rs`, with
+the Light/Dark, Standard/High contrast and Imported filters and their counts
+above the cards. A chosen theme file is resolved by
+`solidcraft_ui_kit::theme_files` and set as the shared toolkit's custom palette
+(`solidcraft_theme::set_custom`), and PCBcraft's chrome tokens take its
+interface colours (`Tokens::themed`), including the workspace backdrop behind
+the panels and around a schematic sheet, which takes the theme's viewport colour
+(`Tokens::backdrop`). Selected table rows draw their text in an ink that reads on
+the theme's selection (`theme::row_ink`). The app bar keeps the theme's bar colour
+with the body inks when body text reads on it at 4.5:1. Otherwise, when the theme's
+`app_bar_text` reads there (SolidCraft 95's white on navy), the bar's own contents
+draw in the theme's app bar inks and translucent hovers, as SolidCraft's bar does
+(`Tokens::app_bar_ink`); failing both, the bar uses the panel header colour. The
+bar tags its `Ui` tree so its widgets pick these inks up (`Tokens::for_ui`); menus,
+dropdown lists and tooltips opened from it are separate egui root `Ui`s and keep
+the body palette. The PCB canvas, footprint editor and
+board thumbnails draw with a PCBcraft canvas colour scheme
+(`crates/chrome/src/canvas_scheme.rs`), not `Tokens`: under **Follow interface
+theme** it is the scheme made for the theme in use (Nord's for Nord, for
+example, from `canvas_scheme_themes.rs`), else Classic or Light for the theme's
+dark or light base. The schematic and symbol drawing
+colours follow the interface theme (`Tokens::with_themed_drawing`): the canvas
+is the theme's opaque sheet paper for its base (`paper_white` or `paper_dark`),
+symbol and frame ink its sheet ink, and the backdrop around the sheet the
+viewport colour, moved off the paper until the page edge shows
+(`paper::stage_and_paper`, ported from SolidCraft's drawing sheet page). The
+schematic paper and the Parts Library symbol preview draw as that sheet with a
+soft shadow (`paper::card`); the symbol editor fills its canvas with it. The
+optional shaded paper is the field colour, and wires, no-connects and
+highlights take the theme colours with those roles. Each ink is mixed toward
+black or white until it reads at 3:1 on the canvas and paper; when no mix does
+on every surface, the better of plain black or white is used, so 3:1 is a
+best-effort target rather than a guarantee. The symbol body is the paper tinted
+toward the theme's warning colour, tinted further when it sits too close to the
+canvas or paper by RGB distance, with no contrast check. Icons take the
+theme's icon palette. Generic ribbon commands (Select, Line, Delete, Fit, Grid,
+Settings, Measure, Align and similar) draw the pinned look's shared masters
+through the toolkit's icon renderer (`ribbon_icons::shared_master`), so their
+faces and accents follow the palette as SolidCraft's commands do. EDA commands
+keep PCBcraft's SVG masters, recoloured by role, or native glyphs drawn in the
+palette's line and accent roles; disabled commands fade all three the same way.
+Stackup material colours stay PCBcraft's own for the theme's dark or light base. Imported
+files go through `theme_files::parse` and `theme_files::add` and are saved in
+their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
+SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the
+Day/Night slots for System, theme options and overlays in the picker,
+export, accent colours and colour-vision modes. Control adapters migrate
 inside that facade rather than putting toolkit-specific state in document
 models. Accessibility role/identity APIs and scroll fixtures follow egui 0.37;
 previously unnamed controls receive explicit accessible names.
@@ -116,6 +169,11 @@ The chrome menu adapter uses the kit's popup frame and menu row widget in
 File, Help, context menus, submenus and ribbon dropdowns. The kit measures rows,
 paints labels, shortcuts and check marks, and reports their accessible state.
 PCBcraft supplies its command glyphs, popup placement and action handlers.
+Canvas context menu rows show the same glyph as the ribbon command they repeat.
+Rows that remove work, such as Delete, use the kit's danger row style
+(`MenuItem::danger`): the label and shortcut take the error ink. A glyph drawn
+from a shared master, such as Delete's, uses the kit's danger finish
+(`icons::paint_danger`); PCBcraft's own glyphs are drawn in the error ink.
 The application clears the shared widget geometry registry at the start of
 each frame before drawing the primary and detached views.
 
@@ -125,16 +183,32 @@ Appearance and Navigation use the kit's segmented choices, Views uses its
 dropdown, and Schematic uses its checkbox for Auto-heal wires. The chrome adapter
 maps widget indices back to PCBcraft's typed settings. Segmented choices use the
 toolkit's named dropdown when the setting column is too narrow. The app installs
-the shared icon set so those dropdowns can draw their indicators. PCBcraft's
-Preferences window continues to own page search, Apply, Cancel and defaults.
+the shared icon set so those dropdowns can draw their indicators.
 
-The modal, title bar, search field and action footer now come from the kit's
-modal and window components. The page list and search results remain inside
-PCBcraft's bounded page layout, with the search field above the page content.
-This composition preserves backdrop dismissal and the per-page availability of
-Restore Defaults. The pinned standalone Preferences wrapper opens a movable
-window and always offers Restore Defaults. Narrow pages stack their labels
-above controls so a wide field cannot expand the modal past the viewport.
+The window itself is the kit's Preferences window (`prefs_window::show`) behind
+the thin `chrome::settings::window` adapter. It draws the page list grouped as
+SolidCraft's is (Look: Appearance, Views; Work: Schematic, Libraries, Saving;
+Input: Navigation, Shortcuts; Extend: AI, Updates), each page with its own kit
+icon and a heading line saying what it covers. Search sits in the title bar:
+Ctrl+F (Cmd+F on macOS) focuses it, typing anywhere outside a field goes to it,
+the arrow keys move through the results and Enter opens one. PCBcraft's rows
+take part in that search through the kit's `settings_search` gates, and keep
+their keywords. Apply, Cancel and page defaults stay with PCBcraft: the window
+keeps no snapshot, and Cancel applies the app's own theme and scheme rules.
+
+Like SolidCraft's, the window is movable and not modal: a click outside it no
+longer cancels, and the app behind it stays usable, including the panes'
+navigation bars. Cancel keeps a setting
+changed outside the window meanwhile (a status bar or ribbon control), and
+opening Preferences again shows the requested page in the open window, so its
+draft survives. Another dialog opened meanwhile (such as About) takes its place
+and cancels the draft. It stays above floating
+readouts such as the frame-time graph. Restore page defaults is always offered;
+on a page without defaults (Shortcuts, AI) it does nothing, and during a
+search it resets the page shown before the search. The automation
+handles keep their names (`preferences:ok`, `preferences:page:Views`,
+`preferences:search`). Narrow pages stack their labels above controls so a wide
+field cannot expand the window past the viewport.
 Interface scale previews its value in the slider while the pointer is held.
 The app applies the scale on release or when a typed value is confirmed, so
 the slider stays in place while it is being edited.
@@ -178,13 +252,23 @@ search, Type, compact region choices and source-action confirmations retain the
 shared controls. PCBcraft supplies per-pane source navigation, exact native
 previews and background source lifecycle. The old management modal is removed.
 
+The project and definition Browsers use the same pinned tree rows: selected rows
+take the workspace tint and the toolkit's lit-item bar, which keeps them visible
+under 1-bit themes whose tint is the panel colour. PCBcraft paints its glyphs in
+the reserved icon slot and keeps a labelled disclosure target over the toolkit's
+arrow. The Browser card header uses the shared grip, a semibold title and the
+toolkit disclosure; movable panel headers draw their position menu with the
+toolkit's dots icon. Layers and the Net Inspector still use PCBcraft's row
+painter, which provides the separate Layers color swatch target.
+
 ## Shared property dialogs
 
 Symbol Properties and the net label forms use the kit's modal host, window
 header, scrolling body and fixed action footer. PCBcraft handles field-level
 Enter actions, validation and document changes. Escape, Cancel and backdrop
 clicks dismiss the draft. An open dropdown handles Escape before the dialog
-does.
+does. The scrolling body reserves room for its scrollbar beside the fields, and
+a reopened dialog starts scrolled to the top.
 
 Board Setup uses the shared modal host, header and action footer around a
 bounded page editor. Its navigation and validation message sit outside the
@@ -220,6 +304,30 @@ colour, library-editor and Assistant configuration dialogs inherit this host.
 Long bodies scroll within the viewport below the fixed title. Each caller
 retains its validation, focus, actions and document or connection lifecycle.
 
+### Moving dialogs
+
+Every dialog drawn through these chrome adapters can be moved by dragging its
+title bar (#1031). The title bar is the card's top `kit::header_height()` band,
+which each shared header fills. A press that starts on a header control, such as
+the close button, does not move the card, and fields and buttons in the body keep
+their own presses. The card stays inside the window, including after the window
+shrinks; a card larger than the window on one axis keeps the host's leading-edge
+placement there. The position is kept per dialog for the session and is not
+saved, so a reopened dialog returns where it was left.
+
+The pinned `ModalHost` anchors egui's modal area at the viewport centre and
+exposes neither the area nor a position, and the toolkit's movable `Window` is
+not modal. `crates/chrome/src/movable_modal.rs` therefore gives the host a
+frameless body that spans the viewport and draws the dialog's frame inside it at
+the dragged offset. Because the host's area always covers the viewport, its
+centred anchor resolves to the viewport origin and the card's position depends
+only on the card. The host keeps drawing the backdrop and owns focus, Escape and
+input shielding. A click outside the card is reported as a backdrop click. When
+the card's measured size changes, the pass is discarded so the card is redrawn
+at its settled position. Widgets keep their real screen positions, so
+`ui.handles` targets stay correct after a move. A position option on `ModalHost`
+upstream would let the adapter drop the full-viewport body.
+
 Ordinary command buttons and checkboxes use the shared toolkit through the
 chrome control adapter, including Assistant permissions/configuration, library
 authoring, Board Setup and clipboard options. Enabled and sized action layouts
@@ -244,16 +352,40 @@ save/close lifecycle remain in PCBcraft.
 
 Ribbon command groups use the shared ribbon renderer and its button metrics;
 PCBcraft supplies qualified electronics glyphs, enabled/selected state and menu
-actions. The host retains horizontal scrolling and per-workspace tab contents.
+actions. The command row no longer scrolls: the chrome adapter hands every
+group of the tab to the toolkit's adaptive row (`ribbon::show`, which fits
+with `ribbon::fit`), as described under [Adaptive command row](#adaptive-command-row).
+The host retains per-workspace tab contents.
 Inline ribbon fields align with the shared group height. App-bar quick actions
 use shared button presentation within PCBcraft's existing native title-bar
 placement; saved layout actions use shared menu rows under File.
 
-Ribbon buttons use the toolkit's standard 76-point width, wrapping longer
-labels onto two lines. A group grows evenly when its caption needs more room.
-The host centers each shared group in its allocated space and supplies one
-separator between groups, keeping single actions such as Update PCB and Fit
-centered within their group.
+Ribbon buttons are measured from their labels by the toolkit (54 to 76 points),
+wrapping longer labels onto two lines. A group grows evenly when its caption
+needs more room. The toolkit draws the separators between groups and centers a
+single action such as Update PCB within its group.
+
+### Adaptive command row
+
+Each tab's groups are fitted to the room beside, or above, the persistent
+fields, in the toolkit's order of small steps: buttons narrow to their minimum
+width, groups hand their trailing buttons to their drop-down one at a time and
+collapse to one button, and the last groups move into the **»** menu. Command
+order never changes, and every command stays reachable at every width. A
+group's caption, and a collapsed group's button, open the group's drop-down,
+which lists all of its commands with their glyphs, shortcuts and check marks.
+The **»** menu lists the folded groups with the same rows. Menus use the shared
+popup surface and menu rows, keyboard navigation, disabled rows, Escape and
+click-outside dismissal. The Symbol and Footprint editors' inline fields are
+placed like groups; folded away, they open in their group's drop-down.
+
+The adapter (`crates/chrome/src/workspace/fitting.rs`) keeps the hosts'
+immediate-mode group calls: the tab's commands run once to describe the groups
+to the toolkit and once more to receive what was chosen. Commands keep the same
+live MCP name in every layout; see
+[UI automation](../automation/ui-automation.md#locate-a-control). The toolkit's
+ribbon customization (dragging commands between groups) and search reveal
+highlight are not used.
 
 Common labelled plain-text fields and property tabs use shared field and
 segmented controls. Layer groups, text appearance and Assistant tool details
@@ -289,7 +421,7 @@ PCB tabs are Layout, Draw, Analyze, Manufacture, Libraries and View. Layout
 contains placement, routing, clipboard and selection edits; alignment actions
 are in Modify's menu. Draw provides Line and Rectangle on the active layer.
 The active-layer, Track / line width and Via pad / drill fields remain outside
-the tab's horizontally scrolling commands, fixed at the right on wide windows
+the tab's fitted commands, fixed at the right on wide windows
 and wrapping below them on narrow windows. These fields retain their identities
 and values across all PCB tabs. Routing's working and planned subtools remain
 in its Layout group. Analysis, fabrication, libraries and View retain their
@@ -365,21 +497,48 @@ At sizes above the largest raster bucket, the same mesh continues scaling.
 
 ## Source and licence record
 
-The shared UI kit, look and theme retain the SolidCraft Brand and Interface
-Licence. The local migration was explicitly authorized by Travis Lowe on
+At v0.62.0, the shared UI kit and theme code are MIT OR Apache-2.0.
+The look bundles separately licensed interface artwork under
+`LicenseRef-SolidCraft-Brand` and fonts under OFL-1.1, alongside its MIT/Apache
+code. The local migration was explicitly authorized by @travle1 on
 November 10, 2026, identifying PCBcraft as an official Tangency Labs subproject
 and directing inclusion of these crates. The request for an upstream written
-record remains [SolidCraft #14690](https://github.com/tangency-labs/solidcraft/issues/14690).
-This branch records that distinction rather than describing the shared material
-as MIT/Apache-licensed PCBcraft code.
+record remains [SolidCraft #14690](https://github.com/tangency-labs/solidcraft/issues/14690);
+that unanswered request is not itself a grant.
 
-`deny.toml` limits the custom licence exceptions to the three named 0.40.0-rc.3
-packages and fingerprints their licence text. The look's fonts retain OFL-1.1.
-Git sources are limited to the SolidCraft repository and require explicit
-revisions. The retained licence texts are available in About; exact provenance
-and hashes are in [ATTRIBUTION.md](../../ATTRIBUTION.md).
+`deny.toml` limits the custom artwork licence exception to `solidcraft-look`
+0.62.0. The previous Brand and Interface licence remains retained for historical
+material, and the release's root Brand Licence is retained separately. Both
+appear in About with the font notices. Git sources remain limited to the
+SolidCraft repository with explicit revisions. Exact provenance and the
+separate licences are recorded in [ATTRIBUTION.md](../../ATTRIBUTION.md).
 
 ## Validation
+
+### v0.62.0 follow-up
+
+The release update passed 143 chrome, 100 geometry, 19 STEP fixture, 2,465 app
+and eight keymap tests, plus the board STEP diagnostic and hardware rendering
+oracle. Strict workspace/all-target Clippy, browser compilation and the optional
+WebAssembly kernel check passed. File and overflow captures in both themes
+match the v0.61 control specimens byte-for-byte. The earlier consolidation
+results remain versioned below; the
+[v0.62 evidence](../../tools/performance/baselines/solidcraft-062/README.md)
+records the fresh checks and their limits.
+
+### v0.61.0 consolidation
+
+The release consolidation passed 100 geometry, 19 STEP fixture, 143 chrome,
+3,680 engine and 2,465 app tests on Linux. Existing 3D-view goldens required no
+rewrite. Both normal and performance-harness all-target Clippy passed, as did
+the browser build and geometry's optional WebAssembly kernel build. Standard
+`egui_kittest/wgpu` rendered File and overflow menus in both themes. The hardware
+ray-tracing oracle and isolated software-X11 native window lifecycle check also
+passed. Windows and macOS still need hosted verification; these short checks
+do not resolve the recorded Wayland endurance issue. See the
+[raw evidence and replay limits](../../tools/performance/baselines/solidcraft-061/README.md).
+
+### Earlier migration checks
 
 The smooth-navigation follow-up passed 1,297 workspace tests with eight ignored,
 formatting, Clippy with warnings denied, WebAssembly compilation, Trunk packaging
@@ -508,8 +667,9 @@ available after an immediate reload, with no observed JavaScript or console erro
 The persistent section now uses the toolkit's caption font, row center and pixel
 rounding, matching the Board caption baseline. The Board command group retains
 its natural width beside Modify, with the two buttons centered inside it; spare
-window width stays outside the group. Compact ribbons retain natural sizing and
-scrolling. Focused regressions cover the shared baseline and compact group sizing.
+window width stays outside the group. Compact ribbons retain natural sizing.
+Focused regressions cover the shared baseline and compact group sizing. The
+later [adaptive command row](#adaptive-command-row) replaced the scrolling.
 
 The alignment follow-up passed the focused app/chrome ribbon regressions,
 formatting, Clippy and a packaged WebAssembly build. Native X11 screenshots
@@ -594,7 +754,7 @@ application panel runtime, its `Cards` geometry or its saved layouts.
 ## Compact workspace card
 
 The workspace card uses SolidCraft 0.41.0's 88-point width and shared ribbon
-height metrics as a minimum, with PCBcraft's existing scroll gutter. Both cards
+height metrics as a minimum. Both cards
 share the ribbon's measured outer height, including wrapped tabs and PCB fields,
 and the shell reserves the resulting space above the canvas. Long workspace titles
 wrap within the card. The pinned `app_bar::switcher` accepts a named kit icon

@@ -19,6 +19,7 @@ pub(super) struct State {
     pub(super) collapsed: bool,
     pub(super) net_draft: Option<crate::net_labels::Edit>,
     pub(super) text_draft: Option<crate::sheet_text::Edit>,
+    pub(super) graphic_draft: Option<crate::sheet_graphics::Edit>,
     pub(super) wire_appearance: Option<crate::net_appearance::Inspector>,
     /// Drafts for the sheet's Parameters table, shown while nothing is selected.
     parameters: crate::sheet_parameters::Drafts,
@@ -32,6 +33,7 @@ impl Default for State {
             collapsed: false,
             net_draft: None,
             text_draft: None,
+            graphic_draft: None,
             wire_appearance: None,
             parameters: Default::default(),
             rect: Rect::NOTHING,
@@ -54,6 +56,8 @@ pub(super) struct Edit {
     original_designator_locked: bool,
     metadata: pcbcraft_engine::schematic::fields::Metadata,
     original_metadata: pcbcraft_engine::schematic::fields::Metadata,
+    #[cfg(not(target_arch = "wasm32"))]
+    simulation_source: Option<crate::circuit_flow::SourceEdit>,
     original_layout: pcbcraft_engine::schematic::fields::Layouts,
     appearance: std::collections::BTreeMap<String, fields::Appearance>,
     appearance_field: String,
@@ -82,6 +86,7 @@ enum Tab {
 #[derive(Clone, Copy)]
 enum LibraryAction {
     EditCopy,
+    EditLibrary,
     Sources,
 }
 
@@ -97,12 +102,57 @@ impl Edit {
         self.reveal_error = true;
     }
 
+    fn has_simulation_source(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.simulation_source.is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Keep the same transaction controls available above or below the property fields.
+    fn inline_actions(&mut self, ui: &mut Ui, current: &Self) -> bool {
+        if let Some(error) = &self.error {
+            ui.label(shell::error(error));
+        }
+        if !self.changed() {
+            return false;
+        }
+        let scope = self.scope();
+        let apply = pcbcraft_chrome::controls::named_button(ui, true, "Apply changes", format!("{scope}:apply")).clicked();
+        if pcbcraft_chrome::controls::named_button(ui, true, "Reset changes", format!("{scope}:reset")).clicked() {
+            *self = current.clone();
+        }
+        apply
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn simulation_source_changed(&self) -> bool {
+        self.simulation_source.as_ref().is_some_and(crate::circuit_flow::SourceEdit::changed)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn simulation_source_changed(&self) -> bool {
+        false
+    }
+
+    /// Present the source settings with the selected symbol's other instance properties.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn simulation_source_fields(&mut self, ui: &mut Ui) {
+        let scope = format!("{}:simulation", self.scope());
+        if let Some(source) = &mut self.simulation_source {
+            pcbcraft_chrome::controls::named_collapsing_unindented(ui, "simulation-source", "Simulation source", true, None, scope.clone(), |ui| {
+                source.show(ui, &scope)
+            });
+        }
+    }
+
     /// Keep pending changes distinguishable from a view-only inspection.
     fn changed(&self) -> bool {
         (&self.reference, &self.value, self.rotation) != (&self.original.0, &self.original.1, self.original.2)
             || self.position() != Ok(self.original_position)
             || self.designator_locked != self.original_designator_locked
             || self.metadata != self.original_metadata
+            || self.simulation_source_changed()
             || self.layouts().as_ref() != Ok(&self.original_layout)
     }
 
@@ -181,6 +231,8 @@ impl PcbApp {
             original_designator_locked: component.designator_locked(),
             metadata: component.metadata.clone(),
             original_metadata: component.metadata.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            simulation_source: crate::circuit_flow::SourceEdit::for_component(project.as_ref(), component, self.views.active.simulation.as_ref()),
             original_layout: symbol.field_layout.clone(),
             appearance: fields::appearances(&component.metadata, &symbol.field_layout, units),
             reference,
@@ -196,6 +248,18 @@ impl PcbApp {
             reveal_error: false,
             focused: false,
         })
+    }
+
+    /// Drop a drawing's unapplied draft once that drawing is no longer the single selection.
+    /// Called every frame before either card is drawn, so it also runs while Properties is
+    /// hidden or the Net Inspector holds the card: reselecting the drawing never restores an
+    /// edit made before the selection moved.
+    pub(super) fn drop_stale_graphic_draft(&mut self) {
+        let selected = self.views.active.schematic.selection.single_graphic();
+        let properties = &mut self.views.active.schematic.properties;
+        if properties.graphic_draft.as_ref().is_some_and(|draft| Some(draft.graphic_id()) != selected) {
+            properties.graphic_draft = None;
+        }
     }
 
     /// Keep the inspector's geometry stable across selection changes. A modal replaces its
@@ -225,6 +289,12 @@ impl PcbApp {
             }
         } else {
             self.views.active.schematic.properties.text_draft = None;
+        }
+        if self.views.active.schematic.selection.single_graphic().is_some() {
+            self.views.active.schematic.properties.draft = None;
+            if let Some(rect) = self.graphic_inspector(ui, canvas, area) {
+                return rect;
+            }
         }
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
         let Some(current) = self.read_property_edit() else {
@@ -306,6 +376,10 @@ impl PcbApp {
                 (Some(crate::sheet_parameters::Edit::Parameter(change)), Some(sheet)) => {
                     self.run(pcbcraft_engine::parameters::SET, &change.params(sheet, revision));
                 }
+                (Some(crate::sheet_parameters::Edit::PageReferences(mut params)), Some(_)) => {
+                    params["expected_revision"] = serde_json::json!(revision);
+                    self.run(pcbcraft_engine::page_references::SET, &params);
+                }
                 (Some(crate::sheet_parameters::Edit::Page(action)), Some(_)) => {
                     let view = self.views.active.id();
                     self.queue_view_action(ui.ctx(), view, crate::editor_windows::ViewAction::Browse(action));
@@ -324,7 +398,20 @@ impl PcbApp {
             .is_some_and(|part| part.part.is_some());
         let state = &mut self.views.active.schematic.properties;
         let mut edit = match state.draft.take() {
-            Some(edit) if edit.source == current.source && edit.symbol == current.symbol => edit,
+            Some(edit) if edit.source == current.source && edit.symbol == current.symbol => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let edit = if edit
+                    .simulation_source
+                    .as_ref()
+                    .zip(current.simulation_source.as_ref())
+                    .is_some_and(|(draft, current)| draft.needs_refresh(current))
+                {
+                    Edit { simulation_source: current.simulation_source.clone(), ..edit }
+                } else {
+                    edit
+                };
+                edit
+            }
             Some(edit) => {
                 if edit.changed() {
                     self.message = Some("Selection or revision changed; unapplied property edits were discarded.".into());
@@ -353,6 +440,12 @@ impl PcbApp {
                 if !enabled {
                     return;
                 }
+                let has_source = edit.has_simulation_source();
+                if has_source {
+                    apply |= edit.inline_actions(ui, &current);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                edit.simulation_source_fields(ui);
                 apply |= edit.fields(ui);
                 let scope = edit.scope();
                 chrome::field(ui, "Footprint", |ui| {
@@ -377,14 +470,8 @@ impl PcbApp {
                         ui.label(shell::error("Manufacturer part needs review"));
                     }
                 }
-                if let Some(error) = &edit.error {
-                    ui.label(shell::error(error));
-                }
-                if edit.changed() {
-                    apply |= pcbcraft_chrome::controls::named_button(ui, true, "Apply changes", format!("{scope}:apply")).clicked();
-                    if pcbcraft_chrome::controls::named_button(ui, true, "Reset changes", format!("{scope}:reset")).clicked() {
-                        edit = current.clone();
-                    }
+                if !has_source {
+                    apply |= edit.inline_actions(ui, &current);
                 }
                 ui.separator();
                 ui.label(shell::dim(format!("Unit {} · {} pins", edit.unit, edit.definition.unit(&edit.unit).map_or(0, |unit| unit.pins().len()))));
@@ -464,6 +551,12 @@ impl PcbApp {
         let mut params = json!({"symbol":edit.symbol,"reference":edit.reference,"value":edit.value,"rotation":edit.rotation,
             "metadata":edit.metadata,"field_layout":layouts,"designator_locked":edit.designator_locked,
             "x_nm":position.x_nm,"y_nm":position.y_nm,"auto_heal":self.preferences.auto_heal_wires,"expected_revision":edit.source.revision});
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(source) = &edit.simulation_source
+            && source.changed()
+        {
+            params["simulation_source"] = json!(source.settings()?);
+        }
         if let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = self.views.active.target() {
             params["sheet"] = json!(sheet.id());
         }
@@ -487,6 +580,8 @@ impl PcbApp {
         let footprint = self.package_label(&edit.component);
         let project = self.views.active.snapshot(&self.session);
         let scope = edit.scope();
+        let placed = crate::library_editors::placed::Placed::Symbol(edit.symbol.clone());
+        let library_refusal = (edit.tab == Tab::Library).then(|| self.placed_library_item(edit.source.view(), &placed).err()).flatten();
         let action = pcbcraft_chrome::catalog::property_form(ctx, "edit_fields", &title, 760.0, "OK", |ui| {
             ui.label(shell::dim(&edit.definition.name));
             chrome::named_tabs(
@@ -529,6 +624,8 @@ impl PcbApp {
                         }
                     });
                     apply |= position_apply;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    edit.simulation_source_fields(ui);
                 }
                 Tab::Terminals => {
                     if !can_choose {
@@ -554,6 +651,10 @@ impl PcbApp {
                     });
                     chrome::group(ui, "Library actions", |ui| {
                         let pending = "Apply or cancel pending property changes before opening library actions.";
+                        let refusal = if can_choose { library_refusal.as_deref() } else { Some(pending) };
+                        if crate::library_editors::placed::properties_button(ui, pcbcraft_engine::authoring::Kind::Symbol, &scope, refusal) {
+                            library_action = Some(LibraryAction::EditLibrary);
+                        }
                         if pcbcraft_chrome::controls::named_button(ui, can_choose, "Edit symbol copy…", format!("{scope}:edit_copy"))
                             .on_disabled_hover_text(pending)
                             .clicked()
@@ -567,7 +668,7 @@ impl PcbApp {
                             library_action = Some(LibraryAction::Sources);
                         }
                         ui.label(shell::dim(
-                            "Definition edits open as an independent copy. Updating or replacing the placed symbol is not implemented yet.",
+                            "Edit symbol copy starts an independent item. Placed parts take a newer library revision only through Libraries → Updates.",
                         ));
                     });
                 }
@@ -619,6 +720,12 @@ impl PcbApp {
                     LibraryAction::EditCopy => {
                         self.select(pcbcraft_engine::selection::Selection::one_symbol(edit.symbol.clone()));
                         if let Err(error) = self.fork_library_selection(pcbcraft_engine::authoring::Kind::Symbol) {
+                            edit.refuse(error);
+                            self.dialog = Dialog::EditFields(Box::new(edit));
+                        }
+                    }
+                    LibraryAction::EditLibrary => {
+                        if let Err(error) = self.request_placed_library_item(ctx, edit.source.view(), placed) {
                             edit.refuse(error);
                             self.dialog = Dialog::EditFields(Box::new(edit));
                         }

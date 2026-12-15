@@ -88,7 +88,7 @@ pub fn execute(root: &Path, plan: &Plan) -> Result<NativeSource, String> {
 /// behavior for real operations, including a partial/uncertain platform outcome.
 fn execute_with(root: &Path, plan: &Plan, trash: impl FnOnce(&Path) -> Result<(), String>) -> Result<NativeSource, String> {
     let lock = plan.directory.lock_file(".library-publish.pcbcraft-lock").map_err(|e| e.to_string())?;
-    lock.try_lock().map_err(|e| format!("Another publisher is using this library: {e}"))?;
+    crate::try_lock(&lock).map_err(|e| format!("Another publisher is using this library: {e}"))?;
     let _lock = super::publishing::Lock(lock);
     verify(root, plan)?;
     let recovery = tempfile::Builder::new().prefix(RECOVERY_PREFIX).tempdir_in(root).map_err(|e| e.to_string())?.keep();
@@ -333,7 +333,7 @@ mod tests {
         assert!(prepare(&root, &key).unwrap_err().contains("diagnostics"));
         std::fs::rename(recovery, root.parent().unwrap().join("retained-recovery")).unwrap();
         let lock = plan.directory.lock_file(".library-publish.pcbcraft-lock").unwrap();
-        lock.try_lock().unwrap();
+        crate::try_lock(&lock).unwrap();
         assert!(execute_with(&root, &plan, |_| panic!("must not trash")).unwrap_err().contains("publisher"));
         drop(lock);
         let path = &plan.removal.files[0];
@@ -865,7 +865,7 @@ mod tests {
             let used = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision };
             part.packages.insert(
                 "default".into(),
-                Package { name: "Default".into(), footprint: used, mapping: Default::default(), unconnected_pads: Vec::new() },
+                Package { name: "Default".into(), footprint: used, model: None, mapping: Default::default(), unconnected_pads: Vec::new() },
             );
         }
         let part = Session::new(record, false).unwrap().prepare(&catalog, &manifest, 0, false, false).unwrap().in_library(&on_disk()).unwrap();
@@ -913,8 +913,10 @@ mod tests {
         let Record::Part(part) = &mut record else { panic!() };
         part.name = "Packages the footprint".into();
         let used = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: 1 };
-        part.packages
-            .insert("default".into(), Package { name: "Default".into(), footprint: used, mapping: Default::default(), unconnected_pads: Vec::new() });
+        part.packages.insert(
+            "default".into(),
+            Package { name: "Default".into(), footprint: used, model: None, mapping: Default::default(), unconnected_pads: Vec::new() },
+        );
         let publication = Session::new(record, false).unwrap().prepare(&catalog, &manifest, 0, false, false).unwrap();
         super::super::publishing::publish(&other, &publication).unwrap();
         catalog.install("other", Arc::new(super::super::load(&other).unwrap())).unwrap();
