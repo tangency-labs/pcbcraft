@@ -35,6 +35,23 @@ fn ui_automation_ignores_detached_assistant_targets() {
     assert!(h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":"button:Dock Assistant"})).is_err());
 }
 
+#[test]
+fn embedded_assistant_keeps_its_project_title() {
+    for integrated in [false, true] {
+        let mut h = harness();
+        resistor_with_board_at_origin(&mut h);
+        h.ctx.set_embed_viewports(true);
+        h.state_mut().integrated_titlebar = integrated;
+        h.run();
+        click(&mut h, "Assistant");
+        click(&mut h, "Pop out Assistant");
+        h.run_steps(4);
+        let title = format!("{} — Assistant", h.state().session.project().unwrap().name);
+        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == title)));
+        h.get_by_label("Dock Assistant");
+    }
+}
+
 /// The pop-out inherits the desktop frame policy and its window controls target only the Assistant.
 #[test]
 fn detached_assistant_uses_the_host_titlebar_policy() {
