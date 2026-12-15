@@ -144,25 +144,27 @@ The left side lists the groups with their report status: **Pass**, **Fail** or
 **Incomplete**. Select a group to edit it, or use **New group**. **Remove group**
 removes the group, not its nets or pairs.
 
-For the selected group, enter its name and add members with **Add net** or
-**Add pair**; **Filter choices** narrows both lists by name or UUID. The net list
-shows active nets that belong to no differential pair, so a pair's nets are
-matched through the pair. Select a member row and use **Remove member** to drop
-it. Signal-path members are listed and can be removed, but are added through the
-[`matching_groups` commands](../formats/matching-groups.md#commands).
-**Compare to** chooses the tolerance basis: **Longest member** (`absolute`) or
-**Reference member** (`relative_to_reference`), and **Reference** chooses that
-member. **Tolerance** and the optional **Max pair skew** use the display length
-unit; a value can also name its unit, such as `0.5 mm` or `20 mil`. An unchanged
-value keeps its stored nanometres.
+For the selected group, enter its name. **Compare to** chooses the tolerance
+basis: **Longest member** (`absolute`) or **Reference member**
+(`relative_to_reference`), and **Reference** chooses that member. **Tolerance**
+and the optional **Max skew** (enabled by **Limit pair skew**) use the display
+length unit; a value can also name its unit, such as `0.5 mm` or `20 mil`. An
+unchanged value keeps its stored nanometres.
 
-The members table shows each member's kind, routed length, deviation from the
-target and, for a pair, its own skew, with a status such as **Pass**,
-**Fail: length**, **Fail: pair skew** or **Not measured**. Hover over a row, or
-select it, to read the measurement reasons. All values come from
-[`pcb.matching_group_report`](../formats/matching-groups.md#evaluating-groups);
-members added since the last Apply read **Apply to measure**. The window does not
-highlight copper on the canvas.
+The **Members** table across the window shows each member's kind, routed length,
+deviation from the target and, for a pair, its own skew, with a status of
+**Pass**, **Fail**, **Not measured**, **Not judged** or, for members added since
+the last Apply, **Not applied**. Hover over a row, or select it, to read what
+failed and the measurement reasons. All values come from
+[`pcb.matching_group_report`](../formats/matching-groups.md#evaluating-groups).
+Columns widen to fit their values; a narrow window scrolls the table sideways
+rather than shortening them. Add members with **Add net** or **Add pair**;
+**Filter choices** narrows both lists by name or UUID. The net list shows active
+nets that belong to no differential pair, so a pair's nets are matched through
+the pair. Select a member row and use **Remove member** to drop it. Signal-path
+members are listed and can be removed, but are added through the
+[`matching_groups` commands](../formats/matching-groups.md#commands). The window
+does not highlight copper on the canvas.
 
 **Apply** and **Remove group** each run one revision-checked
 `matching_groups.create`, `matching_groups.update` or `matching_groups.remove`

@@ -296,24 +296,26 @@ fn status_label(report: Option<&Value>) -> String {
     }
 }
 
-/// One member's status from its report row, with its reasons for hover and the detail line.
-/// A failed check names what failed; an unmeasured member names its measurement status; a
-/// measured member that cannot be judged yet says so. A member without a row is not measured
-/// until the group is applied.
+/// One member's short status for the table, and the details shown on hover and below the
+/// table for the selected row: what failed or the measurement status, then the report's
+/// reasons. A failed check reads Fail; an unmeasured member, Not measured; a measured member
+/// that cannot be judged yet, Not judged. A member without a row is Not applied: it is
+/// measured once the group is applied.
 fn member_status(row: Option<&Value>) -> (String, Vec<String>) {
-    let Some(row) = row else { return ("Apply to measure".into(), Vec::new()) };
-    let reasons: Vec<String> = row["reasons"].as_array().into_iter().flatten().filter_map(|reason| reason.as_str().map(str::to_owned)).collect();
-    let failures: Vec<&str> = row["failures"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let status = if !failures.is_empty() {
-        format!("Fail: {}", failures.iter().map(|failure| failure.replace('_', " ")).collect::<Vec<_>>().join(", "))
+    let Some(row) = row else { return ("Not applied".into(), vec!["Apply to measure this member.".into()]) };
+    let failures: Vec<String> =
+        row["failures"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|failure| failure.replace('_', " ")).collect();
+    let (status, detail) = if !failures.is_empty() {
+        ("Fail", Some(format!("Fails: {}", failures.join(", "))))
     } else if row["status"] != "measured" {
-        format!("Not measured: {}", row["status"].as_str().unwrap_or("unavailable").replace('_', " "))
+        ("Not measured", Some(format!("Measurement: {}", row["status"].as_str().unwrap_or("unavailable").replace('_', " "))))
     } else if row["within_tolerance"] == true && (row["pair_skew"].is_null() || row["pair_skew"]["within_limit"] == true) {
-        "Pass".into()
+        ("Pass", None)
     } else {
-        "Not judged".into()
+        ("Not judged", None)
     };
-    (status, reasons)
+    let reasons = row["reasons"].as_array().into_iter().flatten().filter_map(|reason| reason.as_str().map(str::to_owned));
+    (status.into(), detail.into_iter().chain(reasons).collect())
 }
 
 /// The table cells of one member: kind, name (marked when it is the reference), routed
@@ -386,37 +388,49 @@ fn group_list(ui: &mut egui::Ui, edit: &Edit, enabled: bool, dirty: bool, scope:
     });
 }
 
-/// Draw the selected group's fields: name, members with their report values, the add-member
-/// choosers, tolerance basis, reference, tolerance and pair skew limit.
-fn group_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str, actions: &mut Actions) {
+/// Draw the selected group's own fields: name, tolerance basis, reference, tolerance and
+/// pair skew limit, sharing one label column wide enough for their labels.
+fn group_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str) {
     let title = if edit.selected.is_some() { "Group" } else { "New group" };
     form::section(ui, title, |ui| {
         ui.add_enabled_ui(enabled, |ui| {
-            properties::named_text(ui, "Group name", &mut edit.draft.name, format!("{scope}:name"));
+            properties::label_column(ui, ui.available_width() * 0.4, |ui| {
+                properties::named_text(ui, "Group name", &mut edit.draft.name, format!("{scope}:name"));
+                tolerance_fields(ui, edit, scope);
+            });
+        });
+    });
+}
+
+/// Draw the members across the window's width: the table with the report's values, the
+/// selected row's details, Remove member, the add-member choosers and Discard changes.
+fn members_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str, actions: &mut Actions) {
+    form::section(ui, "Members", |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
             let rows: Vec<form::TableRow> = edit
                 .draft
                 .members
                 .iter()
                 .map(|member| {
                     let row = edit.member_report(member);
-                    let (_, reasons) = member_status(row);
+                    let (_, details) = member_status(row);
                     form::TableRow {
                         name: format!("{} {}", kind_label(member), edit.member_name(member)),
                         target: member_key(member),
                         cells: member_cells(edit.member_name(member), member, edit.draft.reference == Some(*member), row, edit.unit),
                         selected: edit.member == Some(*member),
-                        hover: (!reasons.is_empty()).then(|| reasons.join("\n")),
+                        hover: (!details.is_empty()).then(|| details.join("\n")),
                     }
                 })
                 .collect();
-            let columns = [("Kind", 0.6), ("Member", 2.), ("Length", 1.), ("Deviation", 1.), ("Pair skew", 1.), ("Status", 1.4)];
+            let columns = [("Kind", 0.6), ("Member", 2.), ("Length", 1.), ("Deviation", 1.), ("Pair skew", 1.), ("Status", 1.)];
             if let Some(index) = form::table(ui, "matching_group_members", &columns, "No members", &rows, &format!("{scope}:member")) {
                 edit.member = edit.draft.members.get(index).copied();
             }
             if let Some(member) = edit.member {
-                let (_, reasons) = member_status(edit.member_report(&member));
-                for reason in reasons {
-                    ui.label(shell::dim(reason));
+                let (_, details) = member_status(edit.member_report(&member));
+                for detail in details {
+                    ui.label(shell::dim(detail));
                 }
             }
             ui.horizontal(|ui| {
@@ -429,8 +443,7 @@ fn group_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str, ac
                     }
                 }
             });
-            add_members(ui, edit, scope);
-            tolerance_fields(ui, edit, scope);
+            properties::label_column(ui, ui.available_width() * 0.4, |ui| add_members(ui, edit, scope));
             let discard = controls::named_button(ui, edit.changed(), "Discard changes", format!("{scope}:discard"));
             actions.discard = discard.clicked();
         });
@@ -487,7 +500,7 @@ fn tolerance_fields(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
     });
     controls::named_checkbox(ui, &mut edit.draft.skew_enabled, "Limit pair skew", format!("{scope}:skew:enabled"));
     let enabled = edit.draft.skew_enabled;
-    properties::field(ui, &format!("Max pair skew ({symbol})"), |ui| {
+    properties::field(ui, &format!("Max skew ({symbol})"), |ui| {
         let field = form::length_field(ui, &mut edit.draft.skew.text, enabled, "Max pair skew");
         automation::publish(ui, &field, format!("{scope}:skew"));
     });
@@ -560,27 +573,30 @@ impl PcbApp {
         let scope = format!("matching_groups:{}", edit.source.view().0);
         let mut actions = Actions::default();
         let action = catalog::settings_form_width(ctx, crate::dialog_target!("matching_groups"), "Matching groups", 960., "Apply", can_apply, |ui| {
-            egui::ScrollArea::vertical().id_salt("matching_group_form").auto_shrink([false, false]).show(ui, |ui| {
-                pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                if !current {
-                    ui.label(shell::error("The board changed. Discard changes or close and reopen Matching groups."));
-                }
-                if let Some(error) = &edit.error {
-                    ui.label(shell::error(error));
-                }
-                if preparing && current {
-                    ui.label("Checking native document capacity…");
-                }
-                if dirty && let Err(error) = &candidate {
-                    ui.label(shell::dim(error));
-                }
-                let enabled = current && !preparing;
-                properties::split(ui, |ui, column| {
-                    if column == 0 {
-                        group_list(ui, &edit, enabled, dirty, &scope, &mut actions);
-                    } else {
-                        group_form(ui, &mut edit, enabled, &scope, &mut actions);
+            form::body(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("matching_group_form").auto_shrink([false, false]).show(ui, |ui| {
+                    pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
+                    if !current {
+                        ui.label(shell::error("The board changed. Discard changes or close and reopen Matching groups."));
                     }
+                    if let Some(error) = &edit.error {
+                        ui.label(shell::error(error));
+                    }
+                    if preparing && current {
+                        ui.label("Checking native document capacity…");
+                    }
+                    if dirty && let Err(error) = &candidate {
+                        ui.label(shell::dim(error));
+                    }
+                    let enabled = current && !preparing;
+                    properties::split(ui, |ui, column| {
+                        if column == 0 {
+                            group_list(ui, &edit, enabled, dirty, &scope, &mut actions);
+                        } else {
+                            group_form(ui, &mut edit, enabled, &scope);
+                        }
+                    });
+                    members_form(ui, &mut edit, enabled, &scope, &mut actions);
                 });
             });
         });

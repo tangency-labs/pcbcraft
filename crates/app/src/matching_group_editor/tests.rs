@@ -214,6 +214,48 @@ fn bytes(app: &PcbApp) -> Documents {
     encode_documents(app.session.snapshot().unwrap()).unwrap()
 }
 
+/// The texts the window draws for its fields, table headings and table cells.
+fn window_texts(h: &Harness<'_, PcbApp>) -> (Vec<String>, Vec<String>) {
+    let edit = window(h);
+    let symbol = edit.unit.symbol();
+    let labels = ["Group name", "Compare to", "Reference", "Add net", "Add pair"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain([format!("Tolerance ({symbol})"), format!("Max skew ({symbol})")])
+        .collect();
+    let mut cells: Vec<String> = ["Group", "Status", "Kind", "Member", "Length", "Deviation", "Pair skew"].map(str::to_owned).into_iter().collect();
+    for group in &edit.groups {
+        cells.extend([group.name.clone(), status_label(edit.group_report(group.id))]);
+    }
+    for member in &edit.draft.members {
+        let reference = edit.draft.reference == Some(*member);
+        cells.extend(
+            member_cells(edit.member_name(member), member, reference, edit.member_report(member), edit.unit)
+                .into_iter()
+                .filter(|cell| !cell.is_empty()),
+        );
+    }
+    (labels, cells)
+}
+
+/// No drawn field label or table text of the window is elided, and every field label is
+/// drawn. Table rows below the visible part of the form may be left unpainted.
+fn assert_unelided(h: &Harness<'_, PcbApp>) {
+    let (labels, cells) = window_texts(h);
+    let mut drawn = BTreeSet::new();
+    for shape in &h.output().shapes {
+        if let egui::Shape::Text(text) = &shape.shape
+            && (labels.contains(&text.galley.job.text) || cells.contains(&text.galley.job.text))
+        {
+            assert!(!text.galley.elided, "{} is elided at {:?}", text.galley.job.text, h.ctx.content_rect().size());
+            drawn.insert(text.galley.job.text.clone());
+        }
+    }
+    for label in &labels {
+        assert!(drawn.contains(label), "{label} is drawn at {:?}", h.ctx.content_rect().size());
+    }
+}
+
 /// The create parameters for a group of both pairs and the fifth net.
 fn mipi(fixture: &Fixture) -> Value {
     json!({"name": "MIPI CSI", "members": [{"kind": "net", "net": fixture.nets[4]}, {"kind": "pair", "pair": fixture.pairs[0]},
@@ -276,6 +318,12 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
         }
     }
     assert!(h.query_all_by_label(&status_label(Some(&evaluated))).next().is_some(), "the group list shows {}", evaluated["status"]);
+    assert_unelided(h);
+    h.set_size(egui::vec2(1000., 700.));
+    h.run();
+    assert_unelided(h);
+    h.set_size(egui::vec2(1600., 1000.));
+    h.run();
 
     let revision = h.state().session.revision();
     click(h, &format!("{scope}:remove"));

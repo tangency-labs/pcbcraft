@@ -132,18 +132,23 @@ pub struct TableRow {
 
 /// A selectable read-only table inside a form, on the shared table card with its headings,
 /// row rules and selection fill. `columns` are `(heading, weight)` pairs; no column gets
-/// narrower than its heading. Cells are plain labels that leave clicks to the row, so the
+/// narrower than its heading or its widest cell, so no text is elided: a card too narrow for
+/// them scrolls sideways instead. Cells are plain labels that leave clicks to the row, so the
 /// whole row selects and stays readable by accessibility. The table adds no vertical scroll
 /// area, keeping the form's single scroll owner, as [`rows`] does. Each row is published as
 /// `{handle}:{target}`. Returns the index of the row clicked this frame; the host owns the
 /// selection and every value shown.
 pub fn table(ui: &mut Ui, id: &str, columns: &[(&str, f32)], empty: &str, rows: &[TableRow], handle: &str) -> Option<usize> {
     let t = solidcraft_theme::Tokens::get();
-    let font = crate::fonts::semibold(t.font_small);
+    let heading_font = crate::fonts::semibold(t.font_small);
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    let measure = |text: &str, font: &egui::FontId| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), t.text).size().x.ceil();
     let columns: Vec<_> = columns
         .iter()
-        .map(|(heading, weight)| {
-            let width = ui.painter().layout_no_wrap((*heading).to_owned(), font.clone(), t.form_dim).size().x.ceil();
+        .enumerate()
+        .map(|(index, (heading, weight))| {
+            let cells = rows.iter().filter_map(|row| row.cells.get(index)).map(|text| measure(text, &body_font) + t.space_16);
+            let width = cells.fold(measure(heading, &heading_font), f32::max);
             kit::Column::new(heading, *weight).flex().min_content_width(width)
         })
         .collect();
