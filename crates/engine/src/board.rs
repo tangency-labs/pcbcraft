@@ -52,6 +52,7 @@ std::thread_local! {
 pub mod matching_groups;
 pub mod matching_objects;
 pub mod materials;
+pub mod model_states;
 pub mod movement;
 pub mod near;
 pub mod orientation;
@@ -86,6 +87,7 @@ mod side_tests;
 pub mod silkscreen;
 pub mod slot;
 pub mod specctra;
+pub mod statistics;
 pub mod stitch;
 pub mod teardrop;
 pub mod test_points;

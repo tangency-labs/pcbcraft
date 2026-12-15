@@ -358,6 +358,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::impedance::ESTIMATE_IMPEDANCE => json!({"board":board,"side":"front","width_nm":300_000,"cover":"none"}),
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
             board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
+            // A read with a figure or a reason in every field, checked in board::statistics::tests.
+            board::statistics::STATISTICS => json!({"board":board}),
             board::placement_report::PLACEMENT_REPORT => {
                 // A read: both hosts give the same report or the same refusal, never a scope
                 // refusal. The reported figures are checked in board::placement_report::tests.
@@ -371,6 +373,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             net_classes::RESOLVE => json!({"classes":[]}),
             board::matching_groups::INSPECT => json!({"board":board}),
+            board::model_states::INSPECT_MODEL_STATES => json!({"board":board}),
             board::matching_groups::report::REPORT => json!({"board":board}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::FIND_CLASS_CANDIDATES => json!({"pattern":"REV*"}),

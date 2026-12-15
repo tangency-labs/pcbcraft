@@ -1343,18 +1343,23 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// Group via hits, plated pad drills and finished plated slots by tool diameter.
+    /// The plated and non-plated holes exactly as the drill files list them.
+    pub(super) fn drill_census(self) -> Result<[DrillHits; 2], String> {
+        Ok([self.plated_drill_hits()?, self.non_plated_drill_hits()?])
+    }
+
+    /// Group via hits, plated pad drills and finished plated slots by written tool diameter.
     fn plated_drill_hits(self) -> Result<DrillHits, String> {
         let mut holes = DrillHits::new();
         for via in self.vias() {
-            holes.entry(via.drill_nm).or_default().push([via.at; 2]);
+            holes.entry(written_drill_nm(via.drill_nm)).or_default().push([via.at; 2]);
         }
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
             if let Some(drill) = pad.drill_nm {
                 if drill < DRILL_UNIT_NM / 2 {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
-                holes.entry(drill).or_default().push([pad.center; 2]);
+                holes.entry(written_drill_nm(drill)).or_default().push([pad.center; 2]);
             }
             if let Some(slot) = pad.plated_slot {
                 add_routed_opening(&mut holes, slot, "Plated")?;
@@ -1377,7 +1382,7 @@ impl BoardView<'_> {
                         hole.diameter_nm, footprint.id
                     ));
                 }
-                holes.entry(hole.diameter_nm).or_default().push([hole.center; 2]);
+                holes.entry(written_drill_nm(hole.diameter_nm)).or_default().push([hole.center; 2]);
             }
             for (_, slot) in footprint.mechanical_slots(definition) {
                 add_routed_opening(&mut holes, slot, "Non-plated")?;
@@ -1387,8 +1392,10 @@ impl BoardView<'_> {
     }
 }
 
-/// Tool diameter mapped to the cap centres of each finished opening. Equal centres are a drill.
-type DrillHits = BTreeMap<i64, Vec<[Point; 2]>>;
+/// Written tool diameter mapped to the cap centres of each finished opening. Equal centres are a
+/// drill. Keyed by [`written_drill_nm`], so diameters that round to the same 0.001 mm size share one
+/// tool instead of declaring that size twice.
+pub(super) type DrillHits = BTreeMap<i64, Vec<[Point; 2]>>;
 
 /// Preserve a finished slot, refusing widths or cap centres lost before output.
 fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSlot, plating: &str) -> Result<(), String> {
@@ -1400,12 +1407,12 @@ fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSl
     if start == end && slot.length_nm() != width {
         return Err(format!("{plating} slot endpoints coincide on the board coordinate grid."));
     }
-    holes.entry(width).or_default().push([start, end]);
+    holes.entry(written_drill_nm(width)).or_default().push([start, end]);
     Ok(())
 }
 
 /// Decimal places of drill tool diameters (0.001 mm). Hole and slot sizes are rounded to this.
-const DRILL_DECIMALS: usize = 3;
+pub(super) const DRILL_DECIMALS: usize = 3;
 const DRILL_UNIT_NM: i64 = 10_i64.pow(6 - DRILL_DECIMALS as u32);
 /// Decimal places of drill and machining coordinates: whole nanometres, the same resolution as
 /// the Gerber layers (format 4.6), so a hole centre is written exactly in any output frame and

@@ -697,6 +697,7 @@ fn board_cases(coverage: &mut Coverage) {
     let board = &state["project"]["boards"][0]["id"];
     // Before any footprints are placed, the board has a well-defined empty accepted netlist.
     coverage.run(&s, &[("pcb.export_netlist", Payload("netlist"), json!({"board":board,"dry_run":true}))]);
+    coverage.run(&s, &[("pcb.board_statistics", Payload("statistics"), json!({"board":board,"format":"csv"}))]);
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let outline = &layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"];
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
@@ -1165,6 +1166,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
     ("no authored differential pair in the board fixture; crates/mcp/src/tests.rs compares a pair route over both dispatchers", &["pcb.route_pair"]),
     (
+        "no board fixture with two routable nets on separate pads; crates/app/src/live_control.rs checks that bundle routes run on the copper worker",
+        &["pcb.route_bundle"],
+    ),
+    (
         "desktop defers matching-group edits to its own edit worker; this harness does not compare that path",
         &["matching_groups.create", "matching_groups.remove", "matching_groups.update"],
     ),
@@ -1223,6 +1228,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.fanout_pads",
             "pcb.feature_catalog",
             "pcb.inspect_layer_groups",
+            "pcb.inspect_model_states",
             "pcb.inspect_region",
             "pcb.inspect_zone_fill",
             "pcb.measure_routes",

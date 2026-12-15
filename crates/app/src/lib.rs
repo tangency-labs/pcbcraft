@@ -45,6 +45,7 @@ mod board_reference_check;
 mod board_rules;
 mod board_select_matching;
 mod board_setup;
+mod board_statistics;
 mod board_tracks;
 mod board_update;
 mod board_view_presets;
@@ -261,7 +262,7 @@ fn display_version() -> String {
 fn utilities(
     ui: &mut Ui,
     width: f32,
-    assistant: Option<(bool, bool)>,
+    assistant: Option<(bool, pcbcraft_chrome::assistant::Status)>,
     update: Option<&str>,
     preferences_shortcut: &str,
     assistant_shortcut: &str,
@@ -296,8 +297,8 @@ fn utilities(
     let _ = update;
     picked.preferences = menu::quick_action(ui, MenuIcon::Settings, "Preferences", preferences_shortcut, true).clicked();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((open, ready)) = assistant {
-        picked.assistant = pcbcraft_chrome::assistant::toolbar(ui, open, ready, assistant_shortcut);
+    if let Some((open, status)) = assistant {
+        picked.assistant = pcbcraft_chrome::assistant::toolbar(ui, open, status, assistant_shortcut);
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (assistant, assistant_shortcut);
@@ -367,6 +368,8 @@ enum Dialog {
     Variants(Box<assembly_variants::Table>),
     /// The BOM table with its build, row mode and export format.
     Bom(Box<assembly_export::Table>),
+    /// Board size, counts and smallest features, captured when the window opened.
+    Statistics(Box<board_statistics::Report>),
     AddLibrary(Option<String>),
     DeleteLibrary(native_sources::lifecycle::DeleteDraft),
     #[cfg(not(target_arch = "wasm32"))]
@@ -436,6 +439,8 @@ enum Dialog {
     EditFields(Box<properties::Edit>),
     /// Closing a definition or quitting protects authoring documents separately from the project.
     LibraryClose(Option<u64>),
+    /// Ask before another placed part's library item replaces a changed one in the editor pane.
+    LibraryReplace(library_editors::placed::Replacement),
     LibraryProperties(u64, ViewId),
     LibraryArray(Box<library_editors::editing::ArrayDraft>),
     LibraryCourtyard(Box<library_editors::courtyard::CourtyardDraft>),
@@ -1523,6 +1528,7 @@ impl PcbApp {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
+            Dialog::Statistics(report) => self.views.owner(report.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
@@ -1650,11 +1656,11 @@ impl PcbApp {
 
     /// The Assistant's app-bar state where this host supports it and the toolbar preference
     /// shows it: whether its view is open in the workspace, and whether an agent is answering.
-    fn assistant_toolbar(&self) -> Option<(bool, bool)> {
+    fn assistant_toolbar(&self) -> Option<(bool, pcbcraft_chrome::assistant::Status)> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.assistant.toolbar_visible() {
-            let (open, ready) = self.assistant.toolbar_state();
-            return Some((open && !self.home, ready));
+            let (open, status) = self.assistant.toolbar_state();
+            return Some((open && !self.home, status));
         }
         None
     }
@@ -2723,6 +2729,7 @@ impl PcbApp {
                             &label,
                             edited.as_ref(),
                             &self.keymap,
+                            Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
                         );
                         #[cfg(not(target_arch = "wasm32"))]
                         if let Some(flow) = &self.views.active.simulation {
@@ -3019,6 +3026,10 @@ impl PcbApp {
 
             (None, Click::WireEdit(action, leg)) => self.edit_wire(action, &leg),
             (None, Click::JoinWires(join)) => self.join_wires(&join),
+            (None, Click::EditLibrarySymbol(symbol, ctx)) => {
+                self.select(Selection::one_symbol(symbol.clone()));
+                self.message = self.request_placed_library_item(&ctx, source.view(), library_editors::placed::Placed::Symbol(symbol)).err();
+            }
             (None, Click::Edit(action, symbol)) => {
                 self.select(Selection::one_symbol(symbol));
                 self.edit_selected(action);
@@ -3561,6 +3572,7 @@ impl PcbApp {
             Dialog::ComponentTable(table) => self.component_table_dialog(ctx, table),
             Dialog::Variants(table) => self.variants_dialog(ctx, table),
             Dialog::Bom(table) => self.bom_dialog(ctx, table),
+            Dialog::Statistics(report) => self.statistics_dialog(ctx, report),
             Dialog::NativePart(edit) => self.native_part_properties_dialog(ctx, *edit),
             Dialog::AddLibrary(source) => self.add_library_dialog(ctx, source),
             Dialog::DeleteLibrary(draft) => self.delete_library_dialog(ctx, draft),
@@ -3610,6 +3622,7 @@ impl PcbApp {
             }
             Dialog::EditFields(edit) => self.symbol_properties_dialog(ctx, *edit),
             Dialog::LibraryClose(id) => self.library_close_dialog(ctx, id),
+            Dialog::LibraryReplace(request) => self.library_replace_dialog(ctx, request),
             Dialog::LibraryProperties(id, view) => self.library_properties_dialog(ctx, id, view),
             Dialog::LibraryPublish(draft) => self.library_publish_dialog(ctx, draft),
             Dialog::PartReference(state) => self.part_reference_dialog(ctx, *state),

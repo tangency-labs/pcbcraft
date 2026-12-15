@@ -45,6 +45,8 @@ pub(super) enum Kind {
     Drawing,
     /// One DXF drawing, or a ZIP of one drawing per layer.
     Dxf,
+    /// One board statistics file from the statistics window.
+    Statistics,
 }
 
 impl Kind {
@@ -56,6 +58,7 @@ impl Kind {
             Self::Bom => "BOM file",
             Self::Drawing => "assembly drawing",
             Self::Dxf => "DXF",
+            Self::Statistics => "board statistics",
         }
     }
 
@@ -67,6 +70,7 @@ impl Kind {
             Self::Bom => "BOM export",
             Self::Drawing => "assembly drawing export",
             Self::Dxf => "DXF export",
+            Self::Statistics => "board statistics export",
         }
     }
 }
@@ -76,6 +80,7 @@ impl Kind {
 pub(super) fn media_type(name: &str) -> &'static str {
     match name.rsplit_once('.').map(|(_, extension)| extension) {
         Some("csv") => "text/csv",
+        Some("json") => "application/json",
         Some("tsv") => "text/tab-separated-values",
         Some("html") => "text/html",
         Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -246,6 +251,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Bom => ("Save BOM", "BOM file"),
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
         Kind::Dxf => ("Save DXF", if extension == "dxf" { "DXF drawing" } else { "Zip archive" }),
+        Kind::Statistics => ("Save board statistics", "Report file"),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {

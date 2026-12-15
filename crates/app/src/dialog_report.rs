@@ -167,6 +167,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), fixed(dialog_target!("component_table", "close"))),
         Dialog::Variants(_) => ("variants", Some("Assembly variants"), fixed(dialog_target!("variants", "close"))),
         Dialog::Bom(_) => ("bom", Some("Bill of materials"), fixed(dialog_target!("bom", "close"))),
+        Dialog::Statistics(_) => ("statistics", Some("Board statistics"), fixed(dialog_target!("statistics", "close"))),
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::ViaZoneNet(_) => (VIA_ZONE_NET, None, None),
         Dialog::CommandSearch(_) => (COMMAND_SEARCH, Some("Search commands"), None),
@@ -228,6 +229,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
             Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }),
             fixed(dialog_target!("library_close", "cancel")),
         ),
+        Dialog::LibraryReplace(_) => ("library_replace", Some("Unpublished changes"), fixed(dialog_target!("library_replace", "cancel"))),
         Dialog::LibraryProperties(_, view) => {
             ("library_properties", Some("Library Properties"), owned(format!("definition_properties:{}:close", view.0)))
         }
@@ -362,6 +364,7 @@ mod tests {
             | Dialog::SaveEncoding
             | Dialog::Name { .. }
             | Dialog::LibraryClose(_)
+            | Dialog::LibraryReplace(_)
             | Dialog::LibraryProperties(..)
             | Dialog::SaveChanges(_)
             | Dialog::NewLibrary(_)
@@ -376,6 +379,7 @@ mod tests {
             | Dialog::ComponentTable(_)
             | Dialog::Variants(_)
             | Dialog::Bom(_)
+            | Dialog::Statistics(_)
             | Dialog::NoConnects(_)
             | Dialog::Sheet(_)
             | Dialog::Text(_)
@@ -443,6 +447,7 @@ mod tests {
             Dialog::SaveChanges(crate::unsaved::Then::Close),
             Dialog::NewLibrary(Default::default()),
             Dialog::Report(Box::default()),
+            Dialog::LibraryReplace(crate::library_editors::placed::Replacement::for_test()),
         ];
         dialogs.push(Dialog::Updates);
         #[cfg(not(target_arch = "wasm32"))]
@@ -466,8 +471,18 @@ mod tests {
                 kinds.push(kind);
             }
         }
-        let shared =
-            ["about", "save_as", "library_close", "rename_project", "name", "library_properties", "save_changes", "new_library", "report_issue"];
+        let shared = [
+            "about",
+            "save_as",
+            "library_close",
+            "rename_project",
+            "name",
+            "library_properties",
+            "save_changes",
+            "new_library",
+            "report_issue",
+            "library_replace",
+        ];
         assert_eq!(kinds[..shared.len()], shared);
         assert!(describe(&Dialog::None).is_none());
         assert_eq!(checked(&Dialog::None), Checked::NotOpen);
