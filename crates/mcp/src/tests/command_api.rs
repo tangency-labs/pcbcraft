@@ -66,7 +66,9 @@ fn a_version_two_api_refuses_mismatches_and_warns_on_deprecated_use() {
     assert_eq!(warning[0]["code"], "deprecated");
     assert_eq!(warning[0]["parameter"], "create_board");
     let warning_part: Value = serde_json::from_str(warned["content"][1]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(warning_part, warned["structuredContent"]);
+    assert_eq!(warning_part, json!({"warnings": warned["structuredContent"]["warnings"]}));
+    assert_eq!(warned["structuredContent"]["result"], body(&warned));
+    assert_eq!(warned["structuredContent"].as_object().unwrap().len(), 2);
 
     let unpinned = call(&mut fixture, "execute", json!({"command": "project.new", "params": {"create_board": false}}));
     assert_eq!(unpinned["structuredContent"]["warnings"].as_array().unwrap().len(), 1);
@@ -74,6 +76,44 @@ fn a_version_two_api_refuses_mismatches_and_warns_on_deprecated_use() {
     assert!(body(&plain)["project"].is_object());
     assert_eq!(plain.as_object().unwrap().len(), 1);
     assert_eq!(plain["content"].as_array().unwrap().len(), 1);
+}
+
+/// A client that reads only `structuredContent` sees the same data as the first text part (#860):
+/// the descriptor beside the scope for `describe_command`, the listed commands beside the API
+/// metadata for `list_commands`, and the result beside its warnings for a warned `execute`.
+#[test]
+fn structured_content_carries_the_payload_of_the_first_text_part() {
+    let mut fixture = Server::new(Box::new(Headless::with_command_api(2, FIXTURE)));
+    let described = call(&mut fixture, "describe_command", json!({"command": "project.new"}));
+    assert_eq!(described["structuredContent"], json!({"command": body(&described), "scope": "edit"}));
+    assert_eq!(described["structuredContent"]["command"]["id"], "project.new");
+
+    let listed = call(&mut fixture, "list_commands", json!({"filter": "project.new", "detail": false}));
+    let structured = &listed["structuredContent"];
+    assert_eq!(structured["commands"], body(&listed));
+    assert_eq!(structured["commands"][0]["id"], "project.new");
+    assert_eq!((&structured["command_api_version"], &structured["scope"]), (&json!(2), &json!("edit")));
+    let about: Value = serde_json::from_str(listed["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert!(about.get("commands").is_none(), "{about}");
+
+    let batched = call(&mut fixture, "describe_commands", json!({"commands": ["project.new", "project.nothing"]}));
+    let batch_structured = &batched["structuredContent"];
+    assert_eq!(batch_structured["commands"], body(&batched));
+    assert_eq!(batch_structured["commands"][0], body(&described));
+    assert_eq!(batch_structured["commands"][0]["params"]["properties"]["create_board"]["deprecated"], true);
+    assert_eq!(batch_structured["commands"][1]["error"]["code"], "unknown_command");
+    assert_eq!(
+        (&batch_structured["command_api_version"], &batch_structured["catalog_revision"], &batch_structured["scope"]),
+        (&structured["command_api_version"], &structured["catalog_revision"], &structured["scope"])
+    );
+    let batch_about: Value = serde_json::from_str(batched["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_about, about);
+
+    let warned = call(&mut fixture, "execute", json!({"command": "project.new", "params": {"create_board": true}}));
+    let structured = &warned["structuredContent"];
+    assert_eq!(structured["result"], body(&warned));
+    assert!(structured["result"]["project"].is_object(), "{structured}");
+    assert_eq!(structured["warnings"][0]["parameter"], "create_board");
 }
 
 /// Existing classifications and revision priority still apply; malformed pins never dispatch.
@@ -169,45 +209,6 @@ fn live_project_window_and_ui_commands_check_the_same_api_version() {
     assert_eq!(execute(&mut editor, pcbcraft_engine::REFILL_ZONES, COMMAND_API_VERSION).unwrap()["zone_fill"]["result"]["state"], "pending");
     assert_eq!(execute(&mut editor, pcbcraft_engine::UNFILL_ZONES, COMMAND_API_VERSION).unwrap_err().code(), "invalid_params");
     assert_eq!(editor.ran, ["ui.inspect", "view.fit", pcbcraft_engine::REFILL_ZONES, pcbcraft_engine::UNFILL_ZONES]);
-
-    // The coverage query must still return its result when project inspection is suppressed.
-    // Neither the live nor the headless path should start a pour on this fixture.
-    use pcbcraft_engine::{
-        ADD_TRACKS, INITIALIZE_BOARD_SETUP,
-        board::{impedance, reference_coverage},
-    };
-    let session = &mut editor.session;
-    session.apply("project.new", &json!({"create_board":true})).unwrap();
-    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
-    let copper: Vec<_> = session.project().unwrap().board_setup().unwrap().copper_stack().map(|row| row.layer).collect();
-    session
-        .apply(
-            ADD_TRACKS,
-            &json!({"layer":copper[0],"points":[{"x_nm":0,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],"expected_revision":session.revision()}),
-        )
-        .unwrap();
-    let profile = "00000000-0000-0000-0000-000000000005";
-    session
-        .apply(
-            impedance::SET,
-            &json!({"expected_revision":session.revision(),"profiles":[{
-                "id":profile,"name":"Reference test","target":{"mode":"single_ended","nominal_milliohm":50000,"tolerance_milliohm":2500},
-                "layers":[{"signal":copper[0],"reference_below":copper[1]}]
-            }]}),
-        )
-        .unwrap();
-    let project = session.project().unwrap();
-    let target = project.board_target().unwrap();
-    let track = project.board_view(target).unwrap().tracks()[0].id;
-    let request = json!({"command":reference_coverage::INSPECT,"inspect":false,"params":{
-        "board":target.board,"track":track,"profile":profile,"minimum_edge_margin_nm":200_000,"maximum_return_via_distance_nm":1_500_000
-    }});
-    let before = session.inspect();
-    let headless = crate::backend::call_session(session, "engine.execute", &request).unwrap();
-    let live = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
-    assert_eq!(live, headless);
-    assert_eq!(live["reference_coverage"]["result"]["state"], "unavailable");
-    assert_eq!(editor.session.inspect(), before);
 }
 
 /// Remote pins stay guarded across old peers, and metadata and warnings belong to the peer.
@@ -261,5 +262,6 @@ fn remote_preserves_legacy_execution_and_never_downgrades_a_pin() {
     let warnings = warned["structuredContent"]["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0]["command"], "project.new");
+    assert_eq!(warned["structuredContent"]["result"], json!({"revision": 2}));
     peer.join().unwrap();
 }

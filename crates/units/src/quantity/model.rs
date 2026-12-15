@@ -92,9 +92,20 @@ pub fn definition_for_unit(unit: &str) -> Option<QuantityDefinition> {
 
 /// Require an exact canonical decimal and a known base-unit identifier.
 /// This validation needs no project, category, UI or installed library source.
+///
+/// Errors name the rule that failed. A value that is a different spelling of a canonical
+/// decimal, such as `1.0`, is refused rather than rewritten, and the error quotes the
+/// canonical spelling to store instead (`1`). An unknown unit is reported on its own.
 pub fn validate_quantity(value: &str, unit: &str) -> Result<(), String> {
-    if !super::decimal(value) || definition_for_unit(unit).is_none() {
-        return Err("Quantity requires a canonical decimal and base-unit identifier.".into());
+    if !super::decimal(value) {
+        const RULE: &str = "stored quantities use plain base-unit digits with no trailing fractional zeros, leading zeros, plus sign or exponent";
+        return Err(match super::normalized_decimal(value, 0) {
+            Ok(canonical) => format!("Quantity value {value:?} is not a canonical decimal; write {canonical:?} ({RULE})."),
+            Err(_) => format!("Quantity value {value:?} is not a canonical decimal ({RULE}, at most 36 digits and 18 fractional places)."),
+        });
+    }
+    if definition_for_unit(unit).is_none() {
+        return Err(format!("Quantity unit {unit:?} is not a known base-unit identifier."));
     }
     Ok(())
 }

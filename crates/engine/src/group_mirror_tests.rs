@@ -216,9 +216,31 @@ fn group_mirror_refuses_to_detach_a_label_from_an_unselected_pin() {
     assert_eq!((session.undo.len(), session.redo.len()), history);
 }
 
-/// R1 wired to D1 pin 1 and a global GND label on D1 pin 2: turning or moving D1 can sweep the
-/// wire that follows pin 1 over the label.
-fn led_with_ground_label() -> Session {
+/// A bus label over an unselected pin touches nothing there, so the group mirror moves it
+/// instead of refusing; the pin's own net is unchanged.
+#[test]
+fn group_mirror_moves_a_bus_label_off_an_unselected_pin() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for at in [grid(0, 0), grid(20, 6)] {
+        apply(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
+    let pin = session.project().unwrap().symbols()[0].pins()[0];
+    apply(&mut session, net_labels::ADD, json!({"name":"D[0..7]","style":"bus","x_nm":pin.x_nm,"y_nm":pin.y_nm}));
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let items = json!({"symbols":[before.symbols()[1].id()],"wires":[],"net_labels":[before.net_labels()[0].object_id()]});
+    apply(&mut session, MIRROR_ITEMS, json!({"items":items,"axis":"horizontal"}));
+    let after = session.project().unwrap();
+    assert!(session.revision() > revision, "the mirror is applied, not refused");
+    assert_ne!(after.net_labels()[0].at, pin, "the bus label moves with its group");
+    assert_eq!(after.symbols()[0].pins()[0], pin, "the unselected symbol stays");
+    assert_eq!(before.inspect_schematic()["netlist"], after.inspect_schematic()["netlist"]);
+}
+
+/// R1 wired to D1 pin 1, with a label on D1 pin 2. Turning or moving D1 can sweep the
+/// wire that follows pin 1 over the stationary label.
+fn led_with_label(name: &str, style: &str) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name": "Followed wire"})).unwrap();
     for (definition, x, y) in [("resistor", 70, 80), ("led", 95, 95)] {
@@ -227,7 +249,7 @@ fn led_with_ground_label() -> Session {
     let [resistor, led] = [0, 1].map(|index| session.project().unwrap().symbols()[index].id());
     apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":resistor,"terminal":"2"},"to":{"symbol":led,"terminal":"1"}}));
     let pin = session.project().unwrap().symbols()[1].pins()[1];
-    apply(&mut session, net_labels::ADD, json!({"name":"GND","style":"global","x_nm":pin.x_nm,"y_nm":pin.y_nm}));
+    apply(&mut session, net_labels::ADD, json!({"name":name,"style":style,"x_nm":pin.x_nm,"y_nm":pin.y_nm}));
     session
 }
 
@@ -241,7 +263,7 @@ const MM: i64 = 1_000_000;
 /// A move whose followed wire stays clear still commits with the netlist unchanged.
 #[test]
 fn followed_wires_never_run_over_another_net_label() {
-    let mut session = led_with_ground_label();
+    let mut session = led_with_label("GND", "global");
     let before = session.snapshot().unwrap();
     let connectivity = before.connectivity();
     let label = WireEndpoint::NetLabel(before.net_labels()[0].id);
@@ -269,13 +291,42 @@ fn followed_wires_never_run_over_another_net_label() {
     assert_eq!(before.inspect_schematic()["netlist"], session.project().unwrap().inspect_schematic()["netlist"]);
 }
 
+/// A stationary bus label is not a contact when a mirror puts a different pin at
+/// its anchor or when an unselected wire follows a moved pin across its anchor.
+#[test]
+fn stationary_bus_label_does_not_block_pin_or_followed_wire_motion() {
+    for command in [MIRROR_SYMBOL, MOVE_SYMBOL] {
+        let mut session = led_with_label("D[0..7]", "bus");
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let led = before.symbols()[1].id();
+        let bus = &before.net_labels()[0];
+        let params =
+            if command == MIRROR_SYMBOL { json!({"symbol":led,"axis":"horizontal"}) } else { json!({"symbol":led,"x_nm":120 * MM,"y_nm":95 * MM}) };
+        apply(&mut session, command, params);
+        let after = session.project().unwrap();
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(after.net_labels()[0].at, bus.at);
+        if command == MIRROR_SYMBOL {
+            assert_ne!(before.symbols()[1].pins()[0], bus.at);
+            assert_eq!(after.symbols()[1].pins()[0], bus.at);
+        } else {
+            let old_path = before.wire_path(&before.wires()[0]);
+            let new_path = after.wire_path(&after.wires()[0]);
+            assert_ne!(new_path, old_path);
+            assert!(crate::wire::path_contains_point(&new_path, bus.at));
+        }
+        assert_eq!(after.endpoint_position(WireEndpoint::NetLabel(bus.id)), None);
+    }
+}
+
 /// A label can move onto a leg shared by the old and new wire routes. Refuse only if that
 /// contact joins nets that were separate before the move.
 #[test]
 fn followed_wire_checks_labels_moved_onto_a_shared_leg() {
     let target = Point { x_nm: 78 * MM, y_nm: 80 * MM };
     for same_net in [false, true] {
-        let mut session = led_with_ground_label();
+        let mut session = led_with_label("GND", "global");
         if same_net {
             let project = session.project().unwrap();
             let start = project.wire_path(&project.wires()[0])[0];

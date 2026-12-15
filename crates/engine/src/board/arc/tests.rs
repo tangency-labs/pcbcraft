@@ -1,6 +1,9 @@
+mod board_edits;
+mod clearance;
 mod contact;
 mod limits;
 mod reconciliation;
+mod transforms;
 
 use super::*;
 use crate::{
@@ -208,15 +211,23 @@ fn invalid_arcs_fail_atomically_on_the_shared_command_path() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
-/// Connectivity and short detection handle circular arcs; every remaining unsupported geometry
-/// consumer still refuses curves instead of substituting a chord, while stackup inspection and
-/// the assembly check remain available.
+/// Connectivity, short detection, clearance queries, DRC, route contacts, copper preparation,
+/// footprint moves and board clipboard handle circular arcs; every remaining unsupported
+/// geometry consumer still refuses curves instead of substituting a chord, while stackup
+/// inspection and the assembly check remain available.
 #[test]
 fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     let (mut s, arc) = fixture();
     let selection = super::super::clipboard::BoardSelection { footprints: view(&s).footprint_ids().collect(), ..Default::default() };
-    let fragment = super::super::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).unwrap();
+    let pads: Vec<_> = view(&s)
+        .footprints()
+        .flat_map(|footprint| footprint.pads.iter().map(|pad| format!("{}:{}", footprint.id, pad.number)).collect::<Vec<_>>())
+        .collect();
+    let class_targets = |s: &Session| pads.iter().map(|pad| view(s).net_class_target_for_copper(pad).unwrap()).collect::<Vec<_>>();
+    let without_arcs = class_targets(&s);
     s.apply(SET_ARCS, &params(&s, &[arc])).unwrap();
+    assert!(!pads.is_empty());
+    assert_eq!(class_targets(&s), without_arcs, "an arc that touches no pad changes no pad's net");
     let v = view(&s);
     let target = v.target;
     assert!(v.copper().is_ok());
@@ -225,21 +236,18 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
     assert!(v.ratsnest().is_ok());
     assert!(v.copper_shorts().is_ok());
     assert_eq!(v.require_linear_copper().unwrap_err(), UNSUPPORTED);
-    assert_eq!(v.carried_tracks("footprint-1", Point { x_nm: 0, y_nm: 0 }, 0, false).unwrap_err(), UNSUPPORTED);
-    assert_eq!(v.fabrication().err().unwrap(), UNSUPPORTED);
-    assert_eq!(v.fabrication_outputs().err().unwrap(), UNSUPPORTED);
-    assert_unavailable(v.net_class_target_for_copper("anything").err().unwrap(), UNSUPPORTED);
-    assert_unavailable(v.route_rules_at(Point { x_nm: 0, y_nm: 0 }, None).err().unwrap(), UNSUPPORTED);
+    let part = v.footprint_ids().next().unwrap();
+    assert!(v.carried_tracks(&part, Point { x_nm: 0, y_nm: 0 }, 0, false).unwrap().is_empty(), "no arc ends on this part");
+    assert!(v.route_rules_at(Point { x_nm: 0, y_nm: 0 }, None).is_ok(), "route contacts use the exact arc geometry");
     let report = v.check_design(Default::default());
-    assert_eq!(report.total, 1);
-    assert_eq!(report.violations[0].kind, super::super::drc::Kind::UnsupportedGeometry);
-    assert_unavailable(s.clearance_query(target, 100_000).err().unwrap(), UNSUPPORTED);
-    assert_unavailable(s.copper_preparation(target).err().unwrap(), UNSUPPORTED);
-    assert_unavailable(s.check_design(&json!({"board":target.board})).unwrap_err(), UNSUPPORTED);
-    assert_unavailable(s.design_check_job(&json!({"board":target.board})).err().unwrap(), UNSUPPORTED);
-    assert_unavailable(super::super::movement::MovePlan::new(s.snapshot().unwrap(), target, selection.clone()).err().unwrap(), UNSUPPORTED);
-    assert_unavailable(super::super::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).err().unwrap(), UNSUPPORTED);
-    assert_unavailable(fragment.preview(s.project().unwrap(), 1_000, &Default::default()).err().unwrap(), UNSUPPORTED);
+    assert!(!report.counts.contains_key(&super::super::drc::Kind::UnsupportedGeometry));
+    assert!(s.clearance_query(target, 100_000).is_ok());
+    assert!(s.check_design(&json!({"board":target.board})).is_ok());
+    assert!(s.design_check_job(&json!({"board":target.board})).is_ok());
+    // Copper preparation captures arc boards for supported track and via edits.
+    assert!(s.copper_preparation(target).is_ok());
+    assert!(super::super::movement::MovePlan::new(s.snapshot().unwrap(), target, selection.clone()).is_ok());
+    assert!(super::super::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).is_ok());
     let original = encode_documents(s.snapshot().unwrap()).unwrap();
     let groups = view(&s).setup().unwrap().layer_groups();
     assert_eq!(
@@ -256,10 +264,12 @@ fn unsupported_consumers_refuse_curves_instead_of_using_the_chord() {
         s.execute(crate::CHECK_ASSEMBLY, &json!({"board":uuid::Uuid::from_u128(9)})).unwrap_err().code(),
         crate::error_codes::ErrorCode::NotFound
     );
-    assert_unavailable(
-        s.apply(crate::ADD_VIA, &json!({"board":target.board,"at":{"x_nm":0,"y_nm":0},"expected_revision":s.revision()})).unwrap_err(),
-        UNSUPPORTED,
-    );
+    let via_count = view(&s).vias().len();
+    let arcs = view(&s).arc_tracks().to_vec();
+    s.apply(crate::ADD_VIA, &json!({"board":target.board,"at":{"x_nm":0,"y_nm":0},"expected_revision":s.revision()})).unwrap();
+    assert_eq!(view(&s).vias().len(), via_count + 1);
+    assert_eq!(view(&s).arc_tracks(), arcs);
+    s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
     assert_eq!(s.inspect()["project"]["boards"][0]["geometry_supported"], false);
 }

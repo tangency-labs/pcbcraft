@@ -23,3 +23,8 @@ dunce = "=1.0.5"
 [target.'cfg(unix)'.dependencies]
 # Already-qualified transitive dependency; safe descriptor-relative filesystem operations.
 rustix = { version = "=1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# Already in the lockfile (via same-file). Safe wrapper for the volume serial number and file
+# index of a directory handle, so per-part deletion can detect a moved or replaced root (#707).
+winapi-util = "=0.1.11"

@@ -103,6 +103,27 @@ fn package_completion_matches_the_declared_alternate_functions() {
     }
 }
 
+/// Ranked alternate parts belong to the package: a loose owner with a different list stays, one
+/// with the same ordered list merges.
+#[test]
+fn package_completion_matches_ranked_alternate_parts() {
+    let vishay = json!({"manufacturer":"Vishay","mpn":"QUAD-1"});
+    let yageo = json!({"manufacturer":"Yageo","mpn":"QUAD-2"});
+    for (first, second, can_merge) in [
+        (json!([]), json!([vishay]), false),
+        (json!([vishay, yageo]), json!([yageo, vishay]), false),
+        (json!([vishay, yageo]), json!([vishay, yageo]), true),
+    ] {
+        let mut session = quad();
+        place_loose(&mut session, 1, None);
+        let owners: Vec<_> = session.project().unwrap().symbols().iter().map(SymbolPlacement::component_id).collect();
+        let edits = json!([{"component":owners[0],"alternates":first},{"component":owners[1],"alternates":second}]);
+        session.execute("part.set_fields", &json!({"edits":edits,"expected_revision":session.revision()})).unwrap();
+        let report = complete(&mut session, Some("project"), true).unwrap();
+        assert_eq!(report["changes"].as_array().unwrap().len(), usize::from(can_merge), "{first} and {second}");
+    }
+}
+
 /// Pin a command-loaded synthetic ten-pad footprint to all three complete logical terminal sets.
 fn place_quad_footprints(session: &mut Session, symbols: &[SymbolPlacement]) {
     let mut footprint: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/footprints/illustrative-six-pad.json")).unwrap();
@@ -199,7 +220,7 @@ fn package_completion_packs_three_loose_quad_units_and_keeps_nets() {
         assert_eq!(graph.net_name(net), old_names[index]);
     }
     assert_eq!(after.net_registry.records.len(), old_registry.records.len());
-    for (new, old) in after.net_registry.records.iter().zip(&old_registry.records) {
+    for (new, old) in after.net_registry.records.iter().zip(old_registry.records.iter()) {
         assert_eq!(
             (new.id, new.generated_number, &new.state, &new.lineage, &new.class_bindings),
             (old.id, old.generated_number, &old.state, &old.lineage, &old.class_bindings)
@@ -218,6 +239,89 @@ fn package_completion_packs_three_loose_quad_units_and_keeps_nets() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
     session.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// A relation on a pad of a retired donor's footprint survives completion: the transfer keeps the
+/// placement, its pad map and pinned definition, so the reference still reads the same land and
+/// binding. The relations record is byte-identical and Undo restores the exact saved files.
+#[test]
+fn package_completion_keeps_relation_on_retired_donor_pad() {
+    use crate::board::relations::{
+        commands::LIST,
+        tests::{add, bytes, origin, pick},
+    };
+    let mut session = quad();
+    place_loose(&mut session, 1, None);
+    let symbols = session.project().unwrap().symbols().to_vec();
+    place_quad_footprints(&mut session, &symbols);
+    apply(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+    let donor = session.project().unwrap().board.footprints().iter().position(|fp| fp.component == symbols[1].component).unwrap();
+    let reference = pick(&mut session, donor, "pad.center", Some("5"));
+    let id = add(&mut session, "horizontal", origin(), reference.clone());
+    let before = session.snapshot().unwrap();
+    let saved = bytes(&session);
+    let revision = session.revision();
+    let preview = complete(&mut session, Some("project"), true).unwrap();
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 1);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    let result = complete(&mut session, Some("project"), false).unwrap();
+    assert_eq!(result["changes"], preview["changes"]);
+    assert_eq!(session.revision(), revision + 1);
+    let after = session.snapshot().unwrap();
+    assert!(!after.components.contains_key(&symbols[1].component));
+    assert_eq!(after.board.footprints(), before.board.footprints());
+    assert_eq!(after.board.relations, before.board.relations);
+    let listed = session.execute(LIST, &json!({})).unwrap();
+    assert_eq!(listed["relations"][0]["id"], id);
+    assert_eq!(listed["relations"][0]["status"], "reference");
+    assert_eq!(listed["relations"][0]["refs"][1], reference);
+    let completed = bytes(&session);
+    assert_eq!(encode_documents(decode_documents(&completed).unwrap()).unwrap(), completed);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(bytes(&session), saved);
+}
+
+/// Package completion publishes its worker's candidate directly, so the shared detached
+/// preparation must run the relation verifier after net reconciliation: in Preview and in the
+/// native job, before any publication, and only when the board has relation rows. The
+/// retained-donor relation still verifies, and the job's candidate publishes once.
+#[test]
+fn package_completion_verifies_relations_on_the_worker_before_publishing() {
+    use crate::board::relations::{
+        probes::{Op, trace},
+        tests::{add, origin, pick},
+    };
+    let verified = |ops: &[Op]| ops.iter().any(|op| matches!(op, Op::VerifyReferences));
+    for related in [false, true] {
+        let mut session = quad();
+        place_loose(&mut session, 1, None);
+        let symbols = session.project().unwrap().symbols().to_vec();
+        place_quad_footprints(&mut session, &symbols);
+        apply(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+        if related {
+            let donor = session.project().unwrap().board.footprints().iter().position(|fp| fp.component == symbols[1].component).unwrap();
+            let reference = pick(&mut session, donor, "pad.center", Some("5"));
+            add(&mut session, "horizontal", origin(), reference);
+        }
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let (preview, ops) = trace(|| complete(&mut session, Some("project"), true));
+        assert_eq!(preview.unwrap()["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(verified(&ops), related, "{ops:?}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        let params = json!({"scope":"project","dry_run":false,"expected_revision":revision});
+        let job = session.prepare_package_completion(&params).unwrap();
+        let (prepared, ops) = trace(|| job.run_cancellable(&std::sync::atomic::AtomicBool::new(false)));
+        let prepared = prepared.unwrap().unwrap();
+        assert!(prepared.is_effectful());
+        assert_eq!(verified(&ops), related, "{ops:?}");
+        assert!(!ops.iter().any(|op| matches!(op, Op::Publish(_))), "{ops:?}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        session.commit_package_completion(prepared).unwrap();
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(session.snapshot().unwrap().board.relations, before.board.relations);
+    }
 }
 
 /// Completion keeps the last visible donor fields without accepting a board update.
@@ -383,7 +487,7 @@ fn package_completion_refuses_unnumbered_net_on_another_sheet() {
 
     // Keep the remote label but omit its record from an otherwise valid current project.
     let mut sparse = session.project().unwrap().clone();
-    Arc::make_mut(&mut sparse.net_registry).records.retain(|record| record.id == numbered.records[0].id);
+    Arc::make_mut(&mut Arc::make_mut(&mut sparse.net_registry).records).retain(|record| record.id == numbered.records[0].id);
     assert_eq!(sparse.net_registry, numbered);
     let documents = encode_documents(Arc::new(sparse)).unwrap();
     session.open_snapshot(decode_documents(&documents).unwrap());
