@@ -565,15 +565,17 @@ ends meet, for **Detach Branch…** (if both ends of the leg qualify, the nearer
 used). If an overlapping wire opens a different menu at the dot, right-click an exposed
 leg of the junction instead. Hovering the row highlights the leg and marks the end that will come free. The
 dialog lists every branch at that junction by direction and far end, such as “Down to R1
-pin 1”, with the wire you clicked chosen; the canvas highlights the chosen branch and
-marks its end that will come free. Choosing a branch previews what stays connected at the
-junction and what the branch separates; if the branch still reaches the junction through
-another route, the dialog says so. Long pin and label lists show the first five names and a
-count of the rest. **Detach** gives only that wire end its own free end at the same point:
+pin 1”, with the wire you clicked chosen. If the split cannot be previewed, the dialog
+explains why, clears the free-end mark and disables **Detach**. You can still choose
+another branch. A valid preview marks the end that will come free and shows what stays
+connected at the junction and what separates with the branch. If another route keeps
+the branch connected, the dialog says so. Long pin and label lists show the first five
+names and a count of the rest. **Detach** gives only that wire end its own free end at the same point:
 nothing moves, the wire keeps its far-end connection and the junction keeps its other
 branches. It is one undoable edit. Up and Down choose a branch. Pressing Enter at the
-same time as you change branches does not detach either one. After checking the new
-preview, press Enter to detach (unless Cancel or Close has focus) or Esc to cancel.
+same time as you change branches does not detach either one, even if you hold Enter
+down. After checking the new preview, press Enter again to detach (unless Cancel or
+Close has focus) or Esc to cancel.
 If the project changes or the view you started from closes, the dialog explains why
 Detach is disabled. Cancel and reopen **Detach Branch…** from an open schematic view
 to inspect the current branches. Agents use the read-only

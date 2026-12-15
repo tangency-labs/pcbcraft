@@ -30,11 +30,14 @@ pub(super) struct Edit {
 }
 
 impl Edit {
-    /// The shared command parameters for this junction and `wire`, at the captured revision.
-    fn params(&self, wire: &str) -> Value {
-        let mut params = json!({"junction": format!("junction-{}", self.junction), "wire": wire, "expected_revision": self.source.revision});
-        if let (Some(sheet), Some(object)) = (&self.sheet, params.as_object_mut()) {
-            object.insert("sheet".into(), sheet.clone());
+    /// Keep the captured sheet and revision even when requesting just the branch list.
+    fn params(&self, wire: Option<&str>) -> Value {
+        let mut params = json!({"junction": format!("junction-{}", self.junction), "expected_revision": self.source.revision});
+        if let Some(wire) = wire {
+            params["wire"] = json!(wire);
+        }
+        if let Some(sheet) = &self.sheet {
+            params["sheet"] = sheet.clone();
         }
         params
     }
@@ -92,8 +95,8 @@ fn describe(side: &Side) -> String {
 }
 
 impl PcbApp {
-    /// Open the junction inspector from a wire menu row, with the clicked wire chosen. A menu
-    /// captured before another change reports it instead of inspecting newer data.
+    /// Open on the clicked wire even when its split is refused. A stale menu or a junction
+    /// that cannot be inspected reports the error instead of opening a different choice.
     pub(super) fn begin_detach_branch(&mut self, leg: &LegTarget) {
         let Some((junction, _)) = leg.junction else { return };
         if !matches!(self.dialog, Dialog::None) {
@@ -109,25 +112,39 @@ impl PcbApp {
             _ => None,
         };
         let mut edit = Edit { source, sheet, junction, branches: Vec::new(), selected: 0, preview: None, error: None, reveal: true };
-        match self.session.inspect_junction(&edit.params(&leg.wire)) {
+        match self.session.inspect_junction(&edit.params(Some(&leg.wire))) {
             Ok(inspection) => edit.absorb(inspection, &leg.wire),
-            Err(error) => {
-                self.message = Some(error.to_string());
-                return;
-            }
+            Err(refusal) => match self.session.inspect_junction(&edit.params(None)) {
+                Ok(inspection) if inspection.branches.iter().any(|branch| branch.wire == leg.wire) => {
+                    edit.absorb(inspection, &leg.wire);
+                    edit.error = Some(refusal.to_string());
+                }
+                Ok(_) => {
+                    self.message = Some(refusal.to_string());
+                    return;
+                }
+                Err(error) => {
+                    self.message = Some(error.to_string());
+                    return;
+                }
+            },
         }
         self.message = None;
         self.mark_branch(&edit);
         self.dialog = Dialog::DetachBranch(Box::new(edit));
     }
 
-    /// Select the chosen branch's leg on the canvas, marking the end that will come free, so the
-    /// canvas follows the choice while the dialog is open.
+    /// Mark the end only for a valid preview. Selecting the whole wire on refusal clears
+    /// the previous leg's mark while keeping the canvas selection in sync with the list.
     fn mark_branch(&mut self, edit: &Edit) {
         if self.views.active.id() != edit.source.view() {
             return;
         }
         let Some(wire) = edit.branches.get(edit.selected).map(|branch| branch.wire.clone()) else { return };
+        if edit.preview.is_none() {
+            self.select(Selection::one_wire(wire));
+            return;
+        }
         let leg = self
             .views
             .active
@@ -161,7 +178,7 @@ impl PcbApp {
     /// choice visible with its reason and leaves Detach disabled.
     fn choose_branch(&self, edit: &mut Edit, index: usize) {
         let Some(wire) = edit.branches.get(index).map(|branch| branch.wire.clone()) else { return };
-        match self.session.inspect_junction(&edit.params(&wire)) {
+        match self.session.inspect_junction(&edit.params(Some(&wire))) {
             Ok(inspection) => edit.absorb(inspection, &wire),
             Err(error) => {
                 edit.selected = index;
@@ -173,9 +190,13 @@ impl PcbApp {
     }
 
     /// Show the chosen branch's preview. Changing branches with Up or Down takes precedence
-    /// over Enter in the same pass. Enter or Detach commits one undoable edit; Esc or Cancel
-    /// closes without editing. A closed source view or stale project disables Detach with a reason.
+    /// over Enter in the same pass. Only a fresh Enter press or Detach can confirm the edit;
+    /// Esc or Cancel closes without editing. A closed source view or stale project disables Detach.
     pub(super) fn detach_branch_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
+        // Focused widgets see Enter as a click, so discard repeats before drawing the form.
+        ctx.input_mut(|input| {
+            input.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: true, .. }));
+        });
         let source = self.views.view(edit.source.view());
         let current = source.is_some_and(|view| view.accepts(edit.source, &self.session));
         let rows = edit.rows();
@@ -264,7 +285,7 @@ impl PcbApp {
             && current
             && let Some(preview) = &edit.preview
         {
-            let params = edit.params(&preview.wire);
+            let params = edit.params(Some(&preview.wire));
             self.run(pcbcraft_engine::DETACH_JUNCTION_BRANCH, &params);
             if self.message.is_none() {
                 self.select(Selection::default());

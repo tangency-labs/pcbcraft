@@ -50,6 +50,42 @@ fn looped() -> PcbApp {
     app
 }
 
+/// Bridge the trunk tips so only detaching the labelled spur needs a new net identity.
+/// Fill the registry with retired IDs in memory and reload it through native validation.
+fn full_registry_tee() -> PcbApp {
+    use pcbcraft_engine::{nets::MAX_RECORDS, persistence};
+    use uuid::Uuid;
+
+    let mut app = tee();
+    let project = app.session.project().unwrap();
+    let end_at = |at: Point| project.junctions().find(|(_, point)| *point == at).map(|(id, _)| format!("junction-{id}")).unwrap();
+    let (left, right) = (end_at(grid(-4, 0)), end_at(grid(6, 0)));
+    draw(&mut app, json!({"from":{"junction":left},"to":{"junction":right},"bends":[grid(-4, -4),grid(6, -4)],"auto_heal":false}));
+    for (name, at) in [("Tap", grid(1, 6)), ("Trunk", grid(-4, 0))] {
+        let params = json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
+    }
+    let project = app.session.snapshot().unwrap();
+    let path = project.instances_document_path().unwrap_or_else(|| persistence::ENTRY_POINT.to_owned());
+    let mut docs = persistence::encode_documents(project).unwrap();
+    let mut instances: serde_json::Value = serde_json::from_slice(&docs[&path]).unwrap();
+    let records = instances["net_registry"]["records"].as_array_mut().unwrap();
+    let mut retired = records[0].clone();
+    retired["state"] = json!({
+        "kind":"retired", "reason":"removed", "successors":[],
+        "snapshot":{"capture_id":Uuid::from_u128(1),"content_digest":"a".repeat(64)}
+    });
+    for n in records.len() + 1..=MAX_RECORDS {
+        retired["id"] = json!(Uuid::from_u128(n as u128));
+        retired["generated_number"] = json!(n);
+        records.push(retired.clone());
+    }
+    records.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    docs.insert(path, serde_json::to_vec(&instances).unwrap());
+    app.session.open_snapshot(persistence::decode_documents(&docs).unwrap());
+    app
+}
+
 /// A desktop-sized harness on `app`, settled.
 fn harness_on(app: PcbApp) -> Harness<'static, PcbApp> {
     let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_max_steps(20).build_ui_state(|ui, app| app.frame(ui), app);
@@ -233,6 +269,59 @@ fn the_dialog_opens_on_the_clicked_branch_with_its_preview() {
     assert!(accent_path(&h, &[at, foot]));
 }
 
+/// The refused spur opens selected without a free-end mark. Switching back to it clears
+/// a valid trunk preview, and the trunk can still be previewed again without editing.
+#[test]
+fn a_refused_split_keeps_the_list_but_only_valid_choices_mark_the_canvas() {
+    let mut h = harness_on(full_registry_tee());
+    let revision = h.state().session.revision();
+    let spur = branch(&h);
+    let at = screen(&h, grid(1, 0));
+    open(&mut h);
+    let row = |wire: &str| {
+        let branch = edit(&h).branches.iter().find(|b| b.wire == wire).unwrap();
+        format!("Choose branch {}", super::branch_text(branch))
+    };
+    let trunk = edit(&h).branches.iter().find(|b| b.wire != spur).unwrap().wire.clone();
+    let (spur_row, trunk_row) = (row(&spur), row(&trunk));
+    for initial in [true, false] {
+        if !initial {
+            click(&mut h, &spur_row);
+        }
+        assert_eq!(chosen(&h), spur);
+        assert_eq!(edit(&h).branches.len(), 3);
+        assert!(edit(&h).preview.is_none());
+        h.get_by_label("Net identity registry is full.");
+        assert!(h.get_by_role_and_label(egui::Role::Button, "Detach").accesskit_node().is_disabled());
+        assert_eq!(h.state().views.active.schematic.selection.single_wire(), Some(spur.as_str()));
+        assert!(h.state().views.active.schematic.selected_leg.is_none());
+        assert!(!free_end_mark(&h, at));
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(chosen(&h), spur);
+        click(&mut h, &trunk_row);
+        assert!(edit(&h).error.is_none());
+        assert!(edit(&h).preview.as_ref().unwrap().still_connected);
+        assert!(!h.get_by_role_and_label(egui::Role::Button, "Detach").accesskit_node().is_disabled());
+        assert!(canvas_follows(&h, &trunk));
+        assert!(free_end_mark(&h, at));
+        assert_eq!(h.state().session.revision(), revision);
+    }
+}
+
+/// A failed junction read cannot recover a list or silently choose a different branch.
+#[test]
+fn a_missing_junction_reports_an_error_without_opening_the_dialog() {
+    let mut h = harness();
+    let revision = h.state().session.revision();
+    let mut leg = crate::schematic_canvas::LegTarget::at_junction(h.state().session.project().unwrap(), &branch(&h), junction(&h), revision).unwrap();
+    leg.junction = Some((9999, grid(1, 0)));
+    h.state_mut().begin_detach_branch(&leg);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().message.as_deref(), Some("junction does not exist"));
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 /// Shot "branch chosen": clicking another branch re-reads its preview, and the canvas
 /// selection and free-end mark move to it.
 #[test]
@@ -324,8 +413,8 @@ fn the_keyboard_moves_the_choice_and_the_canvas_mark() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
-/// An arrow and Enter in one pass only change the preview, even when Enter clicks the
-/// still-focused selected row. Neither branch is detached.
+/// An arrow and Enter in one pass only change the preview. Holding Enter cannot activate
+/// a different row, the focused Detach button or fallback confirmation. A new press can.
 #[test]
 fn simultaneous_choice_and_enter_only_changes_the_preview() {
     for focus_selected in [false, true] {
@@ -358,6 +447,28 @@ fn simultaneous_choice_and_enter_only_changes_the_preview() {
         assert_eq!(h.state().session.revision(), revision);
         assert_eq!(edit(&h).preview.as_ref().unwrap().wire, wire);
         assert!(canvas_follows(&h, &wire));
+
+        // egui detects a repeat when a second key-down arrives without an intervening release.
+        h.key_up(arrow);
+        h.run();
+        let previous_row = edit(&h).rows()[selected].key.clone();
+        for focus in [None, Some(previous_row.as_str()), Some("Detach")] {
+            if let Some(label) = focus {
+                h.get_by_label(label).focus();
+                h.run();
+                assert!(h.get_by_label(label).is_focused());
+            }
+            h.key_down(egui::Key::Enter);
+            h.step();
+            assert_eq!(h.state().session.revision(), revision);
+            assert_eq!(chosen(&h), wire);
+        }
+        let junction = junction(&h);
+        h.key_up(egui::Key::Enter);
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(!attached(&h, &wire, junction));
     }
 }
 
