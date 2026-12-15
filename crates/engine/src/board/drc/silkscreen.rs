@@ -45,6 +45,8 @@ pub(super) struct Ink {
 /// Collect the resolved openings and physical legend paths, grouped by face and object.
 pub(super) struct Capture {
     /// Leaves out artwork drawn on any other mask layer. Pads, slots and vias open both faces.
+    /// Set only for DXF output, which also keeps the exact edge of circular mask artwork;
+    /// design checks keep the sampled chords that the Gerber plots.
     mask_layer: Option<Uuid>,
     layers: Vec<Layer>,
     copper: [Option<Uuid>; 2],
@@ -61,7 +63,11 @@ fn face(side: Side) -> usize {
     usize::from(side == Side::Back)
 }
 
-/// Append round-ended strokes (including circular-arc edges) and the optional filled interior.
+/// Append the contours of one drawn path to `shapes`, never replacing what is there: the filled
+/// interior when `filled` and there are three or more points, then, for a positive `width`, a
+/// round-ended stroke along each edge. A path whose points all coincide gives one dot. An edge
+/// named in `arcs` is stroked along its circle; when that arc does not resolve, the edge is
+/// left out rather than drawn as a straight line. No width or zero width strokes nothing.
 pub(in crate::board) fn artwork_with_arcs(
     shapes: &mut Vec<Contour>,
     points: &[Point],
@@ -98,18 +104,30 @@ pub(in crate::board) fn artwork_with_arcs(
 }
 
 /// The signed sweep of `curve` in board coordinates. The placed path shows which way it runs,
-/// also on a mirrored part. `None` when the path is too short to turn.
+/// also on a mirrored part. `None` when the path is too short to turn, or when rounding of its
+/// points could account for the turn, so that the direction is not known; callers then use
+/// the sampled path.
 pub(in crate::board) fn curve_sweep(curve: Curve, points: &[Point]) -> Option<f64> {
+    /// How far a placed sample can lie from the true curve: rounded once in the library and
+    /// once more when placed.
+    const ROUNDING_NM: f64 = std::f64::consts::SQRT_2;
     let from = |point: &Point| [(point.x_nm - curve.center.x_nm) as f64, (point.y_nm - curve.center.y_nm) as f64];
+    let offsets: Vec<_> = points.iter().map(from).collect();
     // Over the whole path, as neighboring points of a small arc can round to the same place.
-    let turn: f64 = points
-        .windows(2)
-        .map(|pair| {
-            let (a, b) = (from(&pair[0]), from(&pair[1]));
-            a[0] * b[1] - a[1] * b[0]
+    let turn: f64 = offsets.windows(2).map(|pair| pair[0][0] * pair[1][1] - pair[0][1] * pair[1][0]).sum();
+    // Moving sample j changes the turn by its offset crossed with the step from sample j - 1 to
+    // sample j + 1, so the slack follows the path's length rather than the radius times the
+    // number of samples. Each step is measured between rounded points, hence the extra margin.
+    let none = [0.; 2];
+    let moved: f64 = (0..offsets.len())
+        .map(|index| {
+            let next = offsets.get(index + 1).unwrap_or(&none);
+            let previous = index.checked_sub(1).and_then(|previous| offsets.get(previous)).unwrap_or(&none);
+            ((next[0] - previous[0]).hypot(next[1] - previous[1]) + 2. * ROUNDING_NM) * ROUNDING_NM
         })
         .sum();
-    (turn != 0.).then(|| f64::from(curve.sweep_degrees).to_radians().copysign(turn))
+    let slack = moved + offsets.len().saturating_sub(1) as f64 * ROUNDING_NM * ROUNDING_NM;
+    (turn.abs() > slack).then(|| f64::from(curve.sweep_degrees).to_radians().copysign(turn))
 }
 
 /// The ink of a printed circle or arc with its exact edge. `None` when the rounded ends of an
@@ -208,7 +226,8 @@ impl Capture {
             };
             let mut shapes = Vec::new();
             let filled = !graphic.triangles.is_empty();
-            match graphic.curve.and_then(|curve| curve_ink(curve, &graphic.points, filled, graphic.stroke_nm)) {
+            let exact = graphic.curve.filter(|_| self.mask_layer.is_some());
+            match exact.and_then(|curve| curve_ink(curve, &graphic.points, filled, graphic.stroke_nm)) {
                 Some(curve) => shapes.extend(curve),
                 None => artwork(&mut shapes, &graphic.points, graphic.closed, filled, Some(graphic.stroke_nm)),
             }
@@ -473,6 +492,20 @@ mod tests {
         kicad_import,
     };
     use serde_json::json;
+
+    /// A turn that rounding of the samples could produce gives no direction, so output falls
+    /// back to the sampled path; a real arc keeps the sign its points run in.
+    #[test]
+    fn curve_direction_needs_a_turn_beyond_rounding() {
+        let at = |x_nm, y_nm| Point { x_nm, y_nm };
+        let tiny = Curve { center: at(0, 0), radius_nm: 2, sweep_degrees: 30 };
+        assert_eq!(curve_sweep(tiny, &[at(-1, 2), at(-1, 1)]), None);
+        let arc = Curve { center: at(0, 0), radius_nm: 1_000_000, sweep_degrees: 90 };
+        let quarter = [at(1_000_000, 0), at(707_107, 707_107), at(0, 1_000_000)];
+        assert_eq!(curve_sweep(arc, &quarter), Some(90_f64.to_radians()));
+        let reversed: Vec<_> = quarter.into_iter().rev().collect();
+        assert_eq!(curve_sweep(arc, &reversed), Some(-90_f64.to_radians()));
+    }
 
     /// The footprint catalog offers each Basic components footprint at the newest revision the
     /// bundled library holds, and that revision, placed alone, has no silkscreen findings

@@ -19,6 +19,7 @@ pub enum Unit {
 }
 
 impl Unit {
+    /// Nanometres in one drawing unit: divide a length in nanometres by this to write it.
     fn nm(self) -> f64 {
         match self {
             Self::Mm => 1e6,
@@ -144,6 +145,8 @@ impl Out {
         let _ = write!(self.text, "{code:>3}\n{value}\n");
     }
 
+    /// Write `value` rounded to `decimals` places with trailing zeros removed, always keeping
+    /// one decimal place so readers see a real number. Negative zero is written as `0.0`.
     fn decimal(&mut self, code: i32, value: f64, decimals: usize) {
         let text = format!("{value:.decimals$}");
         let trimmed = text.trim_end_matches('0').trim_end_matches('.');
@@ -213,6 +216,8 @@ impl Out {
         self.code(330, owner);
     }
 
+    /// A dictionary `handle` naming each entry's handle. A child dictionary records `owner`
+    /// as its reactor and owner; the root dictionary has no owner and writes handle 0.
     fn dictionary(&mut self, handle: &str, owner: Option<&str>, entries: &[(&str, &str)]) {
         self.code(0, "DICTIONARY");
         self.code(5, handle);
@@ -299,6 +304,8 @@ impl Out {
         self.code(330, block_record);
     }
 
+    /// One entity owned by the model space block record `model`, on layer `layer`: a whole
+    /// circle as a `CIRCLE`, any other shape as an `LWPOLYLINE` whose arcs are vertex bulges.
     fn entity(&mut self, layer: &str, model: &str, shape: &Shape) {
         let handle = self.handle();
         self.code(0, if matches!(shape, Shape::Circle { .. }) { "CIRCLE" } else { "LWPOLYLINE" });
