@@ -45,5 +45,5 @@ the clearance is unavailable.
 
 Each smallest feature has its `value_nm`, the board point `at` and the `items`
 that make it: track, arc or via IDs, `footprint-N:PAD` for a pad, or
-`footprint-N` for a hole in a footprint without a pad. Equal features report
-the first one found.
+`footprint-N:npth:I` and `footprint-N:np_slot:I` for the footprint's non-plated
+hole or slot, counted from 1. Equal features report the first one found.

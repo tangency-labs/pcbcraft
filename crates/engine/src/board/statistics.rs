@@ -88,7 +88,8 @@ pub struct Counts {
 pub struct Feature {
     pub value_nm: f64,
     pub at: Point,
-    /// Track, arc or via IDs, or `footprint-N:PAD` and `footprint-N` for footprint features.
+    /// Track, arc or via IDs, `footprint-N:PAD` for a pad, or `footprint-N:npth:I` and
+    /// `footprint-N:np_slot:I` (1-based) for a non-plated hole or slot.
     pub items: Vec<String>,
 }
 
@@ -374,11 +375,12 @@ impl BoardView<'_> {
                     offer(&mut best, slot.width_nm() as f64, midpoint(slot.cap_centres()), item);
                 }
             }
-            for hole in &footprint.non_plated_holes {
-                offer(&mut best, hole.diameter_nm as f64, hole.center, || vec![footprint.id.clone()]);
+            // The 1-based opening index lets the camera frame that opening, not the footprint.
+            for (index, hole) in footprint.non_plated_holes.iter().enumerate() {
+                offer(&mut best, hole.diameter_nm as f64, hole.center, || vec![format!("{}:npth:{}", footprint.id, index + 1)]);
             }
-            for slot in &footprint.mechanical_slots {
-                offer(&mut best, slot.width_nm() as f64, midpoint(slot.cap_centres()), || vec![footprint.id.clone()]);
+            for (index, slot) in footprint.mechanical_slots.iter().enumerate() {
+                offer(&mut best, slot.width_nm() as f64, midpoint(slot.cap_centres()), || vec![format!("{}:np_slot:{}", footprint.id, index + 1)]);
             }
         }
         best
