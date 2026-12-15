@@ -433,3 +433,19 @@ fn a_radius_does_not_hide_a_gap_below_the_clearance() {
     let error = refused(&mut f, params);
     assert!(error.contains("gap_nm 199999 is below the 200000 nm clearance"), "{error}");
 }
+
+/// Collapsing a tiny join between fan arcs leaves the straight parallel section unchanged.
+#[test]
+fn rounding_only_fans_preserves_the_parallel_length() {
+    for radius in [100_000, MM] {
+        let mut f = fixture(2, 700_000, p(30 * MM, 5 * MM));
+        let mut params = request(&f, &[p(10 * MM, 5_350_000), p(27 * MM, 5_350_000)]);
+        params["gap_nm"] = json!(900_000);
+        params["corner_radius_nm"] = json!(radius);
+        let reply = route(&mut f.s, params).unwrap();
+        for net in reply["route_bundle"]["nets"].as_array().unwrap() {
+            assert_eq!(net["parallel_nm"], 17 * MM, "{net}");
+            assert_eq!(net["length_nm"], 17 * MM + net["fan_in_nm"]["start"].as_i64().unwrap());
+        }
+    }
+}
