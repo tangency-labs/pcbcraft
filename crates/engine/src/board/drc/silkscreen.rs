@@ -104,18 +104,21 @@ pub(in crate::board) fn artwork_with_arcs(
 }
 
 /// The signed sweep of `curve` in board coordinates. The placed path shows which way it runs,
-/// also on a mirrored part. `None` when the path is too short to turn.
+/// also on a mirrored part. `None` when the path is too short to turn, or when rounding of its
+/// points could account for the turn, so that the direction is not known; callers then use
+/// the sampled path.
 pub(in crate::board) fn curve_sweep(curve: Curve, points: &[Point]) -> Option<f64> {
+    /// How far a placed sample can lie from the true curve: rounded once in the library and
+    /// once more when placed.
+    const ROUNDING_NM: f64 = std::f64::consts::SQRT_2;
     let from = |point: &Point| [(point.x_nm - curve.center.x_nm) as f64, (point.y_nm - curve.center.y_nm) as f64];
     // Over the whole path, as neighboring points of a small arc can round to the same place.
-    let turn: f64 = points
-        .windows(2)
-        .map(|pair| {
-            let (a, b) = (from(&pair[0]), from(&pair[1]));
-            a[0] * b[1] - a[1] * b[0]
-        })
-        .sum();
-    (turn != 0.).then(|| f64::from(curve.sweep_degrees).to_radians().copysign(turn))
+    let (turn, slack) = points.windows(2).fold((0., 0.), |(turn, slack): (f64, f64), pair| {
+        let (a, b) = (from(&pair[0]), from(&pair[1]));
+        let error = (a[0].hypot(a[1]) + b[0].hypot(b[1]) + ROUNDING_NM) * ROUNDING_NM;
+        (turn + a[0] * b[1] - a[1] * b[0], slack + error)
+    });
+    (turn.abs() > slack).then(|| f64::from(curve.sweep_degrees).to_radians().copysign(turn))
 }
 
 /// The ink of a printed circle or arc with its exact edge. `None` when the rounded ends of an
@@ -480,6 +483,20 @@ mod tests {
         kicad_import,
     };
     use serde_json::json;
+
+    /// A turn that rounding of the samples could produce gives no direction, so output falls
+    /// back to the sampled path; a real arc keeps the sign its points run in.
+    #[test]
+    fn curve_direction_needs_a_turn_beyond_rounding() {
+        let at = |x_nm, y_nm| Point { x_nm, y_nm };
+        let tiny = Curve { center: at(0, 0), radius_nm: 2, sweep_degrees: 30 };
+        assert_eq!(curve_sweep(tiny, &[at(-1, 2), at(-1, 1)]), None);
+        let arc = Curve { center: at(0, 0), radius_nm: 1_000_000, sweep_degrees: 90 };
+        let quarter = [at(1_000_000, 0), at(707_107, 707_107), at(0, 1_000_000)];
+        assert_eq!(curve_sweep(arc, &quarter), Some(90_f64.to_radians()));
+        let reversed: Vec<_> = quarter.into_iter().rev().collect();
+        assert_eq!(curve_sweep(arc, &reversed), Some(-90_f64.to_radians()));
+    }
 
     /// The footprint catalog offers each Basic components footprint at the newest revision the
     /// bundled library holds, and that revision, placed alone, has no silkscreen findings
