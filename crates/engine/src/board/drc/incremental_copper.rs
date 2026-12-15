@@ -53,6 +53,15 @@ impl CopperCheck {
     pub fn report(&self) -> &Report {
         &self.report
     }
+
+    /// Whether `query` can update this check through the incremental reuse path rather than
+    /// falling back to a full copper scan.
+    #[cfg(test)]
+    pub(super) fn can_recheck(&self, query: &ClearanceQuery) -> bool {
+        self.authority().same_open_board(query.authority())
+            && query.authority().revision() >= self.authority().revision()
+            && supported_view(query).ok().is_some_and(|view| recheck(self, query, view).is_some())
+    }
 }
 
 /// Only canonical linear copper includes every represented object and its connectivity.
