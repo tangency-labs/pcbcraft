@@ -1,7 +1,7 @@
 //! Round the bends of tracks that run side by side, before they are on a board. Every shared bend
 //! becomes one arc per track about the same centre, so the tracks keep their distances through it.
 
-use super::{Corner, MIN_REMAINING_NM, Planned, Radius, check_radius, dot, norm, plan_arc, rounded, shorten, vector};
+use super::{Corner, MIN_REMAINING_NM, Planned, Radius, Remainders, check_radius, dot, norm, plan_arc, rounded, shorten, vector};
 use crate::{
     CommandError,
     board::{arc::ArcTrack, track::Track},
@@ -70,7 +70,7 @@ pub(in crate::board) fn round_lanes(
             if own {
                 plans.extend(own_bends(lane, &plans, radius_nm)?);
             }
-            let (tracks, dropped) = shorten(&lane.tracks, &plans, Radius::Nm(radius_nm), |track| name(index, track))?;
+            let (tracks, dropped) = shorten(&lane.tracks, &plans, Radius::Nm(radius_nm), Remainders::JoinLaneArcs, |track| name(index, track))?;
             let saved = |plan: &Planned| plan.replaced_nm - plan.arc.length_nm().unwrap_or_default() as f64;
             Ok(RoundedLane {
                 tracks,
