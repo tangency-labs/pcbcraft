@@ -180,6 +180,29 @@ fn selective_apply_checkbox_leaves_assignment_pending() {
     assert_eq!(h.state().session.project().unwrap().footprint_assignments()[1]["pending_update"], true);
 }
 
+/// Before the first accepted baseline, unplaced additions cannot bypass Update PCB via Place footprints.
+#[test]
+fn unplaced_additions_cannot_resume_placement_before_first_acceptance() {
+    let mut h = fixture(true);
+    add_assigned_resistor(&mut h);
+    assert!(h.state().session.project().unwrap().board.baseline.is_none());
+    let before = h.state().session.revision();
+    open(&mut h);
+    assert!(h.query_by_label("Place footprints").is_none());
+    assert!(h.query_by_label("2 footprints ready to place").is_none());
+
+    click(&mut h, "Add footprint R2: basic-components / resistor-0603 · r4.");
+    assert!(h.query_by_label("Place footprints").is_none());
+    assert!(h.query_by_label("1 footprint ready to place").is_none());
+
+    click(&mut h, "Add footprint R1: basic-components / resistor-0402 · r4.");
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Place footprints").is_none());
+    assert_eq!(h.state().session.revision(), before);
+    assert!(h.state().session.project().unwrap().board.baseline.is_none());
+    assert!(h.state().views.active.board.placement.is_none());
+}
+
 /// Returning from a package correction cannot silently approve a previously unchecked change.
 #[test]
 fn package_correction_requires_fresh_selection_review() {

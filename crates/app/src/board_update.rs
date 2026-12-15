@@ -426,13 +426,7 @@ impl PcbApp {
     /// accepted assignments for a disposable group placement. Cancelling placement retains them.
     fn begin_updated_footprints(&mut self, edit: &Edit, ctx: &egui::Context) -> Result<(), String> {
         let project = self.session.project().ok_or("No project is open.")?;
-        let components: Vec<_> = project
-            .footprint_assignments()
-            .into_iter()
-            .filter(|a| a["placed"] == false && a["pending_update"] != true && a["pending_removal"] != true)
-            .filter_map(|a| a["component"].as_str().map(str::to_owned))
-            .filter(|id| component_number(id).is_some_and(|id| project.component_is_board_eligible(id)))
-            .collect();
+        let components = ready_to_place(project);
         let board = edit.board.ok_or("The board is unavailable.")?;
         let candidate = if components.is_empty() {
             None
@@ -634,18 +628,20 @@ fn net_label(preview: &BoardUpdatePreview<'_>, net: &NetState) -> String {
     format!("{name}: {terminals}")
 }
 
+/// Unplaced board-eligible components already accepted in the board baseline.
+fn ready_to_place(project: &Project) -> Vec<String> {
+    project
+        .footprint_assignments()
+        .into_iter()
+        .filter(|assignment| assignment["placed"] == false && assignment["pending_update"] == false && assignment["pending_removal"] != true)
+        .filter_map(|assignment| assignment["component"].as_str().map(str::to_owned))
+        .filter(|id| component_number(id).is_some_and(|id| project.component_is_board_eligible(id)))
+        .collect()
+}
+
 /// New accepted packages remain unplaced; each action enters the existing explicit placement tool.
 fn draw_unplaced(ui: &mut egui::Ui, project: &Project, action: &mut Action, show_empty: bool) {
-    let assignments = project.footprint_assignments();
-    let unplaced: Vec<_> = assignments
-        .iter()
-        .filter(|assignment| {
-            assignment["placed"] == false
-                && assignment["pending_removal"] != true
-                && assignment["pending_update"] != true
-                && assignment["component"].as_str().and_then(component_number).is_some_and(|id| project.component_is_board_eligible(id))
-        })
-        .collect();
+    let unplaced = ready_to_place(project);
     if unplaced.is_empty() {
         if show_empty {
             ui.label("No unplaced footprints.");

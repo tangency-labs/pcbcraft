@@ -704,6 +704,140 @@ fn selective_apply_explains_mixed_legacy_singleton_origins() {
     assert!(plan(&mut session)["change_choices"].as_array().unwrap().is_empty());
 }
 
+/// Multi-land package replacements stay coupled with a net change whenever separating
+/// them would leave a multi-land terminal without any accepted net.
+#[test]
+fn selective_apply_couples_multiland_package_and_net_changes_in_both_directions() {
+    let mut session = initialized();
+    let ids: Vec<_> = session.project().unwrap().components.keys().copied().collect();
+    let (r1, r2) = (ids[0], ids[1]);
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.id()).collect();
+    let header = crate::board::definition::basic_components("header-1x03-254").unwrap();
+    let resistor = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let r1_addr = format!("component-{r1}");
+    let r2_addr = format!("component-{r2}");
+    let pad_nets = |project: &Project| {
+        let board = project.boards().next().unwrap();
+        let fp1 = board.footprints().find(|fp| fp.component == r1_addr).unwrap();
+        let fp2 = board.footprints().find(|fp| fp.component == r2_addr).unwrap();
+        let pad = |fp: &crate::board::view::FootprintView<'_>, n: &str| fp.pads.iter().find(|p| p.number == n).unwrap().net_membership;
+        (pad(&fp1, "1"), pad(&fp1, "2"), pad(&fp2, "1"))
+    };
+
+    // Forward case: R1 switches 1-land -> 2-land while connecting R1.1 to R2.1.
+    edit(
+        &mut session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":r1_addr,"library":header.library,"definition":header.id,"definition_revision":header.revision,
+            "mapping":{"1":["1","2"],"2":"3"}}),
+    );
+    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"}}));
+    let r3 = stage_parts(&mut session, 1, true)[0];
+
+    let _ = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    let r1_row = preview.changes.components.iter().position(|change| change.component() == r1).unwrap();
+    let r3_row = preview.changes.components.iter().position(|change| change.component() == r3).unwrap();
+    let net_row = preview.changes.components.len() + preview.changes.removed_nets.len();
+    assert_eq!(preview.changes.added_nets.len(), 1);
+    let coupled = preview.change_choices[r1_row].id;
+    let independent = preview.change_choices[r3_row].id;
+    assert_eq!(preview.change_choices[net_row].id, coupled);
+    assert_ne!(coupled, independent);
+
+    // Subset preview followed by Apply excluding the coupled choice leaves R1 untouched and applies R3.
+    let subset_preview = session
+        .execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision(),"exclude_changes":[coupled]}))
+        .unwrap()["board_update_preview"]
+        .clone();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset_preview["plan_token"],"exclude_changes":[coupled]}));
+    assert!(session.project().unwrap().board.baseline.as_ref().unwrap().components.contains_key(&r3));
+    assert_eq!(session.project().unwrap().board.footprints()[0].definition, "resistor-0402");
+    assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets.is_empty());
+
+    // Direct exclusion on Apply: defer a new part R4 while applying the coupled multi-land + net group.
+    let r4 = stage_parts(&mut session, 1, true)[0];
+    let report = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    let r1_row = preview.changes.components.iter().position(|change| change.component() == r1).unwrap();
+    let r4_row = preview.changes.components.iter().position(|change| change.component() == r4).unwrap();
+    let net_row = preview.changes.components.len() + preview.changes.removed_nets.len();
+    assert_eq!(preview.change_choices[r1_row].id, preview.change_choices[net_row].id);
+    let exclude_r4 = preview.change_choices[r4_row].id;
+    assert_ne!(preview.change_choices[r1_row].id, exclude_r4);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[exclude_r4]}));
+
+    let (p1, p2, r2_p1) = pad_nets(session.project().unwrap());
+    assert!(p1.is_some());
+    assert_eq!(p1, p2);
+    assert_eq!(p1, r2_p1);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(pad_nets(&reopened), (p1, p2, r2_p1));
+    session.open_snapshot(reopened);
+
+    // Inverse case: remove the wire while replacing R1 back to a single-land package.
+    edit(
+        &mut session,
+        ASSIGN_FOOTPRINT,
+        json!({"component":r1_addr,"library":resistor.library,"definition":resistor.id,"definition_revision":resistor.revision,
+            "mapping":{"1":"1","2":"2"}}),
+    );
+    let wire_ids: Vec<_> = session.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
+    assert!(!wire_ids.is_empty());
+    for wire in wire_ids {
+        edit(&mut session, crate::DELETE_WIRE, json!({"wire":wire}));
+    }
+
+    let report = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    let r1_row = preview.changes.components.iter().position(|change| change.component() == r1).unwrap();
+    let r4_row = preview.changes.components.iter().position(|change| change.component() == r4).unwrap();
+    let removed_net_row = preview.changes.components.len();
+    assert_eq!(preview.changes.removed_nets.len(), 1);
+    assert!(preview.changes.added_nets.is_empty());
+    let coupled = preview.change_choices[r1_row].id;
+    assert_eq!(preview.change_choices[removed_net_row].id, coupled);
+    assert_ne!(preview.change_choices[r4_row].id, coupled);
+
+    // Direct exclusion on Apply: defer the coupled replacement + net removal while accepting R4.
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[coupled]}));
+    assert!(session.project().unwrap().board.baseline.as_ref().unwrap().components.contains_key(&r4));
+    let (p1, p2, r2_p1) = pad_nets(session.project().unwrap());
+    assert!(p1.is_some());
+    assert_eq!(p1, p2);
+    assert_eq!(p1, r2_p1);
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(pad_nets(&reopened), (p1, p2, r2_p1));
+    session.open_snapshot(reopened);
+
+    // Subset preview followed by Apply: defer the coupled group again while accepting R5.
+    let r5 = stage_parts(&mut session, 1, true)[0];
+    let _ = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    let r1_row = preview.changes.components.iter().position(|change| change.component() == r1).unwrap();
+    let removed_net_row = preview.changes.components.len();
+    let coupled = preview.change_choices[r1_row].id;
+    assert_eq!(preview.change_choices[removed_net_row].id, coupled);
+    let subset_preview = session
+        .execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision(),"exclude_changes":[coupled]}))
+        .unwrap()["board_update_preview"]
+        .clone();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset_preview["plan_token"],"exclude_changes":[coupled]}));
+    assert!(session.project().unwrap().board.baseline.as_ref().unwrap().components.contains_key(&r5));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(pad_nets(&reopened), (p1, p2, r2_p1));
+    session.open_snapshot(reopened);
+
+    // Applying the remaining coupled group completes cleanly.
+    let remaining = plan(&mut session);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":remaining["plan_token"]}));
+    assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets.is_empty());
+    assert_eq!(plan(&mut session)["is_noop"], true);
+}
+
 /// Capability authority is distinct from source incarnation and numeric revision.
 #[test]
 fn preview_tokens_are_ephemeral_replaced_cancelled_and_not_history() {

@@ -37,6 +37,8 @@ impl Selection {
                 groups.join(row, other);
             }
         }
+        let before_nets: BTreeSet<_> = before.nets.iter().flat_map(|net| net.terminals.iter()).collect();
+        let after_nets: BTreeSet<_> = after.nets.iter().flat_map(|net| net.terminals.iter()).collect();
         let mut terminals = BTreeMap::new();
         for (row, net) in changes.removed_nets.iter().chain(&changes.added_nets).enumerate() {
             let row = row + removed_start;
@@ -48,9 +50,21 @@ impl Selection {
                     let has_terminal = |baseline: &Baseline| {
                         baseline.components.get(&key.component).is_some_and(|part| part.terminals.binary_search(&key.terminal).is_ok())
                     };
-                    // An unnamed singleton exists only for a multi-land pin, so
-                    // its validity can also depend on the package mapping row.
-                    if has_terminal(before) != has_terminal(after) || (net.terminals.len() == 1 && net.names.is_empty()) {
+                    let multi_land = |baseline: &Baseline| {
+                        baseline
+                            .components
+                            .get(&key.component)
+                            .and_then(|part| part.package.as_ref())
+                            .and_then(|package| package.mapping.get(&key.terminal))
+                            .is_some_and(|pads| pads.pads().len() > 1)
+                    };
+                    // An unnamed singleton exists only for a multi-land pin, and a
+                    // multi-land pin cannot remain without any accepted net.
+                    if has_terminal(before) != has_terminal(after)
+                        || (net.terminals.len() == 1 && net.names.is_empty())
+                        || (multi_land(after) && !before_nets.contains(key))
+                        || (multi_land(before) && !after_nets.contains(key))
+                    {
                         groups.join(row, part_row);
                     }
                 }
