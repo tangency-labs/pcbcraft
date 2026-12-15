@@ -1518,7 +1518,7 @@ by hand without a matching group is straightened like any other, so lock its
 tracks first. See [Straighten tracks](pcb/straighten-tracks.md).
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments (and any now-redundant
+`remove_loops: true` deletes the redundant old segments, arcs included (and any now-redundant
 internal vias, reporting any removed authored teardrops in `removed_teardrops`)
 of the cycle closed by the new route in the same undo step, leaving pad
 connectivity and copper outside the cycle unchanged; a ring that already had two
