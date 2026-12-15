@@ -283,12 +283,21 @@ fn plan_course(
     }
     let pitches: Vec<f64> =
         order.windows(2).map(|pair| laid_nm as f64 + (members[pair[0]].width_nm + members[pair[1]].width_nm) as f64 / 2.).collect();
-    let centerline = &with_room_for_fans(members, &order, &pitches, centerline);
-    let runs = geometry::lanes(centerline, &pitches).map_err(|tight| Refusal::Tight {
-        segment: numbers[tight.segment],
-        length_nm: tight.length_nm,
-        needed_nm: tight.needed_nm,
-    })?;
+    // Moving an end inwards shortens its segment, which can leave a bend beside it too little room
+    // for the lanes; the drawn ends are kept then, and the fans are judged on them as before.
+    let moved = with_room_for_fans(members, &order, &pitches, centerline);
+    let (line, runs) = match geometry::lanes(&moved, &pitches) {
+        Ok(runs) => (moved, runs),
+        Err(_) => {
+            let runs = geometry::lanes(centerline, &pitches).map_err(|tight| Refusal::Tight {
+                segment: numbers[tight.segment],
+                length_nm: tight.length_nm,
+                needed_nm: tight.needed_nm,
+            })?;
+            (centerline.to_vec(), runs)
+        }
+    };
+    let centerline = &line;
     let mut candidates = Vec::with_capacity(4);
     let bundle_nm: f64 = pitches.iter().sum();
     let (left, right) = (members[order[0]], members[order[order.len() - 1]]);
@@ -329,7 +338,8 @@ fn plan_course(
 /// The centerline with its first point, and its last where the members have ends, moved inwards as
 /// far as the 45° legs of the fans need. A line may then start between the pads instead of in front
 /// of them. An end segment too short for that keeps its point, and the fans are refused if they do
-/// not fit.
+/// not fit. The caller keeps the drawn centerline when the moved one leaves a bend too little room
+/// for the lanes.
 fn with_room_for_fans(members: &[Member], order: &[usize], pitches: &[f64], centerline: &[Point]) -> Vec<Point> {
     let half = pitches.iter().sum::<f64>() / 2.;
     let lanes: Vec<f64> = std::iter::once(half)

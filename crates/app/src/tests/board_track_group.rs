@@ -141,6 +141,47 @@ fn pads_are_picked_with_a_box_and_taken_back() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// A click whose course the command refuses, here one back along the last run, keeps the fixed
+/// vertices and reports why; the next valid click still extends the route.
+#[test]
+fn a_refused_vertex_keeps_the_route_so_far() {
+    let mut h = armed();
+    pick_left(&mut h);
+    previewed(&mut h, p(0, -2_540_000));
+    click_board(&mut h, p(0, -2_540_000));
+    let (fixed, _) = group(&h).fixed_centerline();
+    assert!(fixed.len() >= 2, "{fixed:?}");
+    let settle = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..300 {
+            if !group(h).fixed_centerline().1 {
+                return;
+            }
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the click never settled");
+    };
+    click_board(&mut h, p(0, -1_270_000));
+    settle(&mut h);
+    assert!(h.state().message.is_some(), "the refusal is reported");
+    assert_eq!(group(&h).fixed_centerline().0, fixed, "the refused vertex is not fixed");
+    click_board(&mut h, p(PITCH, -2_540_000));
+    settle(&mut h);
+    assert!(group(&h).fixed_centerline().0.len() > fixed.len(), "a valid click still extends the route");
+}
+
+/// An accepted pick clears only the group's own earlier refusal, never another status message.
+#[test]
+fn a_pick_keeps_a_message_that_the_group_did_not_show() {
+    let mut h = armed();
+    h.state_mut().message = Some("Save failed.".into());
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "1");
+    click_board(&mut h, pad);
+    assert_eq!(group(&h).progress(), (1, false));
+    assert_eq!(h.state().message.as_deref(), Some("Save failed."), "another tool's message stays");
+}
+
 /// The radius keys round the bends of every track, the sideways key keeps the direction of the route,
 /// and Enter finishes at the last vertex.
 #[test]

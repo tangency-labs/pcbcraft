@@ -780,27 +780,36 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     // with the end pads' index in `reaches` for the fans at pads.
     let least_radius_nm = (width_nm + 1) / 2;
     // The way between a pad and the track's end `at` next to it, with the bends to round. A
-    // convergence of `pair` skips the ways that step out just past the pad.
+    // convergence of `pair` skips the ways that step out just past the pad. Without a named
+    // convergence, a step out past the pad that `clear` rejects gives way to the fans, which try
+    // the other convergence; a named one is kept, and the later checks name what is in its way.
     let way = |land: &Option<PadContour>,
                at: Point,
                reach_nm: f64,
                coupled_end: Point,
                onward: geometry::Vector,
                (key, converge): (&str, Option<&str>),
-               clear: &dyn Fn(&[Point]) -> Result<bool, CommandError>| {
+               clear: &dyn Fn(&[Point]) -> Result<bool, CommandError>|
+     -> Result<(Vec<Point>, Vec<(Point, i64)>), CommandError> {
         // Asked to converge next to the pair, the track skips the step just past the pad.
         let near = converge != Some("pair");
+        let usable = |points: &[Point]| -> Result<bool, CommandError> { if converge.is_some() { Ok(true) } else { clear(points) } };
         let rounded = corner_radius_nm
             .filter(|_| near)
             .and_then(|radius| geometry::rounded_escape(at, reach_nm, coupled_end, onward, radius, least_radius_nm))
             .filter(|(points, _)| stays_off(land.as_ref(), points, half_width_nm));
-        match rounded {
-            Some((points, radius)) => Ok((points.clone(), points[1..points.len() - 1].iter().map(|corner| (*corner, radius)).collect::<Vec<_>>())),
-            None => match near.then(|| way_out(land.as_ref(), (at, reach_nm), coupled_end, onward, half_width_nm)).flatten() {
-                Some(points) => Ok((points, Vec::new())),
-                None => fan_for(key, (at, converge), coupled_end, onward, clear).map(|points| (points, Vec::new())),
-            },
+        if let Some((points, radius)) = rounded
+            && usable(&points)?
+        {
+            let bends = points[1..points.len() - 1].iter().map(|corner| (*corner, radius)).collect();
+            return Ok((points, bends));
         }
+        if let Some(points) = near.then(|| way_out(land.as_ref(), (at, reach_nm), coupled_end, onward, half_width_nm)).flatten()
+            && usable(&points)?
+        {
+            return Ok((points, Vec::new()));
+        }
+        fan_for(key, (at, converge), coupled_end, onward, clear).map(|points| (points, Vec::new()))
     };
     // The radius for the bend between a section's end and a via, whose leg is `fan`.
     let via_bend = |section: &Section, fan: &[Point], starting: bool| {

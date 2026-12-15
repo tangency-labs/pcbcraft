@@ -634,6 +634,26 @@ fn the_tracks_converge_where_asked() {
     assert!(route(&mut f.s, req).unwrap_err().contains("pads or pair"));
 }
 
+/// Without a named convergence, copper in the way of the step out past the pad and of the 45° leg
+/// next to the pads makes the track converge next to the coupled run instead of being refused.
+#[test]
+fn an_obstructed_way_out_converges_next_to_the_pair() {
+    let mut f = fixture();
+    let pads: Vec<Point> = f.start.iter().map(|address| pad_center(&f.s, address)).collect();
+    let (x, y) = (pads[0].x_nm, (pads[0].y_nm + pads[1].y_nm) / 2);
+    let project = f.s.project().unwrap();
+    let net = project.differential_pairs()[0].negative;
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    let at = p(x + 800_000, pads[0].y_nm + 600_000);
+    apply(&mut f.s, crate::ADD_VIA, json!({"at":at,"target":target,"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    let mut req = request(&f, &[p(x + 2 * MM, y), p(x + 8 * MM, y)]);
+    req["dry_run"] = json!(true);
+    let reply = route(&mut f.s, req).unwrap();
+    let track = points(&reply, "positive");
+    assert_eq!((track[0], track[1].y_nm), (pads[0], pads[0].y_nm), "{track:?}");
+    assert!(track[1].x_nm - pads[0].x_nm > MM, "the 45° leg is next to the coupled run: {track:?}");
+}
+
 /// Foreign copper on the way is refused and named, with the board unchanged.
 #[test]
 fn refuses_and_names_a_foreign_obstacle() {
