@@ -7,7 +7,8 @@ the clock as the reference and ±1 mm allowed. This covers the first two slices 
 storage and inspection, and a read-only
 [evaluation against routed lengths](#evaluating-groups).
 [Length tuning](../pcb/length-tuning.md#tuning-to-a-matching-group) can bring a
-net or path member to its group's target. DRC and the router do not read groups.
+net or path member to its group's target, and a
+[pair member](../pcb/length-tuning.md#differential-pairs) with both tracks together. DRC and the router do not read groups.
 There is no editor panel; groups are authored through the shared commands below,
 from headless or live MCP.
 
@@ -202,8 +203,10 @@ net correspondence across groups. It measures each distinct member net once,
 including a scan for zones on that net.
 
 To bring a short member to the target, give the group and member to
-[`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group); it
-reads the target from this same evaluation.
+[`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group), or
+for a pair member to
+[`pcb.tune_pair_length`](../pcb/length-tuning.md#differential-pairs); both read
+the target from this same evaluation.
 
 The reply carries `revision` and `matching_group_report` with `version` 1,
 `board`, `groups` and `conventions`. Each entry of `groups` has:

@@ -261,6 +261,12 @@ fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Ite
     lengths
 }
 
+/// Measure one member as `pcb.matching_group_report` measures it, on the board `view` shows.
+/// `None` never happens in practice: [`measure_members`] measures every member it is given.
+pub(crate) fn measure_member(project: &Project, view: BoardView<'_>, member: Member) -> Option<MemberLength> {
+    measure_members(project, view, std::iter::once(&member)).remove(&member)
+}
+
 /// The group with UUID `id` on the project's board, or `NotFound`. Groups are found by their
 /// stable UUID only, never by name.
 pub(crate) fn find_group(project: &Project, id: Uuid) -> Result<&MatchingGroup, CommandError> {

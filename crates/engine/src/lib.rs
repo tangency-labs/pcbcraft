@@ -78,7 +78,7 @@ pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
-    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -2210,7 +2210,8 @@ impl Command {
     /// Zone commands add their whole-object layer selector: exactly one of `layer` or `layers`
     /// when adding, at most one when editing.
     /// `pcb.tune_track_length` takes `add_length_nm` alone, `target_length_nm` with `target`
-    /// (and optional `from`/`to`), or `group` with `member`.
+    /// (and optional `from`/`to`), or `group` with `member`. `pcb.tune_pair_length` takes
+    /// `add_length_nm` alone, `target_length_nm` alone, or `group` with `member`.
     /// `pcb.route_pair` takes both end pads or neither.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
@@ -2313,6 +2314,17 @@ impl Command {
             ]);
             // A measured span names both pads or neither.
             schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
+        }
+        if self.id == TUNE_PAIR_LENGTH {
+            // An added length, a target for the pair's mean length, or a matching group with the
+            // pair's member tuned to its target.
+            let (add, target) = (json!({"required": ["add_length_nm"]}), json!({"required": ["target_length_nm"]}));
+            let group = ["group", "member"].map(|key| json!({"required": [key]}));
+            schema["oneOf"] = json!([
+                {"required": ["add_length_nm"], "not": {"anyOf": [&target, &group[0], &group[1]]}},
+                {"required": ["target_length_nm"], "not": {"anyOf": [&group[0], &group[1], &add]}},
+                {"required": ["group", "member"], "not": {"anyOf": [&target, &add]}}
+            ]);
         }
         schema
     }
@@ -4936,7 +4948,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "member",
                 required: false,
-                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path",
+                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path. A pair member is refused; tune it with pcb.tune_pair_length",
                 kind: ParamKind::MatchingMember,
             },
             Param {
@@ -4991,6 +5003,94 @@ const CATALOG: &[Command] = &[
                 name: "dry_run",
                 required: false,
                 summary: "Plan, check and report the meander without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: TUNE_PAIR_LENGTH,
+        title: "Tune Differential Pair Length",
+        summary: "Meander both tracks of one straight differential-pair run together, keeping the pair's gap through every corner, to add a set length, bring the pair's mean length (as matching groups measure a pair member) to a target, or bring the pair's matching-group member to its group's target, in one undo step through pcb.replace_track_path. The two tracks must be parallel segments of the pair's positive and negative nets on one layer at one width, side by side; the meander is planned on their centerline and adds no skew beyond grid rounding. Refused with the board unchanged if the tracks do not form one coupled run, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge (the object named). Reports the bumps, each track's added length, the added skew and, for a target, both sides' lengths and skew before and after; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "pair", required: true, summary: "UUID of a saved differential pair from net inspection", kind: ParamKind::PairId },
+            Param {
+                name: "positive_track",
+                required: true,
+                summary: "UUID of the straight track segment of the pair's positive net to tune",
+                kind: ParamKind::TrackId,
+            },
+            Param {
+                name: "negative_track",
+                required: true,
+                summary: "UUID of the straight track segment of the pair's negative net beside it, parallel, on the same layer and at the same width",
+                kind: ParamKind::TrackId,
+            },
+            Param {
+                name: "add_length_nm",
+                required: false,
+                summary: "Length to add to each track in integer nanometers; give exactly one of this, target_length_nm and group",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "target_length_nm",
+                required: false,
+                summary: "Mean routed length of the pair's two sides to reach in integer nanometers, each side measured between its two pads; give exactly one of this, add_length_nm and group",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "group",
+                required: false,
+                summary: "Matching group UUID whose target, as pcb.matching_group_report computes it, the pair is tuned to; give with member instead of add_length_nm or target_length_nm",
+                kind: ParamKind::ClassId,
+            },
+            Param {
+                name: "member",
+                required: false,
+                summary: "The pair's member of the group, as stored: {\"kind\":\"pair\",\"pair\":<uuid>} for the same pair",
+                kind: ParamKind::MatchingMember,
+            },
+            Param {
+                name: "amplitude_max_nm",
+                required: true,
+                summary: "Largest bump height, pair centerline to bump centerline, in integer nanometers; a cap for the spread layout",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "amplitude_min_nm",
+                required: false,
+                summary: "Smallest bump height; omitted, and never less than, the pair's copper width (two widths plus the gap) plus spacing plus one corner cut",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "spacing_nm",
+                required: false,
+                summary: "Edge-to-edge gap between neighbouring legs of the meander, outer track to outer track; omitted uses the larger, over the pair's two nets, of the clearance rule between the net and itself and three track widths",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "chamfer_nm",
+                required: false,
+                summary: "Length of each 45-degree corner cut along the centerline's legs, 1 nm to half of the pair's copper width plus spacing; omitted uses half",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "side",
+                required: false,
+                summary: "Side bumps rise on, looking along the positive track from its start point to its end point on screen (y down): left (default), right or both alternating, starting left",
+                kind: ParamKind::MeanderSide,
+            },
+            Param {
+                name: "layout",
+                required: false,
+                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the run; packed: the fewest bumps up to amplitude_max_nm, packed in the middle",
+                kind: ParamKind::MeanderLayout,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, check and report both meandered tracks without changing revision or history",
                 kind: ParamKind::Flag,
             },
         ],
@@ -7834,6 +7934,7 @@ impl Session {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | TUNE_TRACK_LENGTH
+            | TUNE_PAIR_LENGTH
             | ROUTE_PAIR
             | ROUTE_BUNDLE
             | board::radius_route::ROUTE_RADIUS
@@ -8469,6 +8570,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.tune_track_length(params);
         }
+        if id == TUNE_PAIR_LENGTH {
+            self.validate_project_command(id, params)?;
+            return self.tune_pair_length(params);
+        }
         if id == ROUTE_PAIR {
             self.validate_project_command(id, params)?;
             return self.route_pair(params);
@@ -8767,7 +8872,8 @@ impl Session {
     /// A command that advances the revision is reported to the edit observer once it has
     /// been adopted; failures, no-ops and queries are not reported. Copper commands report
     /// from their prepared publication path, which also serves direct prepared commits;
-    /// `pcb.tune_track_length` is reported once, as the `pcb.replace_track_path` it commits.
+    /// `pcb.tune_track_length` and `pcb.tune_pair_length` are reported once, as the
+    /// `pcb.replace_track_path` they commit.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
     /// A label, power symbol or selection edit that leaves a named net connected but unnamed
     /// records it for [`Self::take_net_names_lost`]; every call first clears the earlier record.
@@ -9130,6 +9236,7 @@ impl Session {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | TUNE_TRACK_LENGTH
+                | TUNE_PAIR_LENGTH
                 | ROUTE_PAIR
                 | ROUTE_BUNDLE
                 | board::radius_route::ROUTE_RADIUS
@@ -9762,6 +9869,10 @@ impl Session {
             TUNE_TRACK_LENGTH => {
                 self.validate_project_command(id, params)?;
                 self.tune_track_length(params)?;
+            }
+            TUNE_PAIR_LENGTH => {
+                self.validate_project_command(id, params)?;
+                self.tune_pair_length(params)?;
             }
             ROUTE_PAIR => {
                 self.validate_project_command(id, params)?;

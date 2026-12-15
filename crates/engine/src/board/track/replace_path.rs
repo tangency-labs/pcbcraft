@@ -91,7 +91,66 @@ fn resolve_run(tracks: &[Track], ids: &[Uuid]) -> Result<Run, CommandError> {
 /// preservation is not checked here: the returned [`ContactCheck`] runs it in the copper job's
 /// budgeted phases. Counts, geometry and copper layers are checked again by the caller's
 /// candidate validation.
+///
+/// A pair length tuning passes `runs` instead of `tracks` and `points`: two or more runs, each
+/// `{"tracks", "points"}`, replaced in order in the same edit so they are one undo step. This
+/// key is internal: the public command's schema does not accept it. The runs must keep one layer
+/// and width, which one contact check covers; their reports are listed under `runs`.
 pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value, added: &mut BTreeSet<Uuid>) -> Result<Replaced, CommandError> {
+    let dry_run = params["dry_run"].as_bool() == Some(true);
+    let Some(runs) = params.get("runs") else {
+        let run = replace_run(project, tracks, params, dry_run, added)?;
+        let old: Vec<&Track> = run.old.iter().collect();
+        let contacts = ContactCheck::new(&old, run.run_layer, &[run.points.as_slice()], run.layer, run.width_nm);
+        return Ok(Replaced { report: json!({"replace_track_path": run.report}), origins: run.origins, contacts });
+    };
+    let runs: Vec<Value> = serde_json::from_value(runs.clone()).map_err(|_| CommandError::InvalidParams("`runs` must be a list of runs".into()))?;
+    let mut done: Vec<RunReplacement> = Vec::with_capacity(runs.len());
+    for run in &runs {
+        done.push(replace_run(project, tracks, run, dry_run, added)?);
+    }
+    let Some(first) = done.first() else {
+        return Err(CommandError::InvalidParams("`runs` must list at least one run".into()));
+    };
+    if done.iter().any(|run| (run.run_layer, run.layer, run.width_nm) != (first.run_layer, first.layer, first.width_nm)) {
+        return Err(CommandError::InvalidParams("the runs must share one layer and width".into()));
+    }
+    let old: Vec<&Track> = done.iter().flat_map(|run| &run.old).collect();
+    let paths: Vec<&[Point]> = done.iter().map(|run| run.points.as_slice()).collect();
+    let contacts = ContactCheck::new(&old, first.run_layer, &paths, first.layer, first.width_nm);
+    let mut origins: Option<BTreeMap<Uuid, Uuid>> = None;
+    for run in &mut done {
+        if let Some(map) = run.origins.take() {
+            origins.get_or_insert_with(BTreeMap::new).extend(map);
+        }
+    }
+    let reports: Vec<Value> = done.into_iter().map(|run| run.report).collect();
+    Ok(Replaced { report: json!({"replace_track_path": {"dry_run": dry_run, "runs": reports}}), origins, contacts })
+}
+
+/// One run replaced by [`replace_run`]: its report, the origin map of a carried authored net,
+/// the removed tracks, and the new path with its layer and width for the contact check.
+struct RunReplacement {
+    report: Value,
+    origins: Option<BTreeMap<Uuid, Uuid>>,
+    old: Vec<Track>,
+    run_layer: Uuid,
+    points: Vec<Point>,
+    layer: Uuid,
+    width_nm: i64,
+}
+
+/// Replace the run `params` addresses (`tracks`, `points`, optional `layer` and `width_nm`) in
+/// `tracks`, as [`replace`] describes for one run. Refuses a path of the wrong size or with equal
+/// neighbours, a point out of range, ends that are not the run's free ends, a non-copper layer, a
+/// run of mixed widths without `width_nm`, mixed authored nets and a board over its counts.
+fn replace_run(
+    project: &Project,
+    tracks: &mut Vec<Track>,
+    params: &Value,
+    dry_run: bool,
+    added: &mut BTreeSet<Uuid>,
+) -> Result<RunReplacement, CommandError> {
     let ids: Vec<Uuid> = param(params, "tracks")?;
     let run = resolve_run(tracks, &ids)?;
     let points: Vec<Point> = param(params, "points")?;
@@ -123,10 +182,8 @@ pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value
     let assigned = authored_net(project, &run.order)?;
     validate_counts(tracks.len() - run.order.len() + points.len() - 1, project.board.vias.len()).map_err(CommandError::InvalidParams)?;
     let removed: BTreeSet<Uuid> = run.order.iter().copied().collect();
-    let old: Vec<&Track> = tracks.iter().filter(|track| removed.contains(&track.id)).collect();
-    let contacts = ContactCheck::new(&old, run.layer, &points, layer, width_nm);
+    let old: Vec<Track> = tracks.iter().filter(|track| removed.contains(&track.id)).cloned().collect();
     tracks.retain(|track| !removed.contains(&track.id));
-    let dry_run = params["dry_run"].as_bool() == Some(true);
     let mut path = Vec::with_capacity(points.len() - 1);
     for pair in points.windows(2) {
         let id = crate::fresh_id()?;
@@ -135,15 +192,15 @@ pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value
         tracks.push(Track { id, locked: false, layer, width_nm, start: pair[0], end: pair[1] });
     }
     let origins = assigned.map(|original| path.iter().map(|&fragment| (fragment, original)).collect());
-    let report = json!({"replace_track_path": {
+    let report = json!({
         "dry_run": dry_run,
         "removed": run.order,
         "added": if dry_run { Vec::new() } else { path },
         "segments": points.len() - 1,
         "layer": layer,
         "width_nm": width_nm,
-    }});
-    Ok(Replaced { report, origins, contacts })
+    });
+    Ok(RunReplacement { report, origins, old, run_layer: run.layer, points, layer, width_nm })
 }
 
 /// The replacement's reply and, when the run carries a board-authored net, the origin map that
@@ -267,12 +324,14 @@ pub(super) struct ContactCheck {
 }
 
 impl ContactCheck {
-    /// Prepare the check for the run `old` on `run_layer` and the new path through `points` on
-    /// `layer` at `width_nm`. Builds only the two segment indexes; no board item is scanned yet.
-    fn new(old: &[&Track], run_layer: Uuid, points: &[Point], layer: Uuid, width_nm: i64) -> Self {
+    /// Prepare the check for the run `old` on `run_layer` and the new paths through `paths` on
+    /// `layer` at `width_nm`: one path for an ordinary replacement, one per run when a pair is
+    /// replaced together, in which case a contact counts as kept when any new path touches it.
+    /// Builds only the two segment indexes; no board item is scanned yet.
+    fn new(old: &[&Track], run_layer: Uuid, paths: &[&[Point]], layer: Uuid, width_nm: i64) -> Self {
         let old_segments = Segments::new(old.iter().map(|t| (t.start, t.end, t.width_nm as f64 / 2.)));
         let reach = old_segments.reach().unwrap_or_default();
-        let new = Segments::new(points.windows(2).map(|pair| (pair[0], pair[1], width_nm as f64 / 2.)));
+        let new = Segments::new(paths.iter().flat_map(|points| points.windows(2)).map(|pair| (pair[0], pair[1], width_nm as f64 / 2.)));
         Self {
             run: old.iter().map(|t| t.id).collect(),
             run_layer,
