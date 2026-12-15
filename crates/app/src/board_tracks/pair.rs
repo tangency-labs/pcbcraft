@@ -110,7 +110,7 @@ impl Draft {
     fn course_to(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
         match self.points.split_first() {
             Some((start, from_join)) if !from_join.is_empty() => {
-                let (course, steps) = self.from_join(to, style, extend);
+                let (course, steps) = self.course_after_join(to, style, extend);
                 (std::iter::once(*start).chain(course).collect(), shifted(&steps, 1))
             }
             _ => course_to(&self.points, &self.steps, to, style, extend),
@@ -119,7 +119,7 @@ impl Draft {
 
     /// [`Draft::course_to`] from the join on, with the steps counted from it, as the command gets
     /// it. The whole draft before the join is fixed.
-    fn from_join(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    fn course_after_join(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
         let at_via = self.changes.last().is_some_and(|(vertex, _)| vertex + 1 == self.points.len());
         let course = if at_via { course_from_via } else { course_to };
         match self.points.split_first() {
@@ -133,8 +133,8 @@ impl Draft {
     /// moving their midpoint, and straight into open tracks.
     fn course(&self, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
         match target {
-            Target::Free(point) => self.from_join(*point, style, true),
-            Target::Pads(ends) => self.from_join(ends.midpoint(), style, false),
+            Target::Free(point) => self.course_after_join(*point, style, true),
+            Target::Pads(ends) => self.course_after_join(ends.midpoint(), style, false),
             Target::Open(open) => {
                 let Sizes { pitch_nm, span_nm, radius_nm } = style.sizes;
                 // The room for a 90° bend of the outer track, and a little for the fans' rounding.
