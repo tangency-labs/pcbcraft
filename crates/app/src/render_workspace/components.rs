@@ -1253,9 +1253,11 @@ mod tests {
         assert_eq!(cache.load_count(), 1);
 
         let mut preview = gpu::PreviewCache::new(&project, board, request.revision).unwrap();
-        let gpu_err = preview.scene(&project, board, request, None, &colors, tight).unwrap_err();
+        let gpu_err = preview.scene(&project, board, request, None, &colors, tight).err().expect("GPU preview should reject over-budget scene");
         assert!(gpu_err.contains("36"), "unexpected GPU error: {gpu_err}");
-        let rt_err = raytrace::build_scene(&project, request, None, &colors, tight, &CancelToken::default()).unwrap_err();
+        let rt_err = raytrace::build_scene(&project, request, None, &colors, tight, &CancelToken::default())
+            .err()
+            .expect("raytrace should reject over-budget scene");
         assert!(rt_err.contains("36"), "unexpected raytrace error: {rt_err}");
 
         // Calling `scene::visit` directly with resolved instances over budget must reject before emitting a single component triangle.
