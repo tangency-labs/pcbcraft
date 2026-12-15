@@ -216,6 +216,144 @@ fn mixed_bus_checks_the_child_label_budget_not_the_parent() {
     crate::assert_same_content(&before, &target.snapshot().unwrap());
 }
 
+/// Capture only the selection: unlike a whole sheet, it has no explicit container.
+/// The second anchor can resolve through a newly placed part or an included child.
+fn late_bus(labels: [(&str, &str); 3], resistors: i64, child: bool) -> String {
+    let mut source = Session::default();
+    source.apply("project.new", &json!({})).unwrap();
+    let root = source.project().unwrap().sheet_target();
+    for index in 0..resistors {
+        apply(&mut source, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":index*24*GRID_NM,"y_nm":0}));
+    }
+    for (index, (name, style)) in labels.into_iter().enumerate() {
+        apply(&mut source, net_labels::ADD, json!({"name":name,"style":style,"x_nm":index as i64*24*GRID_NM,"y_nm":-16*GRID_NM}));
+    }
+    if child {
+        apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Included","x_nm":0,"y_nm":0}));
+    }
+    let view = source.project().unwrap().for_sheet(root).unwrap();
+    let capture = json!({
+        "name":"Late bus", "sheet":root.id(), "expected_revision":source.revision(),
+        "objects":view.sheet_symbols().iter().map(|s| format!("sheet-symbol-{}",s.id)).collect::<Vec<_>>(),
+        "items":{
+            "symbols":view.symbols().iter().map(|s| s.id()).collect::<Vec<_>>(), "wires":[],
+            "net_labels":view.net_labels().iter().map(|label| label.object_id()).collect::<Vec<_>>()
+        }
+    });
+    source.execute(CAPTURE, &capture).unwrap()["block"].as_str().unwrap().to_owned()
+}
+
+/// Preview and commit must agree on scope and leave only one undoable edit.
+fn insert_late_bus(target: &mut Session, text: &str, added_sheets: usize) -> Arc<Project> {
+    let before = target.snapshot().unwrap();
+    let revision = target.revision();
+    let history = (target.undo.len(), target.redo.len());
+    let mut params = json!({"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":true});
+    let preview = target.execute(INSERT, &params).unwrap();
+    assert_eq!(preview["block_preview"]["counts"]["sheets"], added_sheets);
+    assert_eq!(preview["block_preview"]["counts"]["net_labels"], 3);
+    assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+    assert_eq!(target.revision(), revision);
+    assert_eq!((target.undo.len(), target.redo.len()), history);
+    params["dry_run"] = json!(false);
+    target.execute(INSERT, &params).unwrap();
+    let after = target.snapshot().unwrap();
+    assert_eq!(after.sheets.len(), before.sheets.len() + added_sheets);
+    assert_eq!(after.sheet_symbols().len(), added_sheets);
+    assert_eq!(&after.net_labels()[..before.net_labels().len()], before.net_labels());
+    let labels = if after.net_labels().len() > before.net_labels().len() {
+        &after.net_labels()[before.net_labels().len()..]
+    } else {
+        after.sheets.last().unwrap().net_labels.as_slice()
+    };
+    assert_eq!(labels.len(), 3);
+    for (i, label) in labels.iter().enumerate() {
+        assert_eq!(preview["block_preview"]["labels"][i]["name"], label.name);
+    }
+    target.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &target.snapshot().unwrap());
+    after
+}
+
+/// An extra page would silently change the existing terminals from A=B to B=C.
+#[test]
+fn fresh_references_complete_anchors_without_changing_existing_nets() {
+    let mut target = Session::default();
+    target.apply("project.new", &json!({})).unwrap();
+    let root = target.project().unwrap().sheet_target();
+    for (i, name) in ["N1", "N${##}", "N2"].into_iter().enumerate() {
+        let x = i as i64 * 24 * GRID_NM;
+        apply(&mut target, crate::PLACE_SYMBOL, json!({"definition":"capacitor","x_nm":x,"y_nm":0}));
+        apply(&mut target, net_labels::ADD, json!({"name":name,"style":"local","x_nm":x,"y_nm":-8*GRID_NM}));
+        let view = target.snapshot().unwrap();
+        connect(&mut target, root, WireEndpoint::Terminal(view.symbols()[i].terminals()[1]), WireEndpoint::NetLabel(view.net_labels()[i].id));
+    }
+    let check = |view: &Project| {
+        let graph = view.electrical_connectivity();
+        let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+        assert_eq!(net(0), net(1));
+        assert_ne!(net(0), net(2));
+    };
+    check(&target.snapshot().unwrap());
+    for first in ["R1", "R${#}"] {
+        let text = late_bus([("R[1..2]", "bus"), (first, "global"), ("${R2:REFERENCE}", "global")], 2, false);
+        let after = insert_late_bus(&mut target, &text, 0);
+        check(&after);
+        assert_eq!(after.resolved_net_name(&after.net_labels()[4].name), "R1");
+        assert_eq!(after.resolved_net_name(&after.net_labels()[5].name), "R2");
+    }
+    // Even a genuinely mixed bus may not silently reconnect those existing terminals.
+    let mixed = late_bus([("R[1..2]", "bus"), ("${R1:REFERENCE}", "global"), ("R2", "local")], 1, false);
+    let before = target.snapshot().unwrap();
+    let revision = target.revision();
+    let history = (target.undo.len(), target.redo.len());
+    for dry_run in [true, false] {
+        let params = json!({"text":mixed,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
+        assert!(matches!(target.execute(INSERT, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("existing electrical name")));
+        assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+        assert_eq!(target.revision(), revision);
+        assert_eq!((target.undo.len(), target.redo.len()), history);
+    }
+}
+
+/// A copied child completes G2 on its own; an extra container would make it G3.
+#[test]
+fn included_descendant_completes_bus_anchors() {
+    let text = late_bus([("G[1..2]", "bus"), ("G1", "global"), ("G${##}", "global")], 0, true);
+    let mut target = Session::default();
+    target.apply("project.new", &json!({})).unwrap();
+    let after = insert_late_bus(&mut target, &text, 1);
+    assert_eq!(after.net_labels().len(), 3);
+    assert_eq!(after.resolved_net_name(&after.net_labels()[2].name), "G2");
+}
+
+/// A late mixed anchor needs only a child; a late complete pair still needs room on the parent.
+#[test]
+fn late_references_charge_only_the_selected_scope() {
+    let mut target = Session::default();
+    target.apply("project.new", &json!({})).unwrap();
+    for index in 0..net_labels::MAX_LABELS - 1 {
+        apply(&mut target, net_labels::ADD, json!({"name":format!("NET{index}"),"style":"local","x_nm":index as i64*GRID_NM,"y_nm":0}));
+    }
+    let mixed = late_bus([("R[1..2]", "bus"), ("${R1:REFERENCE}", "global"), ("R2", "local")], 1, false);
+    let after = insert_late_bus(&mut target, &mixed, 1);
+    assert_eq!(after.net_labels().len(), net_labels::MAX_LABELS - 1);
+    let child = after.for_sheet(after.sheets().nth(1).unwrap().target).unwrap();
+    assert_eq!(child.resolved_net_name(&child.net_labels()[1].name), "R1");
+    assert_eq!(child.net_labels()[2].name, "R2");
+    let full = late_bus([("R[1..2]", "bus"), ("R1", "global"), ("${R2:REFERENCE}", "global")], 2, false);
+    let before = target.snapshot().unwrap();
+    let revision = target.revision();
+    let history = (target.undo.len(), target.redo.len());
+    for dry_run in [true, false] {
+        let params = json!({"text":full,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":revision,"dry_run":dry_run});
+        assert!(matches!(target.execute(INSERT, &params), Err(CommandError::CapExceeded(reason)) if reason.contains("named labels")));
+        assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+        assert_eq!(target.revision(), revision);
+        assert_eq!((target.undo.len(), target.redo.len()), history);
+    }
+}
+
 /// A flat selection keeps its value and label, while invalid `.pcblock` documents, legacy
 /// library-item envelopes, unknown fields and stale revisions leave the destination unchanged.
 #[test]

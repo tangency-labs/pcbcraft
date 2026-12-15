@@ -137,7 +137,11 @@ fn wrap(fragment: &mut Fragment) -> Result<(), CommandError> {
     }
     let origin = Point { x_nm: 0, y_nm: 0 };
     root.subsheets = Arc::new(vec![SheetSymbol { id: allocate(&mut cursor)?, child, at: origin, size: None }]);
-    Arc::make_mut(&mut project.sheets).insert(0, root);
+    // The remapper visits the addressed root first, then remaining sheets in storage
+    // order. Preserve that part/reference order even for a non-first envelope root.
+    let sheets = Arc::make_mut(&mut project.sheets);
+    sheets[..=project.sheet_index].rotate_right(1);
+    sheets.insert(0, root);
     project.sheet_index = 0;
     project.numeric_id_high_water = Some(cursor - 1);
     fragment.anchor = origin;
@@ -435,11 +439,11 @@ fn partition_bus_group(
     (expanded, parents, anchored_roots)
 }
 
-/// Decide the insertion scope before charging any objects to the parent. Only copied
-/// anchors count, but their names are electrical names on the addressed destination.
+/// Only copied anchors count. Resolve them on the destination with fresh references
+/// and the flat page context, even if a child provided the reference assignments.
 /// An overlapping group is mixed iff some bus in it is mixed: two homogeneous buses
 /// sharing a member necessarily have the same anchor status. Decoded roots have no ports.
-fn mixed_bus_needs_child(root: &Project, destination: &Project) -> bool {
+fn mixed_bus_needs_child(root: &Project, destination: &Project, flat_page: Option<(usize, usize)>) -> bool {
     let mut buses = root.net_labels().iter().filter(|label| label.style == crate::net_labels::Style::Bus).peekable();
     if buses.peek().is_none() {
         return false;
@@ -450,7 +454,7 @@ fn mixed_bus_needs_child(root: &Project, destination: &Project) -> bool {
         .filter(|label| label.style.global())
         .map(|label| label.name.as_str())
         .chain(root.power_terminals().map(|(_, value, _)| value))
-        .map(|name| destination.resolved_net_name(name))
+        .map(|name| destination.resolved_net_name_on_page(name, flat_page))
         .collect();
     !anchors.is_empty()
         && buses.any(|bus| {
@@ -460,7 +464,7 @@ fn mixed_bus_needs_child(root: &Project, destination: &Project) -> bool {
         })
 }
 
-/// An implicit wrapper must not reinterpret a copied net. Compare against the flat
+/// An implicit wrapper must not reinterpret an existing or copied net. Compare against the flat
 /// insertion with the same freshly assigned references but without the extra page.
 /// Bind changed locals to their flat electrical name before isolation. Global, power
 /// and port spellings must survive, so refuse a change that cannot be represented.
@@ -469,6 +473,25 @@ fn preserve_wrapped_names(next: &mut Project, destination: &Project) -> Result<(
     let child = parent.sheet_symbols().last().ok_or_else(|| invalid("missing block wrapper"))?.child;
     let order = parent.page_order();
     let page = |id| order.iter().position(|target| target.id() == id).ok_or_else(|| invalid("missing block page"));
+    // Removing just the implicit page shifts later sheets back by one. Keep the
+    // new parts and explicit descendants in both contexts; never rewrite the host.
+    let wrapper = page(child)?;
+    for info in destination.sheets() {
+        let view = parent.for_sheet(info.target).ok_or_else(|| invalid("missing destination sheet"))?;
+        let index = page(info.target.id())?;
+        let flat = (index + usize::from(index < wrapper), order.len() - 1);
+        let wrapped = (index + 1, order.len());
+        let mut names = view
+            .net_labels()
+            .iter()
+            .filter(|label| label.style.contact())
+            .map(|label| label.name.as_str())
+            .chain(view.hierarchical_labels().iter().map(|label| label.name.as_str()))
+            .chain(view.power_terminals().map(|(_, value, _)| value));
+        if names.any(|name| view.resolved_net_name_on_page(name, Some(flat)) != view.resolved_net_name_on_page(name, Some(wrapped))) {
+            return Err(invalid("wrapping this mixed bus would change an existing electrical name; use a literal net name"));
+        }
+    }
     let error = || invalid("wrapping this mixed bus would change a copied electrical name; use a literal net name");
     for sheet in &mut Arc::make_mut(&mut next.sheets)[destination.sheets.len()..] {
         let view = parent.for_sheet(SheetTarget { project: parent.id(), sheet: sheet.sheet_id }).ok_or_else(|| invalid("missing block child"))?;
@@ -495,21 +518,9 @@ fn preserve_wrapped_names(next: &mut Project, destination: &Project) -> Result<(
     Ok(())
 }
 
-/// Select the scope before placement so a mixed selection consumes only a sheet symbol
-/// on the parent. If a fresh reference or a new descendant makes a previously unresolved
-/// anchor live, reconsider the scope before isolating or publishing the candidate.
-fn place_block(mut fragment: Fragment, destination: &Project, at: Point, first_id: u64) -> Result<Project, CommandError> {
-    let options = PasteOptions::default();
-    if !mixed_bus_needs_child(&fragment.project, destination) {
-        let (candidate, _) = if fragment.has_hierarchy() {
-            fragment.placed_hierarchy(destination, at, first_id, &options, true)?
-        } else {
-            fragment.placed(destination, at, first_id, &options)?
-        };
-        if !mixed_bus_needs_child(&fragment.project, &candidate) {
-            return Ok(candidate);
-        }
-    }
+/// Place the selection on a new child. The empty container introduces no parts, so
+/// this gives the same fresh references as flat placement without using parent slots.
+fn place_wrapped(mut fragment: Fragment, destination: &Project, at: Point, first_id: u64) -> Result<Project, CommandError> {
     let root = Arc::make_mut(&mut fragment.project).sheet_mut();
     if root.page.is_none() {
         root.page = destination.page();
@@ -518,7 +529,48 @@ fn place_block(mut fragment: Fragment, destination: &Project, at: Point, first_i
         root.parameters = destination.sheets[destination.sheet_index].parameters.clone();
     }
     wrap(&mut fragment)?;
-    let (mut next, _) = fragment.placed_hierarchy(destination, at, first_id, &options, true)?;
+    let (next, _) = fragment.placed_hierarchy(destination, at, first_id, &PasteOptions::default(), true)?;
+    Ok(next)
+}
+
+/// Decide scope with the real remapper, not a guess about which references will exist.
+/// A flat refusal is provisional only for a potentially mixed bus: a child can supply
+/// the same reference context without charging the parent for labels, notes or drawings.
+/// Never publish that child unless the bus is mixed in the *flat* context.
+fn place_block(fragment: Fragment, destination: &Project, at: Point, first_id: u64) -> Result<Project, CommandError> {
+    let options = PasteOptions::default();
+    let flat = if fragment.has_hierarchy() {
+        fragment.placed_hierarchy(destination, at, first_id, &options, true)
+    } else {
+        fragment.placed(destination, at, first_id, &options)
+    };
+    let root = &fragment.project;
+    let mut next = match flat {
+        Ok((candidate, _)) => {
+            if !mixed_bus_needs_child(root, &candidate, None) {
+                return Ok(candidate);
+            }
+            place_wrapped(fragment, destination, at, first_id)?
+        }
+        Err(error) => {
+            if !root.net_labels().iter().any(|label| label.style == crate::net_labels::Style::Bus)
+                || !(root.net_labels().iter().any(|label| label.style.global()) || root.power_terminals().next().is_some())
+            {
+                return Err(error);
+            }
+            // A new subtree follows its parent in Browser order. Only the number of
+            // pages changes for the parent; count all descendants but not the wrapper.
+            let order = destination.page_order();
+            let number = order.iter().position(|&target| target == destination.sheet_target()).ok_or_else(|| invalid("missing block page"))? + 1;
+            let page = (number, order.len() + root.sheets.len() - 1);
+            let root = Arc::clone(root);
+            let Ok(candidate) = place_wrapped(fragment, destination, at, first_id) else { return Err(error) };
+            if !mixed_bus_needs_child(&root, &candidate, Some(page)) {
+                return Err(error);
+            }
+            candidate
+        }
+    };
     preserve_wrapped_names(&mut next, destination)?;
     Ok(next)
 }
