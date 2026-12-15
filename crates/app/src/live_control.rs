@@ -3546,7 +3546,13 @@ mod copper_tests {
         .unwrap();
         let between = |s: &engine::Session, y: i64| {
             let tracks = s.project().unwrap().boards().next().unwrap().tracks().to_vec();
-            tracks.iter().find(|t| (t.start.x_nm, t.start.y_nm, t.end.x_nm, t.end.y_nm) == (7 * MM, y, 23 * MM, y)).unwrap().id
+            // The longest horizontal run near `y`: pad escapes may differ, the straight stretch does not.
+            tracks
+                .iter()
+                .filter(|t| t.start.y_nm == t.end.y_nm && (t.start.y_nm - y).abs() <= 50_000)
+                .max_by_key(|t| (t.end.x_nm - t.start.x_nm).abs())
+                .unwrap()
+                .id
         };
         let (positive_track, negative_track) = (between(s, 5_800_000), between(s, 6_200_000));
         app.live_control = Some(LiveControl::start(&ctx).unwrap());
