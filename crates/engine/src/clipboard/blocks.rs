@@ -410,8 +410,7 @@ fn partition_bus_group(
     indices: &[usize],
     anchors: &HashSet<String>,
 ) -> (Vec<Vec<String>>, Vec<usize>, HashSet<usize>) {
-    let expanded: Vec<Vec<String>> =
-        indices.iter().map(|&index| crate::net_labels::bus::members(&labels[index].name).unwrap_or_default()).collect();
+    let expanded: Vec<Vec<String>> = indices.iter().map(|&index| crate::net_labels::bus::members(&labels[index].name).unwrap_or_default()).collect();
     let mut parents: Vec<usize> = (0..indices.len()).collect();
     let mut owner: HashMap<&str, usize> = HashMap::new();
     for (slot, members) in expanded.iter().enumerate() {
