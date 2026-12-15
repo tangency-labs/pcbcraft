@@ -4632,8 +4632,8 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         assert!(all_tracks(&s).contains(&old_id));
     }
 
-    // 4) Indexed split-tail check (>= 16 materialized tails) catches a new external-via contact
-    //    and yields cooperatively under budget = 1; shifting the via +1 nm in Y lets all splits run.
+    // 4) Indexed split-tail check (>= 16 materialized tails) catches a new external-via contact;
+    //    shifting the via +1 nm in Y lets all splits run. The private walk test checks yields.
     for (shift_y, expect_changed) in [(0i64, false), (1i64, true)] {
         let (mut s, front, _) = blank_two_layer_board();
         let rows = 10usize;
@@ -4692,15 +4692,8 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         });
         loops::INDEXED_TAILS.set(0);
         let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap();
-        let mut steps = 0usize;
-        loop {
-            steps += 1;
-            if job.step(1) {
-                break;
-            }
-        }
+        while !job.step(1) {}
         assert_eq!(loops::INDEXED_TAILS.get(), baseline_tails, "indexed tail count at shift_y={shift_y}");
-        assert!(steps > 1, "indexed split-tail check must yield cooperatively under budget = 1 (shift_y={shift_y}), got {steps} step(s)");
         let prepared = job.take_result().unwrap().unwrap();
         let report = prepared.loop_removal().unwrap().report(board(&s), false);
         assert_eq!(report["changed"], expect_changed, "indexed tails shift_y={shift_y}: {report}");

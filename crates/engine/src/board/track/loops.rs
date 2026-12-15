@@ -164,8 +164,14 @@ impl Planner {
     }
 }
 
-/// Remove redundant old loop copper replaced by the newly added route on the affected
-/// island(s), yielding cooperatively so `CopperEditJob::step` stays bounded and cancellable.
+/// Return the cleaned candidate and report without publishing either. Displaced tracks and
+/// vias are protected, not new route copper. With `remove_vias` off, keep chains that need
+/// an old internal via removed. Only straight tracks can split; remove arcs only whole.
+///
+/// Keep the island's old copper if its tails would break connectivity, risk an external
+/// contact, exhaust the external pair budget or exceed the track limit. Invalid arc geometry,
+/// graph contact/expansion limits and ID allocation failures instead fail the edit. Yield
+/// cooperatively so dropping the planner cancels the work without changing the session.
 async fn remove_redundant_loops_async(
     candidate: Arc<Project>,
     lands: Arc<Vec<Land>>,
@@ -4128,6 +4134,8 @@ enum ExternalContour<'a> {
 }
 
 impl<'a> ExternalContour<'a> {
+    /// Borrow a ready contour or build a via disc once on first use. Start with an empty
+    /// cache for each external item and reuse it only across that item's tail comparisons.
     fn get<'b>(&'a self, cached: &'b mut Option<PadContour>) -> &'b PadContour
     where
         'a: 'b,
@@ -4966,4 +4974,50 @@ async fn biconnected_blocks_async(n_verts: usize, adj: &[Vec<(usize, usize)>]) -
     }
 
     blocks
+}
+
+/// Poll only the indexed lookup: neither building the index nor preparing the edit can
+/// contribute a yield. Count both tree visits and exact checks against the shared budget.
+#[test]
+fn indexed_split_tail_walk_yields_at_work_chunk_boundaries() {
+    // Every tail passes all four projection tests, but its end is just over two radii
+    // from the via center. The walk must exhaust the index rather than stop on contact.
+    let tail = PadContour::capsule(Point { x_nm: -200_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 0 }, 50_000.);
+    let via = round_end(Point { x_nm: 95_000, y_nm: 40_000 }, 50_000.);
+    let tails = vec![tail; 2 * WORK_CHUNK];
+    let bounds = vec![tails[0].bounds(); tails.len()];
+    let layers = vec![Uuid::nil(); tails.len()];
+    let index = PairIndex::new(tails.iter());
+    let mut search = Search::default();
+    // Count work independently, including tree visits. Start one step short of a yield
+    // so skipping the first branch suspension cannot hide behind later candidate checks.
+    let target = PairBounds::from_contour(&via);
+    let mut steps = WORK_CHUNK - 1;
+    let mut expected_steps = steps;
+    index.begin(&mut search, 0.);
+    while !matches!(index.next_for(target, &mut search), Hit::Done) {
+        expected_steps += 1;
+    }
+    let mut narrow_checks = 0;
+    {
+        let mut walk = std::pin::pin!(external_touches_any_tail_async(
+            None,
+            via.bounds(),
+            ExternalContour::Ready(&via),
+            &tails,
+            &bounds,
+            &layers,
+            Some(&index),
+            &mut search,
+            &mut narrow_checks,
+            &mut steps,
+        ));
+        let mut context = Context::from_waker(Waker::noop());
+        for chunk in 1..=expected_steps / WORK_CHUNK {
+            assert!(walk.as_mut().poll(&mut context).is_pending(), "missing yield for chunk {chunk}");
+        }
+        assert_eq!(walk.as_mut().poll(&mut context), Poll::Ready(false));
+    }
+    assert_eq!(steps, expected_steps);
+    assert_eq!(narrow_checks, tails.len());
 }
