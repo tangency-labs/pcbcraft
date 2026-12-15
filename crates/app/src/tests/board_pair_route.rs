@@ -760,5 +760,83 @@ fn v_on_the_join_stub_puts_the_via_pair_on_its_end() {
     via_pair_at(&mut h, p(0, (join.y_nm + stub.y_nm) / 2));
     let pair = &h.state().views.active.board.tracks.pair;
     assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()));
-    assert_eq!(pair.layer_changes(), Some([(2, bottom)].as_slice()));
+    assert_eq!(pair.layer_changes(), Some([(2, bottom.clone())].as_slice()));
+    // Just past the stub's end it goes there too, and the route still previews on the new layer.
+    via_pair_at(&mut h, stub);
+    via_pair_at(&mut h, p(0, stub.y_nm - 58_000));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!((pair.fixed_centerline().map(<[Point]>::len), pair.layer_changes()), (Some(3), Some([(2, bottom)].as_slice())));
+    hover_until_previewed(&mut h, p(0, -5_080_000));
+    assert_eq!(h.state().views.active.board.tracks.pair.preview_vias().map(<[Point]>::len), Some(2));
+}
+
+/// A menu or chooser open elsewhere pauses the tool but keeps the fixed vertices.
+#[test]
+fn an_open_chooser_keeps_the_pair_route() {
+    let mut h = pair_board(true);
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -2_540_000));
+    let fixed = h.state().views.active.board.tracks.pair.fixed_centerline().map(<[Point]>::to_vec);
+    egui::Popup::open_id(&h.ctx, egui::Id::unique("pair_chooser_fixture"));
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    h.step();
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline().map(<[Point]>::to_vec), fixed);
+    egui::Popup::close_all(&h.ctx);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline().map(<[Point]>::to_vec), fixed);
+}
+
+/// A successful pickup removes only a previous pair refusal, never an unrelated host notice.
+#[test]
+fn a_valid_pair_pickup_clears_only_its_own_refusal() {
+    for unrelated in [false, true] {
+        let mut h = pair_board(true);
+        h.key_press(Key::Num6);
+        h.run();
+        click_board(&mut h, p(0, -2_540_000));
+        assert!(h.state().message.is_some());
+        if unrelated {
+            h.state_mut().message = Some("Save failed".into());
+        }
+        let left = footprint_at(&h, 0);
+        let pad = pad_center(&h, &left, "2");
+        click_board(&mut h, pad);
+        assert!(h.state().views.active.board.tracks.pair.routing());
+        assert_eq!(h.state().message.as_deref(), unrelated.then_some("Save failed"));
+    }
+}
+
+/// End publishes the fixed route, even if an uncommitted preview points somewhere else.
+#[test]
+fn end_finishes_the_fixed_pair() {
+    let mut h = pair_board(true);
+    let revision = h.state().session.revision();
+    start_pair(&mut h);
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    h.key_press(Key::End);
+    h.run_steps(40);
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    assert!(!h.state().views.active.board.tracks.pair.routing());
+}
+
+/// An invalid turn cannot move the fixed prefix, and a size change cannot move an earlier join.
+#[test]
+fn a_refused_turn_and_size_change_leave_fixed_pair_vertices_alone() {
+    use crate::board_tracks::pair::Size;
+    let mut h = pair_board(true);
+    start_pair(&mut h);
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    let pair = &h.state().views.active.board.tracks.pair;
+    let fixed = pair.fixed_centerline().unwrap().to_vec();
+    let gap = pair.size(Size::Gap);
+    assert!(h.state_mut().views.active.board.tracks.pair.select(Size::Gap, gap + 600_000).is_err());
+    click_board(&mut h, p(PITCH / 2, -2_540_000));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.fixed_centerline(), Some(fixed.as_slice()));
+    assert_eq!(pair.size(Size::Gap), gap);
+    assert!(h.state().message.is_some());
 }
