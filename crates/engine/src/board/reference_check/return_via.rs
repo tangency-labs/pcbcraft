@@ -131,7 +131,9 @@ struct PlannedTransition {
 }
 
 /// Closed, immutable input captured once alongside the reference-copper job.
-pub(super) enum Plan {
+pub(super) struct Plan(PlanKind);
+
+enum PlanKind {
     Ready { required_nm: i64, transitions: Vec<PlannedTransition>, fill: Option<Arc<Fill>> },
     Unavailable { required_nm: i64, reason: String },
 }
@@ -148,10 +150,10 @@ impl Plan {
     ) -> Self {
         let transitions = match transitions(view, track) {
             Ok(transitions) => transitions,
-            Err(reason) => return Self::Unavailable { required_nm, reason: reason.into() },
+            Err(reason) => return Self(PlanKind::Unavailable { required_nm, reason: reason.into() }),
         };
         if transitions.is_empty() {
-            return Self::Ready { required_nm, transitions: Vec::new(), fill: None };
+            return Self(PlanKind::Ready { required_nm, transitions: Vec::new(), fill: None });
         }
         let source = resolve_source_layer(view, profile, track.layer, sides);
         let mut shared_fill: Option<Arc<Fill>> = None;
@@ -161,7 +163,7 @@ impl Plan {
             let outcome = plan_transition(view, profile, track.layer, to_signal_layer, &source, target, fill, &mut shared_fill);
             planned.push(PlannedTransition { signal_via: via.id, at: via.at, from_signal_layer: track.layer, to_signal_layer, outcome });
         }
-        Self::Ready { required_nm, transitions: planned, fill: shared_fill }
+        Self(PlanKind::Ready { required_nm, transitions: planned, fill: shared_fill })
     }
 
     /// Evaluate the captured plan against the captured snapshot and fill; returns `None` if canceled.
@@ -169,9 +171,9 @@ impl Plan {
         if canceled.load(Ordering::Acquire) {
             return None;
         }
-        let Self::Ready { required_nm, transitions, fill } = self else {
-            let Self::Unavailable { required_nm, reason } = self else { unreachable!() };
-            return Some(ReturnViaReport::Unavailable { required_nm, reason });
+        let (required_nm, transitions, fill) = match self.0 {
+            PlanKind::Ready { required_nm, transitions, fill } => (required_nm, transitions, fill),
+            PlanKind::Unavailable { required_nm, reason } => return Some(ReturnViaReport::Unavailable { required_nm, reason }),
         };
         let mut plane_contacts = PlaneContacts::new();
         for transition in &transitions {
@@ -287,17 +289,28 @@ fn plan_transition(
     fill: &mut Option<(Arc<()>, FillObservation)>,
     shared_fill: &mut Option<Arc<Fill>>,
 ) -> PlannedOutcome {
-    if matches!(source, LayerResolution::NoReferenceSet) || matches!(target, LayerResolution::NoReferenceSet) {
-        let mut findings = Vec::new();
-        if matches!(source, LayerResolution::NoReferenceSet) {
-            findings.push(ReturnViaFinding::NoReferenceSet { signal_layer: from_signal_layer, message: no_reference_message(profile, from_signal_layer) });
-        }
-        if matches!(target, LayerResolution::NoReferenceSet) {
-            findings.push(ReturnViaFinding::NoReferenceSet { signal_layer: to_signal_layer, message: no_reference_message(profile, to_signal_layer) });
-        }
-        return PlannedOutcome::Fixed { outcome: TransitionOutcome::NoReferenceSet, findings };
-    }
     match (source, target) {
+        (LayerResolution::NoReferenceSet, LayerResolution::NoReferenceSet) => PlannedOutcome::Fixed {
+            outcome: TransitionOutcome::NoReferenceSet,
+            findings: vec![
+                ReturnViaFinding::NoReferenceSet { signal_layer: from_signal_layer, message: no_reference_message(profile, from_signal_layer) },
+                ReturnViaFinding::NoReferenceSet { signal_layer: to_signal_layer, message: no_reference_message(profile, to_signal_layer) },
+            ],
+        },
+        (LayerResolution::NoReferenceSet, _) => PlannedOutcome::Fixed {
+            outcome: TransitionOutcome::NoReferenceSet,
+            findings: vec![ReturnViaFinding::NoReferenceSet {
+                signal_layer: from_signal_layer,
+                message: no_reference_message(profile, from_signal_layer),
+            }],
+        },
+        (_, LayerResolution::NoReferenceSet) => PlannedOutcome::Fixed {
+            outcome: TransitionOutcome::NoReferenceSet,
+            findings: vec![ReturnViaFinding::NoReferenceSet {
+                signal_layer: to_signal_layer,
+                message: no_reference_message(profile, to_signal_layer),
+            }],
+        },
         (LayerResolution::UnresolvedBinding(reason), _) => {
             PlannedOutcome::Fixed { outcome: TransitionOutcome::Unavailable { reason: reason.clone() }, findings: Vec::new() }
         }
@@ -350,7 +363,6 @@ fn plan_transition(
                 PlannedOutcome::Evaluated(checks)
             }
         }
-        _ => unreachable!(),
     }
 }
 
