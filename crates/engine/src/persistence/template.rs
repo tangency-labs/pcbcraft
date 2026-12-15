@@ -34,7 +34,8 @@ pub fn start_from_template(template: &Arc<Project>, name: &str, parameters: &Par
 ///
 /// Identity references are saved as JSON strings that hold the ID alone, so only such strings and
 /// object keys change. Text that merely contains the ID, such as a parameter value
-/// `source:<ID>`, is kept as written.
+/// `source:<ID>`, is kept as written. So are document paths: a layout root or board folder that
+/// spells the ID is a storage name, and its path must still match the registered one.
 fn with_id(project: &Arc<Project>, id: uuid::Uuid) -> Result<Arc<Project>, String> {
     let swaps = [(project.id(), id), (legacy_board_id(project.id()), legacy_board_id(id))].map(|(old, new)| (old.to_string(), new.to_string()));
     let mut documents = encode_documents(Arc::clone(project))?;
@@ -48,7 +49,6 @@ fn with_id(project: &Arc<Project>, id: uuid::Uuid) -> Result<Arc<Project>, Strin
         }
         *bytes = text.into_bytes();
     }
-    let documents = documents.into_iter().map(|(path, bytes)| (swaps.iter().fold(path, |path, (old, new)| path.replace(old, new)), bytes)).collect();
     decode_documents(&documents)
 }
 

@@ -105,3 +105,18 @@ fn only_whole_id_strings_are_replaced() {
     let replaced = replace_id_strings(r#"{"a":"X","X":["X"],"b":"x:X","c":"q\"X","d":"e\\","f":"X"}"#, "X", "Y");
     assert_eq!(replaced, r#"{"a":"Y","Y":["Y"],"b":"x:X","c":"q\"X","d":"e\\","f":"Y"}"#);
 }
+
+/// A layout root that spells the template's ID is a storage name: the copy keeps it, so the
+/// registered board path still finds its documents.
+#[test]
+fn a_layout_root_spelling_the_templates_id_is_kept() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let project = session.snapshot().unwrap();
+    let root = format!("copy-{}", project.id());
+    let template = Arc::new(project.with_board_folders(&root).unwrap());
+    let copy = start_from_template(&template, "Copy", &Parameters::new()).unwrap();
+    assert_ne!(copy.id(), template.id());
+    assert_eq!(copy.layout_root(), Some(root.as_str()));
+    assert_eq!(copy.board_document_path(), template.board_document_path());
+}
