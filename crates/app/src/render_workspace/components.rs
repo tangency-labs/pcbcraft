@@ -1033,10 +1033,7 @@ mod tests {
         let model_b = make_model_record("model-b", &step_b, None);
         let model_c = make_model_record("model-c", &step_c, None);
 
-        let (_temp, root) = temp_library_with_parts(
-            &[(&model_a, Some(&step_a)), (&model_b, Some(&step_b)), (&model_c, Some(&step_c))],
-            &[],
-        );
+        let (_temp, root) = temp_library_with_parts(&[(&model_a, Some(&step_a)), (&model_b, Some(&step_b)), (&model_c, Some(&step_c))], &[]);
         // Add a second distinct footprint definition (`resistor-0805`) and a part with three
         // package variants: `0603` (body A), `0805` (distinct footprint, body B), and `swapped`
         // (same `resistor-0603` footprint with swapped terminal mapping, body C).
@@ -1253,11 +1250,12 @@ mod tests {
         assert_eq!(cache.load_count(), 1);
 
         let mut preview = gpu::PreviewCache::new(&project, board, request.revision).unwrap();
-        let gpu_err = preview.scene(&project, board, request, None, &colors, tight).err().expect("GPU preview should reject over-budget scene");
+        let Err(gpu_err) = preview.scene(&project, board, request, None, &colors, tight) else {
+            panic!("GPU preview should reject over-budget scene");
+        };
         assert!(gpu_err.contains("36"), "unexpected GPU error: {gpu_err}");
         let rt_err = raytrace::build_scene(&project, request, None, &colors, tight, &CancelToken::default())
-            .err()
-            .expect("raytrace should reject over-budget scene");
+            .expect_err("raytrace should reject over-budget scene");
         assert!(rt_err.contains("36"), "unexpected raytrace error: {rt_err}");
 
         // Calling `scene::visit` directly with resolved instances over budget must reject before emitting a single component triangle.

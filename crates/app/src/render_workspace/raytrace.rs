@@ -155,12 +155,7 @@ impl Worker {
                             background.report("Building ray-tracing geometry…");
                             let models = ModelSource::new(&input.model_roots, &input.models);
                             let scene = build_scene(project, request, input.fill.as_deref(), &input.colors, models, &background_cancel)?;
-                            *cached = Some(CachedScene {
-                                request,
-                                roots: Arc::clone(&input.model_roots),
-                                project: Arc::downgrade(project),
-                                scene,
-                            });
+                            *cached = Some(CachedScene { request, roots: Arc::clone(&input.model_roots), project: Arc::downgrade(project), scene });
                         }
                         cached.as_ref().ok_or("The ray-traced scene is unavailable.")?.scene.clone()
                     };
