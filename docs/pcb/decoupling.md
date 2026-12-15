@@ -61,6 +61,8 @@ There are no controls for ties in the editor yet.
 - Replacing the part keeps the tie by pin number.
 - Copying a capacitor together with its part copies the tie between the copies. A capacitor copied
   alone has none.
+- Moving a cut sheet subtree with its child sheets kept keeps each kept capacitor's current tie,
+  including an edit or removal made after Cut. A tie to a cut part follows that part's copy.
 
 ## Storage
 

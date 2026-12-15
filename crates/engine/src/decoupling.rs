@@ -122,11 +122,23 @@ impl Decoupling {
         Self { max_distance_nm: None, ties: ties.collect() }
     }
 
-    /// Add the ties of a pasted fragment under the new component numbers.
-    pub(crate) fn paste(&mut self, copied: &Self, components: &BTreeMap<u64, u64>) {
+    /// Add the ties of a pasted fragment under the new component numbers. A capacitor in
+    /// `retained` is already in the destination, as when a Cut is relocated, and keeps its current
+    /// tie: a captured one never adds, replaces or restores it. When that current tie still names
+    /// the captured tie's part and the paste copies that part under a new number, it follows the
+    /// copy and keeps its own pins and limit.
+    pub(crate) fn paste(&mut self, copied: &Self, components: &BTreeMap<u64, u64>, retained: &BTreeSet<u64>) {
         for tie in &copied.ties {
-            if let (Some(&capacitor), Some(&part)) = (components.get(&tie.capacitor), components.get(&tie.part)) {
+            let (Some(&capacitor), Some(&part)) = (components.get(&tie.capacitor), components.get(&tie.part)) else { continue };
+            if !retained.contains(&tie.capacitor) {
                 self.set(Tie { capacitor, part, ..tie.clone() });
+                continue;
+            }
+            if let Ok(index) = self.ties.binary_search_by_key(&capacitor, |tie| tie.capacitor) {
+                let current = &mut self.ties[index];
+                if current.part == tie.part && part != tie.part {
+                    current.part = part;
+                }
             }
         }
     }
