@@ -543,6 +543,7 @@ impl PcbApp {
             label,
             None,
             &self.keymap,
+            None,
             true,
             &preview_hierarchy,
         );
