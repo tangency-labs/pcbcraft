@@ -26,6 +26,7 @@ use solidcraft_viewport::{
 use std::{
     collections::BTreeMap,
     f64::consts::{FRAC_PI_2, PI, TAU},
+    path::PathBuf,
     sync::{Arc, Mutex, OnceLock, Weak, mpsc},
     time::Duration,
 };
@@ -65,14 +66,15 @@ struct Backend {
 
 struct CachedScene {
     request: Request,
+    roots: Arc<[PathBuf]>,
     // Preserve allocation identity without keeping the board snapshot alive.
     project: Weak<Project>,
     scene: ProductScene,
 }
 
 impl CachedScene {
-    fn matches(&self, request: Request, project: &Arc<Project>) -> bool {
-        self.request == request && std::ptr::eq(self.project.as_ptr(), Arc::as_ptr(project))
+    fn matches(&self, request: Request, project: &Arc<Project>, roots: &[PathBuf]) -> bool {
+        self.request == request && self.roots.as_ref() == roots && std::ptr::eq(self.project.as_ptr(), Arc::as_ptr(project))
     }
 }
 
@@ -149,11 +151,16 @@ impl Worker {
                     let project = &input.project;
                     let scene = {
                         let mut cached = backend.scene.lock().map_err(|_| "The ray-traced scene cache is unavailable.")?;
-                        if cached.as_ref().is_none_or(|entry| !entry.matches(request, project)) {
+                        if cached.as_ref().is_none_or(|entry| !entry.matches(request, project, &input.model_roots)) {
                             background.report("Building ray-tracing geometry…");
-                            let models = ModelSource { roots: &input.model_roots, cache: &input.models };
+                            let models = ModelSource::new(&input.model_roots, &input.models);
                             let scene = build_scene(project, request, input.fill.as_deref(), &input.colors, models, &background_cancel)?;
-                            *cached = Some(CachedScene { request, project: Arc::downgrade(project), scene });
+                            *cached = Some(CachedScene {
+                                request,
+                                roots: Arc::clone(&input.model_roots),
+                                project: Arc::downgrade(project),
+                                scene,
+                            });
                         }
                         cached.as_ref().ok_or("The ray-traced scene is unavailable.")?.scene.clone()
                     };
@@ -251,6 +258,7 @@ pub(super) fn build_scene(
     let resolved = components::resolve(project, board, thickness.nm(), models, || cancel.check().map_err(|err| err.to_string()))?;
     let mut surfaces = BTreeMap::<_, Mesh>::new();
     let mut bounds = Aabb3::EMPTY;
+    let mut emit_error: Option<String> = None;
     scene::visit(
         &mesh,
         board,
@@ -260,12 +268,21 @@ pub(super) fn build_scene(
             layers: request.visible_layers,
             visibility: request.visibility,
             fill,
-            components: (!resolved.is_empty()).then_some(resolved.as_slice()),
+            components: (!resolved.is_empty()).then_some(components::ComponentPass {
+                instances: resolved.as_slice(),
+                max_triangles: models.max_scene_triangles,
+            }),
             artwork_only: false,
         },
         |material, layer, points, normals| {
+            if emit_error.is_some() {
+                return;
+            }
             let output = surfaces.entry((material, colors.rgba(material, layer))).or_default();
-            let vertex = output.positions.len() as u32;
+            let Some(vertex) = u32::try_from(output.positions.len()).ok().and_then(|vertex| vertex.checked_add(2).map(|_| vertex)) else {
+                emit_error = Some("The 3D scene exceeds the 32-bit ray-trace vertex index limit.".into());
+                return;
+            };
             output.positions.extend(points);
             output.normals.extend(normals);
             output.triangles.push([vertex, vertex + 1, vertex + 2]);
@@ -275,6 +292,9 @@ pub(super) fn build_scene(
             }
         },
     )?;
+    if let Some(error) = emit_error {
+        return Err(error);
+    }
     cancel.check().map_err(|err| err.to_string())?;
     let meshes = surfaces.into_iter().map(|((material, color), mesh)| material_mesh(material, color, mesh)).collect::<Result<_, _>>()?;
     Ok(ProductScene { bounds, meshes })
@@ -459,14 +479,22 @@ mod tests {
             revision: session.revision(),
             fill_generation: None,
             color_generation: 0,
-            model_roots_generation: 0,
+            library_generation: session.libraries().generation(),
+            model_roots_key: components::roots_key(&[]),
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
-        let entry = CachedScene { request, project: Arc::downgrade(&project), scene: ProductScene { bounds: Aabb3::EMPTY, meshes: Vec::new() } };
-        assert!(entry.matches(request, &Arc::clone(&project)));
-        assert!(!entry.matches(request, &copy));
-        assert!(!entry.matches(Request { revision: request.revision + 1, ..request }, &project));
+        let entry = CachedScene {
+            request,
+            roots: Arc::from([]),
+            project: Arc::downgrade(&project),
+            scene: ProductScene { bounds: Aabb3::EMPTY, meshes: Vec::new() },
+        };
+        assert!(entry.matches(request, &Arc::clone(&project), &[]));
+        assert!(!entry.matches(request, &copy, &[]));
+        assert!(!entry.matches(Request { revision: request.revision + 1, ..request }, &project, &[]));
+        assert!(!entry.matches(Request { library_generation: request.library_generation + 1, ..request }, &project, &[]));
+        assert!(!entry.matches(request, &project, &[PathBuf::from("/tmp/other-root")]));
     }
 
     #[test]
@@ -497,14 +525,15 @@ mod tests {
             revision: 0,
             fill_generation: None,
             color_generation: 0,
-            model_roots_generation: 0,
+            library_generation: 0,
+            model_roots_key: components::roots_key(&[]),
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
         let copper = Colors::from_layout(&catalog, &swatches, false);
         let layout = Colors::from_layout(&catalog, &swatches, true);
         let cache = components::ModelCache::default();
-        let models = ModelSource { roots: &[], cache: &cache };
+        let models = ModelSource::new(&[], &cache);
         let mut preview = super::super::gpu::PreviewCache::new(&project, board, 0).unwrap();
         let (_, metallic) = preview.scene(&project, board, request, None, &copper, models).unwrap();
         let (_, by_layer) = preview.scene(&project, board, request, None, &layout, models).unwrap();
@@ -544,7 +573,8 @@ mod tests {
             revision: 0,
             fill_generation: Some(generation),
             color_generation: 0,
-            model_roots_generation: 0,
+            library_generation: 0,
+            model_roots_key: components::roots_key(&[]),
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility {
                 tracks: false,
@@ -555,7 +585,7 @@ mod tests {
         let outer = scene::layers(board).iter().position(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front)).unwrap();
         let colors = Colors::default();
         let cache = components::ModelCache::default();
-        let models = ModelSource { roots: &[], cache: &cache };
+        let models = ModelSource::new(&[], &cache);
         let mut preview = super::super::gpu::PreviewCache::new(&project, board, request.revision).unwrap();
         let tint_name = "Solder mask over copper";
         let check = |request, fill, expected| {
@@ -596,14 +626,15 @@ mod tests {
             revision: 0,
             fill_generation: Some(1),
             color_generation: 0,
-            model_roots_generation: 0,
+            library_generation: 0,
+            model_roots_key: components::roots_key(&[]),
             visible_layers: u128::MAX,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
         let start = std::time::Instant::now();
         let colors = Colors::default();
         let cache = components::ModelCache::default();
-        let models = ModelSource { roots: &[], cache: &cache };
+        let models = ModelSource::new(&[], &cache);
         let mut preview = super::super::gpu::PreviewCache::new(&project, board, request.revision).unwrap();
         let (_, scene) = preview.scene(&project, board, request, Some(&fill), &colors, models).unwrap();
         println!(
@@ -634,13 +665,14 @@ mod tests {
             revision: 0,
             fill_generation: None,
             color_generation: 0,
-            model_roots_generation: 0,
+            library_generation: 0,
+            model_roots_key: components::roots_key(&[]),
             visible_layers: copper_layers,
             visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
         };
         let started = std::time::Instant::now();
         let cache = components::ModelCache::default();
-        let models = ModelSource { roots: &[], cache: &cache };
+        let models = ModelSource::new(&[], &cache);
         let scene = build_scene(&project, request, None, &Colors::default(), models, &CancelToken::default()).unwrap();
         println!("Board scene build: {:?}", started.elapsed());
         let mut camera = Camera::default();

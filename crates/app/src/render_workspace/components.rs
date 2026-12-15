@@ -30,6 +30,9 @@ const MODEL_CHORD_NM: i64 = 10_000;
 const MAX_MODEL_TRIANGLES: usize = 500_000;
 /// Bounded total triangle budget retained across cached STEP models in memory.
 const MAX_CACHED_TRIANGLES: usize = 4_000_000;
+/// Maximum cumulative component triangles expanded across all placed instances in one 3D scene.
+/// Bounds raster and ray-trace buffers and keeps vertex indices well within `u32` range.
+pub(super) const MAX_SCENE_COMPONENT_TRIANGLES: usize = 2_000_000;
 const MM_PER_NM: f64 = 1e-6;
 
 /// One tessellated STEP model in its own file frame (nanometres), immutable and keyed by SHA-256.
@@ -153,17 +156,120 @@ impl ModelCache {
     }
 }
 
-/// Borrowed library folders and shared tessellation cache used to resolve component models.
+/// Borrowed library folders, shared tessellation cache, and cumulative scene triangle budget
+/// used to resolve component models.
 #[derive(Clone, Copy)]
 pub(super) struct ModelSource<'a> {
     pub(super) roots: &'a [PathBuf],
     pub(super) cache: &'a ModelCache,
+    pub(super) max_scene_triangles: usize,
+}
+
+impl<'a> ModelSource<'a> {
+    pub(super) const fn new(roots: &'a [PathBuf], cache: &'a ModelCache) -> Self {
+        Self { roots, cache, max_scene_triangles: MAX_SCENE_COMPONENT_TRIANGLES }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn with_max_scene_triangles(mut self, max_scene_triangles: usize) -> Self {
+        self.max_scene_triangles = max_scene_triangles;
+        self
+    }
+}
+
+/// Resolved component occurrences passed into `scene::visit`, paired with their cumulative
+/// triangle budget so `scene::visit` enforces the same preflight limit before expanding geometry.
+#[derive(Clone, Copy)]
+pub(super) struct ComponentPass<'a> {
+    pub(super) instances: &'a [ComponentInstance],
+    pub(super) max_triangles: usize,
+}
+
+/// Deterministic order-sensitive fingerprint of active library root folders for copyable requests.
+/// Caches additionally compare the exact root slices alongside the shared library generation.
+pub(super) fn roots_key(roots: &[PathBuf]) -> [u64; 2] {
+    const OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME_A: u64 = 0x0000_0100_0000_01b3;
+    const OFFSET_B: u64 = 0x8422_2325_cbf2_9ce4;
+    const PRIME_B: u64 = 0x9e37_79b9_7f4a_7c15;
+    let (mut a, mut b) = (OFFSET_A, OFFSET_B);
+    let mut feed = |bytes: &[u8]| {
+        for &byte in bytes {
+            a ^= u64::from(byte);
+            a = a.wrapping_mul(PRIME_A);
+            b = b.rotate_left(7) ^ u64::from(byte);
+            b = b.wrapping_mul(PRIME_B);
+        }
+    };
+    feed(&(roots.len() as u64).to_le_bytes());
+    for root in roots {
+        let bytes = root.as_os_str().as_encoded_bytes();
+        feed(&(bytes.len() as u64).to_le_bytes());
+        feed(bytes);
+    }
+    [a, b]
+}
+
+/// Preflight cumulative component triangle and 32-bit vertex index counts with checked
+/// arithmetic before expanding occurrence geometry into raster or ray-trace buffers.
+pub(super) fn check_scene_budget(instances: &[ComponentInstance], max_triangles: usize) -> Result<usize, String> {
+    let mut total_triangles: usize = 0;
+    for instance in instances {
+        total_triangles = add_scene_triangles(total_triangles, instance.mesh.triangles.len(), max_triangles)?;
+    }
+    Ok(total_triangles)
+}
+
+fn add_scene_triangles(current: usize, added: usize, max_triangles: usize) -> Result<usize, String> {
+    let next = current.checked_add(added).ok_or_else(|| "Component 3D models exceed the scene triangle limit.".to_string())?;
+    if next > max_triangles {
+        return Err(format!("Component 3D models exceed the 3D scene budget ({next} triangles > {max_triangles} triangle limit)."));
+    }
+    next.checked_mul(3)
+        .and_then(|vertices| u32::try_from(vertices).ok())
+        .ok_or_else(|| "Component 3D models exceed the 32-bit vertex index limit.".to_string())?;
+    Ok(next)
+}
+
+struct AssignmentState {
+    library: String,
+    definition: String,
+    revision: u32,
+    placed: bool,
+    pending_update: bool,
+    pending_removal: bool,
+}
+
+fn assignment_states(project: &Project) -> BTreeMap<String, AssignmentState> {
+    project
+        .footprint_assignments()
+        .into_iter()
+        .filter_map(|entry| {
+            let component = entry["component"].as_str()?.to_owned();
+            let library = entry["library"].as_str()?.to_owned();
+            let definition = entry["definition"].as_str()?.to_owned();
+            let revision = u32::try_from(entry["definition_revision"].as_u64()?).ok()?;
+            Some((
+                component,
+                AssignmentState {
+                    library,
+                    definition,
+                    revision,
+                    placed: entry["placed"].as_bool() == Some(true),
+                    pending_update: entry["pending_update"].as_bool() == Some(true),
+                    pending_removal: entry["pending_removal"].as_bool() == Some(true),
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Resolve all bound, available component STEP models for `board` at `thickness_nm`.
 ///
-/// Unbound footprints, `no_body` bindings, missing pinned records, missing/mismatched assets,
-/// and unreadable STEP files are skipped without failing the board render.
+/// Unbound footprints, `no_body` bindings, pending package mismatches, missing pinned records,
+/// missing/mismatched assets, and unreadable STEP files are skipped without failing the board
+/// render. Exceeding the cumulative expanded triangle budget returns a recoverable error before
+/// occurrence geometry is expanded.
 pub(super) fn resolve(
     project: &Project,
     board: BoardView<'_>,
@@ -172,11 +278,13 @@ pub(super) fn resolve(
     mut cancelled: impl FnMut() -> Result<(), String>,
 ) -> Result<Vec<ComponentInstance>, String> {
     let parts: BTreeMap<String, &PartInstance> = project.components().map(|part| (part.id(), part)).collect();
+    let assignments = assignment_states(project);
     let mut unavailable = BTreeSet::<(String, u64)>::new();
     let mut instances = Vec::new();
+    let mut total_triangles: usize = 0;
     for footprint in board.footprints() {
         cancelled()?;
-        let Some(bound) = bound_model(&parts, &footprint) else {
+        let Some(bound) = bound_model(board, &parts, &assignments, &footprint) else {
             continue;
         };
         let key = (bound.record.geometry.sha256.clone(), bound.record.geometry.size_bytes);
@@ -187,6 +295,7 @@ pub(super) fn resolve(
             unavailable.insert(key);
             continue;
         };
+        total_triangles = add_scene_triangles(total_triangles, mesh.triangles.len(), models.max_scene_triangles)?;
         let pose = placement_pose(&footprint, thickness_nm, bound.record.source_frame, bound.alignment);
         instances.push(ComponentInstance { footprint: footprint.id, pose, mesh });
     }
@@ -198,14 +307,38 @@ struct BoundModel<'a> {
     alignment: Option<Alignment>,
 }
 
-fn bound_model<'a>(parts: &BTreeMap<String, &'a PartInstance>, footprint: &FootprintView<'_>) -> Option<BoundModel<'a>> {
-    if footprint.component.is_empty() {
+fn bound_model<'a>(
+    board: BoardView<'_>,
+    parts: &BTreeMap<String, &'a PartInstance>,
+    assignments: &BTreeMap<String, AssignmentState>,
+    footprint: &FootprintView<'_>,
+) -> Option<BoundModel<'a>> {
+    if footprint.component.is_empty() || footprint.pending_removal {
+        return None;
+    }
+    // Verify the physically placed footprint definition and pending-update state so a live
+    // schematic package edit never renders the proposed body onto the still-installed pads.
+    let placed_def = board.footprint_definition(&footprint.id)?;
+    let assignment = assignments.get(&footprint.component)?;
+    if !assignment.placed
+        || assignment.pending_update
+        || assignment.pending_removal
+        || assignment.library != placed_def.library
+        || assignment.definition != placed_def.id
+        || assignment.revision != placed_def.revision
+    {
         return None;
     }
     let part = parts.get(&footprint.component)?;
     let selection = part.part.as_ref()?;
     let package_id = selection.package.as_deref()?;
     let package = selection.resolved.definition.packages.get(package_id)?;
+    if package.footprint.library != placed_def.library
+        || package.footprint.id != placed_def.id
+        || package.footprint.revision != placed_def.revision
+    {
+        return None;
+    }
     let ModelBinding::Library { definition, alignment } = package.model.as_ref()? else {
         return None;
     };
@@ -359,13 +492,14 @@ mod tests {
     use pcbcraft_board_solid::display_board;
     use pcbcraft_chrome::render_workspace::Visibility;
     use pcbcraft_engine::{
-        INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, SET_BOARD_SETUP, SET_FOOTPRINT_TRANSFORM, Session,
+        APPLY_UPDATE, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PREVIEW_UPDATE, SET_BOARD_SETUP,
+        SET_FOOTPRINT_TRANSFORM, Session,
         board::{drawing::ADD_DRAWING, setup::LayerPurpose},
         library::{
             parts::{BOUND_PART_FORMAT, Geometry, MODEL_FORMAT, PointNm, Redistribution, Reference},
             sources::part_digest,
         },
-        part_instances::PLACE_PART,
+        part_instances::{PLACE_PART, SET_PART},
     };
     use pcbcraft_geometry::{Body, write_step};
     use serde_json::{Value, json};
@@ -673,7 +807,7 @@ mod tests {
 
         let roots = vec![root.clone()];
         let cache = ModelCache::default();
-        let models = ModelSource { roots: &roots, cache: &cache };
+        let models = ModelSource::new(&roots, &cache);
         let resolved = resolve(&project, board, thickness.nm(), models, || Ok(())).unwrap();
         assert_eq!(resolved.len(), 2);
         // Both ModelRecords share the same STEP bytes (same SHA-256) with different source_frames:
@@ -687,7 +821,13 @@ mod tests {
             board,
             thickness.nm(),
             copper::RASTER_OFFSET_MM,
-            Selection { layers: u128::MAX, visibility: Visibility::ALL, fill: None, components: Some(&resolved), artwork_only: false },
+            Selection {
+                layers: u128::MAX,
+                visibility: Visibility::ALL,
+                fill: None,
+                components: Some(ComponentPass { instances: &resolved, max_triangles: models.max_scene_triangles }),
+                artwork_only: false,
+            },
             |material, _, pts, normals| {
                 if material == Material::Component {
                     let world = pts.map(|p| p + center);
@@ -727,7 +867,8 @@ mod tests {
             revision: session.revision(),
             fill_generation: None,
             color_generation: 0,
-            model_roots_generation: 1,
+            library_generation: session.libraries().generation(),
+            model_roots_key: roots_key(&roots),
             visible_layers: u128::MAX,
             visibility: Visibility::ALL,
         };
@@ -735,7 +876,7 @@ mod tests {
         let mut preview = gpu::PreviewCache::new(&project, board, request.revision).unwrap();
         let (gpu_bounds, with_models) = preview.scene(&project, board, request, None, &colors, models).unwrap();
         let empty_cache = ModelCache::default();
-        let empty_models = ModelSource { roots: &[], cache: &empty_cache };
+        let empty_models = ModelSource::new(&[], &empty_cache);
         let mut bare_preview = gpu::PreviewCache::new(&project, board, request.revision).unwrap();
         let (bare_gpu_bounds, without_models) = bare_preview.scene(&project, board, request, None, &colors, empty_models).unwrap();
         assert!(with_models.tris.len() > without_models.tris.len());
@@ -783,7 +924,7 @@ mod tests {
 
         let cache = ModelCache::default();
         let roots = vec![root.clone()];
-        let models = ModelSource { roots: &roots, cache: &cache };
+        let models = ModelSource::new(&roots, &cache);
         let project = session.snapshot().unwrap();
         let instances = resolve(&project, project.boards().next().unwrap(), 1_600_000, models, || Ok(())).unwrap();
         assert_eq!(instances.len(), 3);
@@ -841,7 +982,7 @@ mod tests {
         let board = project.boards().next().unwrap();
         let cache = ModelCache::default();
         let roots = vec![root];
-        let models = ModelSource { roots: &roots, cache: &cache };
+        let models = ModelSource::new(&roots, &cache);
         let resolved = resolve(&project, board, 1_600_000, models, || Ok(())).unwrap();
         assert_eq!(resolved.len(), 1, "only the valid bound model should render");
         assert_eq!(cache.load_count(), 1);
@@ -852,7 +993,8 @@ mod tests {
             revision: session.revision(),
             fill_generation: None,
             color_generation: 0,
-            model_roots_generation: 1,
+            library_generation: session.libraries().generation(),
+            model_roots_key: roots_key(&roots),
             visible_layers: u128::MAX,
             visibility: Visibility::ALL,
         };
@@ -870,5 +1012,289 @@ mod tests {
         let t = alignment_transform(alignment);
         assert_eq!(t.axes, [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]);
         assert_eq!(t.translation_nm, [0, 0, 0]);
+    }
+
+    fn cuboid_step_bytes(name: &str, size_nm: [i64; 3]) -> Vec<u8> {
+        let body = Body::cuboid(name, [0, 0, 0], size_nm).unwrap();
+        write_step(name, &[body]).unwrap()
+    }
+
+    /// Pending package edits (`part.set_selection` before Update PCB) must never render the
+    /// proposed package's STEP body onto the still-placed pads, whether the alternate package
+    /// changes the footprint definition or only its terminal-to-pad mapping. Applying Update PCB
+    /// adopts the new body, and undoing reverts cleanly.
+    #[test]
+    fn pending_package_update_does_not_render_proposed_body_until_applied_and_reverts_on_undo() {
+        let thickness_nm = 1_600_000;
+        let step_a = cuboid_step_bytes("body-a", [2_000_000, 1_000_000, 500_000]);
+        let step_b = cuboid_step_bytes("body-b", [5_000_000, 3_000_000, 1_500_000]);
+        let step_c = cuboid_step_bytes("body-c", [3_000_000, 2_000_000, 1_000_000]);
+        let model_a = make_model_record("model-a", &step_a, None);
+        let model_b = make_model_record("model-b", &step_b, None);
+        let model_c = make_model_record("model-c", &step_c, None);
+
+        let (_temp, root) = temp_library_with_parts(
+            &[(&model_a, Some(&step_a)), (&model_b, Some(&step_b)), (&model_c, Some(&step_c))],
+            &[],
+        );
+        // Add a second distinct footprint definition (`resistor-0805`) and a part with three
+        // package variants: `0603` (body A), `0805` (distinct footprint, body B), and `swapped`
+        // (same `resistor-0603` footprint with swapped terminal mapping, body C).
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/native-parts");
+        let mut fp_0805: Value = serde_json::from_str(&std::fs::read_to_string(src.join("footprints/resistor-0603.json")).unwrap()).unwrap();
+        fp_0805["id"] = json!("resistor-0805");
+        fp_0805["name"] = json!("Resistor 0805");
+        std::fs::write(root.join("footprints/resistor-0805.json"), serde_json::to_string_pretty(&fp_0805).unwrap()).unwrap();
+
+        let mut part: Value = serde_json::from_str(&std::fs::read_to_string(src.join("parts/resistor.json")).unwrap()).unwrap();
+        part["format"] = json!(BOUND_PART_FORMAT);
+        part["id"] = json!("resistor-multi");
+        part["packages"]["0603"]["model"] = json!({"kind": "library", "definition": {"library": "parts-demo", "id": "model-a", "revision": 1}});
+        let mut pkg_0805 = part["packages"]["0603"].clone();
+        pkg_0805["name"] = json!("0805");
+        pkg_0805["footprint"]["id"] = json!("resistor-0805");
+        pkg_0805["model"] = json!({"kind": "library", "definition": {"library": "parts-demo", "id": "model-b", "revision": 1}});
+        let mut pkg_swapped = part["packages"]["0603"].clone();
+        pkg_swapped["name"] = json!("0603 Swapped");
+        pkg_swapped["mapping"] = json!({"1": ["2"], "2": ["1"]});
+        pkg_swapped["model"] = json!({"kind": "library", "definition": {"library": "parts-demo", "id": "model-c", "revision": 1}});
+        part["packages"]["0805"] = pkg_0805;
+        part["packages"]["swapped"] = pkg_swapped;
+        std::fs::write(root.join("parts/resistor-multi.json"), serde_json::to_string_pretty(&part).unwrap()).unwrap();
+
+        let mut session = board_session(&root, thickness_nm);
+        place_part_on_board(&mut session, "resistor-multi", 0, [10_000_000, 10_000_000], 0, "front");
+        let comp_diff_fp = session.project().unwrap().components().last().unwrap().id();
+        place_part_on_board(&mut session, "resistor-multi", 10_000_000, [30_000_000, 10_000_000], 0, "front");
+        let comp_same_fp = session.project().unwrap().components().last().unwrap().id();
+        apply(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
+
+        let cache = ModelCache::default();
+        let roots = vec![root];
+        let models = ModelSource::new(&roots, &cache);
+        let mesh_extent_nm = |mesh: &TessellatedModel| -> [i64; 3] {
+            let mut min = [i64::MAX; 3];
+            let mut max = [i64::MIN; 3];
+            for &[x, y, z] in &mesh.positions_nm {
+                for axis in 0..3 {
+                    let v = [x, y, z][axis];
+                    min[axis] = min[axis].min(v);
+                    max[axis] = max[axis].max(v);
+                }
+            }
+            [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
+        };
+        let resolve_extents = |session: &Session| -> BTreeMap<String, [i64; 3]> {
+            let project = session.snapshot().unwrap();
+            let board = project.boards().next().unwrap();
+            resolve(&project, board, thickness_nm, models, || Ok(()))
+                .unwrap()
+                .into_iter()
+                .map(|instance| (instance.footprint, mesh_extent_nm(&instance.mesh)))
+                .collect()
+        };
+
+        let fp_ids: Vec<String> = session.project().unwrap().boards().next().unwrap().footprint_ids().collect();
+        let (fp_diff, fp_same) = (&fp_ids[0], &fp_ids[1]);
+
+        // Initially both placed footprints match `0603` (body A).
+        let initial = resolve_extents(&session);
+        assert_eq!(initial.get(fp_diff), Some(&[2_000_000, 1_000_000, 500_000]));
+        assert_eq!(initial.get(fp_same), Some(&[2_000_000, 1_000_000, 500_000]));
+
+        // Change schematic selections without running Update PCB:
+        // - `comp_diff_fp` selects `0805` (different footprint, body B)
+        // - `comp_same_fp` selects `swapped` (same `resistor-0603` footprint, different mapping, body C)
+        apply(&mut session, SET_PART, json!({"component": comp_diff_fp, "package": "0805"}));
+        apply(&mut session, SET_PART, json!({"component": comp_same_fp, "package": "swapped"}));
+        let pending = resolve_extents(&session);
+        assert!(pending.is_empty(), "pending package changes must not render proposed bodies before Update PCB: {pending:?}");
+
+        // Apply Update PCB: both installed footprints now match their selected packages (B and C).
+        let report = session.execute(PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap()["board_update_preview"].clone();
+        apply(&mut session, APPLY_UPDATE, json!({"plan_token": report["plan_token"]}));
+        let applied = resolve_extents(&session);
+        assert_eq!(applied.get(fp_diff), Some(&[5_000_000, 3_000_000, 1_500_000]));
+        assert_eq!(applied.get(fp_same), Some(&[3_000_000, 2_000_000, 1_000_000]));
+
+        // Undo Update PCB: installed footprints revert to `0603` while selections remain pending;
+        // neither proposed body B nor C may render onto the reverted pads.
+        session.execute("edit.undo", &Value::Null).unwrap();
+        let after_undo_apply = resolve_extents(&session);
+        assert!(after_undo_apply.is_empty(), "undoing Update PCB must not render proposed bodies: {after_undo_apply:?}");
+
+        // Undo both `part.set_selection` edits: selections and installed footprints match `0603` (body A) again.
+        session.execute("edit.undo", &Value::Null).unwrap();
+        session.execute("edit.undo", &Value::Null).unwrap();
+        let restored = resolve_extents(&session);
+        assert_eq!(restored.get(fp_diff), Some(&[2_000_000, 1_000_000, 500_000]));
+        assert_eq!(restored.get(fp_same), Some(&[2_000_000, 1_000_000, 500_000]));
+    }
+
+    /// Restoring a missing STEP asset at the exact same library path and refreshing the source
+    /// without editing the board must invalidate stale empty/partial passes in both GPU raster
+    /// and raytrace while retaining already-verified SHA-256 tessellations in `ModelCache`.
+    #[test]
+    fn restored_missing_asset_renders_after_same_path_library_refresh_without_board_edit() {
+        let thickness_nm = 1_600_000;
+        let step_present = cuboid_step_bytes("present", [2_000_000, 1_000_000, 500_000]);
+        let step_restored = cuboid_step_bytes("restored", [4_000_000, 2_000_000, 1_500_000]);
+        let present_model = make_model_record("present", &step_present, None);
+        let restored_model = make_model_record("restored", &step_restored, None);
+
+        let (_temp, root) = temp_library_with_parts(
+            &[(&present_model, Some(&step_present)), (&restored_model, None)],
+            &[
+                ("p-present", json!({"kind": "library", "definition": {"library": "parts-demo", "id": "present", "revision": 1}})),
+                ("p-restored", json!({"kind": "library", "definition": {"library": "parts-demo", "id": "restored", "revision": 1}})),
+            ],
+        );
+        let mut session = board_session(&root, thickness_nm);
+        place_part_on_board(&mut session, "p-present", 0, [10_000_000, 10_000_000], 0, "front");
+        place_part_on_board(&mut session, "p-restored", 10_000_000, [30_000_000, 10_000_000], 0, "front");
+
+        let revision = session.revision();
+        let gen_before = session.libraries().generation();
+        let project = session.snapshot().unwrap();
+        let board = project.boards().next().unwrap();
+        let roots = vec![root.clone()];
+        let cache = ModelCache::default();
+        let models = ModelSource::new(&roots, &cache);
+        let colors = Colors::default();
+
+        let request_before = Request {
+            view: ViewId(0),
+            target: board.target,
+            revision,
+            fill_generation: None,
+            color_generation: 0,
+            library_generation: gen_before,
+            model_roots_key: roots_key(&roots),
+            visible_layers: u128::MAX,
+            visibility: Visibility::ALL,
+        };
+        assert!(request_before.source_is_current(&session));
+
+        let mut preview = gpu::PreviewCache::new(&project, board, revision).unwrap();
+        let (_, gpu_before) = preview.scene(&project, board, request_before, None, &colors, models).unwrap();
+        let traced_before = raytrace::build_scene(&project, request_before, None, &colors, models, &CancelToken::default()).unwrap();
+        let comp_before = traced_before.meshes.iter().find(|mesh| mesh.name == "Component").unwrap();
+        assert_eq!(comp_before.mesh.triangles.len(), 12, "only the present STEP file renders initially");
+        assert_eq!(cache.load_count(), 1);
+
+        // A different root list at the same `library_generation` must never reuse the cached pass.
+        let empty_models = ModelSource::new(&[], &cache);
+        let request_empty_roots = Request { model_roots_key: roots_key(&[]), ..request_before };
+        let (_, gpu_empty_roots) = preview.scene(&project, board, request_empty_roots, None, &colors, empty_models).unwrap();
+        assert!(gpu_empty_roots.tris.len() < gpu_before.tris.len());
+        // Restore the original root pass before refreshing.
+        let (_, gpu_again) = preview.scene(&project, board, request_before, None, &colors, models).unwrap();
+        assert_eq!(gpu_again.tris.len(), gpu_before.tris.len());
+        assert_eq!(cache.load_count(), 1, "verified SHA-256 mesh stayed cached across root switch");
+
+        // Repair the missing asset at the exact same library path and refresh the source with NO board edit.
+        std::fs::write(root.join(format!("models/assets/{}.step", restored_model.geometry.sha256)), &step_restored).unwrap();
+        let refreshed = Arc::new(pcbcraft_storage::library::load(&root).unwrap());
+        session.install_library_source("parts-demo-src", refreshed).unwrap();
+        assert_eq!(session.revision(), revision, "refresh must not modify board revision");
+        let gen_after = session.libraries().generation();
+        assert_ne!(gen_after, gen_before, "same-path refresh must increment shared library generation");
+        assert!(!request_before.source_is_current(&session), "old request must be invalidated by library refresh");
+
+        let request_after = Request { library_generation: gen_after, ..request_before };
+        assert!(request_after.source_is_current(&session));
+        let (_, gpu_after) = preview.scene(&project, board, request_after, None, &colors, models).unwrap();
+        assert!(gpu_after.tris.len() > gpu_before.tris.len(), "GPU raster pass must include the restored model after refresh");
+        let traced_after = raytrace::build_scene(&project, request_after, None, &colors, models, &CancelToken::default()).unwrap();
+        let comp_after = traced_after.meshes.iter().find(|mesh| mesh.name == "Component").unwrap();
+        assert_eq!(comp_after.mesh.triangles.len(), 24, "raytrace must include both models after refresh");
+        assert_eq!(cache.load_count(), 2, "only the newly restored STEP asset should be loaded; the earlier SHA-256 stays cached");
+    }
+
+    /// Repeated placements of one cached STEP model must be preflighted with checked arithmetic
+    /// and rejected before expanding triangles into raster or ray-trace buffers when over budget.
+    #[test]
+    fn repeated_component_instances_reject_before_expansion_when_budget_exceeded() {
+        let thickness_nm = 1_600_000;
+        let step = asymmetric_step_bytes();
+        let model = make_model_record("shared", &step, None);
+        let (_temp, root) = temp_library_with_parts(
+            &[(&model, Some(&step))],
+            &[("p-shared", json!({"kind": "library", "definition": {"library": "parts-demo", "id": "shared", "revision": 1}}))],
+        );
+        let mut session = board_session(&root, thickness_nm);
+        for index in 0..4 {
+            let x = (index as i64 + 1) * 10_000_000;
+            place_part_on_board(&mut session, "p-shared", x, [x, 12_000_000], 0, "front");
+        }
+
+        let project = session.snapshot().unwrap();
+        let board = project.boards().next().unwrap();
+        let (stock, thickness) = display_board(board, copper::CHORD_NM).unwrap();
+        let roots = vec![root];
+        let cache = ModelCache::default();
+        let colors = Colors::default();
+        let request = Request {
+            view: ViewId(0),
+            target: board.target,
+            revision: session.revision(),
+            fill_generation: None,
+            color_generation: 0,
+            library_generation: session.libraries().generation(),
+            model_roots_key: roots_key(&roots),
+            visible_layers: u128::MAX,
+            visibility: Visibility::ALL,
+        };
+
+        // 4 instances × 12 triangles = 48 triangles. Injecting a 36-triangle budget rejects before expansion.
+        let tight = ModelSource::new(&roots, &cache).with_max_scene_triangles(36);
+        let resolve_err = resolve(&project, board, thickness.nm(), tight, || Ok(())).unwrap_err();
+        assert!(resolve_err.contains("36"), "unexpected resolve error: {resolve_err}");
+        assert_eq!(cache.load_count(), 1);
+
+        let mut preview = gpu::PreviewCache::new(&project, board, request.revision).unwrap();
+        let gpu_err = preview.scene(&project, board, request, None, &colors, tight).unwrap_err();
+        assert!(gpu_err.contains("36"), "unexpected GPU error: {gpu_err}");
+        let rt_err = raytrace::build_scene(&project, request, None, &colors, tight, &CancelToken::default()).unwrap_err();
+        assert!(rt_err.contains("36"), "unexpected raytrace error: {rt_err}");
+
+        // Calling `scene::visit` directly with resolved instances over budget must reject before emitting a single component triangle.
+        let fit = ModelSource::new(&roots, &cache).with_max_scene_triangles(48);
+        let resolved = resolve(&project, board, thickness.nm(), fit, || Ok(())).unwrap();
+        assert_eq!(resolved.len(), 4);
+        let mut emitted_component_tris = 0usize;
+        let visit_err = scene::visit(
+            &stock,
+            board,
+            thickness.nm(),
+            copper::RASTER_OFFSET_MM,
+            Selection {
+                layers: u128::MAX,
+                visibility: Visibility::ALL,
+                fill: None,
+                components: Some(ComponentPass { instances: &resolved, max_triangles: 36 }),
+                artwork_only: false,
+            },
+            |material, _, _, _| {
+                if material == Material::Component {
+                    emitted_component_tris += 1;
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(visit_err.contains("36"), "unexpected visit error: {visit_err}");
+        assert_eq!(emitted_component_tris, 0, "scene::visit must reject before expanding any component triangle");
+
+        // Both consumers recover cleanly on the same cache when the scene fits within budget.
+        let (_, gpu_ok) = preview.scene(&project, board, request, None, &colors, fit).unwrap();
+        assert!(!gpu_ok.tris.is_empty());
+        let rt_ok = raytrace::build_scene(&project, request, None, &colors, fit, &CancelToken::default()).unwrap();
+        let comp_mesh = rt_ok.meshes.iter().find(|mesh| mesh.name == "Component").unwrap();
+        assert_eq!(comp_mesh.mesh.triangles.len(), 48);
+        assert_eq!(cache.load_count(), 1);
+
+        // Checked arithmetic rejects both `usize` wrap-around and `u32` vertex index overflow.
+        assert!(add_scene_triangles(usize::MAX - 5, 10, usize::MAX).is_err());
+        assert!(add_scene_triangles(0, (u32::MAX as usize / 3) + 1, usize::MAX).is_err());
     }
 }

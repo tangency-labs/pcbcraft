@@ -1,6 +1,7 @@
 //! Bridge the disposable board mesh to SolidCraft's GPU renderer.
 use std::{
     collections::{BTreeMap, btree_map::Entry},
+    path::PathBuf,
     sync::{Arc, Weak},
 };
 
@@ -33,7 +34,17 @@ fn scene(
     slots: &BTreeMap<uuid::Uuid, PaletteIndex>,
 ) -> Result<(Bounds, GpuScene), String> {
     let mut gpu = GpuScene::default();
+    let mut vertices: u32 = 0;
+    let mut emit_error: Option<String> = None;
     let bounds = scene::visit(mesh, board, thickness_nm, super::copper::RASTER_OFFSET_MM, selection, |material, layer, points, normals| {
+        if emit_error.is_some() {
+            return;
+        }
+        let Some(next) = vertices.checked_add(3) else {
+            emit_error = Some("The 3D scene exceeds the 32-bit raster vertex limit.".into());
+            return;
+        };
+        vertices = next;
         let color = layer.and_then(|id| slots.get(&id)).map_or(PaletteIndex(material as u32), |index| {
             PaletteIndex(index.0 + if material == Material::MaskOverCopper { slots.len() as u32 } else { 0 })
         });
@@ -41,6 +52,9 @@ fn scene(
             gpu.tri(vector(p), vector(normal), color);
         }
     })?;
+    if let Some(error) = emit_error {
+        return Err(error);
+    }
     Ok((bounds, gpu))
 }
 
@@ -55,7 +69,15 @@ pub(super) struct PreviewCache {
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
     pours: Option<PackedPours>,
-    components: Option<(u64, Bounds, Vec<u8>)>,
+    components: Option<PackedComponents>,
+}
+
+struct PackedComponents {
+    library_generation: u64,
+    roots: Vec<PathBuf>,
+    max_scene_triangles: usize,
+    bounds: Bounds,
+    tris: Vec<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,22 +214,41 @@ impl PreviewCache {
                 }
             }
         }
-        if self.components.as_ref().is_none_or(|(generation, _, _)| *generation != request.model_roots_generation) {
+        if self.components.as_ref().is_none_or(|cached| {
+            cached.library_generation != request.library_generation
+                || cached.roots.as_slice() != models.roots
+                || cached.max_scene_triangles != models.max_scene_triangles
+        }) {
+            self.components = None;
             let resolved = components::resolve(project, board, thickness, models, || Ok(()))?;
-            if resolved.is_empty() {
-                self.components = Some((request.model_roots_generation, Bounds::EMPTY, Vec::new()));
+            let (comp_bounds, tris) = if resolved.is_empty() {
+                (Bounds::EMPTY, Vec::new())
             } else {
-                let selection = Selection { layers: 0, visibility: no_copper, fill: None, components: Some(&resolved), artwork_only: false };
+                let selection = Selection {
+                    layers: 0,
+                    visibility: no_copper,
+                    fill: None,
+                    components: Some(components::ComponentPass { instances: &resolved, max_triangles: models.max_scene_triangles }),
+                    artwork_only: false,
+                };
                 let (comp_bounds, gpu) = scene(&self.stock, board, thickness, selection, &slots)?;
-                self.components = Some((request.model_roots_generation, comp_bounds, gpu.tris));
-            }
+                (comp_bounds, gpu.tris)
+            };
+            self.components = Some(PackedComponents {
+                library_generation: request.library_generation,
+                roots: models.roots.to_vec(),
+                max_scene_triangles: models.max_scene_triangles,
+                bounds: comp_bounds,
+                tris,
+            });
         }
-        if let Some((_, comp_bounds, tris)) = &self.components
-            && !tris.is_empty()
+        if let Some(cached) = &self.components
+            && !cached.tris.is_empty()
         {
-            merged.tris.extend_from_slice(tris);
-            merged_bounds.add(comp_bounds.min);
-            merged_bounds.add(comp_bounds.max);
+            merged.tris.len().checked_add(cached.tris.len()).ok_or("The 3D scene exceeds the raster buffer size limit.")?;
+            merged.tris.extend_from_slice(&cached.tris);
+            merged_bounds.add(cached.bounds.min);
+            merged_bounds.add(cached.bounds.max);
         }
         merged.palette = Arc::new(Palette::with_stable(
             Material::ALL
