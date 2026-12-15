@@ -1233,7 +1233,10 @@ left-click without **Shift** still places all previewed sections. Because route
 previews stay on the active copper layer and vias are added only on **V** / **PgUp** /
 **PgDn**, **Place next section** never places a via or layer change after the first
 section. Use **/**
-to flip whether the diagonal comes first. Click a copper connection, double-click
+to flip whether the diagonal comes first. **Ctrl+/** switches between 45° and 90° corners for the
+sections that follow, also within a route; at 90°, **/** flips whether the vertical leg comes
+first. The routing menu has the same switch as **90° corners**, and **Router Settings** as **Track
+corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
 
 The route preview uses a lighter shade of each segment's copper layer color. A
@@ -1247,7 +1250,7 @@ width field sets the pad diameter and drill (0.6 mm and 0.3 mm by default).
 **Backspace** removes the last via, returning to the previous layer, or else the
 last vertex. Right-click a point on the board and choose **Finish track** to
 validate and finish the route at that target. The menu also offers Place next
-section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, and Cancel. **Esc** or **Cancel**
+section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, 90° corners, and Cancel. **Esc** or **Cancel**
 drops the unfinished route, and a second **Esc** exits the tool. The whole route
 is one Undo step. When copper
 joins two terminals of a net, their airwire disappears. A route that would connect
@@ -1521,7 +1524,7 @@ end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments (and any now-redundant
+`remove_loops: true` deletes the redundant old segments, arcs included (and any now-redundant
 internal vias, reporting any removed authored teardrops in `removed_teardrops`)
 of the cycle closed by the new route in the same undo step, leaving pad
 connectivity and copper outside the cycle unchanged; a ring that already had two

@@ -1196,6 +1196,7 @@ fn validate_with_hierarchy(
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
         model_storage: Arc::default(),
+        rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),
