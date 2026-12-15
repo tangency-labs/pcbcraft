@@ -440,12 +440,18 @@ fn enter_on_a_focused_cancel_detaches_nothing() {
 /// frame rectangle.
 #[test]
 fn enter_on_a_focused_cancel_still_cancels_when_preview_grows() {
-    let mut app = looped();
+    let mut app = tee();
+    // Loop the trunk's left and right ends around above the junction so branches 0 and 1 stay
+    // connected while branch 2 (the down branch) separates with its own labels.
+    let project = app.session.project().unwrap();
+    let end_at = |at: Point| project.junctions().find(|(_, point)| *point == at).map(|(id, _)| format!("junction-{id}")).unwrap();
+    let (left_end, right_end) = (end_at(grid(-4, 0)), end_at(grid(6, 0)));
+    draw(&mut app, json!({"from":{"junction":left_end},"to":{"junction":right_end},"bends":[grid(-4, -4), grid(6, -4)],"auto_heal":false}));
     for (offset, x) in (-4..=0).enumerate() {
         let at = grid(x, 0);
         let revision = app.session.revision();
         let params = json!({
-            "name": format!("DETACH_PREVIEW_GROWTH_LEFT_BRANCH_SIGNAL_LABEL_{:02}", offset + 1),
+            "name": format!("DETACH_PREVIEW_GROWTH_TRUNK_BRANCH_SIGNAL_LABEL_{:02}", offset + 1),
             "style": "local",
             "x_nm": at.x_nm,
             "y_nm": at.y_nm,
@@ -453,11 +459,11 @@ fn enter_on_a_focused_cancel_still_cancels_when_preview_grows() {
         });
         app.session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
     }
-    for (offset, x) in (2..=6).enumerate() {
-        let at = grid(x, 0);
+    for (offset, y) in (2..=6).enumerate() {
+        let at = grid(1, y);
         let revision = app.session.revision();
         let params = json!({
-            "name": format!("DETACH_PREVIEW_GROWTH_LOOP_BRANCH_SIGNAL_LABEL_{:02}", offset + 1),
+            "name": format!("DETACH_PREVIEW_GROWTH_DOWN_BRANCH_SIGNAL_LABEL_{:02}", offset + 1),
             "style": "local",
             "x_nm": at.x_nm,
             "y_nm": at.y_nm,
@@ -469,9 +475,12 @@ fn enter_on_a_focused_cancel_still_cancels_when_preview_grows() {
     let junction = junction(&h);
     let revision = h.state().session.revision();
     open(&mut h);
-    let left = edit(&h).branches.iter().position(|branch| branch.far_at == Some(grid(-4, 0))).unwrap();
-    if edit(&h).selected.abs_diff(left) > 1 {
-        h.key_press(if left > edit(&h).selected { egui::Key::ArrowDown } else { egui::Key::ArrowUp });
+    let down = edit(&h).branches.iter().position(|branch| branch.far_at == Some(grid(1, 6))).unwrap();
+    assert!(down > 0, "the separating down branch follows a looped trunk branch");
+    // Start on the branch immediately before `down` so ArrowDown switches to the taller preview
+    // while keeping focus on Cancel.
+    while edit(&h).selected != down - 1 {
+        h.key_press(if edit(&h).selected > down - 1 { egui::Key::ArrowUp } else { egui::Key::ArrowDown });
         h.run();
     }
     assert!(edit(&h).preview.as_ref().unwrap().still_connected, "start on a shorter looped preview");
@@ -480,9 +489,10 @@ fn enter_on_a_focused_cancel_still_cancels_when_preview_grows() {
     assert!(h.get_by_label("Cancel").is_focused());
     // Switch to the separating branch in one frame so Cancel's stored rect is still from the
     // shorter preview when Enter arrives on the immediately following frame.
-    h.key_press(if left > edit(&h).selected { egui::Key::ArrowDown } else { egui::Key::ArrowUp });
+    h.key_press(egui::Key::ArrowDown);
     h.step();
-    assert_eq!(edit(&h).selected, left);
+    assert_eq!(edit(&h).selected, down);
+    assert!(h.get_by_label("Cancel").is_focused(), "Cancel stays focused on ArrowDown");
     assert!(edit(&h).preview.as_ref().is_some_and(|preview| !preview.still_connected && preview.separates.names.len() == 5));
     let wire = chosen(&h);
     h.key_press(egui::Key::Enter);
