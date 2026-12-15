@@ -1042,14 +1042,15 @@ pub(super) fn show(
             };
             routed_net
                 .filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache))
-                .and_then(|net_idx| state.live_route_ratsnest(project, source, conn, net_idx, preview).map(|lines| (net_idx, lines)))
+                .and_then(|net_idx| state.live_ratsnest_cache.route_lines(project, source, conn, net_idx, preview).map(|lines| (net_idx, lines)))
         } else {
-            state.live_route_ratsnest_cache = None;
+            state.live_ratsnest_cache.clear_route();
             None
         };
 
         let live_move_lines = if let Some((draft, footprint)) = draft {
-            let affected_nets = state.live_move_affected_nets(project, source, connectivity.as_ref(), footprint, draft, ratsnest);
+            let affected_nets =
+                state.live_ratsnest_cache.move_affected_nets(project, source, connectivity.as_ref(), footprint, draft, ratsnest);
             let visible_nets: Vec<usize> = affected_nets
                 .iter()
                 .copied()
@@ -1059,11 +1060,12 @@ pub(super) fn show(
                 None
             } else {
                 state
-                    .live_move_ratsnest(project, source, connectivity.as_ref(), &footprint.id, draft, &visible_nets)
+                    .live_ratsnest_cache
+                    .move_lines(project, source, connectivity.as_ref(), &footprint.id, draft, &visible_nets)
                     .map(|lines| (visible_nets, lines))
             }
         } else {
-            state.live_move_ratsnest_cache = None;
+            state.live_ratsnest_cache.clear_move();
             None
         };
 
@@ -1121,8 +1123,7 @@ pub(super) fn show(
             }
         }
     } else {
-        state.live_route_ratsnest_cache = None;
-        state.live_move_ratsnest_cache = None;
+        state.live_ratsnest_cache.clear();
     }
     let (mut openings, mut slots) = (Vec::new(), Vec::new());
     let marquee = state.box_drag.as_ref().and_then(|drag| {

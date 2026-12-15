@@ -620,6 +620,226 @@ pub(super) struct LiveMoveRatsnestCache {
     pub(super) lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]>,
 }
 
+/// View-local caches for live routing and footprint-move MST previews, stored separately from
+/// `tracks` and filter fields so canvas passes can update them without conflicting borrows.
+#[derive(Debug, Default)]
+pub(super) struct LiveRatsnestCache {
+    pub(super) route: Option<LiveRouteRatsnestCache>,
+    pub(super) movement: Option<LiveMoveRatsnestCache>,
+    /// Number of uncached live route MST builds performed by this view, for cache regression tests.
+    #[cfg(test)]
+    pub(crate) route_builds: usize,
+    /// Number of uncached live move MST builds performed by this view, for cache regression tests.
+    #[cfg(test)]
+    pub(crate) move_builds: usize,
+}
+
+impl LiveRatsnestCache {
+    /// Drop cached live routing airwires when no visible route draft is active.
+    pub(super) fn clear_route(&mut self) {
+        self.route = None;
+    }
+
+    /// Drop cached live footprint-move candidates and airwires when no move draft is active.
+    pub(super) fn clear_move(&mut self) {
+        self.movement = None;
+    }
+
+    /// Drop both live preview caches (for example while the Ratsnest overlay is hidden).
+    pub(super) fn clear(&mut self) {
+        self.route = None;
+        self.movement = None;
+    }
+
+    /// Reuse live routing MST airwires while board input authority, ready zone fill, copper
+    /// connectivity, routed net and preview geometry stay unchanged. Missing input authority
+    /// recomputes without caching.
+    pub(super) fn route_lines(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        source: Option<ViewInput>,
+        connectivity: &Arc<crate::board_appearance::Connectivity>,
+        net: usize,
+        preview: pcbcraft_engine::board::ratsnest::RoutePreview,
+    ) -> Option<Arc<[pcbcraft_engine::board::ratsnest::Airwire]>> {
+        let fill = board.filled_zones().and_then(Result::ok);
+        if let Some(input) = source
+            && let Some(cache) = &self.route
+            && cache.key.source == input
+            && cache.key.board == board.target
+            && cache.key.net == net
+            && cache.key.preview == preview
+            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+            && Arc::ptr_eq(&cache.copper, connectivity)
+        {
+            return Some(cache.lines.clone());
+        }
+        #[cfg(test)]
+        {
+            self.route_builds += 1;
+        }
+        let lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]> =
+            board.ratsnest_live_for_net(&connectivity.copper, net, &preview).ok()?.into();
+        if let Some(input) = source {
+            self.route = Some(LiveRouteRatsnestCache {
+                key: LiveRouteRatsnestKey { source: input, board: board.target, net, preview },
+                fill,
+                copper: connectivity.clone(),
+                lines: lines.clone(),
+            });
+        } else {
+            self.route = None;
+        }
+        Some(lines)
+    }
+
+    /// Reuse candidate affected nets for a footprint move preview while board input authority,
+    /// ready zone fill, copper connectivity and proposed pose stay unchanged. Combines old
+    /// footprint memberships with copper contacted at the proposed pose so gained and lost
+    /// contacts are both tested.
+    pub(super) fn move_affected_nets(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        source: Option<ViewInput>,
+        connectivity: Option<&Arc<crate::board_appearance::Connectivity>>,
+        footprint: &pcbcraft_engine::board::view::FootprintView,
+        draft: &crate::board_canvas::Draft,
+        ratsnest: &pcbcraft_engine::board::ratsnest::Ratsnest,
+    ) -> Arc<[usize]> {
+        let fill = board.filled_zones().and_then(Result::ok);
+        let copper_matches = |cached: Option<&Arc<crate::board_appearance::Connectivity>>| match (cached, connectivity) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if let Some(input) = source
+            && let Some(cache) = &self.movement
+            && cache.key.source == input
+            && cache.key.board == board.target
+            && cache.key.footprint == footprint.id
+            && cache.key.position == draft.position
+            && cache.key.rotation == draft.rotation
+            && cache.key.bottom == draft.bottom
+            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+            && copper_matches(cache.copper.as_ref())
+        {
+            return cache.affected_nets.clone();
+        }
+        let mut nets = std::collections::BTreeSet::new();
+        nets.extend(footprint.pads.iter().filter_map(|pad| pad.net_membership));
+        if let Some(conn) = connectivity {
+            nets.extend(footprint.pads.iter().filter_map(|pad| conn.pad_membership(&footprint.id, &pad.number)));
+        }
+        nets.extend(
+            ratsnest.lines.iter().filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id).map(|line| line.net),
+        );
+        let copper_owned = if connectivity.is_none() { board.copper().ok() } else { None };
+        if let Some(copper_ref) = connectivity.map(|c| &c.copper).or(copper_owned.as_ref())
+            && let Ok(contacted) =
+                board.ratsnest_moved_footprint_nets(copper_ref, &footprint.id, draft.position, draft.rotation, draft.bottom)
+        {
+            nets.extend(contacted);
+        }
+        let affected_nets: Arc<[usize]> = nets.into_iter().collect();
+        if let Some(input) = source {
+            self.movement = Some(LiveMoveRatsnestCache {
+                key: LiveMoveRatsnestKey {
+                    source: input,
+                    board: board.target,
+                    footprint: footprint.id.clone(),
+                    position: draft.position,
+                    rotation: draft.rotation,
+                    bottom: draft.bottom,
+                },
+                fill,
+                copper: connectivity.cloned(),
+                affected_nets: affected_nets.clone(),
+                built_nets: None,
+                lines: Arc::from([]),
+            });
+        } else {
+            self.movement = None;
+        }
+        affected_nets
+    }
+
+    /// Reuse live footprint-move MST airwires while board input authority, ready zone fill,
+    /// copper connectivity, proposed pose and visible affected nets stay unchanged.
+    pub(super) fn move_lines(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        source: Option<ViewInput>,
+        connectivity: Option<&Arc<crate::board_appearance::Connectivity>>,
+        footprint: &str,
+        draft: &crate::board_canvas::Draft,
+        nets: &[usize],
+    ) -> Option<Arc<[pcbcraft_engine::board::ratsnest::Airwire]>> {
+        if nets.is_empty() {
+            return None;
+        }
+        let fill = board.filled_zones().and_then(Result::ok);
+        let copper_matches = |cached: Option<&Arc<crate::board_appearance::Connectivity>>| match (cached, connectivity) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if let Some(input) = source
+            && let Some(cache) = &self.movement
+            && cache.key.source == input
+            && cache.key.board == board.target
+            && cache.key.footprint == footprint
+            && cache.key.position == draft.position
+            && cache.key.rotation == draft.rotation
+            && cache.key.bottom == draft.bottom
+            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+            && copper_matches(cache.copper.as_ref())
+            && cache.built_nets.as_deref() == Some(nets)
+        {
+            return Some(cache.lines.clone());
+        }
+        let copper_owned = if connectivity.is_none() { board.copper().ok() } else { None };
+        let copper_ref = connectivity.map(|c| &c.copper).or(copper_owned.as_ref())?;
+        #[cfg(test)]
+        {
+            self.move_builds += 1;
+        }
+        let lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]> =
+            board.ratsnest_live_for_moved_footprint(copper_ref, nets, footprint, draft.position, draft.rotation, draft.bottom).ok()?.into();
+        if let Some(input) = source {
+            if let Some(cache) = &mut self.movement
+                && cache.key.source == input
+                && cache.key.board == board.target
+                && cache.key.footprint == footprint
+                && cache.key.position == draft.position
+                && cache.key.rotation == draft.rotation
+                && cache.key.bottom == draft.bottom
+                && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+                && copper_matches(cache.copper.as_ref())
+            {
+                cache.built_nets = Some(Arc::from(nets));
+                cache.lines = lines.clone();
+            } else {
+                self.movement = Some(LiveMoveRatsnestCache {
+                    key: LiveMoveRatsnestKey {
+                        source: input,
+                        board: board.target,
+                        footprint: footprint.to_owned(),
+                        position: draft.position,
+                        rotation: draft.rotation,
+                        bottom: draft.bottom,
+                    },
+                    fill,
+                    copper: connectivity.cloned(),
+                    affected_nets: Arc::from(nets),
+                    built_nets: Some(Arc::from(nets)),
+                    lines: lines.clone(),
+                });
+            }
+        }
+        Some(lines)
+    }
+}
+
 /// Board interaction state. Layer visibility and selection are local, never authored edits.
 /// New views hide fabrication/courtyard layers once setup exists; restores preserve user choices.
 #[derive(Debug, Default)]
@@ -630,16 +850,8 @@ pub(super) struct BoardState {
     pub(super) movement: crate::board_move::State,
     pub(super) nudge: crate::board_nudge::State,
     pub(super) ratsnest_cache: Option<(ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>)>,
-    /// Cached live MST preview for active track routing.
-    pub(super) live_route_ratsnest_cache: Option<LiveRouteRatsnestCache>,
-    /// Cached affected nets and live MST preview for an active footprint move/rotate/flip.
-    pub(super) live_move_ratsnest_cache: Option<LiveMoveRatsnestCache>,
-    /// Number of uncached live route MST builds performed by this view, for cache regression tests.
-    #[cfg(test)]
-    pub(crate) live_route_ratsnest_builds: usize,
-    /// Number of uncached live move MST builds performed by this view, for cache regression tests.
-    #[cfg(test)]
-    pub(crate) live_move_ratsnest_builds: usize,
+    /// Cached live MST previews for active track routing and footprint moves.
+    pub(super) live_ratsnest_cache: LiveRatsnestCache,
     pub(super) drawing: crate::board_drawing::State,
     pub(super) zones: crate::board_drawing::State,
     pub(super) tracks: crate::board_tracks::State,
@@ -768,194 +980,6 @@ impl BoardState {
         let result = board.ratsnest().ok().map(std::sync::Arc::new);
         self.ratsnest_cache = source.zip(result.clone()).map(|(input, ratsnest)| (input, ratsnest, fill));
         result
-    }
-
-    /// Reuse live routing MST airwires while board input authority, ready zone fill, copper
-    /// connectivity, routed net and preview geometry stay unchanged. Missing input authority
-    /// recomputes without caching.
-    pub(super) fn live_route_ratsnest(
-        &mut self,
-        board: pcbcraft_engine::board::view::BoardView<'_>,
-        source: Option<ViewInput>,
-        connectivity: &Arc<crate::board_appearance::Connectivity>,
-        net: usize,
-        preview: pcbcraft_engine::board::ratsnest::RoutePreview,
-    ) -> Option<Arc<[pcbcraft_engine::board::ratsnest::Airwire]>> {
-        let fill = board.filled_zones().and_then(Result::ok);
-        if let Some(input) = source
-            && let Some(cache) = &self.live_route_ratsnest_cache
-            && cache.key.source == input
-            && cache.key.board == board.target
-            && cache.key.net == net
-            && cache.key.preview == preview
-            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
-            && Arc::ptr_eq(&cache.copper, connectivity)
-        {
-            return Some(cache.lines.clone());
-        }
-        #[cfg(test)]
-        {
-            self.live_route_ratsnest_builds += 1;
-        }
-        let lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]> =
-            board.ratsnest_live_for_net(&connectivity.copper, net, &preview).ok()?.into();
-        if let Some(input) = source {
-            self.live_route_ratsnest_cache = Some(LiveRouteRatsnestCache {
-                key: LiveRouteRatsnestKey { source: input, board: board.target, net, preview },
-                fill,
-                copper: connectivity.clone(),
-                lines: lines.clone(),
-            });
-        } else {
-            self.live_route_ratsnest_cache = None;
-        }
-        Some(lines)
-    }
-
-    /// Reuse candidate affected nets for a footprint move preview while board input authority,
-    /// ready zone fill, copper connectivity and proposed pose stay unchanged. Combines old
-    /// footprint memberships with copper contacted at the proposed pose so gained and lost
-    /// contacts are both tested.
-    pub(super) fn live_move_affected_nets(
-        &mut self,
-        board: pcbcraft_engine::board::view::BoardView<'_>,
-        source: Option<ViewInput>,
-        connectivity: Option<&Arc<crate::board_appearance::Connectivity>>,
-        footprint: &pcbcraft_engine::board::view::FootprintView,
-        draft: &crate::board_canvas::Draft,
-        ratsnest: &pcbcraft_engine::board::ratsnest::Ratsnest,
-    ) -> Arc<[usize]> {
-        let fill = board.filled_zones().and_then(Result::ok);
-        let copper_matches = |cached: Option<&Arc<crate::board_appearance::Connectivity>>| match (cached, connectivity) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if let Some(input) = source
-            && let Some(cache) = &self.live_move_ratsnest_cache
-            && cache.key.source == input
-            && cache.key.board == board.target
-            && cache.key.footprint == footprint.id
-            && cache.key.position == draft.position
-            && cache.key.rotation == draft.rotation
-            && cache.key.bottom == draft.bottom
-            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
-            && copper_matches(cache.copper.as_ref())
-        {
-            return cache.affected_nets.clone();
-        }
-        let mut nets = std::collections::BTreeSet::new();
-        nets.extend(footprint.pads.iter().filter_map(|pad| pad.net_membership));
-        if let Some(conn) = connectivity {
-            nets.extend(footprint.pads.iter().filter_map(|pad| conn.pad_membership(&footprint.id, &pad.number)));
-        }
-        nets.extend(
-            ratsnest.lines.iter().filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id).map(|line| line.net),
-        );
-        let copper_owned = if connectivity.is_none() { board.copper().ok() } else { None };
-        if let Some(copper_ref) = connectivity.map(|c| &c.copper).or(copper_owned.as_ref())
-            && let Ok(contacted) =
-                board.ratsnest_moved_footprint_nets(copper_ref, &footprint.id, draft.position, draft.rotation, draft.bottom)
-        {
-            nets.extend(contacted);
-        }
-        let affected_nets: Arc<[usize]> = nets.into_iter().collect();
-        if let Some(input) = source {
-            self.live_move_ratsnest_cache = Some(LiveMoveRatsnestCache {
-                key: LiveMoveRatsnestKey {
-                    source: input,
-                    board: board.target,
-                    footprint: footprint.id.clone(),
-                    position: draft.position,
-                    rotation: draft.rotation,
-                    bottom: draft.bottom,
-                },
-                fill,
-                copper: connectivity.cloned(),
-                affected_nets: affected_nets.clone(),
-                built_nets: None,
-                lines: Arc::from([]),
-            });
-        } else {
-            self.live_move_ratsnest_cache = None;
-        }
-        affected_nets
-    }
-
-    /// Reuse live footprint-move MST airwires while board input authority, ready zone fill,
-    /// copper connectivity, proposed pose and visible affected nets stay unchanged.
-    pub(super) fn live_move_ratsnest(
-        &mut self,
-        board: pcbcraft_engine::board::view::BoardView<'_>,
-        source: Option<ViewInput>,
-        connectivity: Option<&Arc<crate::board_appearance::Connectivity>>,
-        footprint: &str,
-        draft: &crate::board_canvas::Draft,
-        nets: &[usize],
-    ) -> Option<Arc<[pcbcraft_engine::board::ratsnest::Airwire]>> {
-        if nets.is_empty() {
-            return None;
-        }
-        let fill = board.filled_zones().and_then(Result::ok);
-        let copper_matches = |cached: Option<&Arc<crate::board_appearance::Connectivity>>| match (cached, connectivity) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if let Some(input) = source
-            && let Some(cache) = &self.live_move_ratsnest_cache
-            && cache.key.source == input
-            && cache.key.board == board.target
-            && cache.key.footprint == footprint
-            && cache.key.position == draft.position
-            && cache.key.rotation == draft.rotation
-            && cache.key.bottom == draft.bottom
-            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
-            && copper_matches(cache.copper.as_ref())
-            && cache.built_nets.as_deref() == Some(nets)
-        {
-            return Some(cache.lines.clone());
-        }
-        let copper_owned = if connectivity.is_none() { board.copper().ok() } else { None };
-        let copper_ref = connectivity.map(|c| &c.copper).or(copper_owned.as_ref())?;
-        #[cfg(test)]
-        {
-            self.live_move_ratsnest_builds += 1;
-        }
-        let lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]> =
-            board.ratsnest_live_for_moved_footprint(copper_ref, nets, footprint, draft.position, draft.rotation, draft.bottom).ok()?.into();
-        if let Some(input) = source {
-            if let Some(cache) = &mut self.live_move_ratsnest_cache
-                && cache.key.source == input
-                && cache.key.board == board.target
-                && cache.key.footprint == footprint
-                && cache.key.position == draft.position
-                && cache.key.rotation == draft.rotation
-                && cache.key.bottom == draft.bottom
-                && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
-                && copper_matches(cache.copper.as_ref())
-            {
-                cache.built_nets = Some(Arc::from(nets));
-                cache.lines = lines.clone();
-            } else {
-                self.live_move_ratsnest_cache = Some(LiveMoveRatsnestCache {
-                    key: LiveMoveRatsnestKey {
-                        source: input,
-                        board: board.target,
-                        footprint: footprint.to_owned(),
-                        position: draft.position,
-                        rotation: draft.rotation,
-                        bottom: draft.bottom,
-                    },
-                    fill,
-                    copper: connectivity.cloned(),
-                    affected_nets: Arc::from(nets),
-                    built_nets: Some(Arc::from(nets)),
-                    lines: lines.clone(),
-                });
-            }
-        }
-        Some(lines)
     }
 
     /// Change only this view's accepted-connection overlay, using its saved presentation set.

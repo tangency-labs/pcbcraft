@@ -1179,22 +1179,26 @@ fn live_ratsnest_cache_reuses_unchanged_preview_and_skips_hidden_nets() {
     h.run();
     h.hover_at(mid_a);
     h.run_steps(40);
-    let builds_after_a = h.state().views.active.board.live_route_ratsnest_builds;
+    let builds_after_a = h.state().views.active.board.live_ratsnest_cache.route_builds;
     assert!(builds_after_a >= 1);
     h.run_steps(5);
-    assert_eq!(h.state().views.active.board.live_route_ratsnest_builds, builds_after_a, "unchanged route preview must reuse cached live MST");
+    assert_eq!(
+        h.state().views.active.board.live_ratsnest_cache.route_builds,
+        builds_after_a,
+        "unchanged route preview must reuse cached live MST"
+    );
 
     h.hover_at(mid_b);
     h.run_steps(40);
-    let builds_after_b = h.state().views.active.board.live_route_ratsnest_builds;
+    let builds_after_b = h.state().views.active.board.live_ratsnest_cache.route_builds;
     assert!(builds_after_b > builds_after_a, "changed route geometry must invalidate cached live MST");
 
     h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view,"action":"hide","net":na})).unwrap();
     h.run();
-    let builds_hidden = h.state().views.active.board.live_route_ratsnest_builds;
+    let builds_hidden = h.state().views.active.board.live_ratsnest_cache.route_builds;
     h.hover_at(mid_c);
     h.run_steps(40);
-    assert_eq!(h.state().views.active.board.live_route_ratsnest_builds, builds_hidden, "hidden routed net must skip live MST build");
+    assert_eq!(h.state().views.active.board.live_ratsnest_cache.route_builds, builds_hidden, "hidden routed net must skip live MST build");
 
     h.key_press(Key::Escape);
     h.run();
@@ -1217,20 +1221,20 @@ fn live_ratsnest_cache_reuses_unchanged_preview_and_skips_hidden_nets() {
     assert!(h.state().views.active.board.draft.is_some());
     h.hover_at(to_screen(&h, Point { x_nm: 2_000_000, y_nm: 0 }));
     h.run();
-    let move_builds_1 = h.state().views.active.board.live_move_ratsnest_builds;
+    let move_builds_1 = h.state().views.active.board.live_ratsnest_cache.move_builds;
     assert!(move_builds_1 >= 1);
     h.run_steps(5);
-    assert_eq!(h.state().views.active.board.live_move_ratsnest_builds, move_builds_1, "unchanged move pose must reuse cached live MST");
+    assert_eq!(h.state().views.active.board.live_ratsnest_cache.move_builds, move_builds_1, "unchanged move pose must reuse cached live MST");
 
     h.hover_at(to_screen(&h, Point { x_nm: 4_000_000, y_nm: 0 }));
     h.run();
-    let move_builds_2 = h.state().views.active.board.live_move_ratsnest_builds;
+    let move_builds_2 = h.state().views.active.board.live_ratsnest_cache.move_builds;
     assert!(move_builds_2 > move_builds_1, "new move pose must invalidate cache");
 
     h.state_mut().run_window_command(&ctx, "view.set_ratsnest_net", &json!({"view":view,"action":"hide","net":na})).unwrap();
     h.hover_at(to_screen(&h, Point { x_nm: 6_000_000, y_nm: 0 }));
     h.run();
-    assert_eq!(h.state().views.active.board.live_move_ratsnest_builds, move_builds_2, "hidden moved net must skip live MST build");
+    assert_eq!(h.state().views.active.board.live_ratsnest_cache.move_builds, move_builds_2, "hidden moved net must skip live MST build");
 
     // Selecting R1's reference overrides the hidden net filter, so live move MST must build again.
     let policy = h.state().preferences.selection_follow;
@@ -1241,7 +1245,7 @@ fn live_ratsnest_cache_reuses_unchanged_preview_and_skips_hidden_nets() {
     h.hover_at(to_screen(&h, Point { x_nm: 7_000_000, y_nm: 0 }));
     h.run();
     assert!(
-        h.state().views.active.board.live_move_ratsnest_builds > move_builds_2,
+        h.state().views.active.board.live_ratsnest_cache.move_builds > move_builds_2,
         "selected reference on a hidden net must still build its live move MST"
     );
     h.key_press(Key::Escape);
