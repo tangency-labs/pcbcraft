@@ -202,16 +202,10 @@ fn duplicate_repair_keeps_placed_footprints_and_accepted_board() {
 
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(session.project().unwrap().duplicate_references().len(), 1);
-    assert_eq!(
-        session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.reference.as_ref()).collect::<Vec<_>>(),
-        ["R1", "R1"]
-    );
+    assert_eq!(session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.reference).collect::<Vec<_>>(), ["R1", "R1"]);
     session.apply("edit.redo", &Value::Null).unwrap();
     assert!(session.project().unwrap().duplicate_references().is_empty());
-    assert_eq!(
-        session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.reference.as_ref()).collect::<Vec<_>>(),
-        ["R1", "R2"]
-    );
+    assert_eq!(session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.reference).collect::<Vec<_>>(), ["R1", "R2"]);
 
     session.open_snapshot(decode_documents(&documents).unwrap());
     let reopened = session.project().unwrap().boards().next().unwrap();
