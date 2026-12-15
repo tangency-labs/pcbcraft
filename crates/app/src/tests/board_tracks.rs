@@ -305,8 +305,11 @@ fn circular_copper_paints_native_tracks() {
     };
     assert!(arc_visible(&h), "the arc is painted as a curve");
     let end = hold_drag(&mut h, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 });
-    assert!(h.state().views.active.board.draft.is_none(), "unsupported footprint drag never creates a transform draft");
-    assert!(arc_visible(&h), "a refused footprint gesture does not blank the canvas");
+    assert!(h.state().views.active.board.draft.is_some(), "a footprint moves on a board with an arc");
+    assert!(arc_visible(&h), "the arc stays in place while a footprint is dragged");
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.board.draft.is_none());
     h.event(egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run();
     h.state_mut().views.active.board.selection.clear();
