@@ -227,7 +227,9 @@ fn picker(ui: &mut egui::Ui, view: ViewId, current: Size, presets: &Presets, uni
 
 impl PcbApp {
     /// Dropdowns select upcoming geometry only. Their presets remain separate from board setup.
+    /// They are disabled while a routed edit is being published, which a size change would cancel.
     pub(super) fn board_size_controls(&mut self, ui: &mut egui::Ui, enabled: bool, compact: bool) {
+        let enabled = enabled && !self.views.active.board.tracks.committing();
         if let Some(project) = self.views.active.snapshot(&self.session)
             && let Some(board) = self.views.active.board.target.and_then(|target| project.board_view(target))
         {
@@ -339,11 +341,14 @@ impl PcbApp {
             automation::publish(ui, &response, format!("routing_size:{}:{key}", view.0));
             if response.gained_focus() {
                 pair.editing[index] = true;
+                pair.edited[index] = false;
             }
+            pair.edited[index] |= response.changed();
             if response.lost_focus() {
                 pair.editing[index] = false;
-                // Leaving a field as it was keeps following the pair's rules.
-                if pair.text[index] == units::edit_label(pair.size(size), unit) {
+                // Leaving a field as it was keeps following the pair's rules, also when the display
+                // unit changed while it had focus.
+                if !pair.edited[index] || pair.text[index] == units::edit_label(pair.size(size), unit) {
                     continue;
                 }
                 if let Err(error) =
