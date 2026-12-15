@@ -249,7 +249,8 @@ The reply carries `revision` and `tune_pair_length`: `pair`, `name`, `layer`, `w
 `negative` with each `track` and its `added_nm`, `skew_added_nm` (positive minus negative), and
 `length` for a target or group: `scope` (`pair` or `group_member`), the mean's `before_nm`,
 `target_nm`, `after_nm` and `error_nm`, each side's `before_nm` and `after_nm`, and `skew_nm`
-`before` and `after`, with `matching_group` for a group. `replace_track_path` holds one report
+`before` and `after`, with `matching_group` for a group. The mean's `after_nm` is the mean of
+the two sides' `after_nm` rounded down, as a matching group measures a pair member. `replace_track_path` holds one report
 per track under `runs`.
 
 ## Not yet

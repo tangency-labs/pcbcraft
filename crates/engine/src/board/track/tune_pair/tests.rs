@@ -444,6 +444,17 @@ fn a_spur_at_a_bump_base_stays_while_the_bump_crosses_the_old_negative_track() {
     assert!(view(&f.s).tracks().iter().any(|track| track.id == spur), "the spur stays");
 }
 
+/// The reported mean after tuning follows the reported sides with a matching group's rule,
+/// rounded down, so 0 and 1 nm sides give 0 nm even when the exact mean gain rounds to 1 nm;
+/// with a side unknown it is the measured mean plus the gain, rounded.
+#[test]
+fn the_reported_mean_follows_the_reported_sides() {
+    assert_eq!(reported_mean(0, 0.5, Some(0), Some(1)), 0);
+    assert_eq!(reported_mean(10, 2.0, Some(12), Some(13)), 12);
+    assert_eq!(reported_mean(-3, 0., Some(-3), Some(-4)), -4);
+    assert_eq!(reported_mean(10, 0.6, None, Some(11)), 11);
+}
+
 /// The fixture's start pads, positive then negative.
 fn start_pads(f: &Fixture) -> [Point; 2] {
     [pad_centre(&f.s, &f.start[0]), pad_centre(&f.s, &f.start[1])]

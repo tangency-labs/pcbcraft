@@ -92,6 +92,17 @@ fn side_lengths(measured: &MemberLength) -> [Option<i64>; 2] {
     [side("positive"), side("negative")]
 }
 
+/// The pair's mean length after tuning as the reply reports it. With both sides' reported
+/// lengths known it is their mean rounded down, the rule a matching group applies to a pair
+/// member, so it agrees with the sides in the same reply; otherwise it is the measured mean
+/// plus the mean added length, rounded to the nearest nanometre.
+fn reported_mean(before_nm: i64, mean_added: f64, positive_after: Option<i64>, negative_after: Option<i64>) -> i64 {
+    match positive_after.zip(negative_after) {
+        Some((positive, negative)) => (positive + negative).div_euclid(2),
+        None => (before_nm as f64 + mean_added).round() as i64,
+    }
+}
+
 /// Measure the pair as a matching-group pair member and confirm both tracks lie wholly on their
 /// sides' measured paths. Refuses a pair that is not `measured` and a track off its path or met
 /// partway along by other copper (see [`single::on_member_path`]).
@@ -552,13 +563,13 @@ pub(crate) fn plan(source: &Source, params: &Value) -> Result<TunePlan, CommandE
         let after = |before: Option<i64>, added: f64| before.map(|before| (before as f64 + added).round() as i64);
         let (positive_after, negative_after) = (after(baseline.sides[0], added[0]), after(baseline.sides[1], added[1]));
         let skew = |positive: Option<i64>, negative: Option<i64>| positive.zip(negative).map(|(positive, negative)| positive - negative);
-        let mean_after = baseline.length_nm as f64 + mean_added;
+        let mean_after = reported_mean(baseline.length_nm, mean_added, positive_after, negative_after);
         let mut length = json!({
             "scope": baseline.scope,
             "before_nm": baseline.length_nm,
             "target_nm": baseline.target_nm,
-            "after_nm": mean_after.round() as i64,
-            "error_nm": (mean_after - baseline.target_nm as f64).round() as i64,
+            "after_nm": mean_after,
+            "error_nm": mean_after - baseline.target_nm,
             "positive": {"before_nm": baseline.sides[0], "after_nm": positive_after},
             "negative": {"before_nm": baseline.sides[1], "after_nm": negative_after},
             "skew_nm": {"before": skew(baseline.sides[0], baseline.sides[1]), "after": skew(positive_after, negative_after)},
