@@ -2527,6 +2527,15 @@ const SYMBOL_X: Param =
     Param { required: true, name: "x_nm", summary: "Symbol center X in nanometers, increasing right", kind: ParamKind::Coordinate };
 const SYMBOL_Y: Param =
     Param { required: true, name: "y_nm", summary: "Symbol center Y in nanometers, increasing down", kind: ParamKind::Coordinate };
+/// Placement coordinates for the commands whose reply carries `off_sheet` (see `attach_off_sheet`).
+const PLACE_X: Param = Param {
+    summary: "Symbol center X in nanometers, increasing right. Absolute: (0, 0) is not the paper corner; see page.at_nm in inspect_project",
+    ..SYMBOL_X
+};
+const PLACE_Y: Param = Param {
+    summary: "Symbol center Y in nanometers, increasing down. A placement off the paper succeeds and the reply carries off_sheet",
+    ..SYMBOL_Y
+};
 
 const HIERARCHY_OBJECT: Param =
     Param { required: true, name: "id", summary: "Sheet-symbol or label ID from inspection", kind: ParamKind::HierarchyId };
@@ -3186,7 +3195,7 @@ const CATALOG: &[Command] = &[
         id: PLACE_RESISTOR,
         title: "Place Resistor",
         summary: "Compatibility command for the starter library's 1k resistor. Use schematic.place_symbol for new calls. Undoable.",
-        params: &[SYMBOL_X, SYMBOL_Y, EXPECTED_REVISION, AUTO_HEAL],
+        params: &[PLACE_X, PLACE_Y, EXPECTED_REVISION, AUTO_HEAL],
     },
     Command {
         id: PLACE_SYMBOL,
@@ -3210,8 +3219,8 @@ const CATALOG: &[Command] = &[
             Param { required: false, name: "unit", summary: "Unit ID; defaults to the first native unit", kind: ParamKind::LibrarySource },
             Param { required: false, name: "rotation", summary: "Counterclockwise degrees; defaults to 0", kind: ParamKind::Rotation },
             Param { required: false, name: "value", summary: "Initial editable component Value; defaults to the definition", kind: ParamKind::Text },
-            SYMBOL_X,
-            SYMBOL_Y,
+            PLACE_X,
+            PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
         ],
@@ -3245,8 +3254,8 @@ const CATALOG: &[Command] = &[
             Param { required: true, name: "component", summary: "Existing part instance ID from schematic inspection", kind: ParamKind::Text },
             Param { required: true, name: "unit", summary: "Unplaced unit ID from the pinned symbol definition", kind: ParamKind::LibrarySource },
             Param { required: false, name: "rotation", summary: "Counterclockwise degrees; defaults to 0", kind: ParamKind::Rotation },
-            SYMBOL_X,
-            SYMBOL_Y,
+            PLACE_X,
+            PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
         ],
@@ -7953,6 +7962,9 @@ impl Session {
     /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
     /// An edit that leaves a named net connected but without any label or power symbol adds
     /// `net_names_lost`.
+    /// `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
+    /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
+    /// sheet they addressed; the placement is kept.
     /// Authorized symbol-field dry runs, annotation and split previews, and track dry runs return proposals or diffs without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -7970,6 +7982,7 @@ impl Session {
         self.net_names_lost.clear();
         let mut reply = self.route_execute(id, params, inspect)?;
         self.attach_net_names_lost(&mut reply);
+        self.attach_off_sheet(id, params, &mut reply);
         Ok(reply)
     }
 
@@ -8473,10 +8486,14 @@ impl Session {
     /// project inspection. Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
+    /// As in `execute`, `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
+    /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
+    /// sheet they addressed; the placement is kept.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.net_names_lost.clear();
         let mut reply = self.route_without_inspection(id, params)?;
         self.attach_net_names_lost(&mut reply);
+        self.attach_off_sheet(id, params, &mut reply);
         Ok(reply)
     }
 
