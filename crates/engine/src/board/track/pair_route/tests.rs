@@ -746,7 +746,8 @@ fn turns_straight_back_at_a_via_pair() {
         let sides: Vec<i64> = coupled(&front).into_iter().chain(coupled(&back)).filter(|side| *side != 0).collect();
         assert!(sides.windows(2).all(|pair| pair[0] == pair[1]), "{member} stays on its side: {front:?} {back:?}");
     }
-    let refused = route(&mut f.s, request(&f, &centerline)).unwrap_err();
+    let plain = request(&f, &centerline);
+    let refused = route(&mut f.s, plain).unwrap_err();
     assert!(refused.contains("more than 90°"), "{refused}");
 }
 
