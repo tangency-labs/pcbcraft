@@ -141,8 +141,8 @@ pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair) -> Vec<OpenPair>
 }
 
 /// The places on `layer` where tracks of every one of `nets` end in the open side by side: each open
-/// end of the first net with the nearest one of every other net that goes on in the same direction.
-/// None on a board whose copper nets cannot be resolved.
+/// end of the first net with one of every other net that goes on in the same direction, chosen by
+/// [`compact`]. None on a board whose copper nets cannot be resolved.
 pub(super) fn open_groups(view: BoardView<'_>, layer: Uuid, nets: &[usize]) -> Vec<OpenGroup> {
     let mut ends = open_ends(view, nets);
     for ends in &mut ends {
@@ -150,14 +150,17 @@ pub(super) fn open_groups(view: BoardView<'_>, layer: Uuid, nets: &[usize]) -> V
     }
     let Some((first, others)) = ends.split_first() else { return Vec::new() };
     let beside_seed = |seed: &End| {
-        let mut group = vec![*seed];
-        for ends in others {
-            let level = ends.iter().filter(|end| {
-                let (ahead, beside) = along_and_beside(seed.at, end.at, seed.onward);
-                end.onward == seed.onward && ahead.abs() <= beside.abs() + end.width_nm
-            });
-            group.push(*level.min_by_key(|end| super::course::distance2(seed.at, end.at))?);
-        }
+        let levels: Vec<Vec<End>> = others
+            .iter()
+            .map(|ends| {
+                let level = ends.iter().filter(|end| {
+                    let (ahead, beside) = along_and_beside(seed.at, end.at, seed.onward);
+                    end.onward == seed.onward && ahead.abs() <= beside.abs() + end.width_nm
+                });
+                level.copied().collect()
+            })
+            .collect();
+        let group = compact(seed, &levels)?;
         let joint = |end: &End| end.track.map(|(track, at)| serde_json::json!({"track": track, "at": at}));
         Some(OpenGroup {
             ends: group.iter().map(|end| end.at).collect(),
@@ -167,6 +170,38 @@ pub(super) fn open_groups(view: BoardView<'_>, layer: Uuid, nets: &[usize]) -> V
         })
     };
     first.iter().filter_map(beside_seed).collect()
+}
+
+/// Most combinations of level ends that [`compact`] compares; past that each net takes its nearest.
+const COMBINATIONS: usize = 64;
+
+/// `seed` and one of `levels` for each other net: the combination that lies narrowest across the
+/// direction in which the tracks go on, then nearest to `seed`. A second end of one net beside the
+/// group so does not displace the one between its neighbours. With more than [`COMBINATIONS`] to
+/// compare, each net takes its end nearest to `seed`. `None` when a net has no end level with `seed`.
+fn compact(seed: &End, levels: &[Vec<End>]) -> Option<Vec<End>> {
+    if levels.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let distance = |end: &End| super::course::distance2(seed.at, end.at);
+    let count = levels.iter().try_fold(1_usize, |count, ends| count.checked_mul(ends.len()).filter(|count| *count <= COMBINATIONS));
+    let Some(count) = count else {
+        return std::iter::once(Some(*seed)).chain(levels.iter().map(|ends| ends.iter().min_by_key(|end| distance(*end)).copied())).collect();
+    };
+    let cost = |group: &Vec<End>| {
+        let across = group.iter().map(|end| along_and_beside(seed.at, end.at, seed.onward).1);
+        let (low, high) = across.fold((0, 0), |(low, high), beside| (low.min(beside), high.max(beside)));
+        (high - low, group.iter().map(distance).sum::<i128>())
+    };
+    let combination = |mut index: usize| {
+        let mut group = vec![*seed];
+        for ends in levels {
+            group.push(ends[index % ends.len()]);
+            index /= ends.len();
+        }
+        group
+    };
+    (0..count).map(combination).min_by_key(cost)
 }
 
 /// For each of `nets`, the ends of its tracks and arcs that touch no pad, via or other copper of that
@@ -616,6 +651,17 @@ mod tests {
         assert_eq!((arcs.meet(&widths, (100_000, 0, 100_000)), arcs.meet(&widths, (200_000, 0, 100_000))), (meeting(100_000, false, 0), None));
         let uneven = OpenGroup { ends: vec![p(0, 0), p(700_000, 500_000), p(300_000, 0)], ..even };
         assert_eq!((uneven.middle(), uneven.meet(&widths, (100_000, 0, 100_000))), (p(350_000, 500_000), meeting(100_000, true, 500_000)));
+    }
+
+    /// A second end of one net level with the group, but outside it, does not take the place of the
+    /// one between its neighbours, although it lies nearer to the first net's end.
+    #[test]
+    fn a_group_takes_the_narrowest_ends() {
+        let end = |x_nm| End { track: None, layer: Uuid::nil(), at: p(x_nm, 0), onward: (0, 1), width_nm: 250_000 };
+        let levels = [vec![end(-400_000), end(450_000)], vec![end(900_000)]];
+        let group = compact(&end(0), &levels).unwrap();
+        assert_eq!(group.iter().map(|end| end.at.x_nm).collect::<Vec<_>>(), [0, 450_000, 900_000]);
+        assert!(compact(&end(0), &[vec![end(450_000)], Vec::new()]).is_none(), "every net needs an end");
     }
 
     /// Ends that are not level meet at the one farther back.

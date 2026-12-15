@@ -860,7 +860,8 @@ on the view's copper worker, and finishing is one undo step.
    are marked. Near them the route runs to them, in line with the old tracks, and a click finishes there.
    Where the old tracks lie about as far apart as the **Track gap** would lay the new ones, the new ones
    take the old half's gap and run straight into them. Others close up or spread to them, up to three
-   times their own width across. The nets have to lie in the same order in both halves. Rounded bends
+   times their own width across. Where a net ends there more than once, the ends that lie closest
+   together across are taken. The nets have to lie in the same order in both halves. Rounded bends
    lay three or more tracks a few nanometres wider apart than the gap, so they cannot meet tracks that
    lie at the clearance; the pointer then says so, and sharp corners meet them.
 
