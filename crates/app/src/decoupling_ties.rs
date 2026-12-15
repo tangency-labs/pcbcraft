@@ -116,9 +116,10 @@ impl Edit {
 
     /// The command parameters the fields describe, without revision, or why there are none.
     /// Without a chosen part, an edited limit applies to the ties the capacitors already have.
-    /// A chosen part must share a net with every selected capacitor. Ties that would stay as
-    /// they are stored are left out, so editing only the default does not check them again.
-    fn request(&self) -> Result<Value, String> {
+    /// A chosen part must share a net with every selected capacitor. With `changed_only`, ties
+    /// that would stay as they are stored are left out, so applying only a new default does not
+    /// rewrite them; the preview sends them all so every selected capacitor shows its distance.
+    fn request(&self, changed_only: bool) -> Result<Value, String> {
         let limit = optional_length(&self.limit, self.unit, "Max distance")?;
         let mut params = json!({"default_max_distance_nm":optional_length(&self.default_limit, self.unit, "Default distance")?});
         match self.part.as_str() {
@@ -131,7 +132,7 @@ impl Edit {
                 } else {
                     let ties: Vec<_> = tied
                         .into_iter()
-                        .filter(|(capacitor, (part, pins))| !capacitor.is_stored(part, pins, limit))
+                        .filter(|(capacitor, (part, pins))| !changed_only || !capacitor.is_stored(part, pins, limit))
                         .map(|(capacitor, (part, pins))| json!({"capacitor":capacitor.id,"part":part,"pins":pins,"max_distance_nm":limit}))
                         .collect();
                     params["ties"] = json!(ties);
@@ -160,7 +161,7 @@ impl Edit {
                     .capacitors
                     .iter()
                     .filter_map(|capacitor| Some((capacitor, pins(capacitor)?)))
-                    .filter(|(capacitor, pins)| !capacitor.is_stored(part, pins, own(capacitor)))
+                    .filter(|(capacitor, pins)| !changed_only || !capacitor.is_stored(part, pins, own(capacitor)))
                     .map(|(capacitor, pins)| json!({"capacitor":capacitor.id,"part":part,"pins":pins,"max_distance_nm":own(capacitor)}))
                     .collect();
                 params["ties"] = json!(ties);
@@ -293,7 +294,7 @@ impl PcbApp {
     /// Dry-run the request again when a field changed, and return whether it was. Never changes
     /// the project or its history.
     fn refresh_decoupling(&mut self, edit: &mut Edit) -> bool {
-        let request = match edit.request() {
+        let request = match edit.request(false) {
             Ok(request) => request,
             Err(error) => {
                 let changed = edit.preview.as_ref().err() != Some(&error);
@@ -356,7 +357,8 @@ impl PcbApp {
         if submit
             && current
             && edit.preview.is_ok()
-            && let Some(mut params) = edit.key.clone()
+            && edit.key.is_some()
+            && let Ok(mut params) = edit.request(true)
         {
             params["expected_revision"] = json!(edit.revision);
             match self.run_project_command(EDIT, &params, None) {
