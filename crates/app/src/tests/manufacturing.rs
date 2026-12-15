@@ -946,6 +946,54 @@ fn a_fabrication_save_finished_after_new_project_does_not_open_manufacturing() {
     assert_eq!(h.state().fabrication_exports.latest(&h.state().session), None);
 }
 
+/// Start a save before switching to another tool or workspace.
+pub(crate) fn pending_canvas_export() -> Harness<'static, PcbApp> {
+    let mut h = super::board_tracks::routable();
+    queue_canvas_export(&mut h);
+    h
+}
+
+/// Give a configured canvas fixture a closed outline and start its real fabrication save.
+pub(crate) fn queue_canvas_export(h: &mut Harness<'_, PcbApp>) {
+    let outline = super::board_tracks::layer_named(h, "Board Outline");
+    let revision = h.state().session.revision();
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({"layer":outline,"closed":true,"expected_revision":revision,"points":[
+            p(-40_000_000,-30_000_000),p(40_000_000,-30_000_000),p(40_000_000,30_000_000),p(-40_000_000,30_000_000)
+        ]}),
+    );
+    h.run();
+    click_tab(h, "Manufacture");
+    click_ribbon(h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(h, "Generate ZIP");
+    assert!(h.state().fabrication_exports.captured.is_some(), "{:?}", h.state().message);
+}
+
+/// Deliver the save while a canvas gesture still owns focus.
+pub(crate) fn finish_canvas_export(h: &mut Harness<'_, PcbApp>, dir: &std::path::Path) {
+    let path = dir.join("canvas.zip");
+    std::fs::write(&path, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+    let view = h.state().views.active.id();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().views.active.id(), view);
+    assert!(h.state().fabrication_exports.auto_open_pending());
+}
+
+/// Review consumes the request once; returning focus to the editor must stick.
+pub(crate) fn assert_canvas_review(h: &mut Harness<'_, PcbApp>, editor: ViewId) {
+    h.run_steps(3);
+    let view = h.state().views.active.id();
+    assert_ne!(view, editor);
+    assert_eq!(wait_for_pane(h, view, |state| state["reading"] == false)["package"]["filename"], "canvas.zip");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, editor);
+    h.run();
+    assert_eq!(h.state().views.active.id(), editor);
+}
+
 /// Complete a real archive while Preferences owns focus and leave the modal open.
 fn save_during_preferences(h: &mut Harness<'_, PcbApp>, path: &std::path::Path) {
     let board = h.state().views.active.id();

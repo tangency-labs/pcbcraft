@@ -193,6 +193,8 @@ impl PcbApp {
         let choosing_file = false;
         let blocked = self.home
             || self.views.has_pending_input()
+            || self.message.as_deref().is_some_and(|message| self.views.active.board.dimension.offered(message))
+            || self.has_library_gesture()
             || self.files.busy()
             || choosing_file
             || self.theme_import.busy()

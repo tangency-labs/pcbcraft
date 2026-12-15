@@ -130,6 +130,35 @@ fn edge_picks_are_ranked_from_the_pointer_and_add_edge_dimensions() {
     assert_eq!(kinds(&mut h), ["point_edge", "point_edge"]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_the_dimension_reference_offer() {
+    for action in ["accept", "escape", "supersede"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = manufacturing::pending_canvas_export();
+        let board = h.state().views.active.id();
+        click_tab(&mut h, "Layout");
+        click_ribbon(&mut h, "Add a dimension between two features", "Place", "Dimension");
+        click_ribbon(&mut h, "Add dimensions as driving", "Place", "Driving");
+        let fps = footprints(&h);
+        let edge = pad_edge(&mut h, &fps[0]);
+        let second = pads(&h)[1];
+        pick(&mut h, edge);
+        manufacturing::finish_canvas_export(&mut h, dir.path());
+        pick(&mut h, second);
+        h.run_steps(3);
+        assert_eq!(h.state().views.active.id(), board);
+        assert!(h.query_by_label("Add as reference").is_some());
+        match action {
+            "accept" => click(&mut h, "Add as reference"),
+            "escape" => h.key_press(Key::Escape),
+            _ => h.state_mut().message = Some("Unrelated message".into()),
+        }
+        manufacturing::assert_canvas_review(&mut h, board);
+        assert_eq!(kinds(&mut h).len(), usize::from(action == "accept"));
+    }
+}
+
 /// A live edit between the two picks moves the first pick's part: the axis follows where the
 /// first feature is now, not where it was picked.
 #[test]

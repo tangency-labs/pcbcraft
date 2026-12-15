@@ -1284,7 +1284,9 @@ impl EditorView {
     pub(super) fn has_pending_input(&self) -> bool {
         use crate::schematic_canvas::Tool;
         let board = &self.board;
-        board.editing_footprint()
+        board.draft.is_some()
+            || board.reference_drag.is_some()
+            || board.movement.has_pending_edit()
             || board.placement.is_some()
             || board.clipboard.active()
             || board.drawing.source().is_some()

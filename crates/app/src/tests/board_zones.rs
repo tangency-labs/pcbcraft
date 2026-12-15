@@ -730,6 +730,30 @@ fn board_group_move_survives_view_overlay_toggles() {
     assert_ne!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "the move still places");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_group_pickup_but_not_a_hidden_cancelled_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = two_zones();
+    manufacturing::queue_canvas_export(&mut h);
+    h.state_mut().select_all_board();
+    h.run();
+    let start = at(&h, -5_080_000, -5_080_000);
+    h.hover_at(start);
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.has_pending_edit());
+    manufacturing::finish_canvas_export(&mut h, dir.path());
+    let board = h.state().views.active.id();
+    h.state_mut().apply_workspace(board, Workspace::Schematic, pcbcraft_chrome::workspace::Placement::Here);
+    let schematic = h.state().views.active.id();
+    assert_ne!(board, schematic);
+    let movement = &h.state().views.view(board).unwrap().board.movement;
+    assert!(movement.active() && !movement.has_pending_edit());
+    manufacturing::assert_canvas_review(&mut h, schematic);
+}
+
 /// Cancellation and authority changes discard the whole pickup; a fresh M at the same revision
 /// captures its new pointer anchor rather than reusing the cancelled gesture's cached origin.
 #[test]
