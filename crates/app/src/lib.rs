@@ -3318,6 +3318,15 @@ impl PcbApp {
             if !board_clipboard::busy(&self.views.active.board) && self.keymap.consume(ctx, keymap::EDIT_SELECT_ALL) {
                 self.select_all_board();
             }
+            // A pair route in progress has first access to its keys, before a shortcut saved for
+            // one of them could replace the tool and drop the route.
+            if self.views.active.board.tracks.pair.routing() && !self.views.active.board.tracks.tool {
+                let tracks = &mut self.views.active.board.tracks;
+                tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
+                tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
+                tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
+                tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
+            }
             if self.keymap.consume(ctx, keymap::BOARD_ROUTE_GROUP) {
                 self.start_route_group();
             }
@@ -3354,7 +3363,9 @@ impl PcbApp {
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
-            } else if self.views.active.board.tracks.pair.tool || self.views.active.board.tracks.bundle.tool {
+            } else if (self.views.active.board.tracks.pair.tool && !self.views.active.board.tracks.pair.routing())
+                || self.views.active.board.tracks.bundle.tool
+            {
                 // Both finish with Enter or End, as KiCad's pair router does, and V places a via pair.
                 let group = self.views.active.board.tracks.bundle.tool;
                 if self.keymap.consume(ctx, keymap::BOARD_ROUTE_OFFSET) {
