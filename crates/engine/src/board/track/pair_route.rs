@@ -753,14 +753,19 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 Ok(obstacle((view, &query, &outline), rules, (section.layer, member.membership, width_nm as f64 / 2.), points)?.is_none())
             };
             let fan_in = match section.from_via {
-                Some(via) => {
-                    fan_for(&via_key(via), (via_pairs[via].centers[member_index], None), coupled[0], geometry::direction(coupled[0], coupled[1]), clear)?
-                }
+                Some(via) => fan_for(
+                    &via_key(via),
+                    (via_pairs[via].centers[member_index], None),
+                    coupled[0],
+                    geometry::direction(coupled[0], coupled[1]),
+                    clear,
+                )?,
                 None => {
                     let onward = geometry::direction(coupled[0], coupled[1]);
                     let converge = params["start_converge"].as_str();
                     // Asked to converge next to the pair, the track skips the step just past the pad.
-                    let escape = (converge != Some("pair")).then(|| way_out(member.lands[0].as_ref(), (member.start.0, reaches[0][member_index]), coupled[0], onward, half_width_nm));
+                    let escape = (converge != Some("pair"))
+                        .then(|| way_out(member.lands[0].as_ref(), (member.start.0, reaches[0][member_index]), coupled[0], onward, half_width_nm));
                     match escape.flatten() {
                         Some(points) => points,
                         None => fan_for(&format!("start_{}", member.role), (member.start.0, converge), coupled[0], onward, clear)?,
@@ -782,7 +787,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 (None, Some((at, _))) => {
                     let onward = geometry::direction(coupled[tail], coupled[tail - 1]);
                     let converge = params["end_converge"].as_str();
-                    let escape = (converge != Some("pair")).then(|| way_out(member.lands[1].as_ref(), (*at, reaches[1][member_index]), coupled[tail], onward, half_width_nm));
+                    let escape = (converge != Some("pair"))
+                        .then(|| way_out(member.lands[1].as_ref(), (*at, reaches[1][member_index]), coupled[tail], onward, half_width_nm));
                     let mut out = match escape.flatten() {
                         Some(points) => points,
                         None => fan_for(&format!("end_{}", member.role), (*at, converge), coupled[tail], onward, clear)?,
