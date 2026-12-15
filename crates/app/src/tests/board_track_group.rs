@@ -250,8 +250,8 @@ fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
     assert!(h.state().views.active.board.tracks.end_pads().is_none());
     click_board(&mut h, wrong);
     // The two pads now lie on a diagonal; the route leaves square to it.
-    previewed(&mut h, p(6_000_000, -2_000_000));
-    click_board(&mut h, p(6_000_000, -2_000_000));
+    previewed(&mut h, p(4_000_000, -4_000_000));
+    click_board(&mut h, p(4_000_000, -4_000_000));
     settled(&mut h);
     assert_eq!(group(&h).progress(), (2, true), "{:?}", h.state().message);
     let ends = marked(&h);
