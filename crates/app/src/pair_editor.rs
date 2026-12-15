@@ -131,7 +131,9 @@ impl Edit {
     }
 }
 
-/// Include the full stable ID so distinct rows with equal display names remain addressable.
+/// A chooser or table row label, `<name> · <uuid>`. The full stable UUID keeps records with
+/// equal display names distinct, both on screen and as accessible names; the pair chooser and
+/// the Matching groups window share this format.
 pub(super) fn choice_label(name: &str, id: Uuid) -> String {
     format!("{name} · {id}")
 }
