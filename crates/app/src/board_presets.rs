@@ -387,6 +387,11 @@ impl PcbApp {
             pair.edited[index] |= response.changed();
             if response.lost_focus() {
                 pair.editing[index] = false;
+                // A field's earlier error is stale once the field is left again; other notices stay.
+                let owned = format!("{title}: ");
+                if self.message.as_deref().is_some_and(|message| message.starts_with(&owned)) {
+                    self.message = None;
+                }
                 // Leaving a field as it was keeps following the pair's rules, also when the display
                 // unit changed while it had focus.
                 if !pair.edited[index] || pair.text[index] == units::edit_label(pair.size(size), unit) {
