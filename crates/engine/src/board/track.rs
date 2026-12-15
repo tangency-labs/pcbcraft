@@ -97,7 +97,9 @@ pub mod meander;
 mod tune;
 pub use tune::TUNE_TRACK_LENGTH;
 mod pair_route;
-pub use pair_route::{BoardPair, PairRole, ROUTE_PAIR, pair_for_membership};
+pub use pair_route::{BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, pair_for_membership};
+pub mod bundle_route;
+pub use bundle_route::ROUTE_BUNDLE;
 pub mod replacements;
 pub(in crate::board) use profile_connectivity::profile_pad_connections;
 /// A directly dragged segment retains its source UUID, layer and width.
