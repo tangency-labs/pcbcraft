@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     ADD_DRAWING, ADD_TRACKS, CHECK_DESIGN, EXPORT_FABRICATION, INITIALIZE_BOARD_SETUP,
     board::{drc, setup::LayerPurpose},
-    persistence::{CURRENT_BOARD_FORMAT, decode_documents, encode_documents},
+    persistence::{CURRENT_BOARD_FORMAT, CURVED_DRAWING_BOARD_FORMAT, decode_documents, encode_documents},
 };
 
 /// Create a configured 2-layer board session ready for outline drawing, DRC and Gerber export.
@@ -472,7 +472,7 @@ fn fillet_single_corner_preview_commit_persistence_and_undo() {
     // Native persistence uses the existing outline-arc board format lazily (no new format bump).
     let after_bytes = encode_documents(s.snapshot().unwrap()).unwrap();
     let board_json: Value = serde_json::from_slice(&after_bytes[&crate::persistence::test_board_path(&after_bytes)]).unwrap();
-    assert_eq!(board_json["format"], "pcbcraft-board/76");
+    assert_eq!(board_json["format"], CURVED_DRAWING_BOARD_FORMAT);
     assert_eq!(encode_documents(decode_documents(&after_bytes).unwrap()).unwrap(), after_bytes);
 
     // Single undo step restores exact original board (including reverting board format).
