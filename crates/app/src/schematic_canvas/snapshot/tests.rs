@@ -91,6 +91,7 @@ fn a_picture_paints_what_the_editor_paints() {
             "Schematic canvas",
             None,
             &crate::keymap::Keymap::default(),
+            None,
         );
     }));
 
