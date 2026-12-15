@@ -906,9 +906,17 @@ pub(super) fn interact(
         };
         let at = grid_from(pointer, camera, rect, draft.start.midpoint(), !ui.input(|input| input.modifiers.ctrl));
         let style = state.pair.style(state.corners);
+        // A via pair on the join's stub sits at the stub's end, as a click there adds nothing; the
+        // centerline keeps to the limit that clicks keep to.
+        let (points, steps) = if on_stub(&draft.points, at) { (draft.points.clone(), draft.steps.clone()) } else { draft.course_to(at, style, true) };
+        if points.len() > MAX_CENTERLINE_POINTS + 1 {
+            out.error =
+                Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
+            return out;
+        }
         state.preparation.cancel();
         if let Some(draft) = &mut state.pair.draft {
-            (draft.points, draft.steps) = draft.course_to(at, style, true);
+            (draft.points, draft.steps) = (points, steps);
             match draft.switch_layer(next) {
                 Ok(()) => out.switch_layer = Some(draft.current_layer().to_owned()),
                 Err(error) => out.error = Some(error),
@@ -979,6 +987,13 @@ pub(super) fn interact(
                 params(draft, &Target::Free(at), (style, state.pair.converge), (state.pair.width_nm, state.pair.gap_nm), view.target.board, true);
             if let Some(reason) = state.preparation.refusal().filter(|_| request.is_some() && request == state.pair.requested) {
                 out.error = Some(reason.to_owned());
+                return out;
+            }
+            // A convergence chosen with `/` fixes the join only once its own dry run has passed, so
+            // a refusal still arriving can switch it back.
+            let unchecked = request.is_none() || request != state.pair.requested || !state.preparation.ready();
+            if !on_start && draft.points.len() == 1 && state.pair.converge.is_some() && unchecked {
+                out.error = Some("Wait for the preview of the chosen convergence, then click.".into());
                 return out;
             }
             if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
