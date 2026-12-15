@@ -149,7 +149,8 @@ Each refusal names the limit or object and leaves the board, revision and histor
   route would join the bump there and bypass part of the meander, so the length would not
   grow as planned. The refusal names the pad or via;
 - a bump would touch a track the segment already joins away from that joint, such as a spur
-  leaving the segment's end that a bump crosses farther along. The contact would add a
+  or arc leaving the segment's end that a bump crosses farther along; an arc's contacts are
+  measured on the arc. The contact would add a
   second route between the two junctions. A contact within one track width of the joint is
   the same junction and is allowed. The refusal names the track;
 - a bump would leave the board or come within the edge clearance of the board outline. This
