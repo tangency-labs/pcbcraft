@@ -18,8 +18,10 @@ use uuid::Uuid;
 /// When the copper of the layer is not completely known: pours that are missing, stale or failed, a
 /// teardrop on the layer, or geometry that cannot be derived.
 pub(super) fn layer_copper(view: BoardView<'_>, layer: Uuid, purpose: &str) -> Result<Vec<Regions>, String> {
-    // A teardrop is copper of its track's layer.
-    let on_layer = |id: Uuid| view.tracks().iter().find(|track| track.id == id).is_none_or(|track| track.layer == layer);
+    // A teardrop is copper of its track's layer. Tracks are kept sorted by ID; a missing track
+    // counts as on the layer, so it is refused.
+    let tracks = view.tracks();
+    let on_layer = |id: Uuid| tracks.binary_search_by_key(&id, |track| track.id).map_or(true, |index| tracks[index].layer == layer);
     if view.teardrops().iter().any(|teardrop| on_layer(teardrop.track)) {
         view.require_no_teardrops()?;
     }
