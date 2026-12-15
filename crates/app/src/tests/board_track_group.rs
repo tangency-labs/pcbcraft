@@ -227,7 +227,9 @@ fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
     assert_eq!(group(&h).off_route(), None, "it can still be picked");
     assert!(h.state().views.active.board.tracks.end_pads().is_none());
 
-    click_board(&mut h, p(3_000_000, 0));
+    // Straight on along the pads would squeeze the tracks together, so the route leaves upwards.
+    previewed(&mut h, p(0, -2_540_000));
+    click_board(&mut h, p(0, -2_540_000));
     settled(&mut h);
     assert_eq!(group(&h).progress(), (2, true), "{:?}", h.state().message);
     assert_eq!(marked(&h), [(right.clone(), "1".to_owned()), (right, "2".to_owned())]);
