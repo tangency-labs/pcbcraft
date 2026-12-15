@@ -8,9 +8,11 @@ use egui::{CursorIcon, Rect, Response, Sense, Ui, Vec2};
 use solidcraft_theme::Tokens;
 
 pub use solidcraft_ui_kit::{
-    BackingTooltipExt, Button, Column, ContentWidth, TableRow, Text, button, chord_label, chord_label_for_platform, scope, search_field,
-    shortcut_binding, shortcut_binding_width, table_custom, text,
+    BackingTooltipExt, Button, Column, ContentWidth, TableRow, Text, button, scope, search_field, shortcut_binding, shortcut_binding_width,
+    table_custom, text,
 };
+
+pub use crate::{chord_label, chord_label_for_platform};
 
 /// A 22-point icon glyph inside `rect` that brightens on hover or focus without painting a hover
 /// background, matching SolidCraft's shortcut-table row actions (`+`, Remove, Reset).
