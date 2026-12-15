@@ -476,10 +476,8 @@ fn validate_rationalised_voltages(rows: Vec<RationalisedVoltageRow>) -> Result<V
         }
     }
 
-    let mut earth_with_ln: Vec<(&IndexedRow<RationalisedVoltageRow>, u32, u32)> = indexed
-        .iter()
-        .filter_map(|item| Some((item, item.row.nominal_line_to_neutral_v?, item.row.rationalised_line_to_earth_v?)))
-        .collect();
+    let mut earth_with_ln: Vec<(&IndexedRow<RationalisedVoltageRow>, u32, u32)> =
+        indexed.iter().filter_map(|item| Some((item, item.row.nominal_line_to_neutral_v?, item.row.rationalised_line_to_earth_v?))).collect();
     earth_with_ln.sort_by_key(|(item, ln, _)| (item.row.system, *ln, item.row.nominal_rms_v, item.index));
     for pair in earth_with_ln.windows(2) {
         let ((prev, prev_ln, prev_earth), (curr, curr_ln, curr_earth)) = (pair[0], pair[1]);
