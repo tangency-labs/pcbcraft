@@ -11,7 +11,8 @@
 //! from the other member's pad resolves it. End pads are found the same way.
 //!
 //! **Where the pair joins.** The first click after the start pads fixes where the tracks start
-//! running together. Until then the pair starts at the pointer, and each track fans out from its
+//! running together, with one pitch of the pair that leads straight away from the pads, so the
+//! pair can turn right after it. Until then the pair starts at the pointer, and each track fans out from its
 //! pad to it; `/` switches whether the tracks turn towards each other next to the pads or next
 //! to the pair (the command's `start_converge`). Without a choice the command converges at the
 //! pads unless that comes too close to other copper.
@@ -94,7 +95,8 @@ struct Draft {
     changes: Vec<(usize, String)>,
     pair: BoardPair,
     start: Ends,
-    /// The midpoint of the start pads, then where the pair joins and the fixed centerline vertices.
+    /// The midpoint of the start pads, then where the pair joins, the end of the coupled stub that
+    /// leaves the join (see [`join_stub`]) and the fixed centerline vertices.
     points: Vec<Point>,
     /// The larger class clearance of the two start pads, for the clearance halo.
     clearance_nm: i64,
@@ -106,10 +108,15 @@ impl Draft {
         self.changes.last().map_or(self.layer.as_str(), |(_, layer)| layer.as_str())
     }
 
-    /// Remove the last fixed vertex and any via pair on it. Returns whether a via pair was
-    /// removed, so the view can return to the layer before it.
+    /// Remove the last fixed vertex and any via pair on it; removing the stub's end removes the
+    /// join with it. Returns whether a via pair was removed, so the view can return to the layer
+    /// before it.
     fn back_vertex(&mut self) -> bool {
         self.points.pop();
+        // The join goes with the coupled stub that leaves it.
+        if self.points.len() == 2 {
+            self.points.pop();
+        }
         let count = self.points.len();
         let before = self.changes.len();
         self.changes.retain(|(at, _)| *at < count);
@@ -955,16 +962,16 @@ pub(super) fn interact(
             let (diagonal_first, sizes) = (state.pair.diagonal_first, state.pair.sizes());
             if let Some(draft) = state.pair.draft.as_mut().filter(|_| !on_start) {
                 // The first click fixes where the pair joins; later ones extend it from there.
+                // The join is fixed with one pitch of coupled run that leads away from the pads, so
+                // the pair can turn after it.
                 if draft.points.len() == 1 {
-                    if at != draft.start.midpoint() {
-                        draft.points.push(at);
-                    }
+                    draft.points.extend(join_stub(draft.start.midpoint(), at, sizes.0 + sizes.1).unwrap_or_default());
                 } else {
                     draft.points = extend(&draft.points, at, diagonal_first, sizes);
                 }
             }
             // A double-click right after the start or the join, with nothing to route yet, finishes nothing.
-            if response.double_clicked() && state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 2) {
+            if response.double_clicked() && state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 3) {
                 match commit(state, view.target.board, None) {
                     Ok(command) => out.command = Some(command),
                     Err(error) => out.error = Some(error),
