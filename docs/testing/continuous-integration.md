@@ -1,8 +1,9 @@
 # Continuous integration
 
 PRs use staged validation so development pushes do not repeat the complete suite.
-Drafts skip CI jobs. Ready code PRs run repository checks, formatting and a quick
-native workspace compile. Adding `approved-for-ci` enables the `linux-tests` job
+Drafts skip CI jobs. Ready code PRs run repository checks, formatting and Clippy
+across all native workspace targets, including test code. The quick job treats
+warnings as errors without running the tests. Adding `approved-for-ci` enables the `linux-tests` job
 with Clippy and tests for the affected packages and their dependents. The
 aggregate `checks` result reports whether the selected stage passed.
 
@@ -12,7 +13,7 @@ aggregate `checks` result reports whether the selected stage passed.
 | --- | --- |
 | Draft PR | No CI jobs |
 | Documentation-only PR | Markdown, schemas and Python/Node repository checks |
-| Code PR without `approved-for-ci` | Repository checks, formatting and quick native compile |
+| Code PR without `approved-for-ci` | Repository checks, formatting and workspace Clippy with `--all-targets` |
 | Code PR with `approved-for-ci` | Repository checks, formatting, affected-package Clippy and unit/integration tests, plus command-contract comparison |
 | PR changing Cargo manifests, Cargo.lock or deny.toml | Dependency license/source/ban checks in addition to its selected stage |
 | Main code push, merge group or manual CI run | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
