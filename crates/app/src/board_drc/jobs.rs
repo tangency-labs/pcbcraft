@@ -101,6 +101,30 @@ impl Work for pcbcraft_engine::board::reference_check::Job {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Work for pcbcraft_engine::board::model_states::Job {
+    type Output = pcbcraft_engine::board::model_states::Report;
+    type Source = CheckSource;
+
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// The engine reads and checks one model per step.
+    fn step(&mut self, _budget: usize) -> bool {
+        self.step()
+    }
+    /// No output is produced by a canceled capture.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_report())
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+}
+
 impl Work for CheckJob {
     type Output = Report;
     type Source = CheckSource;
