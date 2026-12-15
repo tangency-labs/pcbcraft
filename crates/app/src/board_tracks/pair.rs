@@ -975,7 +975,8 @@ pub(super) fn interact(
             let style = state.pair.style(state.corners);
             // A point the latest dry run refused for this same request is not fixed: the route keeps
             // its accepted vertices and the status bar keeps the reason.
-            let request = params(draft, &Target::Free(at), (style, state.pair.converge), view.target.board, true);
+            let request =
+                params(draft, &Target::Free(at), (style, state.pair.converge), (state.pair.width_nm, state.pair.gap_nm), view.target.board, true);
             if let Some(reason) = state.preparation.refusal().filter(|_| request.is_some() && request == state.pair.requested) {
                 out.error = Some(reason.to_owned());
                 return out;
@@ -986,7 +987,7 @@ pub(super) fn interact(
                 // the pair can turn after it. A click back on that stub adds nothing.
                 let (points, steps) = if draft.points.len() == 1 {
                     let mut points = draft.points.clone();
-                    points.extend(join_stub(draft.start.midpoint(), at, style.sizes.0 + style.sizes.1).unwrap_or_default());
+                    points.extend(join_stub(draft.start.midpoint(), at, style.sizes.pitch_nm).unwrap_or_default());
                     (points, draft.steps.clone())
                 } else if on_stub(&draft.points, at) {
                     (draft.points.clone(), draft.steps.clone())
