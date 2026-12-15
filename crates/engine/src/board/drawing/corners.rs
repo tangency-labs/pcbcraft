@@ -159,7 +159,7 @@ fn classify_corner(points: &[Point], arc_edges: &BTreeSet<usize>, index: usize) 
 /// corners at those vertices.
 pub fn eligible_corners(drawing: &Drawing) -> Vec<usize> {
     let min_points = if drawing.arcs.is_empty() { 3 } else { 2 };
-    if !drawing.closed || drawing.text.is_some() || drawing.points.len() < min_points {
+    if !drawing.closed || drawing.is_anchored() || drawing.points.len() < min_points {
         return Vec::new();
     }
     let arc_edges: BTreeSet<usize> = drawing.arcs.iter().map(|arc| arc.edge).collect();
@@ -222,8 +222,9 @@ fn offset_along_edge_f64(from: Point, toward: Point, distance_nm: f64) -> Option
     bounded_point(nx, ny)
 }
 
-/// Move an integer `size_nm` from `from` toward `toward`.
-fn offset_along_edge(from: Point, toward: Point, size_nm: i64) -> Option<Point> {
+/// Move an integer `size_nm` from `from` toward `toward`. Axis-aligned edges stay exact in integer
+/// nanometres; diagonal edges round to the nearest nanometre within coordinate bounds.
+pub(super) fn offset_along_edge(from: Point, toward: Point, size_nm: i64) -> Option<Point> {
     if size_nm <= 0 {
         return None;
     }
@@ -242,7 +243,7 @@ fn offset_along_edge(from: Point, toward: Point, size_nm: i64) -> Option<Point> 
 }
 
 /// Convert closed engine points to geometry substrate points for straight-only contour validation.
-fn to_outline_path(points: &[Point]) -> OutlinePath {
+pub(super) fn to_outline_path(points: &[Point]) -> OutlinePath {
     OutlinePath { points: points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect(), closed: true }
 }
 
@@ -263,7 +264,7 @@ fn between(BoardPoint(a): BoardPoint, BoardPoint(b): BoardPoint, BoardPoint(p): 
 }
 
 /// Whether two closed segments touch or cross.
-fn segments_intersect(a: BoardPoint, b: BoardPoint, c: BoardPoint, d: BoardPoint) -> bool {
+pub(super) fn segments_intersect(a: BoardPoint, b: BoardPoint, c: BoardPoint, d: BoardPoint) -> bool {
     if (0..2).any(|i| a.0[i].min(b.0[i]) > c.0[i].max(d.0[i]) || c.0[i].min(d.0[i]) > a.0[i].max(b.0[i])) {
         return false;
     }
@@ -278,6 +279,11 @@ fn segments_intersect(a: BoardPoint, b: BoardPoint, c: BoardPoint, d: BoardPoint
 /// Iterate all directed edges of closed contour `points`, including the closing edge.
 fn contour_edges(points: &[BoardPoint]) -> impl Iterator<Item = (BoardPoint, BoardPoint)> + '_ {
     points.iter().copied().zip(points.iter().copied().cycle().skip(1))
+}
+
+/// Whether any edge of closed contour `a` touches or crosses any edge of closed contour `b`.
+pub(super) fn contours_intersect(a: &[BoardPoint], b: &[BoardPoint]) -> bool {
+    contour_edges(a).any(|(a0, a1)| contour_edges(b).any(|(b0, b1)| segments_intersect(a0, a1, b0, b1)))
 }
 
 /// One straight edge of the original contour, for telling old contacts from new ones.
@@ -477,7 +483,7 @@ fn boundary_edge_makes_new_contact(edge: &NewBoundaryEdge, old: &[OldEdge], othe
 
 /// Half-open horizontal ray parity test for strict interior containment of `p` in simple closed
 /// contour `points` (matches `pcbcraft_geometry::substrate`'s nesting classification).
-fn point_in_polygon(points: &[BoardPoint], p: BoardPoint) -> bool {
+pub(super) fn point_in_polygon(points: &[BoardPoint], p: BoardPoint) -> bool {
     contour_edges(points).fold(false, |inside, (a, b)| {
         let (ay, by, py) = (a.0[1], b.0[1], p.0[1]);
         inside ^ ((ay > py) != (by > py) && ((turn(a, b, p) > 0) == (by > ay)))
@@ -540,7 +546,7 @@ fn validate_profile(profile: &[Drawing]) -> Result<(), String> {
 
 /// Resolve and validate the complete board profile (authored outline drawings + footprint-owned
 /// cutouts and segments), mirroring [`BoardView::profile_drawings`].
-fn resolve_candidate_profile(view: BoardView<'_>, authored: &[Drawing], owned: &[Drawing]) -> Result<(), String> {
+pub(super) fn resolve_candidate_profile(view: BoardView<'_>, authored: &[Drawing], owned: &[Drawing]) -> Result<(), String> {
     let mut profile = authored.to_vec();
     view.resolve_profile(&mut profile, owned)?;
     validate_profile(&profile)
@@ -610,9 +616,19 @@ struct OtherContour {
     arcs: Vec<DrawingArc>,
 }
 
-/// The other outline drawings around an edited contour: the valid closed contours used for
-/// nesting checks, and the raw edges of every drawing used for contact checks.
-struct OtherOutlines {
+/// The straight-only other outline drawings around an edited contour (used by dimension edits).
+pub(super) struct OtherOutlines {
+    /// Valid closed contours: closed authored drawings, footprint-owned cutouts, and closed loops
+    /// formed by open outline segments (authored or footprint-owned).
+    pub(super) contours: Vec<Vec<BoardPoint>>,
+    /// Raw edges of every other outline drawing, including drawings that do not form a valid
+    /// contour (self-crossing, incomplete open chains), so new boundary can never touch or cross them.
+    pub(super) edges: Vec<(BoardPoint, BoardPoint)>,
+}
+
+/// The other outline drawings around an edited contour, keeping circular-arc edges for exact
+/// corner contact and nesting checks.
+struct CornerOtherOutlines {
     /// Valid closed contours: closed authored drawings, footprint-owned cutouts, and closed loops
     /// formed by open outline segments (authored or footprint-owned).
     contours: Vec<OtherContour>,
@@ -622,16 +638,33 @@ struct OtherOutlines {
     edges: Vec<ContourEdge>,
 }
 
-/// Collect the outline drawings on outline layers other than `edited_index`, plus
+/// Collect the straight-only outline drawings on outline layers other than `edited_index`, plus
 /// footprint-owned outline paths.
-fn collect_other_outlines(items: &[Drawing], edited_index: usize, outline_layers: &BTreeSet<Uuid>, owned: &[Drawing]) -> OtherOutlines {
+pub(super) fn collect_other_outlines(items: &[Drawing], edited_index: usize, outline_layers: &BTreeSet<Uuid>, owned: &[Drawing]) -> OtherOutlines {
+    let board = |point: Point| BoardPoint([point.x_nm, point.y_nm]);
+    let collected = collect_corner_other_outlines(items, edited_index, outline_layers, owned);
+    let contours = collected.contours.into_iter().map(|contour| contour.points.into_iter().map(board).collect()).collect();
+    let edges = collected
+        .edges
+        .into_iter()
+        .map(|edge| match edge {
+            ContourEdge::Line(a, b) => (board(a), board(b)),
+            ContourEdge::Arc(arc) => (board(arc.start), board(arc.end)),
+        })
+        .collect();
+    OtherOutlines { contours, edges }
+}
+
+/// Collect the outline drawings (including circular-arc edges) on outline layers other than
+/// `edited_index`, plus footprint-owned outline paths.
+fn collect_corner_other_outlines(items: &[Drawing], edited_index: usize, outline_layers: &BTreeSet<Uuid>, owned: &[Drawing]) -> CornerOtherOutlines {
     let mut contours = Vec::new();
     let mut edges = Vec::new();
     let mut open_paths = Vec::new();
     let others = items
         .iter()
         .enumerate()
-        .filter(|(index, item)| *index != edited_index && item.text.is_none() && outline_layers.contains(&item.layer))
+        .filter(|(index, item)| *index != edited_index && !item.is_anchored() && outline_layers.contains(&item.layer))
         .map(|(_, item)| item)
         .chain(owned);
     for item in others {
@@ -650,7 +683,7 @@ fn collect_other_outlines(items: &[Drawing], edited_index: usize, outline_layers
             arcs: Vec::new(),
         }),
     );
-    OtherOutlines { contours, edges }
+    CornerOtherOutlines { contours, edges }
 }
 
 /// Whether any edge of `a` touches or crosses any edge of `b`.
@@ -665,7 +698,7 @@ fn validate_edited_contour_against_others(
     style: CornerStyle,
     (before, before_arcs): (&[Point], &[DrawingArc]),
     (after, after_arcs): (&[Point], &[DrawingArc]),
-    others: &OtherOutlines,
+    others: &CornerOtherOutlines,
     selected: &[usize],
 ) -> Result<(), CommandError> {
     let noun = style.title_noun();
@@ -1224,7 +1257,7 @@ pub(crate) fn plan_outline_corners(
         .position(|item| item.id == drawing_id)
         .ok_or_else(|| CommandError::NotFound(format!("Unknown board drawing {drawing_id}.")))?;
     let drawing = &data.items[item_index];
-    if drawing.text.is_some() {
+    if drawing.is_anchored() {
         return Err(CommandError::InvalidParams(format!("Text drawing {drawing_id} is not a closed outline chain.")));
     }
     let min_points = if drawing.arcs.is_empty() { 3 } else { 2 };
@@ -1274,14 +1307,14 @@ pub(crate) fn plan_outline_corners(
     let is_outline_layer = outline_layers.contains(&drawing.layer);
     if is_outline_layer {
         let before_authored: Vec<Drawing> =
-            data.items.iter().filter(|item| item.text.is_none() && outline_layers.contains(&item.layer)).cloned().collect();
+            data.items.iter().filter(|item| !item.is_anchored() && outline_layers.contains(&item.layer)).cloned().collect();
         let owned: Vec<Drawing> = view.footprint_outline().collect();
         let before_profile_valid = resolve_candidate_profile(view, &before_authored, &owned).is_ok();
 
         data.items[item_index].points = after.clone();
         data.items[item_index].arcs = after_arcs.clone();
         let after_authored: Vec<Drawing> =
-            data.items.iter().filter(|item| item.text.is_none() && outline_layers.contains(&item.layer)).cloned().collect();
+            data.items.iter().filter(|item| !item.is_anchored() && outline_layers.contains(&item.layer)).cloned().collect();
 
         match resolve_candidate_profile(view, &after_authored, &owned) {
             // The substrate counted the resolved profile against its vertex limit.
@@ -1307,7 +1340,7 @@ pub(crate) fn plan_outline_corners(
             }
         }
 
-        let others = collect_other_outlines(&data.items, item_index, &outline_layers, &owned);
+        let others = collect_corner_other_outlines(&data.items, item_index, &outline_layers, &owned);
         validate_edited_contour_against_others(style, (&before, &before_arcs), (&after, &after_arcs), &others, &selected)?;
     } else {
         data.items[item_index].points = after.clone();

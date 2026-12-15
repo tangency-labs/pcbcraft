@@ -25,6 +25,16 @@ fn unite_parts(parts: &mut [(bounds::Bounds, &Region2)]) -> Result<Regions> {
 
 /// Carry distant regions through and send declined analytic operations to SolidCore.
 pub(super) fn boolean(a: &Regions, b: &Regions, op: Operation) -> Result<Regions> {
+    with_fallback(a, b, op, kernel::boolean)
+}
+
+/// Use the same analytic fast path but never copy a retained native-only B-rep.
+pub(super) fn profile_boolean(a: &Regions, b: &Regions, op: Operation) -> Result<Regions> {
+    with_fallback(a, b, op, kernel::profile_boolean)
+}
+
+/// Share locality filtering and the exact fast path across both operand bases.
+fn with_fallback(a: &Regions, b: &Regions, op: Operation, fallback: fn(&Regions, &Regions, Operation) -> Result<Regions>) -> Result<Regions> {
     if a.is_empty() || b.is_empty() {
         return Ok(match op {
             Operation::Union if a.is_empty() => b.clone(),
@@ -77,7 +87,7 @@ pub(super) fn boolean(a: &Regions, b: &Regions, op: Operation) -> Result<Regions
     };
     let result = match super::arrangement::boolean(a, b, op) {
         Some(result) => assembled(result)?,
-        None => kernel::boolean(a, b, op)?,
+        None => fallback(a, b, op)?,
     };
     if carry.is_empty() {
         return Ok(result);

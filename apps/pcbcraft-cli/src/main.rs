@@ -1,32 +1,63 @@
-//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout.
+//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout (including
+//! headless 3D board snapshots via `pcb.render_snapshot`); `pcbcraft-cli snapshot` writes a PNG
+//! of a named 3D view; `pcbcraft-cli check` and `export` run the checks and a saved output recipe.
 
 use std::{
     ffi::{OsStr, OsString},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
 };
 
+use pcbcraft_app::board_snapshot::{
+    self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, Pours, StandardView, Thickness, check_size, parse_view, render_board, view_name,
+};
+use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_layout};
+use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, render_sheet};
 use pcbcraft_engine::{
     Project, SessionScope,
+    board::view::BoardTarget,
+    command_api::{self, COMMAND_API_VERSION},
     error_codes::ErrorCode,
     persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, prepare_opened},
+    schematic::Point,
 };
 use pcbcraft_mcp::{
-    Backend, Failure, Headless, Save, SaveAs, SavedProject, Server,
-    live::{Remote, TOKEN_ENV},
+    Backend, Failure, Headless, ReadCopy, Save, SaveAs, SavedProject, Server,
+    live::{Remote, TOKEN_ENV, check_reply_size},
+    timing::{TimingSink, format_summary, summarize_file},
 };
 use pcbcraft_storage::in_place::Baseline;
+use serde_json::{Value, json};
+
+const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
+const RENDER_SHEET_COMMAND: &str = "schematic.render_sheet";
+const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
+
+mod checks;
+mod new_output;
+mod recovery;
+
+use new_output::NewOutput;
 
 const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FOLDER]
+       pcbcraft-cli mcp --recovery
        pcbcraft-cli mcp --connect PORT [--token-file FILE] [--wait SECONDS]
        pcbcraft-cli mcp --connection-file FILE [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
                         An editable headless session can write a new project copy with file.save_as,
-                        and save back to its --project with file.save.
+                        save back to its --project with file.save, and compare its board with
+                        another saved copy of the project with file.compare_board.
+                        --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
                         --connection-file reads the port and credential from a desktop startup file.
+       pcbcraft-cli recovery list [PROJECT_UUID]
+       pcbcraft-cli recovery accept ENTRY_ID
+                        Open an unsaved recovery copy and serve MCP on stdin and stdout.
+       pcbcraft-cli recovery discard ENTRY_ID
+                        Permanently remove just the specified recovery entry.
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
@@ -35,6 +66,23 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
+       pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
+                        Write a PNG of the board in a named 3D view: top, bottom, front, back,
+                        left, right, iso or isometric. The project is read without a lock and never changed.
+                        Copper pours are filled as in the 3D view; removed pours stay removed.
+                        Use a new output path outside the input project folder, if any.
+                        The default size is 800x600.
+       pcbcraft-cli check PROJECT [--erc] [--drc] [--fail-on error|warning|none] [--json FILE]
+                        Run the electrical and design rules checks and print a summary. --erc or
+                        --drc runs only that check. --json writes the full reports to a new file,
+                        or to stdout for -. The project is read without a lock and never changed.
+                        Exits with 0 when nothing reaches --fail-on (default error), 3 when a
+                        finding does, 1 when the check could not run and 2 for a usage error.
+       pcbcraft-cli export PROJECT RECIPE OUTPUT.zip
+                        Write the files of a saved output recipe, named by its name or ID, to a new
+                        ZIP. Copper zones are poured in memory first. The project is never changed.
+       pcbcraft-cli timing-summary FILE
+                        Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli --help, -h
                         Print this usage information.
        pcbcraft-cli --version";
@@ -61,6 +109,29 @@ fn main() -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
+        [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
+            Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
+            None => Err(format!("unrecognized snapshot view or options\n{}", usage())),
+        },
+        [command, project, options @ ..] if command == "check" => {
+            let Some(options) = checks::Options::parse(options) else {
+                return usage_error();
+            };
+            match checks::check(Path::new(project), &options) {
+                Ok(checks::Verdict::Passed) => Ok(()),
+                Ok(checks::Verdict::Findings) => return ExitCode::from(checks::FINDINGS_EXIT),
+                Err(error) => Err(error),
+            }
+        }
+        [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
+        [command, file] if command == "timing-summary" => timing_summary(Path::new(file)),
+        [command, options @ ..] if command == "recovery" => {
+            let Some(action) = recovery_options(options) else {
+                return usage_error();
+            };
+            recovery_command(action)
+        }
+        [command, flag] if command == "mcp" && flag == "--recovery" => recovery::Workspace::new().and_then(|workspace| serve(Box::new(workspace))),
         [command, flag, target, options @ ..] if command == "mcp" && (flag == "--connect" || flag == "--connection-file") => {
             let explicit_port = flag == "--connect";
             match connect_options(options, explicit_port) {
@@ -73,11 +144,10 @@ fn main() -> ExitCode {
         }
         [command, options @ ..] if command == "mcp" => {
             let Some((scope, path)) = headless_options(options) else {
-                eprintln!("{}", usage());
-                return ExitCode::from(2);
+                return usage_error();
             };
             let project = path.map(|path| load_project(path, scope)).transpose();
-            project.and_then(|project| serve(Box::new(headless(scope, path, project))))
+            project.and_then(|project| serve(Box::new(CliHeadless::new(headless(scope, path, project)))))
         }
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{}", usage());
@@ -88,16 +158,376 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         _ => {
-            eprintln!("{}", usage());
-            return ExitCode::from(2);
+            return usage_error();
         }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("pcbcraft-cli: {error}");
+            // The error may be about stderr itself, so a failed write must not panic as `eprintln!` does.
+            let _ = writeln!(io::stderr(), "pcbcraft-cli: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Show the usage for arguments that were not understood and give exit status 2. A failed write
+/// doesn't panic: the status tells the caller all the same.
+fn usage_error() -> ExitCode {
+    let _ = writeln!(io::stderr(), "{}", usage());
+    ExitCode::from(2)
+}
+
+/// The `region` parameter, a sheet or board area by its `min` and `max` corners, if given.
+fn picture_region(params: &serde_json::Map<String, Value>) -> Result<Option<[Point; 2]>, Failure> {
+    let Some(value) = params.get("region").filter(|value| !value.is_null()) else { return Ok(None) };
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    if !value.as_object().is_some_and(|region| region.len() == 2) {
+        return Err(invalid("`region` must hold `min` and `max`".into()));
+    }
+    let corner = |key: &str| serde_json::from_value(value[key].clone()).map_err(|error| invalid(format!("`region.{key}`: {error}")));
+    Ok(Some([corner("min")?, corner("max")?]))
+}
+
+/// Whether the `theme` parameter asks for the dark theme; light when omitted.
+fn picture_dark(params: &serde_json::Map<String, Value>) -> Result<bool, Failure> {
+    match params.get("theme").filter(|value| !value.is_null()).map(Value::as_str) {
+        None | Some(Some("light")) => Ok(false),
+        Some(Some("dark")) => Ok(true),
+        Some(_) => Err(Failure::new(ErrorCode::InvalidParams, "`theme` must be light or dark")),
+    }
+}
+
+/// The board named by the `board` parameter, or the project's only board.
+fn picture_board(project: &Project, params: &serde_json::Map<String, Value>) -> Result<BoardTarget, Failure> {
+    let id = match params.get("board").filter(|value| !value.is_null()) {
+        None => None,
+        Some(value) => Some(value.as_str().ok_or_else(|| Failure::new(ErrorCode::InvalidParams, "`board` must be a board UUID string"))?),
+    };
+    project.resolve_board(id).map_err(Failure::from)
+}
+
+/// Schema of the `region`, `theme`, `width` and `height` parameters that the 2D picture commands
+/// share. `area` names what a region is cut from.
+fn picture_properties(area: &str, default: [u32; 2]) -> serde_json::Map<String, Value> {
+    let corner = |description: String| {
+        json!({
+            "type": "object", "additionalProperties": false, "required": ["x_nm", "y_nm"], "description": description,
+            "properties": {"x_nm": {"type": "integer"}, "y_nm": {"type": "integer"}}
+        })
+    };
+    let side = |axis: &str, default: u32| json!({"type": "integer", "minimum": 1, "maximum": MAX_SIDE, "default": default, "description": format!("Image {axis} in pixels")});
+    [
+        (
+            "region",
+            json!({
+                "type": "object", "additionalProperties": false, "required": ["min", "max"],
+                "description": format!("Area to fit into the image; defaults to the whole {area}. The image shows more on one axis when the proportions differ; the result's `region` is the area shown"),
+                "properties": {"min": corner(format!("Smallest x and y in {area} coordinates")), "max": corner("Largest x and y; y grows downward".into())}
+            }),
+        ),
+        ("theme", json!({"type": "string", "enum": ["light", "dark"], "default": "light", "description": "Editor theme to draw with"})),
+        ("width", side("width", default[0])),
+        ("height", side("height", default[1])),
+    ]
+    .into_iter()
+    .map(|(key, schema)| (key.to_owned(), schema))
+    .collect()
+}
+
+/// The parameter object of a picture command, after checking the request's API version and that
+/// every key is one of `known`. Omitted parameters are an empty object.
+fn picture_params(command: &str, request: &Value, known: &[&str]) -> Result<serde_json::Map<String, Value>, Failure> {
+    if let Some(version) = request.get("version").filter(|version| !version.is_null()) {
+        command_api::check_version(command, version, COMMAND_API_VERSION).map_err(Failure::from)?;
+    }
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    let params = match request.get("params") {
+        None | Some(Value::Null) => return Ok(serde_json::Map::new()),
+        Some(Value::Object(params)) => params,
+        Some(_) => return Err(invalid(format!("`{command}` requires a parameter object"))),
+    };
+    match params.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(invalid(format!("unknown parameter `{key}` for `{command}`"))),
+        None => Ok(params.clone()),
+    }
+}
+
+/// The `width` and `height` parameters within the accepted range, or `default` where omitted.
+fn picture_size(params: &serde_json::Map<String, Value>, default: [u32; 2]) -> Result<[u32; 2], Failure> {
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    let side = |key: &str, default: u32| match params.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .and_then(|side| u32::try_from(side).ok())
+            .ok_or_else(|| invalid(format!("`{key}` must be an integer between 1 and {MAX_SIDE}"))),
+    };
+    let size = [side("width", default[0])?, side("height", default[1])?];
+    check_size(size).map_err(invalid)?;
+    Ok(size)
+}
+
+/// Return the reply unless its image makes it larger than one MCP message may be.
+fn picture_reply(reply: Value, size: [u32; 2]) -> Result<Value, Failure> {
+    check_reply_size(&reply).map_err(|_| {
+        Failure::new(ErrorCode::CapExceeded, format!("The {}×{} snapshot exceeds the MCP reply limit; ask for a smaller size", size[0], size[1]))
+    })?;
+    Ok(reply)
+}
+
+/// Headless MCP backend that augments `Headless` with the read-only picture commands
+/// (`pcb.render_snapshot`, `pcb.render_layout` and `schematic.render_sheet`), keeping live
+/// `ui.screenshot` semantics untouched.
+struct CliHeadless {
+    inner: Headless,
+}
+
+impl CliHeadless {
+    fn new(inner: Headless) -> Self {
+        Self { inner }
+    }
+
+    fn render_snapshot_descriptor() -> Value {
+        json!({
+            "id": RENDER_SNAPSHOT_COMMAND,
+            "title": "Render 3D Board Snapshot",
+            "summary": "Render a deterministic headless 3D PNG snapshot of a board from a named view using the shared software rasterizer. Copper pours are filled as in the desktop 3D view (`copper_pours` in the result says whether they are filled, removed or unavailable). Read-only; never changes the project.",
+            "params": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["view"],
+                "properties": {
+                    "view": {
+                        "type": "string",
+                        "enum": ["top", "bottom", "front", "back", "left", "right", "iso", "isometric"],
+                        "description": "Named camera orientation matching StandardView"
+                    },
+                    "board": {
+                        "type": "string",
+                        "description": "Board UUID when the project has multiple boards; defaults to the sole board"
+                    },
+                    "width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SIDE,
+                        "default": SNAPSHOT_SIZE[0],
+                        "description": "Snapshot width in pixels"
+                    },
+                    "height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SIDE,
+                        "default": SNAPSHOT_SIZE[1],
+                        "description": "Snapshot height in pixels"
+                    }
+                }
+            }
+        })
+    }
+
+    /// Render one 3D view of the open project's board. Parameters are checked before anything is
+    /// drawn.
+    fn execute_render_snapshot(&self, request: &Value) -> Result<Value, Failure> {
+        let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+        let params = picture_params(RENDER_SNAPSHOT_COMMAND, request, &["view", "board", "width", "height"])?;
+        let view_str = params.get("view").and_then(Value::as_str).ok_or_else(|| invalid("missing or invalid `view`".into()))?;
+        let view = parse_view(view_str)
+            .ok_or_else(|| invalid(format!("unknown view `{view_str}`; expected top, bottom, front, back, left, right, iso or isometric")))?;
+        let size = picture_size(&params, SNAPSHOT_SIZE)?;
+
+        let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
+        let target = picture_board(&project, &params)?;
+        let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
+        let snapshot = render_board(board, view, size).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let mut reply = json!({
+            "view": view_name(view),
+            "board": target.board,
+            "width": snapshot.image.width(),
+            "height": snapshot.image.height(),
+            "thickness_nm": snapshot.thickness.nm(),
+            "nominal_thickness": snapshot.thickness == Thickness::NominalFallback,
+            "copper_pours": snapshot.pours.name(),
+            "mime_type": "image/png",
+            "png_base64": png_base64,
+        });
+        if let Pours::Unavailable(message) = &snapshot.pours {
+            reply["copper_pours_message"] = json!(message);
+        }
+        picture_reply(reply, size)
+    }
+
+    fn render_sheet_descriptor() -> Value {
+        let mut properties = picture_properties("sheet", SHEET_SIZE);
+        properties.insert("sheet".into(), json!({"type": "string", "description": "Sheet UUID; required when the project has multiple sheets"}));
+        json!({
+            "id": RENDER_SHEET_COMMAND,
+            "title": "Render Schematic Sheet",
+            "summary": "Render a schematic sheet to PNG as the editor draws it, without grid or selection: the whole sheet, or a region of it. Component text is left out when the scale is too small for the editor to draw it (`component_text` in the result); use a region or a larger image. Read-only; never changes the project.",
+            "params": {"type": "object", "additionalProperties": false, "properties": properties}
+        })
+    }
+
+    fn render_layout_descriptor() -> Value {
+        let mut properties = picture_properties("board", LAYOUT_SIZE);
+        properties.extend([
+            ("board".to_owned(), json!({"type": "string", "description": "Board UUID; required when the project has multiple boards"})),
+            (
+                "layers".to_owned(),
+                json!({"type": "array", "items": {"type": "string"}, "description": "UUIDs of the layers to show; defaults to every layer except fabrication and courtyard, as in a new board view"}),
+            ),
+            (
+                "side".to_owned(),
+                json!({"type": "string", "enum": ["top", "bottom"], "default": "top", "description": "Side the board is seen from; from the bottom x runs from right to left. The copper layer nearest to the viewer is drawn in front"}),
+            ),
+        ]);
+        json!({
+            "id": RENDER_LAYOUT_COMMAND,
+            "title": "Render PCB Layout",
+            "summary": "Render the 2D PCB layout to PNG as the board editor draws it, without grid or selection: copper, zone fills, silkscreen, drawings, net names and airwires of the whole board or a region of it. Read-only; never changes the project.",
+            "params": {"type": "object", "additionalProperties": false, "properties": properties}
+        })
+    }
+
+    /// Render one board of the open project in 2D. Parameters are checked before anything is drawn.
+    fn execute_render_layout(&self, request: &Value) -> Result<Value, Failure> {
+        let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+        let params = picture_params(RENDER_LAYOUT_COMMAND, request, &["board", "region", "layers", "side", "theme", "width", "height"])?;
+        let size = picture_size(&params, LAYOUT_SIZE)?;
+        let layers = params
+            .get("layers")
+            .filter(|value| !value.is_null())
+            .map(|value| serde_json::from_value(value.clone()).map_err(|error| invalid(format!("`layers` must be an array of layer UUIDs: {error}"))))
+            .transpose()?;
+        let bottom = match params.get("side").filter(|value| !value.is_null()).map(Value::as_str) {
+            None | Some(Some("top")) => false,
+            Some(Some("bottom")) => true,
+            Some(_) => return Err(invalid("`side` must be top or bottom".into())),
+        };
+        let view = LayoutView { region: picture_region(&params)?, layers, bottom, dark: picture_dark(&params)? };
+        let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
+        let target = picture_board(&project, &params)?;
+        let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
+        let snapshot = render_layout(board, &view, size).map_err(invalid)?;
+        let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let [min, max] = snapshot.region;
+        let mut reply = json!({
+            "board": target.board,
+            "width": size[0],
+            "height": size[1],
+            "theme": if view.dark { "dark" } else { "light" },
+            "side": if bottom { "bottom" } else { "top" },
+            "region": {"min": min, "max": max},
+            "layers": snapshot.layers.iter().map(|layer| json!({"id": layer.id, "name": layer.name})).collect::<Vec<_>>(),
+            "active_layer": snapshot.active,
+            "copper_pours": snapshot.pours.name(),
+            "mime_type": "image/png",
+            "png_base64": png_base64,
+        });
+        if let Pours::Unavailable(message) = &snapshot.pours {
+            reply["copper_pours_message"] = json!(message);
+        }
+        picture_reply(reply, size)
+    }
+
+    /// Render one sheet of the open project. Parameters are checked before anything is drawn.
+    fn execute_render_sheet(&self, request: &Value) -> Result<Value, Failure> {
+        let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+        let params = picture_params(RENDER_SHEET_COMMAND, request, &["sheet", "region", "theme", "width", "height"])?;
+        let size = picture_size(&params, SHEET_SIZE)?;
+        let region = picture_region(&params)?;
+        let dark = picture_dark(&params)?;
+        let sheet = match params.get("sheet") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_str().ok_or_else(|| invalid("`sheet` must be a sheet UUID string".into()))?),
+        };
+        let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
+        let target = project.resolve_sheet(sheet).map_err(Failure::from)?;
+        let project = project.for_sheet(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed sheet is unavailable"))?;
+        let snapshot = render_sheet(&project, region, size, dark).map_err(invalid)?;
+        let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let [min, max] = snapshot.region;
+        picture_reply(
+            json!({
+                "sheet": target.id(),
+                "width": size[0],
+                "height": size[1],
+                "theme": if dark { "dark" } else { "light" },
+                "region": {"min": min, "max": max},
+                "component_text": snapshot.component_text,
+                "mime_type": "image/png",
+                "png_base64": png_base64,
+            }),
+            size,
+        )
+    }
+
+    /// Run `command` if it is one of the picture commands, or return `None`.
+    fn picture(&self, command: &Value, request: &Value) -> Option<Result<Value, Failure>> {
+        match command.as_str()? {
+            RENDER_SNAPSHOT_COMMAND => Some(self.execute_render_snapshot(request)),
+            RENDER_SHEET_COMMAND => Some(self.execute_render_sheet(request)),
+            RENDER_LAYOUT_COMMAND => Some(self.execute_render_layout(request)),
+            _ => None,
+        }
+    }
+
+    /// Add the picture commands to a command list. Anything but a list is returned as it is.
+    fn append_descriptors(mut commands: Value) -> Value {
+        if let Some(list) = commands.as_array_mut() {
+            list.extend([Self::render_snapshot_descriptor(), Self::render_sheet_descriptor(), Self::render_layout_descriptor()]);
+        }
+        commands
+    }
+}
+
+impl Backend for CliHeadless {
+    /// Answer picture commands here and list them with the engine's; everything else goes to the
+    /// headless engine.
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        match method {
+            "engine.commands" => self.inner.call(method, params).map(Self::append_descriptors),
+            "engine.execute" => self.picture(&params["command"], &params).unwrap_or_else(|| self.inner.call(method, params)),
+            _ => self.inner.call(method, params),
+        }
+    }
+
+    fn has_live_editor(&self) -> bool {
+        self.inner.has_live_editor()
+    }
+
+    fn scope(&self) -> Option<SessionScope> {
+        self.inner.scope()
+    }
+
+    fn admits_command(&self, id: &str) -> bool {
+        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND) || self.inner.admits_command(id)
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
+        let (commands, metadata) = self.inner.command_catalog()?;
+        Ok((Self::append_descriptors(commands), metadata))
+    }
+
+    /// Answer a picture command without notifications, or run the request on the headless engine.
+    fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        if let Some(reply) = self.picture(&request["command"], &request) {
+            return reply.map(|reply| (reply, Vec::new()));
+        }
+        self.inner.execute(request)
+    }
+
+    fn set_timing_enabled(&mut self, enabled: bool) {
+        self.inner.set_timing_enabled(enabled);
+    }
+
+    fn take_timing(&mut self) -> Option<pcbcraft_mcp::timing::PhaseDetails> {
+        self.inner.take_timing()
     }
 }
 
@@ -112,6 +542,44 @@ fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path) -> Resu
         println!("  left out or changed: {note} ({count}×)");
     }
     Ok(())
+}
+
+enum RecoveryAction<'a> {
+    List(Option<&'a std::ffi::OsStr>),
+    Accept(&'a std::ffi::OsStr),
+    Discard(&'a std::ffi::OsStr),
+}
+
+/// Match recovery CLI options before opening the store so usage errors exit with code 2.
+fn recovery_options(options: &[OsString]) -> Option<RecoveryAction<'_>> {
+    match options {
+        [action] if action == "list" => Some(RecoveryAction::List(None)),
+        [action, project] if action == "list" => Some(RecoveryAction::List(Some(project))),
+        [action, id] if action == "accept" => Some(RecoveryAction::Accept(id)),
+        [action, id] if action == "discard" => Some(RecoveryAction::Discard(id)),
+        _ => None,
+    }
+}
+
+/// Use the same decisions as the desktop and opt-in MCP. Accept delegates subsequent
+/// inspection and editing to a new stdio session, with no automatic write or discard.
+fn recovery_command(action: RecoveryAction<'_>) -> Result<(), String> {
+    let mut workspace = recovery::Workspace::new()?;
+    match action {
+        RecoveryAction::List(None) => workspace.list(None).map(|entries| println!("{entries}")),
+        RecoveryAction::List(Some(project)) => {
+            workspace.list(Some(project.to_str().ok_or("Expected a project UUID.")?)).map(|entries| println!("{entries}"))
+        }
+        RecoveryAction::Accept(id) => {
+            let opened = workspace.accept(id.to_str().ok_or("Expected a recovery entry ID.")?)?;
+            if opened.partial {
+                eprintln!("Recovered the last readable state; some later changes could not be recovered.");
+            }
+            eprintln!("Recovery opened without saving; serving MCP on stdin and stdout.");
+            serve(Box::new(workspace))
+        }
+        RecoveryAction::Discard(id) => workspace.discard(id.to_str().ok_or("Expected a recovery entry ID.")?),
+    }
 }
 
 /// Read headless options in either order, refusing duplicates and all live-only options.
@@ -167,8 +635,9 @@ fn open_for_edit(path: &Path) -> Result<Opened, String> {
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
-/// whose `file.save` writes back to the opened project through [`save_in_place`]. Read-only
-/// sessions keep both writers only so that they refuse the commands as out of scope.
+/// whose `file.save` writes back to the opened project through [`save_in_place`].
+/// `file.compare_board` reads other copies through [`read_copy`]. Read-only sessions keep all
+/// three only so that they refuse the commands as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved) = match opened {
@@ -177,7 +646,30 @@ fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) 
     };
     Headless::with_scope(scope, project)
         .with_save(Save::new(move |project| save_in_place(&mut saved, project)))
-        .with_save_as(SaveAs::new(move |project, destination, encoding| save_copy(project, &destination, encoding, source_folder.as_deref())))
+        .with_save_as(SaveAs::new(move |project, destination, encoding| {
+            save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
+        }))
+        .with_read_copy(ReadCopy::new(read_copy))
+}
+
+/// Read another saved copy of a project for `file.compare_board`, without taking its writer lock,
+/// recovering an interrupted save or writing anything.
+fn read_copy(path: &Path) -> Result<Arc<Project>, Failure> {
+    pcbcraft_storage::preview(path).map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not open {}: {error}", path.display())))
+}
+
+/// A `file.save_as` writer for recovery edit sessions (`mcp --recovery` and `recovery accept`).
+/// Writes only a new copy outside the recovery store without altering or cleaning up any entry.
+pub(crate) fn recovery_save_as(recovery_dir: PathBuf) -> SaveAs {
+    SaveAs::new(move |project, destination, encoding| save_copy(project, &destination, encoding, Some(Protected::RecoveryFolder(&recovery_dir))))
+}
+
+/// A folder that `file.save_as` must not write into or collide with.
+enum Protected<'a> {
+    /// The canonical folder an ordinary `--project` session opened from (always exists).
+    SourceFolder(&'a Path),
+    /// The local recovery store folder, which may be relative or not exist yet.
+    RecoveryFolder(&'a Path),
 }
 
 /// Write a headless session's snapshot back to the project it opened, for `file.save`, through
@@ -188,9 +680,11 @@ fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) 
 /// `--project`) has no saved location. Every refusal is `unavailable` and leaves the files and
 /// `saved` as they were: a different project than the one opened (after `project.new`, say), a
 /// project changed on disk since it was opened or last saved, a writer lock held by another
-/// saver (not waited for), or an I/O failure.
+/// saver (not waited for), or an I/O failure. The exception is a folder save that fails after
+/// publishing its recovery journal: `saved` then keeps its snapshot with the storage retry
+/// baseline, so the next `file.save` accepts this session's own recovered write (#1046).
 fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Project>) -> Result<SavedProject, Failure> {
-    let Some((previous, baseline)) = saved.as_ref() else {
+    let Some((previous, baseline)) = saved.as_mut() else {
         return Err(Failure::new(ErrorCode::Unavailable, "This session has no saved location; use file.save_as to write a new project."));
     };
     if !previous.same_document(&project) {
@@ -199,9 +693,17 @@ fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Proj
             "The open project is not the one this session opened; use file.save_as to write it as a new project.",
         ));
     }
-    let (written, next) = baseline
-        .save(project, Some(previous), &mut |_| Ok(()))
-        .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not save {}: {error}", baseline.path().display())))?;
+    let (written, next) = match baseline.save(project, Some(&*previous), &mut |_| Ok(())) {
+        Ok(written) => written,
+        Err(error) => {
+            let path = baseline.path().display().to_string();
+            let (message, retry) = error.into_parts();
+            if let Some(retry) = retry {
+                *baseline = retry;
+            }
+            return Err(Failure::new(ErrorCode::Unavailable, format!("could not save {path}: {message}")));
+        }
+    };
     let result = SavedProject { snapshot: Arc::clone(&written), path: next.path().to_owned(), encoding: next.encoding() };
     *saved = Some((written, next));
     Ok(result)
@@ -236,13 +738,53 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     path.ancestors().skip(1).find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok()).and_then(|ancestor| std::fs::canonicalize(ancestor).ok())
 }
 
+/// Resolve `path` by canonicalizing its closest existing prefix (itself or an ancestor) and
+/// appending any remaining normal components. A `..` after a component that does not exist (or
+/// cannot be canonicalized, such as a broken symlink or unreadable parent) returns `None`
+/// instead of folding lexically across unverified filesystem links.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    // Windows can collapse parent components before the filesystem checks the directory.
+    // Verify each parent traversal against the caller's path before any normalization.
+    for ancestor in path.ancestors() {
+        if ancestor.components().next_back() == Some(std::path::Component::ParentDir) {
+            let parent = ancestor.parent()?;
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            if !std::fs::canonicalize(parent).ok()?.is_dir() {
+                return None;
+            }
+        }
+    }
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
+    let (existing, mut resolved) =
+        absolute.ancestors().find_map(|ancestor| std::fs::canonicalize(ancestor).ok().map(|canonical| (ancestor, canonical)))?;
+    let suffix = absolute.strip_prefix(existing).ok()?;
+    let mut verified_missing = false;
+    for component in suffix.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                resolved.push(part);
+                if !verified_missing {
+                    match std::fs::symlink_metadata(&resolved) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => verified_missing = true,
+                        _ => return None,
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(resolved)
+}
+
 /// Write a headless session's snapshot as a new project for `file.save_as`, through the storage
-/// creation path `import-kicad` uses. An existing destination, or one inside the opened project
-/// folder `source_folder` (even under folders that don't exist yet), is refused with
-/// `invalid_params` and nothing is written. Any other
-/// failure, such as a missing parent folder or a destination created meanwhile, is `unavailable`;
-/// storage never replaces an existing file or folder.
-fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, source_folder: Option<&Path>) -> Result<(), Failure> {
+/// creation path `import-kicad` uses. An existing destination, one inside the opened project
+/// folder (even under folders that don't exist yet), or one that overlaps a recovery session's
+/// store folder is refused with `invalid_params` and nothing is written. Resolution failure for
+/// a recovery folder or destination also refuses before writing. Any other failure, such as a
+/// missing parent folder or a destination created meanwhile, is `unavailable`; storage never
+/// replaces an existing file or folder.
+fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, protected: Option<Protected<'_>>) -> Result<(), Failure> {
     let shown = destination.display();
     let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
     match std::fs::symlink_metadata(destination) {
@@ -252,10 +794,33 @@ fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, sour
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(Failure::new(ErrorCode::Unavailable, format!("could not check {shown}: {error}"))),
     }
-    if let Some(folder) = source_folder
-        && nearest_existing_ancestor(destination).is_some_and(|ancestor| ancestor.starts_with(folder))
-    {
-        return Err(invalid(format!("{shown} is inside the opened project folder; choose a destination outside it.")));
+    match protected {
+        Some(Protected::SourceFolder(folder)) => {
+            if nearest_existing_ancestor(destination).is_some_and(|ancestor| ancestor.starts_with(folder)) {
+                return Err(invalid(format!("{shown} is inside the opened project folder; choose a destination outside it.")));
+            }
+        }
+        Some(Protected::RecoveryFolder(recovery_dir)) => {
+            let Some(dir) = resolve_path(recovery_dir) else {
+                return Err(Failure::new(
+                    ErrorCode::Unavailable,
+                    format!("could not resolve the recovery folder to check {shown}; choose a valid recovery folder."),
+                ));
+            };
+            let Some(dest) = resolve_path(destination) else {
+                return Err(invalid(format!("{shown} could not be resolved against the recovery folder; choose a valid destination outside it.")));
+            };
+            if dest == dir {
+                return Err(invalid(format!("{shown} is the recovery folder; choose a destination outside it.")));
+            }
+            if dest.starts_with(&dir) {
+                return Err(invalid(format!("{shown} is inside the recovery folder; choose a destination outside it.")));
+            }
+            if dir.starts_with(&dest) {
+                return Err(invalid(format!("{shown} contains the recovery folder; choose a destination outside it.")));
+            }
+        }
+        None => {}
     }
     pcbcraft_storage::conversion::create(project, destination, encoding)
         .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not save {shown}: {error}")))
@@ -288,9 +853,53 @@ fn connect_editor(port: &std::ffi::OsStr, token_file: Option<&Path>) -> Result<R
     }
 }
 
-/// Serve the selected backend on stdio.
+/// The named view and an optional `--size WIDTHxHEIGHT`; `None` for anything else.
+fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(StandardView, [u32; 2])> {
+    let view = parse_view(view.to_str()?)?;
+    match options {
+        [] => Some((view, SNAPSHOT_SIZE)),
+        [flag, size] if flag == "--size" => {
+            let (width, height) = size.to_str()?.split_once('x')?;
+            Some((view, [width.parse().ok()?, height.parse().ok()?]))
+        }
+        _ => None,
+    }
+}
+
+/// Render the project's board from a no-lock preview and create a new output file outside the
+/// input's split project folder, as [`NewOutput`] does.
+fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &Path) -> Result<(), String> {
+    check_size(size)?;
+    let (opened, folder_root) =
+        pcbcraft_storage::preview_with_folder_root(project).map_err(|error| format!("could not open {}: {error}", project.display()))?;
+    let destination = NewOutput::bind(output, folder_root.as_ref(), "snapshot output")?;
+    let target = opened.board_target().ok_or("the project has no addressed board")?;
+    let board = opened.board_view(target).ok_or("the project has no addressed board")?;
+    let snapshot = render_board(board, view, size)?;
+    let png = snapshot.image.to_png()?;
+    destination.write(&png)?;
+    let nominal = if snapshot.thickness == Thickness::NominalFallback { " (thickness nominal)" } else { "" };
+    println!("{} view written to {}{nominal}", board_snapshot::view_slug(view), output.display());
+    match &snapshot.pours {
+        Pours::None | Pours::Filled | Pours::Hidden => {}
+        Pours::Removed => println!("Copper pours are removed on this board; use Pour copper to show them."),
+        Pours::Unavailable(message) => println!("Copper pours are not shown: {message}"),
+    }
+    Ok(())
+}
+
+/// Read a JSONL per-phase timing file and print its per-method and per-phase summary.
+fn timing_summary(path: &Path) -> Result<(), String> {
+    let summary = summarize_file(path)?;
+    print!("{}", format_summary(&summary));
+    Ok(())
+}
+
+/// Serve the selected backend on stdio, enabling per-phase call timing when `PCBCRAFT_MCP_TIMING`
+/// names an output file.
 fn serve(backend: Box<dyn Backend>) -> Result<(), String> {
-    Server::new(backend).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
+    let timing = TimingSink::from_env()?;
+    Server::new(backend).with_optional_timing(timing).serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -315,6 +924,30 @@ mod tests {
         }
         assert_eq!(connect_options(&options(&["--read-only"]), true), None);
         assert_eq!(headless_options(&options(&["--connection-file", "editor.json"])), None);
+    }
+
+    /// A snapshot takes a named view and an optional size, and refuses anything else.
+    #[test]
+    fn snapshot_takes_a_named_view_and_an_optional_size() {
+        assert_eq!(snapshot_options("iso".as_ref(), &[]), Some((StandardView::Iso, SNAPSHOT_SIZE)));
+        assert_eq!(snapshot_options("isometric".as_ref(), &[]), Some((StandardView::Iso, SNAPSHOT_SIZE)));
+        assert_eq!(snapshot_options("top".as_ref(), &options(&["--size", "320x200"])), Some((StandardView::Top, [320, 200])));
+        let bad: [(&str, &[&str]); 6] =
+            [("Top", &[]), ("section", &[]), ("top", &["--size"]), ("top", &["--size", "320"]), ("top", &["--size", "ax2"]), ("top", &["-s", "2x2"])];
+        for (view, flags) in bad {
+            assert_eq!(snapshot_options(view.as_ref(), &options(flags)), None, "{view} {flags:?}");
+        }
+    }
+
+    /// Directory and stream syntax must not become ordinary output filenames on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_filename_requires_a_single_windows_file_component() {
+        use pcbcraft_storage::output_filename;
+        assert_eq!(output_filename(Path::new(r"nested\board.png")), Some("board.png".as_ref()));
+        for name in ["C:board.png", "board.png:metadata", r"nested\board.png\", ".."] {
+            assert!(output_filename(Path::new(name)).is_none(), "{name}");
+        }
     }
 
     /// Copy the checked-in split two-resistor project into `root/source` and return its entry point.
@@ -356,7 +989,7 @@ mod tests {
     /// Run `file.save_as` through the MCP `execute` tool.
     fn save_as(session: &mut Headless, path: &Path, format: &str) -> serde_json::Value {
         let params = serde_json::json!({"path": path.to_str().unwrap(), "format": format});
-        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save_as", "params": params}))
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save_as", "params": params}), None)
     }
 
     /// The published code of a failed tool result.
@@ -378,11 +1011,11 @@ mod tests {
         let before = files(&root.join("source"));
         let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(opened));
 
-        let listed = pcbcraft_mcp::call_tool(&mut session, "list_commands", &serde_json::json!({"filter": "file.save"}));
+        let listed = pcbcraft_mcp::call_tool(&mut session, "list_commands", &serde_json::json!({"filter": "file.save"}), None);
         let listed: serde_json::Value = serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == pcbcraft_mcp::SAVE_AS), "{listed}");
         assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == pcbcraft_mcp::SAVE), "{listed}");
-        let described = pcbcraft_mcp::call_tool(&mut session, "describe_command", &serde_json::json!({"command": "file.save_as"}));
+        let described = pcbcraft_mcp::call_tool(&mut session, "describe_command", &serde_json::json!({"command": "file.save_as"}), None);
         assert_eq!(described["structuredContent"]["scope"], "edit", "{described}");
         assert_eq!(described["structuredContent"]["command"]["id"], pcbcraft_mcp::SAVE_AS, "{described}");
 
@@ -455,6 +1088,73 @@ mod tests {
         assert_eq!(project_folder(&legacy.join("project.pc")), Some(legacy));
     }
 
+    /// Run `file.compare_board` through the MCP `execute` tool.
+    fn compare_board(session: &mut Headless, params: serde_json::Value) -> serde_json::Value {
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.compare_board", "params": params}), None)
+    }
+
+    /// The board is compared with an earlier copy on disk, including edits that are not saved yet.
+    /// Neither copy is written, and a copy of itself has no changes.
+    #[test]
+    fn compare_board_reports_unsaved_edits_against_a_saved_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(load_project(&entry, SessionScope::Edit).unwrap()));
+        let earlier = root.join("earlier");
+        assert_ne!(save_as(&mut session, &earlier, "folder")["isError"], true);
+        let before = files(&root);
+
+        let read =
+            |result: &serde_json::Value| -> serde_json::Value { serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap() };
+        let same = read(&compare_board(&mut session, serde_json::json!({"path": earlier})));
+        assert_eq!(same["comparison"]["counts"], serde_json::json!({"added": 0, "removed": 0, "changed": 0}), "{same}");
+        assert_eq!((&same["comparison"]["changes"], &same["comparison"]["also_changed"]), (&serde_json::json!([]), &serde_json::json!([])));
+
+        let place = serde_json::json!({"command": "pcb.place_footprint", "params": {"symbol": "symbol-2", "definition": "resistor-0402",
+            "mapping": {"1": "1", "2": "2"}, "x_nm": 50_000_000, "y_nm": 40_000_000, "expected_revision": same["revision"]}});
+        let placed = pcbcraft_mcp::call_tool(&mut session, "execute", &place, None);
+        assert_ne!(placed["isError"], true, "{placed}");
+        let report = read(&compare_board(&mut session, serde_json::json!({"path": earlier, "limit": 8})));
+        assert_eq!(report["comparison"]["counts"], serde_json::json!({"added": 1, "removed": 0, "changed": 0}), "{report}");
+        let row = &report["comparison"]["changes"][0];
+        assert_eq!((&row["kind"], &row["change"]), (&serde_json::json!("placement"), &serde_json::json!("added")));
+        assert_eq!((&row["after"]["x_nm"], &row["after"]["reference"]), (&serde_json::json!(50_000_000), &serde_json::json!("R1")), "{row}");
+        assert_eq!(files(&root), before);
+    }
+
+    /// Bad parameters, a missing project and an unrelated project are refused with their codes.
+    /// A read-only session refuses the command before it opens anything.
+    #[test]
+    fn compare_board_refusals_are_coded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(load_project(&entry, SessionScope::Edit).unwrap()));
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"path": "relative"}),
+            serde_json::json!({"path": entry, "limit": 257}),
+            serde_json::json!({"path": entry, "board": 1}),
+            serde_json::json!({"path": entry, "x": 1}),
+        ] {
+            assert_eq!(error_code(&compare_board(&mut session, params.clone())), "invalid_params", "{params}");
+        }
+        assert_eq!(error_code(&compare_board(&mut session, serde_json::json!({"path": root.join("missing")}))), "unavailable");
+
+        let mut other = pcbcraft_engine::Session::default();
+        other.apply("project.new", &serde_json::json!({"create_board": true})).unwrap();
+        let unrelated = root.join("unrelated.pc");
+        pcbcraft_storage::conversion::create(other.snapshot().unwrap(), &unrelated, Encoding::Zip).unwrap();
+        let refused = compare_board(&mut session, serde_json::json!({"path": unrelated}));
+        assert_eq!(error_code(&refused), "invalid_params");
+        assert!(refused.to_string().contains("does not have this board"), "{refused}");
+
+        let opened = load_project(&entry, SessionScope::ReadOnly).unwrap();
+        let mut session = headless(SessionScope::ReadOnly, Some(entry.as_path()), Some(opened));
+        assert_eq!(error_code(&compare_board(&mut session, serde_json::json!({"path": root.join("missing")}))), "out_of_scope");
+    }
+
     /// A read-only session lists `file.save_as` and `file.save` but refuses both as out of scope
     /// before writing.
     #[test]
@@ -476,16 +1176,119 @@ mod tests {
         assert_eq!(files(&root), before);
     }
 
+    /// Recovery `file.save_as` refuses destinations at, inside, or enclosing the recovery store
+    /// folder (even when the folder does not exist yet), while allowing siblings outside it.
+    #[test]
+    fn recovery_save_as_refuses_recovery_folder_overlap_and_allows_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::Edit).unwrap().project;
+
+        let store = root.join("nested").join("recovery");
+        let mut session = Headless::with_project(project).with_save_as(recovery_save_as(store.clone()));
+
+        assert_eq!(error_code(&save_as(&mut session, &store, "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &store.join("copy"), "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &store.join("sub").join("copy"), "archive")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &root.join("nested"), "folder")), "invalid_params");
+        assert!(!root.join("nested").exists(), "refused saves write nothing");
+
+        let sibling = root.join("recovery-copy");
+        let written = save_as(&mut session, &sibling, "folder");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(sibling.join(ENTRY_POINT).is_file());
+    }
+
+    /// Recovery `file.save_as` refuses unresolvable paths (such as `..` after a missing component)
+    /// before creating any directory or file, while still allowing a valid destination outside an
+    /// existing recovery folder.
+    #[test]
+    fn recovery_save_as_fails_closed_on_unresolvable_paths_and_allows_other_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::Edit).unwrap().project;
+
+        let store = root.join("store");
+        let other = root.join("other");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::create_dir(&other).unwrap();
+
+        // PathBuf::join can erase the traversal on a canonical Windows verbatim path.
+        let raw_traversal = |tail: &[&str]| {
+            let separator = std::path::MAIN_SEPARATOR_STR;
+            let mut raw = dir.path().as_os_str().to_os_string();
+            raw.push(separator);
+            raw.push(["missing", ".."].iter().chain(tail).copied().collect::<Vec<_>>().join(separator));
+            let path = PathBuf::from(raw);
+            assert!(path.components().any(|component| component == std::path::Component::ParentDir));
+            path
+        };
+        let traversal_store = raw_traversal(&["store"]);
+        let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(traversal_store));
+        let refused = save_as(&mut session, &store.join("copy"), "folder");
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(!store.join("copy").exists(), "refused save must write nothing inside store");
+        assert!(!root.join("missing").exists(), "refused save must not create missing parent");
+
+        let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(store.clone()));
+        let traversal_dest = raw_traversal(&["other", "copy"]);
+        let refused_dest = save_as(&mut session, &traversal_dest, "folder");
+        assert_eq!(refused_dest["isError"], true, "{refused_dest}");
+        assert!(!other.join("copy").exists(), "refused save must write nothing");
+
+        let allowed = other.join("copy");
+        let written = save_as(&mut session, &allowed, "folder");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(allowed.join(ENTRY_POINT).is_file());
+    }
+
+    /// A `..` after a missing component reaching a symlink to the recovery store cannot bypass
+    /// the recovery folder check, and dangling symlinks also fail closed before writing.
+    #[cfg(unix)]
+    #[test]
+    fn recovery_save_as_refuses_missing_parent_traversal_to_symlink_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::Edit).unwrap().project;
+
+        let store = root.join("store");
+        let other = root.join("other");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&store, root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("no-such-target"), root.join("dangling")).unwrap();
+
+        let alias_via_missing = root.join("missing").join("..").join("alias");
+        let mut session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(alias_via_missing));
+        let refused = save_as(&mut session, &store.join("copy"), "folder");
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(!store.join("copy").exists(), "must not write inside the real recovery folder");
+        assert!(!root.join("missing").exists(), "must not create missing directories");
+
+        let mut dangling_session = Headless::with_project(Arc::clone(&project)).with_save_as(recovery_save_as(root.join("dangling")));
+        let refused = save_as(&mut dangling_session, &other.join("copy"), "folder");
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(!other.join("copy").exists(), "dangling recovery folder must fail closed");
+
+        let mut valid_session = Headless::with_project(project).with_save_as(recovery_save_as(store));
+        let written = save_as(&mut valid_session, &other.join("copy"), "folder");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(other.join("copy").join(ENTRY_POINT).is_file());
+    }
+
     /// Run `project.rename` through the MCP `execute` tool and require success.
     fn rename(session: &mut Headless, name: &str) {
         let params = serde_json::json!({"command": "project.rename", "params": {"name": name}, "inspect": false});
-        let renamed = pcbcraft_mcp::call_tool(session, "execute", &params);
+        let renamed = pcbcraft_mcp::call_tool(session, "execute", &params, None);
         assert_ne!(renamed["isError"], true, "{renamed}");
     }
 
     /// Run `file.save` through the MCP `execute` tool.
     fn save(session: &mut Headless) -> serde_json::Value {
-        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save", "params": {}}))
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.save", "params": {}}), None)
     }
 
     /// A current-format copy of the two-resistor project at `root/project` (a folder) or
@@ -596,7 +1399,7 @@ mod tests {
             let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
             let before = project_bytes(&path);
             let params = serde_json::json!({"command": "project.new", "params": {"name": "Other"}, "inspect": false});
-            let created = pcbcraft_mcp::call_tool(&mut session, "execute", &params);
+            let created = pcbcraft_mcp::call_tool(&mut session, "execute", &params, None);
             assert_ne!(created["isError"], true, "{created}");
 
             let refused = save(&mut session);
@@ -616,6 +1419,7 @@ mod tests {
             &mut session,
             "execute",
             &serde_json::json!({"command": "project.new", "params": {"name": "Scratch"}, "inspect": false}),
+            None,
         );
         assert_ne!(created["isError"], true, "{created}");
         let refused = save(&mut session);

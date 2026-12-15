@@ -124,7 +124,7 @@ fn unchanged_download_advances_the_sheet_header() {
     assert_eq!(baseline.unchanged(&reopened).as_deref(), Some(&current));
 }
 
-/// A packed browser reopen/download keeps custom board bytes for current /59 and /76.
+/// A packed browser reopen/download keeps custom board bytes for current /59 and /85.
 /// Old /42 and /43 bytes must not survive either an unchanged or an unrelated-edit download.
 #[test]
 fn saved_board_formats_keep_current_raw_bytes_on_download() {
@@ -132,11 +132,11 @@ fn saved_board_formats_keep_current_raw_bytes_on_download() {
 
     let seed = migrate_bundled_libraries(decode(include_bytes!("../../../tests/fixtures/two-resistors.pc")).unwrap()).unwrap();
     let seed = Arc::new(seed.with_board_folders(".").unwrap().with_sheet_occurrences().unwrap());
-    for version in ["42", "43", "59", "76"] {
+    for version in ["42", "43", "59", "85"] {
         let legacy = matches!(version, "42" | "43");
         let mut session = Session::default();
         session.open_snapshot(seed.clone());
-        if version == "76" {
+        if version == "85" {
             use pcbcraft_engine::{ADD_DRAWING, board::setup::LayerPurpose};
             let layer = session
                 .project()
@@ -161,7 +161,7 @@ fn saved_board_formats_keep_current_raw_bytes_on_download() {
         let canonical = encode_documents(session.snapshot().unwrap()).unwrap();
         let mut source = canonical.clone();
         let board = std::str::from_utf8(&source[&path]).unwrap();
-        assert!(board.contains(if version == "76" { "pcbcraft-board/76" } else { CURRENT_BOARD_FORMAT }));
+        assert!(board.contains(if version == "85" { "pcbcraft-board/85" } else { CURRENT_BOARD_FORMAT }));
         let board = if legacy { board.replacen(CURRENT_BOARD_FORMAT, &format!("pcbcraft-board/{version}"), 1) } else { board.to_owned() };
         source.insert(path.clone(), format!("{board}\n \t").into_bytes());
         let packed = decode_packed(&encode_packed_documents(source.clone()).unwrap()).unwrap();

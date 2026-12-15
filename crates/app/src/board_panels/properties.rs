@@ -57,6 +57,64 @@ pub(super) fn footprint_transform(
     })
 }
 
+/// Edit one closed drawing's dimensions in place: width and height, then each edge length and
+/// corner position when it has at most [`crate::board_outline_dimensions::MAX_DIMENSION_ROWS`]
+/// corners. Each field submits `pcb.set_outline_dimension` once, on release or confirmation, and only when the value changed;
+/// the caller adds the board and `revision`. Width and height keep the smaller-coordinate side and
+/// an edge length keeps the edge's first corner, matching the command's default anchors. Length
+/// drafts belong to `view`, the drawing and `revision`. Publishes
+/// `outline_dimension:<view>:<drawing>:{width|height|edge:<i>|corner:<i>:x|corner:<i>:y}`.
+pub(super) fn outline_dimensions(
+    ui: &mut Ui,
+    drawing: &pcbcraft_engine::board::drawing::Drawing,
+    unit: units::Unit,
+    view: crate::editor_view::ViewId,
+    revision: u64,
+) -> Option<(&'static str, serde_json::Value)> {
+    use pcbcraft_engine::board::drawing::dimensions::{MAX_DIMENSION_NM, extent, segment_length_nm};
+    let handle = format!("outline_dimension:{}:{}", view.0, drawing.id);
+    let salt = (view, drawing.id);
+    let points = &drawing.points;
+    let mut edit = None;
+    for (axis, label, name) in [(0, "Width", "width"), (1, "Height", "height")] {
+        let Some((low, high)) = extent(points, axis) else { continue };
+        ui.label(label);
+        let accessible = if axis == 0 { "Outline width" } else { "Outline height" };
+        let target = format!("{handle}:{name}");
+        if let Some(value) = committed_length(ui, (accessible, salt, Some(&target)), high - low, 1..=MAX_DIMENSION_NM, unit, revision, false) {
+            edit = Some(serde_json::json!({"drawing":drawing.id,"dimension":name,"value_nm":value}));
+        }
+        ui.end_row();
+    }
+    let n = points.len();
+    if n > crate::board_outline_dimensions::MAX_DIMENSION_ROWS {
+        property(ui, "Corner fields", &format!("Up to {} corners", crate::board_outline_dimensions::MAX_DIMENSION_ROWS));
+        return edit.map(|params| (pcbcraft_engine::SET_OUTLINE_DIMENSION, params));
+    }
+    let limit = pcbcraft_engine::schematic::MAX_CENTER_NM;
+    for (index, point) in points.iter().enumerate() {
+        for (axis, value) in [("x", point.x_nm), ("y", point.y_nm)] {
+            ui.label(format!("Corner {index} {}", axis.to_uppercase()));
+            let accessible = format!("Outline corner {index} {}", axis.to_uppercase());
+            let target = format!("{handle}:corner:{index}:{axis}");
+            if let Some(moved) = committed_length(ui, (&accessible, salt, Some(&target)), value, -limit..=limit, unit, revision, false) {
+                let (x_nm, y_nm) = if axis == "x" { (moved, point.y_nm) } else { (point.x_nm, moved) };
+                edit = Some(serde_json::json!({"drawing":drawing.id,"dimension":"corner","vertex":index,"x_nm":x_nm,"y_nm":y_nm}));
+            }
+            ui.end_row();
+        }
+        ui.label(format!("Edge {index}"));
+        let accessible = format!("Outline edge {index} length");
+        let target = format!("{handle}:edge:{index}");
+        let length = segment_length_nm(*point, points[(index + 1) % n]);
+        if let Some(value) = committed_length(ui, (&accessible, salt, Some(&target)), length, 1..=MAX_DIMENSION_NM, unit, revision, false) {
+            edit = Some(serde_json::json!({"drawing":drawing.id,"dimension":"edge_length","edge":index,"value_nm":value}));
+        }
+        ui.end_row();
+    }
+    edit.map(|params| (pcbcraft_engine::SET_OUTLINE_DIMENSION, params))
+}
+
 /// A whole-degree rotation field, 0 through 359 with wrap-around, that keeps its draft while
 /// dragged or typed into and returns once on release or confirmation, only when it changed.
 fn committed_degrees(ui: &mut Ui, salt: (&str, impl std::hash::Hash + std::fmt::Debug), model: u16, handle: &str) -> Option<u16> {
@@ -88,6 +146,9 @@ pub(super) enum CopperAction {
 /// Committed numeric fields take priority over a simultaneous net-chooser request.
 /// Mixed track widths show the first width and set all of them; vias
 /// of different sizes show "Mixed" and stay read-only, since each via field sends both sizes.
+/// Selected circular arcs come first through [`arc_properties`].
+/// While selected tracks meet at a sharp corner, "Corner radius" shows 0, and a committed radius
+/// sends `pcb.round_track_corners` for the selected tracks. Without such a corner it is hidden.
 pub(super) fn copper_properties(
     ui: &mut Ui,
     target: pcbcraft_engine::board::view::BoardView<'_>,
@@ -100,6 +161,7 @@ pub(super) fn copper_properties(
     use pcbcraft_engine::board::track::{MAX_VIA_DIAMETER_NM, MAX_WIDTH_NM, MIN_VIA_DRILL_NM, MIN_WIDTH_NM};
     let tracks: Vec<_> = target.tracks().iter().filter(|track| selected.contains(&track.id)).collect();
     let vias: Vec<_> = target.vias().iter().filter(|via| selected.contains(&via.id)).collect();
+    let arcs: Vec<_> = target.arc_tracks().iter().filter(|arc| selected.contains(&arc.id)).collect();
     // The whole selection: a draft typed for some tracks never applies to a grown selection.
     let salt = (view, selected);
     let selection = egui::Id::unique((target.target, selected)).value();
@@ -107,6 +169,15 @@ pub(super) fn copper_properties(
     let mut edit = None;
     property(ui, "Selected tracks", &tracks.len().to_string());
     property(ui, "Selected vias", &vias.len().to_string());
+    if !arcs.is_empty() {
+        property(ui, "Selected arcs", &arcs.len().to_string());
+        if let Some(params) = arc_properties(ui, target, &arcs, unit, salt, &handle, revision) {
+            return Some(CopperAction::Command(pcbcraft_engine::board::arc::SET_ARCS, params));
+        }
+    }
+    if tracks.is_empty() && vias.is_empty() {
+        return None;
+    }
     let any_locked = tracks.iter().any(|track| track.locked) || vias.iter().any(|via| via.locked);
     let all_locked = tracks.iter().all(|track| track.locked) && vias.iter().all(|via| via.locked);
     let mut lock = if all_locked {
@@ -167,6 +238,32 @@ pub(super) fn copper_properties(
             ));
         }
         ui.end_row();
+        // The field shows 0 (sharp) and commits any radius typed into it; the engine refuses,
+        // unchanged, a radius that does not fit. Once every corner is an arc there is nothing
+        // left to round, and a 0 here would contradict the canvas.
+        if pcbcraft_engine::board::round_corners::has_sharp_joint(&tracks) {
+            ui.label("Corner radius");
+            if let Some(radius) = ui
+                .add_enabled_ui(!any_locked, |ui| {
+                    committed_length(
+                        ui,
+                        ("Round selected track corners", salt, Some(&format!("{handle}:corner_radius"))),
+                        0,
+                        1..=pcbcraft_engine::board::round_corners::MAX_RADIUS_NM,
+                        unit,
+                        revision,
+                        false,
+                    )
+                })
+                .inner
+            {
+                edit = Some((
+                    pcbcraft_engine::board::round_corners::ROUND_CORNERS,
+                    serde_json::json!({"tracks":tracks.iter().map(|t| t.id).collect::<Vec<_>>(),"radius_nm":radius}),
+                ));
+            }
+            ui.end_row();
+        }
     }
     if let Some(first) = vias.first() {
         let choices = net_choices;
@@ -251,6 +348,92 @@ pub(super) fn copper_properties(
     edit.map(|(command, params)| CopperAction::Command(command, params))
 }
 
+/// Show the selected circular arcs. Layer (a copper layer choice) and width are editable and
+/// return the board's complete arc list with the change applied to every selected arc, for one
+/// revision-checked `pcb.set_arc_tracks` edit. A mixed layer or width shows "Mixed" or the first
+/// width; choosing or entering a value sets it on all of them. One arc also shows its radius,
+/// center, ends, direction and length read-only: no command derives a new arc from a changed
+/// radius or end. Publishes `{handle}:arc_layer`, `{handle}:arc_layer:{layer id}` per copper
+/// layer and `{handle}:arc_width`. The caller adds the board and revision.
+fn arc_properties(
+    ui: &mut Ui,
+    target: pcbcraft_engine::board::view::BoardView<'_>,
+    arcs: &[&pcbcraft_engine::board::arc::ArcTrack],
+    unit: units::Unit,
+    salt: impl std::hash::Hash + std::fmt::Debug + Copy,
+    handle: &str,
+    revision: u64,
+) -> Option<serde_json::Value> {
+    use pcbcraft_engine::board::{
+        arc::{Direction, geometry::ArcGeometry},
+        setup::LayerPurpose,
+        track::{MAX_WIDTH_NM, MIN_WIDTH_NM},
+    };
+    let first = arcs.first()?;
+    let layers = target.layers();
+    let mixed_layer = arcs.iter().any(|arc| arc.layer != first.layer);
+    let current = if mixed_layer {
+        "Mixed".to_owned()
+    } else {
+        layers.iter().find(|layer| layer.id == first.layer).map_or_else(|| first.layer.to_string(), |layer| layer_name(layer, &layers).to_owned())
+    };
+    let mut layer = None;
+    ui.label("Arc layer");
+    let response = pcbcraft_chrome::controls::Choice::from_id_salt(("arc_layer", salt)).selected_text(current).show_ui(ui, |ui| {
+        for record in layers.iter().filter(|record| record.purpose == LayerPurpose::Copper) {
+            let option = ui.selectable_label(!mixed_layer && record.id == first.layer, layer_name(record, &layers));
+            automation::publish(ui, &option, format!("{handle}:arc_layer:{}", record.id));
+            if option.clicked() && (mixed_layer || record.id != first.layer) {
+                layer = Some(record.id);
+            }
+        }
+    });
+    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Arc layer"));
+    automation::publish(ui, &response.response, format!("{handle}:arc_layer"));
+    ui.end_row();
+    ui.label("Arc width");
+    let mixed_width = arcs.iter().any(|arc| arc.width_nm != first.width_nm);
+    let width = committed_length(
+        ui,
+        ("Selected arc width", salt, Some(&format!("{handle}:arc_width"))),
+        first.width_nm,
+        MIN_WIDTH_NM..=MAX_WIDTH_NM,
+        unit,
+        revision,
+        mixed_width,
+    );
+    ui.end_row();
+    if let [arc] = arcs
+        && let Ok(geometry) = ArcGeometry::from_track(arc)
+    {
+        let point = |at: pcbcraft_engine::schematic::Point| format!("{}, {}", units::label(at.x_nm, unit), units::label(at.y_nm, unit));
+        property(ui, "Radius", &units::label(geometry.radius().round() as i64, unit));
+        property(ui, "Center", &point(arc.center));
+        property(ui, "Start", &point(arc.start));
+        property(ui, "End", &point(arc.end));
+        property(ui, "Direction", if arc.direction == Direction::Clockwise { "Clockwise" } else { "Counterclockwise" });
+        if let Some(length) = arc.length_nm() {
+            property(ui, "Length", &units::label(length, unit));
+        }
+    }
+    if layer.is_none() && width.is_none() {
+        return None;
+    }
+    let next: Vec<_> = target
+        .arc_tracks()
+        .iter()
+        .map(|arc| {
+            let mut arc = arc.clone();
+            if arcs.iter().any(|selected| selected.id == arc.id) {
+                arc.layer = layer.unwrap_or(arc.layer);
+                arc.width_nm = width.unwrap_or(arc.width_nm);
+            }
+            arc
+        })
+        .collect();
+    Some(serde_json::json!({ "arcs": next }))
+}
+
 /// Choose the protection of the selected vias: the board default or one IPC-4761 based value.
 /// Differing values show "Mixed". Choosing a value that every selected via already has submits
 /// nothing. Locked vias stay editable because protection changes no copper. Publishes
@@ -326,6 +509,20 @@ fn committed_length(
     revision: u64,
     mixed: bool,
 ) -> Option<i64> {
+    length_edit(ui, field, model_nm, range, unit, (revision, false), mixed).0
+}
+
+/// Return both the committed value and whether visible input is still uncommitted or invalid.
+/// An explicit form can retain a draft across hidden passes, unlike immediate canvas properties.
+fn length_edit(
+    ui: &mut Ui,
+    field: (&str, impl std::hash::Hash + std::fmt::Debug, Option<&str>),
+    model_nm: i64,
+    range: std::ops::RangeInclusive<i64>,
+    unit: units::Unit,
+    (revision, retain_hidden): (u64, bool),
+    mixed: bool,
+) -> (Option<i64>, bool) {
     let (label, salt, handle) = field;
     let id = ui.scope_id().with((label, salt));
     let shown = units::edit_label(model_nm, unit);
@@ -333,11 +530,13 @@ fn committed_length(
     let fresh = || LengthDraft { text: shown.clone(), model_nm, unit, revision, pass, edited: false, error: None };
     let mut draft = ui
         .data(|data| data.get_temp::<LengthDraft>(id))
-        .filter(|d| (d.model_nm, d.unit, d.revision) == (model_nm, unit, revision) && d.pass + 1 >= pass)
+        .filter(|d| (d.model_nm, d.unit, d.revision) == (model_nm, unit, revision) && (retain_hidden || d.pass + 1 >= pass))
         .unwrap_or_else(fresh);
     draft.pass = pass;
     let mut committed = None;
-    ui.vertical(|ui| {
+    let child = egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min));
+    let child = if retain_hidden { child.scope_id(id.with("input")) } else { child };
+    ui.scope_builder(child, |ui| {
         let response = pcbcraft_chrome::controls::text(ui, &mut draft.text).accessible_name(label);
         if let Some(handle) = handle {
             pcbcraft_chrome::automation::publish(ui, &response, handle);
@@ -361,7 +560,7 @@ fn committed_length(
         if escaped {
             response.surrender_focus();
             draft = fresh();
-        } else if response.lost_focus() {
+        } else if response.lost_focus() || (retain_hidden && draft.edited && draft.error.is_none() && !response.has_focus()) {
             if !draft.edited || (draft.text == shown && !mixed) {
                 draft = fresh();
             } else {
@@ -386,19 +585,25 @@ fn committed_length(
             ui.data_mut(|data| data.remove::<LengthDraft>(id));
         }
     });
-    committed
+    (committed, draft.edited && (draft.text != shown || mixed))
 }
 
-/// Zone dimensions reuse the same unit-aware, revision-bound commit policy as copper widths.
-pub(crate) fn zone_length(ui: &mut Ui, field: (&str, uuid::Uuid, &str), value: i64, unit: units::Unit, revision: u64) -> Option<i64> {
-    let (label, zone, handle) = field;
-    committed_length(
+/// Zone dimensions reuse the same parser and report when a field is not ready for a review.
+pub(crate) fn zone_length(ui: &mut Ui, field: (&str, &str), value: i64, unit: units::Unit, source: (u64, bool)) -> (Option<i64>, bool) {
+    let (label, handle) = field;
+    length_edit(
         ui,
-        (label, zone, Some(handle)),
+        (label, handle, Some(handle)),
         value,
         pcbcraft_engine::board::track::MIN_WIDTH_NM..=pcbcraft_engine::board::track::MAX_WIDTH_NM,
         unit,
-        revision,
+        source,
         false,
     )
+}
+
+/// A disabled clearance override no longer has an applicable input or validation error.
+pub(crate) fn discard_zone_length(ui: &Ui, field: (&str, &str)) {
+    let id = ui.scope_id().with(field);
+    ui.data_mut(|data| data.remove::<LengthDraft>(id));
 }

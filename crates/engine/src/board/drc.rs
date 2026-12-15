@@ -8,7 +8,8 @@
 //! copper when the effective rules set them. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
-//! Silkscreen clearance uses the plotted same-side solder-mask openings.
+//! Silkscreen clearance uses the plotted same-side solder-mask openings, and the optional
+//! minimum solder mask sliver measures the strips of mask left between those openings.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     footprint_rule_area::{CopperKeepouts, Restriction},
@@ -19,7 +20,7 @@ use super::{
 };
 use crate::{CommandError, Session, schematic::Point};
 use pcbcraft_geometry::planar::Regions;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -34,8 +35,170 @@ pub const DEFAULT_MIN_TRACK_WIDTH_NM: i64 = 150_000;
 pub const DEFAULT_EDGE_CLEARANCE_NM: i64 = 300_000;
 /// Smallest via annular ring allowed when none is given, 0.1 mm.
 pub const DEFAULT_MIN_ANNULAR_RING_NM: i64 = 100_000;
-/// Violations listed per report; the counts still cover every finding.
-const MAX_LISTED: usize = 1000;
+/// Most violations one report page lists, and the default page size; the counts and `total`
+/// still cover every finding.
+pub const MAX_LISTED: usize = 1000;
+/// Most findings one check retains for listing, whatever the board's finding count or the
+/// requested page: an offset page keeps `offset + limit`, a cursor page keeps `limit`.
+pub const MAX_RETAINED: usize = 10 * MAX_LISTED;
+/// Largest accepted page `offset`, so an offset page retains at most [`MAX_RETAINED`]
+/// findings. Later findings are read with the `after` cursor. An offset at or past `total`
+/// lists an empty page.
+pub const MAX_PAGE_OFFSET: u64 = (MAX_RETAINED - MAX_LISTED) as u64;
+/// Longest accepted `after` cursor text, bounding what one request can make the check compare.
+pub const MAX_CURSOR_LEN: usize = 16 * 1024;
+
+/// Which window of the canonical finding order (kind, position, items, discovery order) one
+/// report lists: `limit` findings from canonical position `offset`, or the `limit` findings
+/// after an earlier report's `next` cursor. The same board, rules, copper pour state and page
+/// always list the same findings, so consecutive pages neither overlap nor skip. Removing or
+/// refilling pours keeps the revision but can change the findings, so every report carries a
+/// [`Fingerprint`] of its complete finding set; a page request that names the first page's
+/// fingerprint learns through [`Report::stale`] whether its findings still partition the same set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// Findings skipped from the start of the canonical order; 0 when `after` is given.
+    pub offset: usize,
+    /// List only findings after this canonical key, retaining at most `limit` while checking.
+    pub after: Option<Cursor>,
+    /// Most findings listed, from 1 to [`MAX_LISTED`].
+    pub limit: usize,
+    /// The fingerprint of the report this page continues, when the caller names one.
+    pub fingerprint: Option<Fingerprint>,
+}
+
+impl Default for Page {
+    /// The first [`MAX_LISTED`] findings, the report's historical listing.
+    fn default() -> Self {
+        Self { offset: 0, after: None, limit: MAX_LISTED, fingerprint: None }
+    }
+}
+
+/// An opaque position in the canonical finding order: the key of the last finding a page
+/// listed. Serialized as unpadded URL-safe base64 of the key's JSON, so clients pass it back
+/// unchanged; a cursor stays meaningful as a position even when the findings changed, and
+/// [`Report::stale`] tells the caller whether they did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor(Key);
+
+impl Cursor {
+    /// Read a cursor as [`Self`] serializes it; text longer than [`MAX_CURSOR_LEN`], invalid
+    /// base64, or a payload that is not a canonical key is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        use base64::Engine as _;
+        if text.is_empty() || text.len() > MAX_CURSOR_LEN {
+            return None;
+        }
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).ok()?;
+        serde_json::from_slice(&bytes).ok().map(Self)
+    }
+}
+
+impl Serialize for Cursor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        let json = serde_json::to_vec(&self.0).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json))
+    }
+}
+
+/// An order-independent digest of every finding of one check, listed or not: the wrapping sum
+/// of each finding's SHA-256 prefix. Two checks with the same findings have the same
+/// fingerprint whatever page they list, and a changed, added or removed finding changes it
+/// except with negligible probability. Serialized as 32 lowercase hex digits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fingerprint([u64; 2]);
+
+impl Fingerprint {
+    /// Add one finding's digest; the result does not depend on the order findings arrive in.
+    fn add(&mut self, violation: &Violation) {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(serde_json::to_vec(violation).unwrap_or_default());
+        for (lane, chunk) in self.0.iter_mut().zip(digest.as_chunks::<8>().0) {
+            *lane = lane.wrapping_add(u64::from_be_bytes(*chunk));
+        }
+    }
+
+    /// Read 32 lowercase hex digits, as [`Self`] serializes; anything else is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return None;
+        }
+        Some(Self([u64::from_str_radix(&text[..16], 16).ok()?, u64::from_str_radix(&text[16..], 16).ok()?]))
+    }
+}
+
+impl std::fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}{:016x}", self.0[0], self.0[1])
+    }
+}
+
+impl Serialize for Fingerprint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl Page {
+    /// Read the optional `offset` (0 to [`MAX_PAGE_OFFSET`], default 0), `after` (an earlier
+    /// report's `next` cursor), `limit` (1 to [`MAX_LISTED`], default [`MAX_LISTED`]) and
+    /// `fingerprint` (an earlier report's 32 hex digits) request fields. Null, negative,
+    /// fractional, string or out-of-range numbers, a malformed cursor or fingerprint, and
+    /// `offset` together with `after` are `invalid_params`; other fields are ignored here.
+    pub fn from_params(params: &Value) -> Result<Self, CommandError> {
+        let read = |name: &str, min: u64, max: u64| -> Result<Option<usize>, CommandError> {
+            let Some(value) = params.get(name) else {
+                return Ok(None);
+            };
+            value
+                .as_u64()
+                .filter(|n| (min..=max).contains(n))
+                .and_then(|n| usize::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be an integer from {min} to {max}")))
+        };
+        let defaults = Self::default();
+        let fingerprint = params
+            .get("fingerprint")
+            .map(|value| {
+                value.as_str().and_then(Fingerprint::parse).ok_or_else(|| {
+                    CommandError::InvalidParams("fingerprint must be the 32 lowercase hex digits of an earlier report's fingerprint".into())
+                })
+            })
+            .transpose()?;
+        let after = params
+            .get("after")
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(Cursor::parse)
+                    .ok_or_else(|| CommandError::InvalidParams("after must be the next cursor of an earlier report".into()))
+            })
+            .transpose()?;
+        if after.is_some() && params.get("offset").is_some() {
+            return Err(CommandError::InvalidParams("give either offset or after, not both".into()));
+        }
+        // An offset page retains its whole prefix, so later findings are read by cursor.
+        let offset = read("offset", 0, MAX_PAGE_OFFSET).map_err(|_| {
+            CommandError::InvalidParams(format!(
+                "offset must be an integer from 0 to {MAX_PAGE_OFFSET}; read later findings with after set to the report's next cursor"
+            ))
+        })?;
+        Ok(Self {
+            offset: offset.unwrap_or(defaults.offset),
+            after,
+            limit: read("limit", 1, MAX_LISTED as u64)?.unwrap_or(defaults.limit),
+            fingerprint,
+        })
+    }
+
+    /// Findings retained while streaming: `limit` after a cursor, otherwise every canonical
+    /// position before this page's end. Either way at most [`MAX_RETAINED`].
+    fn retained(&self) -> usize {
+        if self.after.is_some() { self.limit } else { self.offset.saturating_add(self.limit) }
+    }
+}
 
 pub use super::relations::advisory::RelationAdvisory;
 
@@ -43,13 +206,16 @@ pub use super::relations::advisory::RelationAdvisory;
 pub use super::rules::Values as Rules;
 
 /// What a violation is about. The serialized names are stable for MCP clients.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// An authored zone refers to a retired or unresolved persistent net.
     ZoneNetUnavailable,
     /// Minimum-area removal detached pads from a filled island.
     ZoneDisconnected,
+    /// A thermal-relief pad reaches its zone's fill with fewer spokes than the required
+    /// minimum. Its copper still joins the zone; the message gives both counts.
+    ThermalSpokes,
     /// Current zone geometry could not be calculated or validated completely.
     ZoneFillUnavailable,
     /// Retained zone fill that fabrication export cannot write as Gerber regions.
@@ -75,6 +241,9 @@ pub enum Kind {
     /// A drilled hole is closer than the optional hole-to-copper rule to copper of another net.
     HoleToCopper,
     Unconnected,
+    /// Unrouted connections could not be listed, most often because the board has no
+    /// accepted connectivity yet; the message gives the reason.
+    UnconnectedUnavailable,
     NoOutline,
     /// Two or more closed Board Outline drawings cross, touch or share an edge, so their
     /// nesting cannot be resolved; they are treated as a union while disjoint contours still
@@ -87,6 +256,16 @@ pub enum Kind {
     SilkscreenClearance,
     /// A mask opening could not be resolved or measured.
     SilkscreenUnavailable,
+    /// Two plotted openings on one mask face leave a strip of mask narrower than the optional
+    /// minimum solder mask sliver, without overlapping or touching.
+    MaskSliver,
+    /// The optional solder mask sliver rule could not resolve or measure an opening, so the
+    /// check is incomplete.
+    MaskSliverUnavailable,
+    /// Two nets run side by side, closer than a saved limit's gap, for longer than it allows.
+    ParallelRun,
+    /// A saved parallel run limit names a net class that no longer exists, so it was not checked.
+    ParallelRunUnavailable,
     RuleArea,
 }
 
@@ -115,45 +294,87 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, or the one membership of an unconnected
-    /// finding when it resolves; absent from other kinds. Copper item references above and
+    /// Conflicting memberships for short findings, the one membership of an unconnected finding
+    /// when it resolves, or the two nets of a parallel run; absent from other kinds. Copper item references above and
     /// logical terminals here belong to the checked board snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
 }
 
-/// The result of one check. `violations` is capped; `counts` covers every finding.
+/// The result of one check. `violations` lists one page of the canonical finding order;
+/// `counts` and `total` cover every finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub rules: Rules,
     /// Drill-spacing minimums used by this check; omitted when neither is set.
     #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
     pub hole_spacing: super::rules::HoleSpacing,
+    /// Solder-mask minimums used by this check; omitted when none is set.
+    #[serde(skip_serializing_if = "super::rules::SolderMask::is_empty")]
+    pub solder_mask: super::rules::SolderMask,
+    /// Saved limits on how long nets may run side by side; omitted when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parallel_runs: Vec<super::rules::ParallelRun>,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class_rules: Option<super::class_rules::Context>,
+    /// At most `limit` findings starting at canonical position `offset`.
     pub violations: Vec<Violation>,
     pub counts: BTreeMap<Kind, usize>,
+    /// Every finding, listed or not.
     pub total: usize,
+    /// Canonical position of the first listed violation: the requested `offset`, or the number
+    /// of findings at or before the requested `after` cursor.
+    pub offset: usize,
+    /// Most violations this page could list, as requested.
+    pub limit: usize,
+    /// Offset of the next page, or null when this page reaches the last finding. Offsets past
+    /// [`MAX_PAGE_OFFSET`] are refused; `next` reads any page with bounded memory.
+    pub next_offset: Option<usize>,
+    /// Cursor naming this page's last listed finding, for the next request's `after`, or null
+    /// when this page reaches the last finding.
+    pub next: Option<Cursor>,
+    /// Digest of every finding of this check; equal on every page of the same finding set.
+    pub fingerprint: Fingerprint,
+    /// Present when the request named a `fingerprint`: true when this check's findings differ
+    /// from that report's (after removing or refilling pours, say), so this page does not
+    /// continue it and the caller should read again from the first page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
     /// Read-only results from the same checked snapshot. Never included in native counts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relations: Option<RelationAdvisory>,
 }
 
-/// Count every finding while retaining only the first canonical report page. The sequence
-/// breaks equal-key ties in discovery order, matching the synchronous stable sort.
+/// Canonical finding order: kind, position, items, then discovery order, which makes every key
+/// unique and matches the synchronous stable sort.
+type Key = (Kind, i64, i64, Vec<String>, usize);
+
+/// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
+/// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
+/// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
 #[derive(Default)]
 struct Findings {
-    listed: BTreeMap<(Kind, i64, i64, Vec<String>, usize), Violation>,
+    listed: BTreeMap<Key, Violation>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     total: usize,
+    /// Findings at or before the page's `after` cursor; zero in offset mode.
+    before: usize,
+    fingerprint: Fingerprint,
+    page: Page,
 }
 
 impl Findings {
-    /// Retain bounded detail without losing totals; board-level outline findings are reported once.
+    /// Collect findings for one page of the canonical order.
+    fn new(page: Page) -> Self {
+        Self { page, ..Self::default() }
+    }
+
+    /// Retain bounded detail without losing totals; board-level outline findings are reported
+    /// once. A finding at or before the page's cursor is counted but never retained.
     fn push(&mut self, violation: Violation) {
         if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
             return;
@@ -162,27 +383,52 @@ impl Findings {
             return;
         }
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), self.total);
+        self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
-        if self.listed.len() < MAX_LISTED || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
+        if self.page.after.as_ref().is_some_and(|after| key <= after.0) {
+            self.before += 1;
+            return;
+        }
+        let retained = self.page.retained();
+        if self.listed.len() < retained || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
             self.listed.insert(key, violation);
-            if self.listed.len() > MAX_LISTED {
+            if self.listed.len() > retained {
                 self.listed.pop_last();
             }
         }
     }
+
     /// Finish either checker with the advisory from its exact board snapshot. Both sections
     /// are bounded independently; the advisory cannot change native findings or authored state.
-    /// The effective drill-spacing rules are reported beside the board defaults.
+    /// The effective drill-spacing and solder-mask rules are reported beside the board defaults.
+    /// The page lists at most `limit` retained findings, after skipping `offset` of them in
+    /// offset mode, and names the next page's offset and cursor while findings remain. A page
+    /// at or past the end lists nothing and has no next page. A page that names a fingerprint
+    /// is marked stale when this check's fingerprint differs.
     fn finish(self, view: BoardView<'_>, effective: super::rules::Effective, class_rules: Option<super::class_rules::Context>) -> Report {
+        let Page { offset, after, limit, fingerprint: requested } = self.page;
+        let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
+        let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
+        let end = offset.saturating_add(listed.len());
+        let more = end < self.total;
+        let next = listed.last().filter(|_| more).map(|(key, _)| Cursor(key.clone()));
         Report {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
+            solder_mask: effective.solder_mask,
+            parallel_runs: effective.parallel_runs,
             sources: effective.sources,
             class_rules,
-            violations: self.listed.into_values().collect(),
+            violations: listed.into_iter().map(|(_, violation)| violation).collect(),
             counts: self.counts,
             total: self.total,
+            offset,
+            limit,
+            next_offset: more.then_some(end),
+            next,
+            fingerprint: self.fingerprint,
+            stale: requested.map(|requested| requested != self.fingerprint),
             relations: RelationAdvisory::capture(view.project()),
         }
     }
@@ -192,9 +438,30 @@ impl Findings {
 /// display name is resolved once per check and reused for all its edges: an older baseline
 /// without stored names falls back to a scan of the net's terminals, which must not repeat
 /// for each of a large net's N-1 edges.
-fn push_unrouted(baseline: Option<&super::update::Baseline>, lines: &[super::ratsnest::Airwire], found: &mut Findings) {
+///
+/// When the ratsnest could not be resolved on a board with footprints (no accepted
+/// connectivity, say), report one `UnconnectedUnavailable` finding with the reason instead,
+/// so a board whose connections were not checked never looks fully routed. A board without
+/// footprints has nothing to connect.
+fn push_unrouted(view: BoardView<'_>, ratsnest: Result<super::ratsnest::Ratsnest, String>, found: &mut Findings) {
+    let lines = match ratsnest {
+        Ok(ratsnest) => ratsnest.lines,
+        Err(reason) => {
+            if view.footprints().next().is_some() {
+                found.push(Violation {
+                    kind: Kind::UnconnectedUnavailable,
+                    message: format!("Unrouted connections were not checked: {reason}"),
+                    at: Point { x_nm: 0, y_nm: 0 },
+                    items: Vec::new(),
+                    nets: Vec::new(),
+                });
+            }
+            return;
+        }
+    };
+    let baseline = view.project().board.baseline.as_deref();
     let mut names: BTreeMap<usize, Option<String>> = BTreeMap::new();
-    for line in lines {
+    for line in &lines {
         let name = names.entry(line.net).or_insert_with(|| baseline.and_then(|baseline| baseline.net_name(line.net))).clone();
         found.push(unrouted(name, line));
     }
@@ -307,6 +574,18 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
     }
 }
 
+/// Use the full check's item order for text and a canonical item key for the report.
+fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Option<Violation> {
+    if !decision.clearance_violation {
+        return None;
+    }
+    let (a, b) = (&items[decision.first?], &items[decision.second]);
+    let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
+    let mut names = vec![a.name.clone(), b.name.clone()];
+    names.sort();
+    Some(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new() })
+}
+
 /// Format a length for messages in millimeters, independent of the viewer's display units.
 fn mm(nm: f64) -> String {
     format!("{:.3} mm", nm / 1_000_000.)
@@ -368,6 +647,79 @@ fn capture_class_rules(
 }
 
 impl BoardView<'_> {
+    /// Resolve strictly closed stock for a synchronous opt-in operation. Unlike ordinary fill
+    /// and design checks, this operation cannot infer intent from open or meeting boundaries.
+    /// Bound the resolver's pairwise work before admitting input, including footprint paths.
+    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+        const MAX_PATHS: usize = 128;
+        const MAX_VERTICES: usize = 4096;
+        const MAX_CONTOURS: usize = 64;
+        let limit = || "The Board Outline exceeds the full-board zone review limit. Draw an ordinary zone instead.".to_owned();
+        let outline = self.authored_outline();
+        let mut vertices = outline.iter().map(|drawing| drawing.points.len()).sum::<usize>();
+        if outline.len() > MAX_PATHS || vertices > MAX_VERTICES {
+            return Err(limit());
+        }
+        let mut owned = Vec::new();
+        for drawing in self.footprint_outline() {
+            vertices += drawing.points.len();
+            if outline.len() + owned.len() >= MAX_PATHS || vertices > MAX_VERTICES {
+                return Err(limit());
+            }
+            owned.push(drawing);
+        }
+        let outline = self.outline_edges();
+        if let Some((_, _, error)) = &outline.cutout_error {
+            return Err(format!("Invalid Board Outline: {error}"));
+        }
+        // Footprint-owned exteriors import as pairs of open paths that resolution joins, so
+        // count resolved contours rather than input drawings: a board of many disjoint
+        // exteriors stays admissible while the resolved contour budget still bounds the
+        // contour-pair and material work below.
+        if outline.polygons.len() > MAX_CONTOURS {
+            return Err(limit());
+        }
+        if outline.edges.iter().any(|edge| !edge.closed) {
+            return Err("The Board Outline has open paths. Close or remove them before generating a full-board zone.".into());
+        }
+        if !outline.ambiguous.is_empty() {
+            return Err("The Board Outline has touching or crossing contours. Separate them before generating a full-board zone.".into());
+        }
+        // A single self-crossing contour keeps a nonzero signed area, so the pairwise ambiguity
+        // check cannot catch it and the single-region union path accepts it. The substrate
+        // contour validator still rejects bowties and doubled-back edges while accepting
+        // simple, nested and disjoint stock contours; curved contours take the planar
+        // material path above, which reports its own refusals.
+        if outline.polygons.iter().all(|contour| !contour.curved) {
+            let paths: Vec<_> = outline
+                .polygons
+                .iter()
+                .map(|polygon| pcbcraft_geometry::substrate::OutlinePath {
+                    points: polygon
+                        .edges
+                        .iter()
+                        .map(|edge| pcbcraft_geometry::substrate::BoardPoint([edge.start().x_nm, edge.start().y_nm]))
+                        .collect(),
+                    closed: true,
+                })
+                .collect();
+            pcbcraft_geometry::substrate::outline_contours(&paths).map_err(|error| format!("Invalid Board Outline: {error}"))?;
+        }
+        let (stock, _) = outline.closed_material().map_err(|error| format!("Invalid Board Outline: {error}"))?;
+        if stock.is_empty() {
+            return Err("Draw a closed Board Outline before generating a full-board zone.".into());
+        }
+        // Voids are enclosed and cannot widen their aggregate envelope. Each contour carries
+        // its exact integer extrema; keep those rather than rounding the kernel's millimetres
+        // back to nanometres, which could expand a coordinate past the native limit.
+        outline
+            .polygons
+            .iter()
+            .map(|polygon| polygon.bounds)
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+            .ok_or_else(|| "The Board Outline has no closed contours.".into())
+    }
+
     /// Native and isolated browser zone diagnostics share the same stable finding mapping.
     fn add_zone_problems(problems: Vec<super::fill::Problem>, found: &mut Findings) {
         use super::fill::ProblemKind;
@@ -375,6 +727,7 @@ impl BoardView<'_> {
             let kind = match problem.kind {
                 ProblemKind::NetUnavailable => Kind::ZoneNetUnavailable,
                 ProblemKind::RemovedIslandPads => Kind::ZoneDisconnected,
+                ProblemKind::ThermalSpokes => Kind::ThermalSpokes,
                 ProblemKind::Unavailable => Kind::ZoneFillUnavailable,
                 ProblemKind::Clearance => Kind::Clearance,
                 ProblemKind::BoardEdge => Kind::EdgeClearance,
@@ -386,8 +739,9 @@ impl BoardView<'_> {
         }
     }
 
-    /// Check this board against `rules` and return every finding, sorted by kind and position.
-    /// The board's saved hole-spacing rules, if any, still apply.
+    /// Check this board against `rules`, counting every finding and listing the first
+    /// [`MAX_LISTED`] in canonical order (kind, position, items).
+    /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
@@ -398,12 +752,13 @@ impl BoardView<'_> {
             }
         }
         effective.values = rules;
-        self.check_design_resolved(effective)
+        self.check_design_resolved(effective, Page::default())
     }
 
-    /// Report an unavailable check without publishing partial findings.
-    fn unsupported_geometry(self, effective: &super::rules::Effective, message: String) -> Report {
-        let mut found = Findings::default();
+    /// Report an unavailable check without publishing partial findings; its single finding is
+    /// listed only when `page` covers canonical position 0.
+    fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, message: String) -> Report {
+        let mut found = Findings::new(page);
         found.push(Violation {
             kind: Kind::UnsupportedGeometry,
             message,
@@ -420,9 +775,10 @@ impl BoardView<'_> {
     }
 
     /// Sync and incremental checks retain identical request provenance and object policy.
-    fn check_design_resolved(self, effective: super::rules::Effective) -> Report {
+    /// Every finding is computed and counted; only `page` of the canonical order is listed.
+    fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
         let rules = effective.values;
-        let mut found = Findings::default();
+        let mut found = Findings::new(page.clone());
         let geometry = match self
             .require_post_machining_support()
             .and_then(|()| self.require_pad_group_drc_support())
@@ -430,7 +786,7 @@ impl BoardView<'_> {
             .and_then(|()| BoardGeometry::try_with_arcs(self))
         {
             Ok(geometry) => geometry,
-            Err(message) => return self.unsupported_geometry(&effective, message),
+            Err(message) => return self.unsupported_geometry(&effective, page, message),
         };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let holes = holes::board_holes(self, &effective.hole_spacing);
@@ -445,22 +801,12 @@ impl BoardView<'_> {
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
         for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
-            if !decision.clearance_violation {
-                continue;
-            }
-            if let Some(i) = decision.first {
-                let (a, b) = (&items[i], &items[decision.second]);
-                let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
-                let mut names = vec![a.name.clone(), b.name.clone()];
-                names.sort();
-                found.push(Violation { kind: Kind::Clearance, message, at: clearance_marker(a, b), items: names, nets: Vec::new() });
+            if let Some(finding) = clearance_finding(items, decision) {
+                found.push(finding);
             }
         }
 
-        if let Ok(ratsnest) = self.ratsnest() {
-            let baseline = self.project().board.baseline.as_deref();
-            push_unrouted(baseline, &ratsnest.lines, &mut found);
-        }
+        push_unrouted(self, self.ratsnest(), &mut found);
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
@@ -473,24 +819,30 @@ impl BoardView<'_> {
         for footprint in self.footprints() {
             silk.footprint(self, &footprint);
         }
-        let mut silk = silk.finish(self, &mut found);
+        let mut silk = silk.finish(self, self.silkscreen().pad_clearance_nm, &mut found);
         while !silk.step(4096, &mut found) {}
+        let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);
+        while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
+        let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
+        while !parallel.step(self, &geometry, 4096, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }
 
+    /// Report each copper item in a footprint rule area that forbids its kind, unless the item is
+    /// on exactly one net and the area lets that net through.
     fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
         for item in items {
             let Some(restriction) = Restriction::for_copper(item.kind) else { continue };
-            for hit in keepouts.matches(&item.contour, &item.layers, restriction, None) {
+            for hit in keepouts.matches(&item.contour, &item.layers, restriction, &item.intended_nets, None) {
                 match hit {
-                    Ok((owner, name)) => found.push(Violation {
+                    Ok(hit) => found.push(Violation {
                         kind: Kind::RuleArea,
-                        message: format!("Restricted copper overlaps {name}."),
+                        message: format!("Restricted copper overlaps {}.", hit.text()),
                         at: item.at,
-                        items: vec![owner.into(), item.name.clone()],
+                        items: vec![hit.owner.into(), item.name.clone()],
                         nets: Vec::new(),
                     }),
                     Err(message) => Self::rule_area_error(message, found),
@@ -548,7 +900,8 @@ impl BoardView<'_> {
         }
     }
 
-    /// Report slot and layer-specific pad ring minima on the resolved copper geometry.
+    /// Report the ring minima of plated slots and pads on the resolved copper geometry. A pad with
+    /// its own land on some layers is measured on each of them.
     fn check_plated_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
         if let Ok(mouths) = self.plated_recess_mouths() {
             for mouth in mouths {
@@ -590,8 +943,8 @@ impl BoardView<'_> {
     /// Detect physical copper shorts across pads, straight tracks, vias and circular arcs.
     /// Reports one [`Kind::Short`] violation per copper island that joins distinct intended nets,
     /// including direct pad contacts and arcs touching foreign copper. Listed violations are
-    /// capped at [`MAX_LISTED`] (1,000); `report.total > report.violations.len()` indicates
-    /// truncation. The report carries the board's effective defaults and their sources, but
+    /// capped at [`MAX_LISTED`] (1,000); `report.next_offset` is set when findings were not
+    /// listed. The report carries the board's effective defaults and their sources, but
     /// physical shorts do not consult class-specific rules, so `class_rules` is absent. Does not
     /// run clearance, dimension, outline or courtyard DRC checks; refuses teardrop boards.
     /// Requires a complete unbroken conductor projection.
@@ -695,10 +1048,10 @@ impl BoardView<'_> {
 
     /// Shared island short detection used by both [`Self::copper_shorts`] and DRC. `intent` is
     /// the snapshot's `board_intent_memberships`, captured once by the caller.
-    fn collect_shorts(
+    fn collect_shorts<'a>(
         self,
         items: super::track::CopperItems<'_>,
-        members: &[Vec<usize>],
+        members: impl IntoIterator<Item = &'a Vec<usize>>,
         intent: &super::via_nets::Memberships,
         item_info: impl Fn(usize) -> (String, Point),
         found: &mut Findings,
@@ -1040,12 +1393,22 @@ pub(super) struct Outline {
 pub(super) struct OutlineEdge {
     drawing: Uuid,
     closed: bool,
-    start: Point,
-    end: Point,
+    pub(super) start: Point,
+    pub(super) end: Point,
     arc: Option<ArcEdge>,
 }
 
 impl OutlineEdge {
+    /// Whether a circular-arc edge enters the open interior of the axis-aligned box
+    /// `[min x, min y, max x, max y]`, by the exact sharp-core test DRC applies to rectangular
+    /// copper: tangency and boundary contact do not count. `None` for a straight edge.
+    pub(super) fn arc_enters_box(&self, area: [i64; 4]) -> Option<bool> {
+        let arc = self.arc?;
+        let corner = |x_nm, y_nm| Point { x_nm, y_nm };
+        let core = [corner(area[0], area[1]), corner(area[2], area[1]), corner(area[2], area[3]), corner(area[0], area[3])];
+        Some(Contour::quadrilateral(core).penetrates_arc(arc))
+    }
+
     /// Measure the shared gap to this straight or circular-arc edge and distinguish interior
     /// penetration from boundary contact.
     fn measure(&self, contour: &Contour) -> (f64, bool) {
@@ -1118,6 +1481,11 @@ fn outline_anchors(contour: &Contour) -> impl Iterator<Item = Point> + '_ {
 }
 
 impl Outline {
+    /// Boundary intersections make an individual drawing unsuitable as a circular routing guide.
+    pub(super) fn ambiguous_drawing(&self, drawing: Uuid) -> bool {
+        self.ambiguous.iter().any(|(_, drawings)| drawings.contains(&drawing))
+    }
+
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
         if self.cutout_error.is_some() {
@@ -1206,8 +1574,10 @@ impl Outline {
         self.cutout_error.is_none() && outline_anchors(contour).all(|point| self.on_board(point))
     }
 
-    /// Even-odd parity of the boundary-meeting components containing `point`.
-    fn on_board(&self, point: Point) -> bool {
+    /// Even-odd parity of the boundary-meeting components containing `point`: whether it is on
+    /// the board as DRC and fabrication see it. Only closed drawings count, so open outline paths
+    /// never change the answer; with no closed drawing nothing is on the board.
+    pub(super) fn on_board(&self, point: Point) -> bool {
         let mut seen = vec![false; self.component_count];
         let mut around = 0usize;
         for (polygon, &comp) in self.polygons.iter().zip(&self.component) {
@@ -1369,10 +1739,11 @@ impl BoardView<'_> {
 }
 
 impl Session {
-    /// Validate the board address and rules, then report findings without editing anything.
+    /// Validate the board address, rules and optional `offset`/`limit` page, then report every
+    /// finding's count and the requested page of the canonical order without editing anything.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
-        let (view, effective) = self.design_check_inputs(params)?;
-        Ok(json!(view.check_design_resolved(effective)))
+        let (view, effective, page) = self.design_check_inputs(params)?;
+        Ok(json!(view.check_design_resolved(effective, page)))
     }
 
     /// Refuse a design check's bad board address or rules without running the check, so the
@@ -1381,8 +1752,9 @@ impl Session {
         self.design_check_inputs(params).map(drop)
     }
 
-    /// The board view and rule overrides a design check reads, with the check's errors.
-    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective), CommandError> {
+    /// The board view, rule overrides and listed page a design check reads, with the check's
+    /// errors. The page fields are not rule overrides and are removed before rules resolve.
+    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Page), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
@@ -1394,9 +1766,12 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            fields.remove("board");
+            for name in ["board", "offset", "after", "limit", "fingerprint"] {
+                fields.remove(name);
+            }
         }
-        Ok((view, view.resolve_rules(&overrides)?))
+        let page = Page::from_params(params)?;
+        Ok((view, view.resolve_rules(&overrides)?, page))
     }
 }
 
@@ -1412,8 +1787,15 @@ pub(crate) mod short_tests;
 #[cfg(test)]
 mod hole_tests;
 
+#[cfg(test)]
+mod mask_tests;
+#[cfg(test)]
+mod parallel_tests;
+
 mod courtyard;
 mod holes;
+mod mask;
+mod parallel;
 pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
@@ -1432,7 +1814,15 @@ pub(super) use move_outline::MoveOutline;
 pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_OUTLINE_STEPS};
 
 mod job;
-pub use job::{CheckJob, CheckProgress, CheckSource};
+pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
+
+pub mod capability;
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};
+
+mod incremental_copper;
+pub use incremental_copper::CopperCheck;
+
+mod incremental_placement;
+pub use incremental_placement::{PlacementCheck, PlacementReuse};
