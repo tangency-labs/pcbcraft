@@ -14,9 +14,7 @@ use std::{
 use uuid::Uuid;
 
 use super::{
-    clearance::{
-        Authority, BindingMismatch, BoardGeometry, ClearanceQuery, ObjectKind, ObstacleId, Overlay, OverlayDecision, OverlayResults, QueryBinding,
-    },
+    clearance::{Authority, BindingMismatch, BoardGeometry, ClearanceQuery, ObjectKind, Overlay, OverlayDecision, OverlayResults, QueryBinding},
     drc::{Kind, Page, Report as DrcReport, Violation as DrcViolation},
     footprint_rule_area,
     geometry::Contour,
@@ -283,35 +281,24 @@ impl RoutingProposal {
 
     /// Project every proposed track and via into the shared [`Overlay`] and check clearance.
     pub fn check_overlay(&self, query: &ClearanceQuery) -> Result<ProposalOverlayReport, CommandError> {
-        let mut overlay = self.populate_overlay(query)?;
-        if !self.is_empty() {
+        let overlay = self.populate_overlay(query)?;
+        let results = if self.is_empty() {
+            Vec::new()
+        } else {
             let (candidate, _) = self.additions(&self.baseline()?)?;
             let view = candidate.board_view(self.authority.target()).ok_or_else(|| CommandError::NotFound("board unavailable".into()))?;
             let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
             self.require_zone_targets(&geometry)?;
-            overlay.include_contacts(&geometry)?;
-        }
-        let mut results = Vec::with_capacity(self.len());
+            let ids = self.tracks().map(|track| track.id).chain(self.vias().map(|via| via.id));
+            overlay.probe_completed(&geometry, ids)?
+        };
         let mut findings = Vec::new();
-        for entry in &self.tracks {
-            let contour = Contour::segment(entry.track.start, entry.track.end, entry.track.width_nm)?;
-            let probe = overlay.probe(&contour, &[entry.track.layer], Some(ObstacleId::Added(entry.track.id)))?;
+        for &(item_id, ref probe) in &results {
             for decision in &probe.decisions {
                 if decision.clearance_violation || decision.conflicting_nets {
-                    findings.push(ProposalOverlayFinding { item_id: entry.track.id, decision: decision.clone() });
+                    findings.push(ProposalOverlayFinding { item_id, decision: decision.clone() });
                 }
             }
-            results.push((entry.track.id, probe));
-        }
-        for entry in &self.vias {
-            let contour = via_contour(&entry.via);
-            let probe = overlay.probe(&contour, &self.copper_layers, Some(ObstacleId::Added(entry.via.id)))?;
-            for decision in &probe.decisions {
-                if decision.clearance_violation || decision.conflicting_nets {
-                    findings.push(ProposalOverlayFinding { item_id: entry.via.id, decision: decision.clone() });
-                }
-            }
-            results.push((entry.via.id, probe));
         }
         Ok(ProposalOverlayReport { authority: self.authority.clone(), checked_items: results.len(), results, findings })
     }

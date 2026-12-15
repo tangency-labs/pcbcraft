@@ -5,6 +5,7 @@ use crate::{
     ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_COPPER_LOCKED,
     board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+        clearance::ObstacleId,
         definition,
         setup::{LayerPurpose, Side},
         track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, DEFAULT_WIDTH_NM, Track, Via},
@@ -590,6 +591,75 @@ fn assigned_via_carries_intent_with_or_without_a_source() {
 
 fn segment(layer: Uuid, start: Point, end: Point) -> Track {
     Track { id: fresh_id().unwrap(), locked: false, layer, width_nm: DEFAULT_WIDTH_NM, start, end }
+}
+
+#[test]
+fn completed_bridge_contact_requires_independent_member_route() {
+    use crate::board::{
+        pad_groups::Group,
+        rules::SET_RULES,
+        user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+    };
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+
+    let BoardFixture { mut session, front, board, .. } = fixture_with_pairs(true, true, None);
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut project = session.snapshot().unwrap();
+    let target = project.board_target().unwrap();
+    let data = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let key = data.footprints()[0].key().unwrap();
+    let part = Arc::make_mut(data.definitions.get_mut(&key).unwrap());
+    part.format = definition::USER_ARTWORK_FORMAT.into();
+    part.pads[0].center = point(-1_000_000, 0);
+    part.pads[1].center = point(1_000_000, 0);
+    part.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    part.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: point(-900_000, -100_000), max: point(900_000, 100_000) },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    session.open_snapshot(project);
+    let mut rules = session.project().unwrap().board_view(target).unwrap().effective_rules().values;
+    rules.clearance_nm = 0;
+    session.apply(SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":session.revision()})).unwrap();
+    let query = session.clearance_query(target, 0).unwrap();
+    let lead = point(-1_000_000, 0);
+    let source = RoutingProposal::source_index_at(&query, front, lead).unwrap();
+    let route = |foreign: bool, feeder: bool, intent| {
+        let sign = if foreign { -1 } else { 1 };
+        let start = if foreign { point(lead.x_nm, -5_000_000) } else { lead };
+        let points = [start, point(lead.x_nm, sign * 1_000_000), point(0, sign * 1_000_000), point(0, sign * 225_000)];
+        let mut proposal = RoutingProposal::new(&query);
+        for pair in points.windows(2).skip(usize::from(!feeder)) {
+            let track = Track { width_nm: 250_000, ..segment(front, pair[0], pair[1]) };
+            proposal.add_track(track, intent, Some("member".into())).unwrap();
+        }
+        proposal
+    };
+    let blocked = |d: &OverlayDecision| matches!(d.obstacle, ObstacleId::Source(i) if query.is_tie_bridge(i)) && d.touches && d.clearance_violation;
+    for invalid in [route(false, false, Some(source)), route(true, true, None)] {
+        let report = invalid.check_overlay(&query).unwrap();
+        assert!(report.findings.iter().any(|f| blocked(&f.decision)));
+        assert!(invalid.check_drc().is_err());
+        let before = session.snapshot().unwrap();
+        assert!(session.apply_routing_proposal(&invalid).is_err());
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    let valid = route(false, true, None);
+    let overlay = valid.populate_overlay(&query).unwrap();
+    let last = ObstacleId::Added(valid.tracks().last().unwrap().id);
+    let item = overlay.object(last).unwrap();
+    assert!(overlay.probe(&item.contour, &item.layers, Some(last)).unwrap().decisions.iter().any(blocked));
+    let report = valid.check_overlay(&query).unwrap();
+    assert!(report.is_clean(), "{:?}", report.findings);
+    assert!(valid.check_drc().unwrap().introduces_no_new_findings());
+    session.apply_routing_proposal(&valid).unwrap();
+    assert_eq!(session.project().unwrap().board.tracks.len(), 3);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert!(session.project().unwrap().board.tracks.is_empty());
 }
 
 #[test]
