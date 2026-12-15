@@ -639,8 +639,8 @@ to `target_length_nm`, or a matching-group `member` to its `group`'s target as
 `side` is seen looking from the segment's start point to its end point on
 screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
 that would break clearance, the spacing to same-net copper the segment does not
-already touch, or the board edge clearance, or that would touch copper the segment
-already joins, are
+already touch, or the board edge clearance, or that would reach into a pad or via
+the segment already joins, are
 refused, naming what the bump would reach; [Length tuning](pcb/length-tuning.md)
 lists each refusal and what it reports. A segment or range too short and a length outside the amplitude
 limits are refused with a reason too. The reply reports the bumps, the
