@@ -125,7 +125,13 @@ fn parse_mg(text: &str) -> Result<f64, &'static str> {
 }
 
 /// The mass of one part as `variant` lists it. `None` for a part that is left out of the BOM and
-/// has no mass: a test point or a fiducial is not missing one.
+/// has no mass: a test point or a fiducial is not missing one. Where `variant` substitutes the
+/// part, its **Mass** counts only when the variant overrides that field; otherwise the part is
+/// reported without a mass and with the reason.
+///
+/// # Errors
+///
+/// [`CommandError::Unavailable`] when the variant cannot resolve the part.
 fn part_mass(base: &PartInstance, variant: Option<&Variant>) -> Result<Option<PartMass>, CommandError> {
     let effective = variant.map(|variant| variant.effective(base)).transpose().map_err(CommandError::Unavailable)?;
     let part = effective.as_deref().unwrap_or(base);
@@ -134,12 +140,12 @@ fn part_mass(base: &PartInstance, variant: Option<&Variant>) -> Result<Option<Pa
     if field.is_none() && part.metadata.attributes.exclude_from_bom {
         return Ok(None);
     }
-    // The mass typed on the Base part is not that of the part a variant puts in its place.
+    // A substituted part counts only a mass the variant overrides. Whether the field came from
+    // Base or from the substitute's library, and whatever its value, it was not entered for this
+    // build, so the rule does not depend on comparing it with Base's.
     let replaced = |id: &str| {
         variant.is_some_and(|variant| {
-            variant.substitutions.contains_key(&base.ordinal)
-                && base.metadata.fields.get(id) == part.metadata.fields.get(id)
-                && !variant.overrides.get(&base.ordinal).is_some_and(|fields| fields.contains_key(id))
+            variant.substitutions.contains_key(&base.ordinal) && !variant.overrides.get(&base.ordinal).is_some_and(|fields| fields.contains_key(id))
         })
     };
     let mass = match field {
@@ -160,7 +166,10 @@ fn part_mass(base: &PartInstance, variant: Option<&Variant>) -> Result<Option<Pa
 impl BoardView<'_> {
     /// Weigh the laminate and the copper of each layer. The laminate fills the Board Outline less its
     /// cutouts over the thickness of the dielectric layers, or of the finished board less its
-    /// copper when a dielectric has no thickness. Drilled holes are not taken out.
+    /// copper when a dielectric has no thickness. Drilled holes are not taken out. Copper is
+    /// counted as drawn, so copper that the design check reports off the board or inside a
+    /// cutout still adds to its layer. A layer whose copper or thickness is unknown carries the
+    /// reason, and so does the bare board's total.
     fn bare_board(self, laminate_density_kg_m3: i64) -> BareBoard {
         let strata = self.setup().map_or(&[][..], |setup| &setup.stackup().strata);
         let layers = self.layers();

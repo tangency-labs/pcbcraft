@@ -14,8 +14,9 @@ add it with the part's other fields. For many parts at once, use the component
 table or [`part.set_fields`](../automation/part-commands.md).
 
 An assembly variant can override the field like any other. Where a variant
-substitutes another part, the Base part's mass is not used: override **Mass** for
-that part too.
+substitutes another part, override **Mass** for that part too: without the
+override the part is listed without a mass, whether the field comes from the
+Base part or from the substitute's library.
 
 ## Command
 
@@ -33,7 +34,7 @@ The reply's `mass` holds masses in milligrams:
 | Field | Meaning |
 | --- | --- |
 | `bare_board` | `mass_mg`, `laminate_mass_mg`, and for each copper layer its `area_nm2`, `thickness_nm` and `mass_mg`. |
-| `parts` | Every fitted part with its `mass_mg` and the `source` it came from. `component` is the **Mass** field. |
+| `parts` | Every fitted part with its `component` ID (such as `component-1`), `reference`, `value`, `mass_mg` and `source`. `source` is `"component"` when the part's **Mass** field, or the variant's override of it, supplies the mass, and `null` when the part has no usable mass. |
 | `parts_mass_mg` | Sum of the parts with a mass. |
 | `missing` | References of the fitted parts without a usable mass. |
 | `total_mass_mg` | The bare board and the parts with a mass, or `null` when the bare board is not known. |
@@ -49,6 +50,8 @@ A figure that cannot be derived has `value` `null` and the reason in
   less the copper is used.
 - **Copper:** the joined area of tracks, pads, vias, pours and etched artwork on
   each layer, times the layer's thickness and 8960 kg/m³. Pour the zones first.
+  Copper is counted as drawn: copper that the design check reports outside the
+  board or inside a cut-out still adds to the mass, so clear those findings first.
 - **Parts:** everything the build fits, placed on the board or not. A part that
   is left out of the BOM counts only if it has a mass.
 
