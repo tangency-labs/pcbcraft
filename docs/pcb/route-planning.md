@@ -603,6 +603,11 @@ route, and the command turns it into two coupled tracks and checks them.
   limits that both share. Without a class it is the board's preferred via.
   The board models through vias only, which span every copper layer; blind, buried and micro
   vias are not offered yet.
+- **Where the tracks converge.** A fan either turns towards its partner next to the pad and
+  then runs out with it (`pads`), or leaves the pad straight and turns in next to the coupled
+  run (`pair`). `start_converge` and `end_converge` choose one for each end. Without them the
+  command takes `pads` unless that fan comes within clearance of other copper, so close pads
+  of a small part leave straight and converge farther out.
 
 The command refuses, with the board, revision and history unchanged:
 
@@ -663,25 +668,29 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    two partner pads are exactly as near, the start is refused as ambiguous; start from the other
    member's pad instead. A pad on no saved pair, or on a pair awaiting review, is refused with a
    status-bar message.
-2. The centerline starts midway between the points where tracks meet the two pads, normally their
-   centres, and follows the pointer in the single-track posture: a straight leg and a 45° leg,
-   swapped with **/**. **Ctrl+/** switches to a horizontal and a vertical leg, with 90° corners, and
-   back, as for single tracks. A leg that would turn back on the route by more than 90° takes the
-   other order. Click to fix the vertices up to the pointer; **Backspace** removes the last one.
-   Free points snap to the
-   view's grid laid from that midpoint, not from the board origin, so a pair leaves pads whose
-   midpoint is off the grid in whole grid steps. A leg whose 45° or straight part would be
-   shorter than half the pair pitch runs without it; at end pads the fans take up that offset.
-   With a corner radius, a leg that would bend at the last fixed vertex where the arcs have no
-   room runs straight on from it first and bends later. **O** switches to a sideways offset: the
-   route keeps its direction and steps over to the pointer's line, early or late with **/**. If the
-   pointer is too near for the two bends, the next vertex moves ahead as far as they need. **O**
-   again turns towards the pointer as before.
-3. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
+2. Until the next click, the pair starts at the pointer and each track fans out from its pad
+   to it. **/** switches whether the tracks converge next to the pads or next to the pair
+   (`start_converge`). Click where the pair should start running together.
+3. From there the centerline follows the pointer in the single-track posture: a straight leg
+   and a 45° leg, swapped with **/**. **Ctrl+/** switches to a horizontal and a vertical leg,
+   with 90° corners, and back, as for single tracks. A leg that would turn back on the route by
+   more than 90° takes the other order. Click to fix the vertices up to the pointer;
+   **Backspace** removes the last one, the join last of all. Free points snap to the view's
+   grid laid from the midpoint between the points where tracks meet the two pads, normally
+   their centres, not from the board origin, so a pair leaves pads whose midpoint is off the
+   grid in whole grid steps. A leg whose 45° or straight part would be shorter than half the
+   pair pitch runs without it; at end pads the fans take up that offset. With a corner radius,
+   a leg that would bend at the last fixed vertex where the arcs have no room runs straight on
+   from it first and bends later. **O** switches to a sideways offset: the route keeps its
+   direction and steps over to the pointer's line, early or late with **/**. If the pointer is
+   too near for the two bends, the next vertex moves ahead as far as they need. **O** again
+   turns towards the pointer as before.
+4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
+   Clicked before the join, the centerline runs from the start pads' midpoint instead.
    **Enter**, **End** or a double-click finishes at the fixed vertices without end pads.
    **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
-4. To change layers, press **V** (or **PgUp**/**PgDn** for the front or back copper, as for a
+5. To change layers, press **V** (or **PgUp**/**PgDn** for the front or back copper, as for a
    single track), as in KiCad's pair router: the pointer's centerline point becomes a fixed
    vertex with a via pair on it, the view's active layer follows and the route continues on the
    other layer. **V** again at the same point takes the pair back. **Backspace** removes the
@@ -695,8 +704,9 @@ When the command refuses the current centerline, its reason is shown in the stat
 last accepted preview stays dimmed; the pointer is never blocked. A result for an older
 pointer position or revision is not drawn as current, and an edit from another client drops the
 draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Switch layer**
-(the via pair at the menu's opening point), **Flip pair posture**, **90° corners**, **Step sideways** or **Turn towards the
-pointer**, the two corner radius steps and **Cancel**.
+(the via pair at the menu's opening point), **Flip pair posture** (**Switch where the tracks
+converge** before the join), **90° corners**, **Step sideways** or **Turn towards the pointer**,
+the two corner radius steps and **Cancel**.
 
 **Pair width** and **Pair gap** take the place of the track and via sizes in the ribbon while the
 tool is armed. At each start they
@@ -801,7 +811,8 @@ usually refused because the tracks would cross neighbouring pads.
 The command refuses, with the board, revision and history unchanged, when a start is on no net,
 two starts share a net, `gap_nm` is below the clearance between two neighbours, a bend is too
 short for the width of the bundle, or a track would come within clearance of another track, of
-other copper or of the board edge. The message names the nets, the segment or the obstacle. The
+other copper or of the board edge. The command also refuses when separate sections of the coupled run
+would bring neighbours closer than the requested gap. The message names the nets, the segment or the obstacle. The
 tracks then pass the same checks as `pcb.add_tracks`, and `dry_run` runs all of them without
 changing anything.
 

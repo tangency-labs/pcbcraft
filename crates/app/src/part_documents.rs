@@ -459,7 +459,17 @@ impl PcbApp {
     }
     /// Geometry editors expose computed users and the same part document creation path, then
     /// the offer to update parts that still use an earlier revision ([`Self::part_update_actions`]).
+    /// A document opened from a placed part first names where Publish writes, even when it is a
+    /// reused draft without a published revision; users, part creation and the update offer need one.
     pub(crate) fn part_drawing_actions(&mut self, ui: &mut egui::Ui, document: u64) {
+        // The strip paints its own surface, so it needs no panel frame behind it.
+        if let Some((origin, source)) = self.library_editors.origin(document) {
+            use pcbcraft_chrome::workspace::ToolIcon;
+            let registered = source.and_then(|source| self.library_sources.registered.iter().find(|entry| entry.source == source));
+            let line = origin.editor_line(registered.map_or(origin.key.library.as_str(), |entry| entry.name.as_str()));
+            let icon = if origin.key.kind == Kind::Symbol { ToolIcon::Symbol } else { ToolIcon::Footprint };
+            pcbcraft_chrome::workspace::info_strip(ui, icon, &line);
+        }
         let Some((kind, address)) = self.library_editors.published_drawing(document) else { return };
         let used: Vec<_> = self
             .session
