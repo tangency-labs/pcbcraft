@@ -207,8 +207,24 @@ impl Overlay<'_> {
         Ok(())
     }
 
-    /// For a completed proposal only, include intent reached through the entire contact island.
-    pub(in crate::board) fn include_contacts(&mut self, geometry: &BoardGeometry) -> Result<(), CommandError> {
+    /// Consume a completed proposal overlay so its physical proof cannot survive an edit.
+    pub(in crate::board) fn probe_completed(
+        mut self,
+        geometry: &BoardGeometry,
+        ids: impl Iterator<Item = Uuid>,
+    ) -> Result<Vec<(Uuid, OverlayResults)>, CommandError> {
+        let routes = self.include_contacts(geometry)?;
+        ids.map(|id| {
+            let route = *routes.get(&id).ok_or_else(|| CommandError::NotFound("missing candidate route".into()))?;
+            let probe = self.probe_inner(&route.contour, &route.layers, Some(ObstacleId::Added(id)), Some((&geometry.tie_clearance, route)))?;
+            Ok((id, probe))
+        })
+        .collect()
+    }
+
+    /// Keep physical routes separate from membership augmented with declared intent.
+    fn include_contacts<'a>(&mut self, geometry: &'a BoardGeometry) -> Result<BTreeMap<Uuid, &'a Object>, CommandError> {
+        let mut physical = BTreeMap::new();
         let route_id = |item: &Object| match item.kind {
             ObjectKind::Track | ObjectKind::Via => Uuid::parse_str(&item.name).ok(),
             _ => None,
@@ -233,6 +249,7 @@ impl Overlay<'_> {
                 nets.sort_unstable();
                 nets.dedup();
                 if let Some(added) = self.added.get_mut(&id) {
+                    physical.insert(id, item);
                     added.intended_nets = nets;
                 } else if let Some(&index) = sources.get(&id) {
                     let original = &self.query.objects()[index];
@@ -244,7 +261,7 @@ impl Overlay<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(physical)
     }
 
     /// Delete a previously added obstacle, releasing its overlay slot without editing the model.
@@ -290,12 +307,22 @@ impl Overlay<'_> {
     /// Apply the shared exact predicates after candidate lookup, combining all contacted intent.
     /// An inherited object is replaced by the probe and excluded, including its old location.
     pub fn probe(&self, contour: &Contour, layers: &[Uuid], intended_from: Option<ObstacleId>) -> Result<OverlayResults, CommandError> {
+        self.probe_inner(contour, layers, intended_from, None)
+    }
+
+    fn probe_inner(
+        &self,
+        contour: &Contour,
+        layers: &[Uuid],
+        intended_from: Option<ObstacleId>,
+        completed: Option<(&TieClearance, &Object)>,
+    ) -> Result<OverlayResults, CommandError> {
         let unchanged = |id| matches!(id, ObstacleId::Source(index) if !self.changed.contains_key(&index));
         // A changed overlay can sever a source route's original path to its net even when
         // the touching route itself is unchanged. Pad terminals have independent intent.
         let policy = &self.query.geometry.tie_clearance;
         let mut affected_islands = BTreeSet::new();
-        if !policy.bridges.is_empty() && self.changed.is_empty() {
+        if completed.is_none() && !policy.bridges.is_empty() && self.changed.is_empty() {
             if let Some(ObstacleId::Source(index)) = intended_from {
                 affected_islands.extend(policy.logical_island(index));
             }
@@ -353,7 +380,17 @@ impl Overlay<'_> {
                 let required = policy_query.obstacle_clearance(&connected, item);
                 let gap = contour.clearance_gap(&item.contour, gap, required as f64);
                 let mut d = decision(None, 0, gap, &connected, self.query.probe_contact_nets(item), false, required);
-                policy.apply_probe(&mut d, item, bridge_net, incoming_pad.map(|(pad, _)| pad), unchanged(id));
+                if let Some((ties, route)) = completed {
+                    // Only the exact bridge pair gets an exemption. Never clear conflicts
+                    // discovered from declarations or other contacts on this island.
+                    if d.touches
+                        && let Some(bridge) = ties.bridges.get(&item.name)
+                    {
+                        d.clearance_violation = !ties.approves_bridge_contact(bridge, route);
+                    }
+                } else {
+                    policy.apply_probe(&mut d, item, bridge_net, incoming_pad.map(|(pad, _)| pad), unchanged(id));
+                }
                 let d = if item.mechanical { d.mechanical_clearance() } else { d };
                 OverlayDecision {
                     obstacle: id,
