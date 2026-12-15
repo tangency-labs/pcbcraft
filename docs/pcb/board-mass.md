@@ -34,11 +34,11 @@ The reply's `mass` holds masses in milligrams:
 | Field | Meaning |
 | --- | --- |
 | `bare_board` | `mass_mg`, `laminate_mass_mg`, and for each copper layer its `area_nm2`, `thickness_nm` and `mass_mg`. |
-| `parts` | Every fitted part with its `component` ID (such as `component-1`), `reference`, `value`, `mass_mg` and `source`. `source` is `"component"` when the part's **Mass** field, or the variant's override of it, supplies the mass, and `null` when the part has no usable mass. |
+| `parts` | Every fitted part, except a part left out of the BOM with no **Mass** field (such as a test point or fiducial), with its `component` ID (such as `component-1`), `reference`, `value`, `mass_mg` and `source`. `source` is `"component"` when the part's **Mass** field, or the variant's override of it, supplies the mass, and `null` when the part has no usable mass. |
 | `parts_mass_mg` | Sum of the parts with a mass. |
 | `missing` | References of the fitted parts without a usable mass. |
 | `total_mass_mg` | The bare board and the parts with a mass, or `null` when the bare board is not known. |
-| `complete` | `true` only when the total covers the bare board and every fitted part. |
+| `complete` | `true` only when the total covers the bare board and every listed part. Parts left out of the BOM without a **Mass** field are not listed, so they never make the report incomplete. |
 
 A figure that cannot be derived has `value` `null` and the reason in
 `unavailable`.
