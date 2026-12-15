@@ -3344,6 +3344,36 @@ fn finish_drc(h: &mut Harness<'_, PcbApp>) {
     panic!("checker did not complete");
 }
 
+/// Deliver a save before the first checker poll. Only completion or explicit Escape may
+/// release focus for the one-shot review, and a published report must survive the switch.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn automatic_review_waits_for_drc_completion_or_escape() {
+    for cancel in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = manufacturing::pending_canvas_export();
+        let ctx = h.ctx.clone();
+        h.run();
+        let app = h.state_mut();
+        let board = app.views.active.id();
+        app.run_drc();
+        let path = dir.path().join("canvas.zip");
+        std::fs::write(&path, app.fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+        app.fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path))).unwrap();
+        app.fabrication_exports.poll().unwrap();
+        app.open_saved_fabrication_when_ready(&ctx);
+        assert_eq!(app.views.active.id(), board);
+        assert!(app.fabrication_exports.auto_open_pending());
+        assert!(app.views.active.board.drc.pending());
+        if cancel {
+            h.key_press(Key::Escape);
+        }
+        finish_drc(&mut h);
+        manufacturing::assert_canvas_review(&mut h, board);
+        assert_eq!(h.state().views.active.board.drc.report().is_some(), !cancel);
+    }
+}
+
 /// Inspect › DRC checks the board without editing it and lists its findings; clicking one
 /// frames its objects. An edit marks the result out of date until it is run again.
 #[test]

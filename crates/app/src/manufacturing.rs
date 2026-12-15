@@ -3,7 +3,7 @@ mod check;
 mod files;
 mod pane;
 
-use crate::{Dialog, PcbApp, ViewId, canvas_camera::Camera, editor_windows};
+use crate::{Dialog, PcbApp, ViewId, board_outputs::AutoReview, canvas_camera::Camera, editor_windows};
 pub(super) use check::Checks;
 pub(super) use files::Files;
 use pcbcraft_chrome::workspace::{self, Placement, RibbonTool, ToolIcon};
@@ -215,8 +215,8 @@ impl PcbApp {
             || self.views.hosts.keys().any(|&host| self.host_catalog_is_modal(host) || self.host_catalog_is_dragging(host))
     }
 
-    /// Leave focus alone during an inline draft, dialog, native picker, workspace drag,
-    /// modal catalog, project operation, save or package read.
+    /// Leave focus alone during an inline draft, board check, dialog, native picker,
+    /// workspace drag, modal catalog, project operation, save or package read.
     /// Only the current export can start, once, on the first unblocked frame.
     pub(super) fn open_saved_fabrication_when_ready(&mut self, ctx: &egui::Context) {
         if !self.fabrication_exports.auto_open_pending() {
@@ -242,7 +242,7 @@ impl PcbApp {
     /// the active view. Preconditions are checked and the review worker is started before the
     /// layout or focus changes, so a refusal or a worker that cannot start leaves the workspace
     /// unchanged. Once the pane exists, the started worker is bound to it.
-    fn open_exported_fabrication_package(&mut self, ctx: &egui::Context, path: std::path::PathBuf, save: std::sync::Weak<()>) -> Result<(), String> {
+    fn open_exported_fabrication_package(&mut self, ctx: &egui::Context, path: std::path::PathBuf, save: AutoReview) -> Result<(), String> {
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         let started = self.manufacturing_files.start(ctx, Some(path), directory)?;
         let existing = if self.views.active.manufacturing.is_some() {
@@ -273,7 +273,7 @@ impl PcbApp {
             self.views.active.id()
         };
         let state = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).ok_or("Manufacturing pane is unavailable.")?;
-        self.manufacturing_files.adopt(started, id, &state.binding, save);
+        self.manufacturing_files.adopt(started, id, &state.binding, Some(save));
         state.failure = None;
         Ok(())
     }
@@ -305,8 +305,9 @@ impl PcbApp {
     }
 
     /// Install finished work only in the review that started it, including when that pane is
-    /// inactive. A connectivity report is dropped when its pane closed or now shows a different
-    /// package; one checked before a later edit is installed and shown as out of date.
+    /// inactive. A project switch discards both success and failure of an automatic read, not
+    /// a manual read or the displayed package. Drop a connectivity report if its pane closed or
+    /// now shows a different package; show a report from before a later edit as out of date.
     pub(super) fn poll_manufacturing(&mut self, ctx: &egui::Context) {
         if let Some(finished) = self.manufacturing_checks.poll() {
             if let Some(state) = self
@@ -323,7 +324,12 @@ impl PcbApp {
             }
             self.repaint_editors(ctx);
         }
-        let Some((id, binding, after_export, completion)) = self.manufacturing_files.poll() else { return };
+        let Some((id, binding, save, completion)) = self.manufacturing_files.poll() else { return };
+        if save.as_ref().is_some_and(|save| !save.source.current(&self.session)) {
+            // The pane can survive a project switch. Stop showing the busy state there.
+            self.repaint_editors(ctx);
+            return;
+        }
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()).filter(|state| Arc::ptr_eq(&state.binding, &binding))
         else {
             return;
@@ -332,7 +338,7 @@ impl PcbApp {
             Ok(Some(opened)) => state.install(opened),
             Ok(None) => {}
             Err(error) => {
-                if after_export {
+                if save.is_some_and(|save| save.binding.upgrade().is_some()) {
                     self.message = Some(format!("{EXPORT_OPEN_ERROR}{error}"));
                 }
                 state.failure = Some(error);

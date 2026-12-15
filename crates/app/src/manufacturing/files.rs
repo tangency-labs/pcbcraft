@@ -1,5 +1,6 @@
 //! A pending file operation belongs to the view that requested it.
 use super::Opened;
+use crate::board_outputs::AutoReview;
 use pcbcraft_engine::board::fabrication::review::{MAX_ZIP_BYTES, Package};
 use std::sync::{
     Arc, Weak,
@@ -12,7 +13,7 @@ type Completion = Result<Option<Arc<Opened>>, String>;
 struct Job {
     owner: crate::ViewId,
     binding: Weak<()>,
-    save: Weak<()>,
+    save: Option<AutoReview>,
     result: Receiver<Completion>,
 }
 
@@ -45,7 +46,7 @@ impl Files {
         directory: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
         let started = self.start(ctx, path, directory)?;
-        self.adopt(started, owner, binding, Weak::new());
+        self.adopt(started, owner, binding, None);
         Ok(())
     }
 
@@ -84,12 +85,13 @@ impl Files {
     }
 
     /// Bind a worker to its pane. Only automatic reads have a link to a saved destination.
-    pub(super) fn adopt(&mut self, started: Started, owner: crate::ViewId, binding: &Arc<()>, save: Weak<()>) {
+    pub(super) fn adopt(&mut self, started: Started, owner: crate::ViewId, binding: &Arc<()>, save: Option<AutoReview>) {
         self.0 = Some(Job { owner, binding: Arc::downgrade(binding), save, result: started.0 });
     }
 
-    /// Deliver at most one result. A switched, closed or replaced pane cannot adopt it.
-    pub(super) fn poll(&mut self) -> Option<(crate::ViewId, Arc<()>, bool, Completion)> {
+    /// Release the slot and deliver at most one result to a live pane. Keep the automatic
+    /// source for the caller to validate, even when the save no longer owns global status.
+    pub(super) fn poll(&mut self) -> Option<(crate::ViewId, Arc<()>, Option<AutoReview>, Completion)> {
         let job = self.0.as_ref()?;
         let completion = match job.result.try_recv() {
             Ok(result) => result,
@@ -97,8 +99,7 @@ impl Files {
             Err(TryRecvError::Disconnected) => Err("Opening the fabrication package stopped before it completed.".into()),
         };
         let job = self.0.take()?;
-        // A replaced save can still report a pane error, but no longer owns the global status.
-        Some((job.owner, job.binding.upgrade()?, job.save.upgrade().is_some(), completion))
+        Some((job.owner, job.binding.upgrade()?, job.save, completion))
     }
 }
 

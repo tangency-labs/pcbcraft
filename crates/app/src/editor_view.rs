@@ -1279,12 +1279,17 @@ impl EditorView {
         }
     }
 
-    /// Input that suspending this view would discard. Merely arming a drawing, routing or
-    /// wiring tool without entering any points does not hold up automatic review.
+    /// Input and checks that suspending this view would discard, including completed work
+    /// still waiting to be polled. An armed tool without points does not hold up review.
     pub(super) fn has_pending_input(&self) -> bool {
         use crate::schematic_canvas::Tool;
         let board = &self.board;
-        board.draft.is_some()
+        #[cfg(not(target_arch = "wasm32"))]
+        if board.reference_check.pending() {
+            return true;
+        }
+        board.drc.pending()
+            || board.draft.is_some()
             || board.reference_drag.is_some()
             || board.movement.has_pending_edit()
             || board.placement.is_some()

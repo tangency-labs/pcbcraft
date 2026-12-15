@@ -1343,6 +1343,95 @@ fn pending_save_defers_review_until_replacement_or_cancellation() {
     }
 }
 
+/// Hold delivery across New Project or a reopen with the pane and its previous package still live.
+/// An expired save remains automatic; a manual read is independent of the project.
+#[test]
+fn project_switch_discards_automatic_package_and_error_but_not_manual_reads() {
+    use crate::board_outputs::Outcome;
+    enum Read {
+        Success,
+        Failure,
+        SupersededFailure,
+        SameBoardReopened,
+        Manual,
+    }
+    use Read::*;
+    for read in [Success, Failure, SupersededFailure, SameBoardReopened, Manual] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = pending_canvas_export();
+        let ctx = h.ctx.clone();
+        let board = h.state().views.active.id();
+        let previous = dir.path().join("previous.zip");
+        let next = dir.path().join("next.zip");
+        std::fs::write(&previous, h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes()).unwrap();
+        if matches!(read, Failure | SupersededFailure) {
+            std::fs::create_dir(&next).unwrap();
+        } else {
+            std::fs::copy(&previous, &next).unwrap();
+        }
+        h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        let view = h.state().views.active.id();
+        open_package(&mut h, view, &previous);
+        let app = h.state_mut();
+        if matches!(read, Manual) {
+            app.fabrication_exports.complete_captured(Ok(Outcome::Cancelled)).unwrap();
+            app.fabrication_exports.poll().unwrap();
+            app.open_fabrication_package(&ctx, view, Some(next.clone())).unwrap();
+        } else {
+            app.fabrication_exports.complete_captured(Ok(Outcome::Saved(next.clone()))).unwrap();
+            app.fabrication_exports.poll().unwrap();
+            app.open_saved_fabrication_when_ready(&ctx);
+        }
+        assert_eq!(inspect_pane(app, view)["reading"], true);
+        if matches!(read, SupersededFailure) {
+            queue_off_save(&mut h);
+            h.state_mut().fabrication_exports.complete_captured(Ok(Outcome::Saved(next))).unwrap();
+            h.state_mut().fabrication_exports.poll().unwrap();
+        }
+        // No frame (and therefore no reader poll) between dispatch and replacement.
+        let app = h.state_mut();
+        app.activate_editor(&ctx, board);
+        if matches!(read, SameBoardReopened) {
+            app.session.open_snapshot(app.session.snapshot().unwrap());
+            app.views.bind_opened_project(&app.session);
+        } else {
+            app.run("project.new", &json!({"name":"Replacement","create_board":true}));
+            assert_eq!(app.session.project().unwrap().name, "Replacement");
+        }
+        app.message = Some("Replacement status".into());
+        assert_eq!(inspect_pane(app, view)["reading"], true);
+        let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+        assert_eq!(state["reading"], false);
+        assert_eq!(state["package"]["filename"], if matches!(read, Manual) { "next.zip" } else { "previous.zip" });
+        assert!(state["error"].is_null());
+        assert_eq!(h.state().message.as_deref(), Some("Replacement status"));
+    }
+}
+
+/// Delivery checks the project opening and board identity, not the edit revision.
+#[test]
+fn automatic_package_read_survives_an_edit_after_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    save_during_preferences(&mut h, &dir.path().join("edited.zip"));
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.dialog = Dialog::None;
+    app.open_saved_fabrication_when_ready(&ctx);
+    let view = app.views.active.id();
+    assert_eq!(inspect_pane(app, view)["reading"], true);
+    let revision = app.session.revision();
+    app.session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at":{"x_nm":-2_500_000,"y_nm":-1_000_000},"via_diameter_nm":700_000,"via_drill_nm":356_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    let state = wait_for_pane(&mut h, view, |state| state["reading"] == false);
+    assert_eq!(state["package"]["filename"], "edited.zip");
+}
+
 #[test]
 fn superseded_read_failure_stays_in_its_pane_after_a_same_path_off_save() {
     let dir = tempfile::tempdir().unwrap();

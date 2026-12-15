@@ -133,6 +133,14 @@ struct SavedFabrication {
     binding: std::sync::Arc<()>,
 }
 
+/// An automatic reader belongs to the captured project even if a later save replaces its
+/// destination. Only the latest save can still report an opening error in the status bar.
+#[derive(Debug)]
+pub(super) struct AutoReview {
+    pub source: Source,
+    pub binding: std::sync::Weak<()>,
+}
+
 /// The single export slot and the most recent successful desktop destination.
 #[derive(Debug, Default)]
 pub(crate) struct Exports {
@@ -205,7 +213,7 @@ impl Exports {
 
     /// Wait out temporary blockers, but discard stale intent even while blocked. Consume
     /// before trying the reader so a real failure never retries or clears Last export.
-    pub(super) fn take_auto_open(&mut self, session: &Session, blocked: bool) -> Option<(PathBuf, std::sync::Weak<()>)> {
+    pub(super) fn take_auto_open(&mut self, session: &Session, blocked: bool) -> Option<(PathBuf, AutoReview)> {
         let saved = self.latest.as_mut().filter(|saved| saved.open_in_viewer)?;
         if !saved.source.current(session) {
             saved.open_in_viewer = false;
@@ -215,7 +223,7 @@ impl Exports {
             return None;
         }
         saved.open_in_viewer = false;
-        Some((saved.path.clone(), std::sync::Arc::downgrade(&saved.binding)))
+        Some((saved.path.clone(), AutoReview { source: saved.source, binding: std::sync::Arc::downgrade(&saved.binding) }))
     }
 
     /// Start desktop publication or request a browser download from the capture. Refuses while
