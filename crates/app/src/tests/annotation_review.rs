@@ -434,6 +434,34 @@ fn duplicate_merge_harness(first_locked: bool, second_locked: bool) -> (Harness<
     (h, sheet_name)
 }
 
+/// A proposed rename cannot enable Annotate while other parts outside the selection share
+/// a designator. Both ordinary and renumber previews point to a project-wide repair.
+#[test]
+fn annotate_selection_blocks_renames_for_outside_duplicates() {
+    let (mut h, sheet_name) = duplicate_merge_harness(false, false);
+    let project = h.state().session.project().unwrap();
+    let placeholder = project.all_symbols().find(|unit| project.component(unit).unwrap().reference() == "R?").unwrap().id();
+    h.state_mut().views.active.schematic.selection = pcbcraft_engine::selection::Selection::one_symbol(placeholder);
+    h.run();
+    let revision = h.state().session.revision();
+    open(&mut h);
+    click(&mut h, "Selection: 1 part");
+    for renumber in [false, true] {
+        if renumber {
+            click(&mut h, "Renumber all unlocked part instances");
+        }
+        h.get_by_label(&format!("R? → R2 · {sheet_name}"));
+        h.get_by_label("R5 is used by 2 parts outside this scope. Choose Entire project and Reset duplicates only.");
+        assert!(h.get_by_label("Annotate").accesskit_node().is_disabled());
+        assert_eq!(h.state().session.revision(), revision);
+    }
+    click(&mut h, "Entire project");
+    click(&mut h, "Reset duplicates only");
+    h.get_by_label(&format!("R5 → R2 · {sheet_name}"));
+    assert!(!h.get_by_label("Annotate").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 /// Opening a merged project with duplicate `R5` shows a persistent notice that survives saving,
 /// opens Annotate in Reset duplicates only mode, repairs only the duplicate in one undo step,
 /// clears the notice, and restores both bytes and notice on Undo.

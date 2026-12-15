@@ -299,6 +299,64 @@ fn reset_duplicates_refuses_stale_token() {
     assert_eq!(encode_packed(session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Ordinary numbering and renumbering must flag duplicates wholly outside the sheet or
+/// selection before Apply, without adding the other parts to the proposal.
+#[test]
+fn scoped_renames_report_outside_duplicates_before_apply() {
+    let mut base = Session::default();
+    base.apply("project.new", &json!({})).unwrap();
+    let first = base.project().unwrap().sheet_target().id();
+    base.apply(CREATE_SHEET, &json!({"name":"Second","expected_revision":base.revision()})).unwrap();
+    let second = base.project().unwrap().sheets().nth(1).unwrap().target.id();
+    let a = place(&mut base, PLACE_RESISTOR, json!({"sheet":first,"x_nm":0,"y_nm":0}));
+    let b = place(&mut base, PLACE_RESISTOR, json!({"sheet":first,"x_nm":4_000_000,"y_nm":0}));
+    let selected = place(&mut base, PLACE_RESISTOR, json!({"sheet":second,"x_nm":0,"y_nm":0}));
+    let project = base.project().unwrap();
+    let [a, b, selected] = [a, b, selected].map(|sym| project.all_symbols().find(|u| u.id() == sym).unwrap().component);
+    let claimants = [a, b].map(|id| project.components[&id].id());
+    let target = project.components[&selected].id();
+    for (current, renumber) in [("R?", false), ("R7", true)] {
+        let mut session = open_docs(&merge_duplicate_references(&base, &[(a, "R5"), (b, "R5"), (selected, current)]));
+        let revision = session.revision();
+        for mut params in [json!({"sheet":second}), json!({"part_instances":[target]})] {
+            if renumber {
+                params["options"] = json!({"renumber_unlocked":true});
+            }
+            let preview = session.execute(PREVIEW, &params).unwrap();
+            let review = &preview["annotation_preview"];
+            assert_eq!(review["errors"], json!([{"code":"duplicate_reference","reference":"R5","part_instances":claimants}]));
+            let rows = review["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["part_instance"], target);
+            assert_eq!(rows[0]["current"], current);
+            assert_eq!(rows[0]["proposed"], "R1");
+            assert!(matches!(
+                session.apply(APPLY, &json!({"token":preview["token"]})),
+                Err(CommandError::Unavailable(message)) if message.contains("resolve the annotation preview errors")
+            ));
+            assert_eq!(session.revision(), revision);
+        }
+    }
+}
+
+/// A scoped no-op still consumes its token without publishing, even when renumbering
+/// considered an eligible part but allocated its original number.
+#[test]
+fn outside_duplicates_do_not_block_a_no_op_without_reset() {
+    let MergeFixture { mut session, ids, .. } = two_branch_merge_fixture(false, false);
+    let revision = session.revision();
+    for renumber in [false, true] {
+        let params = json!({"part_instances":[ids[0]],"options":{"renumber_unlocked":renumber}});
+        let preview = session.execute(PREVIEW, &params).unwrap();
+        let review = &preview["annotation_preview"];
+        assert_eq!(review["errors"], json!([]));
+        assert_eq!(review["rows"][0]["proposed"], "R1");
+        let apply = json!({"token":preview["token"]});
+        assert_eq!(session.apply(APPLY, &apply).unwrap(), revision);
+        assert!(matches!(session.apply(APPLY, &apply), Err(CommandError::Unavailable(_))));
+    }
+}
+
 /// `options.order`, `options.sheets` (`start`/`suffix`) and `annotate.apply`'s refusal of
 /// proposals that would leave an unrepaired duplicate on another sheet.
 #[test]
