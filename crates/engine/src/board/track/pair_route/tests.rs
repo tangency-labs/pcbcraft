@@ -242,13 +242,19 @@ fn tracks_leave_close_pads_straight_and_converge_farther_out() {
     let (x, y) = (pads[0].x_nm, (pads[0].y_nm + pads[1].y_nm) / 2);
     let mut req = request(&f, &[p(x + 600_000, y), p(x + 8 * MM, y)]);
     req["width_nm"] = json!(250_000);
+    // The pads themselves now lie closer than the clearance, which the tracks add nothing to.
+    let clearance = |f: &Fixture| {
+        let report = view(&f.s).check_design(crate::board::drc::Rules::default());
+        let found = report.violations.iter().filter(|violation| violation.kind == crate::board::drc::Kind::Clearance);
+        found.map(|violation| violation.message.clone()).collect::<Vec<_>>()
+    };
+    let before = clearance(&f);
     let reply = route(&mut f.s, req).unwrap();
     for (member, pad) in ["positive", "negative"].into_iter().zip(&pads) {
         let track = points(&reply, member);
         assert_eq!((track[0], track[1].y_nm), (*pad, pad.y_nm), "{member} leaves its pad straight: {track:?}");
     }
-    let report = view(&f.s).check_design(crate::board::drc::Rules::default());
-    assert_eq!(report.counts.get(&crate::board::drc::Kind::Clearance).copied().unwrap_or(0), 0);
+    assert_eq!(clearance(&f), before);
 }
 
 /// Foreign copper on the way is refused and named, with the board unchanged.
