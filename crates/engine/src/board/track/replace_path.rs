@@ -95,7 +95,8 @@ fn resolve_run(tracks: &[Track], ids: &[Uuid]) -> Result<Run, CommandError> {
 /// A pair length tuning passes `runs` instead of `tracks` and `points`: two or more runs, each
 /// `{"tracks", "points"}`, replaced in order in the same edit so they are one undo step. This
 /// key is internal: the public command's schema does not accept it. The runs must keep one layer
-/// and width, which one contact check covers; their reports are listed under `runs`.
+/// and width, which one contact check covers; their reports are listed under `runs`. `tracks`
+/// is re-sorted by UUID after each run, since [`resolve_run`] looks tracks up by binary search.
 pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value, added: &mut BTreeSet<Uuid>) -> Result<Replaced, CommandError> {
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let Some(runs) = params.get("runs") else {
@@ -108,6 +109,9 @@ pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value
     let mut done: Vec<RunReplacement> = Vec::with_capacity(runs.len());
     for run in &runs {
         done.push(replace_run(project, tracks, run, dry_run, added)?);
+        // A replaced run appends its new segments unsorted; the next run's lookup searches the
+        // tracks by UUID, so restore their order first.
+        tracks.sort_unstable_by_key(|track| track.id);
     }
     let Some(first) = done.first() else {
         return Err(CommandError::InvalidParams("`runs` must list at least one run".into()));

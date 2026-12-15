@@ -12,7 +12,7 @@ use crate::{
         },
     },
     error_codes::ErrorCode,
-    nets::{PROMOTE, State},
+    nets::{ClassTarget, PROMOTE, State},
     persistence::encode_documents,
 };
 
@@ -142,15 +142,31 @@ fn a_target_mean_is_reached_and_reported_per_side() {
 #[test]
 fn a_pair_member_reaches_its_group_target() {
     let (mut f, tracks) = routed();
-    // The spare part's pad 1 shares a net with pad 1 of the part at (5, 5) mm: save that net and
+    // The spare part's pad 1 shares a net with pad 1 of the part at (5, 5) mm: save that net (a
+    // no-op when it already has an identity), find its UUID through that pad's board net, and
     // route it the long way round, left of the parts and below the pair.
     let spare_symbol = f.s.project().unwrap().symbols.iter().map(|symbol| symbol.id()).nth(4).unwrap();
-    let active = |s: &Session| -> Vec<Uuid> {
-        s.project().unwrap().net_registry.records.iter().filter(|record| matches!(record.state, State::Active {})).map(|record| record.id).collect()
-    };
-    let saved = active(&f.s);
     apply(&mut f.s, PROMOTE, json!({"anchor":{"symbol":spare_symbol,"terminal":"1"}}));
-    let spare_net = active(&f.s).into_iter().find(|net| !saved.contains(net)).unwrap();
+    let spare_net = {
+        let (project, board) = (f.s.project().unwrap(), view(&f.s));
+        let membership = board
+            .footprints()
+            .find(|footprint| footprint.id == f.spare)
+            .and_then(|footprint| footprint.pads.into_iter().find(|pad| pad.number == "1"))
+            .and_then(|pad| pad.net_membership)
+            .unwrap();
+        project
+            .net_registry
+            .records
+            .iter()
+            .filter(|record| matches!(record.state, State::Active {}))
+            .find(|record| {
+                let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: record.id };
+                matches!(crate::board::power::resolve_net_membership(project, board, &target), Ok((resolved, _)) if resolved == membership)
+            })
+            .unwrap()
+            .id
+    };
     let pad = |s: &Session, footprint: &str, number: &str| {
         view(s).footprints().find(|candidate| candidate.id == footprint).unwrap().pads.iter().find(|pad| pad.number == number).unwrap().center
     };
