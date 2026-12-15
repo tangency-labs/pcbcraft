@@ -4991,6 +4991,23 @@ fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
     ids
 }
 
+/// A single cleanup can trim both straight legs and remove the intervening arc whole.
+#[test]
+fn split_straight_legs_around_a_removed_arc() {
+    let (mut s, front, _) = blank_two_layer_board();
+    let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], 2 * MM);
+    assert_eq!((straight.len(), arcs.len()), (2, 1));
+    let route = [at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)];
+    let report = reroute(&mut s, front, DEFAULT_WIDTH_NM, &route, false);
+    assert_eq!(ids(&report, "removed_arcs"), arcs);
+    assert_eq!(ids(&report, "removed_tracks"), sorted(straight.clone()));
+    assert_eq!(report["split_tracks"].as_array().unwrap().len(), 2);
+    assert_eq!((all_tracks(&s).len(), all_arcs(&s).len()), (4, 0));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(all_tracks(&s), sorted(straight));
+    assert_eq!(all_arcs(&s), arcs);
+}
+
 /// An arc elsewhere on the board neither stops loop removal nor changes itself.
 #[test]
 fn an_unrelated_arc_does_not_stop_loop_removal() {

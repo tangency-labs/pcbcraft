@@ -288,7 +288,7 @@ async fn remove_redundant_loops_async(
             continue;
         }
 
-        let strands_here: Vec<_> = island_tracks.iter().filter_map(|&ti| strands.get(ti)).collect();
+        let strands_here = into_vec_async(island_tracks.iter().filter_map(|&ti| strands.get(ti)), island_tracks.len()).await;
         let pour_items = pours.old_items_in_pours_async(&candidate, &lands, &island_lands, &strands_here, &island_vias, &added).await;
         let ctx = IslandContext {
             lands: &lands,
@@ -443,7 +443,7 @@ async fn remove_redundant_loops_async(
                 None => removed_teardrops.push(td.id),
             }
         }
-        removed_teardrops.sort_unstable();
+        sort_uuids_async(&mut removed_teardrops, &mut teardrop_steps).await;
     }
 
     drop(strands);
@@ -1668,8 +1668,8 @@ impl IslandContext<'_> {
                     kept_vias: initial_kept_vias,
                     ..IslandOutcome::default()
                 };
-                outcome.kept_locked.extend(kept_stubs.locked);
-                outcome.kept_narrower.extend(kept_stubs.wider);
+                extend_set_async(&mut outcome.kept_locked, kept_stubs.locked).await;
+                extend_set_async(&mut outcome.kept_narrower, kept_stubs.wider).await;
             }
         }
 
@@ -1695,7 +1695,7 @@ impl IslandContext<'_> {
         let mut steps = 0usize;
         for (&vertex, stubs) in stubs {
             let (Some(vert), Some(neighbors)) = (verts.get(vertex), adj.get(vertex)) else { continue };
-            let mut used = vert.has_pad || vert.has_added || neighbors.is_empty();
+            let mut used = vert.has_pad || vert.has_added || vert.has_displaced || neighbors.is_empty();
             for &(edge, _) in neighbors {
                 steps = steps.saturating_add(1);
                 if steps.is_multiple_of(WORK_CHUNK) {
@@ -1709,10 +1709,20 @@ impl IslandContext<'_> {
                     break;
                 }
             }
-            let via_stays = |&local: &usize| {
-                self.island_vias.get(local).and_then(|&index| self.vias.get(index)).is_some_and(|via| !outcome.removed_vias.contains(&via.id))
-            };
-            if used || vert.old_vias.iter().any(via_stays) {
+            if used {
+                continue;
+            }
+            for &local in &vert.old_vias {
+                steps = steps.saturating_add(1);
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if self.island_vias.get(local).and_then(|&index| self.vias.get(index)).is_some_and(|via| !outcome.removed_vias.contains(&via.id)) {
+                    used = true;
+                    break;
+                }
+            }
+            if used {
                 continue;
             }
             for stub in stubs.iter().filter_map(|&local| strand(local)) {
