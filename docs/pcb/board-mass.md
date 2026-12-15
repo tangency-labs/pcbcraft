@@ -14,7 +14,9 @@ table or [`part.set_fields`](../automation/part-commands.md).
 An assembly variant can override the field like any other. Where a variant
 substitutes another part, override **Mass** for that part too: without the
 override the part is listed without a mass, whether the field comes from the
-Base part or from the substitute's library.
+Base part or from the substitute's library. A variant overrides only fields
+the Base part has, so when only the substitute's library supplies **Mass**, add
+a **Mass** field to the Base part first, then override it in the variant.
 
 ## Command
 
