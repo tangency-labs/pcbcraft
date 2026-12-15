@@ -2315,6 +2315,72 @@ fn copied_same_sheet_anchors_match_by_resolved_electrical_name() {
     assert_eq!(w_electrical.net_index_for(child_pins[5][0]).unwrap(), w_electrical.net_index_for(child_pins[5][1]).unwrap());
 }
 
+/// The selected root terminal joins SIGA in the selected child, never Main.
+fn check_parameter_join(root: &Project) {
+    let child = root.for_sheet(SheetTarget { project: root.id(), sheet: root.sheet_symbols()[0].child }).unwrap();
+    let graph = root.electrical_connectivity();
+    let net = |view: &Project, i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+    assert_eq!(net(root, 0), net(&child, 0));
+    assert_ne!(net(root, 0), net(&child, 1));
+}
+
+/// A sheet-symbol selection must retain the source sheet's parameter map even
+/// without ports. A conflicting flat parent cannot silently redirect a global;
+/// a matching parent or a separate child retaining that context is safe.
+#[test]
+fn selected_sheet_symbol_keeps_root_parameter_bindings() {
+    for (name, alias) in [("Title", "${TITLE}"), ("Revision", "${REVISION}")] {
+        let mut source = bus_context("");
+        let root = source.project().unwrap().sheet_target();
+        apply(&mut source, crate::parameters::SET, json!({"scope":"sheet","sheet":root.id(),"name":name,"value":"SIGA"}));
+        apply(&mut source, crate::parameters::SET, json!({"scope":"sheet","sheet":root.id(),"name":"Company","value":"Other"}));
+        wired_marker(&mut source, root, 0, alias, "global");
+        apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Filter","x_nm":48*GRID_NM,"y_nm":0}));
+        let child = source.project().unwrap().sheets().find(|s| s.name == "Filter").unwrap().target;
+        wired_marker(&mut source, child, 0, "SIGA", "global");
+        wired_marker(&mut source, child, 24 * GRID_NM, "Main", "global");
+        apply(&mut source, hierarchy::ADD_LABEL, json!({"sheet":root.id(),"name":"Port","direction":"input","x_nm":0,"y_nm":16*GRID_NM}));
+        let view = source.project().unwrap().for_sheet(root).unwrap();
+        check_parameter_join(&view);
+        for exposed in [false, true] {
+            let mut objects = vec![format!("sheet-symbol-{}", view.sheet_symbols()[0].id)];
+            if exposed {
+                objects.push(format!("label-{}", view.labels[0].id));
+            }
+            let mut args = json!({
+                "sheet":root.id(),"expected_revision":source.revision(),"objects":objects,
+                "items":{"symbols":[view.symbols()[0].id()],"net_labels":[view.net_labels()[0].object_id()],
+                         "wires":[view.wires()[0].id()]}
+            });
+            let ordinary = source.execute(crate::clipboard::COPY, &args).unwrap();
+            assert!(Fragment::from_text(ordinary["clipboard"].as_str().unwrap()).unwrap().project.sheets[0].parameters.is_empty());
+            args["name"] = json!("Root parameters");
+            let block = source.execute(CAPTURE, &args).unwrap();
+            let text = block["block"].as_str().unwrap();
+            let (_, _, _, fragment) = BlockDocument::decode(text).unwrap();
+            let saved = fragment.project.sheets.iter().find(|s| s.sheet_id == root.id()).unwrap();
+            assert_eq!(saved.parameters, view.sheets[view.sheet_index].parameters);
+            let mut target = bus_context("");
+            let parent = target.project().unwrap().sheet_target();
+            if !exposed {
+                assert_name_refusal(&mut target, text, 0, "copied electrical group");
+                apply(&mut target, crate::parameters::SET, json!({"scope":"sheet","sheet":parent.id(),"name":name,"value":"SIGA"}));
+            }
+            let before = target.snapshot().unwrap();
+            let mut insert = json!({"sheet":parent.id(),"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true});
+            let preview = target.execute(INSERT, &insert).unwrap();
+            assert_eq!(preview["block_preview"]["counts"]["sheets"], 1 + usize::from(exposed));
+            assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+            insert["dry_run"] = json!(false);
+            target.execute(INSERT, &insert).unwrap();
+            let after = target.snapshot().unwrap();
+            assert_eq!(after.sheets[0].parameters, before.sheets[0].parameters);
+            let copied = if exposed { SheetTarget { project: after.id(), sheet: after.sheet_symbols()[0].child } } else { parent };
+            check_parameter_join(&after.for_sheet(copied).unwrap());
+        }
+    }
+}
+
 /// A selection wrapped for an exposed port must resolve its title on the new child.
 #[test]
 fn exposed_selection_keeps_sheet_context_and_resolved_port_connection() {

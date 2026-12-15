@@ -53,9 +53,13 @@ and package choice.
   these same omissions gives an exact match. Other differences are conflicts.
 - Copied child sheets keep their page settings, sheet parameters, graphical
   buses and bus entries. Even a sheet containing only a bus can be saved.
-  A selection exposing a port also keeps the source sheet's page and sheet
-  parameters on its new child, so a port such as `${TITLE}` can still use the
-  captured title. Insertion does not replace the destination parent's settings.
+  A selection keeps its source sheet's page and sheet parameters even when
+  it includes a child symbol but no exposed port. An empty parameter map means
+  the sheet used its defaults. Insertion never replaces the parent's settings.
+  For example, a root global `${TITLE}` can join a copied child's `SIGA` via
+  the source title. If the destination title would redirect that global to
+  `Main`, preview and insertion refuse the flat copy. A selection exposing
+  a port gets its own child with the captured settings.
 - Adding a container or leaving out other sheets can change the page number
   `${#}` or page count `${##}`. Capture compares the retained markers on their
   original pages with the block's pages. If this would break a connection or

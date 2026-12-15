@@ -231,12 +231,9 @@ fn capture(project: &Project, params: &Value) -> Result<Fragment, CommandError> 
         let items = Selection::parse(items).ok_or_else(|| invalid("invalid block selection"))?;
         let objects = hierarchy_objects(params.get("objects")).ok_or_else(|| invalid("invalid block hierarchy selection"))?;
         let mut selected = Fragment::capture_with_hierarchy(project, &items, &objects, false)?;
-        if !selected.project.labels.is_empty() {
-            // Exposed ports turn the selection root into a new child with its own title context.
-            let root = Arc::make_mut(&mut selected.project).sheet_mut();
-            root.page = project.page();
-            root.parameters = project.sheets[project.sheet_index].parameters.clone();
-        }
+        // Hierarchical Copy starts with an empty root. Even without an exposed
+        // port, a root global can refer to a net on a selected child via Title.
+        retain_selection_context(project, Arc::make_mut(&mut selected.project));
         selected
     } else {
         if params.get("objects").is_some() {
@@ -536,9 +533,6 @@ fn place_wrapped(mut fragment: Fragment, destination: &Project, at: Point, first
     if root.page.is_none() {
         root.page = destination.page();
     }
-    if root.parameters.is_empty() {
-        root.parameters = destination.sheets[destination.sheet_index].parameters.clone();
-    }
     wrap(&mut fragment)?;
     let (next, _) = fragment.placed_hierarchy(destination, at, first_id, &PasteOptions::default(), true)?;
     Ok(next)
@@ -735,6 +729,14 @@ impl CopiedGroups {
     }
 }
 
+/// Preserve the selected sheet's own context in the block, including defaults.
+/// This never edits the ordinary clipboard or the destination parent.
+fn retain_selection_context(source: &Project, selected: &mut Project) {
+    let root = selected.sheet_mut();
+    root.page = source.page();
+    root.parameters = source.sheets[source.sheet_index].parameters.clone();
+}
+
 /// Check only retained markers, but resolve them first on their actual source
 /// pages. Omitting siblings or adding an empty container can renumber any page
 /// or change the total. An insertion cannot reconstruct these discarded inputs.
@@ -750,11 +752,9 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
         let before = source.for_sheet(target).ok_or_else(missing)?;
         let number = original.iter().position(|&t| t == target).ok_or_else(missing)? + 1;
         let mut copy = envelope.for_sheet(target).ok_or_else(missing)?;
-        // Evaluate caller-supplied variables without serializing project metadata.
+        // Project variables are caller-supplied. Sheet values must come from
+        // the actual envelope, not a temporary repair of discarded metadata.
         copy.parameters = source.parameters.clone();
-        if target == source.sheet_target() && copy.sheets[copy.sheet_index].parameters.is_empty() {
-            copy.sheet_mut().parameters = source.sheets[source.sheet_index].parameters.clone();
-        }
         let mut local = CopiedGroups::default();
         let mut marker = |name: &str, global: bool| -> Result<(), CommandError> {
             let old = before.resolved_net_name_on_page(name, Some((number, original.len())));
@@ -787,16 +787,13 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
 }
 
 /// Compare the untouched template with the isolated copy, not two projections of
-/// an already renamed child. Project variables and the selection's missing sheet
-/// parameters are supplied by the caller; the envelope name is not a project name.
-/// Keep original sheet names, child parameters and part references for resolution.
+/// an already renamed child. Only project variables are supplied by the caller;
+/// the envelope name is not a project name. An empty sheet parameter map means
+/// the captured sheet used its defaults, not the destination's overrides.
 fn check_copied_groups(source: &Project, destination: &Project, next: &Project) -> Result<(), CommandError> {
     let mut template = source.clone();
     template.name.clone_from(&destination.name);
     template.parameters = destination.parameters.clone();
-    if template.sheets[template.sheet_index].parameters.is_empty() {
-        template.sheet_mut().parameters = destination.sheets[destination.sheet_index].parameters.clone();
-    }
     let mismatch = || invalid("missing copied block sheet or marker");
     let added = next.sheets.len().checked_sub(destination.sheets.len()).ok_or_else(mismatch)?;
     let wrapped = added == source.sheets.len();
@@ -833,6 +830,7 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
         let original = (if offset == 0 { flat_number } else { captured_number }, original_order.len());
         let mut local = CopiedGroups::default();
         let mut local_origins = CopiedGroups::default();
+        let mut bound_root = None;
         let mut marker = |old: &str, new: &str, global: bool| -> Result<(), CommandError> {
             let saved = before.resolved_net_name_on_page(old, Some(original));
             let intended = before.resolved_net_name_on_page(old, Some(flat));
@@ -843,6 +841,21 @@ fn check_copied_groups(source: &Project, destination: &Project, next: &Project) 
             // global map as every child, even when the root lands on the host.
             // Page rebinding must neither split nor merge captured global nets.
             if global {
+                // Even a lone global or power terminal can switch host nets.
+                // Hold final pages and designators constant and compare just
+                // the selected root's sheet context, once per variable marker.
+                if offset == 0 && old.contains("${") {
+                    let bound = bound_root.get_or_insert_with(|| {
+                        let mut bound = after.clone();
+                        let sheet = bound.sheet_mut();
+                        sheet.sheet_name.clone_from(&source.sheets[root].sheet_name);
+                        sheet.parameters = source.sheets[root].parameters.clone();
+                        bound
+                    });
+                    if bound.resolved_net_name_on_page(old, Some((number, order.len()))) != placed {
+                        return Err(invalid("destination sheet parameters would change a copied electrical group; use literal net names"));
+                    }
+                }
                 let captured = if offset == 0 && flat_number != captured_number {
                     before.resolved_net_name_on_page(old, Some((captured_number, original_order.len())))
                 } else {
