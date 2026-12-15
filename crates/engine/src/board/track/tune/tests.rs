@@ -274,6 +274,39 @@ fn a_bump_crossing_a_joined_spur_away_from_its_joint_is_refused() {
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
 }
 
+/// The same holds for a joined circular track: its contacts are measured on the arc, not at
+/// its sweep midpoint. A quarter circle leaves the segment's start along it and bends to the
+/// bump side, so the first bump, 2 mm along, crosses it.
+#[test]
+fn a_bump_crossing_a_joined_arc_away_from_its_joint_is_refused() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let (direction, radius) = ((segment.end.x_nm - segment.start.x_nm).signum(), 3_000_000);
+    let quarter = [Direction::Clockwise, Direction::Counterclockwise]
+        .map(|turn| ArcTrack {
+            id: Uuid::from_u128(0xa2c),
+            layer: segment.layer,
+            width_nm: segment.width_nm,
+            center: Point { x_nm: segment.start.x_nm, y_nm: segment.start.y_nm + radius },
+            start: segment.start,
+            end: Point { x_nm: segment.start.x_nm + direction * radius, y_nm: segment.start.y_nm + radius },
+            direction: turn,
+        })
+        .into_iter()
+        .min_by_key(|arc| arc.length_nm().unwrap_or(i64::MAX))
+        .unwrap();
+    let arc = quarter.id;
+    s.apply(SET_ARCS, &json!({"board":view(&s).target.board,"arcs":[quarter],"expected_revision":s.revision()})).unwrap();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
+        "from_nm":2_000_000,"to_nm":6_000_000});
+    let error = tune(&mut s, request).unwrap_err();
+    assert!(error.contains(&format!("track {arc}")) && error.contains("away from where the segment joins it"), "{error}");
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+}
+
 /// Left and right are seen looking from the segment's start point to its end point on screen,
 /// y down: on the fixture's horizontal segment, the side named `away` puts every new vertex
 /// below the line (larger y), away from the pads above it.

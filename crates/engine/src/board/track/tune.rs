@@ -310,9 +310,24 @@ pub(super) fn joins_through(object: &clearance::Object) -> bool {
 /// ambiguous. The joint is where the segment's copper meets the object now; a contact within
 /// one track width of it is the same junction, as a spur at a bump's base is.
 pub(super) fn meets_elsewhere(segment: &PadContour, bump: &PadContour, object: &clearance::Object, width_nm: i64) -> bool {
-    let joint = segment.gap_midpoint(&object.contour);
-    let contact = bump.gap_midpoint(&object.contour);
+    let joint = contact(segment, &object.contour);
+    let contact = contact(bump, &object.contour);
     ((contact.x_nm - joint.x_nm) as f64).hypot((contact.y_nm - joint.y_nm) as f64) > width_nm as f64
+}
+
+/// Where a straight track contour meets or comes nearest to `other`. A circular track is measured
+/// on its own arc, so the point moves along it with the straight contour; the plain gap midpoint
+/// would give the arc's fixed sweep midpoint for every contact.
+fn contact(straight: &PadContour, other: &PadContour) -> Point {
+    let Some(arc) = other.arc_geometry() else { return straight.gap_midpoint(other) };
+    let (x, y) = arc.center();
+    let edge = crate::board::geometry::ArcEdge {
+        center: Point { x_nm: x.round() as i64, y_nm: y.round() as i64 },
+        start: arc.start_point(),
+        end: arc.end_point(),
+        direction: arc.direction(),
+    };
+    straight.gap_midpoint_to_arc(edge)
 }
 
 /// Plan one tune against the snapshot a copper job captured, on the job's worker: resolve the
