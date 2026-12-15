@@ -112,6 +112,22 @@ fn clicking_the_lines_end_again_places_the_tracks() {
     assert_eq!(h.state().session.revision(), revision + 1);
 }
 
+/// A click that leaves the 45° grid fixes a generated bend with its point; Backspace takes back
+/// both, so the line goes on from where it was before that click.
+#[test]
+fn backspace_takes_back_a_generated_bend_with_its_click() {
+    let mut h = armed();
+    pick(&mut h);
+    click_route(&mut h, Point { x_nm: 0, y_nm: -2_540_000 });
+    let steps = |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.bundle.steps();
+    assert_eq!(steps(&h), (2, 1));
+    click_route(&mut h, Point { x_nm: 2_540_000, y_nm: -7_620_000 });
+    assert_eq!(steps(&h), (2, 3), "the click fixed a bend and its point");
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(steps(&h), (2, 1), "Backspace took back the whole click");
+}
+
 /// Backspace takes back one step; Escape drops the line and nets, then leaves the tool. None of
 /// it edits the board.
 #[test]

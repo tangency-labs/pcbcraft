@@ -24,6 +24,9 @@ pub(crate) struct Bundle {
     widths_from: Option<(Option<i64>, i64)>,
     /// Fixed vertices of the bundle's middle line.
     path: Vec<Point>,
+    /// The line's length before each click that fixed vertices, so Backspace takes back a
+    /// generated bend together with the clicked point.
+    clicks: Vec<usize>,
     preview: Vec<(Vec<Point>, i64)>,
     error: Option<String>,
 }
@@ -34,6 +37,7 @@ impl Bundle {
         self.captured = None;
         self.starts.clear();
         self.path.clear();
+        self.clicks.clear();
         self.preview.clear();
         self.error = None;
     }
@@ -45,6 +49,7 @@ impl Bundle {
         }
         if !self.path.is_empty() {
             self.path.clear();
+            self.clicks.clear();
         } else if self.starts.is_empty() {
             self.active = false;
         } else {
@@ -67,10 +72,14 @@ impl Bundle {
         self.preview.iter().map(|(_, width_nm)| *width_nm).collect()
     }
 
-    /// Take back the last vertex, or the last start when no line has begun.
+    /// Take back the last click: the vertices it fixed, a generated bend included, or the last
+    /// start when no line has begun.
     fn step_back(&mut self) {
-        if self.path.pop().is_none() {
+        if self.path.is_empty() {
             self.starts.pop();
+        } else {
+            let before = self.clicks.pop().unwrap_or(self.path.len() - 1);
+            self.path.truncate(before);
         }
         self.preview.clear();
         self.error = None;
@@ -229,6 +238,7 @@ pub(super) fn interact(
         } else if state.bundle.starts.len() < 2 {
             out.error = Some("Pick a pad, via or track end on at least two nets first.".into());
         } else {
+            state.bundle.clicks.push(0);
             state.bundle.path.push(at);
         }
         return out;
@@ -282,6 +292,7 @@ pub(super) fn interact(
         out.error = Some(error.into());
     }
     if clicked && !place {
+        state.bundle.clicks.push(state.bundle.path.len());
         state.bundle.path = path;
     }
     out
