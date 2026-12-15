@@ -60,6 +60,20 @@ fn a_tie_is_edited_in_one_undo_step() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A new default alone is applied although the capacitor's stored tie is left out of the request.
+#[test]
+fn only_the_default_changes() {
+    let (mut h, _) = open();
+    let before = h.state().session.project().unwrap().decoupling().ties.clone();
+    let revision = h.state().session.revision();
+    enter(&mut h, "Default distance (mm)", "20");
+    click(&mut h, "OK");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    let after = h.state().session.project().unwrap().decoupling().clone();
+    assert_eq!((after.max_distance_nm, after.ties), (Some(20_000_000), before));
+}
+
 /// "None", chosen in the Part list, takes the ties away. A distance that is not above zero or is
 /// too long blocks OK, and Cancel changes nothing.
 #[test]

@@ -135,7 +135,7 @@ impl Edit {
                         .filter(|(capacitor, (part, pins))| !changed_only || !capacitor.is_stored(part, pins, limit))
                         .map(|(capacitor, (part, pins))| json!({"capacitor":capacitor.id,"part":part,"pins":pins,"max_distance_nm":limit}))
                         .collect();
-                    params["ties"] = json!(ties);
+                    set_ties(&mut params, ties);
                 }
             }
             "" => {}
@@ -164,10 +164,18 @@ impl Edit {
                     .filter(|(capacitor, pins)| !changed_only || !capacitor.is_stored(part, pins, own(capacitor)))
                     .map(|(capacitor, pins)| json!({"capacitor":capacitor.id,"part":part,"pins":pins,"max_distance_nm":own(capacitor)}))
                     .collect();
-                params["ties"] = json!(ties);
+                set_ties(&mut params, ties);
             }
         }
         Ok(params)
+    }
+}
+
+/// Put `ties` in the request unless there are none: the command refuses an empty list, and a
+/// request that only changes the default distance leaves the key out.
+fn set_ties(params: &mut Value, ties: Vec<Value>) {
+    if !ties.is_empty() {
+        params["ties"] = Value::Array(ties);
     }
 }
 
