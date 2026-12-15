@@ -586,7 +586,13 @@ impl PcbApp {
                                 self.message = None;
                                 zone_menu = Some((source, params, choices, tracks.via_canvas));
                             }
-                            _ => self.message = Some(error),
+                            _ => {
+                                // A group's refusal is its own, so its next accepted pick clears it.
+                                if tracks.bundle.tool {
+                                    tracks.bundle.notice = Some(error.clone());
+                                }
+                                self.message = Some(error);
+                            }
                         }
                     }
                 }

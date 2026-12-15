@@ -205,6 +205,28 @@ fn a_pick_keeps_a_message_that_the_group_did_not_show() {
     assert_eq!(h.state().message.as_deref(), Some("Save failed."), "another tool's message stays");
 }
 
+/// The group's own refusal stays its own when the tool is armed again: the next accepted pick
+/// still clears it.
+#[test]
+fn a_refusal_from_before_rearming_is_cleared_by_the_next_pick() {
+    let mut h = armed();
+    click_board(&mut h, p(0, -5_080_000));
+    let refusal = h.state().message.clone();
+    assert!(refusal.as_deref().is_some_and(|message| message.starts_with("Click the pads")), "{refusal:?}");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    if !group(&h).tool {
+        // The key toggled the tool off; arm it again.
+        h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+        h.run();
+    }
+    assert!(group(&h).tool);
+    assert_eq!(h.state().message, refusal, "arming again leaves the message to the next pick");
+    let pad = pad_center(&h, &footprint_at(&h, 0), "1");
+    click_board(&mut h, pad);
+    assert_eq!((group(&h).progress(), h.state().message.clone()), ((1, false), None));
+}
+
 /// The radius keys round the bends of every track, the sideways key keeps the direction of the route,
 /// and Enter finishes at the last vertex.
 #[test]

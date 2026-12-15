@@ -188,10 +188,10 @@ impl BundleTool {
         self.edited = [false; 3];
     }
 
-    /// Drop the tool, its draft and preview. Size choices remain.
+    /// Drop the tool, its draft and preview. Size choices remain, and so does `notice`: the host
+    /// may still show that refusal, and the next accepted pick clears it only while it does.
     pub(super) fn cancel(&mut self) {
         self.tool = false;
-        self.notice = None;
         self.drop_draft();
     }
 
