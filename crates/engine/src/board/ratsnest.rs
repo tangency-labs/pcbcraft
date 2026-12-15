@@ -163,8 +163,9 @@ impl BoardView<'_> {
     /// route preview. Islands of `net` contacted by the preview's segments or vias merge live,
     /// and the active route tip acts as a live anchor on the merged island so airwires rubber-band
     /// and disappear before the route is committed. Legacy markers and unconfigured pads remain
-    /// logical endpoints, but their centers are not copper contacts. Other nets and authored state
-    /// are untouched.
+    /// logical endpoints, but their centers are not copper contacts. On a pads-only board, start
+    /// from the accepted ratsnest's empty copper seed even if the supplied presentation includes
+    /// a completed fill. Other nets and authored state are untouched.
     pub fn ratsnest_live_for_net(self, copper: &super::track::Copper, net: usize, preview: &RoutePreview) -> Result<Vec<Airwire>, String> {
         self.require_no_teardrops()?;
         let board = &self.project().board;
@@ -176,6 +177,8 @@ impl BoardView<'_> {
         let Some(state) = baseline.nets.get(net) else {
             return Ok(Vec::new());
         };
+        let uses_copper = self.ratsnest_uses_copper();
+        let copper = if uses_copper { copper } else { &super::track::Copper::default() };
         let internal_groups = super::pad_groups::accepted_jumpers(self);
         let mut jumper_islands = BTreeMap::<usize, Vec<((u64, usize), usize)>>::new();
         for (&footprint, sets) in &internal_groups {
@@ -221,6 +224,22 @@ impl BoardView<'_> {
             pad_nodes.entry((endpoint.footprint.clone(), endpoint.pad.number.as_str().to_owned())).or_default().push(islands.nodes[idx]);
         }
 
+        // Without raw islands, keep unmapped jumper lands reachable through their accepted
+        // terminal. They are contacts, not new endpoints; the land pass still checks layers.
+        if !uses_copper {
+            for (&footprint, sets) in &internal_groups {
+                let id = format!("footprint-{footprint}");
+                for set in sets.iter().filter(|set| set.net == net) {
+                    let key = |pad: &str| (id.clone(), pad.to_owned());
+                    if let Some(node) = set.pads.iter().find_map(|pad| pad_nodes.get(&key(pad))?.first().copied()) {
+                        for pad in &set.pads {
+                            pad_nodes.entry(key(pad)).or_insert_with(|| vec![node]);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut touched_nodes = Vec::new();
         for land in super::track::lands(self) {
             let terminal_nodes = pad_nodes.get(&land.key);
@@ -264,7 +283,7 @@ impl BoardView<'_> {
                     touched_nodes.push(node);
                 }
             }
-            if let Some(Ok(fill)) = self.filled_zones() {
+            if let Some(fill) = self.ratsnest_ready_fill() {
                 let touches_zone_island = |layer: Uuid, region: &pcbcraft_geometry::planar::Regions| -> bool {
                     preview_shapes.iter().any(|(shape_layer, start, end, has_area, shape)| {
                         if shape_layer.is_some_and(|l| l != layer) {

@@ -376,6 +376,56 @@ fn live_route_preview_rubber_bands_and_merges_islands() {
     assert!((total_length_nm(&reanchored) - expected).abs() <= 1_000.0, "expected {expected} nm, got {}", total_length_nm(&reanchored));
 }
 
+/// A zero-zone fill can join overlapping pads in presentation copper. A route must start
+/// from the accepted partition, then merge real contacts made by the draft itself.
+#[test]
+fn live_route_starts_from_accepted_islands_after_explicit_refill() {
+    use crate::board::track::tests::view;
+
+    let start = Point { x_nm: 0, y_nm: -550_000 };
+    let destination = Point { x_nm: 0, y_nm: 550_000 };
+    for routed in [false, true] {
+        let (mut session, front) = resistor_net(vec![(0, start.y_nm), (0, destination.y_nm)], Some((0, 0)));
+        if routed {
+            session.apply(crate::ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":15_000_000},"expected_revision":session.revision()})).unwrap();
+        }
+        let board = view(&session);
+        let net = board.ratsnest().unwrap().lines[0].net;
+        assert!(board.fill_for_check().unwrap().zones.is_empty());
+        let accepted = board.ratsnest().unwrap().lines;
+        assert_eq!(accepted.len(), usize::from(!routed));
+        let copper = board.copper_presentation(true).unwrap().copper;
+        let preview = |tip| {
+            let segments = if tip == start { vec![] } else { vec![(front, start, tip, 250_000)] };
+            let draft = RoutePreview { segments, vias: vec![], tip, tip_layer: Some(front) };
+            board.ratsnest_live_for_net(&copper, net, &draft).unwrap()
+        };
+        assert_eq!(preview(start), accepted);
+        assert_eq!(preview(Point { x_nm: 0, y_nm: -2_000_000 }), accepted);
+        assert!(preview(destination).is_empty());
+    }
+}
+
+/// With no routed copper, the two auxiliary jumper lands still reach their respective
+/// terminals. A Front draft between them joins the net without touching either terminal.
+#[test]
+fn pads_only_route_can_contact_accepted_jumpers() {
+    let (session, front) = resistor_net(vec![(0, 0), (0, 10_000_000)], None);
+    let mut project = session.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.jumper_groups = vec![super::super::pad_groups::Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let lines = view.ratsnest().unwrap().lines;
+    assert_eq!(lines.len(), 1);
+    let auxiliary = |id: &str| view.footprint(id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap().center;
+    let start = auxiliary(&lines[0].from.footprint);
+    let tip = auxiliary(&lines[0].to.footprint);
+    let draft = RoutePreview { segments: vec![(front, start, tip, 100_000)], vias: vec![], tip, tip_layer: Some(front) };
+    assert!(view.ratsnest_live_for_net(&view.copper().unwrap(), lines[0].net, &draft).unwrap().is_empty());
+}
+
 /// A Front route joins two real lands but not the legacy marker midway between them.
 /// The remaining airwire must match the committed track's, including the marker endpoint.
 #[test]
