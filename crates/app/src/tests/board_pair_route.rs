@@ -221,9 +221,15 @@ fn preview_where(h: &mut Harness<'_, PcbApp>, point: Point, accept: impl Fn(&Val
     panic!("no matching pair preview: {:?}", h.state().views.active.board.tracks.preparation_status());
 }
 
-/// Whether a previewed track's first leg leaves its pad diagonally, towards its partner.
+/// Whether a previewed track takes its 45° leg next to its pad, towards its partner.
 fn turns_at_pad(track: &[Point]) -> bool {
-    track.len() > 2 && track[1].x_nm != track[0].x_nm && track[1].y_nm != track[0].y_nm
+    // The 45° leg starts nearer the pad than the end of the track: a straight way out of the pad
+    // copper may come before it.
+    let start = track[0];
+    let along = |point: Point| (point.x_nm - start.x_nm).abs().max((point.y_nm - start.y_nm).abs());
+    let diagonal = track.windows(2).position(|leg| leg[0].x_nm != leg[1].x_nm && leg[0].y_nm != leg[1].y_nm);
+    let end = track.last().map_or(0, |last| along(*last));
+    diagonal.is_some_and(|index| 2 * along(track[index]) < end)
 }
 
 /// Review of #85: from the two close pads of one 0402, the pair starts at the pointer until the
