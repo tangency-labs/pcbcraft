@@ -23,7 +23,8 @@ use std::{
 };
 use uuid::Uuid;
 
-/// How often the search for the largest radius that keeps its distances halves what is left.
+/// How often the search for the largest radius that keeps its distances halves what is left
+/// between a radius that fits and the step above it.
 const SEARCH_STEPS: usize = 10;
 /// How near to the start of an arc a pad, a via or a track end may lie and still meet it there.
 const JOINT_NM: f64 = 4.;
@@ -208,7 +209,9 @@ impl<'a> Surroundings<'a> {
     }
 
     /// The arc of the largest radius up to `largest` that `corner` can take, or `None` when it
-    /// has to stay sharp.
+    /// has to stay sharp. Past the requested radius, radii are tried a sixth smaller each time
+    /// down to half the track width, and the first that fits is refined up to the step above it,
+    /// so copper that blocks one middle radius does not rule out every larger one.
     fn largest_arc(&self, corner: &Corner, segments: &[Track], largest: i64) -> Result<Option<Planned>, CommandError> {
         // The corner's own two segments end here; anything else that does holds the corner.
         let held = |(at, layer): &&(Point, Option<Uuid>)| *at == corner.at && layer.is_none_or(|layer| layer == corner.layer);
@@ -228,20 +231,32 @@ impl<'a> Surroundings<'a> {
         if let Some(plan) = plan(largest)? {
             return Ok(Some(plan));
         }
+        // Clearance does not shrink steadily with the radius: copper can block a middle radius
+        // while a larger arc passes beside it. So the radius steps down from the largest by a
+        // sixth at a time, and the first one that fits is then refined towards the step above it.
         let smallest = (corner.width_nm + 1) / 2;
-        let (mut low, mut high, mut best) = (smallest, largest, None);
-        for _ in 0..SEARCH_STEPS {
-            if high - low < 2 {
-                break;
+        let mut above = largest;
+        loop {
+            let radius = (above * 5 / 6).min(above - 1).max(smallest);
+            if radius >= above {
+                return Ok(None);
             }
-            let middle = low + (high - low) / 2;
-            match plan(middle)? {
-                Some(found) => (low, best) = (middle, Some(found)),
-                None => high = middle,
+            if let Some(found) = plan(radius)? {
+                let (mut low, mut high, mut best) = (radius, above, found);
+                for _ in 0..SEARCH_STEPS {
+                    if high - low < 2 {
+                        break;
+                    }
+                    let middle = low + (high - low) / 2;
+                    match plan(middle)? {
+                        Some(found) => (low, best) = (middle, found),
+                        None => high = middle,
+                    }
+                }
+                return Ok(Some(best));
             }
+            above = radius;
         }
-        // The search stops above the smallest radius without trying it.
-        if best.is_none() && smallest < largest { plan(smallest) } else { Ok(best) }
     }
 
     /// Whether an arc keeps what its sharp corner had: every joint and contact, and the distance
