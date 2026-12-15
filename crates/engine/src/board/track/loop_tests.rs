@@ -5071,19 +5071,22 @@ fn split_straight_legs_around_a_straight_corner_stub_respects_lock_and_width() {
 fn displaced_copper_touching_corner_stub_keeps_stub_intact() {
     let route = [at(4 * MM, 0), at(4 * MM, 16 * MM), at(20 * MM, 16 * MM)];
 
-    // 1) A displaced track connects the corner vertex to the new route: both straight legs split,
-    // while the displaced track keeps the stub-sized corner arc attached and intact.
+    // 1) A displaced track bends to touch the corner vertex and the new route: both straight legs
+    // split, while the displaced track keeps the stub-sized corner arc attached and intact.
     {
         let (mut s, front, _) = blank_two_layer_board();
         let (straight, arcs) = add_rounded(&mut s, front, DEFAULT_WIDTH_NM, &[at(0, 0), at(20 * MM, 0), at(20 * MM, 20 * MM)], DEFAULT_WIDTH_NM / 2);
-        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(30 * MM, 0), at(30 * MM, 16 * MM)]);
+        add(&mut s, front, DEFAULT_WIDTH_NM, &[at(26 * MM, 0), at(26 * MM, 16 * MM)]);
         let displaced = all_tracks(&s).into_iter().find(|id| !straight.contains(id)).unwrap();
         let params = json!({
             "board": board(&s),
             "layer": front,
             "width_nm": DEFAULT_WIDTH_NM,
             "points": route,
-            "replacements": [{"track": displaced, "points": [at(20 * MM, 0), at(4 * MM, 16 * MM)]}],
+            "replacements": [{
+                "track": displaced,
+                "points": [at(26 * MM, 0), at(20 * MM, 0), at(22 * MM, 8 * MM), at(20 * MM, 16 * MM), at(26 * MM, 16 * MM)],
+            }],
             "remove_loops": true,
             "expected_revision": s.revision(),
         });
