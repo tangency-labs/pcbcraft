@@ -121,6 +121,24 @@ fn edits_are_atomic() {
     assert!(session.project().unwrap().decoupling().is_empty());
 }
 
+/// A project opened from older storage adopts current storage with its first tie, in the same
+/// undo step, so the tie can be saved.
+#[test]
+fn a_tie_adopts_current_storage() {
+    let mut project = Project::clone(routed_fixture().project().unwrap());
+    project.layout = None;
+    let mut session = Session::default();
+    session.open_snapshot(Arc::new(project));
+    let before = session.snapshot().unwrap();
+    assert!(!before.supports_pin_function_storage());
+    let ids = parts(&session);
+    apply(&mut session, EDIT, json!({"ties":[{"capacitor":ids[1],"part":ids[2],"pins":["2"]}]})).unwrap();
+    assert!(session.project().unwrap().supports_pin_function_storage());
+    persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &session.snapshot().unwrap());
+}
+
 /// Ties survive a save with one line each, need their own project format, and are refused when
 /// malformed. Without ties the project keeps its earlier format.
 #[test]
