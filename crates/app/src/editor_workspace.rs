@@ -1960,7 +1960,9 @@ impl PcbApp {
                 && let Some(board) = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target))
             {
                 let selection = Self::reference_check_selection(&self.views.active, board);
-                if let Some(location) = self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, selection) {
+                if let Some(location) =
+                    self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, selection, self.preferences.units)
+                {
                     self.views.active.board.set_layer(&location.layer.to_string(), true, Some(true));
                     reference_focus = Some((self.views.active.id(), location.frame_bounds_nm(board)));
                     self.repaint_editors(ui.ctx());
@@ -2247,6 +2249,7 @@ impl PcbApp {
                                     &label,
                                     None,
                                     &self.keymap,
+                                    None,
                                 );
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if let Some(flow) = &view.simulation {
