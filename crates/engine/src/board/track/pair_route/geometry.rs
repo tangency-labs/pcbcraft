@@ -366,9 +366,16 @@ pub(crate) fn escape(pad: Point, reach_nm: f64, join: Point, onward: Vector) -> 
 /// a straight leg can be taken in either order; the order whose last leg turns least into
 /// `onward` wins, the diagonal first on a tie. `[join]` when the pad centre is the join point.
 /// `None` when even the better order would turn back by more than 90° into the track.
+#[cfg(test)]
 pub(crate) fn fan(pad: Point, join: Point, onward: Vector) -> Option<Vec<Point>> {
+    fans(pad, join, onward).into_iter().next()
+}
+
+/// Every way [`fan`] can take, best first: the one it takes, then the other order of its legs if
+/// that does not turn back either. Empty when both would.
+pub(crate) fn fans(pad: Point, join: Point, onward: Vector) -> Vec<Vec<Point>> {
     if pad == join {
-        return Some(vec![join]);
+        return vec![vec![join]];
     }
     let candidates = if is_octilinear(pad, join) {
         vec![vec![pad, join]]
@@ -382,8 +389,11 @@ pub(crate) fn fan(pad: Point, join: Point, onward: Vector) -> Option<Vec<Point>>
         ]
     };
     let score = |points: &Vec<Point>| dot(direction(points[points.len() - 2], join), onward);
-    let best = candidates.into_iter().reduce(|best, next| if score(&next) > score(&best) + 1e-12 { next } else { best })?;
-    (score(&best) >= -1e-9).then_some(best)
+    let mut candidates: Vec<_> = candidates.into_iter().filter(|points| score(points) >= -1e-9).collect();
+    if candidates.len() == 2 && score(&candidates[1]) > score(&candidates[0]) + 1e-12 {
+        candidates.swap(0, 1);
+    }
+    candidates
 }
 
 #[cfg(test)]
