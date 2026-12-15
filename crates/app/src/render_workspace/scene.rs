@@ -93,7 +93,7 @@ pub(super) struct Selection<'a> {
     pub(super) layers: u128,
     pub(super) visibility: Visibility,
     pub(super) fill: Option<&'a Fill>,
-    pub(super) components: Option<&'a [super::components::ComponentInstance]>,
+    pub(super) components: Option<super::components::ComponentPass<'a>>,
     pub(super) artwork_only: bool,
 }
 
@@ -202,8 +202,9 @@ pub(super) fn visit_with_detail(
         append(material, Some(layer), points, None)
     })
     .map_err(|err| err.to_string())?;
-    if !artwork_only && let Some(components) = components {
-        for instance in components {
+    if !artwork_only && let Some(pass) = components {
+        super::components::check_scene_budget(pass.instances, pass.max_triangles)?;
+        for instance in pass.instances {
             let transformed: Vec<Vec3> =
                 instance.mesh.positions_nm.iter().map(|&point| super::components::apply_pose_mm(&instance.pose, point)).collect();
             for &triangle in &instance.mesh.triangles {

@@ -30,15 +30,17 @@ pub(super) struct Request {
     pub(super) revision: u64,
     pub(super) fill_generation: Option<u64>,
     pub(super) color_generation: u64,
-    pub(super) model_roots_generation: u64,
+    pub(super) library_generation: u64,
+    pub(super) model_roots_key: [u64; 2],
     pub(super) visible_layers: u128,
     pub(super) visibility: Visibility,
 }
 
 impl Request {
-    /// A pour can finish or be removed without changing the authored revision.
-    fn source_is_current(self, session: &Session) -> bool {
+    /// A pour or library source refresh can complete without changing the authored revision.
+    pub(super) fn source_is_current(self, session: &Session) -> bool {
         self.revision == session.revision()
+            && self.library_generation == session.libraries().generation()
             && self.fill_generation
                 == (self
                     .visibility
@@ -103,7 +105,6 @@ pub(crate) struct State {
     colors: Arc<super::scene::Colors>,
     color_generation: u64,
     model_roots: Arc<[PathBuf]>,
-    model_roots_generation: u64,
     filters_collapsed: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
@@ -432,7 +433,7 @@ fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCa
         *cache = Some(gpu::PreviewCache::new(project, board, request.revision)?);
     }
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
-    let models = components::ModelSource { roots: &input.model_roots, cache: &input.models };
+    let models = components::ModelSource::new(&input.model_roots, &input.models);
     let (bounds, scene) = cache.scene(project, board, request, input.fill.as_deref(), &input.colors, models)?;
     Ok(Mesh { bounds, thickness: cache.thickness, scene })
 }
@@ -848,15 +849,16 @@ impl PcbApp {
             .collect();
         if state.model_roots.as_ref() != model_roots.as_slice() {
             state.model_roots = Arc::from(model_roots);
-            state.model_roots_generation = state.model_roots_generation.wrapping_add(1);
         }
+        let model_roots_key = components::roots_key(&state.model_roots);
         let current = state.target.map(|target| Request {
             view: id,
             target,
             revision: self.session.revision(),
             fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
             color_generation: state.color_generation,
-            model_roots_generation: state.model_roots_generation,
+            library_generation: self.session.libraries().generation(),
+            model_roots_key,
             visible_layers,
             visibility: state.visibility,
         });
@@ -1380,7 +1382,8 @@ mod tests {
             revision: app.session.revision(),
             fill_generation: None,
             color_generation: 0,
-            model_roots_generation: 0,
+            library_generation: app.session.libraries().generation(),
+            model_roots_key: components::roots_key(&[]),
             visible_layers: 0,
             visibility: Visibility::default(),
         };
