@@ -3537,7 +3537,7 @@ fn drill_chart_counts_equal_the_drill_file_census() {
 #[test]
 fn diameters_that_round_to_one_tool_size_share_one_tool() {
     use crate::board::definition::CircularNpth;
-    let hole = |x_nm, diameter_nm| CircularNpth { center: Point { x_nm, y_nm: 5_000_000 }, diameter_nm, machining: Vec::new() };
+    let hole = |x_nm, diameter_nm| CircularNpth { center: Point { x_nm, y_nm: 5_000_000 }, diameter_nm, machining: Vec::new(), finished_hole: None };
     // 3_199_500 rounds up to 3.200 like 3_200_499; 3_200_500 is the next tool, 3.201.
     let holes = [hole(-6_000_000, 3_200_000), hole(-2_000_000, 3_199_500), hole(2_000_000, 3_200_499), hole(6_000_000, 3_200_500)];
     let fabrication = view(&drill_fixture(&holes)).fabrication().unwrap();
@@ -3549,8 +3549,22 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
     assert_eq!(
         rows,
         [
-            DrillChartRow { plating: DrillPlating::NonPlated, tool: 1, diameter_nm: 3_200_000, size_mm: "3.200".into(), count: 3 },
-            DrillChartRow { plating: DrillPlating::NonPlated, tool: 2, diameter_nm: 3_201_000, size_mm: "3.201".into(), count: 1 },
+            DrillChartRow {
+                plating: DrillPlating::NonPlated,
+                tool: 1,
+                diameter_nm: 3_200_000,
+                size_mm: "3.200".into(),
+                count: 3,
+                finished_hole: None
+            },
+            DrillChartRow {
+                plating: DrillPlating::NonPlated,
+                tool: 2,
+                diameter_nm: 3_201_000,
+                size_mm: "3.201".into(),
+                count: 1,
+                finished_hole: None
+            },
         ]
     );
 }
