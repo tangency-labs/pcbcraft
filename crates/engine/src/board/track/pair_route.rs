@@ -868,9 +868,6 @@ impl Session {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 /// Keep the pair's new via drills out of every existing hole and out of each other, measured
 /// drill edge to drill edge: they may not touch, and keep `hole_to_hole_nm` when the board
 /// sets it. Same-net copper may overlap, so the copper checks do not catch a drill placed in or
@@ -912,3 +909,6 @@ fn check_new_drills(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
