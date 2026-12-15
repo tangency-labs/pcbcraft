@@ -691,7 +691,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    Clicked before the join, the centerline runs from the start pads' midpoint instead.
    The pads the pair can end on are outlined while you route. On a pad of another net the pointer
    says which net it is, and a click there is refused instead of fixing a vertex.
-   **Enter**, **End** or a double-click finishes at the fixed vertices without end pads.
+   **Enter** or **End** finishes at the fixed vertices without end pads; a double-click on a free
+   point fixes that point first and finishes there.
    **Esc** drops the unfinished route without editing; a second **Esc** disarms the tool.
 5. To change layers, press **V** (or **PgUp**/**PgDn** for the front or back copper, as for a
    single track), as in KiCad's pair router: the pointer's centerline point becomes a fixed

@@ -1,11 +1,5 @@
 use super::*;
 
-/// Both checks a centerline without sideways steps passes.
-fn check_centerline(points: &[Point]) -> Result<(), String> {
-    check_segments(points, |_| false)?;
-    check_turns(points, &(0..points.len()).collect::<Vec<_>>())
-}
-
 /// A point from millimetre-scaled whole nanometres.
 fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
