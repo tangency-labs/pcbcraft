@@ -1041,9 +1041,10 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         };
     }
     let pair = &state.pair;
-    let Some(params) = pair.target.as_ref().and_then(|target| {
-        params(draft, target, (pair.style(state.corners), pair.converge), (pair.width_nm, pair.gap_nm), view.target.board, true)
-    })
+    let Some(params) = pair
+        .target
+        .as_ref()
+        .and_then(|target| params(draft, target, (pair.style(state.corners), pair.converge), (pair.width_nm, pair.gap_nm), view.target.board, true))
     else {
         state.preparation.cancel();
         state.pair.requested = None;
