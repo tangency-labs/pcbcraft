@@ -45,6 +45,18 @@ fn previewed(h: &mut Harness<'_, PcbApp>, point: Point) -> usize {
     panic!("no preview: {:?}", h.state().views.active.board.tracks.preparation_status());
 }
 
+/// Step until a clicked vertex is no longer pending: its dry run has fixed it or refused it.
+fn settled(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..300 {
+        if !group(h).fixed_centerline().1 {
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the click never settled");
+}
+
 /// Step until the edit after `revision` is published, giving the copper worker time to prepare it.
 fn published(h: &mut Harness<'_, PcbApp>, revision: u64) {
     for _ in 0..300 {
@@ -141,6 +153,80 @@ fn pads_are_picked_with_a_box_and_taken_back() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// A click whose course the command refuses, here one back along the last run, keeps the fixed
+/// vertices and reports why; the next valid click still extends the route.
+#[test]
+fn a_refused_vertex_keeps_the_route_so_far() {
+    let mut h = armed();
+    pick_left(&mut h);
+    previewed(&mut h, p(0, -2_540_000));
+    click_board(&mut h, p(0, -2_540_000));
+    let (fixed, _) = group(&h).fixed_centerline();
+    assert!(fixed.len() >= 2, "{fixed:?}");
+    click_board(&mut h, p(0, -1_270_000));
+    settled(&mut h);
+    assert!(h.state().message.is_some(), "the refusal is reported");
+    assert_eq!(group(&h).fixed_centerline().0, fixed, "the refused vertex is not fixed");
+    click_board(&mut h, p(PITCH, -2_540_000));
+    settled(&mut h);
+    assert!(group(&h).fixed_centerline().0.len() > fixed.len(), "a valid click still extends the route");
+}
+
+/// Enter pressed while a clicked vertex still waits for its dry run finishes the route once the
+/// vertex is fixed, instead of being dropped with the wait.
+#[test]
+fn enter_while_a_click_waits_finishes_after_it() {
+    let mut h = armed();
+    pick_left(&mut h);
+    let revision = h.state().session.revision();
+    let pos = at(&h, p(0, -2_540_000));
+    // Stepped by hand: `run` would keep repainting until the dry run answered.
+    h.hover_at(pos);
+    h.run_steps(1);
+    h.drag_at(pos);
+    h.run_steps(1);
+    h.drop_at(pos);
+    h.run_steps(1);
+    assert!(group(&h).fixed_centerline().1, "the click still waits for its dry run");
+    h.key_press(Key::Enter);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+}
+
+/// An accepted pick clears only the group's own earlier refusal, never another status message.
+#[test]
+fn a_pick_keeps_a_message_that_the_group_did_not_show() {
+    let mut h = armed();
+    h.state_mut().message = Some("Save failed.".into());
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "1");
+    click_board(&mut h, pad);
+    assert_eq!(group(&h).progress(), (1, false));
+    assert_eq!(h.state().message.as_deref(), Some("Save failed."), "another tool's message stays");
+}
+
+/// The group's own refusal stays its own when the tool is armed again: the next accepted pick
+/// still clears it.
+#[test]
+fn a_refusal_from_before_rearming_is_cleared_by_the_next_pick() {
+    let mut h = armed();
+    click_board(&mut h, p(0, -5_080_000));
+    let refusal = h.state().message.clone();
+    assert!(refusal.as_deref().is_some_and(|message| message.starts_with("Click the pads")), "{refusal:?}");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    if !group(&h).tool {
+        // The key toggled the tool off; arm it again.
+        h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+        h.run();
+    }
+    assert!(group(&h).tool);
+    assert_eq!(h.state().message, refusal, "arming again leaves the message to the next pick");
+    let pad = pad_center(&h, &footprint_at(&h, 0), "1");
+    click_board(&mut h, pad);
+    assert_eq!((group(&h).progress(), h.state().message.clone()), ((1, false), None));
+}
+
 /// The radius keys round the bends of every track, the sideways key keeps the direction of the route,
 /// and Enter finishes at the last vertex.
 #[test]
@@ -184,8 +270,11 @@ fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
     assert_eq!(group(&h).off_route(), None, "it can still be picked");
     assert!(h.state().views.active.board.tracks.end_pads().is_none());
 
-    click_board(&mut h, p(3_000_000, 0));
-    assert_eq!(group(&h).progress(), (2, true));
+    // Straight on along the pads would squeeze the tracks together, so the route leaves upwards.
+    previewed(&mut h, p(0, -2_540_000));
+    click_board(&mut h, p(0, -2_540_000));
+    settled(&mut h);
+    assert_eq!(group(&h).progress(), (2, true), "{:?}", h.state().message);
     assert_eq!(marked(&h), [(right.clone(), "1".to_owned()), (right, "2".to_owned())]);
     h.hover_at(pos);
     h.run();
@@ -203,8 +292,11 @@ fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
     assert_eq!(group(&h).progress(), (1, false));
     assert!(h.state().views.active.board.tracks.end_pads().is_none());
     click_board(&mut h, wrong);
-    click_board(&mut h, p(3_000_000, 2_000_000));
-    assert_eq!(group(&h).progress(), (2, true));
+    // The two pads now lie on a diagonal; the route leaves square to it.
+    previewed(&mut h, p(4_000_000, -4_000_000));
+    click_board(&mut h, p(4_000_000, -4_000_000));
+    settled(&mut h);
+    assert_eq!(group(&h).progress(), (2, true), "{:?}", h.state().message);
     let ends = marked(&h);
     assert!(ends.len() == 2 && ends.contains(&(other, "2".to_owned())), "{ends:?}");
 }

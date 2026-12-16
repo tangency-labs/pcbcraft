@@ -164,6 +164,11 @@ pub(crate) struct BundleTool {
     off_route: Option<String>,
     /// Where a drag that picks pads started.
     box_start: Option<Pos2>,
+    /// Last refusal from this tool, so an accepted click never clears a different status message.
+    pub(crate) notice: Option<String>,
+    /// A free click, and whether it finishes the route, held until the dry run for exactly that
+    /// course passes, so a refused vertex is never fixed.
+    pending: Option<(Point, bool)>,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
@@ -197,7 +202,8 @@ impl BundleTool {
         self.edited = [false; 3];
     }
 
-    /// Drop the tool, its draft and preview. Size choices remain.
+    /// Drop the tool, its draft and preview. Size choices remain, and so does `notice`: the host
+    /// may still show that refusal, and the next accepted pick clears it only while it does.
     pub(super) fn cancel(&mut self) {
         self.tool = false;
         self.drop_draft();
@@ -209,6 +215,7 @@ impl BundleTool {
         self.target = None;
         self.off_route = None;
         self.box_start = None;
+        self.pending = None;
         self.requested = None;
         self.shown = None;
         self.radius.forget_steps();
@@ -297,9 +304,14 @@ impl BundleTool {
     }
 
     /// Whether pads are picked or a route is in progress.
-    #[cfg(test)]
     pub(crate) fn routing(&self) -> bool {
         self.draft.is_some()
+    }
+
+    /// Fixed centerline vertices of the draft, and whether a click waits for its dry run.
+    #[cfg(test)]
+    pub(crate) fn fixed_centerline(&self) -> (Vec<Point>, bool) {
+        (self.draft.as_ref().map_or_else(Vec::new, |draft| draft.points.clone()), self.pending.is_some())
     }
 
     /// How many nets are picked, and whether the route already left their pads.
@@ -773,6 +785,21 @@ pub(super) fn interact(
     if action.is_none() && (menu_open || response.secondary_clicked()) {
         return out;
     }
+    // A click waiting for its dry run owns input: Backspace drops it, and a double-click, Enter,
+    // End or the menu's Finish while it waits finishes the route once it is fixed.
+    if let Some(pending) = &mut state.bundle.pending {
+        if keys.backspace || action == Some(BundleAction::Back) {
+            state.bundle.pending = None;
+            state.preparation.cancel();
+        } else {
+            pending.1 |= response.double_clicked() || keys.finish || action == Some(BundleAction::Finish);
+            settle_click(state, view.target.board, &mut out);
+            if state.bundle.pending.is_some() {
+                ui.ctx().request_repaint();
+            }
+        }
+        return out;
+    }
     if keys.posture || action == Some(BundleAction::Posture) {
         state.bundle.diagonal_first = !state.bundle.diagonal_first;
     }
@@ -864,23 +891,52 @@ pub(super) fn interact(
             Err(error) => out.error = Some(error),
         },
         Target::Free(_) if draft.members.len() < 2 => out.error = Some("Pick at least two pads on different nets.".into()),
-        Target::Free(_) => {
-            let style = state.bundle.style(state.corners);
-            if let Some(draft) = &mut state.bundle.draft
-                && let Some((points, steps)) = course(draft, &target, style).filter(|(points, _)| points.len() > 1)
-            {
-                (draft.points, draft.steps) = (points, steps);
-                out.advanced = true;
-            }
-            if response.double_clicked() && left {
-                match commit(state, view.target.board, None) {
-                    Ok(command) => out.command = Some(command),
-                    Err(error) => out.error = Some(error),
-                }
+        Target::Free(at) => {
+            state.bundle.pending = Some((at, response.double_clicked() && left));
+            settle_click(state, view.target.board, &mut out);
+            if state.bundle.pending.is_some() {
+                ui.ctx().request_repaint();
             }
         }
     }
     out
+}
+
+/// Fix the pending click's vertex only once the copper worker's dry run for exactly that course
+/// has passed, as the pair tool does: pointer motion never substitutes another target while it
+/// runs. A refusal drops the click, keeps the fixed vertices and reports why in `out.error`; a
+/// course without a new vertex is dropped silently. A finishing click then commits the route.
+fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
+    let corners = state.corners;
+    let Some((at, finish)) = state.bundle.pending else { return };
+    let target = Target::Free(at);
+    let Some(request) = params(&state.bundle, &target, corners, board, true) else {
+        state.bundle.pending = None;
+        return;
+    };
+    if state.bundle.requested.as_ref() != Some(&request) {
+        return;
+    }
+    if let Some(reason) = state.preparation.refusal() {
+        out.error = Some(reason.to_owned());
+        state.bundle.pending = None;
+        return;
+    }
+    if state.preparation.ready_report().is_none() {
+        return;
+    }
+    state.bundle.pending = None;
+    let style = state.bundle.style(corners);
+    let Some(draft) = &mut state.bundle.draft else { return };
+    let Some((points, steps)) = course(draft, &target, style).filter(|(points, _)| points.len() > 1) else { return };
+    (draft.points, draft.steps) = (points, steps);
+    out.advanced = true;
+    if finish {
+        match commit(state, board, None) {
+            Ok(command) => out.command = Some(command),
+            Err(error) => out.error = Some(error),
+        }
+    }
 }
 
 /// Request the dry run for the pointer's current target on the view's copper worker, and adopt its
@@ -892,7 +948,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     if state.preparation.committing() || Some(draft.layer.as_str()) != active {
         return;
     }
-    if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
+    if let Some((at, _)) = state.bundle.pending {
+        (state.bundle.target, state.bundle.off_route) = (Some(Target::Free(at)), None);
+    } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pad whose group cannot find its ends is refused, so nothing is previewed there.
         let (target, refusal) = target_at(pointer, camera, rect, view, (draft, &state.bundle.open()), snap_to_grid);

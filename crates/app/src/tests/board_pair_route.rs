@@ -22,8 +22,8 @@ pub(super) fn p(x_nm: i64, y_nm: i64) -> Point {
 /// Promote the net joining both parts' `terminal` pins and return its persistent ID. A
 /// connectivity edit in a project with a board already gives every meaningful net a record
 /// (generated net names), so `nets::PROMOTE` is usually a no-op here; the ID is read from the
-/// registry's `nets` row whose identity anchor is that terminal. Both parts join pin to pin, so
-/// the token alone picks the net.
+/// registry's `nets` row whose identity anchor is that terminal. The component ID and terminal token
+/// together identify the anchor.
 fn promote(h: &mut Harness<'_, PcbApp>, symbol: &str, terminal: &str) -> String {
     let revision = h.state().session.revision();
     h.state_mut().run(nets::PROMOTE, &json!({"anchor":{"symbol":symbol,"terminal":terminal},"expected_revision":revision}));
@@ -529,7 +529,13 @@ fn a_pad_of_another_net_explains_why_the_pair_cannot_end_there() {
     h.hover_at(pos);
     h.run();
     h.key_press(Key::V);
-    h.run();
+    for _ in 0..300 {
+        h.run();
+        if !h.state().views.active.board.tracks.pair.via_pending() {
+            break;
+        }
+    }
+    assert!(!h.state().views.active.board.tracks.pair.via_pending());
     assert_eq!(h.state().message, None);
     assert_eq!(marked(&h), []);
     h.key_press(Key::Backspace);
@@ -707,6 +713,7 @@ fn a_pointer_behind_a_via_pair_routes_straight_back() {
     assert_eq!(pair.preview_vias().map(<[Point]>::len), Some(2), "{:?}", h.state().views.active.board.tracks.preparation_status());
     let request = pair.requested().unwrap();
     let centerline: Vec<Point> = serde_json::from_value(request["centerline"].clone()).unwrap();
+    assert!(centerline.last().unwrap().y_nm > -7_620_000, "return leg must extend beyond the vias: {centerline:?}");
     assert_eq!(centerline.last().map(|point| point.x_nm), Some(0), "onto the line behind the via pair: {centerline:?}");
 }
 

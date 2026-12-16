@@ -581,7 +581,7 @@ route, and the command turns it into two coupled tracks and checks them.
   `positive_side` reports it, looking along the centerline from its first point on screen.
 - **Fan-in and fan-out.** Each track leaves its start pad straight along the centerline until it
   is clear of the pad, steps onto its line at 45°, and the pair runs at its gap from there. With a
-  corner radius the step is two opposite arcs, as a sideways step has them.
+  corner radius the step normally uses two opposite arcs. A transition stays sharp when convergence is set to `"pair"` or a rounded escape cannot clear adjacent copper.
   Where the centerline starts between the pads, the coupled run starts later to make room for
   that; on a short first segment the straight part shrinks, then the step is taken inside the
   pad. With
@@ -610,8 +610,9 @@ route, and the command turns it into two coupled tracks and checks them.
 - **Where the tracks converge.** A fan either turns towards its partner next to the pad and
   then runs out with it (`pads`), or leaves the pad straight and turns in next to the coupled
   run (`pair`). `start_converge` and `end_converge` choose one for each end. Without them the
-  command takes `pads` unless that fan comes within clearance of other copper, so close pads
-  of a small part leave straight and converge farther out.
+  command takes `pads` unless that fan, or the straight step out past the pad that comes before
+  it, comes within clearance of other copper, so close pads of a small part leave straight and
+  converge farther out.
 
 The command refuses, with the board, revision and history unchanged:
 
@@ -700,9 +701,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    says which net it is, and a click there is refused instead of fixing a vertex.
    Where both tracks of the pair already end side by side in the open on the active layer, the two
    ends are marked as well. Near them the route runs straight into them, and a click finishes
-   there, so a pair can be routed from both sides and meet in the middle. A last vertex less than
-   half the pair pitch off their line moves into line. The ends have to lie about as far apart as
-   the new tracks, and on a board with teardrops none are offered.
+   there, so a pair can be routed from both sides and meet in the middle. A sideways step absorbs up to
+   half the pair pitch of offset without moving a fixed vertex. The ends have to lie about as far apart as
+   the new tracks and have matching lane order. The editor skips this snap on very fragmented nets that exceed its search budget.
    **Enter** or **End** finishes at the fixed vertices without end pads; a double-click on a free
    point past the join's stub fixes that point first and finishes there. A double-click on the
    join or its stub, with nothing routed after it yet, finishes nothing.
@@ -772,9 +773,8 @@ The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `
 is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
 radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
-refused with a radius, because loop removal does not follow arcs: add the route without one, then
-round it with [`pcb.round_track_corners`](round-corners.md). A board with teardrops refuses a corner radius, as it does every
-arc edit, and the `prefix` of a circular guide takes none.
+refused with a radius, because loop removal does not follow arcs. Omit `remove_loops` for a rounded route. A board with teardrops refuses a corner radius on a route with a corner
+to round, as it does every arc edit; a straight route is added as drawn. The `prefix` of a circular guide takes no radius.
 
 In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the
 arcs at once; a corner that other copper leaves less room settles when the candidate has been
@@ -856,7 +856,9 @@ on the view's copper worker, and finishing is one undo step.
    the group then stays as it is. The centerline starts in the middle of the pads and takes the same
    keys as [a pair](#interactive-pair-routing): **/** flips the posture, **Ctrl+/** switches 45° and 90°
    corners, **O** steps sideways, and **.**, **,** or the wheel
-   over the canvas with **Alt** held change the corner radius.
+   over the canvas with **Alt** held change the corner radius. A vertex is fixed only once the dry run
+   for that click passes; a refused click, such as one back along the last run, keeps the route as it
+   was and shows why.
 3. Click another pad of one of the nets to finish there. Every other net ends on its pad nearest to the
    clicked one, on the same footprint if it has one there. The pads of these nets are outlined once the
    route has left its start, and a click on a pad of another net is refused with the name of its net. **Enter**, **End** or a double-click finishes
@@ -866,7 +868,8 @@ on the view's copper worker, and finishing is one undo step.
    are marked. Near them the route runs to them, in line with the old tracks, and a click finishes there.
    Where the old tracks lie about as far apart as the **Track gap** would lay the new ones, the new ones
    take the old half's gap and run straight into them. Others close up or spread to them, up to three
-   times their own width across. The nets have to lie in the same order in both halves. Rounded bends
+   times their own width across. Where a net ends there more than once, the ends that lie closest
+   together across are taken. The nets have to lie in the same order in both halves. Rounded bends
    lay three or more tracks a few nanometres wider apart than the gap, so they cannot meet tracks that
    lie at the clearance; the pointer then says so, and sharp corners meet them.
 

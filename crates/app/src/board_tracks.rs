@@ -429,6 +429,9 @@ pub(super) struct Interaction {
     pub(super) error: Option<String>,
     /// The click was accepted into an unfinished route, so an earlier notice no longer applies.
     pub(super) advanced: bool,
+    /// The tool's own earlier refusal that an accepted click makes stale; the host clears the
+    /// status message only while it still shows this text.
+    pub(super) clears_notice: Option<String>,
 }
 
 /// Track commands queued by shortcuts for one canvas frame, even when input is disabled.
@@ -1220,7 +1223,10 @@ fn route_target(
 fn leg(a: Point, b: Point, bend: planning::Bend) -> Vec<Point> {
     let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
     let (adx, ady) = (dx.abs(), dy.abs());
-    if bend.posture.allows(a, b) || a == b {
+    if a == b {
+        return Vec::new();
+    }
+    if bend.posture.allows(a, b) {
         return vec![b];
     }
     if bend.posture == Posture::Orthogonal {
@@ -1535,7 +1541,13 @@ pub(super) fn interact(
     }
     if state.bundle.tool {
         let keys = state.take_key_requests();
-        return bundle::interact(ui, response, camera, view, state, active, hidden, source, (enabled, popup_suspended), keys);
+        let mut result = bundle::interact(ui, response, camera, view, state, active, hidden, source, (enabled, popup_suspended), keys);
+        if let Some(error) = &result.error {
+            state.bundle.notice = Some(error.clone());
+        } else if result.advanced {
+            result.clears_notice = state.bundle.notice.take();
+        }
+        return result;
     }
     match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended }) {
         Ok(true) => {
