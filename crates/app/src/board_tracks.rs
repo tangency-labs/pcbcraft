@@ -503,6 +503,7 @@ impl State {
         }
     }
 
+    /// Draw a path with the reductions validated for these points and this radius.
     fn rounded(&self, points: &[Point], layers: &[&str], widths: Option<&[i64]>, tolerance_nm: f64) -> rounded::RoundedPath {
         let width = |index: usize| widths.map_or(self.width_nm, |widths| widths[index]);
         rounded::RoundedPath::new(points, layers, width, self.corner_radius.nm, self.known_corners(points), tolerance_nm)
@@ -1228,7 +1229,10 @@ fn route_target(
 fn leg(a: Point, b: Point, bend: planning::Bend) -> Vec<Point> {
     let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
     let (adx, ady) = (dx.abs(), dy.abs());
-    if bend.posture.allows(a, b) || a == b {
+    if a == b {
+        return Vec::new();
+    }
+    if bend.posture.allows(a, b) {
         return vec![b];
     }
     if bend.posture == Posture::Orthogonal {

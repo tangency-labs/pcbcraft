@@ -774,6 +774,35 @@ fn refuses_a_track_inside_its_net_class_edge_clearance() {
     assert_eq!(f.s.revision(), revision);
 }
 
+/// A route can turn straight back at a via pair and run back on the other layer: each track
+/// leaves its via on the same side as it came, so it runs under its own track, and the tracks
+/// never cross. Turning back without a via pair is still refused.
+#[test]
+fn turns_straight_back_at_a_via_pair() {
+    let mut f = fixture();
+    let [_, back] = [copper_layers(&f.s)[0], copper_layers(&f.s)[1]];
+    let centerline = [p(7 * MM, 6 * MM), p(15 * MM, 6 * MM), p(10 * MM, 6 * MM)];
+    let mut params = request(&f, &centerline);
+    params["layer_changes"] = json!([change(1, back)]);
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!(report["vias"].as_array().map(Vec::len), Some(1));
+    let ys = |member: &str, section: usize| -> Vec<i64> {
+        let points: Vec<Point> = serde_json::from_value(report[member]["sections"][section]["points"].clone()).unwrap();
+        points.iter().map(|point| point.y_nm).collect()
+    };
+    for member in ["positive", "negative"] {
+        let (front, back) = (ys(member, 0), ys(member, 1));
+        let side = |y: i64| (y - 6 * MM).signum();
+        let coupled = |ys: &[i64]| ys.iter().copied().filter(|y| (y - 6 * MM).abs() < MM).map(side).collect::<Vec<_>>();
+        let sides: Vec<i64> = coupled(&front).into_iter().chain(coupled(&back)).filter(|side| *side != 0).collect();
+        assert!(sides.windows(2).all(|pair| pair[0] == pair[1]), "{member} stays on its side: {front:?} {back:?}");
+    }
+    let plain = request(&f, &centerline);
+    let refused = route(&mut f.s, plain).unwrap_err();
+    assert!(refused.contains("more than 90°"), "{refused}");
+}
+
 /// A centerline vertex as a `layer_changes` row: the via pair at `at` takes both tracks to `layer`.
 fn change(at: usize, layer: Uuid) -> Value {
     json!({"at": at, "layer": layer})
@@ -951,7 +980,7 @@ fn with_changes(f: &Fixture, centerline: &[Point], changes: Value, end: bool) ->
 }
 
 /// No via spans a layer that is not copper, a change must leave the current layer, a via
-/// pair needs the centerline to run straight on through it, and a change at the last point
+/// pair needs the centerline to run straight on or straight back through it, and a change at the last point
 /// cannot also fan out to end pads. Each is refused by name with the board unchanged.
 #[test]
 fn refuses_layer_changes_no_via_pair_can_make() {

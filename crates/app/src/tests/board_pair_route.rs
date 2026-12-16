@@ -699,6 +699,24 @@ fn via_pair_at(h: &mut Harness<'_, PcbApp>, point: Point) {
     h.run_steps(40);
 }
 
+/// After **V**, a pointer behind the via pair, off to one side, routes straight back on the other
+/// layer: the point moves onto the line and the preview shows the via pair and both tracks.
+#[test]
+fn a_pointer_behind_a_via_pair_routes_straight_back() {
+    let mut h = pair_board(true);
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -1_270_000));
+    click_board(&mut h, p(0, -5_080_000));
+    via_pair_at(&mut h, p(0, -7_620_000));
+    hover_until_previewed(&mut h, p(400_000, -3_810_000));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.preview_vias().map(<[Point]>::len), Some(2), "{:?}", h.state().views.active.board.tracks.preparation_status());
+    let request = pair.requested().unwrap();
+    let centerline: Vec<Point> = serde_json::from_value(request["centerline"].clone()).unwrap();
+    assert!(centerline.last().unwrap().y_nm > -7_620_000, "return leg must extend beyond the vias: {centerline:?}");
+    assert_eq!(centerline.last().map(|point| point.x_nm), Some(0), "onto the line behind the via pair: {centerline:?}");
+}
+
 /// Board vias as `(centre, diameter, drill)`, sorted, for comparing two routes.
 fn via_geometry(h: &Harness<'_, PcbApp>) -> Vec<((i64, i64), i64, i64)> {
     let mut rows: Vec<_> = super::board_tracks::vias(h).iter().map(|via| ((via.at.x_nm, via.at.y_nm), via.diameter_nm, via.drill_nm)).collect();

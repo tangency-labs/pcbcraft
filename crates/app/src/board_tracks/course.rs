@@ -106,6 +106,7 @@ impl Candidates {
                 }
             }
         }
+        pads.sort_by_key(|(net, _)| *net);
         Self { pads }
     }
 
@@ -113,7 +114,8 @@ impl Candidates {
     pub(super) fn nearest(&self, net: usize, from: &Pad) -> Result<&Pad, NoEnd> {
         let mut best: Option<((bool, i128), &Pad)> = None;
         let mut tied = None;
-        for (_, pad) in self.pads.iter().filter(|(on, _)| *on == net) {
+        let start = self.pads.partition_point(|(on, _)| *on < net);
+        for (_, pad) in self.pads[start..].iter().take_while(|(on, _)| *on == net) {
             let rank = (pad.footprint != from.footprint, distance2(from.center, pad.center));
             match best {
                 Some((nearest, _)) if rank > nearest => {}
@@ -133,19 +135,23 @@ impl Candidates {
 #[derive(Clone, Debug)]
 pub(crate) struct EndPads {
     pub(super) layer: Uuid,
-    pads: BTreeSet<(String, String)>,
+    pads: std::collections::BTreeMap<String, BTreeSet<String>>,
 }
 
 impl EndPads {
     /// The `pads` on `layer` where a click would end the route, as `ends` tells by board net and pad.
     pub(super) fn new(layer: Uuid, pads: &Candidates, ends: impl Fn(usize, &Pad) -> bool) -> Self {
         let chosen = pads.pads.iter().filter(|(net, pad)| ends(*net, pad));
-        Self { layer, pads: chosen.map(|(_, pad)| (pad.footprint.clone(), pad.number.clone())).collect() }
+        let mut result = Self { layer, pads: Default::default() };
+        for (_, pad) in chosen {
+            result.pads.entry(pad.footprint.clone()).or_default().insert(pad.number.clone());
+        }
+        result
     }
 
     /// Whether `footprint`'s pad `number` is one of them.
     pub(crate) fn contains(&self, footprint: &str, number: &str) -> bool {
-        self.pads.iter().any(|(id, pad)| id == footprint && pad == number)
+        self.pads.get(footprint).is_some_and(|pads| pads.contains(number))
     }
 }
 
@@ -309,10 +315,10 @@ pub(super) fn incoming(points: &[Point], steps: &[SidewaysStep], sizes: Sizes) -
     run_direction(&drawn, &[], drawn.len().checked_sub(2)?)
 }
 
-/// As [`course_to`], from a last vertex that has a via pair. A route runs straight on from one, so the
-/// other leg order is taken when only that does, and a free point (`extend`) beside the line moves
-/// onto it. End pads stay where they are, and so does a point behind the via pair; the command
-/// explains why those are refused.
+/// As [`course_to`], from a last vertex that has a via pair. A route runs straight on or straight
+/// back from one, so the other leg order is taken when only that runs straight on, and a free point
+/// (`extend`) beside the line, ahead of the via pair or behind it, moves onto it. End pads stay where
+/// they are; the command explains why a turn there is refused.
 pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
     let Some(d) = incoming(points, steps, style.sizes) else { return course_to(points, steps, to, style, extend) };
     let chosen = course_along(points, steps, to, style, extend, Some(d));
@@ -336,11 +342,11 @@ pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Poin
     }
     let (unit, last) = ((d.0.round() as i64, d.1.round() as i64), points[at]);
     let ahead = ((to.x_nm - last.x_nm) * unit.0 + (to.y_nm - last.y_nm) * unit.1) / (unit.0.abs() + unit.1.abs());
-    if !extend || ahead <= 0 {
+    if !extend || ahead == 0 {
         return chosen;
     }
     let on_line = Point { x_nm: last.x_nm + unit.0 * ahead, y_nm: last.y_nm + unit.1 * ahead };
-    course_along(points, steps, on_line, style, extend, Some(d))
+    (points.iter().copied().chain([on_line]).collect(), steps.to_vec())
 }
 
 /// The fixed vertices extended to `to` without a change of direction: straight on, with one step

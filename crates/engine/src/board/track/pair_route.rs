@@ -357,6 +357,17 @@ struct Section {
     from_via: Option<usize>,
     /// The via pair the run ends at; `None` at the end pads or the free end.
     to_via: Option<usize>,
+    /// Whether the run lies reversed after a via pair where the route turned straight back, so a
+    /// member's track takes the other offset side in it.
+    flipped: bool,
+}
+
+impl Section {
+    /// The offset side of this run that a member on `side` of the first run takes: the other one
+    /// in a run reversed at a via pair.
+    fn side(&self, side: Side) -> Side {
+        if self.flipped { side.other() } else { side }
+    }
 }
 
 /// One via pair where the route changes copper layer.
@@ -572,10 +583,8 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
     let Expanded { points: centerline, numbers } =
         sideways::expand(&asked, &steps, sideways::centre_radius(gap_nm + width_nm, corner_radius_nm.unwrap_or(0)))
             .map_err(CommandError::InvalidParams)?;
-    geometry::check_turns(&centerline, &numbers).map_err(CommandError::InvalidParams)?;
-
     // Layer changes: at increasing vertices after the first, each to another copper layer a
-    // via spans, where the centerline runs straight on (or at its last point).
+    // via spans, where the centerline runs straight on or straight back (or at its last point).
     let stack = copper_stack(view);
     let last = centerline.len() - 1;
     let (mut previous, mut current) = (0, layer);
@@ -588,15 +597,19 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
         // The point itself comes before the bends of a step that starts there.
         change.at = numbers.partition_point(|number| *number < asked_at);
         spans.push(through_span(&stack, view, number, current, change.layer).map_err(CommandError::InvalidParams)?);
-        if change.at < last && !geometry::runs_straight(centerline[change.at - 1], centerline[change.at], centerline[change.at + 1]) {
+        let (before, via, after) = (centerline[change.at - 1], centerline[change.at], centerline.get(change.at + 1).copied());
+        if after.is_some_and(|after| !geometry::runs_straight(before, via, after) && !geometry::turns_back(before, via, after)) {
             return Err(CommandError::InvalidParams(format!(
-                "layer change {} at centerline point {}: the centerline turns there, and a via pair needs it to run straight on through the vias; place the change on a straight run and turn after it",
+                "layer change {} at centerline point {}: the centerline turns there, and a via pair needs it to run straight on or straight back through the vias; place the change on a straight run and turn after it",
                 number + 1,
                 asked_at
             )));
         }
         (previous, current) = (change.at, change.layer);
     }
+    let vias: Vec<_> = changes.iter().map(|change| change.at).collect();
+    let layers: Vec<_> = std::iter::once(layer).chain(changes.iter().map(|change| change.layer)).collect();
+    geometry::check_turns(&centerline, &numbers, &vias, &layers).map_err(CommandError::InvalidParams)?;
     let end_layer = current;
     if changes.last().is_some_and(|change| change.at == last) && params.get("end_positive").is_some() {
         return Err(CommandError::InvalidParams(
@@ -652,10 +665,14 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
     let mut sections = Vec::with_capacity(changes.len() + 1);
     let starts: Vec<(usize, Option<usize>)> =
         std::iter::once((0, None)).chain(changes.iter().enumerate().map(|(index, change)| (change.at, Some(index)))).collect();
-    let mut section_layer = layer;
+    let (mut section_layer, mut flipped) = (layer, false);
     for (index, &(first, from_via)) in starts.iter().enumerate() {
         if let Some(via) = from_via {
             section_layer = changes[via].layer;
+            // Turning straight back, each track leaves its via on the same side of it as it came,
+            // which is the other side of the reversed line.
+            let at = changes[via].at;
+            flipped ^= at < last && geometry::turns_back(centerline[at - 1], centerline[at], centerline[at + 1]);
         }
         if first == last {
             break; // A change at the last point ends the route on its via pair.
@@ -684,7 +701,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
         if to_via.is_some() {
             trimmed[segments] = geometry::along(trimmed[segments], geometry::direction(trimmed[segments], trimmed[segments - 1]), spread_nm);
         }
-        sections.push(Section { layer: section_layer, vertices, centerline: trimmed, from_via, to_via });
+        sections.push(Section { layer: section_layer, vertices, centerline: trimmed, from_via, to_via, flipped });
     }
 
     // Offset both sides of every section; a bend too tight on either side refuses the pair.
@@ -706,8 +723,8 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
     let (first_run, last_run) = (0, runs.len() - 1);
     let cost = |positive: Side| {
         let ends = |member: &Member, side: Side| {
-            let row = usize::from(side == Side::Right);
-            let (start, finish) = (&runs[first_run][row], &runs[last_run][row]);
+            let row = |index: usize| usize::from(sections[index].side(side) == Side::Right);
+            let (start, finish) = (&runs[first_run][row(first_run)], &runs[last_run][row(last_run)]);
             geometry::distance(member.start.0, start[0]) + member.end.as_ref().map_or(0., |(at, _)| geometry::distance(*at, finish[finish.len() - 1]))
         };
         ends(&members[0], positive) + ends(&members[1], positive.other())
@@ -730,7 +747,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
             let (row, member) = member;
             let pad = if starting { Some(member.start.0) } else { member.end.as_ref().map(|(at, _)| *at) };
             let (Some(pad), Some(land)) = (pad, &member.lands[end]) else { continue };
-            let track = &runs[index][usize::from(side == Side::Right)];
+            let track = &runs[index][usize::from(sections[index].side(side) == Side::Right)];
             let (ahead, beside) = geometry::ahead_and_beside(pad, if starting { track[0] } else { track[track.len() - 1] }, d);
             reaches[end][row] = reach(land, pad, d, half_width_nm);
             let step = corner_radius_nm.map_or(beside, |radius| geometry::step_ahead(beside, radius as f64) as f64);
@@ -764,7 +781,8 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
     for index in [first_run, last_run] {
         runs[index] = [offset(&sections[index], Side::Left)?, offset(&sections[index], Side::Right)?];
     }
-    let run = |index: usize, side: Side| &runs[index][usize::from(side == Side::Right)];
+    // A member's coupled track in each section, on its side there (see [`Section::side`]).
+    let run = |index: usize, side: Side| &runs[index][usize::from(sections[index].side(side) == Side::Right)];
 
     // Via pairs: each member's via steps out from its track's end before the pair.
     let stackup = crate::board::power::voltage_drop::graph::StackupFacts::collect(project);
@@ -774,7 +792,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
         let d = geometry::direction(centerline[change.at - 1], centerline[change.at]);
         let center = |side: Side| {
             let track = run(arriving, side);
-            geometry::via_at(track[track.len() - 1], d, side, spread_nm)
+            geometry::via_at(track[track.len() - 1], d, sections[arriving].side(side), spread_nm)
         };
         let from = if index == 0 { layer } else { changes[index - 1].layer };
         via_pairs.push(ViaPair {

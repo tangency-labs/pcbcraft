@@ -514,15 +514,27 @@ impl Keymap {
             };
             keymap.set_keys(spec, keys);
         }
-        // A saved binding predating Route Pair owns 6. Leave Pair available in the ribbon.
-        if !keymap.custom.contains_key(BOARD_ROUTE_PAIR)
-            && SHORTCUTS.iter().any(|spec| {
-                scopes_clash(spec.scope, Scope::Board) && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| key == "6"))
-            })
-        {
-            keymap.custom.insert(BOARD_ROUTE_PAIR.to_owned(), Vec::new());
+        // Saved shortcuts take priority over newly introduced routing defaults.
+        let mut suppressed = Vec::new();
+        for id in [BOARD_ROUTE_PAIR, BOARD_ROUTE_GROUP, BOARD_ROUTE_OFFSET, BOARD_RADIUS_UP, BOARD_RADIUS_DOWN, BOARD_ROUTE_CORNERS] {
+            let defaults = keymap.keys(id);
+            if !keymap.custom.contains_key(id)
+                && SHORTCUTS.iter().any(|spec| {
+                    scopes_clash(spec.scope, Scope::Board)
+                        && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| defaults.contains(key)))
+                })
+            {
+                suppressed.push(id);
+                keymap.custom.insert(id.to_owned(), Vec::new());
+            }
         }
         keymap.drop_conflicting_overrides();
+        for id in suppressed {
+            keymap.custom.remove(id);
+            if keymap.first_conflict().is_some() {
+                keymap.custom.insert(id.to_owned(), Vec::new());
+            }
+        }
         keymap
     }
 
@@ -1800,6 +1812,11 @@ mod tests {
         assert_eq!(loaded.keys(BOARD_MOVE), ["6"]);
         assert_eq!(loaded.keys(SCHEMATIC_MOVE), ["End"]);
         assert!(loaded.keys(BOARD_ROUTE_PAIR).is_empty());
+        let group = Keymap::load(&json!({"board.move":"Shift+X"}));
+        assert_eq!(group.keys("board.move"), ["Shift+X"]);
+        assert!(group.keys(BOARD_ROUTE_GROUP).is_empty());
+        let restored = Keymap::load(&json!({"board.move":["Shift+X","X"]}));
+        assert_eq!(restored.keys(BOARD_ROUTE_GROUP), ["Shift+X"]);
         assert_eq!(Keymap::default().keys(BOARD_ROUTE_PAIR), ["6"]);
     }
 

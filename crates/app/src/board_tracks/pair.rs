@@ -173,7 +173,27 @@ impl Draft {
     /// Compare lanes using the first fixed run or, before the join is fixed, the proposed
     /// run to this row. Both snapping and endpoint markers use this decision.
     fn matches_order(&self, open: &OpenPair, style: Style) -> bool {
-        let pads = [self.start.positive.center, self.start.negative.center];
+        let mut pads = [self.start.positive.center, self.start.negative.center];
+        // A reversal changes left and right relative to the run without crossing the tracks.
+        for &(index, _) in &self.changes {
+            if index > 0 && index + 1 == self.points.len() {
+                let steps = shifted(&self.steps, -1);
+                if let Some((x, y)) = super::course::incoming(&self.points[1..], &steps, style.sizes) {
+                    let last = self.points[index];
+                    let end = open.middle();
+                    if open.straight_from(last, (x, y)) && (end.x_nm - last.x_nm) as f64 * x + (end.y_nm - last.y_nm) as f64 * y < 0. {
+                        pads.swap(0, 1);
+                    }
+                }
+            } else if index > 0 && index + 1 < self.points.len() {
+                let [a, b, c] = [self.points[index - 1], self.points[index], self.points[index + 1]];
+                let (x, y) = (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
+                let (dx, dy) = (i128::from(c.x_nm - b.x_nm), i128::from(c.y_nm - b.y_nm));
+                if x * dy == y * dx && x * dx + y * dy < 0 {
+                    pads.swap(0, 1);
+                }
+            }
+        }
         if self.points.len() >= 3 {
             return open.matches_order(pads, &self.points[1..]);
         }
@@ -426,7 +446,11 @@ impl PairTool {
     /// Drop partial and queued input while disarmed, disabled or waiting for a click or via to validate.
     pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
         if !self.tool || !enabled || self.pending.is_some() || self.pending_via.is_some() {
-            self.radius.forget_steps();
+            if self.tool && enabled {
+                self.radius.discard_input(response);
+            } else {
+                self.radius.forget_steps();
+            }
             return;
         }
         self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
@@ -584,6 +608,7 @@ impl PairTool {
     /// Rebuild the coupled stub fixed with the join at the current pitch and radius, while nothing
     /// follows it. Once later vertices are fixed the stub stays, and the command names a bend the
     /// new sizes no longer fit.
+    /// A layer change also fixes an otherwise unfollowed stub.
     fn refit_stub(&mut self) {
         let length_nm = stub_nm(self.sizes());
         if let Some(draft) = self.draft.as_mut().filter(|draft| draft.changes.is_empty()) {
@@ -719,7 +744,9 @@ fn refit_stub(points: &mut Vec<Point>, length_nm: i64) {
 fn centerline(draft: &Draft, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
     match (draft.points.as_slice(), target) {
         ([middle], Target::Free(join)) => (join_stub(*middle, *join, stub_nm(style.sizes)).unwrap_or_default(), Vec::new()),
-        ([_, from_join @ ..], Target::Free(at)) if on_stub(&draft.points, *at) => (from_join.to_vec(), shifted(&draft.steps, -1)),
+        ([_, from_join @ ..], Target::Free(at)) if draft.changes.is_empty() && on_stub(&draft.points, *at) => {
+            (from_join.to_vec(), shifted(&draft.steps, -1))
+        }
         _ => draft.course(target, style),
     }
 }
@@ -794,9 +821,14 @@ fn target_at(
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let hit = pad_at(pointer, camera, rect, view, layer);
     if !hit.as_ref().is_some_and(|hit| hit.over)
-        && let Some(open) = draft.open.iter().find(|open| {
-            open.layer == layer && open.fits(style.sizes.pitch_nm) && draft.matches_order(open, style) && open.under(pointer, camera, rect)
-        })
+        && let Some(open) = draft
+            .open
+            .iter()
+            .filter(|open| open.layer == layer && open.fits(style.sizes.pitch_nm))
+            .filter_map(|open| Some((open, open.distance(pointer, camera, rect)?)))
+            .filter(|(open, _)| draft.matches_order(open, style))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(open, _)| open)
     {
         return (Target::Open(*open), None);
     }
@@ -1054,6 +1086,8 @@ pub(super) fn interact(
         && let Some(draft) = &mut state.pair.draft
     {
         state.preparation.cancel();
+        state.pair.target = None;
+        state.pair.off_route = None;
         if draft.back_vertex() {
             out.switch_layer = Some(draft.current_layer().to_owned());
         }
@@ -1248,6 +1282,8 @@ fn settle_via(state: &mut State, board: Uuid, out: &mut Interaction) {
     } else if state.preparation.ready_report().is_some() {
         out.switch_layer = Some(proposed.current_layer().to_owned());
         pair.draft = pair.pending_via.take();
+        pair.target = None;
+        pair.off_route = None;
     }
 }
 
@@ -1396,6 +1432,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
 mod tests {
     use super::*;
 
+    /// Free targets project ahead or behind the vias, but fixed pads keep their location.
     #[test]
     fn via_exit_keeps_direction_at_every_radius() {
         let p = |x_nm, y_nm| Point { x_nm, y_nm };
@@ -1417,10 +1454,11 @@ mod tests {
                     course_from_via(&fixed, &[], beside, Style { bend: Bend { flipped, ..Bend::default() }, sizes, offset: false }, false).0.last(),
                     Some(&beside)
                 );
+                // Behind the via pair the route turns back along the line, to run under itself.
                 let behind = p(1_000_000, 2_000_000);
                 assert_eq!(
                     course_from_via(&fixed, &[], behind, Style { bend: Bend { flipped, ..Bend::default() }, sizes, offset: false }, true).0.last(),
-                    Some(&behind)
+                    Some(&p(1_000_000, 0))
                 );
             }
         }

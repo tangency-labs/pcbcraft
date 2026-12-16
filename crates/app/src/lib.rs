@@ -3116,8 +3116,8 @@ impl PcbApp {
 
     /// Read the armed pair or bundle tool's keys into its requests: the sideways step, corner
     /// radius and corner shortcuts, then Enter or End to finish, as KiCad's pair router does,
-    /// Backspace, `/` and V for a via pair. Called before the board's tool shortcuts while a pair
-    /// route is in progress, so none of them can replace the tool, and after them otherwise.
+    /// Backspace and `/`. V requests a via pair or explains the single-layer limit for a group.
+    /// A pair in progress or a group with a picked pad gets these keys before board shortcuts.
     fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
         let group = self.views.active.board.tracks.bundle.tool;
         if self.keymap.consume(ctx, keymap::BOARD_ROUTE_OFFSET) {

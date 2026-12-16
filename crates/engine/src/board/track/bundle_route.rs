@@ -116,7 +116,12 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
             // A footprint can repeat a number, so the land on the route's layer goes first. Its copper there
             // can lie away from the pad's own point.
             let named = || placed.pads.iter().filter(|candidate| candidate.number == *pad);
-            let at = match named().find_map(|candidate| candidate.contact_on(layer)) {
+            let mut contacts = named().filter_map(|candidate| candidate.contact_on(layer));
+            let first = contacts.next();
+            if contacts.next().is_some() {
+                return Err(CommandError::InvalidParams(format!("{key}: pad {pad} of {footprint} has multiple contacts on this layer")));
+            }
+            let at = match first {
                 Some(contact) => contact,
                 None => named().next().ok_or_else(|| unknown(format!("pad {pad} of {footprint}")))?.center,
             };
@@ -134,7 +139,8 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
     let object = query
         .objects()
         .iter()
-        .find(|object| object.kind == kind && object.name == name && object.layers.contains(&layer))
+        .filter(|object| object.kind == kind && object.name == name && object.layers.contains(&layer))
+        .max_by_key(|object| object.contour.touches(&PadContour::capsule(at, at, 0.)))
         .ok_or_else(|| CommandError::InvalidParams(format!("{key}: that copper is not on the route's layer")))?;
     let what = super::tune::describe(view, object);
     if !object.contour.touches(&PadContour::capsule(at, at, 0.)) {
@@ -274,7 +280,7 @@ fn plan_course(
     if !(2..=MAX_NETS).contains(&members.len()) {
         return Err(Refusal::Count(members.len()));
     }
-    geometry::check_turns(centerline, numbers).map_err(Refusal::Centerline)?;
+    geometry::check_turns(centerline, numbers, &[], &[]).map_err(Refusal::Centerline)?;
     let order = arrange(members, centerline)?;
     // Rounding can widen the tracks' real gap past the clearance, so the asked gap is compared.
     if let Some(pair) = order.windows(2).find(|pair| gap_nm < between(pair[0], pair[1])) {
