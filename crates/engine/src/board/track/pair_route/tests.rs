@@ -48,6 +48,11 @@ pub(in crate::board::track) fn apply(s: &mut Session, command: &str, mut params:
 /// y = 7 mm (the negative net); both nets are promoted and saved as one differential pair. The
 /// spare part's terminal 1 joins terminal 1 of the part at (5, 5) mm on a third net.
 pub(in crate::board::track) fn fixture() -> Fixture {
+    fixture_on(2)
+}
+
+/// [`fixture`] on a board with this many copper layers.
+fn fixture_on(layer_count: usize) -> Fixture {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     let places = [(5 * MM, 5 * MM), (5 * MM, 7 * MM), (25 * MM, 5 * MM), (25 * MM, 7 * MM), (15 * MM, 15 * MM)];
@@ -71,7 +76,7 @@ pub(in crate::board::track) fn fixture() -> Fixture {
     apply(&mut s, CONNECT_PINS, json!({"from":terminal(1, "2"),"to":terminal(3, "1")}));
     // The spare part's pad 1 shares a third net with the unused left pad at (5, 5) mm.
     apply(&mut s, CONNECT_PINS, json!({"from":terminal(4, "1"),"to":terminal(0, "1")}));
-    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":layer_count,"resolve_existing_footprints":true}));
     apply(&mut s, INITIALIZE_BASELINE, json!({}));
     for index in [0, 1] {
         let anchor = terminal(index, "2");
@@ -144,7 +149,7 @@ fn from_line(a: Point, b: Point, c: Point) -> f64 {
 }
 
 /// A straight pair between two pairs of 0402 pads: both tracks fan in from their start pads in
-/// a diagonal and a straight leg, run 0.4 mm apart center to center and fan out to their end
+/// a straight, a diagonal and a straight leg, run 0.4 mm apart center to center and fan out to their end
 /// pads. The routed length `pcb.measure_routes` reports is the track's own length. One Undo
 /// removes both tracks, and the routed board saves and reopens unchanged.
 #[test]
@@ -171,15 +176,15 @@ fn routes_a_straight_pair_between_two_pad_pairs() {
         assert_eq!(row["coupled_nm"], 16 * MM, "{member}");
         assert_eq!(row["fan_in_nm"], json!({"start":fan,"end":fan}), "{member}");
         assert_eq!(row["length_nm"], 16 * MM + 2 * fan, "{member}");
-        assert_eq!(row["track_ids"].as_array().unwrap().len(), 5, "{member}: two fan legs at each end and the coupled run");
+        assert_eq!(row["track_ids"].as_array().unwrap().len(), 7, "{member}: three fan legs at each end and the coupled run");
         assert_eq!(row["routed"]["path"]["status"], "measured", "{member}: {}", row["routed"]);
         assert!((row["routed"]["path"]["length_nm"].as_i64().unwrap() - row["length_nm"].as_i64().unwrap()).abs() <= 2, "{member}: {row}");
     }
     assert_eq!(points(&reply, "positive")[0], p(5_525_000, 5 * MM));
-    assert_eq!(points(&reply, "positive")[2], p(7 * MM, 5_800_000));
-    assert_eq!(points(&reply, "negative")[2], p(7 * MM, 6_200_000));
+    assert_eq!(points(&reply, "positive")[3], p(7 * MM, 5_800_000));
+    assert_eq!(points(&reply, "negative")[3], p(7 * MM, 6_200_000));
     assert_eq!(report["skew_nm"], 0);
-    assert_eq!(view(&f.s).tracks().len(), 10);
+    assert_eq!(view(&f.s).tracks().len(), 14);
 
     let saved = encode_documents(f.s.snapshot().unwrap()).unwrap();
     let reopened = decode_documents(&saved).unwrap();
@@ -216,6 +221,199 @@ fn a_bend_of_two_forty_five_degree_corners_keeps_the_gap() {
     }
     let report = &reply["route_pair"];
     assert!(report["positive"]["coupled_nm"].as_i64() > report["negative"]["coupled_nm"].as_i64(), "the outer track is longer");
+}
+
+/// With a corner radius both tracks of each bend turn about one centre, the inner one at that
+/// radius, so the gap stays constant; the lengths count the arcs. A second pair route, on a board
+/// that now has arcs, works too, and the whole route is one undo step.
+#[test]
+fn a_corner_radius_bends_both_tracks_about_one_centre() {
+    let mut f = fixture();
+    let before = f.s.snapshot().unwrap();
+    let centerline = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(14 * MM, 8 * MM), p(14 * MM, 12 * MM)];
+    let mut params = request(&f, &centerline);
+    params["dry_run"] = json!(true);
+    let sharp = route(&mut f.s, params).unwrap();
+    let mut params = request(&f, &centerline);
+    params["corner_radius_nm"] = json!(MM);
+    let revision = f.s.revision();
+    let reply = route(&mut f.s, params).unwrap();
+    assert_eq!(f.s.revision(), revision + 1);
+    let report = &reply["route_pair"];
+    let gap = &report["coupled"]["gap_nm"];
+    assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_010), "{reply}");
+
+    let arcs = f.s.project().unwrap().board.arcs.clone();
+    assert_eq!(arcs.len(), 4);
+    let arc = |member: &str, bend: usize| {
+        let id = &report[member]["arc_ids"][bend];
+        arcs.iter().find(|arc| json!(arc.id) == *id).unwrap()
+    };
+    // The route turns right, towards the negative track, which is the inner one.
+    for bend in 0..2 {
+        let (outer, inner) = (arc("positive", bend), arc("negative", bend));
+        assert_eq!(outer.center, inner.center);
+        let radius = |arc: &crate::board::arc::ArcTrack| (arc.radius_squared_nm2().unwrap() as f64).sqrt();
+        assert!((radius(inner) - 1e6).abs() < 2., "{inner:?}");
+        assert!((radius(outer) - 1.4e6).abs() < 10., "{outer:?}");
+    }
+    for member in ["positive", "negative"] {
+        let row = &report[member];
+        let (path, corners) = (points(&reply, member), points(&sharp, member));
+        assert_eq!(path.len(), corners.len(), "the path keeps its corners");
+        assert!(path.iter().zip(&corners).all(|(a, b)| geometry::distance(*a, *b) < 10.), "{path:?} {corners:?}");
+        let tracks: f64 =
+            f.s.project()
+                .unwrap()
+                .board
+                .tracks
+                .iter()
+                .filter(|track| row["track_ids"].as_array().unwrap().contains(&json!(track.id)))
+                .map(|track| geometry::distance(track.start, track.end))
+                .sum();
+        let curved: i64 = (0..2).map(|bend| arc(member, bend).length_nm().unwrap()).sum();
+        let length = row["length_nm"].as_i64().unwrap();
+        assert!((tracks + curved as f64 - length as f64).abs() < 4., "{member}: {tracks} + {curved} is not {length}");
+        assert!(length < sharp["route_pair"][member]["length_nm"].as_i64().unwrap());
+        assert_eq!(row["arcs"].as_array().unwrap().len(), 2);
+    }
+    assert_eq!(decode_documents(&encode_documents(f.s.snapshot().unwrap()).unwrap()).unwrap().board.arcs, arcs, "the arcs are saved");
+
+    // Extend the pair from its own pads again: the board now holds arcs.
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(9 * MM, 6 * MM)]);
+    params["dry_run"] = json!(true);
+    route(&mut f.s, params).unwrap();
+    f.s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(f.s.snapshot().unwrap().board, before.board);
+}
+
+/// Two short steps sideways are rounded like long ones: rounding to whole nanometres turns a short
+/// segment enough to look askew beside its partner. Only a step too short for the radius is refused.
+#[test]
+fn a_short_shift_sideways_is_rounded() {
+    let mut f = fixture();
+    let mut shift = |step: i64, radius: i64| {
+        let mut params = request(&f, &[p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), p(10 * MM + step, 6 * MM + step), p(14 * MM, 6 * MM + step)]);
+        params["corner_radius_nm"] = json!(radius);
+        params["dry_run"] = json!(true);
+        route(&mut f.s, params)
+    };
+    for step in (430_000..1_500_000).step_by(37_001) {
+        let reply = shift(step, 500_000).unwrap_or_else(|error| panic!("{step} nm: {error}"));
+        assert_eq!(reply["route_pair"]["positive"]["arcs"].as_array().unwrap().len(), 2, "{step} nm");
+        let gap = &reply["route_pair"]["coupled"]["gap_nm"];
+        assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_010), "{step} nm: {gap}");
+    }
+    // However short the step, the reason is the radius, and the radius named does fit.
+    for (step, radius) in [(150_000, 500_000), (200_000, 1_000_000), (250_000, 1_000_000), (300_000, 500_000), (400_000, 2_000_000)] {
+        let error = shift(step, radius).unwrap_err();
+        assert!(error.contains("does not fit"), "{step} nm at {radius} nm: {error}");
+        let largest = error.split("fits there is about ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|nm| nm.parse::<i64>().ok());
+        match largest.filter(|largest| *largest > 100_000) {
+            Some(largest) => drop(shift(step, largest - 1_000).unwrap_or_else(|error| panic!("{step} nm at {largest} nm: {error}"))),
+            None => assert!(step < 300_000, "{step} nm has room for an arc: {error}"),
+        }
+    }
+}
+
+/// A centerline point that the line runs straight through is no bend: the arc before it may reach
+/// past it, and the tracks are the same as without it. Clicking once on the way makes such a point.
+#[test]
+fn a_point_on_a_straight_run_leaves_room_for_the_arc_before_it() {
+    let mut f = fixture();
+    let mut path = |middle: &[Point]| {
+        let mut centerline = vec![p(7 * MM, 6 * MM), p(10 * MM, 6 * MM)];
+        centerline.extend_from_slice(middle);
+        centerline.push(p(13 * MM, 9 * MM));
+        let mut params = request(&f, &centerline);
+        params["corner_radius_nm"] = json!(MM);
+        params["dry_run"] = json!(true);
+        let reply = route(&mut f.s, params).unwrap_or_else(|error| panic!("{middle:?}: {error}"));
+        (points(&reply, "positive"), points(&reply, "negative"), reply["route_pair"]["positive"]["length_nm"].clone())
+    };
+    let whole = path(&[]);
+    for step in [50_000, 300_000, 351_000, 352_000, 400_000, 2 * MM] {
+        assert_eq!(path(&[p(10 * MM + step, 6 * MM + step)]), whole, "{step} nm");
+    }
+    assert_eq!(path(&[p(10 * MM + 50_000, 6 * MM + 50_000), p(11 * MM, 7 * MM)]), whole);
+}
+
+/// A centerline that starts and ends midway between the pads: each track leaves its pad straight
+/// until it is off the pad, steps onto its line at 45°, and the pair closes in only after that.
+#[test]
+fn tracks_leave_pads_straight_when_the_centerline_starts_between_them() {
+    let mut f = fixture();
+    let mut params = request(&f, &[p(5_525_000, 6 * MM), p(24_475_000, 6 * MM)]);
+    params["end_positive"] = f.end[0].clone();
+    params["end_negative"] = f.end[1].clone();
+    let reply = route(&mut f.s, params).unwrap();
+    for (member, row) in [("positive", 5 * MM), ("negative", 7 * MM)] {
+        let path = points(&reply, member);
+        assert_eq!(path.len(), 6, "{member}: {path:?}");
+        assert_eq!((path[0], path[5]), (p(5_525_000, row), p(24_475_000, row)), "{member}");
+        // The 0402 land reaches past its centre, and the step is as long as it is wide.
+        assert!(path[1].y_nm == row && (100_000..600_000).contains(&(path[1].x_nm - path[0].x_nm)), "{member}: {path:?}");
+        assert_eq!(path[2].x_nm - path[1].x_nm, 800_000, "{member}: {path:?}");
+        assert_eq!((path[2].y_nm - row).abs(), 800_000, "{member}: {path:?}");
+        assert_eq!(path[3].y_nm, path[2].y_nm, "{member}");
+        assert_eq!(path[1].x_nm - path[0].x_nm, path[5].x_nm - path[4].x_nm, "{member}: both ends alike");
+        let row = &reply["route_pair"][member];
+        assert_eq!(row["routed"]["path"]["status"], "measured", "{member}: {row}");
+    }
+    assert_eq!(reply["route_pair"]["skew_nm"], 0);
+    let gap = &reply["route_pair"]["coupled"]["gap_nm"];
+    assert_eq!(*gap, json!({"min":200_000,"max":200_000}));
+}
+
+/// A radius the bends have no room for, or one below half the track width, is refused, and so is
+/// an arc that would cut the corner into other copper. Nothing changes.
+#[test]
+fn a_corner_radius_that_does_not_fit_is_refused() {
+    let mut f = fixture();
+    let before = f.s.snapshot().unwrap();
+    let centerline = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(14 * MM, 8 * MM), p(14 * MM, 12 * MM)];
+    let mut refused = |radius: i64| {
+        let mut params = request(&f, &centerline);
+        params["corner_radius_nm"] = json!(radius);
+        route(&mut f.s, params).unwrap_err()
+    };
+    let error = refused(20 * MM);
+    assert!(error.contains("does not fit") && error.contains("largest radius that fits there"), "{error}");
+    let error = refused(99_999);
+    assert!(error.contains("less than half the 200000 nm track width"), "{error}");
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+
+    // The spare part stands inside the bend: clear of the sharp corner, but not of a wide arc.
+    let spare = f.spare.clone();
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":spare,"x_nm":17_000_000,"y_nm":8_500_000,"rotation":0}));
+    let bend = [p(7 * MM, 6 * MM), p(19 * MM, 6 * MM), p(19 * MM, 16 * MM)];
+    let params = request(&f, &bend);
+    let mut sharp = params.clone();
+    sharp["dry_run"] = json!(true);
+    route(&mut f.s, sharp).unwrap();
+    let mut wide = params;
+    wide["corner_radius_nm"] = json!(8 * MM);
+    let error = route(&mut f.s, wide).unwrap_err();
+    assert!(error.contains("clearance"), "{error}");
+}
+
+/// Arcs have whole-nanometre centres and ends. Whatever the radius and the turn, that never brings
+/// a pair whose gap is exactly the clearance inside it.
+#[test]
+fn a_rounded_pair_keeps_a_gap_equal_to_the_clearance() {
+    let mut f = fixture();
+    for step in [2 * MM, 2 * MM + 12_345, 3 * MM + 1] {
+        for down in [1, -1] {
+            let (a, b) = (p(12 * MM, 6 * MM), p(12 * MM + step, 6 * MM + down * step));
+            for radius in [500_000, 777_777, MM, 1_234_567, 1_800_001] {
+                let mut params = request(&f, &[p(7 * MM, 6 * MM), a, b, p(b.x_nm, b.y_nm + down * 4 * MM)]);
+                params["corner_radius_nm"] = json!(radius);
+                params["dry_run"] = json!(true);
+                let reply = route(&mut f.s, params).unwrap_or_else(|error| panic!("{radius} nm, {step} nm, {down}: {error}"));
+                assert!(reply["route_pair"]["coupled"]["gap_nm"]["min"].as_i64() >= Some(200_000), "{reply}");
+            }
+        }
+    }
 }
 
 /// A gap below the clearance between the pair's nets is refused before any geometry.
@@ -271,7 +469,10 @@ fn the_tracks_converge_where_asked() {
         let reply = route(&mut f.s, req).unwrap();
         for member in ["positive", "negative"] {
             let track = points(&reply, member);
-            assert_eq!(track[1].y_nm != track[0].y_nm, diagonal_first, "{converge} {member}: {track:?}");
+            // Converging at the pads, the 45° leg starts within the first half of the way to the
+            // centerline; a straight way out of the pad copper may come before it.
+            let diagonal = track.windows(2).position(|leg| leg[0].x_nm != leg[1].x_nm && leg[0].y_nm != leg[1].y_nm).unwrap();
+            assert_eq!(2 * (track[diagonal].x_nm - track[0].x_nm) < x + 2 * MM - track[0].x_nm, diagonal_first, "{converge} {member}: {track:?}");
         }
     }
     let mut req = request(&f, &[p(x + 2 * MM, y), p(x + 8 * MM, y)]);
@@ -591,9 +792,249 @@ fn a_change_at_the_last_point_ends_on_the_via_pair() {
     for member in ["positive", "negative"] {
         let end = *points(&reply, member).last().unwrap();
         assert_eq!(json!(end), via[member]["at"], "{member} ends on its via");
+        assert_eq!(report[member]["with_vias_nm"], report[member]["length_nm"], "nothing runs through the last barrel yet");
         assert_eq!(report[member]["sections"].as_array().unwrap().len(), 1);
     }
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
+
+/// Where a route ends on vias, the barrel of a via that lands on copper of its net on the new layer
+/// counts, and the other one does not.
+#[test]
+fn the_last_barrel_counts_where_its_via_lands_on_copper() {
+    let mut f = fixture();
+    let board = view(&f.s).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut f.s, board);
+    let back = copper_layers(&f.s)[1];
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(15 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params.clone()).unwrap();
+    let at: Point = serde_json::from_value(reply["route_pair"]["vias"][0]["positive"]["at"].clone()).unwrap();
+    let beyond = p(at.x_nm, at.y_nm - 3 * MM);
+    let project = f.s.project().unwrap();
+    let net = project.differential_pairs()[0].positive;
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    apply(&mut f.s, crate::ADD_VIA, json!({"at":beyond,"target":target}));
+    apply(&mut f.s, crate::ADD_TRACKS, json!({"layer":back,"width_nm":200_000,"points":[beyond, at]}));
+    params["expected_revision"] = json!(f.s.revision());
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!((&report["positive"]["barrel_nm"], &report["negative"]["barrel_nm"]), (&json!(1_550_000), &json!(0)));
+    assert_eq!(report["positive"]["with_vias_nm"].as_i64(), report["positive"]["length_nm"].as_i64().map(|length| length + 1_550_000));
+    let skew = report["positive"]["length_nm"].as_i64().unwrap() - report["negative"]["length_nm"].as_i64().unwrap() + 1_550_000;
+    assert_eq!(report["skew_nm"], json!(skew));
+}
+
+/// A through via at the route's end that meets copper of its net on an inner layer only counts the
+/// barrel down to that layer.
+#[test]
+fn the_last_barrel_counts_down_to_the_layer_it_meets() {
+    let mut f = fixture_on(4);
+    let board = view(&f.s).target.board;
+    crate::board::power::tests::command::drop_command::known_thickness(&mut f.s, board);
+    let stack = copper_stack(view(&f.s));
+    assert_eq!((stack.len(), stack[0]), (4, f.layer));
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(15 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, stack[3])]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params.clone()).unwrap();
+    let at: Point = serde_json::from_value(reply["route_pair"]["vias"][0]["positive"]["at"].clone()).unwrap();
+    let beyond = p(at.x_nm, at.y_nm - 3 * MM);
+    let project = f.s.project().unwrap();
+    let net = project.differential_pairs()[0].positive;
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    apply(&mut f.s, crate::ADD_VIA, json!({"at":beyond,"target":target}));
+    apply(&mut f.s, crate::ADD_TRACKS, json!({"layer":stack[1],"width_nm":200_000,"points":[beyond, at]}));
+    params["expected_revision"] = json!(f.s.revision());
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!((&report["positive"]["barrel_nm"], &report["negative"]["barrel_nm"]), (&json!(1_550_000), &json!(0)));
+}
+
+/// On a pad shaped like a U the straight way out ends past the second arm, and a 45° step that
+/// would cross an arm again is not taken.
+#[test]
+fn the_way_out_of_a_notched_pad_clears_every_arm() {
+    let um = |x: i64, y: i64| p(x * 1_000, y * 1_000);
+    // Arms at 0..0.5 mm and 1.5..2 mm, joined below y = 1.5 mm.
+    let outline = [um(0, 0), um(500, 0), um(500, 1_500), um(1_500, 1_500), um(1_500, 0), um(2_000, 0), um(2_000, 2_000), um(0, 2_000)];
+    let land = PadContour::polygon(outline.into(), 0);
+    let (at, half) = (um(250, 500), 100_000.);
+    let across = reach(&land, at, (1., 0.), half);
+    assert!((across - 1_850_000.).abs() <= 2., "past the far arm: {across}");
+    let up = reach(&land, at, (0., -1.), half);
+    assert!((up - 600_000.).abs() <= 2., "straight off the near arm: {up}");
+
+    // A far arm thinner than the track is wide counts as well.
+    let thin = [
+        p(0, 0),
+        p(500_000, 0),
+        p(500_000, 16_658_000),
+        p(10_250_000, 16_658_000),
+        p(10_250_000, 0),
+        p(10_251_000, 0),
+        p(10_251_000, 17_158_000),
+        p(0, 17_158_000),
+    ];
+    let across = reach(&PadContour::polygon(thin.into(), 0), at, (1., 0.), 5_000.5);
+    assert!((across - 10_006_000.5).abs() <= 2., "past the thin arm: {across}");
+
+    // Up and then 45° to the right over the far arm's corner, or well clear of it to the left.
+    let onto = |x: i64| way_out(Some(&land), (at, up), um(x, -3_000), (0., -1.), half);
+    assert!(onto(-500).is_some());
+    let solid = PadContour::polygon([um(0, 0), um(500, 0), um(500, 2_000), um(0, 2_000)].into(), 0);
+    assert!(way_out(Some(&solid), (at, up), um(1_500, -3_000), (0., -1.), half).is_some());
+    let tall = [um(0, 0), um(500, 0), um(500, 1_500), um(1_500, 1_500), um(1_500, -3_000), um(2_000, -3_000), um(2_000, 2_000), um(0, 2_000)];
+    let tall = PadContour::polygon(tall.into(), 0);
+    assert_eq!(way_out(Some(&tall), (at, up), um(2_500, -3_500), (0., -1.), half), None);
+}
+
+/// The radius limit holds for the request, so a route without bends is refused as well.
+#[test]
+fn a_straight_route_refuses_a_radius_below_half_the_width() {
+    let mut f = fixture();
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(15 * MM, 6 * MM)]);
+    params["corner_radius_nm"] = json!(1);
+    let error = route(&mut f.s, params.clone()).unwrap_err();
+    assert!(error.contains("less than half"), "{error}");
+    params["corner_radius_nm"] = json!(params["width_nm"].as_i64().unwrap());
+    route(&mut f.s, params).unwrap();
+}
+
+/// Two via pairs so near each other that a net's drills overlap are refused, and one further on is not.
+#[test]
+fn refuses_via_pairs_whose_drills_overlap() {
+    let mut f = fixture();
+    let copper = copper_layers(&f.s);
+    let (front, back) = (copper[0], copper[1]);
+    let mut attempt = |apart: i64| {
+        let line = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(12 * MM + apart, 6 * MM), p(20 * MM, 6 * MM)];
+        let mut params = with_changes(&f, &line, json!([change(1, back), change(2, front)]), false);
+        // Wide enough that the tracks need no step out to their vias.
+        params["gap_nm"] = json!(2 * MM);
+        params["dry_run"] = json!(true);
+        route(&mut f.s, params)
+    };
+    let error = attempt(DEFAULT_VIA_DRILL_NM / 2).unwrap_err();
+    assert!(error.contains("via drill") && error.contains("overlap or touch the new"), "{error}");
+    attempt(2 * MM).unwrap();
+}
+
+/// A layer change that comes back to an earlier one is checked against it as well, not only against the
+/// one before it.
+#[test]
+fn refuses_drills_that_overlap_farther_along_the_route() {
+    let mut f = fixture();
+    let copper = copper_layers(&f.s);
+    let (front, back) = (copper[0], copper[1]);
+    let mm = |x: i64, y: i64| p(x * 100_000, y * 100_000);
+    let line = [mm(70, 60), mm(120, 60), mm(200, 60), mm(240, 60), mm(240, 140), mm(109, 140), mm(109, 72)];
+    let mut params = with_changes(&f, &line, json!([change(1, back), change(2, front), change(6, back)]), false);
+    params["gap_nm"] = json!(2 * MM);
+    params["dry_run"] = json!(true);
+    let error = route(&mut f.s, params).unwrap_err();
+    assert!(error.contains("via drill") && error.contains("overlap or touch the new"), "{error}");
+}
+
+/// The two vias of a pair move apart until their drills keep the board's hole spacing.
+#[test]
+fn a_via_pair_keeps_the_hole_spacing() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let line = [p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM)];
+    let mut params = with_changes(&f, &line, json!([change(1, back)]), false);
+    params["dry_run"] = json!(true);
+    let pitch = |reply: Value| reply["route_pair"]["vias"][0]["pitch_nm"].as_i64().unwrap();
+    let close = pitch(route(&mut f.s, params.clone()).unwrap());
+    assert!(close < MM, "{close}");
+    let (board, rules) = (view(&f.s).target.board, view(&f.s).effective_rules().values);
+    apply(&mut f.s, crate::board::rules::SET_RULES, json!({"board":board,"rules":rules,"hole_spacing":{"hole_to_hole_nm":MM}}));
+    params["expected_revision"] = json!(f.s.revision());
+    let apart = pitch(route(&mut f.s, params).unwrap());
+    assert!((MM + DEFAULT_VIA_DRILL_NM..=MM + DEFAULT_VIA_DRILL_NM + 2).contains(&apart), "{apart}");
+}
+
+/// Omitted via sizes are ones that both nets' classes allow, though each class prefers another.
+#[test]
+fn omitted_via_sizes_fit_both_net_classes() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let nets = f.s.project().unwrap().differential_pairs()[0].clone();
+    let rules = |least: i64, most: i64, preferred: i64| {
+        json!({"min_via_diameter_nm":least,"max_via_diameter_nm":most,"preferred_via_diameter_nm":preferred,
+            "min_via_drill_nm":200_000,"max_via_drill_nm":400_000,"preferred_via_drill_nm":300_000})
+    };
+    for (name, net, rules) in [("Near", nets.positive, rules(500_000, 600_000, 550_000)), ("Far", nets.negative, rules(500_000, 900_000, 800_000))] {
+        apply(&mut f.s, crate::net_classes::CREATE, json!({"name":name,"rules":rules}));
+        let project = f.s.project().unwrap();
+        let class = project.net_classes().definitions.iter().find(|definition| definition.name == name).unwrap().id;
+        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+        apply(&mut f.s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    }
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params).unwrap();
+    assert_eq!((&reply["route_pair"]["via_diameter_nm"], &reply["route_pair"]["via_drill_nm"]), (&json!(600_000), &json!(300_000)));
+}
+
+/// Classes that only ask for a wide annular ring leave the preferred sizes unfit together. An omitted
+/// size is then fitted to the given one, with the class on one net as with it on both.
+#[test]
+fn omitted_via_sizes_fit_a_wide_annular_ring() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let pair = f.s.project().unwrap().differential_pairs()[0].clone();
+    apply(&mut f.s, crate::net_classes::CREATE, json!({"name":"Ring","rules":{"min_annular_ring_nm":200_000}}));
+    for net in [pair.positive, pair.negative] {
+        let project = f.s.project().unwrap();
+        let class = project.net_classes().definitions.iter().find(|definition| definition.name == "Ring").unwrap().id;
+        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+        apply(&mut f.s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+        for (given, expected) in [
+            (json!({"via_diameter_nm":800_000}), (800_000, 300_000)),
+            (json!({"via_drill_nm":300_000}), (700_000, 300_000)),
+            (json!({}), (700_000, 300_000)),
+        ] {
+            let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM)]);
+            params["layer_changes"] = json!([change(1, back)]);
+            params["dry_run"] = json!(true);
+            params.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+            let reply = route(&mut f.s, params).unwrap();
+            let report = &reply["route_pair"];
+            assert_eq!((&report["via_diameter_nm"], &report["via_drill_nm"]), (&json!(expected.0), &json!(expected.1)), "given {given}");
+        }
+    }
+}
+
+/// Without a minimum ring the shared drill still stays below the shared diameter.
+#[test]
+fn omitted_via_sizes_leave_a_drill_smaller_than_the_via() {
+    let mut f = fixture();
+    let board = view(&f.s).target.board;
+    let mut rules = serde_json::to_value(view(&f.s).effective_rules().values).unwrap();
+    rules["min_annular_ring_nm"] = json!(0);
+    apply(&mut f.s, crate::board::rules::SET_RULES, json!({"board":board,"rules":rules}));
+    let back = copper_layers(&f.s)[1];
+    let pair = f.s.project().unwrap().differential_pairs()[0].clone();
+    let rules = |most: i64, diameter: i64, drill: i64| {
+        json!({"min_annular_ring_nm":0,"min_via_diameter_nm":200_000,"max_via_diameter_nm":most,"preferred_via_diameter_nm":diameter,
+            "min_via_drill_nm":200_000,"max_via_drill_nm":800_000,"preferred_via_drill_nm":drill})
+    };
+    for (name, net, rules) in [("Small", pair.positive, rules(600_000, 550_000, 300_000)), ("Large", pair.negative, rules(900_000, 800_000, 700_000))]
+    {
+        apply(&mut f.s, crate::net_classes::CREATE, json!({"name":name,"rules":rules}));
+        let project = f.s.project().unwrap();
+        let class = project.net_classes().definitions.iter().find(|definition| definition.name == name).unwrap().id;
+        let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net };
+        apply(&mut f.s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    }
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(18 * MM, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["dry_run"] = json!(true);
+    let report = route(&mut f.s, params).unwrap()["route_pair"].clone();
+    assert_eq!((&report["via_diameter_nm"], &report["via_drill_nm"]), (&json!(600_000), &json!(599_999)));
 }
 
 /// An explicit convergence the fan cannot take is refused instead of answered with the other

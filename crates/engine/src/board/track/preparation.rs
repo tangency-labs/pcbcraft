@@ -1166,7 +1166,7 @@ impl CopperEditJob {
 
     /// Validate a route candidate on a board with circular copper arcs, in place of the
     /// straight-only incremental contact phases. Supported ordinary track/via edits, pad fan-out,
-    /// footprint pitch moves and radius/guide routes share this path, including compound
+    /// footprint pitch moves and pair, radius and guide routes share this path, including compound
     /// displacements. Unsupported commands fail with the shared arc refusal before contact
     /// building. A pitch move checks its moved pads for shorts too and, as on a board without
     /// arcs, is not judged by class dimensions or via-hole spacing.
@@ -1195,6 +1195,7 @@ impl CopperEditJob {
                 | SET_VIA_SIZE
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
+                | super::pair_route::ROUTE_PAIR
                 | fanout::FANOUT_PADS
                 | ALIGN_FOOTPRINTS
                 | crate::board::radius_route::ROUTE_RADIUS

@@ -4,13 +4,14 @@
 //! width and the edge-to-edge gap. [`geometry`] offsets the centerline into the two coupled
 //! tracks at a constant pitch and fans each track in from its pad, and out to an optional end
 //! pad. At each `layer_changes` vertex both tracks step out at 45° to a through via pair,
-//! symmetric about the centerline, and continue on the new layer. This module checks the pads
+//! symmetric about the centerline, and continue on the new layer. With `corner_radius_nm` the
+//! bends of the coupled runs become concentric arcs, planned by [`round_corners`]. This module checks the pads
 //! against the pair's nets, checks both members' tracks and vias against each other at the
 //! clearance between the pair's nets and against all other copper and the board edge with the
 //! clearance rules DRC uses, and builds the candidate the copper job then validates and
 //! publishes like any `pcb.add_tracks` route.
 use super::*;
-use crate::board::{clearance, clearance::ClearanceQuery, route_length, work::Source};
+use crate::board::{arc::geometry::ArcGeometry, clearance, clearance::ClearanceQuery, round_corners, route_length, work::Source};
 use crate::nets::{ClassTarget, PairState};
 use geometry::{Offset, Side};
 
@@ -78,15 +79,19 @@ pub fn pair_for_membership(view: BoardView<'_>, membership: usize) -> Result<Opt
         crate::board::power::resolve_net_membership(project, view, &target).ok().map(|(membership, _)| membership)
     };
     for pair in project.differential_pairs() {
-        let (Some(positive), Some(negative)) = (resolve(pair.positive), resolve(pair.negative)) else { continue };
-        let found = BoardPair { id: pair.id, name: pair.name.clone(), positive, negative };
-        let Some(role) = found.role(membership) else { continue };
+        let (positive, negative) = (resolve(pair.positive), resolve(pair.negative));
+        if positive != Some(membership) && negative != Some(membership) {
+            continue;
+        }
         if let PairState::NeedsReview { reason } = &pair.state {
             return Err(format!("Differential pair {} needs review ({reason}); review it in Rules before routing it.", pair.name));
         }
+        let (Some(positive), Some(negative)) = (positive, negative) else { continue };
         if positive == negative {
             return Err(format!("The nets of differential pair {} are connected to each other.", pair.name));
         }
+        let found = BoardPair { id: pair.id, name: pair.name.clone(), positive, negative };
+        let role = if positive == membership { PairRole::Positive } else { PairRole::Negative };
         return Ok(Some((found, role)));
     }
     Ok(None)
@@ -106,10 +111,12 @@ struct Member {
     start: (Point, Value),
     /// End pad centre and address, when end pads were given.
     end: Option<(Point, Value)>,
+    /// The copper of the start pad and, when given, the end pad.
+    lands: [Option<PadContour>; 2],
 }
 
-/// Resolve one pad parameter to its contact on `layer` and its address. The address must name
-/// one land with copper on that layer and the expected net membership.
+/// Resolve one pad parameter to its contact on `layer`, its address and its copper. The address
+/// must name one land with copper on that layer and the expected net membership.
 fn pad_on_net(
     view: BoardView<'_>,
     query: &ClearanceQuery,
@@ -117,7 +124,7 @@ fn pad_on_net(
     key: &str,
     layer: Uuid,
     (role, membership, net_name): (&str, usize, &str),
-) -> Result<(Point, Value), CommandError> {
+) -> Result<(Point, Value, PadContour), CommandError> {
     let name = crate::board::power::pad_name(params, key)?;
     let (footprint_id, number) = name.split_once(':').unwrap_or((&name, ""));
     let footprint = view
@@ -141,10 +148,77 @@ fn pad_on_net(
         let on = object.net.as_deref().map_or_else(|| "no net".to_owned(), |net| format!("net {net}"));
         return Err(CommandError::InvalidParams(format!("{key}: pad {number} of {reference} is on {on}, not the pair's {role} net {net_name}")));
     }
-    let at = pad
+    // The copper of this very pad: another one with the same number has its own outline.
+    let (at, land) = pad
         .contact_on(layer)
+        .zip(pad.copper_land_on(layer))
         .ok_or_else(|| CommandError::InvalidParams(format!("{key}: pad {number} of {reference} has no copper a track can end on")))?;
-    Ok((at, params[key].clone()))
+    Ok((at, params[key].clone(), land.contour()))
+}
+
+/// How far a track of `half_width_nm` leaving the pad copper `land` from `at` along the unit
+/// direction `d` runs before its round end is off the pad for good, to within a nanometre; never
+/// less than that. On a pad with a notch that is past the last arm in the way. A next segment that
+/// starts there does not touch the pad, so only one way leads out of it.
+fn reach(land: &PadContour, at: Point, d: geometry::Vector, half_width_nm: f64) -> f64 {
+    let gap = |length: f64| {
+        let tip = Point { x_nm: at.x_nm + (d.0 * length).round() as i64, y_nm: at.y_nm + (d.1 * length).round() as i64 };
+        land.gap(&PadContour::capsule(tip, tip, half_width_nm))
+    };
+    let bounds = land.bounds();
+    let extent = (bounds[2] - bounds[0]).hypot(bounds[3] - bounds[1]) + half_width_nm + 2.;
+    // Come back from beyond the pad: the end cannot touch it within its distance to it. The
+    // smallest step bounds the walk along an edge that the track only just clears; it is shorter than
+    // the track's end is wide, so no arm is passed over.
+    let (mut inside, mut past) = (extent, extent);
+    while inside > 0. {
+        let clear = gap(inside);
+        if clear <= 0. {
+            break;
+        }
+        past = inside;
+        inside = (inside - clear.max((extent / 1_000.).min(half_width_nm).max(1.))).max(0.);
+    }
+    while past - inside > 1. {
+        let middle = (inside + past) / 2.;
+        if gap(middle) > 0. {
+            past = middle;
+        } else {
+            inside = middle;
+        }
+    }
+    past
+}
+
+/// [`geometry::escape`] from the pad copper `land`. `None` also when the step onto the track's line
+/// would run over another arm of a pad that is not convex, so the caller takes the plain fan there.
+fn way_out(
+    land: Option<&PadContour>,
+    (pad, reach_nm): (Point, f64),
+    join: Point,
+    onward: geometry::Vector,
+    half_width_nm: f64,
+) -> Option<Vec<Point>> {
+    let points = geometry::escape(pad, reach_nm, join, onward)?;
+    let notched = land.filter(|land| land.rounded_core().is_none());
+    let returns = |land: &PadContour| points.windows(2).skip(1).any(|leg| land.overlaps_segment(leg[0], leg[1], half_width_nm));
+    (!notched.is_some_and(returns)).then_some(points)
+}
+
+/// An explicit pad escape must finish parallel to the coupled run. In automatic mode,
+/// check copper before preferring this escape to the ordinary fans.
+fn escape_fits(
+    points: &[Point],
+    onward: geometry::Vector,
+    converge: Option<&str>,
+    clear: impl Fn(&[Point]) -> Result<bool, CommandError>,
+) -> Result<bool, CommandError> {
+    match converge {
+        Some("pads") => {
+            Ok(points.len() < 2 || geometry::dot(geometry::direction(points[points.len() - 2], points[points.len() - 1]), onward) > 1. - 1e-9)
+        }
+        _ => clear(points),
+    }
 }
 
 /// Concatenate polyline pieces, dropping a point equal to the one before it.
@@ -263,9 +337,10 @@ fn measured(candidate: &Project, board: Uuid, target: &Value, member: &Member) -
 /// pair, the end pads or the centerline's free end.
 struct Section {
     layer: Uuid,
-    /// Index of the run's first centerline vertex, for refusals that name a segment.
-    first: usize,
-    /// The run's centerline, trimmed clear of the via pairs at its ends.
+    /// The index in the request's centerline of each point of the run, for refusals that name one.
+    vertices: Vec<usize>,
+    /// The run's ends and turns (see [`geometry::turning_points`]), trimmed clear of the via pairs
+    /// at its ends.
     centerline: Vec<Point>,
     /// The via pair the run starts from; `None` at the start pads.
     from_via: Option<usize>,
@@ -340,33 +415,61 @@ fn through_span(stack: &[Uuid], view: BoardView<'_>, number: usize, from: Uuid, 
 /// The pad and drill diameters of the pair's vias. Both explicit `via_diameter_nm` and
 /// `via_drill_nm` are used as given, like any authored via size that DRC checks. When either is
 /// omitted, the net-class via sizes at each start pad on `layer` complete it, checking a given
-/// one against the class limits (the larger of the two members' sizes when both have class
-/// dimensions); without class dimensions, omitted sizes are the board's `preferred` sizes.
+/// one against the class limits; when both members have class dimensions, the size is one that both
+/// classes allow. Without class dimensions, omitted sizes are the board's `preferred` sizes.
 fn via_sizes(view: BoardView<'_>, params: &Value, preferred: (i64, i64), layer: Uuid, starts: [Point; 2]) -> Result<(i64, i64), CommandError> {
     let explicit = |name: &str| params.get(name).map(|_| param::<i64>(params, name)).transpose();
     let (diameter, drill) = (explicit("via_diameter_nm")?, explicit("via_drill_nm")?);
     if let (Some(diameter), Some(drill)) = (diameter, drill) {
         return Ok((diameter, drill));
     }
-    let mut sizes: Option<(i64, i64)> = None;
+    let mut policies = Vec::with_capacity(starts.len());
     for at in starts {
-        if let Some(policy) = view.route_rules_at(at, Some(layer))?.filter(|policy| policy.has_dimensions()) {
-            let (class_diameter, class_drill) = policy.via_sizes(diameter, drill)?;
-            sizes = Some(sizes.map_or((class_diameter, class_drill), |(d, r)| (d.max(class_diameter), r.max(class_drill))));
-        }
+        policies.extend(view.route_rules_at(at, Some(layer))?.filter(|policy| policy.has_dimensions()));
     }
+    let sizes = crate::board::class_rules::Applied::shared_via_sizes(&policies, diameter, drill)?;
     Ok(sizes.unwrap_or((diameter.unwrap_or(preferred.0), drill.unwrap_or(preferred.1))))
 }
+
+/// How much further from the centerline each member runs when its bends are rounded. An arc's centre
+/// and ends are whole nanometres, so it can lie up to about 1.5 nm nearer its partner than planned;
+/// without this, a pair whose gap equals its clearance could never be rounded.
+const ARC_ROUNDING_NM: f64 = 3.;
 
 /// One member's planned copper: one polyline per section, the coupled-run and fan lengths.
 struct Planned {
     /// `(layer, polyline)` per section, in path order; consecutive polylines share a via centre.
     sections: Vec<(Uuid, Vec<Point>)>,
-    /// The whole path, through the via centres.
+    /// The whole path, through the via centres. Rounded corners are still sharp here.
     points: Vec<Point>,
     coupled_nm: f64,
     fan_in_nm: f64,
     fan_out_nm: f64,
+}
+
+/// The bends both members make together: for each interior vertex of the coupled runs, the segment
+/// that arrives there in either member's path, counted over all its sections. `run` gives a
+/// member's coupled run in a section.
+fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<Point>) -> Vec<[usize; 2]> {
+    let mut bends = Vec::new();
+    let mut before = [0; 2];
+    let sections = planned.first().map_or(0, |plan| plan.sections.len());
+    for section in 0..sections {
+        for vertex in 1..run(section, 0).len().saturating_sub(1) {
+            let arriving = |member: usize| {
+                let corner = run(section, member)[vertex];
+                let index = planned[member].sections[section].1.iter().position(|point| *point == corner)?;
+                Some(before[member] + index.checked_sub(1)?)
+            };
+            if let (Some(a), Some(b)) = (arriving(0), arriving(1)) {
+                bends.push([a, b]);
+            }
+        }
+        for (before, plan) in before.iter_mut().zip(planned) {
+            *before += plan.sections[section].1.len() - 1;
+        }
+    }
+    bends
 }
 
 /// Plan the pair route against the copper job's captured snapshot and build its candidate:
@@ -380,6 +483,13 @@ struct Planned {
 /// at least a via diameter plus the clearance between the nets apart, centre to centre, and the
 /// next run starts `spread` beyond the vertex with the tracks stepping back in at 45°.
 ///
+/// Each track leaves its pad straight along the centerline until it is off the pad, then steps onto its
+/// coupled line at 45° (see [`geometry::escape`]). Where the centerline starts or ends between the
+/// pads, the coupled run is shortened for that as far as its segment has room.
+///
+/// With `corner_radius_nm`, every bend of the coupled runs becomes an arc on both tracks about one
+/// centre, with that radius on the inner track. Corners where a track fans in or out stay sharp.
+///
 /// Refused, with the board unchanged, when: the pair is unknown or awaiting review; the layer
 /// is not a copper layer; `width_nm` is below the board minimum; `gap_nm` is zero or below the
 /// clearance between the pair's nets; only one end pad is given; a pad is missing, has no
@@ -388,7 +498,10 @@ struct Planned {
 /// is too tight for the pitch; a layer change is misplaced, goes to a layer no via spans (see
 /// [`through_span`]), sits where the centerline turns, or has too little straight centerline
 /// either side for its via pitch; a change at the last point is combined with end pads; a fan
-/// would turn back; the two members' tracks and vias come within their clearance of each other;
+/// would turn back; the corner radius is below half the track width, also on a route without bends, or a bend has no
+/// room for it, or the board has teardrops, which arcs do not support yet; the drills of two via
+/// pairs in a row overlap or are closer than the board's hole spacing;
+/// the two members' tracks and vias come within their clearance of each other;
 /// or any track or via would come within clearance of other copper or the board edge (the net
 /// class's edge clearance when one applies, as DRC resolves it), the obstacle named.
 pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit, CommandError> {
@@ -401,6 +514,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let centerline: Vec<Point> = param(params, "centerline")?;
     let changes: Vec<LayerChange> = if params.get("layer_changes").is_some() { param(params, "layer_changes")? } else { Vec::new() };
     let dry_run = params["dry_run"].as_bool() == Some(true);
+    let corner_radius_nm = params.get("corner_radius_nm").and_then(Value::as_i64);
+    if corner_radius_nm.is_some() && !project.board.teardrops.is_empty() {
+        return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
+    }
     if params.get("end_positive").is_some() != params.get("end_negative").is_some() {
         return Err(CommandError::InvalidParams("give both end_positive and end_negative, or neither".into()));
     }
@@ -424,6 +541,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     }
     if gap_nm <= 0 {
         return Err(CommandError::InvalidParams("gap_nm must be above zero; the two tracks may not touch".into()));
+    }
+    if let Some(radius_nm) = corner_radius_nm {
+        round_corners::check_radius(width_nm, radius_nm as f64, None)?;
     }
     geometry::check_centerline(&centerline).map_err(CommandError::InvalidParams)?;
 
@@ -477,21 +597,25 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     for (role, net, membership, name) in
         [("positive", pair.positive, positive_membership, positive_name), ("negative", pair.negative, negative_membership, negative_name)]
     {
-        let start = pad_on_net(view, &query, params, &format!("start_{role}"), layer, (role, membership, &name))?;
+        let (at, address, land) = pad_on_net(view, &query, params, &format!("start_{role}"), layer, (role, membership, &name))?;
         let end_key = format!("end_{role}");
         let end = params.get(&end_key).map(|_| pad_on_net(view, &query, params, &end_key, end_layer, (role, membership, &name))).transpose()?;
-        members.push(Member { role, net, name, membership, start, end });
+        let (end, end_land) = end.map(|(at, address, land)| ((at, address), land)).unzip();
+        members.push(Member { role, net, name, membership, start: (at, address), end, lands: [Some(land), end_land] });
     }
 
     // Via sizes, and how far each track steps out to its via so that the vias are at least a
-    // via diameter plus the clearance between the nets apart, centre to centre.
+    // via diameter plus the clearance between the nets apart, centre to centre, and their drills at
+    // least the board's hole spacing.
     let pitch_nm = gap_nm + width_nm;
     let (via_diameter_nm, via_drill_nm) = if changes.is_empty() {
         (0, 0)
     } else {
         via_sizes(view, params, (rules.preferred_via_diameter_nm, rules.preferred_via_drill_nm), layer, [members[0].start.0, members[1].start.0])?
     };
-    let spread_nm = if changes.is_empty() { 0 } else { ((via_diameter_nm + between - pitch_nm) as f64 / 2.).ceil().max(0.) as i64 };
+    let drill_pitch_nm = via_drill_nm + source.effective.hole_spacing.hole_to_hole_nm.unwrap_or(0);
+    let via_pitch_nm = (via_diameter_nm + between).max(drill_pitch_nm);
+    let spread_nm = if changes.is_empty() { 0 } else { ((via_pitch_nm - pitch_nm) as f64 / 2.).ceil().max(0.) as i64 };
 
     // The sections between via pairs, each trimmed by `spread` at a via pair so its tracks can
     // step out to the vias and back in at 45°.
@@ -507,7 +631,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             break; // A change at the last point ends the route on its via pair.
         }
         let (end, to_via) = starts.get(index + 1).map_or((last, None), |&(at, via)| (at, via));
-        let original = &centerline[first..=end];
+        let vertices: Vec<usize> = geometry::turning_points(&centerline[first..=end]).into_iter().map(|at| first + at).collect();
+        let original: Vec<Point> = vertices.iter().map(|&at| centerline[at]).collect();
         let segments = original.len() - 1;
         for segment in if segments == 1 { vec![0] } else { vec![0, segments - 1] } {
             let trims = i64::from(segment == 0 && from_via.is_some()) + i64::from(segment == segments - 1 && to_via.is_some());
@@ -515,32 +640,31 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             if trims > 0 && length < (trims * spread_nm + 6) as f64 {
                 let at = if segment == 0 && from_via.is_some() { first } else { end };
                 return Err(CommandError::InvalidParams(format!(
-                    "the via pair at centerline point {at} needs {spread_nm} nm of straight centerline on each side to step the tracks out to its {} nm via pitch (a {via_diameter_nm} nm via plus the {between} nm clearance), but segment {} is only {} nm; lengthen the segment, use smaller vias or widen the gap",
+                    "the via pair at centerline point {at} needs {spread_nm} nm of straight centerline on each side to step the tracks out to its {} nm via pitch ({via_diameter_nm} nm vias, {between} nm clearance, {drill_pitch_nm} nm between drill centres), but segment {} is only {} nm; lengthen the segment, use smaller vias or widen the gap",
                     pitch_nm + 2 * spread_nm,
-                    first + segment,
+                    vertices[segment],
                     length.round() as i64
                 )));
             }
         }
-        let mut trimmed = original.to_vec();
+        let mut trimmed = original;
         if from_via.is_some() {
             trimmed[0] = geometry::along(trimmed[0], geometry::direction(trimmed[0], trimmed[1]), spread_nm);
         }
         if to_via.is_some() {
             trimmed[segments] = geometry::along(trimmed[segments], geometry::direction(trimmed[segments], trimmed[segments - 1]), spread_nm);
         }
-        sections.push(Section { layer: section_layer, first, centerline: trimmed, from_via, to_via });
+        sections.push(Section { layer: section_layer, vertices, centerline: trimmed, from_via, to_via });
     }
 
     // Offset both sides of every section; a bend too tight on either side refuses the pair.
-    let half_pitch = pitch_nm as f64 / 2.;
+    let half_pitch = pitch_nm as f64 / 2. + if corner_radius_nm.is_some() { ARC_ROUNDING_NM } else { 0. };
     let offset = |section: &Section, side: Side| match geometry::offset(&section.centerline, side, half_pitch) {
         Offset::Track(points) => Ok(points),
         Offset::TooTight { segment, length_nm, needed_nm } => {
-            let segment = section.first + segment;
+            let (segment, next) = (section.vertices[segment], section.vertices[segment + 1]);
             Err(CommandError::InvalidParams(format!(
-                "the bend at centerline segment {segment} (points {segment} and {}) is too tight for a {pitch_nm} nm pitch: the segment is {length_nm} nm and needs at least {needed_nm} nm; lengthen it or reduce width_nm or gap_nm",
-                segment + 1,
+                "the bend at centerline segment {segment} (points {segment} and {next}) is too tight for a {pitch_nm} nm pitch: the segment is {length_nm} nm and needs at least {needed_nm} nm; lengthen it or reduce width_nm or gap_nm"
             )))
         }
     };
@@ -548,18 +672,68 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     for section in &sections {
         runs.push([offset(section, Side::Left)?, offset(section, Side::Right)?]);
     }
-    let run = |index: usize, side: Side| &runs[index][usize::from(side == Side::Right)];
     // The positive track takes the side that keeps its pad fans shortest.
     let (first_run, last_run) = (0, runs.len() - 1);
     let cost = |positive: Side| {
         let ends = |member: &Member, side: Side| {
-            let (start, finish) = (run(first_run, side), run(last_run, side));
+            let row = usize::from(side == Side::Right);
+            let (start, finish) = (&runs[first_run][row], &runs[last_run][row]);
             geometry::distance(member.start.0, start[0]) + member.end.as_ref().map_or(0., |(at, _)| geometry::distance(*at, finish[finish.len() - 1]))
         };
         ends(&members[0], positive) + ends(&members[1], positive.other())
     };
     let positive_side = if cost(Side::Right) < cost(Side::Left) { Side::Right } else { Side::Left };
     let sides = [positive_side, positive_side.other()];
+
+    // Each track leaves its pad straight along the centerline until it is off the pad and steps
+    // onto its coupled line at 45° from there. Where the centerline starts or ends too near the pads for
+    // that, the coupled run starts later or ends earlier, as far as its segment has room.
+    // `reaches` holds both members' straight lengths at the start and at the end.
+    let half_width_nm = width_nm as f64 / 2.;
+    let mut reaches = [[0.; 2]; 2];
+    let mut moves = [0.; 2];
+    let ends = [(first_run, true), (last_run, false)];
+    for (end, &(index, starting)) in ends.iter().enumerate() {
+        let line = &sections[index].centerline;
+        let d = if starting { geometry::direction(line[0], line[1]) } else { geometry::direction(line[line.len() - 1], line[line.len() - 2]) };
+        for (member, side) in members.iter().zip(sides).enumerate().map(|(row, (member, side))| ((row, member), side)) {
+            let (row, member) = member;
+            let pad = if starting { Some(member.start.0) } else { member.end.as_ref().map(|(at, _)| *at) };
+            let (Some(pad), Some(land)) = (pad, &member.lands[end]) else { continue };
+            let track = &runs[index][usize::from(side == Side::Right)];
+            let (ahead, beside) = geometry::ahead_and_beside(pad, if starting { track[0] } else { track[track.len() - 1] }, d);
+            reaches[end][row] = reach(land, pad, d, half_width_nm);
+            // Offset and grid rounding move a point by up to 2 nm.
+            moves[end] = f64::max(moves[end], reaches[end][row] + beside - ahead + 2.);
+        }
+    }
+    let room = |index: usize, starting: bool| {
+        let line = &sections[index].centerline;
+        let last = line.len() - 1;
+        let (a, b) = if starting { (0, 1) } else { (last, last - 1) };
+        let bend = match if starting { (last > 1).then_some(2) } else { last.checked_sub(2) } {
+            Some(c) => geometry::bend_room(line[a], line[b], line[c], half_pitch, corner_radius_nm.unwrap_or(0) as f64),
+            None => 0.,
+        };
+        // What is left must stay a track after rounding.
+        geometry::distance(line[a], line[b]) - bend - 10.
+    };
+    moves = if first_run == last_run && sections[first_run].centerline.len() == 2 {
+        geometry::share(room(first_run, true), moves)
+    } else {
+        [moves[0].min(room(first_run, true).max(0.)), moves[1].min(room(last_run, false).max(0.))]
+    };
+    for (&(index, starting), length) in ends.iter().zip(moves) {
+        if length >= 1. {
+            let line = &mut sections[index].centerline;
+            let (a, b) = if starting { (0, 1) } else { (line.len() - 1, line.len() - 2) };
+            line[a] = geometry::along(line[a], geometry::direction(line[a], line[b]), length.floor() as i64);
+        }
+    }
+    for index in [first_run, last_run] {
+        runs[index] = [offset(&sections[index], Side::Left)?, offset(&sections[index], Side::Right)?];
+    }
+    let run = |index: usize, side: Side| &runs[index][usize::from(side == Side::Right)];
 
     // Via pairs: each member's via steps out from its track's end before the pair.
     let stackup = crate::board::power::voltage_drop::graph::StackupFacts::collect(project);
@@ -581,8 +755,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             barrel_nm: stackup.distance(from, change.layer),
         });
     }
+    check_new_drills(view, &members, &via_pairs, via_drill_nm, source.effective.hole_spacing.hole_to_hole_nm)?;
     let via_key = |via: usize| format!("the via pair at centerline point {}", via_pairs[via].at);
-
     // Full tracks: fan-in from a pad or via, coupled run, fan-out to a via or pad. Where a fan's
     // diagonal next to the pad would come too close to other copper, such as the partner's pad, it
     // leaves the pad straight and converges next to the coupled run instead.
@@ -604,13 +778,17 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                     geometry::direction(coupled[0], coupled[1]),
                     clear,
                 )?,
-                None => fan_for(
-                    &format!("start_{}", member.role),
-                    (member.start.0, params["start_converge"].as_str()),
-                    coupled[0],
-                    geometry::direction(coupled[0], coupled[1]),
-                    clear,
-                )?,
+                None => {
+                    let onward = geometry::direction(coupled[0], coupled[1]);
+                    let converge = params["start_converge"].as_str();
+                    // Asked to converge next to the pair, the track skips the step just past the pad.
+                    let escape = (converge != Some("pair"))
+                        .then(|| way_out(member.lands[0].as_ref(), (member.start.0, reaches[0][member_index]), coupled[0], onward, half_width_nm));
+                    match escape.flatten() {
+                        Some(points) if escape_fits(&points, onward, converge, clear)? => points,
+                        _ => fan_for(&format!("start_{}", member.role), (member.start.0, converge), coupled[0], onward, clear)?,
+                    }
+                }
             };
             let fan_out = match (section.to_via, &member.end) {
                 (Some(via), _) => {
@@ -625,13 +803,14 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                     out
                 }
                 (None, Some((at, _))) => {
-                    let mut out = fan_for(
-                        &format!("end_{}", member.role),
-                        (*at, params["end_converge"].as_str()),
-                        coupled[tail],
-                        geometry::direction(coupled[tail], coupled[tail - 1]),
-                        clear,
-                    )?;
+                    let onward = geometry::direction(coupled[tail], coupled[tail - 1]);
+                    let converge = params["end_converge"].as_str();
+                    let escape = (converge != Some("pair"))
+                        .then(|| way_out(member.lands[1].as_ref(), (*at, reaches[1][member_index]), coupled[tail], onward, half_width_nm));
+                    let mut out = match escape.flatten() {
+                        Some(points) if escape_fits(&points, onward, converge, clear)? => points,
+                        _ => fan_for(&format!("end_{}", member.role), (*at, converge), coupled[tail], onward, clear)?,
+                    };
                     out.reverse();
                     plan.fan_out_nm = geometry::path_length(&out);
                     out
@@ -649,19 +828,41 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         planned.push(plan);
     }
 
-    // Each member's copper: track capsules on their section's layer, and vias on every copper
-    // layer (`None`).
+    // Each member's segments in path order, with the shared bends rounded when asked for.
+    let mut sharp: [Vec<Track>; 2] = Default::default();
+    for (plan, tracks) in planned.iter().zip(&mut sharp) {
+        for (section_layer, points) in &plan.sections {
+            for pair in points.windows(2) {
+                tracks.push(Track { id: crate::fresh_id()?, locked: false, layer: *section_layer, width_nm, start: pair[0], end: pair[1] });
+            }
+        }
+    }
+    let rounded = match corner_radius_nm {
+        Some(corner_radius_nm) => {
+            let bends = shared_bends(&planned, |section, member| run(section, sides[member]));
+            round_corners::round_pair(sharp, &bends, corner_radius_nm, |member, track| {
+                let (from, to) = (track.start, track.end);
+                format!("the {} track from ({}, {}) to ({}, {})", members[member].role, from.x_nm, from.y_nm, to.x_nm, to.y_nm)
+            })?
+        }
+        None => round_corners::RoundedPair { tracks: sharp, ..Default::default() },
+    };
+
+    // Each member's copper: tracks and arcs on their layer, and vias on every copper layer
+    // (`None`).
     let radius = width_nm as f64 / 2.;
     let via_radius = via_diameter_nm as f64 / 2.;
-    let copper = |index: usize| -> Vec<(PadContour, Option<Uuid>)> {
-        let tracks = planned[index]
-            .sections
-            .iter()
-            .flat_map(|(layer, points)| points.windows(2).map(move |pair| (PadContour::capsule(pair[0], pair[1], radius), Some(*layer))));
-        let vias = via_pairs.iter().map(|via| (PadContour::capsule(via.centers[index], via.centers[index], via_radius), None));
-        tracks.chain(vias).collect()
+    let curve = |arc: &crate::board::arc::ArcTrack| ArcGeometry::from_track(arc).map(PadContour::from_arc).map_err(CommandError::InvalidParams);
+    let copper = |index: usize| -> Result<Vec<(PadContour, Option<Uuid>)>, CommandError> {
+        let mut copper: Vec<_> =
+            rounded.tracks[index].iter().map(|track| (PadContour::capsule(track.start, track.end, radius), Some(track.layer))).collect();
+        for arc in &rounded.arcs[index] {
+            copper.push((curve(arc)?, Some(arc.layer)));
+        }
+        copper.extend(via_pairs.iter().map(|via| (PadContour::capsule(via.centers[index], via.centers[index], via_radius), None)));
+        Ok(copper)
     };
-    let (positive_copper, negative_copper) = (copper(0), copper(1));
+    let (positive_copper, negative_copper) = (copper(0)?, copper(1)?);
 
     // The two members against each other, at the clearance between the pair's nets.
     for (a, a_layer) in &positive_copper {
@@ -709,27 +910,35 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             }
         }
     }
-    check_new_drills(view, &members, &via_pairs, via_drill_nm, source.effective.hole_spacing.hole_to_hole_nm)?;
+    // The barrel length in use of a via at the route's end. Like `pcb.measure_routes`, it runs
+    // between the outermost layers where the via has contact: the arriving track, and any pad, via,
+    // track or arc it meets. The checks above refuse copper of any other net there.
+    let end_barrels = [0, 1].map(|member: usize| {
+        let via = via_pairs.last().filter(|via| via.at == last)?;
+        let land = PadContour::capsule(via.centers[member], via.centers[member], via_radius);
+        let met: Vec<_> = query
+            .objects()
+            .iter()
+            .filter(|object| !object.mechanical && object.kind != clearance::ObjectKind::Other && object.contour.touches(&land))
+            .collect();
+        let contact = |layer: &&Uuid| **layer == via.from || met.iter().any(|object| object.layers.contains(*layer));
+        stackup.distance(*stack.iter().find(contact)?, *stack.iter().rfind(contact)?)
+    });
     drop(query);
 
-    // The candidate: both members' tracks in path order, positive first, then the vias.
+    // The candidate: both members' tracks in path order, positive first, then the arcs and vias.
     let mut board_tracks = project.board.tracks.clone();
+    let mut board_arcs = project.board.arcs.clone();
     let mut vias = project.board.vias.clone();
-    let new_tracks: usize = planned.iter().flat_map(|plan| &plan.sections).map(|(_, points)| points.len() - 1).sum();
+    let new_tracks: usize = rounded.tracks.iter().map(Vec::len).sum();
     validate_counts(board_tracks.len() + new_tracks, vias.len() + 2 * via_pairs.len()).map_err(CommandError::InvalidParams)?;
-    let mut added = BTreeSet::new();
-    let mut ids: [Vec<Uuid>; 2] = Default::default();
+    let ids = [0, 1].map(|member: usize| rounded.tracks[member].iter().map(|track| track.id).collect::<Vec<_>>());
+    let arc_ids = [0, 1].map(|member: usize| rounded.arcs[member].iter().map(|arc| arc.id).collect::<Vec<_>>());
+    let mut added: BTreeSet<Uuid> = ids.iter().chain(&arc_ids).flatten().copied().collect();
     let mut via_ids: [Vec<Uuid>; 2] = Default::default();
-    for (plan, ids) in planned.iter().zip(&mut ids) {
-        for (section_layer, points) in &plan.sections {
-            for pair in points.windows(2) {
-                let id = crate::fresh_id()?;
-                added.insert(id);
-                ids.push(id);
-                board_tracks.push(Track { id, locked: false, layer: *section_layer, width_nm, start: pair[0], end: pair[1] });
-            }
-        }
-    }
+    board_tracks.extend(rounded.tracks.iter().flatten().cloned());
+    board_arcs.extend(rounded.arcs.iter().flatten().cloned());
+    board_arcs.sort_by_key(|arc| arc.id);
     for (index, ids) in via_ids.iter_mut().enumerate() {
         for via in &via_pairs {
             let id = crate::fresh_id()?;
@@ -753,9 +962,12 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let board_mut = std::sync::Arc::make_mut(&mut next.board);
     board_mut.tracks = board_tracks;
     board_mut.vias = vias;
+    board_mut.arcs = board_arcs;
+    crate::board::arc::validate(&next, &next.board.arcs).map_err(CommandError::InvalidParams)?;
 
-    // Coupled gap, measured edge to edge between matching coupled segments of every section.
-    let coupled_gaps: Vec<f64> = (0..runs.len())
+    // Coupled gap, measured edge to edge between matching coupled segments of every section, and
+    // between the two arcs of every rounded bend.
+    let mut coupled_gaps: Vec<f64> = (0..runs.len())
         .flat_map(|index| {
             run(index, sides[0])
                 .windows(2)
@@ -764,12 +976,21 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 .collect::<Vec<_>>()
         })
         .collect();
-    let barrel_nm = via_pairs.iter().try_fold(0_i64, |total, via| via.barrel_nm.map(|barrel| total + barrel));
+    for (a, b) in rounded.arcs[0].iter().zip(&rounded.arcs[1]) {
+        coupled_gaps.push(curve(a)?.gap(&curve(b)?));
+    }
+    // Via barrels in use: between the layers the route changes, and at its end as far as the via has
+    // contact.
+    let barrel_nm = |member: usize| {
+        via_pairs.iter().try_fold(0_i64, |total, via| Some(total + if via.at == last { end_barrels[member] } else { via.barrel_nm }?))
+    };
     let board = source.target.board;
     let report_member = |index: usize, target: &Value| {
         let member = &members[index];
         let plan = &planned[index];
-        let length_nm = geometry::path_length(&plan.points).round() as i64;
+        let saved_nm = rounded.saved_nm[index];
+        let length_nm = (geometry::path_length(&plan.points) - saved_nm).round() as i64;
+        let barrel_nm = barrel_nm(index);
         json!({
             "net": member.net,
             "name": member.name,
@@ -777,24 +998,30 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             "end": member.end.as_ref().map(|(_, address)| address.clone()),
             "points": plan.points,
             "sections": plan.sections.iter().map(|(layer, points)| json!({"layer": layer, "points": points})).collect::<Vec<_>>(),
+            "arcs": rounded.arcs[index].iter().zip(&rounded.corners[index]).map(|(arc, corner)| json!({
+                "corner": corner, "layer": arc.layer, "center": arc.center, "start": arc.start, "end": arc.end, "direction": arc.direction,
+            })).collect::<Vec<_>>(),
             "length_nm": length_nm,
             "barrel_nm": barrel_nm,
             "with_vias_nm": barrel_nm.map(|barrels| length_nm + barrels),
-            "coupled_nm": plan.coupled_nm.round() as i64,
+            "coupled_nm": (plan.coupled_nm - saved_nm).round() as i64,
             "fan_in_nm": {
                 "start": plan.fan_in_nm.round() as i64,
                 "end": member.end.as_ref().map(|_| plan.fan_out_nm.round() as i64),
             },
             "track_ids": if dry_run { Vec::new() } else { ids[index].clone() },
+            "arc_ids": if dry_run { Vec::new() } else { arc_ids[index].clone() },
             "via_ids": if dry_run { Vec::new() } else { via_ids[index].clone() },
             "routed": measured(&next, board, target, member),
         })
     };
     let positive = report_member(0, &positive_target);
     let negative = report_member(1, &negative_target);
-    // Skew counts via barrels as pcb.measure_routes does, when the stackup gives their length.
-    let total = |member: &Value| member["with_vias_nm"].as_i64().or_else(|| member["length_nm"].as_i64()).unwrap_or_default();
-    let skew = total(&positive) - total(&negative);
+    // Use the same length basis for both members when a stackup distance is unknown.
+    let skew = match (positive["with_vias_nm"].as_i64(), negative["with_vias_nm"].as_i64()) {
+        (Some(positive), Some(negative)) => positive - negative,
+        _ => positive["length_nm"].as_i64().unwrap_or_default() - negative["length_nm"].as_i64().unwrap_or_default(),
+    };
     let via_rows: Vec<Value> = via_pairs
         .iter()
         .enumerate()
@@ -822,6 +1049,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         "width_nm": width_nm,
         "gap_nm": gap_nm,
         "pitch_nm": pitch_nm,
+        "corner_radius_nm": corner_radius_nm,
         "clearance_nm": between,
         "positive_side": positive_side.name(),
         "coupled": {
@@ -854,9 +1082,9 @@ impl Session {
     /// Route both tracks of a saved differential pair along one centerline; see [`candidate`]
     /// for the inputs and refusals. Every refusal leaves board, revision and history unchanged;
     /// `dry_run` plans and validates the same way and publishes nothing. The reply carries
-    /// `revision` and `route_pair` with both tracks' points and per-layer sections, coupled and
-    /// fan-in lengths, lengths with via barrels, the via pairs, each net's routed length as
-    /// `pcb.measure_routes` measures it on the routed board, and the new track and via IDs
+    /// `revision` and `route_pair` with both tracks' points and per-layer sections, the arcs of
+    /// rounded corners, coupled and fan-in lengths, lengths with via barrels, the via pairs, each net's routed length as
+    /// `pcb.measure_routes` measures it on the routed board, and the new track, arc and via IDs
     /// (empty on a dry run).
     ///
     /// Planning and validation run as one copper job, the job the live editor runs on its
