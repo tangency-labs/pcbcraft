@@ -331,7 +331,7 @@ impl PcbApp {
         let unit = self.preferences.units;
         let view = self.views.active.id();
         let tracks = &mut self.views.active.board.tracks;
-        let enabled = !tracks.committing();
+        let enabled = !tracks.committing() && !tracks.pair.via_pending();
         let fields = [
             (PairSize::Width, "Pair width", "Differential pair track width", "pair_width"),
             (PairSize::Gap, "Pair gap", "Differential pair gap", "pair_gap"),
