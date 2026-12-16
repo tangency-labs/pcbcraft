@@ -120,7 +120,8 @@ Free positioning, independent height and full-host expansion are composed in the
 existing shared `Panel` adapter using the kit's accessible sash controls.
 
 Desktop Preview renders saved STEP models with a separate 3D camera, alongside
-the existing 2D symbol and footprint previews.
+the existing 2D symbol and footprint previews. It shows STEP face colors
+over body colors and uses gray for surfaces without a supported color.
 
 
 Live clients use `app.library_browse` with `preview: "symbol"` or `"footprint"`

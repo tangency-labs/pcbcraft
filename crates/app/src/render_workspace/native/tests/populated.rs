@@ -89,7 +89,7 @@ fn linked_and_embedded_models_follow_placement_and_undo() {
     let linked = preview(&s, &mut cache, true);
     let mut front = Bounds::EMPTY;
     let mut back = Bounds::EMPTY;
-    linked.bodies.as_ref().unwrap().visit(|points, _| {
+    linked.bodies.as_ref().unwrap().visit(|points, _, _| {
         for p in points {
             if p.z > 0. { front.add(p) } else { back.add(p) }
         }
@@ -122,4 +122,31 @@ fn missing_link_drops_cached_models() {
     assert_eq!(missing.bodies.unwrap().skipped, 2);
     assert!(!missing.scene.tris.is_empty());
     assert!(missing.scene.tris.len() < populated.scene.tris.len());
+}
+
+/// The bundled board must supply its own model bytes to both views in a fresh session.
+#[test]
+fn stm32_led_controller_renders_embedded_colors_offline() {
+    let project = crate::example_projects::find("stm32-led-controller").unwrap().decode().unwrap();
+    let request = Request {
+        view: ViewId(0),
+        target: project.board_target().unwrap(),
+        revision: 0,
+        fill_generation: None,
+        library_generation: 0,
+        color_generation: 0,
+        visible_layers: u128::MAX,
+        visibility: Visibility::ALL,
+    };
+    let input = SceneInput { project, catalog: Session::default().model_catalog(), bodies: None, fill: None, colors: Arc::default() };
+    let mesh = build(&input, request, &mut None).unwrap();
+    assert_eq!(mesh.bodies.as_ref().unwrap().skipped, 0);
+    let trace =
+        raytrace::build_scene(&input.project, request, None, &input.colors, mesh.bodies.as_deref(), &solidcraft_render::job::CancelToken::default())
+            .unwrap();
+    let colors: std::collections::BTreeSet<_> = trace.meshes.iter().filter(|m| m.name.starts_with("Components")).map(|m| m.color).collect();
+    assert!(colors.len() > 1, "expected multiple component colors, got {colors:?}");
+    for [r, g, b] in colors {
+        assert!(mesh.scene.palette.entries().contains(&[r, g, b, 255]));
+    }
 }

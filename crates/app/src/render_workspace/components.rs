@@ -10,9 +10,11 @@ use std::{collections::BTreeMap, sync::Arc};
 /// Cap expanded geometry across the board, including repeated placements.
 const MAX_TRIANGLES: usize = 1_000_000;
 
+type Triangle = ([Vec3; 3], Option<[u8; 4]>);
+
 struct Group {
     record: Arc<ModelRecord>,
-    local: Arc<Vec<[Vec3; 3]>>,
+    local: Arc<Vec<Triangle>>,
     placements: Vec<ModelPlacement>,
 }
 
@@ -57,7 +59,7 @@ impl Bodies {
                 Arc::clone(&group.local)
             } else {
                 let mut local = Vec::new();
-                if geometry::visit(&bytes, &model.record, |points, _| local.push(points)).is_err() {
+                if geometry::visit(&bytes, &model.record, |points, _, color| local.push((points, color))).is_err() {
                     result.skipped += count;
                     continue;
                 }
@@ -75,15 +77,15 @@ impl Bodies {
     }
 
     /// All placements preserve handedness, so the transformed winding gives the outward normal.
-    pub(super) fn visit(&self, mut emit: impl FnMut([Vec3; 3], Vec3)) {
+    pub(super) fn visit(&self, mut emit: impl FnMut([Vec3; 3], Vec3, Option<[u8; 4]>)) {
         let Some(center) = self.center else { return };
         for group in self.groups.values() {
             for &placement in &group.placements {
                 let transform = pose(placement, self.thickness, center);
-                for triangle in group.local.iter() {
+                for (triangle, color) in group.local.iter() {
                     let [a, b, c] = triangle.map(&transform);
                     if let Some(n) = (b - a).cross(c - a).normalized() {
-                        emit([a, b, c], n);
+                        emit([a, b, c], n, *color);
                     }
                 }
             }

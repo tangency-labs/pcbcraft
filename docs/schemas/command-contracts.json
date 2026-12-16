@@ -36711,7 +36711,8 @@
           "example": {
             "enum": [
               "sensor-node",
-              "dual-led"
+              "dual-led",
+              "stm32-led-controller"
             ],
             "type": "string"
           }
