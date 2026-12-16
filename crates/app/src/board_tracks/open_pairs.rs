@@ -657,6 +657,7 @@ mod tests {
         assert_eq!(course(&[near], (1, 0)), [near, p(10_000_000, 1_500_000), end]);
     }
 
+    /// Fixed vertices stay put, while an unfixed start can move into line with the row.
     #[test]
     fn a_nearby_fixed_vertex_stays_put() {
         let end = p(10_000_000, 5_000_000);

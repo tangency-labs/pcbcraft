@@ -503,7 +503,8 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// A via pair sits at its centerline vertex, one via per member, symmetric about the
 /// centerline and perpendicular to it: each track steps out at 45° by `spread`, so the vias are
 /// at least a via diameter plus the clearance between the nets apart, centre to centre, and the
-/// next run starts `spread` beyond the vertex with the tracks stepping back in at 45°.
+/// next run steps back in at 45° either straight ahead or straight back on the new layer.
+/// On reversal the tracks keep their physical sides, reversing their order relative to travel.
 ///
 /// Each track leaves its pad straight along the centerline until it is off the pad, then steps onto its
 /// coupled line at 45° (see [`geometry::escape`]). Where the centerline starts or ends between the
@@ -521,7 +522,7 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// copper on its layer (`layer` at the start, the last change's layer at the end), or is not on
 /// its member's net; the centerline is malformed (see [`geometry::check_turns`]) or a bend
 /// is too tight for the pitch; a layer change is misplaced, goes to a layer no via spans (see
-/// [`through_span`]), sits where the centerline turns, or has too little straight centerline
+/// [`through_span`]), turns off the arrival axis, or has too little straight centerline
 /// either side for its via pitch; a change at the last point is combined with end pads; a fan
 /// would turn back; the corner radius is below half the track width, also on a route without bends, or a bend has no
 /// room for it, or the board has teardrops, which arcs do not support yet; the drills of two via

@@ -258,6 +258,7 @@ impl<'a> Surroundings<'a> {
     }
 
     /// A third endpoint holds this corner on its own layer. Layerless vias count on every layer.
+    /// Held corners stay sharp and leave the tangent budget available to adjacent bends.
     fn held(&self, corner: &Corner) -> bool {
         // The corner's own two segments end here; anything else that does holds the corner.
         let held = |(at, layer): &&(Point, Option<Uuid>)| *at == corner.at && layer.is_none_or(|layer| layer == corner.layer);
