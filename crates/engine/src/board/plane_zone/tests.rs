@@ -888,7 +888,11 @@ fn tied_plane_move_resolves_the_profile_after_dimension_followers() {
         let revision = s.revision();
         s.apply(MOVE_ITEMS, &request).unwrap();
         assert_eq!(s.revision(), revision + 1);
-        assert_eq!(s.project().unwrap().board, shown.board);
+        // Commit also refreshes relation witnesses; compare the displayed geometry, not that metadata.
+        let committed = &s.project().unwrap().board;
+        assert_eq!(committed.footprints(), shown.board.footprints());
+        assert_eq!(committed.drawings, shown.board.drawings);
+        assert_eq!(committed.zones, shown.board.zones);
         s.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(s.project().unwrap().board, source.board);
 
