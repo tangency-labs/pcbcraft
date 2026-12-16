@@ -602,8 +602,10 @@ see [Round track corners](pcb/round-corners.md).
 `pcb.matching_group_report` evaluates a board's
 [length-matching groups](formats/matching-groups.md#evaluating-groups), or one
 `group`, against routed lengths: each member net's routed length between its
-two pads, or a path member's length through its series parts, the target (the longest member, or the reference), each member's
-deviation and whether it is within tolerance, and the group's `pass`, `fail` or
+two pads, a path member's length through its series parts, or a differential
+pair member's mean side length with its intra-pair skew, the target (the longest member, or the reference), each member's
+deviation and whether it is within tolerance, each pair's skew against the
+group's optional `max_pair_skew_nm`, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
 The read-only report is identical headless and live for the same board and
 zone fill state, and kept with `inspect: false`. Zone contacts come from the

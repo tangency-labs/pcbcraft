@@ -455,7 +455,7 @@ fn stackup_layers(view: BoardView<'_>, topology: &Topology) -> Vec<(Uuid, String
 }
 
 /// The routed length of one matching-group member: a persistent net between its only two pads,
-/// or a signal path through series parts.
+/// a signal path through series parts, or a differential pair's two sides combined.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemberLength {
     /// The net's board name, when it has one; `None` for a signal path.
@@ -482,6 +482,8 @@ pub(crate) struct MemberLength {
     /// Persistent nets the measured path runs on, in walking order: the member's own net, or
     /// each path segment's net that has a registered identity; empty unless measured.
     pub nets: Vec<Uuid>,
+    /// A pair member's name, skew and per-side measurements; `None` for a net or a path.
+    pub pair: Option<Value>,
 }
 
 impl MemberLength {
@@ -499,6 +501,7 @@ impl MemberLength {
             objects: Vec::new(),
             objects_complete: false,
             nets: Vec::new(),
+            pair: None,
         }
     }
 }
@@ -574,6 +577,7 @@ pub(crate) fn measure_two_pad_net_in(
         objects: path_objects(&path),
         objects_complete: objects_complete(&path),
         nets: vec![net],
+        pair: None,
     }
 }
 
@@ -641,6 +645,7 @@ pub(crate) fn measure_path_member(
         } else {
             Vec::new()
         },
+        pair: None,
     }
 }
 
