@@ -241,7 +241,11 @@ impl BundleTool {
     /// Apply this frame's corner radius steps, as [`super::pair::PairTool::step_radius`] does for a pair.
     pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
         if !self.tool || !enabled || self.pending.is_some() {
-            self.radius.forget_steps();
+            if self.tool && enabled {
+                self.radius.discard_input(response);
+            } else {
+                self.radius.forget_steps();
+            }
             return;
         }
         self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
@@ -449,13 +453,18 @@ impl BundleTool {
 }
 
 /// `hit` as a member of the group, with the width and clearance its net's rules give there.
-fn member(view: BoardView<'_>, hit: Hit, rules: Option<pcbcraft_engine::board::class_rules::Applied>) -> Result<Member, String> {
+fn member(
+    view: BoardView<'_>,
+    hit: Hit,
+    explicit: Option<i64>,
+    rules: Option<pcbcraft_engine::board::class_rules::Applied>,
+) -> Result<Member, String> {
     let membership = hit.membership.ok_or_else(|| format!("Pad {} has no net. Pick pads with a net to route.", hit.pad.number))?;
     let base = view.effective_rules().values;
     let (mut width_nm, mut clearance_nm) = (base.preferred_track_width_nm, base.clearance_nm);
 
     if let Some(policy) = rules.filter(|policy| policy.has_dimensions()) {
-        width_nm = policy.track_width(None).map_err(|error| error.to_string())?;
+        width_nm = policy.track_width(explicit).map_err(|error| error.to_string())?;
         clearance_nm = clearance_nm.max(policy.clearance_nm().map_err(|error| error.to_string())?);
     }
     Ok(Member { pad: hit.pad, membership, width_nm, clearance_nm })
@@ -483,7 +492,7 @@ fn pads_in(window: Rect, camera: &Camera, rect: Rect, view: BoardView<'_>, layer
 
 /// The pads on the nets of the group with copper on `layer`, without those it starts from.
 fn other_pads(view: BoardView<'_>, layer: Uuid, draft: &Draft) -> Candidates {
-    Candidates::new(view, layer, |net, pad| draft.member(net).is_some_and(|index| draft.members[index].pad != *pad))
+    Candidates::group(view, layer, |net, pad| draft.member(net).is_some_and(|index| draft.members[index].pad != *pad))
 }
 
 /// The pads that the tracks end on when `hit` is clicked, in the order of the members. Refused when
@@ -704,7 +713,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
             refusal = Some(format!("A group has at most {MAX_NETS} tracks."));
             break;
         }
-        match member(view, hit, rules) {
+        match member(view, hit, state.bundle.width_override, rules) {
             Ok(member) => draft.members.push(member),
             Err(error) => refusal = Some(error),
         }

@@ -75,14 +75,26 @@ pub(in crate::board) fn round_route(
     candidate: &Project,
     route: &[Uuid],
     radius_nm: i64,
+    reserve_guide: bool,
     query: Option<Arc<ClearanceQuery>>,
 ) -> Result<(Option<Project>, RouteCorners), CommandError> {
     let mut result = RouteCorners::default();
     let segments = route_segments(candidate, route);
     let mut corners = corners(&segments, &mut result.reduced);
 
+    corners.retain(|c| {
+        if check_radius(c.width_nm, radius_nm as f64, Some(c.at)).is_ok() {
+            return true;
+        }
+        result.reduced.push((c.outgoing.0, c.at, 0));
+        false
+    });
     if corners.is_empty() {
+        result.reduced.sort_unstable_by_key(|entry| entry.0);
         return Ok((None, result));
+    }
+    if !candidate.board.teardrops.is_empty() {
+        return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
     }
     let own: BTreeSet<String> = route.iter().map(Uuid::to_string).collect();
     let query = query.ok_or_else(|| CommandError::Unavailable("Missing rounded route contacts".into()))?;
@@ -96,8 +108,21 @@ pub(in crate::board) fn round_route(
             true
         }
     });
-    let largest = fitting_radii(&segments, &corners, radius_nm);
-    let capacity = crate::board::arc::MAX_ARCS.saturating_sub(candidate.board.arcs.len());
+    // A branch along a shared leg can rule out even the smallest arc. Release
+    // that bend's share before sizing its neighbors, as for held vertices.
+    let mut largest = fitting_radii(&segments, &corners, radius_nm);
+    let mut blocked = BTreeSet::new();
+    for (corner, &limit) in corners.iter().zip(&largest) {
+        if limit > 0 && limit < radius_nm && surroundings.largest_arc(corner, &segments, limit)?.is_none() {
+            blocked.insert(corner.outgoing.0);
+            result.reduced.push((corner.outgoing.0, corner.at, 0));
+        }
+    }
+    if !blocked.is_empty() {
+        corners.retain(|c| !blocked.contains(&c.outgoing.0));
+        largest = fitting_radii(&segments, &corners, radius_nm);
+    }
+    let capacity = crate::board::arc::MAX_ARCS.saturating_sub(candidate.board.arcs.len() + usize::from(reserve_guide));
     let mut planned: Vec<Planned> = Vec::new();
     for (corner, largest) in corners.iter().zip(largest) {
         let plan = if planned.len() < capacity { surroundings.largest_arc(corner, &segments, largest)? } else { None };

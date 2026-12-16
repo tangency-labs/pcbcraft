@@ -139,7 +139,8 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
     let object = query
         .objects()
         .iter()
-        .find(|object| object.kind == kind && object.name == name && object.layers.contains(&layer))
+        .filter(|object| object.kind == kind && object.name == name && object.layers.contains(&layer))
+        .max_by_key(|object| object.contour.touches(&PadContour::capsule(at, at, 0.)))
         .ok_or_else(|| CommandError::InvalidParams(format!("{key}: that copper is not on the route's layer")))?;
     let what = super::tune::describe(view, object);
     if !object.contour.touches(&PadContour::capsule(at, at, 0.)) {
@@ -536,7 +537,7 @@ fn round(
     tracks: &[Planned],
     paths: &[Vec<Point>],
     centerline: &[Point],
-    (layer, radius_nm, gap_nm): (Uuid, i64, i64),
+    (layer, radius_nm, gap_nm, round_fans): (Uuid, i64, i64, bool),
     between: impl Fn(usize, usize) -> i64,
 ) -> Result<Vec<RoundedLane>, CommandError> {
     let turns = geometry::turning_points(centerline);
@@ -554,7 +555,7 @@ fn round(
         format!("the track of {} from ({}, {}) to ({}, {})", lanes[index].start.label, from.x_nm, from.y_nm, to.x_nm, to.y_nm)
     };
     let mut refusal = None;
-    for own in [true, false] {
+    for own in [true, false].into_iter().filter(|own| !*own || round_fans) {
         let rounded = lanes::round_lanes(&sharp, radius_nm, own, name)?;
         let copper: Vec<Vec<PadContour>> = rounded.iter().map(contours).collect::<Result<_, _>>()?;
         match first_conflict(&copper, &between) {
@@ -668,12 +669,12 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let centerline = course.points;
     // A shift that creates fan room can put copper against an obstacle. Validate both
     // layouts against the same query before refusing a previously routable centerline.
-    let checked = |shift| {
+    let checked = |shift, round_fans| {
         let tracks = plan_course(&members, &centerline, &course.numbers, (gap_nm, laid_nm), between, shift)
             .map_err(|refusal| explain(refusal, gap_nm, &lanes))?;
         let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
         let rounded = match corner_radius_nm {
-            Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, gap_nm), between)?,
+            Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, gap_nm, round_fans), between)?,
             None => sharp_lanes(&lanes, &points, layer)?,
         };
 
@@ -702,8 +703,12 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
 
         Ok((tracks, points, rounded))
     };
-    let (tracks, points, rounded) = match checked(true) {
-        Err(first @ CommandError::InvalidParams(_)) => checked(false).map_err(|_| first)?,
+    let try_layout = |shift| match checked(shift, true) {
+        Err(first @ CommandError::InvalidParams(_)) if corner_radius_nm.is_some() => checked(shift, false).map_err(|_| first),
+        result => result,
+    };
+    let (tracks, points, rounded) = match try_layout(true) {
+        Err(first @ CommandError::InvalidParams(_)) => try_layout(false).map_err(|_| first)?,
         result => result?,
     };
 

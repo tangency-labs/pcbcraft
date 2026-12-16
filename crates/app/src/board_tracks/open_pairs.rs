@@ -117,15 +117,17 @@ fn scale(d: (i64, i64)) -> f64 {
 pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair) -> Vec<OpenPair> {
     let ends = open_ends(view, &[pair.positive, pair.negative]);
     let [positive, negative] = ends.as_slice() else { return Vec::new() };
-    if positive.len().saturating_mul(negative.len()) > 65_536 {
-        return Vec::new();
+    let mut rows = std::collections::BTreeMap::new();
+    for b in negative {
+        rows.entry((b.layer, b.onward)).or_insert_with(Vec::new).push(b);
     }
+    let mut budget = 65_536_usize;
     let mut found = Vec::new();
     for a in positive {
-        for b in negative {
-            if a.layer != b.layer || a.onward != b.onward {
-                continue;
-            }
+        let Some(row) = rows.get(&(a.layer, a.onward)) else { continue };
+        let Some(left) = budget.checked_sub(row.len()) else { return Vec::new() };
+        budget = left;
+        for b in row {
             let (ahead, beside) = along_and_beside(a.at, b.at, a.onward);
             let scale = scale(a.onward);
             let width_nm = a.width_nm.min(b.width_nm);
@@ -296,7 +298,7 @@ impl NetCopper<'_> {
             return Vec::new();
         }
         let free = |id: Uuid, end: &End| {
-            let reach = |width_nm: i64| width_nm as f64 / 2.;
+            let reach = |width_nm: i64| (end.width_nm + width_nm) as f64 / 2.;
             let touched = tracks.iter().any(|track| {
                 track.id != id && track.layer == end.layer && {
                     let (along, _) = pcbcraft_engine::board::movement::track_projection(end.at, track);
@@ -332,10 +334,11 @@ fn outermost(ends: &[Point], onward: (i64, i64)) -> Option<(Point, Point)> {
 }
 
 /// Whether the pointer is on the line between `a` and `b`.
-fn between(a: Point, b: Point, pointer: Pos2, camera: &Camera, rect: Rect) -> bool {
+fn snap_distance(a: Point, b: Point, pointer: Pos2, camera: &Camera, rect: Rect) -> Option<f32> {
     let [a, b] = [a, b].map(|end| camera.screen(end, rect));
     let along = if a == b { 0. } else { ((pointer - a).dot(b - a) / (b - a).length_sq()).clamp(0., 1.) };
-    pointer.distance(a + (b - a) * along) <= SNAP_PX * 1.5
+    let distance = pointer.distance(a + (b - a) * along);
+    (distance <= SNAP_PX * 1.5).then_some(distance)
 }
 
 impl OpenGroup {
@@ -373,7 +376,7 @@ impl OpenGroup {
         let asked = |gap_nm: i64| Meeting { gap_nm, ends, room_nm: if ends { uneven } else { 0 } };
         let want_nm = old_nm - widen_nm;
         if (want_nm - gap_nm).abs() as f64 <= STRAIGHT_NM && off(old_nm).0 <= 2. {
-            return Some(match (want_nm >= clearance_nm, widths_nm.len()) {
+            return Some(match (want_nm > 0 && want_nm >= clearance_nm, widths_nm.len()) {
                 (true, _) => Ok(asked(want_nm)),
                 (false, 2) => Ok(asked(gap_nm)),
                 (false, _) => Err(format!(
@@ -393,7 +396,7 @@ impl OpenGroup {
 
     /// Whether the pointer is on one of the ends or between them.
     pub(super) fn under(&self, pointer: Pos2, camera: &Camera, rect: Rect) -> bool {
-        outermost(&self.ends, self.onward).is_some_and(|(a, b)| between(a, b, pointer, camera, rect))
+        outermost(&self.ends, self.onward).is_some_and(|(a, b)| snap_distance(a, b, pointer, camera, rect).is_some())
     }
 
     /// The fixed centerline vertices and steps extended to the ends; see [`course_into`].
@@ -427,10 +430,10 @@ impl OpenGroup {
 }
 
 impl OpenPair {
-    /// A straight finish needs no lead segment if it continues the via arrival direction.
+    /// A straight finish needs no lead segment if it continues or reverses the via arrival direction.
     pub(super) fn straight_from(&self, from: Point, heading: (f64, f64)) -> bool {
         let (ahead, beside) = along_and_beside(from, self.middle(), self.onward);
-        ahead > 0 && beside == 0 && octilinear(heading, 0.) == Some(self.onward)
+        ahead > 0 && beside == 0 && octilinear(heading, 0.).is_some_and(|(x, y)| (x, y) == self.onward || (-x, -y) == self.onward)
     }
 
     /// The positive member must remain on the same side of the run at both ends.
@@ -456,8 +459,8 @@ impl OpenPair {
     }
 
     /// Whether the pointer is on the two ends or between them.
-    pub(super) fn under(&self, pointer: Pos2, camera: &Camera, rect: Rect) -> bool {
-        between(self.ends[0], self.ends[1], pointer, camera, rect)
+    pub(super) fn distance(&self, pointer: Pos2, camera: &Camera, rect: Rect) -> Option<f32> {
+        snap_distance(self.ends[0], self.ends[1], pointer, camera, rect)
     }
 
     /// The fixed centerline vertices and steps extended to the ends; see [`course_into`].
@@ -617,6 +620,14 @@ mod tests {
     }
 
     /// Whatever the posture, the route arrives from above and bends only as often as it must.
+    #[test]
+    fn via_return_and_tiny_gap() {
+        let row = down();
+        assert!(row.straight_from(p(10_000_000, 4_000_000), (0., -1.)));
+        assert!(!row.straight_from(p(10_000_000, 4_000_000), (1., 0.)));
+        let group = OpenGroup { ends: vec![p(0, 0), p(200_006, 0)], joints: None, onward: (0, 1), width_nm: 200_000 };
+        assert!(group.meet(&[200_000; 2], (100, 6, 0)).unwrap().unwrap().gap_nm > 0);
+    }
     #[test]
     fn a_route_arrives_in_line_with_the_open_tracks() {
         let end = p(10_000_000, 5_000_000);

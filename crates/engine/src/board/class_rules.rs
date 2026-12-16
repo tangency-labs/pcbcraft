@@ -262,7 +262,8 @@ impl BoardView<'_> {
     }
 
     /// Resolve a group of contacts in input order using one geometry snapshot and rule resolver.
-    /// An invalid contact or unresolved rule rejects the batch before the caller updates its draft.
+    /// Invalid points and query errors reject the batch. A successful batch can include
+    /// unresolved preferences in an Applied result. Check each requested dimension separately.
     pub fn route_rules_for_points(self, points: &[crate::schematic::Point], layer: Option<Uuid>) -> Result<Vec<Option<Applied>>, CommandError> {
         if points.iter().any(|at| !crate::wire::valid_point(at)) {
             return Err(CommandError::InvalidParams("Route contact is out of range.".into()));
