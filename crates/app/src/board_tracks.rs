@@ -2032,11 +2032,7 @@ pub(super) fn interact(
         );
         let released = release.is_some();
         let lost_pointer = segment.held && !released && !ui.input(|input| input.pointer.primary_down());
-        let release_over_canvas = release.is_some_and(|(position, _)| {
-            let ctx = &response.ctx;
-            let global = ctx.layer_transform_to_global(response.layer_id).map_or(position, |transform| transform * position);
-            response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
-        });
+        let release_over_canvas = release.is_some_and(|(position, _)| pointer_over_canvas(response, position));
         if lost_pointer || released && !release_over_canvas {
             state.segment = None;
             state.preparation.cancel();
@@ -2718,6 +2714,13 @@ pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Cam
             );
         }
     }
+}
+
+/// A release can be inside the canvas rectangle but over a floating card.
+fn pointer_over_canvas(response: &Response, position: Pos2) -> bool {
+    let ctx = &response.ctx;
+    let global = ctx.layer_transform_to_global(response.layer_id).map_or(position, |transform| transform * position);
+    response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
 }
 
 /// Request the preview of the armed tool, the pair tool's own when that is armed.
