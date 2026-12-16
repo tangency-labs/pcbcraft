@@ -209,10 +209,9 @@ fn a_move_onto_an_arc_of_another_net_is_refused() {
 fn commands_without_arc_support_keep_their_refusal() {
     let mut refusing: Vec<_> = crate::catalog().iter().map(|command| command.id).filter(|id| lacks_support(id)).collect();
     refusing.sort_unstable();
-    assert_eq!(refusing, ["pcb.edit_teardrops", "pcb.merge_tracks", "pcb.route_pair", "pcb.unroute_connection", "pcb.voltage_drop_context"]);
+    assert_eq!(refusing, ["pcb.edit_teardrops", "pcb.merge_tracks", "pcb.unroute_connection", "pcb.voltage_drop_context"]);
 
     let (mut s, arc) = fixture();
-    let front = arc.layer;
     s.apply(SET_ARCS, &params(&s, &[arc])).unwrap();
     let board = view(&s).target.board;
     let [left, middle, _] = parts(&s);
@@ -221,11 +220,6 @@ fn commands_without_arc_support_keep_their_refusal() {
     for (command, request) in [
         (crate::MERGE_TRACKS, json!({"board":board,"tracks":[one,two]})),
         (crate::UNROUTE_CONNECTION, json!({"board":board,"from":end(&left, "2"),"to":end(&middle, "2")})),
-        (
-            crate::ROUTE_PAIR,
-            json!({"board":board,"pair":one,"layer":front,"centerline":[at(0, 10_000), at(5_000, 10_000)],"width_nm":200_000,"gap_nm":200_000,
-                "start_positive":end(&left, "1"),"start_negative":end(&left, "2")}),
-        ),
         (VOLTAGE_DROP_CONTEXT, json!({"board":board,"track":one})),
         (EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[],"remove":[one]}})),
     ] {
