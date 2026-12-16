@@ -664,3 +664,17 @@ fn side_records_follow_manual_toggles_withdrawn_offers_and_forked_views() {
     assert!(visible_back.iter().all(|id| !fork.board.hidden_layers.contains(id)));
     assert!(visible_back.iter().all(|id| h.state().views.active.board.hidden_layers.contains(id)), "the source view keeps its own choice");
 }
+
+/// A narrow pane stacks the actions and checkboxes instead of clipping their second column.
+#[test]
+fn narrow_layers_stack_controls() {
+    let mut h = board();
+    h.state_mut().browser.open = false;
+    h.set_size(egui::vec2(540., 900.));
+    h.run();
+    for (first, second) in [("Board setup…", "View presets"), ("Show all", "Isolate active"), ("Net names", "Net colors")] {
+        let a = h.get_by_label(first).rect();
+        let b = h.get_by_label(second).rect();
+        assert!(b.top() >= a.bottom(), "{second} should appear below {first}: {b:?}, {a:?}");
+    }
+}

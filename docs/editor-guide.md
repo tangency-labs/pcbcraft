@@ -1104,6 +1104,10 @@ board placements. **Layout → Modify menu → Delete** provides the same action
 package assignments are retained for re-placement, and undo restores the original
 placements. Active drawing tools and movement previews keep keyboard ownership.
 
+The **Layers** panel groups board setup and layer actions above the visibility
+checkboxes. In narrow panes the controls stack in one column. If the panel is
+short, scroll up in the layer list to reach the checkboxes.
+
 **Layers → Net names** shows readable pad, via and track names when they fit the
 copper. Each view keeps its own overlay choice; document history is unchanged.
 Accepted PCB names wait for reviewed Update PCB when the schematic has changed.
