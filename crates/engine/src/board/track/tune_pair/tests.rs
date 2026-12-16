@@ -255,7 +255,7 @@ fn a_pair_member_reaches_its_group_target() {
 
     let revision = f.s.revision();
     let error = tune(&mut f.s, tuning(f.pair, tracks, json!({"group":group,"member":net_member}))).unwrap_err();
-    assert!(error.to_string().contains("is not the pair being tuned"), "{error}");
+    assert!(error.to_string().contains("must be a pair member"), "{error}");
     assert_eq!(f.s.revision(), revision);
 
     let reply = tune(&mut f.s, tuning(f.pair, tracks, json!({"group":group,"member":pair_member}))).unwrap();
