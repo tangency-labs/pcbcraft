@@ -2300,7 +2300,8 @@ impl Command {
         if self.id == ADD_TRACKS {
             schema["if"] = json!({"required":["segment_widths_nm"]});
             schema["then"] = board::track::segment_width_arity_schema();
-            schema["not"] = json!({"required":["corner_radius_nm","remove_loops"],"properties":{"remove_loops":{"const":true}}});
+            // Preparation enforces the documented loop-removal exclusion. Adding a top-level
+            // negation here would break the published contract and leak into circular prefixes.
         }
         if self.id == ROUTE_PAIR {
             // End pads fan out both tracks or neither.
