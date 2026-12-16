@@ -401,9 +401,10 @@ pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView
     for footprint in view.footprints() {
         let id = footprint.id.clone();
         for pad in footprint.pads {
-            let Some(land) = pad.copper_land_on(layer) else { continue };
-            let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
-            let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
+            let over = pad.copper_land_on(layer).is_some_and(|land| {
+                let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
+                egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free)
+            });
             let Some(center) = pad.contact_on(layer) else { continue };
             let distance = camera.screen(center, rect).distance(pointer);
             let rank = if over { 0. } else { distance };
