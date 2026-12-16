@@ -71,26 +71,6 @@ impl Field {
             }
         }
     }
-
-    /// Capture the other coordinate from the same revision. Preview and commit share an anchor.
-    fn edit(self, drawing: &Drawing, value: i64) -> (DimensionEdit, Value) {
-        let anchor = Anchor::Start;
-        match self {
-            Self::Length | Self::Radius | Self::Diameter => unreachable!("single shapes use the sketch solver"),
-            Self::Width => (DimensionEdit::Width { size_nm: value, anchor }, json!({"value_nm":value})),
-            Self::Height => (DimensionEdit::Height { size_nm: value, anchor }, json!({"value_nm":value})),
-            Self::Edge(edge) => (DimensionEdit::EdgeLength { edge, length_nm: value, anchor }, json!({"edge":edge,"value_nm":value})),
-            Self::Coordinate(vertex, y) => {
-                let mut at = drawing.points[vertex];
-                if y {
-                    at.y_nm = value;
-                } else {
-                    at.x_nm = value;
-                }
-                (DimensionEdit::Corner { vertex, at }, json!({"vertex":vertex,"x_nm":at.x_nm,"y_nm":at.y_nm}))
-            }
-        }
-    }
 }
 
 impl Editor {
@@ -270,18 +250,24 @@ impl Draft {
     /// Run the same validation as the command once per changed string, never on idle redraws.
     fn validate(&self, view: BoardView<'_>, drawing: &Drawing) -> Result<Preview, String> {
         let value = units::parse_length(&self.text, self.unit).map_err(|e| e.to_string())?;
-        if matches!(self.field, Field::Radius | Field::Length) {
-            return super::solver::resize(drawing, 0, value).map(Preview::Shape);
-        }
-        if !drawing.closed
-            && let Field::Edge(i) = self.field
-        {
-            return super::solver::resize(drawing, i, value).map(Preview::Shape);
-        }
-        if self.field == Field::Diameter {
-            return super::solver::circle(view, drawing, value).map(Preview::Shape);
-        }
-        let (edit, mut params) = self.field.edit(drawing, value);
+        let anchor = Anchor::Start;
+        let (edit, mut params) = match self.field {
+            Field::Length | Field::Radius => return super::solver::resize(drawing, 0, value).map(Preview::Shape),
+            Field::Edge(i) if !drawing.closed => return super::solver::resize(drawing, i, value).map(Preview::Shape),
+            Field::Diameter => return super::solver::circle(view, drawing, value).map(Preview::Shape),
+            Field::Width => (DimensionEdit::Width { size_nm: value, anchor }, json!({"value_nm":value})),
+            Field::Height => (DimensionEdit::Height { size_nm: value, anchor }, json!({"value_nm":value})),
+            Field::Edge(edge) => (DimensionEdit::EdgeLength { edge, length_nm: value, anchor }, json!({"edge":edge,"value_nm":value})),
+            Field::Coordinate(vertex, y) => {
+                let mut at = *drawing.points.get(vertex).ok_or("The selected corner is no longer available.")?;
+                if y {
+                    at.y_nm = value;
+                } else {
+                    at.x_nm = value;
+                }
+                (DimensionEdit::Corner { vertex, at }, json!({"vertex":vertex,"x_nm":at.x_nm,"y_nm":at.y_nm}))
+            }
+        };
         let plan = view.preview_outline_dimension(drawing.id, edit).map_err(|e| e.to_string())?;
         params["dimension"] = json!(edit.kind().as_str());
         params["drawing"] = json!(drawing.id);
