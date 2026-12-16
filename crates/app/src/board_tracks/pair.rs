@@ -1342,7 +1342,7 @@ mod tests {
         let p = |x_nm, y_nm| Point { x_nm, y_nm };
         let fixed = [p(0, 0), p(4_000_000, 0)];
         for radius in [0, 500_000] {
-            let sizes = (200_000, 200_000, radius);
+            let sizes = Sizes { pitch_nm: 400_000, span_nm: 400_000, radius_nm: radius };
             let via = |to, flipped, free| {
                 course_from_via(&fixed, &[], to, Style { bend: Bend { flipped, ..Bend::default() }, offset: false, sizes }, free).0
             };
