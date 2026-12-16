@@ -45,7 +45,7 @@ pub(in crate::board) struct RouteCorners {
 
 /// The board around the route, for judging one corner's arc.
 struct Surroundings<'a> {
-    query: ClearanceQuery,
+    query: Arc<ClearanceQuery>,
     keepouts: CopperKeepouts,
     outline: Outline,
     rules: Values,
@@ -75,6 +75,7 @@ pub(in crate::board) fn round_route(
     candidate: &Project,
     route: &[Uuid],
     radius_nm: i64,
+    query: Arc<ClearanceQuery>,
 ) -> Result<(Option<Project>, RouteCorners), CommandError> {
     let mut result = RouteCorners::default();
     let segments = route_segments(candidate, route);
@@ -84,7 +85,7 @@ pub(in crate::board) fn round_route(
         return Ok((None, result));
     }
     let own: BTreeSet<String> = route.iter().map(Uuid::to_string).collect();
-    let surroundings = Surroundings::new(source, candidate, &own)?;
+    let surroundings = Surroundings::new(source, candidate, &own, query)?;
     // Held corners consume no tangent length. Release their share before fitting neighbors.
     corners.retain(|corner| {
         if surroundings.held(corner) {
@@ -213,10 +214,7 @@ fn fitting_radii(segments: &[Track], corners: &[Corner], radius_nm: i64) -> Vec<
 
 impl<'a> Surroundings<'a> {
     /// Capture what the arcs of the route `own` have to respect on `candidate`.
-    fn new(source: &Source, candidate: &Project, own: &'a BTreeSet<String>) -> Result<Self, CommandError> {
-        let mut working = source.clone();
-        working.snapshot = Arc::new(candidate.clone());
-        let query = ClearanceQuery::for_source(&working)?;
+    fn new(source: &Source, candidate: &Project, own: &'a BTreeSet<String>, query: Arc<ClearanceQuery>) -> Result<Self, CommandError> {
         let view = candidate.board_view(source.target()).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let keepouts = CopperKeepouts::forbidding(view, &[Restriction::Tracks]).map_err(CommandError::Unavailable)?;
         let joined = query

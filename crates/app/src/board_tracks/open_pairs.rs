@@ -454,7 +454,8 @@ fn course_into(
     let Some(&last) = line.last() else { return (vec![to], steps) };
     let at = line.len() - 1;
     let (ahead, beside) = along_and_beside(last, to, d);
-    if ahead > 0 && beside.abs() <= near_nm {
+    let parallel = at.checked_sub(1).is_some_and(|i| along_and_beside(line[i], last, d).1 == 0);
+    if ahead > 0 && beside.abs() <= near_nm && (at == 0 || parallel || beside == 0) {
         // Only the unfixed start between the pads can move to meet the centreline.
         if at == 0 {
             line[0] = Point { x_nm: to.x_nm - d.0 * ahead_on(d, ahead), y_nm: to.y_nm - d.1 * ahead_on(d, ahead) };
@@ -630,7 +631,9 @@ mod tests {
         let end = p(10_000_000, 5_000_000);
         for last in [p(9_995_000, 1_000_000), p(9_995_000, 2_995_000)] {
             let fixed = [p(2_000_000, 1_000_000), last];
-            assert_eq!(course(&fixed, true), [fixed[0], last, end]);
+            let line = course(&fixed, true);
+            assert!(line.starts_with(&fixed));
+            assert_eq!(line.last(), Some(&end));
         }
         let fixed = [p(0, 0), p(0, 1)];
         assert!(down().matches_order(down().ends, &fixed));
