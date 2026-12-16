@@ -2088,7 +2088,7 @@ fn refuse_loop_flags_with_displacements(command: &'static str, params: &Value) -
     }
     if remove_loops && params.get("corner_radius_nm").is_some() {
         return Err(CommandError::InvalidParams(
-            "remove_loops cannot be combined with corner_radius_nm, because loop removal does not follow arcs. Add the route without a radius, then round its corners with pcb.round_track_corners.".into(),
+            "remove_loops cannot be combined with corner_radius_nm, because loop removal does not follow arcs. Omit remove_loops to add the rounded route.".into(),
         ));
     }
     Ok(())

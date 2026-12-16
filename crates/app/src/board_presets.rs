@@ -269,6 +269,7 @@ impl PcbApp {
         let unit = self.preferences.units;
         let view = self.views.active.id();
         let tracks = &mut self.views.active.board.tracks;
+        let enabled = enabled && !tracks.committing();
         let shown = units::edit_label(tracks.corner_radius.requested().unwrap_or(0), unit);
         if !tracks.corner_radius_editing {
             tracks.corner_radius_text.clone_from(&shown);
@@ -282,12 +283,15 @@ impl PcbApp {
         }
         if response.lost_focus() {
             tracks.corner_radius_editing = false;
-            if tracks.corner_radius_text != shown
+            if enabled
+                && tracks.corner_radius_text != shown
                 && let Err(error) = units::parse_length(&tracks.corner_radius_text, unit)
                     .map_err(|error| error.to_string())
                     .and_then(|value| tracks.corner_radius.select(value))
             {
                 self.message = Some(format!("{TITLE}: {error}"));
+            } else if enabled && self.message.as_deref().is_some_and(|text| text.starts_with("Corner radius: ")) {
+                self.message = None;
             }
         }
     }

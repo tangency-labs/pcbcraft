@@ -302,11 +302,15 @@ impl PadView {
     }
 
     /// Where a track on `layer` meets this pad: the hole of a through-hole pad, otherwise a point
-    /// on the pad's copper there, its centre where that is covered. An override can place the
-    /// copper away from [`Self::center`]. `None` when the pad has no copper on the layer.
+    /// on the pad's copper there, its centre where that is covered. A plated barrel remains a contact even when the land is omitted.
+    /// Returns `None` if the layer has no copper or no usable contact point.
     pub fn contact_on(&self, layer: Uuid) -> Option<Point> {
-        let land = self.copper_land_on(layer)?;
-        if self.through_hole { Some(self.center) } else { land.contact_point() }
+        if self.through_hole {
+            let CopperLayers::Resolved { layers, .. } = self.copper_layers.as_ref()?;
+            layers.contains(&layer).then_some(self.center)
+        } else {
+            self.copper_land_on(layer)?.contact_point()
+        }
     }
 
     /// Resolve inherited mask or paste from the pad land before separate copper artwork.

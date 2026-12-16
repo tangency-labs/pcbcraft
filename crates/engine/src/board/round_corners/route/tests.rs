@@ -86,7 +86,10 @@ fn corners_share_a_short_segment() {
     let reply = rounded(&mut s, &[p(-60., -30.), p(-50., -30.), p(-50., -28.), p(-40., -28.)], 5 * MM);
     let made = arcs(&s, &reply);
     assert_eq!(made.iter().map(radius).collect::<Vec<_>>(), [MM, MM]);
-    assert_eq!(reply["reduced_corners"], json!([{"at": p(-50., -30.), "radius_nm": MM}, {"at": p(-50., -28.), "radius_nm": MM}]));
+    assert_eq!(
+        reply["reduced_corners"],
+        json!([{"vertex":1,"at": p(-50., -30.), "radius_nm": MM}, {"vertex":2,"at": p(-50., -28.), "radius_nm": MM}])
+    );
     let tracks: Vec<Uuid> = serde_json::from_value(reply["track_ids"].clone()).unwrap();
     assert_eq!(tracks.len(), 2, "the arcs use up the segment between them");
     let copper = view(&s).copper().unwrap();
@@ -110,7 +113,7 @@ fn an_obstacle_inside_the_bend_takes_a_smaller_radius() {
     let gap = Contour::circular(&made[0]).unwrap().gap(&via);
     assert!(gap >= clearance as f64, "{gap} nm");
     assert!(gap < clearance as f64 + 5_000., "the largest radius that fits: {gap} nm");
-    assert_eq!(reply["reduced_corners"], json!([{"at": p(-50., -30.), "radius_nm": radius(&made[0])}]));
+    assert_eq!(reply["reduced_corners"], json!([{"vertex":1,"at": p(-50., -30.), "radius_nm": radius(&made[0])}]));
 }
 
 /// A corner stays sharp where other copper ends on it, where the width changes and where there is
@@ -124,14 +127,14 @@ fn a_corner_that_cannot_round_stays_sharp() {
     let path = [p(-60., -30.), corner, p(-50., -20.)];
     let reply = rounded(&mut s, &path, MM);
     assert_eq!(reply["arc_ids"], json!([]));
-    assert_eq!(reply["reduced_corners"], json!([{"at": corner, "radius_nm": 0}]));
+    assert_eq!(reply["reduced_corners"], json!([{"vertex":1,"at": corner, "radius_nm": 0}]));
     assert_eq!(reply["track_ids"].as_array().unwrap().len(), 2);
 
     let mut s = routed_fixture();
     let layer = copper_layers(&s)[0];
     let widths = json!({"layer": layer, "points": path, "segment_widths_nm": [250_000, 400_000], "corner_radius_nm": MM});
     let reply = run(&mut s, ADD_TRACKS, widths).unwrap();
-    assert_eq!(reply["reduced_corners"], json!([{"at": corner, "radius_nm": 0}]));
+    assert_eq!(reply["reduced_corners"], json!([{"vertex":1,"at": corner, "radius_nm": 0}]));
 
     let mut s = routed_fixture();
     let reply = rounded(&mut s, &[p(-60., -30.), corner, p(-50., -29.8)], MM);
@@ -199,7 +202,7 @@ fn the_preview_draws_the_route_the_command_adds() {
     assert_eq!(drawn.arcs.iter().map(|(vertex, _)| *vertex).collect::<Vec<_>>(), [1, 2, 3]);
     assert_eq!(drawn.segments.iter().flatten().count(), reply["track_ids"].as_array().unwrap().len());
 
-    let known = preview(&segments, 3 * MM, &[(path[1], 0), (path[3], MM)]);
+    let known = preview(&segments, 3 * MM, &[(1, 0), (3, MM)]);
     assert_eq!(known.arcs.iter().map(|(vertex, arc)| (*vertex, radius(arc))).skip(1).collect::<Vec<_>>(), [(3, MM)]);
     assert_eq!(known.arcs[0].0, 2, "a corner known to stay sharp has no arc");
 }
@@ -218,9 +221,44 @@ fn a_dry_run_lists_reduced_corners_and_loop_removal_is_refused() {
         params
     };
     let reply = run(&mut s, ADD_TRACKS, route(json!({"dry_run": true}))).unwrap();
-    assert_eq!(reply["reduced_corners"], json!([{"at": p(-50., -30.), "radius_nm": MM}, {"at": p(-50., -28.), "radius_nm": MM}]));
+    assert_eq!(
+        reply["reduced_corners"],
+        json!([{"vertex":1,"at": p(-50., -30.), "radius_nm": MM}, {"vertex":2,"at": p(-50., -28.), "radius_nm": MM}])
+    );
     assert!(reply.get("arc_ids").is_none() && reply.get("track_ids").is_none(), "nothing was created: {reply}");
     let refused = run(&mut s, ADD_TRACKS, route(json!({"remove_loops": true}))).unwrap_err().to_string();
     assert!(refused.contains("pcb.round_track_corners"), "{refused}");
     assert_eq!(s.revision(), revision);
+}
+
+#[test]
+fn a_held_corner_releases_its_share_to_the_next_bend() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let corner = p(-50., -30.);
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"points":[p(-45.,-35.),corner]})).unwrap();
+    let reply = rounded(&mut s, &[p(-60., -30.), corner, p(-50., -28.), p(-40., -28.)], 1_500_000);
+    assert_eq!(arcs(&s, &reply).iter().map(radius).collect::<Vec<_>>(), [1_500_000]);
+}
+
+#[test]
+fn checked_radii_distinguish_repeated_positions_on_different_layers() {
+    let s = routed_fixture();
+    let layers = copper_layers(&s);
+    let path = [p(-60., -30.), p(-50., -30.), p(-50., -20.), p(-40., -20.), p(-40., -30.), p(-50., -30.), p(-50., -40.)];
+    let segments: Vec<_> = path
+        .windows(2)
+        .enumerate()
+        .map(|(i, ends)| Track {
+            id: Uuid::nil(),
+            locked: false,
+            layer: layers[usize::from(i >= 3)],
+            width_nm: 250_000,
+            start: ends[0],
+            end: ends[1],
+        })
+        .collect();
+    let drawn = preview(&segments, MM, &[(1, 0)]);
+    assert!(!drawn.arcs.iter().any(|(i, _)| *i == 1));
+    assert!(drawn.arcs.iter().any(|(i, _)| *i == 5));
 }

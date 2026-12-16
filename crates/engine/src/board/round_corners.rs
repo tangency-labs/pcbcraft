@@ -39,11 +39,9 @@ const ENDS_ROUNDING_NM: f64 = 2.0;
 /// A new arc may come this much closer than the replaced corner did: integer centres and
 /// tangent points each round by up to about a nanometre.
 const CLEARANCE_SLACK_NM: f64 = 2.0;
-/// A segment with an arc at one end that is left this short or shorter is removed. A longer rest stays, as
-/// it can join other copper at its untouched end.
+/// Endpoint overlap tolerance after rounding a single tangent point to whole nanometres.
 const MIN_REMAINING_NM: f64 = 2.0;
-/// The same for a segment between two arcs, which then meet. They may also overlap by this much: both
-/// ends of each arc round to whole nanometres.
+/// Base overlap tolerance when both ends of the segment were rounded.
 const MIN_BETWEEN_ARCS_NM: f64 = 4.0;
 
 /// How far from each other the tangent points of two arcs of `radii_nm` together, at the ends of one
@@ -761,7 +759,7 @@ pub(super) fn round_pair(
         planned[bend.member].push(plan);
     }
     for (member, plans) in planned.iter().enumerate() {
-        let (left, mut dropped) = shorten(&tracks[member], plans, radius, |track| name(member, track))?;
+        let (left, mut dropped) = shorten(&tracks[member], plans, radius, Remainders::JoinLaneArcs, |track| name(member, track))?;
         result.tracks[member] = left;
         result.corners[member] = plans.iter().map(|plan| plan.corner.at).collect();
         result.arcs[member] = plans.iter().map(|plan| plan.arc.clone()).collect();
@@ -847,6 +845,14 @@ fn check_room(tracks: &[Vec<Track>; 2], bends: &[[Corner; 2]], radius_nm: i64, n
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Remainders {
+    /// An existing or independently drawn path can meet an outside contact anywhere.
+    Preserve,
+    /// A generated lane may collapse short joins between its neighbouring arcs.
+    JoinLaneArcs,
+}
+
 /// Shorten every segment that ends at a planned corner to the arc's tangent point, and drop a
 /// segment the arcs consume entirely, see [`meeting_tolerance`]; a piece longer than a quarter of the
 /// track's width always stays. Refuses the edit at the first segment whose corners need
@@ -858,6 +864,7 @@ fn shorten(
     tracks: &[Track],
     planned: &[Planned],
     requested: Radius,
+    remainders: Remainders,
     name: impl Fn(&Track) -> String,
 ) -> Result<(Vec<Track>, BTreeMap<usize, f64>), CommandError> {
     let mut ends: BTreeMap<usize, Vec<(Point, Point, f64, &Planned)>> = BTreeMap::new();
@@ -883,6 +890,7 @@ fn shorten(
             [(.., first), (.., second)] => meeting_tolerance(norm(vector(original.start, original.end)), first.radius_nm + second.radius_nm),
             _ => MIN_REMAINING_NM,
         };
+        let meeting = meeting.min((original.width_nm as f64 / 4.).max(MIN_REMAINING_NM));
         if along < 0. && rest > meeting {
             let cuts: Vec<Cut> = cuts
                 .iter()
@@ -890,9 +898,9 @@ fn shorten(
                 .collect();
             return Err(does_not_fit(norm(vector(original.start, original.end)), &cuts, requested, &name(original)));
         }
-        // What is left between two arcs only goes while their round ends overlap well without it.
-        let short = if along < 0. { meeting } else { meeting.min((original.width_nm as f64 / 4.).max(MIN_REMAINING_NM)) };
-        if rest <= short {
+        // Even a short positive remainder can carry a tangent contact that misses both arcs.
+        let may_drop = along <= 0. || matches!(remainders, Remainders::JoinLaneArcs) && rest <= (original.width_nm as f64 / 4.).max(MIN_REMAINING_NM);
+        if may_drop && rest <= meeting {
             dropped.insert(index, if along < 0. { -rest } else { rest });
         }
     }
@@ -968,7 +976,7 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
         }
     }
     let mut planned: Vec<Planned> = planned.into_iter().flatten().collect();
-    let (shortened, mut dropped) = shorten(tracks, &planned, radius, |track| format!("track {}", track.id))?;
+    let (shortened, mut dropped) = shorten(tracks, &planned, radius, Remainders::Preserve, |track| format!("track {}", track.id))?;
     let removed: BTreeSet<Uuid> = dropped.keys().map(|&index| tracks[index].id).collect();
     // Count what was left of a dropped segment once, at the first corner on it.
     for plan in &mut planned {

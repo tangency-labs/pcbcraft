@@ -2123,7 +2123,7 @@ impl CreatedCopper {
     /// The `reduced_corners` of the reply, or `None` for a route without a corner radius.
     fn reduced_corners(&self) -> Option<Value> {
         let corners = self.corners.as_ref()?;
-        Some(corners.reduced.iter().map(|(at, radius_nm)| json!({"at": at, "radius_nm": radius_nm})).collect())
+        Some(corners.reduced.iter().map(|(vertex, at, radius_nm)| json!({"vertex":vertex,"at": at, "radius_nm": radius_nm})).collect())
     }
 }
 

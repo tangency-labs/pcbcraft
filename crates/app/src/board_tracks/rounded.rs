@@ -36,7 +36,7 @@ pub(super) struct RoundedPath {
 impl RoundedPath {
     /// Round `points` with `radius_nm`. `layers` and `widths` give each segment's layer and
     /// width; `known` are the corners that the latest answer gave a smaller radius.
-    pub(super) fn new(points: &[Point], layers: &[&str], widths: impl Fn(usize) -> i64, radius_nm: i64, known: &[(Point, i64)]) -> Self {
+    pub(super) fn new(points: &[Point], layers: &[&str], widths: impl Fn(usize) -> i64, radius_nm: i64, known: &[(usize, i64)]) -> Self {
         // Only whether two segments share a layer matters here.
         let layer = |index: usize| layers.iter().position(|name| *name == layers[index]).unwrap_or(index);
         let segments: Vec<_> = (0..points.len().saturating_sub(1)).map(|index| (widths(index), layer(index))).collect();

@@ -37,7 +37,7 @@ pub(in crate::board) struct RouteCorners {
     pub(in crate::board) removed: BTreeSet<Uuid>,
     /// Corners that did not get the requested radius, in path order: where, and the radius they
     /// got, 0 for a corner that stays sharp.
-    pub(in crate::board) reduced: Vec<(Point, i64)>,
+    pub(in crate::board) reduced: Vec<(usize, Point, i64)>,
 }
 
 /// The board around the route, for judging one corner's arc.
@@ -76,28 +76,37 @@ pub(in crate::board) fn round_route(
     let all = &candidate.board.tracks;
     let segments: Vec<Track> =
         route.iter().filter_map(|id| all.binary_search_by_key(id, |track| track.id).ok().map(|index| all[index].clone())).collect();
-    let corners = corners(&segments, &mut result.reduced);
-    let largest = fitting_radii(&segments, &corners, radius_nm);
+    let mut corners = corners(&segments, &mut result.reduced);
     if corners.is_empty() {
         return Ok((None, result));
     }
     let own: BTreeSet<String> = route.iter().map(Uuid::to_string).collect();
     let surroundings = Surroundings::new(source, candidate, &own)?;
+    // Held corners consume no tangent length. Release their share before fitting neighbors.
+    corners.retain(|corner| {
+        if surroundings.held(corner) {
+            result.reduced.push((corner.outgoing.0, corner.at, 0));
+            false
+        } else {
+            true
+        }
+    });
+    let largest = fitting_radii(&segments, &corners, radius_nm);
+    let capacity = crate::board::arc::MAX_ARCS.saturating_sub(candidate.board.arcs.len());
     let mut planned: Vec<Planned> = Vec::new();
     for (corner, largest) in corners.iter().zip(largest) {
-        let plan = surroundings.largest_arc(corner, &segments, largest)?;
+        let plan = if planned.len() < capacity { surroundings.largest_arc(corner, &segments, largest)? } else { None };
         let radius = plan.as_ref().map_or(0, |plan| plan.radius_nm as i64);
         if radius < radius_nm {
-            result.reduced.push((corner.at, radius));
+            result.reduced.push((corner.outgoing.0, corner.at, radius));
         }
         planned.extend(plan);
     }
-    let along = |at: Point| segments.iter().position(|track| track.end == at);
-    result.reduced.sort_by_key(|(at, _)| along(*at));
+    result.reduced.sort_by_key(|(vertex, _, _)| *vertex);
     if planned.is_empty() {
         return Ok((None, result));
     }
-    let (left, dropped) = shorten(&segments, &planned, Radius::Nm(radius_nm), |track| format!("track {}", track.id))?;
+    let (left, dropped) = shorten(&segments, &planned, Radius::Nm(radius_nm), super::Remainders::Preserve, |track| format!("track {}", track.id))?;
     result.removed = dropped.keys().map(|&index| segments[index].id).collect();
     result.arcs = planned.iter().map(|plan| (plan.arc.id, segments[plan.corner.incoming.0].id)).collect();
     let mut next = candidate.clone();
@@ -124,21 +133,23 @@ pub struct RoutePreview {
 
 /// Draw the corners of a path with `radius_nm`, or with the largest radius that its own segments
 /// have room for. Other copper is not looked at: `known` gives the corners that an answer of
-/// `pcb.add_tracks` for the same radius listed in `reduced_corners`, with the radius each got.
-pub fn preview(segments: &[Track], radius_nm: i64, known: &[(Point, i64)]) -> RoutePreview {
-    let corners = corners(segments, &mut Vec::new());
+/// `pcb.add_tracks` for the same radius listed in `reduced_corners`, as zero-based vertex indices with the radius each got, in any order.
+pub fn preview(segments: &[Track], radius_nm: i64, known: &[(usize, i64)]) -> RoutePreview {
+    let known_radius = |corner: &Corner| known.iter().find(|(vertex, _)| *vertex == corner.outgoing.0).map(|(_, r)| *r);
+    let mut corners = corners(segments, &mut Vec::new());
+    corners.retain(|corner| known_radius(corner) != Some(0));
     let largest = fitting_radii(segments, &corners, radius_nm);
     let planned: Vec<Planned> = corners
         .iter()
         .zip(largest)
         .filter_map(|(corner, largest)| {
-            let radius = known.iter().find(|(at, _)| *at == corner.at).map_or(largest, |(_, known)| largest.min(*known)) as f64;
+            let radius = known_radius(corner).map_or(largest, |known| largest.min(known)) as f64;
             check_radius(corner.width_nm, radius, Some(corner.at)).ok()?;
             let centre = corner.centre(radius);
             plan_arc(corner, centre, rounded(centre), (radius, 0.), crate::fresh_id().ok()?).ok()
         })
         .collect();
-    let Ok((left, dropped)) = shorten(segments, &planned, Radius::Nm(radius_nm), |_| String::new()) else {
+    let Ok((left, dropped)) = shorten(segments, &planned, Radius::Nm(radius_nm), super::Remainders::Preserve, |_| String::new()) else {
         return RoutePreview { segments: segments.iter().cloned().map(Some).collect(), arcs: Vec::new() };
     };
     let mut left = left.into_iter();
@@ -150,7 +161,7 @@ pub fn preview(segments: &[Track], radius_nm: i64, known: &[(Point, i64)]) -> Ro
 
 /// The corners of a path that can be rounded, with those that cannot added to `sharp`. A straight
 /// joint and a change of layer are not corners.
-fn corners(segments: &[Track], sharp: &mut Vec<(Point, i64)>) -> Vec<Corner> {
+fn corners(segments: &[Track], sharp: &mut Vec<(usize, Point, i64)>) -> Vec<Corner> {
     let mut corners = Vec::new();
     for (index, pair) in segments.windows(2).enumerate() {
         let (incoming, outgoing) = (&pair[0], &pair[1]);
@@ -159,7 +170,7 @@ fn corners(segments: &[Track], sharp: &mut Vec<(Point, i64)>) -> Vec<Corner> {
         }
         match Corner::new(incoming.end, incoming.layer, incoming.width_nm, (index, incoming.start), (index + 1, outgoing.end)) {
             Ok(corner) if incoming.width_nm == outgoing.width_nm => corners.push(corner),
-            Ok(_) | Err(Some(_)) => sharp.push((incoming.end, 0)),
+            Ok(_) | Err(Some(_)) => sharp.push((index + 1, incoming.end, 0)),
             Err(None) => {}
         }
     }
@@ -207,14 +218,15 @@ impl<'a> Surroundings<'a> {
         Ok(Self { outline: view.outline_edges(), rules: source.effective.values, query, keepouts, own, joined, joints })
     }
 
+    fn held(&self, corner: &Corner) -> bool {
+        // The corner's own two segments end here; anything else that does holds the corner.
+        let held = |(at, layer): &&(Point, Option<Uuid>)| *at == corner.at && layer.is_none_or(|layer| layer == corner.layer);
+        self.joints.iter().filter(held).take(3).count() > 2
+    }
+
     /// The arc of the largest radius up to `largest` that `corner` can take, or `None` when it
     /// has to stay sharp.
     fn largest_arc(&self, corner: &Corner, segments: &[Track], largest: i64) -> Result<Option<Planned>, CommandError> {
-        // The corner's own two segments end here; anything else that does holds the corner.
-        let held = |(at, layer): &&(Point, Option<Uuid>)| *at == corner.at && layer.is_none_or(|layer| layer == corner.layer);
-        if self.joints.iter().filter(held).count() > 2 {
-            return Ok(None);
-        }
         let plan = |radius: i64| -> Result<Option<Planned>, CommandError> {
             let r = radius as f64;
             if radius < 1 || check_radius(corner.width_nm, r, Some(corner.at)).is_err() {
