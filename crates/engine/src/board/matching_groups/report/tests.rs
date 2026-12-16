@@ -322,11 +322,11 @@ fn absolute_mismatch_is_proven_without_every_member() {
             (Member::Net { net: nets[2] }, length(None)),
         ])
     };
-    let failed = evaluate(&group, &lengths(1_200));
+    let failed = evaluate(&group, &lengths(1_200), &Default::default());
     assert_eq!(failed["status"], "fail");
     assert_eq!(failed["members"][0]["within_tolerance"], false);
     assert_eq!(failed["members"][0]["deviation_nm"], -200);
-    let open = evaluate(&group, &lengths(1_050));
+    let open = evaluate(&group, &lengths(1_050), &Default::default());
     assert_eq!(open["status"], "incomplete");
     assert_eq!(open["members"][0]["within_tolerance"], Value::Null);
 }
@@ -677,7 +677,12 @@ fn pair_skew_limit_fails_a_skewed_pair() {
             "max_pair_skew_nm":limit})
     };
     let group = session.execute(CREATE, &params(&session, Value::Null)).unwrap()["matching_group"]["id"].clone();
-    let report = |session: &mut Session| session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0].clone();
+    let report = |session: &mut Session| {
+        let result = session.execute(REPORT, &json!({"group":group})).unwrap();
+        assert_eq!(result["matching_group_report"]["version"], 2);
+        result["matching_group_report"]["groups"][0].clone()
+    };
+    assert_eq!(session.execute(REPORT, &json!({})).unwrap()["matching_group_report"]["version"], 2);
     let pair_row = |evaluated: &Value| evaluated["members"].as_array().unwrap().iter().find(|row| row["member"] == pair_member).unwrap().clone();
 
     let unlimited = report(&mut session);
@@ -977,4 +982,42 @@ fn a_path_member_outlives_its_removed_footprint() {
         assert!(!lost["reasons"].as_array().unwrap().is_empty());
         assert_eq!(row(&ends[1])["status"], "measured");
     }
+}
+
+#[test]
+fn reassigned_pair_cannot_pass_by_counting_the_same_net_twice() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let (mut session, nets) = pad_nets(3);
+    for net in &nets {
+        route(&mut session, net, 3_000_000);
+    }
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"USB",
+        "members":[{"kind":"net","net":nets[2].net},{"kind":"pair","pair":pair}],
+        "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let report = |s: &mut Session| s.execute(REPORT, &json!({})).unwrap()["matching_group_report"]["groups"][0].clone();
+    assert_eq!(report(&mut session)["status"], "pass");
+    let update = |s: &mut Session, negative: Uuid| {
+        s.apply(
+            crate::nets::UPDATE_PAIR,
+            &json!({"expected_revision":s.revision(),"name":"USB_D","pair":pair,"positive":nets[0].net,"negative":negative}),
+        )
+        .unwrap()
+    };
+    update(&mut session, nets[2].net);
+    let invalid = report(&mut session);
+    assert_eq!(invalid["membership_error"], "pair_net_in_group");
+    assert_eq!(invalid["status"], "incomplete");
+    assert!(invalid["target"]["length_nm"].is_null());
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(report(&mut reopened), invalid);
+    update(&mut reopened, nets[1].net);
+    assert_eq!(report(&mut reopened)["status"], "pass");
 }

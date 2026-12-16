@@ -5547,6 +5547,11 @@
             "format": "uuid",
             "type": "string"
           },
+          "corner_radius_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "dry_run": {
             "type": "boolean"
           },
@@ -20458,6 +20463,11 @@
             "minItems": 2,
             "type": "array"
           },
+          "corner_radius_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "dry_run": {
             "type": "boolean"
           },
@@ -20540,6 +20550,27 @@
           "layer": {
             "format": "uuid",
             "type": "string"
+          },
+          "sideways_steps": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "maximum": 254,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "early": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            },
+            "maxItems": 255,
+            "type": "array"
           },
           "starts": {
             "items": {
@@ -20734,6 +20765,11 @@
               ]
             },
             "properties": {
+              "corner_radius_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              },
               "layer": {
                 "format": "uuid",
                 "type": "string"
@@ -24142,6 +24178,27 @@
             },
             "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
+          },
+          "sideways_steps": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "maximum": 254,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "early": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            },
+            "maxItems": 255,
+            "type": "array"
           },
           "start_converge": {
             "enum": [
@@ -28153,73 +28210,6 @@
           },
           "member": {
             "oneOf": [
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "kind": {
-                    "const": "net"
-                  },
-                  "net": {
-                    "format": "uuid",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "net"
-                ],
-                "type": "object"
-              },
-              {
-                "additionalProperties": false,
-                "properties": {
-                  "from": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "footprint": {
-                        "pattern": "^footprint-[1-9][0-9]*$",
-                        "type": "string"
-                      },
-                      "pad": {
-                        "pattern": "^[A-Za-z0-9+_-]{1,8}$",
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "footprint",
-                      "pad"
-                    ],
-                    "type": "object"
-                  },
-                  "kind": {
-                    "const": "path"
-                  },
-                  "to": {
-                    "additionalProperties": false,
-                    "properties": {
-                      "footprint": {
-                        "pattern": "^footprint-[1-9][0-9]*$",
-                        "type": "string"
-                      },
-                      "pad": {
-                        "pattern": "^[A-Za-z0-9+_-]{1,8}$",
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "footprint",
-                      "pad"
-                    ],
-                    "type": "object"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "from",
-                  "to"
-                ],
-                "type": "object"
-              },
               {
                 "additionalProperties": false,
                 "properties": {

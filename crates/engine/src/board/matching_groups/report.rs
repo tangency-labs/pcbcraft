@@ -6,7 +6,7 @@
 //! [`crate::board::route_length::measure_path_member`], as `pcb.measure_signal_path` reports it;
 //! each pair member by measuring both sides as net members and combining them with
 //! [`pair_length`]. The comparison itself, [`evaluate`], is a pure function of the
-//! group and its members' lengths, so it is tested without copper. A member that cannot be
+//! group, current pair membership and measured lengths, so it is tested without copper. A member that cannot be
 //! measured is listed with its reason and never guessed; it leaves the group `incomplete`
 //! unless the measured members already prove a mismatch.
 
@@ -24,8 +24,10 @@ use uuid::Uuid;
 /// Evaluate a board's matching groups, or one group, against the routed lengths.
 pub const REPORT: &str = "pcb.matching_group_report";
 
-/// Version of the matching-group report contract, raised when the report shape changes.
-pub(crate) const REPORT_VERSION: u8 = 1;
+/// A length-only report retains its original verdict semantics. In version 2
+/// skew can independently fail a group even when every length passes.
+const LENGTH_REPORT_VERSION: u8 = 1;
+const PAIR_REPORT_VERSION: u8 = 2;
 
 /// Whether one member meets the group's tolerance: proven within, proven out, or unknown
 /// because a length it depends on is missing.
@@ -56,7 +58,9 @@ fn verdict(deviation: i64, tolerance: i64, certain: bool) -> Option<bool> {
 /// The group is `fail` when any member is proven out, `incomplete` when a member is unmeasured
 /// or unjudged, and `pass` otherwise. Lengths compared are routed track and arc lengths, without
 /// via barrels.
-pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberLength>) -> Value {
+pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberLength>, registry: &crate::nets::Registry) -> Value {
+    // Pair UUIDs survive reassignment. Check group membership against today's sides.
+    let overlaps = super::check_pair_nets(group, registry).is_err();
     let length = |member: &Member| lengths.get(member).and_then(|length| length.length_nm);
     let measured: Vec<i64> = group.members.iter().filter_map(length).collect();
     let all_measured = measured.len() == group.members.len();
@@ -66,8 +70,9 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
         Tolerance::Absolute { .. } => (measured.iter().copied().max(), "longest_member"),
         Tolerance::RelativeToReference { .. } => (group.reference.as_ref().and_then(length), "reference"),
     };
+    let target = target.filter(|_| !overlaps);
     let mut proven_out = false;
-    let mut unknown = false;
+    let mut unknown = overlaps;
     let members: Vec<Value> = group
         .members
         .iter()
@@ -116,7 +121,7 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
     } else {
         "pass"
     };
-    json!({
+    let mut report = json!({
         "group": group.id,
         "name": group.name,
         "tolerance": group.tolerance,
@@ -127,7 +132,11 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
         "spread_nm": spread,
         "unmeasured": group.members.len() - measured.len(),
         "members": members
-    })
+    });
+    if overlaps {
+        report["membership_error"] = json!("pair_net_in_group");
+    }
+    report
 }
 
 /// The skew check of one row: `None` unless the member is a pair and the group sets a limit;
@@ -229,7 +238,7 @@ fn conventions() -> Value {
         "compared_length": "routed track and arc length_nm; via barrels are reported in with_vias_nm but not compared",
         "absolute": "target is the longest measured member; deviation_nm is the member minus the target",
         "relative_to_reference": "target is the reference member's length; deviation_nm is the member minus the reference",
-        "status": "fail when a member is proven out of tolerance, incomplete when a member is unmeasured or cannot be judged, pass otherwise"
+        "status": "fail when a member exceeds length tolerance or its pair skew limit, incomplete when a member is unmeasured or cannot be judged, pass otherwise"
     })
 }
 
@@ -278,7 +287,7 @@ pub(crate) fn find_group(project: &Project, id: Uuid) -> Result<&MatchingGroup, 
 /// target and member lengths the report shows.
 pub(crate) fn evaluate_group(project: &Project, view: BoardView<'_>, group: &MatchingGroup) -> (Value, BTreeMap<Member, MemberLength>) {
     let lengths = measure_members(project, view, group.members.iter());
-    (evaluate(group, &lengths), lengths)
+    (evaluate(group, &lengths, &project.net_registry), lengths)
 }
 
 impl Session {
@@ -300,12 +309,17 @@ impl Session {
             }
             None => project.board.matching_groups.iter().collect(),
         };
+        let version = if groups.iter().any(|group| super::has_pair_matching(std::slice::from_ref(*group))) {
+            PAIR_REPORT_VERSION
+        } else {
+            LENGTH_REPORT_VERSION
+        };
         let lengths = measure_members(project, view, groups.iter().flat_map(|group| group.members.iter()));
-        let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths)).collect();
+        let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths, &project.net_registry)).collect();
         Ok(json!({
             "revision": self.revision(),
             "matching_group_report": {
-                "version": REPORT_VERSION,
+                "version": version,
                 "board": target.board,
                 "groups": reports,
                 "conventions": conventions()

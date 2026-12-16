@@ -177,6 +177,9 @@ fn group_baseline(project: &Project, board: BoardTarget, params: &Value, track: 
     }
     check_tunable(&member)?;
     let (report, lengths) = matching_groups::report::evaluate_group(project, view, group);
+    if report.get("membership_error").is_some() {
+        return Err(CommandError::InvalidParams("The matching group includes a pair and one of its own nets. Remove one before tuning.".into()));
+    }
     let measured = &lengths[&member];
     let length_nm = member_length(measured)?;
     on_member_path(project, view, &BoardCopper::prepare(view)?, measured, track)?;
