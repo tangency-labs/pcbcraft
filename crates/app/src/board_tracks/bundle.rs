@@ -169,6 +169,8 @@ pub(crate) struct BundleTool {
     /// A free click, and whether it finishes the route, held until the dry run for exactly that
     /// course passes, so a refused vertex is never fixed.
     pending: Option<(Point, bool)>,
+    #[cfg(test)]
+    pub(crate) hold_click: bool,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
@@ -224,6 +226,9 @@ impl BundleTool {
 
     /// Switch the next leg between turning towards the pointer and stepping sideways.
     pub(crate) fn toggle_offset(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() {
+            return;
+        }
         self.offset = !self.offset;
         self.note.show(if self.offset { "Sideways offset" } else { "Angle" }, ctx);
     }
@@ -412,6 +417,9 @@ impl BundleTool {
             Size::Width if !(MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&value) => {
                 Err(format!("Track width must be between {MIN_WIDTH_NM} nm and {MAX_WIDTH_NM} nm."))
             }
+            Size::Gap if value > pcbcraft_engine::schematic::MAX_CENTER_NM => {
+                Err(format!("Track gap must be at most {} nm.", pcbcraft_engine::schematic::MAX_CENTER_NM))
+            }
             Size::Gap if value <= 0 => Err("Track gap must be above zero.".into()),
             Size::Width => {
                 self.width_override = Some(value);
@@ -441,11 +449,11 @@ impl BundleTool {
 }
 
 /// `hit` as a member of the group, with the width and clearance its net's rules give there.
-fn member(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<Member, String> {
+fn member(view: BoardView<'_>, hit: Hit, rules: Option<pcbcraft_engine::board::class_rules::Applied>) -> Result<Member, String> {
     let membership = hit.membership.ok_or_else(|| format!("Pad {} has no net. Pick pads with a net to route.", hit.pad.number))?;
     let base = view.effective_rules().values;
     let (mut width_nm, mut clearance_nm) = (base.preferred_track_width_nm, base.clearance_nm);
-    let rules = view.route_rules_at(hit.pad.center, Some(layer)).map_err(|error| error.to_string())?;
+
     if let Some(policy) = rules.filter(|policy| policy.has_dimensions()) {
         width_nm = policy.track_width(None).map_err(|error| error.to_string())?;
         clearance_nm = clearance_nm.max(policy.clearance_nm().map_err(|error| error.to_string())?);
@@ -669,6 +677,15 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
     }
     let several = |hit: &Hit| hit.membership.is_some_and(|membership| pads_of.get(&membership).is_some_and(|count| *count > 1));
     let ambiguous: Vec<usize> = hits.iter().filter(|hit| several(hit)).filter_map(|hit| hit.membership).collect();
+    let empty = hits.is_empty();
+    let hits: Vec<_> = hits
+        .into_iter()
+        .filter(|hit| !several(hit))
+        .filter(|hit| !hit.membership.is_some_and(|net| state.bundle.draft.as_ref().is_some_and(|draft| draft.member(net).is_some())))
+        .take(MAX_NETS + 1)
+        .collect();
+    let contacts: Vec<_> = hits.iter().map(|hit| hit.pad.center).collect();
+    let policies = view.route_rules_for_points(&contacts, Some(layer_id)).map_err(|error| error.to_string())?;
     let mut draft = state.bundle.draft.take().unwrap_or_else(|| Draft {
         source,
         layer: layer.to_owned(),
@@ -678,8 +695,8 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
         ends: None,
         open: Default::default(),
     });
-    let mut refusal = if hits.is_empty() { Some("The box holds no pad with a net on this layer.".to_owned()) } else { None };
-    for hit in hits.into_iter().filter(|hit| !several(hit)) {
+    let mut refusal = if empty { Some("The box holds no pad with a net on this layer.".to_owned()) } else { None };
+    for (hit, rules) in hits.into_iter().zip(policies) {
         if hit.membership.is_some_and(|membership| draft.member(membership).is_some()) {
             continue;
         }
@@ -687,7 +704,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
             refusal = Some(format!("A group has at most {MAX_NETS} tracks."));
             break;
         }
-        match member(view, layer_id, hit) {
+        match member(view, hit, rules) {
             Ok(member) => draft.members.push(member),
             Err(error) => refusal = Some(error),
         }
@@ -908,6 +925,10 @@ pub(super) fn interact(
 /// course without a new vertex is dropped silently. A finishing click then commits the route.
 fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     let corners = state.corners;
+    #[cfg(test)]
+    if state.bundle.hold_click {
+        return;
+    }
     let Some((at, finish)) = state.bundle.pending else { return };
     let target = Target::Free(at);
     let Some(request) = params(&state.bundle, &target, corners, board, true) else {
@@ -929,8 +950,8 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     let style = state.bundle.style(corners);
     let Some(draft) = &mut state.bundle.draft else { return };
     let Some((points, steps)) = course(draft, &target, style).filter(|(points, _)| points.len() > 1) else { return };
+    out.advanced = draft.points != points || draft.steps != steps;
     (draft.points, draft.steps) = (points, steps);
-    out.advanced = true;
     if finish {
         match commit(state, board, None) {
             Ok(command) => out.command = Some(command),

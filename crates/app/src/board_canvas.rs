@@ -2213,10 +2213,17 @@ impl PadInk<'_> {
             }
         }
         if let Some(end_pads) = self.end_pads {
-            for pad in pads.iter().filter(|pad| pad.copper.is_some()) {
+            for pad in pads.iter() {
                 if end_pads.contains(&footprint.id, &pad.number) {
                     let accent = pcbcraft_chrome::canvas_scheme::active().selection;
-                    pad_outlines.push(board::pad_outline(pad, egui::Stroke::new(2., accent)));
+                    let stroke = egui::Stroke::new(2., accent);
+                    if pad.copper.is_some() {
+                        pad_outlines.push(board::pad_outline(pad, stroke));
+                    } else if pad.through_hole
+                        && let Some(radius) = pad.drill_radius
+                    {
+                        pad_outlines.push(egui::Shape::circle_stroke(pad.center, radius.max(2.), stroke));
+                    }
                 }
             }
         }

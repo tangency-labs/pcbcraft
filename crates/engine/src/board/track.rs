@@ -407,7 +407,7 @@ pub struct CopperPresentation {
     pub net_gaps: BTreeMap<Uuid, NetGap>,
     /// Intent membership index behind each routed object's entry in `names`, so a caller can
     /// look up the persistent net of the same island without re-resolving it.
-    pub(crate) routed_members: BTreeMap<Uuid, usize>,
+    pub routed_members: BTreeMap<Uuid, usize>,
     /// The membership table that indexed `routed_members` when it was the accepted persistent
     /// memberships; `None` when board intent was empty and indices are raw net indices.
     pub(crate) accepted_intent: Option<super::via_nets::Memberships>,
