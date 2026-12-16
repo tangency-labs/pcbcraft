@@ -272,7 +272,7 @@ impl<'a> Surroundings<'a> {
         }
         // Clearance does not shrink steadily with the radius: copper can block a middle radius
         // while a larger arc passes beside it. So the radius steps down from the largest by a
-        // sixth at a time, and the first one that fits is then refined towards the step above it.
+        // fixed interval, then refines the first fit toward the previous sample.
         let smallest = (corner.width_nm + 1) / 2;
         // Obstacles can block disjoint ranges. Search from large to small so a blocked
         // midpoint cannot rule out every larger arc. Always include the minimum legal radius.
@@ -282,7 +282,9 @@ impl<'a> Surroundings<'a> {
         let step = (largest - smallest - 1) / RADIUS_BANDS + 1;
         let mut high = largest;
         while high > smallest {
-            let mut low = (high - step).max(smallest);
+            // Shallow turns can fail the minimum export chord at the width limit but
+            // touch a branch by the next uniform sample. Subdivide this last band.
+            let mut low = if high - smallest <= step && high - smallest > 1 { smallest + (high - smallest) / 2 } else { (high - step).max(smallest) };
             if let Some(mut best) = plan(low)? {
                 for _ in 0..SEARCH_STEPS {
                     if high - low < 2 {

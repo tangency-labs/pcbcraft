@@ -1386,7 +1386,7 @@ fn an_unavailable_convergence_is_refused() {
     // Running on downwards, only the way with its 45° leg at the pad does not turn back.
     let (pad, join, onward) = (p(0, 0), p(3 * MM, MM), (0., -1.));
     let at_pads = fan_for("start", (pad, Some("pads")), join, onward, clear).unwrap();
-    assert!(geometry::converges_at_pad(&at_pads));
+    assert!(geometry::converges_at_pad(&at_pads, onward));
     let error = fan_for("start", (pad, Some("pair")), join, onward, clear).unwrap_err();
     assert!(error.to_string().contains("cannot converge next to the coupled run"), "{error}");
     let straight = fan_for("start", (pad, Some("pair")), p(3 * MM, 0), (1., 0.), clear).unwrap();
@@ -1439,4 +1439,12 @@ fn a_free_end_leaves_the_full_run_for_a_via_bend() {
         let arc = project.board.arcs.iter().find(|a| a.layer == back && ids.contains(&json!(a.id))).unwrap();
         assert!(((arc.radius_squared_nm2().unwrap() as f64).sqrt() - MM as f64).abs() < 3.);
     }
+}
+
+/// A diagonal coupled run converges at the pair when the fan leaves the pad diagonally.
+#[test]
+fn diagonal_run_classifies_convergence_relative_to_its_heading() {
+    let d = std::f64::consts::FRAC_1_SQRT_2;
+    let path = fan_for("start", (p(0, 0), Some("pair")), p(MM, 700_000), (d, d), |_| Ok(true)).unwrap();
+    assert_eq!(path[1], p(700_000, 700_000));
 }
