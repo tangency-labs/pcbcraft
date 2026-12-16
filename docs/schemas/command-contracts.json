@@ -24105,6 +24105,29 @@
             "format": "uuid",
             "type": "string"
           },
+          "layer_changes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "maximum": 255,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "layer": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at",
+                "layer"
+              ],
+              "type": "object"
+            },
+            "maxItems": 255,
+            "type": "array"
+          },
           "pair": {
             "format": "uuid",
             "maxLength": 36,
@@ -24157,6 +24180,16 @@
               "pad"
             ],
             "type": "object"
+          },
+          "via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
           },
           "width_nm": {
             "maximum": 10000000,

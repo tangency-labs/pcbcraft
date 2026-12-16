@@ -157,10 +157,12 @@
   target, in one undo step. See [Length tuning](../pcb/length-tuning.md#differential-pairs).
 - `pcb.route_pair` routes both tracks of a saved differential pair along a 45° centerline at a
   constant gap, with fan-in from the start pads and optional fan-out to end pads, in one undo
-  step. Pads off the pair's nets, a gap below the nets' clearance, too-tight bends and copper
-  within clearance are refused. **Route › Pair** (6) drives it from the canvas: start on a pair
-  pad, click where the pair joins (/ chooses where the tracks converge), click centerline vertices and finish on the far pads, with a live dry-run preview, on the
-  active layer only. No vias or automatic path search yet. See
+  step, changing layers through symmetric through-via pairs at `layer_changes` vertices with
+  lengths and skew that count the via barrels. Pads off the pair's nets, a gap below the nets'
+  clearance, too-tight bends, via pairs without room for their pitch and copper within clearance
+  are refused. **Route › Pair** (6) drives it from the canvas: start on a pair pad, click
+  where the pair joins (/ chooses where the tracks converge), click centerline vertices, press V for a via pair, and finish on the far pads, with a live dry-run
+  preview. No blind or buried via pairs or automatic path search yet. See
   [Differential pairs](../pcb/route-planning.md#differential-pairs) and
   [Interactive pair routing](../pcb/route-planning.md#interactive-pair-routing).
 - `pcb.route_bundle` routes 2 to 32 nets side by side along a 45° centerline at a constant gap,

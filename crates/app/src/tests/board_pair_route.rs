@@ -397,6 +397,93 @@ fn a_stale_pair_preview_is_discarded() {
     assert_eq!(h.state().session.revision(), revision + 1);
 }
 
+/// The copper layer ID with this name.
+fn layer_named(h: &Harness<'_, PcbApp>, name: &str) -> String {
+    let project = h.state().session.project().unwrap();
+    let board = project.boards().next().unwrap();
+    board.layers().into_iter().find(|layer| layer.name == name).unwrap().id.to_string()
+}
+
+/// Hover a board point and press V, as when dropping a via pair mid-route.
+fn via_pair_at(h: &mut Harness<'_, PcbApp>, point: Point) {
+    let pos = at(h, point);
+    h.hover_at(pos);
+    h.run();
+    h.key_press(Key::V);
+    h.run();
+}
+
+/// Board vias as `(centre, diameter, drill)`, sorted, for comparing two routes.
+fn via_geometry(h: &Harness<'_, PcbApp>) -> Vec<((i64, i64), i64, i64)> {
+    let mut rows: Vec<_> = super::board_tracks::vias(h).iter().map(|via| ((via.at.x_nm, via.at.y_nm), via.diameter_nm, via.drill_nm)).collect();
+    rows.sort();
+    rows
+}
+
+/// GUI/MCP parity for layer changes (#85): V mid-route fixes the pointer's centerline point,
+/// places a via pair there and moves the view to Bottom; a second V comes back to Top, and
+/// Backspace removes a vertex together with its via pair. The preview shows the vias, and
+/// finishing on the far pads publishes exactly the tracks and vias `pcb.route_pair` adds for
+/// the same `layer_changes`, in one undo step.
+#[test]
+fn v_switches_the_pair_through_via_pairs_like_the_command() {
+    let mut h = pair_board(true);
+    let (top, bottom) = (layer_named(&h, "Top"), layer_named(&h, "Bottom"));
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -1_270_000));
+    let stub = stub(&h);
+    click_board(&mut h, p(0, -2_540_000));
+    via_pair_at(&mut h, p(2_540_000, -2_540_000));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), p(0, -1_270_000), stub, p(0, -2_540_000), p(2_540_000, -2_540_000)].as_slice()));
+    assert_eq!(pair.layer_changes(), Some([(4, bottom.clone())].as_slice()));
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()), "the view follows the via pair");
+
+    // Backspace removes the via vertex and its pair, and the view returns to Top.
+    h.key_press(Key::Backspace);
+    h.run();
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), p(0, -1_270_000), stub, p(0, -2_540_000)].as_slice()));
+    assert!(pair.layer_changes().is_some_and(<[_]>::is_empty), "the via pair went with its vertex");
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(top.as_str()));
+
+    via_pair_at(&mut h, p(2_540_000, -2_540_000));
+    hover_until_previewed(&mut h, p(5_080_000, -2_540_000));
+    assert_eq!(h.state().views.active.board.tracks.pair.preview_vias().map(<[Point]>::len), Some(2), "the preview shows the via pair");
+    via_pair_at(&mut h, p(7_620_000, -2_540_000));
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(top.as_str()));
+    click_board(&mut h, p(PITCH, -2_540_000));
+    let right = footprint_at(&h, PITCH);
+    let end = pad_center(&h, &right, "1");
+    hover_until_previewed(&mut h, end);
+    let request = h.state().views.active.board.tracks.pair.requested().unwrap().clone();
+    assert_eq!(request["layer_changes"], json!([{"at":3,"layer":bottom},{"at":4,"layer":top}]), "counted from the join");
+    click_board(&mut h, end);
+    for _ in 0..300 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+    }
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "tracks and vias are one edit");
+    let gui = (geometry(&tracks(&h)), via_geometry(&h));
+    assert_eq!(gui.1.len(), 4, "two via pairs");
+    assert!(gui.0.iter().any(|(layer, ..)| *layer == bottom), "the middle run is on Bottom");
+
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before, "one Undo removes tracks and vias");
+
+    let mut params = request.clone();
+    params.as_object_mut().unwrap().remove("dry_run");
+    params["expected_revision"] = json!(h.state().session.revision());
+    h.state_mut().session.execute(ROUTE_PAIR, &params).unwrap();
+    assert_eq!((geometry(&tracks(&h)), via_geometry(&h)), gui, "the canvas and MCP add the same tracks and vias");
+}
+
 /// GUI regression (#85): with the start pads' midpoint off a fine 0.127 mm grid, a vertex
 /// clicked straight above the start and a pointer then moved 90° to the right still preview.
 /// Snapped to the board grid, the vertex left a sliver 45° leg near the start that the right
@@ -547,6 +634,29 @@ fn pair_size_fields_start_from_the_current_size() {
     h.run();
     let pair = &h.state().views.active.board.tracks.pair;
     assert_eq!((pair.size(Size::Width), pair.chosen(Size::Width)), (width, None));
+}
+
+/// V over the join's stub adds no vertex that turns back along it: the via pair goes on the
+/// stub's end, as a click there adds nothing.
+#[test]
+fn v_on_the_join_stub_puts_the_via_pair_on_its_end() {
+    let mut h = pair_board(true);
+    let bottom = layer_named(&h, "Bottom");
+    start_pair(&mut h);
+    let join = p(0, -1_270_000);
+    click_board(&mut h, join);
+    let stub = stub(&h);
+    via_pair_at(&mut h, p(0, (join.y_nm + stub.y_nm) / 2));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()));
+    assert_eq!(pair.layer_changes(), Some([(2, bottom.clone())].as_slice()));
+    // Just past the stub's end it goes there too, and the route still previews on the new layer.
+    via_pair_at(&mut h, stub);
+    via_pair_at(&mut h, p(0, stub.y_nm - 58_000));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!((pair.fixed_centerline().map(<[Point]>::len), pair.layer_changes()), (Some(3), Some([(2, bottom)].as_slice())));
+    hover_until_previewed(&mut h, p(0, -5_080_000));
+    assert_eq!(h.state().views.active.board.tracks.pair.preview_vias().map(<[Point]>::len), Some(2));
 }
 
 /// Correcting a size field clears that field's error, but not a notice it does not own.

@@ -354,5 +354,5 @@ makes a saved board unreadable. See
 ## Next steps
 
 Members measured between chosen pads of a branched net, path members with
-explicitly named series parts, skew limits from pair classes, DRC findings, pair
-classes and an editor panel are separate work.
+explicitly named series parts, skew limits from pair classes, DRC findings, pair classes
+and an editor panel are separate work.
