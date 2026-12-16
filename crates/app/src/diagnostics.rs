@@ -322,6 +322,11 @@ impl<'a, W: Write> Output<'a, W> {
 mod request;
 pub(super) use request::RequestTrace;
 
+/// Report skipped occurrences once per model build, without file paths or model identifiers.
+pub(super) fn skipped_models(revision: u64, skipped: usize) {
+    event(WARN, format_args!("render.components revision={revision} skipped={skipped}"));
+}
+
 /// Request zero denotes an interactive edit. The resulting revision identifies the snapshot.
 pub(super) fn rename(request: u64, revision: u64, success: bool) {
     event(if success { INFO } else { WARN }, format_args!("project.rename request={request} revision={revision} success={success}"));

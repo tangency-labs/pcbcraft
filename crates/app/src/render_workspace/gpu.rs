@@ -49,6 +49,7 @@ pub(super) struct PreviewCache {
     revision: u64,
     pub(super) thickness: Thickness,
     stock: BoardMesh,
+    bodies: Option<(u64, Arc<super::components::Bodies>)>,
     base: Option<(u128, Visibility, Bounds, GpuScene)>,
     artwork: [Option<(ArtworkKey, Vec<u8>)>; 4],
     pours: Option<PackedPours>,
@@ -77,6 +78,7 @@ impl PreviewCache {
             revision,
             thickness,
             stock,
+            bodies: None,
             base: None,
             artwork: Default::default(),
             pours: None,
@@ -86,6 +88,26 @@ impl PreviewCache {
     /// Reject cache entries after edits, project replacement, or a different board target.
     pub(super) fn matches(&self, project: &Arc<Project>, request: super::native::Request) -> bool {
         self.project.as_ptr() == Arc::as_ptr(project) && self.target == request.target && self.revision == request.revision
+    }
+
+    /// Reuse STEP geometry when only board colors, fills or visibility change.
+    pub(super) fn components(
+        &mut self,
+        project: &Project,
+        catalog: &pcbcraft_engine::library::sources::Catalog,
+        previous: Option<&super::components::Bodies>,
+    ) -> Arc<super::components::Bodies> {
+        if let Some((generation, bodies)) = &self.bodies
+            && *generation == catalog.generation()
+        {
+            return Arc::clone(bodies);
+        }
+        let bodies = Arc::new(super::components::Bodies::build(project, catalog, &self.stock, self.thickness.nm(), previous));
+        if bodies.skipped > 0 {
+            crate::diagnostics::skipped_models(self.revision, bodies.skipped);
+        }
+        self.bodies = Some((catalog.generation(), Arc::clone(&bodies)));
+        bodies
     }
 
     /// Reuse packed triangles for unchanged passes. Every pass writes the same palette in the
@@ -98,7 +120,7 @@ impl PreviewCache {
         colors: &Colors,
     ) -> Result<(Bounds, GpuScene), String> {
         let visible = request.visible_layers;
-        let visibility = Visibility { pours: false, ..request.visibility };
+        let visibility = Visibility { pours: false, components: false, ..request.visibility };
         let mut copper = 0;
         let mut artwork = [0; 4];
         let mut exterior = [(0, None); 2];
@@ -129,7 +151,16 @@ impl PreviewCache {
         }
         let (_, _, bounds, base) = self.base.as_ref().ok_or("Board geometry is unavailable.")?;
         let mut merged = base.clone();
-        let no_copper = Visibility { substrate: false, tracks: false, pours: false, smd: false, through_hole: false, vias: false, plating: false };
+        let no_copper = Visibility {
+            substrate: false,
+            tracks: false,
+            pours: false,
+            smd: false,
+            through_hole: false,
+            vias: false,
+            plating: false,
+            components: false,
+        };
         for (index, (slot, bits)) in self.artwork.iter_mut().zip(artwork).enumerate() {
             if bits == 0 {
                 continue;
@@ -191,6 +222,6 @@ impl PreviewCache {
 }
 
 /// Convert the shared camera/geometry vector to the GPU's vertex layout.
-fn vector(v: Vec3) -> [f32; 3] {
+pub(super) fn vector(v: Vec3) -> [f32; 3] {
     [v.x as f32, v.y as f32, v.z as f32]
 }

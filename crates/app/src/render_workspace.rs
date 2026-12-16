@@ -1,6 +1,8 @@
 //! Read-only board inspection hosted in an ordinary editor pane.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod components;
+#[cfg(not(target_arch = "wasm32"))]
 mod copper;
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu;
