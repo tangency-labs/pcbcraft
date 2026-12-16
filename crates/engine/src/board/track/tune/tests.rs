@@ -300,7 +300,7 @@ fn a_bump_crossing_a_joined_arc_away_from_its_joint_is_refused() {
     s.execute(SET_ARCS, &json!({"board":view(&s).target.board,"expected_revision":s.revision(),"arcs":[arc]})).unwrap();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
-    let request = json!({"track":middle,"add_length_nm":5_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
+    let request = json!({"track":middle,"add_length_nm":4_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
         "from_nm":2_000_000,"to_nm":6_000_000});
     let error = tune(&mut s, request).unwrap_err();
     assert!(error.contains("away from where the segment joins it"), "{error}");
