@@ -453,7 +453,7 @@ fn via_pair_at(h: &mut Harness<'_, PcbApp>, point: Point) {
     h.hover_at(pos);
     h.run();
     h.key_press(Key::V);
-    h.run();
+    h.run_steps(40);
 }
 
 /// Board vias as `(centre, diameter, drill)`, sorted, for comparing two routes.
@@ -796,9 +796,35 @@ fn a_refused_turn_and_size_change_leave_fixed_pair_vertices_alone() {
     let fixed = pair.fixed_centerline().unwrap().to_vec();
     let gap = pair.size(Size::Gap);
     assert!(h.state_mut().views.active.board.tracks.pair.select(Size::Gap, gap + 600_000).is_err());
+    let pair = &mut h.state_mut().views.active.board.tracks.pair;
+    pair.select(Size::Radius, 600_000).unwrap();
+    assert_eq!(pair.fixed_centerline(), Some(fixed.as_slice()));
+    pair.select(Size::Radius, 0).unwrap();
     click_board(&mut h, p(PITCH / 2, -2_540_000));
     let pair = &h.state().views.active.board.tracks.pair;
     assert_eq!(pair.fixed_centerline(), Some(fixed.as_slice()));
     assert_eq!(pair.size(Size::Gap), gap);
+    assert!(h.state().message.is_some());
+}
+
+/// A via step that turns back along the fixed route leaves the draft and active layer intact.
+#[test]
+fn a_refused_via_step_preserves_the_pair_prefix_and_layer() {
+    let mut h = pair_board(true);
+    let top = layer_named(&h, "Top");
+    let revision = h.state().session.revision();
+    start_pair(&mut h);
+    for (x, y) in VERTICES {
+        click_board(&mut h, p(x, y));
+    }
+    let fixed = h.state().views.active.board.tracks.pair.fixed_centerline().unwrap().to_vec();
+
+    via_pair_at(&mut h, p(PITCH / 2, -2_540_000));
+
+    let board = &h.state().views.active.board;
+    assert_eq!(board.tracks.pair.fixed_centerline(), Some(fixed.as_slice()));
+    assert!(board.tracks.pair.layer_changes().is_some_and(<[_]>::is_empty));
+    assert_eq!(board.active_layer.as_deref(), Some(top.as_str()));
+    assert_eq!(h.state().session.revision(), revision);
     assert!(h.state().message.is_some());
 }

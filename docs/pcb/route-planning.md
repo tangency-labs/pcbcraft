@@ -639,8 +639,8 @@ copper inside a pad or via land, so through a via pair it is shorter by the step
 vias. `vias` lists each via pair: its vertex `at`, `from_layer` and `to_layer`,
 its `span` (`kind: "through"` and the first and last copper layer), `pitch_nm`, `barrel_nm`
 and each member's via centre and ID. `coupled.gap_nm` is the measured edge-to-edge gap of the
-coupled runs and `skew_nm` the positive minus the negative length, counting via barrels as
-`pcb.measure_routes` does when the stackup gives them. `end_layer` is the layer the route ends
+coupled runs. `skew_nm` is the positive minus the negative length. It includes via barrels
+when both lengths are known and uses planar lengths for both members otherwise. `end_layer` is the layer the route ends
 on. `dry_run` runs every check and changes nothing.
 
 Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.

@@ -79,15 +79,19 @@ pub fn pair_for_membership(view: BoardView<'_>, membership: usize) -> Result<Opt
         crate::board::power::resolve_net_membership(project, view, &target).ok().map(|(membership, _)| membership)
     };
     for pair in project.differential_pairs() {
-        let (Some(positive), Some(negative)) = (resolve(pair.positive), resolve(pair.negative)) else { continue };
-        let found = BoardPair { id: pair.id, name: pair.name.clone(), positive, negative };
-        let Some(role) = found.role(membership) else { continue };
+        let (positive, negative) = (resolve(pair.positive), resolve(pair.negative));
+        if positive != Some(membership) && negative != Some(membership) {
+            continue;
+        }
         if let PairState::NeedsReview { reason } = &pair.state {
             return Err(format!("Differential pair {} needs review ({reason}); review it in Rules before routing it.", pair.name));
         }
+        let (Some(positive), Some(negative)) = (positive, negative) else { continue };
         if positive == negative {
             return Err(format!("The nets of differential pair {} are connected to each other.", pair.name));
         }
+        let found = BoardPair { id: pair.id, name: pair.name.clone(), positive, negative };
+        let role = if positive == membership { PairRole::Positive } else { PairRole::Negative };
         return Ok(Some((found, role)));
     }
     Ok(None)
@@ -199,6 +203,22 @@ fn way_out(
     let notched = land.filter(|land| land.rounded_core().is_none());
     let returns = |land: &PadContour| points.windows(2).skip(1).any(|leg| land.overlaps_segment(leg[0], leg[1], half_width_nm));
     (!notched.is_some_and(returns)).then_some(points)
+}
+
+/// An explicit pad escape must finish parallel to the coupled run. In automatic mode,
+/// check copper before preferring this escape to the ordinary fans.
+fn escape_fits(
+    points: &[Point],
+    onward: geometry::Vector,
+    converge: Option<&str>,
+    clear: impl Fn(&[Point]) -> Result<bool, CommandError>,
+) -> Result<bool, CommandError> {
+    match converge {
+        Some("pads") => {
+            Ok(points.len() < 2 || geometry::dot(geometry::direction(points[points.len() - 2], points[points.len() - 1]), onward) > 1. - 1e-9)
+        }
+        _ => clear(points),
+    }
 }
 
 /// Concatenate polyline pieces, dropping a point equal to the one before it.
@@ -735,21 +755,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             barrel_nm: stackup.distance(from, change.layer),
         });
     }
+    check_new_drills(view, &members, &via_pairs, via_drill_nm, source.effective.hole_spacing.hole_to_hole_nm)?;
     let via_key = |via: usize| format!("the via pair at centerline point {}", via_pairs[via].at);
-    // A later via pair can come back to any earlier one, so all of them are compared.
-    for (index, first) in via_pairs.iter().enumerate() {
-        for second in &via_pairs[index + 1..] {
-            let between_drills = first.centers.iter().flat_map(|a| second.centers.iter().map(|b| geometry::distance(*a, *b)));
-            let apart = between_drills.fold(f64::INFINITY, f64::min);
-            if apart < drill_pitch_nm as f64 {
-                return Err(CommandError::InvalidParams(format!(
-                    "the via pairs at centerline points {} and {} are {apart:.0} nm apart, so their {via_drill_nm} nm drills would overlap or come too close; place them at least {drill_pitch_nm} nm apart",
-                    first.at, second.at
-                )));
-            }
-        }
-    }
-
     // Full tracks: fan-in from a pad or via, coupled run, fan-out to a via or pad. Where a fan's
     // diagonal next to the pad would come too close to other copper, such as the partner's pad, it
     // leaves the pad straight and converges next to the coupled run instead.
@@ -778,8 +785,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                     let escape = (converge != Some("pair"))
                         .then(|| way_out(member.lands[0].as_ref(), (member.start.0, reaches[0][member_index]), coupled[0], onward, half_width_nm));
                     match escape.flatten() {
-                        Some(points) => points,
-                        None => fan_for(&format!("start_{}", member.role), (member.start.0, converge), coupled[0], onward, clear)?,
+                        Some(points) if escape_fits(&points, onward, converge, clear)? => points,
+                        _ => fan_for(&format!("start_{}", member.role), (member.start.0, converge), coupled[0], onward, clear)?,
                     }
                 }
             };
@@ -801,8 +808,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                     let escape = (converge != Some("pair"))
                         .then(|| way_out(member.lands[1].as_ref(), (*at, reaches[1][member_index]), coupled[tail], onward, half_width_nm));
                     let mut out = match escape.flatten() {
-                        Some(points) => points,
-                        None => fan_for(&format!("end_{}", member.role), (*at, converge), coupled[tail], onward, clear)?,
+                        Some(points) if escape_fits(&points, onward, converge, clear)? => points,
+                        _ => fan_for(&format!("end_{}", member.role), (*at, converge), coupled[tail], onward, clear)?,
                     };
                     out.reverse();
                     plan.fan_out_nm = geometry::path_length(&out);
@@ -903,7 +910,6 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             }
         }
     }
-    check_new_drills(view, &members, &via_pairs, via_drill_nm, source.effective.hole_spacing.hole_to_hole_nm)?;
     // The barrel length in use of a via at the route's end. Like `pcb.measure_routes`, it runs
     // between the outermost layers where the via has contact: the arriving track, and any pad, via,
     // track or arc it meets. The checks above refuse copper of any other net there.
@@ -1011,9 +1017,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     };
     let positive = report_member(0, &positive_target);
     let negative = report_member(1, &negative_target);
-    // Skew counts via barrels as pcb.measure_routes does, when the stackup gives their length.
-    let total = |member: &Value| member["with_vias_nm"].as_i64().or_else(|| member["length_nm"].as_i64()).unwrap_or_default();
-    let skew = total(&positive) - total(&negative);
+    // Use the same length basis for both members when a stackup distance is unknown.
+    let skew = match (positive["with_vias_nm"].as_i64(), negative["with_vias_nm"].as_i64()) {
+        (Some(positive), Some(negative)) => positive - negative,
+        _ => positive["length_nm"].as_i64().unwrap_or_default() - negative["length_nm"].as_i64().unwrap_or_default(),
+    };
     let via_rows: Vec<Value> = via_pairs
         .iter()
         .enumerate()

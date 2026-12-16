@@ -917,7 +917,7 @@ fn refuses_via_pairs_whose_drills_overlap() {
         route(&mut f.s, params)
     };
     let error = attempt(DEFAULT_VIA_DRILL_NM / 2).unwrap_err();
-    assert!(error.contains("points 1 and 2") && error.contains("drills"), "{error}");
+    assert!(error.contains("via drill") && error.contains("overlap or touch the new"), "{error}");
     attempt(2 * MM).unwrap();
 }
 
@@ -934,7 +934,7 @@ fn refuses_drills_that_overlap_farther_along_the_route() {
     params["gap_nm"] = json!(2 * MM);
     params["dry_run"] = json!(true);
     let error = route(&mut f.s, params).unwrap_err();
-    assert!(error.contains("points 1 and 6") && error.contains("drills"), "{error}");
+    assert!(error.contains("via drill") && error.contains("overlap or touch the new"), "{error}");
 }
 
 /// The two vias of a pair move apart until their drills keep the board's hole spacing.
