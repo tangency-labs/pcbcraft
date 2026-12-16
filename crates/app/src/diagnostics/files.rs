@@ -1,0 +1,165 @@
+//! Two segments per session, plus the preceding session. Keep the writer lock across
+//! rotations so a second desktop cannot truncate a running editor's log.
+use std::{
+    fs::{self, File},
+    io::{self, Read, Seek, Write},
+    path::{Path, PathBuf},
+};
+const LIMIT: u64 = 128 * 1024;
+const CURRENT: &str = "desktop.log";
+const OLDER: &str = "desktop.1.log";
+const ROLLOVER: &str = "rollover.pending";
+const PREVIOUS: &str = "previous.log";
+
+pub(super) struct Log {
+    dir: PathBuf,
+    lock: File,
+    size: u64,
+    file: Option<File>,
+}
+
+/// Reject substituted links and devices. Even an externally enlarged file has a bounded read.
+fn read(path: &Path, limit: u64) -> io::Result<String> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Ok(m) if m.is_file() => {}
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Treat missing segments as already cleared and surface other failures.
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Read or discard a previous run without initiating a new logging session.
+pub(super) fn review_closed(dir: &Path, clear: bool) -> io::Result<String> {
+    if !dir.try_exists()? {
+        return Ok(String::new());
+    }
+    let mut disk = Log::acquire(dir)?;
+    let mut text = disk.review(clear)?;
+    if !clear && let Some(session) = disk.marker()? {
+        text.push_str(&format!("session.interrupted previous={session} cause=unknown\n"));
+    }
+    if clear {
+        disk.finish()?;
+    }
+    Ok(text)
+}
+
+impl Log {
+    /// Competing instances fail immediately instead of waiting for the active writer.
+    fn acquire(dir: &Path) -> io::Result<Self> {
+        let path = dir.join("active");
+        if path.symlink_metadata().is_ok_and(|m| !m.is_file()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let lock = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
+        lock.try_lock()?;
+        if dir.join(ROLLOVER).try_exists()? {
+            Self::finish_rollover(dir)?;
+        }
+        Ok(Self { dir: dir.to_owned(), lock, size: 0, file: None })
+    }
+
+    /// Once the complete archive has been published, retry only removal of its
+    /// source segments. Keep the marker until both removals have succeeded.
+    fn finish_rollover(dir: &Path) -> io::Result<()> {
+        if !dir.join(PREVIOUS).symlink_metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        remove(&dir.join(OLDER))?;
+        remove(&dir.join(CURRENT))?;
+        remove(&dir.join(ROLLOVER))
+    }
+
+    /// Use the locked handle itself, including on systems where a second reader is denied.
+    fn marker(&mut self) -> io::Result<Option<String>> {
+        let mut marker = String::new();
+        Read::by_ref(&mut self.lock).take(64).read_to_string(&mut marker)?;
+        self.lock.rewind()?;
+        Ok((!marker.is_empty()).then(|| if marker.bytes().all(|b| b.is_ascii_digit() || b == b'-') { marker } else { "unknown".to_owned() }))
+    }
+
+    /// Preserve the last run on first enable. A marker still present under the exclusive
+    /// lock means we did not observe a normal shutdown. Never infer the reason.
+    pub(super) fn open(dir: &Path, session: &str) -> io::Result<(Self, Option<String>)> {
+        fs::create_dir_all(dir)?;
+        let mut disk = Self::acquire(dir)?;
+        let prior = disk.marker()?.filter(|id| id != session);
+        let mut recent = read(&dir.join(OLDER), LIMIT)?;
+        recent.push_str(&read(&dir.join(CURRENT), LIMIT)?);
+        let field = format!("session={session}");
+        if !recent.is_empty() && recent.lines().next_back().and_then(|l| l.split_whitespace().nth(2)) != Some(field.as_str()) {
+            let tmp = dir.join("previous.tmp");
+            remove(&tmp)?;
+            File::create_new(&tmp)?.write_all(recent.as_bytes())?;
+            fs::rename(tmp, dir.join(PREVIOUS))?;
+            File::create_new(dir.join(ROLLOVER))?;
+            Self::finish_rollover(dir)?;
+        }
+        disk.resume()?;
+        disk.lock.set_len(0)?;
+        disk.lock.write_all(session.as_bytes())?;
+        Ok((disk, prior))
+    }
+
+    fn resume(&mut self) -> io::Result<()> {
+        let path = self.dir.join(CURRENT);
+        let file = File::options().append(true).create(true).open(path)?;
+        self.size = file.metadata()?.len();
+        self.file = Some(file);
+        Ok(())
+    }
+
+    /// Rotate before writing a whole event so the active segment stays within its budget.
+    pub(super) fn append(&mut self, line: &str) -> io::Result<()> {
+        let len = line.len() as u64;
+        if len > LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if self.size + len > LIMIT {
+            self.file = None;
+            fs::rename(self.dir.join(CURRENT), self.dir.join(OLDER))?;
+            self.resume()?;
+        }
+        self.file.as_mut().ok_or(io::ErrorKind::NotConnected)?.write_all(line.as_bytes())?;
+        self.size += len;
+        Ok(())
+    }
+
+    /// Read oldest first. Clear in place when recording so new events stay visible.
+    pub(super) fn review(&mut self, clear: bool) -> io::Result<String> {
+        let mut text = String::new();
+        for name in [PREVIOUS, OLDER, CURRENT] {
+            let path = self.dir.join(name);
+            if clear {
+                if name == CURRENT
+                    && let Some(file) = &self.file
+                {
+                    file.set_len(0)?;
+                    self.size = 0;
+                } else {
+                    remove(&path)?;
+                }
+            } else {
+                text.push_str(&read(&path, if name == PREVIOUS { 2 * LIMIT } else { LIMIT })?);
+            }
+        }
+        if clear {
+            remove(&self.dir.join("previous.tmp"))?;
+        }
+        Ok(text)
+    }
+
+    pub(super) fn finish(&mut self) -> io::Result<()> {
+        self.lock.set_len(0)
+    }
+}
