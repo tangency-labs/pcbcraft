@@ -49,13 +49,15 @@ pub(super) enum Refusal {
     NoEnds(String),
     /// The pad is not on the route. The preview goes on, since the pointer may only pass.
     OffRoute(String),
+    /// The route cannot end here, for the reason shown at the pointer.
+    Blocked(String),
 }
 
 impl Refusal {
     /// What a click reports in the status bar.
     pub(super) fn message(self) -> String {
         match self {
-            Self::NoEnds(message) => message,
+            Self::NoEnds(message) | Self::Blocked(message) => message,
             Self::OffRoute(reason) => format!("{reason}. Click an outlined pad to finish there."),
         }
     }
@@ -75,11 +77,28 @@ pub(super) enum NoEnd {
 }
 
 impl Candidates {
-    /// The pads on `layer` that `allowed` takes, by board net and pad.
+    /// Pair commands address a unique number across the footprint.
     pub(super) fn new(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
+        Self::collect(view, layer, false, allowed)
+    }
+
+    /// Bundle commands can disambiguate equal numbers by the active layer.
+    pub(super) fn group(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
+        Self::collect(view, layer, true, allowed)
+    }
+
+    /// Count addresses before filtering by net so the picker agrees with command resolution.
+    fn collect(view: BoardView<'_>, layer: Uuid, by_layer: bool, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
         let mut pads = Vec::new();
         for footprint in view.footprints() {
+            let mut counts = std::collections::BTreeMap::new();
+            for pad in footprint.pads.iter().filter(|pad| !by_layer || pad.contact_on(layer).is_some()) {
+                *counts.entry(pad.number.clone()).or_insert(0usize) += 1;
+            }
             for pad in footprint.pads {
+                if counts.get(&pad.number) != Some(&1) {
+                    continue;
+                }
                 let (Some(center), Some(net)) = (pad.contact_on(layer), pad.net_membership) else { continue };
                 let pad = Pad { footprint: footprint.id.clone(), number: pad.number, center };
                 if allowed(net, &pad) {
@@ -260,8 +279,21 @@ pub(super) fn centerline_to(points: &[Point], to: Point, bend: Bend, sizes: Size
 /// [`centerline_to`] draws it, or a step sideways (see [`stepped_to`]). A point that does not lie
 /// ahead can not be reached by a step, so it gets an angle.
 pub(super) fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    course_along(points, steps, to, style, extend, None)
+}
+
+/// As [`course_to`]; a step keeps to `along` instead of the run's direction when given, as after a
+/// via pair, where the route must leave along the leg it arrived on.
+fn course_along(
+    points: &[Point],
+    steps: &[SidewaysStep],
+    to: Point,
+    style: Style,
+    extend: bool,
+    along: Option<(f64, f64)>,
+) -> (Vec<Point>, Vec<SidewaysStep>) {
     if style.offset
-        && let Some(course) = stepped_to(points, steps, to, style, extend)
+        && let Some(course) = stepped_to(points, steps, to, style, extend, along)
     {
         return course;
     }
@@ -282,9 +314,9 @@ pub(super) fn incoming(points: &[Point], steps: &[SidewaysStep], sizes: Sizes) -
 /// onto it. End pads stay where they are, and so does a point behind the via pair; the command
 /// explains why those are refused.
 pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
-    let chosen = course_to(points, steps, to, style, extend);
+    let Some(d) = incoming(points, steps, style.sizes) else { return course_to(points, steps, to, style, extend) };
+    let chosen = course_along(points, steps, to, style, extend, Some(d));
     let at = points.len().saturating_sub(1);
-    let Some(d) = incoming(points, steps, style.sizes) else { return chosen };
     let straight_on = |(line, steps): &(Vec<Point>, Vec<SidewaysStep>)| {
         // An early step with sharp corners bends at its own start, so the drawn line decides.
         let drawn = pair_centerline(line, steps, style.sizes.span_nm, style.sizes.radius_nm).unwrap_or_else(|_| line.clone());
@@ -298,7 +330,7 @@ pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Poin
         return chosen;
     }
     let flipped = Style { bend: Bend { flipped: !style.bend.flipped, ..style.bend }, ..style };
-    let other = course_to(points, steps, to, flipped, extend);
+    let other = course_along(points, steps, to, flipped, extend, Some(d));
     if straight_on(&other) {
         return other;
     }
@@ -308,17 +340,27 @@ pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Poin
         return chosen;
     }
     let on_line = Point { x_nm: last.x_nm + unit.0 * ahead, y_nm: last.y_nm + unit.1 * ahead };
-    course_to(points, steps, on_line, style, extend)
+    course_along(points, steps, on_line, style, extend, Some(d))
 }
 
 /// The fixed vertices extended to `to` without a change of direction: straight on, with one step
 /// sideways when `to` lies beside that line. With `extend` the new vertex moves ahead until the
 /// step's bends fit, so a small shift needs no aiming; end pads stay where they are. `None` when `to`
-/// is not ahead of the last vertex.
-fn stepped_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
+/// is not ahead of the last vertex. `along`, when given, is the direction to keep instead of the
+/// run's own.
+fn stepped_to(
+    points: &[Point],
+    steps: &[SidewaysStep],
+    to: Point,
+    style: Style,
+    extend: bool,
+    along: Option<(f64, f64)>,
+) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
     let last = *points.last()?;
     let delta = (to.x_nm - last.x_nm, to.y_nm - last.y_nm);
-    let direction = if points.len() > 1 {
+    let direction = if let Some(along) = along {
+        along
+    } else if points.len() > 1 {
         run_direction(points, steps, points.len() - 2)?
     } else {
         // At the pads the route sets off along the axis on which the pointer is farther away.
@@ -597,5 +639,22 @@ mod tests {
         let line = [p(0, 0), p(5_000_000, 0), p(9_000_000, 1_000_000)];
         let (x, y) = incoming(&line, &[SidewaysStep { at: 1, early: false }], sizes(0)).unwrap();
         assert!(x > 0. && (x - y).abs() < 1e-9);
+    }
+
+    /// With offset on, the route leaves a via pair entered diagonally by a late sharp step along that
+    /// diagonal, not along the run before the step: the command refuses a turn at the vias.
+    #[test]
+    fn an_offset_route_leaves_the_vias_along_the_diagonal_it_arrived_on() {
+        let line = [p(0, 0), p(5_000_000, 0), p(9_000_000, 1_000_000)];
+        let arrived = [SidewaysStep { at: 1, early: false }];
+        for flipped in [false, true] {
+            let style = Style { bend: Bend { flipped, ..Bend::default() }, offset: true, sizes: sizes(0) };
+            let (points, steps) = course_from_via(&line, &arrived, p(14_000_000, 5_000_000), style, true);
+            let drawn = pair_centerline(&points, &steps, style.sizes.span_nm, 0).unwrap();
+            let at = drawn.iter().position(|point| *point == line[2]).unwrap();
+            let next = drawn[at + 1];
+            let (x, y) = (next.x_nm - line[2].x_nm, next.y_nm - line[2].y_nm);
+            assert!(x > 0 && x == y, "flipped {flipped}: leaves towards {next:?}");
+        }
     }
 }

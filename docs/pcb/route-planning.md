@@ -581,8 +581,7 @@ route, and the command turns it into two coupled tracks and checks them.
   `positive_side` reports it, looking along the centerline from its first point on screen.
 - **Fan-in and fan-out.** Each track leaves its start pad straight along the centerline until it
   is clear of the pad, steps onto its line at 45°, and the pair runs at its gap from there. With a
-  corner radius the pad-side step can use two opposite arcs. Pair-side convergence and
-  pad escapes without room for those arcs use sharp bends.
+  corner radius the step normally uses two opposite arcs. A transition stays sharp when convergence is set to `"pair"` or a rounded escape cannot clear adjacent copper.
   Where the centerline starts between the pads, the coupled run starts later to make room for
   that; on a short first segment the straight part shrinks, then the step is taken inside the
   pad. With
@@ -861,10 +860,20 @@ on the view's copper worker, and finishing is one undo step.
    clicked one, on the same footprint if it has one there. The pads of these nets are outlined once the
    route has left its start, and a click on a pad of another net is refused with the name of its net. **Enter**, **End** or a double-click finishes
    at the last vertex without end pads.
+4. To route a group from both sides, finish the first half beside its last vertex and start the second
+   at the other pads. Where tracks of all the nets end in the open side by side on this layer, their ends
+   are marked. Near them the route runs to them, in line with the old tracks, and a click finishes there.
+   Where the old tracks lie about as far apart as the **Track gap** would lay the new ones, the new ones
+   take the old half's gap and run straight into them. Others close up or spread to them, up to three
+   times their own width across. Where a net ends there more than once, the ends that lie closest
+   together across are taken. The nets have to lie in the same order in both halves. Rounded bends
+   lay three or more tracks a few nanometres wider apart than the gap, so they cannot meet tracks that
+   lie at the clearance; the pointer then says so, and sharp corners meet them.
 
 **Backspace** takes back the last vertex, then the last pad. **Esc** drops the group, and a second
 **Esc** the tool. A group stays on one layer: **V** says so, and changing the active layer drops the
-unfinished tracks. Vias and track ends can be starts in the command, not yet on the canvas.
+unfinished tracks. Vias and track ends can be starts in the command, not yet on the canvas, and neither
+can vias be ends.
 
 **Track width**, **Track gap** and **Corner radius** take the place of the track and via sizes in the
 ribbon. Each net keeps the width of its own rules until you enter one; the field reads *By net* while

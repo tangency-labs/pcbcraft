@@ -138,18 +138,9 @@ impl Draft {
             Target::Free(point) => self.course_after_join(*point, style, true),
             Target::Pads(ends) => self.course_after_join(ends.midpoint(), style, false),
             Target::Open(open) => {
-                let Sizes { pitch_nm, span_nm, radius_nm } = style.sizes;
-                // The room for a 90° bend of the outer track, and a little for the fans' rounding.
-                let lead_nm = radius_nm + span_nm + 10_000;
                 let (a, b) = (self.start.positive.center, self.start.negative.center);
                 let side_by_side = (a.x_nm - b.x_nm).abs() > (a.y_nm - b.y_nm).abs();
-                let approach = Approach {
-                    near_nm: pitch_nm / 2,
-                    lead_nm,
-                    orthogonal: style.bend.posture == Posture::Orthogonal,
-                    flipped: style.bend.flipped,
-                    exit: if side_by_side { (0, 1) } else { (1, 0) },
-                };
+                let approach = Approach::new(style, side_by_side, 0);
                 match self.points.split_first() {
                     Some((_, from_join)) if !from_join.is_empty() => {
                         let steps = shifted(&self.steps, -1);
@@ -158,9 +149,13 @@ impl Draft {
                         {
                             let mut fixed = from_join.to_vec();
                             let last = from_join[from_join.len() - 1];
+                            if open.straight_from(last, (x, y)) {
+                                fixed.push(open.middle());
+                                return (fixed, steps);
+                            }
                             let lead = Point {
-                                x_nm: last.x_nm + (lead_nm as f64 * x).round() as i64,
-                                y_nm: last.y_nm + (lead_nm as f64 * y).round() as i64,
+                                x_nm: last.x_nm + (approach.lead_nm as f64 * x).round() as i64,
+                                y_nm: last.y_nm + (approach.lead_nm as f64 * y).round() as i64,
                             };
                             if lead != open.middle() {
                                 fixed.push(lead);
@@ -175,8 +170,15 @@ impl Draft {
         }
     }
 
-    fn matches_order(&self, open: &OpenPair) -> bool {
-        open.matches_order([self.start.positive.center, self.start.negative.center], self.points.get(1..).unwrap_or_default())
+    /// Compare lanes using the first fixed run or, before the join is fixed, the proposed
+    /// run to this row. Both snapping and endpoint markers use this decision.
+    fn matches_order(&self, open: &OpenPair, style: Style) -> bool {
+        let pads = [self.start.positive.center, self.start.negative.center];
+        if self.points.len() >= 3 {
+            return open.matches_order(pads, &self.points[1..]);
+        }
+        let (course, _) = self.course(&Target::Open(*open), style);
+        open.matches_order(pads, &course)
     }
 
     /// The layer the route is on after its last via pair; the starting layer without one.
@@ -786,16 +788,15 @@ fn target_at(
     rect: Rect,
     view: BoardView<'_>,
     draft: &Draft,
-    (snap_to_grid, pitch_nm): (bool, i64),
+    (snap_to_grid, style): (bool, Style),
 ) -> (Target, Option<Refusal>) {
     let free = Target::Free(grid_from(pointer, camera, rect, draft.start.midpoint(), snap_to_grid));
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let hit = pad_at(pointer, camera, rect, view, layer);
     if !hit.as_ref().is_some_and(|hit| hit.over)
-        && let Some(open) = draft
-            .open
-            .iter()
-            .find(|open| open.layer == layer && open.fits(pitch_nm) && draft.matches_order(open) && open.under(pointer, camera, rect))
+        && let Some(open) = draft.open.iter().find(|open| {
+            open.layer == layer && open.fits(style.sizes.pitch_nm) && draft.matches_order(open, style) && open.under(pointer, camera, rect)
+        })
     {
         return (Target::Open(*open), None);
     }
@@ -895,7 +896,7 @@ fn pair_menu(
     ui: &mut Ui,
     routing: bool,
     (switch, joined): (bool, bool),
-    pending: bool,
+    (pending, via): (bool, bool),
     offset: bool,
     keys: &[String; 3],
     (corners, corners_key): (Posture, &str),
@@ -904,28 +905,28 @@ fn pair_menu(
         ui.close();
         return Some(PairAction::Cancel);
     }
-    if MenuItem::new("Finish pair").tool_icon(ToolIcon::Pair).shortcut("Enter").enabled(routing).show(ui) {
+    if MenuItem::new("Finish pair").tool_icon(ToolIcon::Pair).shortcut("Enter").enabled(routing && !via).show(ui) {
         return Some(PairAction::Finish);
     }
     if MenuItem::new("Remove last vertex").icon(MenuIcon::Undo).shortcut("Backspace").enabled(routing).show(ui) {
         return Some(PairAction::Back);
     }
-    if MenuItem::new("Switch layer").tool_icon(ToolIcon::Via).shortcut("V").enabled(routing && switch).show(ui) {
+    if MenuItem::new("Switch layer").tool_icon(ToolIcon::Via).shortcut("V").enabled(routing && switch && !pending && !via).show(ui) {
         return Some(PairAction::SwitchLayer);
     }
     let flip = if joined || !routing { "Flip pair posture" } else { "Switch where the tracks converge" };
-    if MenuItem::new(flip).tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
+    if MenuItem::new(flip).tool_icon(ToolIcon::Pair).shortcut("/").enabled(!pending && !via).show(ui) {
         return Some(PairAction::Posture);
     }
-    if MenuItem::new("90° corners").toggle(corners == Posture::Orthogonal).shortcut(corners_key).enabled(!pending).show(ui) {
+    if MenuItem::new("90° corners").toggle(corners == Posture::Orthogonal).shortcut(corners_key).enabled(!pending && !via).show(ui) {
         return Some(PairAction::Corners);
     }
-    if MenuItem::new(if offset { "Turn towards the pointer" } else { "Step sideways" }).shortcut(&keys[2]).enabled(!pending).show(ui) {
+    if MenuItem::new(if offset { "Turn towards the pointer" } else { "Step sideways" }).shortcut(&keys[2]).enabled(!pending && !via).show(ui) {
         return Some(PairAction::Offset);
     }
     menu::separator(ui);
     for (label, shortcut, steps) in [("Larger corner radius", &keys[0], 1), ("Smaller corner radius", &keys[1], -1)] {
-        if MenuItem::new(label).shortcut(shortcut).enabled(!pending).show(ui) {
+        if MenuItem::new(label).shortcut(shortcut).enabled(!pending && !via).show(ui) {
             return Some(PairAction::Radius(steps));
         }
     }
@@ -937,7 +938,7 @@ fn pair_menu(
 /// a route; later clicks fix centerline vertices, and a click on a pad of the pair finishes on
 /// it. Enter or End (`finish`), a double-click or the menu's Finish submits the fixed vertices,
 /// Backspace removes the last one with any via pair on it and `/` flips the posture, or
-/// switches where the tracks converge until the join is fixed. V, the menu's Switch layer, or
+/// switches where the tracks converge until the join is fixed. Clicking compatible open ends finishes the pair there. V, the menu's Switch layer, or
 /// PgUp/PgDn (`via_side`) fixes the pointer's centerline point and puts a via pair there to the
 /// other (or the chosen side's) visible copper layer, reported through `switch_layer` so the
 /// view follows. A changed revision or view, an active layer other than the route's current
@@ -996,7 +997,7 @@ pub(super) fn interact(
             ui,
             routing,
             (switch, joined),
-            state.pair.pending.is_some() || state.pair.via_pending(),
+            (state.pair.pending.is_some(), state.pair.via_pending()),
             state.pair.offset,
             &state.pair.keys,
             (state.corners, &state.corners_key),
@@ -1158,7 +1159,7 @@ pub(super) fn interact(
         }
         return out;
     };
-    let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.sizes().pitch_nm));
+    let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.style(state.corners)));
     if let Some(refusal) = refusal {
         out.error = Some(refusal.message());
         return out;
@@ -1261,14 +1262,15 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         return;
     }
     if let Some((at, _)) = state.pair.pending {
+        state.pair.off_route = None;
         state.pair.target = Some(Target::Free(at));
     } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pair pad whose partner cannot be found is refused, so nothing is previewed there.
-        let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.sizes().pitch_nm));
+        let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.style(state.corners)));
         (state.pair.target, state.pair.off_route) = match refusal {
             None => (Some(target), None),
-            Some(Refusal::OffRoute(reason)) => (Some(target), Some(reason)),
+            Some(Refusal::OffRoute(reason) | Refusal::Blocked(reason)) => (Some(target), Some(reason)),
             Some(Refusal::NoEnds(_)) => (None, None),
         };
     }
@@ -1355,7 +1357,11 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         for at in draft
             .open
             .iter()
-            .filter(|open| open.layer.to_string() == draft.current_layer() && open.fits(pair.sizes().pitch_nm) && draft.matches_order(open))
+            .filter(|open| {
+                open.layer.to_string() == draft.current_layer()
+                    && open.fits(pair.sizes().pitch_nm)
+                    && draft.matches_order(open, pair.style(state.corners))
+            })
             .flat_map(|open| open.ends)
         {
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));
