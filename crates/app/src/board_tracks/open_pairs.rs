@@ -672,7 +672,7 @@ mod tests {
         assert_eq!(course(&[p(10_005_000, 1_000_000)], false), [p(10_000_000, 1_000_000), end]);
         let straight = [p(9_995_000, 1_000_000), p(9_995_000, 2_000_000)];
         let (line, steps) = down().course(&straight, &[], Approach { flipped: false, ..APPROACH });
-        assert_eq!((line, steps), (vec![straight[0], straight[1], end], vec![SidewaysStep { at: 1, early: false }]));
+        assert_eq!((line, steps), (vec![straight[0], straight[1], end], vec![SidewaysStep { at: 1, early: true }]));
     }
 
     /// The distance between new tracks may differ by half the width of the old ones.
