@@ -219,6 +219,43 @@ pub fn routing_clearance(p: &Painter, [a, b]: [Pos2; 2], width: f32, clearance: 
     p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
+/// Paint a previewed route as one line through `points`, in the previews' lighter `color`, or the
+/// clearance around it when `clearance` is given. Segments drawn one by one overlap at their
+/// joints, which shows as a row of dots along a curve when the ink is see-through. Both ends are
+/// round, like the ends of the track it becomes.
+pub fn routing_path(p: &Painter, points: Vec<Pos2>, width: f32, clearance: Option<f32>, color: Color32) {
+    routing_path_section(p, points, width, clearance, color, [true, true]);
+}
+
+/// Only exposed ends get a cap. Adjacent spans share their cross section.
+pub fn routing_path_section(p: &Painter, mut points: Vec<Pos2>, width: f32, clearance: Option<f32>, color: Color32, caps: [bool; 2]) {
+    // Points closer than this make spikes in a wide see-through line, as where two arcs almost meet.
+    let last = points.last().copied();
+    points.dedup_by(|next, kept| next.distance(*kept) < 0.25);
+    if let (Some(last), Some(end)) = (last, points.last_mut()) {
+        *end = last;
+    }
+
+    if points.len() < 2 {
+        return;
+    }
+    let width = width.max(1.);
+    let stroke = match clearance {
+        Some(clearance) => Stroke::new(width + 2. * clearance, canvas_scheme::active().text.gamma_multiply(0.19)),
+        None => Stroke::new(width, copper_emphasis(color, Some(true))),
+    };
+    let last = points.len() - 1;
+    for (exposed, (end, inner)) in caps.into_iter().zip([(points[0], points[1]), (points[last], points[last - 1])]) {
+        if !exposed {
+            continue;
+        }
+        let outward = (end - inner).angle();
+        let cap = (0..=12).map(|step| end + egui::Vec2::angled(outward + std::f32::consts::PI * (step as f32 / 12. - 0.5)) * stroke.width / 2.);
+        p.add(Shape::convex_polygon(cap.collect(), stroke.color, Stroke::NONE));
+    }
+    p.add(Shape::line(points, stroke));
+}
+
 /// Paint the projected finished opening without a copper annulus or pad label.
 pub fn non_plated_hole(p: &Painter, center: Pos2, radius: f32, selected: bool) {
     let s = canvas_scheme::active();

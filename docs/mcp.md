@@ -69,9 +69,13 @@ destination creates a ZIP; other destinations create a new working folder. See
 Open **Assistant** from the chat icon next to Preferences or press
 **Ctrl+Shift+A** (**Cmd+Shift+A** on Mac). Drag the title to switch sides,
 drag the inside edge to resize, or use **Pop out Assistant** to move the chat
-into its own window. **Dock Assistant** returns it to the workspace.
+into its own window. **Dock Assistant** returns it to the workspace. The minimized strip shows
+when the agent is working or waiting for your approval.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
+
+Right-click the draft to cut or copy selected text, or paste at the cursor.
+Right-click a message or reply to copy its full text, including Markdown formatting.
 
 [![The native Assistant panel with the agent chooser and Connect button.](book/images/assistant.png)](book/images/assistant.png)
 
@@ -88,7 +92,8 @@ dropdown when it lists them, and the chosen model is remembered for that agent.
 The agent works on the open project through its own live MCP connection, which PCBCraft starts
 for the chat and revokes when it disconnects. It runs the same commands as the menus and any MCP
 client (see [Live MCP](#live-mcp-in-the-desktop-editor)), so every edit shows at once and is one
-**Undo**; the conversation notes each edit. Its own shell and file tools are turned off where
+**Undo** step. Expand a group of completed actions to inspect each tool call and edit. Failed calls
+show a short reason when the agent supplies one. The agent’s shell and file tools are turned off where
 the agent allows it. `pcbcraft-cli` must be beside the PCBCraft program (as in `target/debug`)
 for the agent to reach the project. The agent starts it as
 `pcbcraft-cli mcp --connect PORT --token-file FILE --wait 300`: the endpoint's credential stays in a
@@ -289,7 +294,12 @@ single-sheet projects; ambiguous and unknown targets are refused. `sheet.create`
 `sheet.rename` and `sheet.delete` use the same project-wide undo history as edits.
 `sheet.set_page` sets a sheet's `paper` (`a4` to `a0`) and `orientation`
 (`landscape` or `portrait`), keeping the paper's top-left corner unless `at` moves
-it; each inspected sheet reports its `page`.
+it; each inspected sheet reports its `page`. Sheet coordinates have no top-left
+origin: `page.at_nm` is the paper's top-left corner. When `schematic.place_symbol`,
+`schematic.place_part`, `schematic.place_unit` or `schematic.place_resistor` puts a
+symbol's centre outside the paper (with `units`, only the anchor `x_nm`/`y_nm` is
+checked), the placement is kept and the reply carries `off_sheet` with that point and
+the paper's `top_left_nm` and `bottom_right_nm`.
 `sheet.set_template` gives a sheet a frame template (`template`
 `{library, name, revision}` from `template.list`) or a plain border (`template:
 null`); the paper stays put. `template.list` needs no open project.
@@ -452,7 +462,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
 | `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
-| `app.library_new`, `app.library_fork_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
+| `app.library_new`, `app.library_fork_selected`, `app.library_edit_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, editing the library item of a selected placed part, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
 | `pcb.choose_test_points` | Mark existing pads and vias as test points for `purpose` (`assembly` or `fabrication`) on one `side`, so that each net has `per_net` of them (default 1). `spacing_nm` and `land_nm` are required; `part_clearance_nm`, `edge_clearance_nm` and `nets` are optional. Existing marks are kept. One undo step; the result has `test_points` with the added points and the nets left short with reasons. `dry_run: true` changes nothing. See [choosing test points](pcb/test-points.md) |
 | `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step; without `pitch_nm` the result lists them in `dragged_tracks` and lists courtyard overlaps with neighbours as warnings in `courtyard_overlaps`. `dry_run: true` returns those reports, also with `pitch_nm`, without changing anything |
@@ -623,11 +633,13 @@ kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 
 `pcb.tune_track_length` replaces one straight track segment with a meander of
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
-to `target_length_nm`, in one undo step through `pcb.replace_track_path`.
+to `target_length_nm`, or a matching-group `member` to its `group`'s target as
+`pcb.matching_group_report` computes it, in one undo step through `pcb.replace_track_path`.
 `side` is seen looking from the segment's start point to its end point on
 screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
 that would break clearance, the spacing to same-net copper the segment does not
-already touch, or the board edge clearance are
+already touch, or the board edge clearance, or that would reach into a pad or via
+the segment already joins, are
 refused, naming what the bump would reach; [Length tuning](pcb/length-tuning.md)
 lists each refusal and what it reports. A segment or range too short and a length outside the amplitude
 limits are refused with a reason too. The reply reports the bumps, the
@@ -650,11 +662,24 @@ using or changing the board's rules; see
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to
 `end_positive`/`end_negative`, in one undo step. Bends are mitred so the gap
-stays constant. Pads off the pair's nets, a gap below the clearance between the
-nets, a bend too tight for the pitch and copper or board edge within clearance
-are refused, naming the cause. The reply reports both paths, coupled and fan-in
-lengths and each net's routed length; see
+stays constant, or with `corner_radius_nm` become arcs about one centre,
+and pad and via steps can use smaller arcs or stay sharp when space is tight.
+Pair-side convergence keeps the pad fan sharp. A segment listed
+in `sideways_steps` may have any angle: its second point says how far ahead and to the side
+the route goes, and the bends are worked out. Optional `layer_changes` (as for `pcb.add_tracks`) put a through
+via pair on a centerline vertex and continue on another copper layer. Pads off
+the pair's nets, a gap below the clearance between the nets, a bend too tight
+for the pitch, a via pair without room for its pitch or on a layer no via spans,
+and copper or board edge within clearance are refused, naming the cause. The
+reply reports both paths, coupled and fan-in lengths, the via pairs, lengths
+with via barrels and each net's routed length; see
 [Differential pairs](pcb/route-planning.md#differential-pairs).
+
+`pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`
+apart, in one undo step. `starts` lists a pad, via or track end for each net and
+`ends` optionally the matching far ends. Tracks keep the order of their starts; an
+order that would make two nets cross is refused and names them. See
+[Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).
 
 ## Board regions
 

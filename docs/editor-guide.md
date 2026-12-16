@@ -1219,8 +1219,18 @@ left-click without **Shift** still places all previewed sections. Because route
 previews stay on the active copper layer and vias are added only on **V** / **PgUp** /
 **PgDn**, **Place next section** never places a via or layer change after the first
 section. Use **/**
-to flip whether the diagonal comes first. Click a copper connection, double-click
+to flip whether the diagonal comes first. **Ctrl+/** switches between 45° and 90° corners for the
+sections that follow, also within a route; at 90°, **/** flips whether the vertical leg comes
+first. The routing menu has the same switch as **90° corners**, and **Router Settings** as **Track
+corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
+
+**Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
+**.** and **,** make it larger and smaller, and so does the wheel over the canvas with
+**Alt** held. Every corner of
+the route gets the radius, also those already placed. A corner without room or clearance for it gets
+the largest radius that fits, or stays sharp. On boards with teardrops, set the radius to zero before routing bends
+([how it is chosen](pcb/route-planning.md#rounded-corners)).
 
 The route preview uses a lighter shade of each segment's copper layer color. A
 halo shows the default copper clearance (0.2 mm) around the draft tracks and vias.
@@ -1233,7 +1243,7 @@ width field sets the pad diameter and drill (0.6 mm and 0.3 mm by default).
 **Backspace** removes the last via, returning to the previous layer, or else the
 last vertex. Right-click a point on the board and choose **Finish track** to
 validate and finish the route at that target. The menu also offers Place next
-section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, and Cancel. **Esc** or **Cancel**
+section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, 90° corners, the two corner radius steps, and Cancel. **Esc** or **Cancel**
 drops the unfinished route, and a second **Esc** exits the tool. The whole route
 is one Undo step. When copper
 joins two terminals of a net, their airwire disappears. A route that would connect
@@ -1443,6 +1453,16 @@ empty canvas to clear the probe. An edit, Undo or Redo also clears it so a probe
 Starting a route temporarily emphasizes its contact's net or copper island. The net
 probe returns when the route draft ends.
 
+To route both tracks of a saved differential pair together, choose **Layout → Route → Pair**
+or press **6**. Click a pad of the pair, click centerline vertices, and click a pad of the pair
+at the far end to finish there, or press **Enter**, **End** or double-click to finish at the last
+vertex. **Pair width**, **Pair gap** and **Corner radius** sit in the ribbon while the tool is
+armed; a radius of at least half the track width bends both tracks in arcs about one centre, and 0
+keeps the corners sharp. **.** and **,**, or the wheel over the canvas with **Alt** held, change the radius while
+you route. **O** shifts the route sideways without changing its direction, and back. The preview is
+the command's dry run, and a refusal is explained in the status bar; see
+[Interactive pair routing](pcb/route-planning.md#interactive-pair-routing).
+
 **Analyze → Measure** (**Ctrl+Shift+M**) is a ruler that never edits the board.
 Click a start point, then an end point; both snap to a nearby pad center, track end or
 via, otherwise to the grid. The ruler shows the length and its horizontal and vertical
@@ -1507,7 +1527,7 @@ end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments (and any now-redundant
+`remove_loops: true` deletes the redundant old segments, arcs included (and any now-redundant
 internal vias, reporting any removed authored teardrops in `removed_teardrops`)
 of the cycle closed by the new route in the same undo step, leaving pad
 connectivity and copper outside the cycle unchanged; a ring that already had two

@@ -186,7 +186,8 @@ A field added to a command's result is compatible: clients ignore result
 fields they do not know, and existing fields keep their meaning. For example,
 `pcb.add_tracks` returns `track_ids` (the route's segments in path order),
 `via_ids` (layer-change vias, in vertex order) and `replacement_track_ids` (new
-legs split from shoved tracks by `replacements`), `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
+legs split from shoved tracks by `replacements`), and with `corner_radius_nm` also
+`reduced_corners` and, once published, `arc_ids`; `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
 `zone_id` and `pcb.add_drawing` returns `drawing_id`, beside the
 `revision` it already returned; see [headless MCP](headless-mcp.md). This needs
 no change to the snapshot or to `COMMAND_API_VERSION`.
