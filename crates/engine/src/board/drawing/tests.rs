@@ -625,6 +625,7 @@ fn non_square_text_aligns_the_physical_stroke_with_its_anchor() {
     let anchor = Point { x_nm: 2_000_000, y_nm: 4_000_000 };
     let radius = 75_000;
     let mut drawing = Drawing {
+        code: None,
         id: Uuid::nil(),
         layer: Uuid::nil(),
         points: vec![anchor],
@@ -744,4 +745,223 @@ fn clipboard_14_coexists_with_13_standalone_board_text() {
     assert_eq!(pasted_curved.arcs.len(), 2);
     assert_eq!(pasted_curved.arcs[0].center, pasted_curved.arcs[1].center);
     assert_ne!(pasted_curved.arcs[0].center, Point { x_nm: 20_000_000, y_nm: 10_000_000 });
+}
+
+/// A board with a code and Keep layout saves both under the code format, and deleting the code
+/// leaves the board in the Keep layout format.
+#[test]
+fn a_code_and_keep_layout_share_the_code_format() {
+    let mut s = session(true, false);
+    let code = add_code(&mut s, "A1");
+    s.execute("pcb.set_dimension_follow", &json!({"mode":"keep_layout","expected_revision":s.revision()})).unwrap();
+    let saved_board = |s: &Session| -> Value {
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+        serde_json::from_slice(&saved[&crate::persistence::test_board_path(&saved)]).unwrap()
+    };
+    let both = saved_board(&s);
+    assert_eq!((&both["format"], &both["dimension_follow"]), (&json!("pcbcraft-board/91"), &json!("keep_layout")));
+    s.apply(DELETE_DRAWING, &json!({"drawing":code,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(saved_board(&s)["format"], "pcbcraft-board/90");
+}
+
+/// Add a silkscreen code and return its ID.
+fn add_code(s: &mut Session, content: &str) -> Uuid {
+    let layers = s.project().unwrap().boards().next().unwrap().layers();
+    let silk = layers.iter().find(|l| l.purpose == LayerPurpose::Silkscreen && l.side == Some(super::super::setup::Side::Front)).unwrap().id;
+    s.apply(
+        ADD_DRAWING,
+        &json!({"layer":silk,"points":[{"x_nm":1_000_000,"y_nm":2_000_000}],"closed":false,
+            "code":{"symbology":"qr","content":content,"module_nm":300_000},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.project().unwrap().boards().next().unwrap().drawings().iter().find(|drawing| drawing.code.is_some()).unwrap().id
+}
+
+/// A code saves only its text and settings under its own board format, which no other board uses,
+/// and reaches the silkscreen Gerber as one dark region per derived rectangle.
+#[test]
+fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
+    let mut s = session(true, false);
+    s.apply(ADD_DRAWING, &json!({"layer":edge(&s),"points":points(),"closed":true,"expected_revision":s.revision()})).unwrap();
+    let empty = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before = s.project().unwrap().boards().next().unwrap().fabrication_outputs().unwrap();
+    add_code(&mut s, "https://example.com/board");
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    let path = crate::persistence::test_board_path(&saved);
+    let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/91");
+    let relabelled = |documents: &BTreeMap<String, Vec<u8>>, format: &str| {
+        let mut documents = documents.clone();
+        let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
+        board["format"] = json!(format);
+        documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+        decode_documents(&documents).unwrap_err()
+    };
+    assert!(
+        relabelled(&saved, "pcbcraft-board/85")
+            .contains("code drawings require board format pcbcraft-board/91, pcbcraft-board/92 or pcbcraft-board/93")
+    );
+    let mut limited = Session::default();
+    limited.open_snapshot(s.snapshot().unwrap());
+    let runs = json!([{"classes":[null, null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000}]);
+    let limited_board = limited.project().unwrap().board_target().unwrap().board;
+    let rules =
+        json!({"board":limited_board,"rules":crate::board::rules::Values::default(),"parallel_runs":runs,"expected_revision":limited.revision()});
+    limited.apply(crate::SET_RULES, &rules).unwrap();
+    let both = encode_documents(limited.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&both[&path]).unwrap()["format"], "pcbcraft-board/92", "a limit carries the code");
+    assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
+    assert!(
+        relabelled(&empty, "pcbcraft-board/91")
+            .contains("code drawings require board format pcbcraft-board/91, pcbcraft-board/92 or pcbcraft-board/93")
+    );
+    // A saved centre at the end of the integer range is refused before the bounds are added to it.
+    for (axis, value) in [("x_nm", i64::MIN), ("y_nm", i64::MAX)] {
+        let mut documents = saved.clone();
+        let mut board = board.clone();
+        let items = board["graphics"]["items"].as_array_mut().unwrap();
+        items.iter_mut().find(|item| item.get("code").is_some()).unwrap()["points"][0][axis] = json!(value);
+        documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+        assert!(decode_documents(&documents).is_err(), "{axis} {value}");
+    }
+
+    let view = s.project().unwrap().boards().next().unwrap();
+    let drawing = view.drawings().into_iter().find(|drawing| drawing.code.is_some()).unwrap();
+    let ink = view.drawing_code_ink(&drawing);
+    let after = view.fabrication_outputs().unwrap();
+    let changed: Vec<_> = before.iter().zip(after).filter(|(old, new)| old.contents != new.contents).map(|(_, new)| new).collect();
+    assert_eq!(changed.len(), 1);
+    assert!(changed[0].name.contains("Silkscreen_Top"));
+    assert_eq!(changed[0].contents.matches("G36*").count(), ink.len());
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), empty);
+}
+
+/// A code belongs on silkscreen, takes no other artwork settings, and keeps its settings when only
+/// its position changes.
+#[test]
+fn a_code_refuses_other_artwork_settings_and_keeps_its_own_when_moved() {
+    let mut s = session(true, false);
+    let id = add_code(&mut s, "A1");
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let code = json!({"symbology":"qr","content":"A1","module_nm":300_000});
+    let at = json!([{"x_nm":0,"y_nm":0}]);
+    let refused = json!({"layer":edge(&s),"points":at,"closed":false,"code":code,"expected_revision":s.revision()});
+    s.apply(ADD_DRAWING, &refused).unwrap_err();
+    for (key, value) in [
+        ("points", points()),
+        ("closed", json!(true)),
+        ("stroke_nm", json!(150_000)),
+        ("code", json!({"symbology":"qr","content":"","module_nm":300_000})),
+        ("code", json!({"symbology":"qr","content":"A1","module_nm":1})),
+        ("points", json!([{"x_nm":crate::schematic::MAX_CENTER_NM,"y_nm":0}])),
+    ] {
+        let mut params = json!({"drawing":id,"points":at,"closed":false,"expected_revision":s.revision()});
+        params[key] = value;
+        s.apply(SET_DRAWING, &params).unwrap_err();
+    }
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
+    s.apply(SET_DRAWING, &json!({"drawing":id,"points":at,"closed":false,"expected_revision":s.revision()})).unwrap();
+    let moved = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|drawing| drawing.id == id).unwrap();
+    assert_eq!((moved.points[0], moved.code.unwrap().content.as_str()), (Point { x_nm: 0, y_nm: 0 }, "A1"));
+}
+
+/// A copied code needs its own clipboard format, and a turned paste turns the code with it.
+#[test]
+fn a_copied_code_turns_with_the_paste() {
+    use crate::board::clipboard::{BoardFragment, BoardSelection, PASTE};
+    let mut s = session(true, false);
+    let id = add_code(&mut s, "A1");
+    let text = BoardFragment::capture(s.project().unwrap(), &BoardSelection { drawings: [id].into(), ..Default::default() }, false)
+        .unwrap()
+        .to_text()
+        .unwrap();
+    assert!(text.contains("pcbcraft-clipboard/15"));
+    assert_eq!(BoardFragment::from_text(&text).unwrap().to_text().unwrap(), text);
+    for other in ["pcbcraft-clipboard/13", "pcbcraft-clipboard/14"] {
+        assert!(BoardFragment::from_text(&text.replace("pcbcraft-clipboard/15", other)).is_err());
+    }
+    s.apply(PASTE, &json!({"text":text,"x_nm":9_000_000,"y_nm":9_000_000,"rotation":90,"expected_revision":s.revision()})).unwrap();
+    let drawings = s.project().unwrap().boards().next().unwrap().drawings();
+    let turns: BTreeSet<_> = drawings.iter().filter_map(|drawing| drawing.code.as_ref()).map(|code| code.rotation_deg).collect();
+    assert_eq!(turns, [0, 90].into());
+}
+
+/// The code holds the filled-in project parameter while the file keeps the expression.
+#[test]
+fn a_code_encodes_the_resolved_project_parameter() {
+    let mut s = session(true, false);
+    let id = add_code(&mut s, "${BATCH}");
+    s.apply(crate::parameters::SET, &json!({"scope":"project","name":"BATCH","value":"2026-12","expected_revision":s.revision()})).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let drawing = view.drawings().into_iter().find(|drawing| drawing.id == id).unwrap();
+    assert_eq!(drawing.code.as_ref().unwrap().content, "${BATCH}");
+    let written = code::Code { content: "2026-12".into(), ..drawing.code.clone().unwrap() };
+    assert_eq!(view.drawing_code_ink(&drawing), written.ink(drawing.points[0]));
+}
+
+#[test]
+fn a_code_that_grows_past_the_coordinate_limit_keeps_its_original_ink_and_gerber() {
+    let mut s = session(true, false);
+    let outline = json!([
+        {"x_nm":750_000_000,"y_nm":-100_000_000},
+        {"x_nm":980_000_000,"y_nm":-100_000_000},
+        {"x_nm":980_000_000,"y_nm":100_000_000},
+        {"x_nm":750_000_000,"y_nm":100_000_000}
+    ]);
+    s.apply(ADD_DRAWING, &json!({"layer":edge(&s),"points":outline,"closed":true,"expected_revision":s.revision()})).unwrap();
+    let id = add_code(&mut s, "${BATCH}");
+    let centre = Point { x_nm: 900_000_000, y_nm: 0 };
+    let at = json!([{"x_nm":centre.x_nm,"y_nm":centre.y_nm}]);
+    let code = json!({"symbology":"qr","content":"${BATCH}","module_nm":code::MAX_MODULE_NM});
+    s.apply(SET_DRAWING, &json!({"drawing":id,"points":at,"code":code,"closed":false,"expected_revision":s.revision()})).unwrap();
+    let top_silkscreen =
+        |view: BoardView<'_>| view.fabrication_outputs().unwrap().into_iter().find(|file| file.name.contains("Silkscreen_Top")).unwrap().contents;
+    let original = top_silkscreen(s.project().unwrap().boards().next().unwrap());
+    assert!(original.contains("G36*"));
+
+    let value = "x".repeat(code::MAX_CONTENT_BYTES);
+    s.apply(crate::parameters::SET, &json!({"scope":"project","name":"BATCH","value":value,"expected_revision":s.revision()})).unwrap();
+    let view = s.project().unwrap().boards().next().unwrap();
+    let drawing = view.drawings().into_iter().find(|drawing| drawing.id == id).unwrap();
+    let authored = drawing.code.as_ref().unwrap();
+    let expanded = code::Code { content: value, ..authored.clone() };
+    assert!(expanded.validate().is_ok());
+    assert!(!crate::wire::valid_point(&expanded.bounds(centre).unwrap().max));
+    assert_eq!(view.resolved_code(authored, Some(centre)).as_ref(), authored);
+    assert_eq!(view.drawing_code_ink(&drawing), drawing.code_ink());
+    assert_eq!(top_silkscreen(view), original);
+}
+
+/// A code decides the board format whether it is saved before or after a drawing with arcs.
+#[test]
+fn a_code_beside_an_arc_saves_in_either_order() {
+    let mut s = session(true, false);
+    let layer = edge(&s);
+    let p = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    s.apply(
+        ADD_DRAWING,
+        &json!({"layer":layer,"points":[p(5_000_000, 0),p(0, 5_000_000)],"arcs":[{"edge":0,"center":p(0, 0),"direction":"clockwise"}],
+            "closed":false,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    add_code(&mut s, "A1");
+    let mut first = BTreeSet::new();
+    for _ in 0..2 {
+        let mut project = (*s.snapshot().unwrap()).clone();
+        let items = &mut std::sync::Arc::make_mut(&mut project.board).drawings.as_mut().unwrap().items;
+        let [one, two] = &mut items[..] else { panic!("two drawings") };
+        std::mem::swap(&mut one.id, &mut two.id);
+        items.sort_by_key(|drawing| drawing.id);
+        first.insert(items[0].code.is_some());
+        s.open_snapshot(std::sync::Arc::new(project));
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        let board: Value = serde_json::from_slice(&saved[&crate::persistence::test_board_path(&saved)]).unwrap();
+        assert_eq!(board["format"], "pcbcraft-board/91");
+        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    }
+    assert_eq!(first.len(), 2, "both orders were saved");
 }

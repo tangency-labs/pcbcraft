@@ -2,6 +2,22 @@ use super::{CoordinateFrame, Layer, LayerRole, Mark, PadMarks, add, charge, coor
 use crate::schematic::Point;
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Most coordinates of one region contour outside a pour, its closing point included, counted as
+/// written, before arcs are flattened. The writer's longest is a filled board drawing; footprint
+/// circles are 96-sided.
+const MAX_REGION_COORDINATES: usize = crate::board::drawing::MAX_FILLED_POINTS + 1;
+/// Most points of one region contour outside a pour once its arcs are flattened. Each arc counts
+/// once against [`MAX_REGION_COORDINATES`] but flattens to up to 1024 points; the crossing check
+/// of a longer contour than this would cost more than the whole review budget (`MAX_MARKS`), so
+/// it is refused while it is read.
+pub(super) const MAX_REGION_VERTICES: usize = 11_313;
+/// Longest contour filled by ear clipping, whose work grows with the cube of its length. Longer
+/// contours use the pour sweep after the same crossing check, and both charge their work to the
+/// mark budget.
+const MAX_CLIPPED_COORDINATES: usize = 64;
+/// Edge tests or sweep visits charged as one mark of the review budget.
+const TESTS_PER_MARK: usize = 64;
+
 enum Aperture {
     Circle(i64),
     Rectangle([i64; 2]),
@@ -25,7 +41,10 @@ struct Plot {
     macros: BTreeMap<String, Arc<[Mark]>>,
     selected: Option<u32>,
     at: Option<Point>,
+    /// An open region outside a pour: its one contour, with arcs flattened for display.
     region: Option<Vec<Point>>,
+    /// Coordinates written in the open region, each arc counted once before it is flattened.
+    region_coordinates: usize,
     /// An open copper pour region: its contours, with arcs flattened for display.
     pour: Option<Vec<Vec<Point>>>,
     /// Vertices in the open pour, counted as they are added.
@@ -135,8 +154,9 @@ impl Plot {
                 self.linear = true;
                 self.arc = None;
             }
-            // Circular outlines outside regions, and pour arcs; a region stays linear.
-            "G02*" | "G03*" if self.multi_quadrant && self.calibrated() && self.region.is_none() => {
+            // Circular outlines, and the arcs of pour and pad regions (§4.10.2 allows G02 and
+            // G03 inside a region).
+            "G02*" | "G03*" if self.multi_quadrant && self.calibrated() => {
                 self.linear = false;
                 self.arc = Some(record == "G02*");
             }
@@ -156,6 +176,7 @@ impl Plot {
                     self.pour_vertices = 0;
                 } else {
                     self.region = Some(Vec::new());
+                    self.region_coordinates = 0;
                 }
             }
             "G37*" if self.pour.is_some() => {
@@ -170,10 +191,22 @@ impl Plot {
             }
             "G37*" => {
                 let mut vertices = self.region.take().ok_or("No open region")?;
-                if vertices.len() < 3 || vertices.first() != vertices.last() {
+                // As for a pour, the region must end in linear mode: the writer restores G01 first.
+                if !self.linear || vertices.len() < 3 || vertices.first() != vertices.last() {
                     return Err("Gerber region is open".into());
                 }
-                vertices.pop();
+                vertices.dedup();
+                while vertices.len() > 1 && vertices.first() == vertices.last() {
+                    vertices.pop();
+                }
+                if vertices.len() >= MAX_CLIPPED_COORDINATES {
+                    charge(budget, crossing_charge(vertices.len()))?;
+                    if crosses_itself(&vertices) {
+                        return Err("Gerber region has crossing edges".into());
+                    }
+                    vertices.push(vertices[0]);
+                    return trapezoids(&[vertices], &mut self.marks, budget);
+                }
                 for triangle in triangulate(vertices)? {
                     add(&mut self.marks, Mark::Polygon(Box::new(triangle)), budget)?;
                 }
@@ -255,8 +288,11 @@ impl Plot {
         Ok(())
     }
 
-    /// Interpret a move, linear stroke, circular outline, flash or single-contour region vertex.
-    /// An arc carries I/J offsets to its centre and becomes the display chords of its outline.
+    /// Interpret a move, linear stroke, circular outline, flash or single-contour region vertex,
+    /// refusing a region longer than [`MAX_REGION_COORDINATES`].
+    /// An arc carries I/J offsets to its centre and becomes the display chords of its outline; in
+    /// a region it becomes chords of the contour, checked and flattened as a pour arc is. A region
+    /// starts with D02 and continues with D01, and only an arc may carry I/J.
     fn draw(&mut self, record: &str, budget: &mut usize) -> Result<(), String> {
         let (position, operation) = record.split_once('D').ok_or("Expected explicit Gerber operation")?;
         let (position, offset) = match position.split_once('I') {
@@ -266,10 +302,22 @@ impl Plot {
         let p = xy(position, coordinate)?;
         let previous = self.at.replace(p);
         if let Some(region) = self.region.as_mut() {
-            if region.len() >= 64 || offset.is_some() || (if region.is_empty() { operation != "02*" } else { operation != "01*" }) {
+            if self.region_coordinates >= MAX_REGION_COORDINATES {
                 return Err("Unsupported Gerber region contour".into());
             }
-            region.push(p);
+            match (operation, self.arc, offset, region.is_empty()) {
+                ("02*", None, None, true) | ("01*", None, None, false) => region.push(p),
+                ("01*", Some(clockwise), Some(offset), false) => {
+                    let start = previous.ok_or("No starting point for arc")?;
+                    let center = arc_center(start, p, offset)?;
+                    flatten(region, start, p, center, clockwise);
+                }
+                _ => return Err("Unsupported Gerber region contour".into()),
+            }
+            if region.len() > MAX_REGION_VERTICES {
+                return Err("Unsupported Gerber region contour".into());
+            }
+            self.region_coordinates += 1;
             return Ok(());
         }
         // The writer moves and flashes without I/J offsets; one here belongs to an arc, which a
@@ -567,9 +615,6 @@ fn flatten(contour: &mut Vec<Point>, start: Point, end: Point, center: Point, cl
 /// Staggered holes can still keep many edges active in every band, so the sweep charges the
 /// mark budget for its active-edge visits as it goes and stops as soon as the budget runs out.
 pub(super) fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget: &mut usize) -> Result<(), String> {
-    /// Active-edge visits charged as one mark, which bounds the sweep to this many visits per
-    /// unit of the review budget.
-    const VISITS_PER_MARK: usize = 64;
     struct Edge {
         low: Point,
         high: Point,
@@ -612,8 +657,8 @@ pub(super) fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget:
             next += 1;
         }
         visits += active.len();
-        charge(budget, visits / VISITS_PER_MARK)?;
-        visits %= VISITS_PER_MARK;
+        charge(budget, visits / TESTS_PER_MARK)?;
+        visits %= TESTS_PER_MARK;
         let middle = (bottom as f64 + top as f64) / 2.;
         active.sort_by(|&a, &b| x_at(&edges[a], middle).total_cmp(&x_at(&edges[b], middle)));
         let (mut spans, mut winding, mut left) = (Vec::new(), 0, 0);
@@ -654,7 +699,14 @@ pub(super) fn trapezoids(contours: &[Vec<Point>], marks: &mut Vec<Mark>, budget:
     Ok(())
 }
 
-/// Compare each pair of nonconsecutive edges in a short closed contour.
+/// Review budget the crossing check of a closed contour of `vertices` points takes: one mark per
+/// [`TESTS_PER_MARK`] pairs of edges. A pair count that does not fit in `usize` (65 536 points on
+/// a 32-bit target such as the browser build) takes more than any budget instead of wrapping.
+pub(super) fn crossing_charge(vertices: usize) -> usize {
+    vertices.checked_mul(vertices).map_or(usize::MAX, |pairs| pairs / 2 / TESTS_PER_MARK)
+}
+
+/// Compare each pair of nonconsecutive edges in a closed contour without repeated points.
 /// Strictly opposite turns on both edges detect crossings between their interiors.
 fn crosses_itself(points: &[Point]) -> bool {
     let edges = points.iter().copied().zip(points.iter().copied().cycle().skip(1));

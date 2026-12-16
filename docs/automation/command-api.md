@@ -150,7 +150,10 @@ Without references or unevaluated keywords, the rules are:
   where loosening it refuses calls), a property added to an object that
   accepted unknown names (a call may already pass that name with another
   value), a changed `prefixItems` length or a tightened child, any `oneOf`
-  change (a value may then match two alternatives), any
+  change (a value may then match two alternatives) unless no value can match
+  two of them: `null` beside one other type, or objects told apart by a
+  required text `const`, alone or beside one `null` arm, compare as ordinary
+  schemas, so appending such an object is compatible, any
   change under a keyword compared as a whole (`not`, `allOf`, `$ref`, `if`,
   `then`, `else`, `patternProperties`, `dependentRequired`,
   `dependentSchemas`, `dependencies`), and any change under a keyword without
@@ -186,7 +189,7 @@ For [class-to-class clearance](../formats/net-classes.md#class-to-class-clearanc
 `net_classes.create` and `net_classes.update` accept optional `clearance_to`,
 and pair results include `class_pairs` only when an entry applies.
 `net_classes.remove` refuses to remove a class named by another class's
-`clearance_to` even with `rebind`, which only rebinds net assignments. Because
+`clearance_to` even with `rebind`, which rebinds net assignments and parallel run limits. Because
 the refusal applies only to these new references, the command API
 version does not change.
 
@@ -194,7 +197,8 @@ A field added to a command's result is compatible: clients ignore result
 fields they do not know, and existing fields keep their meaning. For example,
 `pcb.add_tracks` returns `track_ids` (the route's segments in path order),
 `via_ids` (layer-change vias, in vertex order) and `replacement_track_ids` (new
-legs split from shoved tracks by `replacements`), `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
+legs split from shoved tracks by `replacements`), and with `corner_radius_nm` also
+`reduced_corners` and, once published, `arc_ids`; `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
 `zone_id` and `pcb.add_drawing` returns `drawing_id`, beside the
 `revision` it already returned; see [headless MCP](headless-mcp.md). This needs
 no change to the snapshot or to `COMMAND_API_VERSION`.

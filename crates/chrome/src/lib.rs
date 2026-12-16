@@ -29,6 +29,7 @@ pub mod home;
 pub mod i18n;
 pub mod library_sources;
 pub mod library_workspace;
+pub mod loading_mark;
 pub mod menu;
 mod movable_modal;
 pub mod net_label;
@@ -53,10 +54,34 @@ pub mod units;
 pub mod workspace;
 
 pub use menu::MenuItem;
-pub use solidcraft_ui_kit::{chord_label, chord_label_for_platform};
 pub use theme::Tokens;
 
 pub mod board_setup;
+
+/// A stored chord as menus and tooltips name it on this platform; see [`chord_label_for_platform`].
+pub fn chord_label(key: &str) -> String {
+    chord_label_for_platform(key, cfg!(target_os = "macos"))
+}
+
+/// The toolkit's label for a stored chord, with a punctuation key shown as its character: the
+/// keymap stores `Ctrl+Slash`, and people look for `Ctrl+/`. `Plus` and `Minus` keep their names,
+/// since a sign would read as part of the chord, and so does `Backtick`, which is hard to see.
+pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
+    let label = solidcraft_ui_kit::chord_label_for_platform(key, mac);
+    let (modifiers, name) = label.rsplit_once('+').map_or(("", label.as_str()), |(modifiers, name)| (modifiers, name));
+    let character = match name {
+        "Slash" => "/",
+        "Backslash" => "\\",
+        "Period" => ".",
+        "Comma" => ",",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "OpenBracket" => "[",
+        "CloseBracket" => "]",
+        _ => return label,
+    };
+    if modifiers.is_empty() { character.to_owned() } else { format!("{modifiers}+{character}") }
+}
 
 /// Install the shared icon set and PCBcraft's interface fonts before drawing the application.
 pub fn install(ctx: &egui::Context) {

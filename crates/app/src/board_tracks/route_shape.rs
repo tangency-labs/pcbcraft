@@ -74,7 +74,8 @@ impl State {
         Ok(resumed)
     }
 
-    /// Construct both fresh pickups and resumed arc endpoints through the same class defaults.
+    /// Construct both fresh pickups and resumed arc endpoints through the same class defaults. The
+    /// reduced corners known from the route before are forgotten.
     pub(super) fn new_draft(
         &mut self,
         view: BoardView<'_>,
@@ -84,6 +85,7 @@ impl State {
         contact: Option<RouteContact>,
     ) -> Result<Draft, String> {
         let id = Uuid::parse_str(layer).map_err(|_| "Unknown routing layer.".to_owned())?;
+        self.reduced_corners = Default::default();
         let (clearance_nm, via_rules) = self.contact_defaults(view, at, Some(id), false).map_err(|e| e.to_string())?;
         Ok(Draft {
             source,
@@ -119,6 +121,8 @@ impl State {
         self.via_tool = false;
         self.via_target = None;
         self.via_choices = None;
+        self.pair.cancel();
+        self.bundle.cancel();
         self.radius.active = true;
         self.radius.guided = true;
         self.radius.set_approaching(self.draft.is_some());

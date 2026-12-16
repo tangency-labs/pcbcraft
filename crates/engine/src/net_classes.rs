@@ -8,17 +8,18 @@ mod resolve;
 mod tests;
 
 use crate::{Project, board::track};
-pub(crate) use commands::{clearances_schema, parse_clearances, parse_set, rules_schema, set_schema};
+pub(crate) use commands::{clearances_schema, parse_clearances, parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
 pub(crate) use resolve::pair_clearance;
-pub use resolve::{ClassPairContribution, Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source};
+pub use resolve::{
+    ClassPairContribution, Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution,
+    ThermalSetting,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Bound authored catalog and request work independently of schematic or board size.
 pub const MAX_CLASSES: usize = 256;
-/// Catalog record without class-to-class clearances; existing projects keep these bytes.
-pub const FORMAT: &str = "pcbcraft-net-classes/1";
 /// Catalog record carrying at least one class-to-class clearance. Written only when some class
 /// has a `clearance_to` entry, so other catalogs keep their existing bytes.
 pub const PAIR_FORMAT: &str = "pcbcraft-net-classes/6";
@@ -147,6 +148,47 @@ impl Property {
 /// Sparse authored intent. Omission means no opinion; zero is an explicit supported value.
 pub type Rules = BTreeMap<Property, i64>;
 
+/// Catalog format written when no class carries thermal settings or class-to-class clearances.
+pub const FORMAT: &str = "pcbcraft-net-classes/1";
+/// Catalog format for thermal settings without class-to-class clearances. It is
+/// [`FORMAT`] plus the optional `thermal` object on a definition, so builds that know only
+/// format 1 refuse the settings by version instead of dropping them.
+pub const THERMAL_FORMAT: &str = "pcbcraft-net-classes/2";
+
+/// Sparse class thermal intent for pads that join a zone of a net in the class. It mirrors the
+/// zone's own `connection`, `thermal_gap_nm` and `spoke_width_nm` settings, which it replaces for
+/// those pads; pad and footprint overrides still win. Omission means no class opinion. Spoke
+/// angle is pad-relative and stays a pad or footprint setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Thermal {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub connection: Option<crate::board::zones::Connection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub thermal_gap_nm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub spoke_width_nm: Option<i64>,
+}
+
+impl Thermal {
+    /// Whether the class has no thermal opinion; such a definition omits the `thermal` field.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Refuse thermal lengths outside the range a zone accepts for the same settings, so a class
+/// value can always stand in for the zone's own. An empty set is valid and means no opinion.
+pub fn validate_thermal(thermal: &Thermal) -> Result<(), String> {
+    let range = track::MIN_WIDTH_NM..=track::MAX_WIDTH_NM;
+    for (name, value) in [("thermal_gap_nm", thermal.thermal_gap_nm), ("spoke_width_nm", thermal.spoke_width_nm)] {
+        if value.is_some_and(|value| !range.contains(&value)) {
+            return Err(format!("{name} must be integer nanometres from {} to {}.", range.start(), range.end()));
+        }
+    }
+    Ok(())
+}
+
 /// One independently revisioned rule set, addressed by UUID rather than display name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -163,6 +205,9 @@ pub struct Definition {
     /// of objects keeps at least the larger of their own clearances.
     #[serde(default, skip_serializing_if = "Clearances::is_empty", deserialize_with = "unique_clearances")]
     pub clearance_to: Clearances,
+    /// Zone connection intent for pads of this class's nets; stored in [`THERMAL_FORMAT`] or [`PAIR_FORMAT`].
+    #[serde(default, skip_serializing_if = "Thermal::is_empty")]
+    pub thermal: Thermal,
 }
 
 /// Class-to-class minimum clearances in integer nanometres, keyed by the other class's UUID.
@@ -268,20 +313,43 @@ impl Catalog {
         self.definitions.iter().any(|class| !class.authored_intent.is_empty())
     }
 
-    /// The one record format for this content: the class-to-class format only when an entry
-    /// exists, so catalogs without entries keep their existing bytes.
+    /// Whether any class carries thermal settings.
+    pub fn has_thermal(&self) -> bool {
+        self.definitions.iter().any(|class| !class.thermal.is_empty())
+    }
+
+    /// The oldest catalog format that expresses the content. Class-to-class entries select
+    /// [`PAIR_FORMAT`] even if the catalog also has thermal settings.
+    pub fn content_format(&self) -> &'static str {
+        if self.definitions.iter().any(|class| !class.clearance_to.is_empty()) {
+            PAIR_FORMAT
+        } else if self.has_thermal() {
+            THERMAL_FORMAT
+        } else {
+            FORMAT
+        }
+    }
+
+    /// The stored catalog format must match its content.
     pub fn required_format(&self) -> &'static str {
-        if self.definitions.iter().any(|class| !class.clearance_to.is_empty()) { PAIR_FORMAT } else { FORMAT }
+        self.content_format()
     }
 
     /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite records.
     /// Class-to-class entries must name another existing class with a supported clearance.
     pub fn validate(&self) -> Result<(), String> {
+        if self.format == FORMAT && self.has_thermal() {
+            return Err(format!("Class thermal settings require {THERMAL_FORMAT}."));
+        }
+        if self.format == THERMAL_FORMAT && !self.has_thermal() {
+            return Err(format!("Unsupported net-class format: {THERMAL_FORMAT} requires class thermal settings."));
+        }
         crate::named_catalog::validate(&self.format, self.required_format(), "net-class", "class", &self.definitions)?;
         let ids: BTreeSet<Uuid> = self.definitions.iter().map(|class| class.id).collect();
         let (min, max) = Property::ClearanceNm.range();
         for class in &self.definitions {
             validate_rules(&class.rules)?;
+            validate_thermal(&class.thermal)?;
             for (&other, &value) in &class.clearance_to {
                 if other == class.id || !ids.contains(&other) {
                     return Err("Class-to-class clearances must name a different existing class.".into());

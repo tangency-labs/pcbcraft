@@ -52,6 +52,8 @@ pub struct SchematicSheet {
     pub(crate) parameters: Arc<crate::parameters::Parameters>,
     /// Free text notes in ascending identity order; they carry no electrical meaning.
     pub(crate) texts: Arc<Vec<crate::sheet_text::Text>>,
+    /// Standalone lines and rectangles in ascending identity order; they carry no electrical meaning.
+    pub(crate) graphics: Arc<Vec<crate::sheet_graphics::SheetGraphic>>,
     /// Bus polylines in ascending identity order; they join no net.
     pub(crate) buses: Arc<Vec<crate::buses::Bus>>,
     /// Bus entries in ascending identity order; they join no net.
@@ -79,6 +81,7 @@ impl SchematicSheet {
             page: None,
             parameters: Arc::default(),
             texts: Arc::default(),
+            graphics: Arc::default(),
             buses: Arc::default(),
             bus_entries: Arc::default(),
         }
@@ -245,6 +248,7 @@ impl Project {
                     .chain(sheet.net_labels.iter().map(|l| l.id))
                     .chain(sheet.subsheets.iter().map(|s| s.id))
                     .chain(sheet.texts.last().map(|t| t.id))
+                    .chain(sheet.graphics.last().map(|g| g.id))
                     .chain(sheet.buses.last().map(|b| b.id))
                     .chain(sheet.bus_entries.last().map(|e| e.id))
                     .max()
@@ -264,8 +268,8 @@ impl Project {
             .max(self.net_registry.highest_object_id())
             .max(self.board.baseline.as_ref().and_then(|baseline| baseline.components.keys().next_back().copied()).unwrap_or(0))
             .max(self.board.footprints().last().map_or(0, |f| f.id))
-            // A stale variant choice keeps its component ID reserved.
-            .max(self.assembly_variants.iter().filter_map(|variant| variant.population.keys().next_back().copied()).max().unwrap_or(0))
+            // A stale variant choice, override or substitution keeps its component ID reserved.
+            .max(self.assembly_variants.iter().map(crate::board::assembly::variants::Variant::highest_component).max().unwrap_or(0))
     }
 }
 
@@ -289,18 +293,42 @@ pub fn scoped_command(id: &str) -> bool {
 impl Session {
     /// Execute against an immutable sheet projection in an isolated transaction. A failure or
     /// no-op preserves the exact canonical snapshot and history; success commits once project-wide
-    /// and carries a drawn wire's lineage back for its reply.
-    /// `schematic.connect_pins` without `sheet` in a multi-sheet project targets the sheet
-    /// holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
+    /// and carries a drawn wire's lineage back for its reply. A dry run of a net-reporting
+    /// schematic move (see [`crate::schematic::net_changes::is_dry_run`]) prepares the candidate
+    /// as the commit would, refusing what it would refuse, and publishes nothing.
+    /// `schematic.connect_pins` and `schematic.route_wire` without `sheet` in a multi-sheet project
+    /// target the sheet holding both terminals' symbols; every other command keeps [`Project::resolve_sheet`].
     pub(super) fn apply_to_sheet(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
-        let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
-        check_params(command, params)?;
-        let project = self.open_project()?;
-        let target = match params.get("sheet").and_then(Value::as_str) {
-            None if id == CONNECT_PINS && project.sheets.len() > 1 => project.sheet_for_terminals(params, ["from", "to"])?,
-            sheet => project.resolve_sheet(sheet)?,
+        if crate::schematic::net_changes::is_dry_run(id, params) {
+            self.planned_sheet_edit(id, params)?;
+            return Ok(self.revision);
+        }
+        let Some((project, mut transaction)) = self.sheet_transaction(id, params)? else {
+            return Ok(self.revision);
         };
-        let projected = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))?;
+        crate::phase_timing::timed("adopt", || self.change_with_relocated_anchors(project, transaction.relocated_net_anchors))?;
+        self.wire_lineage = transaction.wire_lineage.take();
+        Ok(self.revision)
+    }
+
+    /// Run `id` in an isolated transaction on the addressed sheet's projection, as
+    /// [`Self::apply_to_sheet`] describes, and return the whole-project candidate (addressed
+    /// from the root sheet) with the transaction session, or `None` when the command changes
+    /// nothing. The session itself is not changed. Refuses invalid parameters, an unknown
+    /// sheet, a refused edit and a candidate over the symbol or wire limit.
+    fn sheet_transaction(&self, id: &str, params: &Value) -> Result<Option<(Project, Self)>, CommandError> {
+        let projected = crate::phase_timing::timed("sheet_projection", || {
+            let command = command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
+            check_params(command, params)?;
+            let project = self.open_project()?;
+            let target = match params.get("sheet").and_then(Value::as_str) {
+                None if matches!(id, CONNECT_PINS | crate::wire::route::ROUTE_WIRE) && project.sheets.len() > 1 => {
+                    project.sheet_for_terminals(params, ["from", "to"])?
+                }
+                sheet => project.resolve_sheet(sheet)?,
+            };
+            project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown sheet ID".into()))
+        })?;
         let mut transaction = Self {
             libraries: self.libraries.clone(),
             project: Some(Arc::new(projected)),
@@ -310,17 +338,26 @@ impl Session {
             relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
-        transaction.apply_inner(id, params)?;
-        if transaction.revision != self.revision {
-            let mut project = transaction.open_project()?.clone();
-            if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
-                return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
-            }
-            project.sheet_index = 0;
-            self.change_with_relocated_anchors(project, transaction.relocated_net_anchors)?;
-            self.wire_lineage = transaction.wire_lineage.take();
+        crate::phase_timing::timed("transaction", || transaction.apply_inner(id, params))?;
+        if transaction.revision == self.revision {
+            return Ok(None);
         }
-        Ok(self.revision)
+        let mut project = transaction.open_project()?.clone();
+        if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
+            return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
+        }
+        project.sheet_index = 0;
+        Ok(Some((project, transaction)))
+    }
+
+    /// Plan a sheet-scoped edit without publishing it: run its transaction (see
+    /// [`Self::sheet_transaction`]) and prepare the candidate through the same validation and
+    /// net reconciliation as a commit. Returns the prepared project, or `None` when the command
+    /// would change nothing. The project, revision, Undo/Redo and the edit observer are left
+    /// untouched; a refusal is the one the commit would meet.
+    pub(crate) fn planned_sheet_edit(&self, id: &str, params: &Value) -> Result<Option<Arc<Project>>, CommandError> {
+        let Some((project, transaction)) = self.sheet_transaction(id, params)? else { return Ok(None) };
+        Ok(Some(self.prepare_change_with_relocated_anchors(project, &transaction.relocated_net_anchors)?.snapshot))
     }
 
     /// Create, rename or delete a sheet in one project undo step. Names are unique without case;
@@ -376,6 +413,7 @@ impl Session {
                     sheet.connectivity = Arc::default();
                 }
                 let removed = Arc::make_mut(&mut project.sheets).remove(index);
+                Arc::make_mut(&mut project.simulation_setups).remove(&removed.sheet_id);
                 let retired: std::collections::BTreeSet<_> = removed
                     .symbols
                     .iter()

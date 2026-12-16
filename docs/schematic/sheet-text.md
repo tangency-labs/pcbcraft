@@ -59,7 +59,8 @@ label; notes alone are refused with that reason.
 
 The **Text** row of the Selection filters card controls whether notes can be
 selected. Turning it off clears a note selection; the notes stay visible.
-**Fit** brings every note's lettering into view, also a note beyond the paper.
+**Fit** brings every note's lettering into view, also a note beyond the paper. It
+does the same for a net label's name or a symbol's field moved to a place of its own.
 
 ## Copy, paste and export
 
@@ -90,6 +91,6 @@ the selection's `texts` list. A sheet holds at most 256 notes.
 Notes are saved as an optional `texts` array in the sheet's current format. A
 sheet without notes has no such array and keeps its exact bytes. A line break is
 saved as `\n` inside the note's string. A sheet holding a multi-line note is
-saved as sheet format 14 (format 15 when the sheet also has a bus or bus entry, format 16 when it has a locked wire, format 17 when it has both), so single-line notes keep their exact bytes and
+saved as sheet format 14 (format 15 when the sheet also has a bus or bus entry, format 16 when it has a locked wire, format 17 when it has both, format 18 when it has a drawing, 19 when it has a drawing and a bus or bus entry, 20 when it has a drawing and a locked wire), so single-line notes keep their exact bytes and
 releases without multi-line notes refuse that sheet by its version. See
 [native project storage](../formats/native-project-storage.md#sheet-text-records).
