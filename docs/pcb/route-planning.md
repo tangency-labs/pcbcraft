@@ -711,11 +711,13 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    single track), as in KiCad's pair router: the pointer's centerline point becomes a fixed
    vertex with a via pair on it, the view's active layer follows and the route continues on the
    other layer. **V** again at the same point takes the pair back. **Backspace** removes the
-   last vertex together with any via pair on it. The centerline runs straight on through the via
-   pair, or straight back to run under the route on the other layer: a pointer beside the line,
-   ahead of the via pair or behind it, moves onto it. Turning right after it is refused with a
-   status message, so click once straight ahead or back first. The line arrives diagonally when its 45° leg comes last: press **/** before **V** to bend
-   first and reach the vias on the straight leg.
+   last vertex together with any via pair on it. The preview chooses the leg order that keeps
+   the centerline straight through the vias, even with sharp corners, or straight back to run
+   under the route on the other layer. If neither order works, a free point ahead of the via pair
+   or behind it moves onto the line. For a destination pad that requires an immediate turn, click
+   once straight ahead or back first, then route to the pad. The line arrives diagonally when its
+   45° leg comes last: press **/** before **V** to bend first and reach the vias on the straight
+   leg.
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
 the centerline and markers on the pads.

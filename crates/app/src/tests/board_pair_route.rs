@@ -969,6 +969,11 @@ fn v_on_the_join_stub_puts_the_via_pair_on_its_end() {
     let pair = &h.state().views.active.board.tracks.pair;
     assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()));
     assert_eq!(pair.layer_changes(), Some([(2, bottom.clone())].as_slice()));
+    h.key_press(Key::Period);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()));
+    h.key_press(Key::Comma);
+    h.run();
     // Just past the stub's end it goes there too, and the route still previews on the new layer.
     via_pair_at(&mut h, stub);
     via_pair_at(&mut h, p(0, stub.y_nm - 58_000));
