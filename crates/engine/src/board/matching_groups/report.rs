@@ -1,14 +1,21 @@
 //! Read-only evaluation of a board's matching groups against routed lengths.
 //!
-//! Each member net is measured between its two pads by
+//! Each net member is measured between its two pads by
 //! [`crate::board::route_length::measure_two_pad_net_in`], the same path measurement
-//! `pcb.measure_routes` reports. The comparison itself, [`evaluate`], is a pure function of the
-//! group and its members' lengths, so it is tested without copper. A member that cannot be
+//! `pcb.measure_routes` reports; each path member by
+//! [`crate::board::route_length::measure_path_member`], as `pcb.measure_signal_path` reports it;
+//! each pair member by measuring both sides as net members and combining them with
+//! [`pair_length`]. The comparison itself, [`evaluate`], is a pure function of the
+//! group, current pair membership and measured lengths, so it is tested without copper. A member that cannot be
 //! measured is listed with its reason and never guessed; it leaves the group `incomplete`
 //! unless the measured members already prove a mismatch.
 
 use super::{MatchingGroup, Member, Tolerance};
-use crate::{CommandError, Session, board::route_length::NetLength};
+use crate::{
+    CommandError, Project, Session,
+    board::{route_length::MemberLength, view::BoardView},
+    nets::{Pair, PairState},
+};
 use serde_json::{Value, json};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -17,8 +24,10 @@ use uuid::Uuid;
 /// Evaluate a board's matching groups, or one group, against the routed lengths.
 pub const REPORT: &str = "pcb.matching_group_report";
 
-/// Version of the matching-group report contract, raised when the report shape changes.
-pub(crate) const REPORT_VERSION: u8 = 1;
+/// A length-only report retains its original verdict semantics. In version 2
+/// skew can independently fail a group even when every length passes.
+const LENGTH_REPORT_VERSION: u8 = 1;
+const PAIR_REPORT_VERSION: u8 = 2;
 
 /// Whether one member meets the group's tolerance: proven within, proven out, or unknown
 /// because a length it depends on is missing.
@@ -34,16 +43,25 @@ fn verdict(deviation: i64, tolerance: i64, certain: bool) -> Option<bool> {
 
 /// Compare one group's members against its tolerance.
 ///
-/// `lengths` holds the measurement of every member net. With an `absolute` tolerance the
+/// `lengths` holds the measurement of every member. With an `absolute` tolerance the
 /// target is the longest measured member and each deviation is the member minus that target,
 /// so it is zero or negative; a member is proven out when it is further than the tolerance
 /// from a measured member, and proven within only when every member is measured. With
 /// `relative_to_reference` the target is the reference member's length and a deviation is
-/// signed; without a measured reference no member is judged. The group is `fail` when any
-/// member is proven out, `incomplete` when a member is unmeasured or unjudged, and `pass`
-/// otherwise. Lengths compared are routed track and arc lengths, without via barrels.
-pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Uuid, NetLength>) -> Value {
-    let length = |member: &Member| lengths.get(&member.net()).and_then(|length| length.length_nm);
+/// signed; without a measured reference no member is judged.
+///
+/// With a `max_pair_skew_nm` limit, each pair member's |skew| is also checked: over the limit
+/// fails the member, at or under it passes, and an unknown skew (an unmeasured side or a
+/// removed pair) leaves it unjudged. Each row's `failures` names the checks it fails
+/// (`length`, `pair_skew`). Without a limit, `pair_skew` is null and nothing changes.
+///
+/// The group is `fail` when any member is proven out, `incomplete` when a member is unmeasured
+/// or unjudged, and `pass` otherwise. Lengths compared are routed track and arc lengths, without
+/// via barrels.
+pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberLength>, registry: &crate::nets::Registry) -> Value {
+    // Pair UUIDs survive reassignment. Check group membership against today's sides.
+    let overlaps = super::check_pair_nets(group, registry).is_err();
+    let length = |member: &Member| lengths.get(member).and_then(|length| length.length_nm);
     let measured: Vec<i64> = group.members.iter().filter_map(length).collect();
     let all_measured = measured.len() == group.members.len();
     let spread = measured.iter().max().zip(measured.iter().min()).map(|(max, min)| max - min);
@@ -52,21 +70,31 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Uuid, NetLength
         Tolerance::Absolute { .. } => (measured.iter().copied().max(), "longest_member"),
         Tolerance::RelativeToReference { .. } => (group.reference.as_ref().and_then(length), "reference"),
     };
+    let target = target.filter(|_| !overlaps);
     let mut proven_out = false;
-    let mut unknown = false;
+    let mut unknown = overlaps;
     let members: Vec<Value> = group
         .members
         .iter()
         .map(|member| {
-            let measurement = lengths.get(&member.net());
+            let measurement = lengths.get(member);
             let own = length(member);
             let deviation = own.zip(target).map(|(own, target)| own - target);
             let within = deviation.and_then(|deviation| match group.tolerance {
                 Tolerance::Absolute { .. } => verdict(deviation, tolerance, all_measured),
                 Tolerance::RelativeToReference { .. } => verdict(deviation, tolerance, true),
             });
-            proven_out |= within == Some(false);
-            unknown |= within.is_none();
+            let skew_check = pair_skew_check(member, measurement, group.max_pair_skew_nm);
+            let skew_within = skew_check.as_ref().map(|check| check["within_limit"].as_bool());
+            let mut failures = Vec::new();
+            if within == Some(false) {
+                failures.push("length");
+            }
+            if skew_within == Some(Some(false)) {
+                failures.push("pair_skew");
+            }
+            proven_out |= !failures.is_empty();
+            unknown |= within.is_none() || skew_within == Some(None);
             json!({
                 "member": member,
                 "reference": group.reference.as_ref() == Some(member),
@@ -77,8 +105,12 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Uuid, NetLength
                 "length_nm": own,
                 "with_vias_nm": measurement.and_then(|length| length.with_vias_nm),
                 "stubs": measurement.map_or(0, |length| length.stubs),
+                "series_parts": measurement.map_or_else(Vec::new, |length| length.series_parts.clone()),
+                "pair": measurement.and_then(|length| length.pair.clone()),
                 "deviation_nm": deviation,
-                "within_tolerance": within
+                "within_tolerance": within,
+                "pair_skew": skew_check,
+                "failures": failures
             })
         })
         .collect();
@@ -89,35 +121,173 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Uuid, NetLength
     } else {
         "pass"
     };
-    json!({
+    let mut report = json!({
         "group": group.id,
         "name": group.name,
         "tolerance": group.tolerance,
         "reference": group.reference,
+        "max_pair_skew_nm": group.max_pair_skew_nm,
         "status": status,
         "target": {"basis": basis, "length_nm": target},
         "spread_nm": spread,
         "unmeasured": group.members.len() - measured.len(),
         "members": members
-    })
+    });
+    if overlaps {
+        report["membership_error"] = json!("pair_net_in_group");
+    }
+    report
+}
+
+/// The skew check of one row: `None` unless the member is a pair and the group sets a limit;
+/// otherwise the limit, the measured skew and `within_limit`, which is null when the skew is
+/// unknown because a side is unmeasured or the pair was removed.
+fn pair_skew_check(member: &Member, measurement: Option<&MemberLength>, limit: Option<i64>) -> Option<Value> {
+    let limit = limit.filter(|_| matches!(member, Member::Pair { .. }))?;
+    let skew = measurement.and_then(|length| length.pair.as_ref()).and_then(|pair| pair["skew_nm"].as_i64());
+    Some(json!({"limit_nm": limit, "skew_nm": skew, "within_limit": skew.map(|skew| skew.abs() <= limit)}))
+}
+
+/// Combine a differential pair's two side measurements into one member length.
+///
+/// The member length is the mean of the sides' routed lengths, rounded down to a whole
+/// nanometre, and `with_vias_nm` the mean of their via-inclusive lengths when both are known.
+/// The member is `measured` only when both sides are; otherwise it takes the first unmeasured
+/// side's status, positive side first, and has no length. Reasons are prefixed with their side,
+/// and a pair that needs review is still measured with its review reason listed. `pads` lists
+/// the positive side's two pads, then the negative side's, and `stubs` adds both sides. The
+/// `pair` detail holds the pair's name, the signed skew (positive minus negative) when both
+/// sides are measured, and each side's net, name, status, lengths and reasons. `objects` lists
+/// the positive side's measured objects, then the negative side's, and is complete only when both
+/// are; `nets` lists both sides' nets once the pair is measured.
+pub(crate) fn pair_length(pair: &Pair, positive: MemberLength, negative: MemberLength) -> MemberLength {
+    let both = |side: fn(&MemberLength) -> Option<i64>| side(&positive).zip(side(&negative));
+    let lengths = both(|side| side.length_nm);
+    let status = [&positive, &negative].into_iter().map(|side| side.status).find(|status| *status != "measured").unwrap_or("measured");
+    let mut reasons = Vec::new();
+    if let PairState::NeedsReview { reason } = &pair.state {
+        reasons.push(format!("the pair needs review: {reason}"));
+    }
+    for (label, side) in [("positive", &positive), ("negative", &negative)] {
+        reasons.extend(side.reasons.iter().map(|reason| format!("{label}: {reason}")));
+    }
+    let side = |net: uuid::Uuid, side: &MemberLength| {
+        json!({"net": net, "net_name": side.name, "status": side.status, "length_nm": side.length_nm,
+            "with_vias_nm": side.with_vias_nm, "reasons": side.reasons})
+    };
+    let detail = json!({
+        "name": pair.name,
+        "skew_nm": lengths.map(|(p, n)| p - n),
+        "positive": side(pair.positive, &positive),
+        "negative": side(pair.negative, &negative),
+    });
+    let measured = status == "measured";
+    MemberLength {
+        name: None,
+        status,
+        reasons,
+        pads: positive.pads.iter().chain(&negative.pads).cloned().collect(),
+        length_nm: lengths.filter(|_| measured).map(|(p, n)| (p + n).div_euclid(2)),
+        with_vias_nm: both(|side| side.with_vias_nm).filter(|_| measured).map(|(p, n)| (p + n).div_euclid(2)),
+        stubs: positive.stubs + negative.stubs,
+        series_parts: Vec::new(),
+        objects: positive.objects.iter().chain(&negative.objects).copied().collect(),
+        objects_complete: positive.objects_complete && negative.objects_complete,
+        nets: if measured { positive.nets.iter().chain(&negative.nets).copied().collect() } else { Vec::new() },
+        pair: Some(detail),
+    }
+}
+
+/// Measure a pair member by its stable UUID, each side as a net member with the request's shared
+/// board `copper` and net `counterparts`. A pair no longer stored in the board's registry is
+/// `unavailable` with no sides; otherwise see [`pair_length`].
+fn measure_pair(
+    project: &crate::Project,
+    view: crate::board::view::BoardView<'_>,
+    copper: Result<&crate::board::power::voltage_drop::graph::BoardCopper<'_>, &CommandError>,
+    counterparts: &crate::board::view::NetCounterparts,
+    id: uuid::Uuid,
+) -> MemberLength {
+    let Some(pair) = super::find_pair(&project.net_registry, id) else {
+        return MemberLength {
+            name: None,
+            status: "unavailable",
+            reasons: vec!["the differential pair is no longer stored on this board".into()],
+            pads: Vec::new(),
+            length_nm: None,
+            with_vias_nm: None,
+            stubs: 0,
+            series_parts: Vec::new(),
+            objects: Vec::new(),
+            objects_complete: false,
+            nets: Vec::new(),
+            pair: Some(json!({"name": null, "skew_nm": null, "positive": null, "negative": null})),
+        };
+    };
+    let measure = |net| crate::board::route_length::measure_two_pad_net_in(project, view, copper, counterparts, net);
+    pair_length(pair, measure(pair.positive), measure(pair.negative))
 }
 
 /// The stated comparison conventions, repeated in every report.
 fn conventions() -> Value {
     json!({
         "member_length": "a net member is the routed path between the net's only two pads, measured as pcb.measure_routes measures path; other pad counts are unsupported",
+        "path_length": "a path member is measured as pcb.measure_signal_path measures it without through: each net crossed between its pads plus each series part's pad-centre span",
+        "pair_length": "a pair member is the mean of its two sides, each measured as a net member, rounded down to a whole nm; pair.skew_nm is the positive side minus the negative side",
+        "pair_skew": "with the group's max_pair_skew_nm set, a pair member whose |pair.skew_nm| exceeds it fails with pair_skew in failures; an unknown skew leaves the group incomplete; without a limit the skew is reported, not compared",
         "compared_length": "routed track and arc length_nm; via barrels are reported in with_vias_nm but not compared",
         "absolute": "target is the longest measured member; deviation_nm is the member minus the target",
         "relative_to_reference": "target is the reference member's length; deviation_nm is the member minus the reference",
-        "status": "fail when a member is proven out of tolerance, incomplete when a member is unmeasured or cannot be judged, pass otherwise"
+        "status": "fail when a member exceeds length tolerance or its pair skew limit, incomplete when a member is unmeasured or cannot be judged, pass otherwise"
     })
+}
+
+/// Measure each distinct member once, a net between its two pads and a path through its
+/// series parts, on the board `view` shows. The board copper and net correspondence are prepared
+/// once, on the first member, and shared by every member; no members prepare nothing.
+fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Iterator<Item = &'a Member>) -> BTreeMap<Member, MemberLength> {
+    let inputs = OnceCell::new();
+    let mut lengths: BTreeMap<Member, MemberLength> = BTreeMap::new();
+    for member in members {
+        lengths.entry(*member).or_insert_with(|| {
+            let (copper, counterparts) =
+                inputs.get_or_init(|| (crate::board::power::voltage_drop::graph::BoardCopper::prepare(view), view.net_counterparts()));
+            match *member {
+                Member::Net { net } => crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), counterparts, net),
+                Member::Path { from, to } => crate::board::route_length::measure_path_member(
+                    project,
+                    view,
+                    copper.as_ref(),
+                    counterparts,
+                    &from.geometry_name(),
+                    &to.geometry_name(),
+                ),
+                Member::Pair { pair } => measure_pair(project, view, copper.as_ref(), counterparts, pair),
+            }
+        });
+    }
+    lengths
+}
+
+/// The group with UUID `id` on the project's board, or `NotFound`. Groups are found by their
+/// stable UUID only, never by name.
+pub(crate) fn find_group(project: &Project, id: Uuid) -> Result<&MatchingGroup, CommandError> {
+    project.board.matching_groups.iter().find(|group| group.id == id).ok_or_else(|| CommandError::NotFound("Unknown matching group.".into()))
+}
+
+/// Evaluate one group exactly as `pcb.matching_group_report` does, returning its report row
+/// and the measurement of each member, so a caller such as the length tuner reads the same
+/// target and member lengths the report shows.
+pub(crate) fn evaluate_group(project: &Project, view: BoardView<'_>, group: &MatchingGroup) -> (Value, BTreeMap<Member, MemberLength>) {
+    let lengths = measure_members(project, view, group.members.iter());
+    (evaluate(group, &lengths, &project.net_registry), lengths)
 }
 
 impl Session {
     /// Evaluate every matching group on the addressed board, or one `group`, against routed
     /// lengths without changing revision, history or saved bytes.
     ///
-    /// Each member net is measured once per request even when several groups share it, from
+    /// Each member is measured once per request even when several groups share it, from
     /// board-wide inputs prepared once per request. An
     /// unknown `group` is `NotFound`; members that cannot be measured are reported with their
     /// status and reasons rather than refused. A board without groups reports an empty list.
@@ -128,31 +298,21 @@ impl Session {
         let groups: Vec<&MatchingGroup> = match params.get("group").filter(|group| !group.is_null()) {
             Some(_) => {
                 let id = super::group_id(params)?;
-                let group = project
-                    .board
-                    .matching_groups
-                    .iter()
-                    .find(|group| group.id == id)
-                    .ok_or_else(|| CommandError::NotFound("Unknown matching group.".into()))?;
-                vec![group]
+                vec![find_group(project, id)?]
             }
             None => project.board.matching_groups.iter().collect(),
         };
-        let inputs = OnceCell::new();
-        let mut lengths: BTreeMap<Uuid, NetLength> = BTreeMap::new();
-        for member in groups.iter().flat_map(|group| group.members.iter()) {
-            let net = member.net();
-            lengths.entry(net).or_insert_with(|| {
-                let (copper, counterparts) =
-                    inputs.get_or_init(|| (crate::board::power::voltage_drop::graph::BoardCopper::prepare(view), view.net_counterparts()));
-                crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), counterparts, net)
-            });
-        }
-        let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths)).collect();
+        let version = if groups.iter().any(|group| super::has_pair_matching(std::slice::from_ref(*group))) {
+            PAIR_REPORT_VERSION
+        } else {
+            LENGTH_REPORT_VERSION
+        };
+        let lengths = measure_members(project, view, groups.iter().flat_map(|group| group.members.iter()));
+        let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths, &project.net_registry)).collect();
         Ok(json!({
             "revision": self.revision(),
             "matching_group_report": {
-                "version": REPORT_VERSION,
+                "version": version,
                 "board": target.board,
                 "groups": reports,
                 "conventions": conventions()

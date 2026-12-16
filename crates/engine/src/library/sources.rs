@@ -5,6 +5,7 @@ mod export;
 pub mod inventory;
 pub mod lifecycle;
 mod model_assets;
+pub use model_assets::ModelAssetError;
 mod read_symbol;
 mod reference_images;
 mod updates;
@@ -46,7 +47,7 @@ pub const LIST: &str = "library.list_sources";
 pub const SEARCH: &str = "library.search";
 /// Inspect later loaded revisions without changing project pins or history.
 pub const AVAILABLE_REVISIONS: &str = "library.available_revisions";
-/// Review selected instances' non-geometric updates without editing the project.
+/// Review selected instances' updates that keep every connection, without editing the project.
 pub const PREVIEW_ADOPTION: &str = "library.preview_adoption";
 /// Advance selected instances' immutable pins in one revision-checked edit.
 pub const APPLY_ADOPTION: &str = "library.apply_adoption";
@@ -286,13 +287,13 @@ pub(crate) const COMMANDS: [Command; 22] = [
     Command {
         id: PREVIEW_ADOPTION,
         title: "Preview library adoption",
-        summary: "Review name and default-value changes for selected instances; no project edit.",
+        summary: "Review drawing, name and default-value changes for selected instances; changed connections are refused. No project edit.",
         params: &[ADOPTION_INSTANCES, crate::EXPECTED_REVISION],
     },
     Command {
         id: APPLY_ADOPTION,
         title: "Apply library adoption",
-        summary: "Adopt the selected text-only updates in one project transaction.",
+        summary: "Adopt the reviewed updates in one project transaction.",
         params: &[
             ADOPTION_INSTANCES,
             crate::EXPECTED_REVISION,
@@ -622,6 +623,15 @@ impl Item {
             Definition::Footprint(footprint) => Some(footprint.clone()),
             _ => None,
         }
+    }
+    /// Whether this is a symbol with the content a project pins, judged as [`inventory::Inventory::status`]
+    /// does: missing legacy attribution in `pinned` is accepted when everything else is equal.
+    pub fn matches_symbol(&self, pinned: &SymbolDefinition) -> bool {
+        self.symbol().is_some_and(|source| matches_pinned(pinned, &source))
+    }
+    /// Whether this is a footprint whose saved form equals the one a project pins.
+    pub fn matches_footprint(&self, pinned: &FootprintDefinition) -> bool {
+        self.footprint().is_some_and(|source| *source == *pinned || serde_json::to_value(pinned).is_ok_and(|value| value == self.canonical))
     }
     /// Inspect a parsed generic part without assuming that its dependencies are available.
     pub fn part(&self) -> Option<Arc<PartDefinition>> {

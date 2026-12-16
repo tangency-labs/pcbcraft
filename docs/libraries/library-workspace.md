@@ -57,8 +57,8 @@ Browser builds show a desktop-renderer notice instead of a STEP viewport.
 
 Package bindings are authored by the part model control described in the
 [3D model records contract](../design/3d-model-records.md#delivery-order).
-This library preview does not yet render placed component models in the board
-3D view or implement project Link/Embed asset resolution.
+The [desktop board view](../pcb/board-3d-view.md#component-models) uses the
+project's pinned package and resolves linked or embedded STEP geometry.
 The form runs the same `app.library_import_model` command an agent uses; see
 [importing a 3D model](native-library-sources.md#importing-a-3d-model).
 
@@ -120,8 +120,7 @@ Free positioning, independent height and full-host expansion are composed in the
 existing shared `Panel` adapter using the kit's accessible sash controls.
 
 Desktop Preview renders saved STEP models with a separate 3D camera, alongside
-the existing 2D symbol and footprint previews. Placed-component rendering in
-the board 3D view remains tracked by [#86](https://github.com/tangency-labs/pcbcraft/issues/86).
+the existing 2D symbol and footprint previews.
 
 
 Live clients use `app.library_browse` with `preview: "symbol"` or `"footprint"`

@@ -160,7 +160,7 @@ fn arcs_preserve_released_25_reports_and_exact_lower_bytes() {
     }
 }
 
-/// Arc-free setup validates reports; arcs refuse setup edits while native decoding retains every validator and header obligation.
+/// Setup edits validate reports with and without arcs, and native decoding retains every validator and header obligation.
 #[test]
 fn arc_report_superset_retains_header_and_material_validation() {
     let (mut s, arc) = fixture();
@@ -203,7 +203,7 @@ fn arc_report_superset_retains_header_and_material_validation() {
     let saved = encode_documents(snapshot.clone()).unwrap();
     let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
     assert_eq!(board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
-    let reports_refusal = "reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–89";
+    let reports_refusal = "reports require board format 25, 26, 34, 35, 41, 42, 43, 59–73, 75 or 79–94";
     let mut invalid = Vec::new();
     plain_board["format"] = json!("pcbcraft-board/25");
     invalid.push((plain_board, "format 25 requires at least one of them"));
@@ -220,7 +220,7 @@ fn arc_report_superset_retains_header_and_material_validation() {
         candidate["format"] = json!("pcbcraft-board/26");
         candidate["arcs"] = board["arcs"].clone();
         let request = json!({"board":view(&s).target.board,"setup":candidate["setup"],"expected_revision":s.revision()});
-        assert_unavailable(s.apply(crate::SET_BOARD_SETUP, &request).unwrap_err(), UNSUPPORTED);
+        assert_invalid_params(s.apply(crate::SET_BOARD_SETUP, &request).unwrap_err(), reason);
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
         assert_eq!(s.inspect(), state);
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);

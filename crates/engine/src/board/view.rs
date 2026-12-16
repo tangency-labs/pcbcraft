@@ -244,6 +244,38 @@ impl PadLand {
     pub fn contains_point(&self, point: Point) -> bool {
         crate::wire::valid_point(&point) && self.contour().overlaps_segment(point, point, 0.)
     }
+
+    /// Where a track can end on this land: its centre, or the middle of the outline's largest
+    /// triangle when a notch or an opening leaves the centre bare. In whole nanometres the middle of
+    /// a triangle thinner than that can miss it, and one of its corners is used then. `None` when
+    /// none of these points is on the land, or the outline cannot be divided into triangles.
+    fn contact_point(&self) -> Option<Point> {
+        let polygon = match &self.shape {
+            super::definition::PadShape::Polygon { points, .. } => Some(points),
+            _ => None,
+        };
+        // Every plain shape covers its own centre.
+        if (polygon.is_none() && self.analytic.is_none()) || self.contains_point(self.center) {
+            return Some(self.center);
+        }
+        let exact = |point: &Point| [point.x_nm as f64, point.y_nm as f64];
+        let (vertices, triangles) = if self.analytic.is_some() {
+            let mesh = self.analytic_layout_mesh()?;
+            (mesh.vertices_nm.clone(), mesh.triangles.clone())
+        } else {
+            let points = polygon?;
+            (points.iter().map(exact).collect(), super::user_artwork::fill_triangles(points).ok()?)
+        };
+        let corners = triangles.iter().filter_map(|triangle| {
+            let [a, b, c] = triangle.map(|index| vertices.get(index as usize).copied());
+            Some([a?, b?, c?])
+        });
+        let area = |[a, b, c]: &[[f64; 2]; 3]| ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+        let largest = corners.max_by(|a, b| area(a).total_cmp(&area(b)))?;
+        let middle = [0, 1].map(|axis| largest.iter().map(|corner| corner[axis]).sum::<f64>() / 3.);
+        let whole = |[x, y]: [f64; 2]| Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
+        std::iter::once(middle).chain(largest).map(whole).find(|point| self.contains_point(*point))
+    }
 }
 
 impl PadView {
@@ -267,6 +299,18 @@ impl PadView {
             return land.clone();
         }
         self.default_copper_land()
+    }
+
+    /// Where a track on `layer` meets this pad: the hole of a through-hole pad, otherwise a point
+    /// on the pad's copper there, its centre where that is covered. A plated barrel remains a contact even when the land is omitted.
+    /// Returns `None` if the layer has no copper or no usable contact point.
+    pub fn contact_on(&self, layer: Uuid) -> Option<Point> {
+        if self.through_hole {
+            let CopperLayers::Resolved { layers, .. } = self.copper_layers.as_ref()? else { return None };
+            layers.contains(&layer).then_some(self.center)
+        } else {
+            self.copper_land_on(layer)?.contact_point()
+        }
     }
 
     /// Resolve inherited mask or paste from the pad land before separate copper artwork.
@@ -654,7 +698,16 @@ impl<'a> BoardView<'a> {
 
     /// Project physical pads, their owned copper artwork, and holes without technical graphics.
     pub(super) fn footprints_for_copper(self) -> impl Iterator<Item = FootprintView<'a>> {
-        self.resolve_footprints(self.project.board.footprints().iter(), ProjectionArtwork::PadCopper)
+        self.copper_of(self.project.board.footprints().iter())
+    }
+
+    /// [`Self::footprints_for_copper`] for some of this board's placements. They share one
+    /// accepted-net index, which is not built when there are none.
+    pub(super) fn copper_of<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
+    where
+        'a: 's,
+    {
+        self.resolve_footprints(placements, ProjectionArtwork::PadCopper)
     }
 
     /// Resolve a bounded placement range without constructing skipped footprint graphics.

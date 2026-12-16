@@ -2,6 +2,13 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Split view presentation
+
+The focused canvas, compact view label and inset peer cards adapt the layout
+in SolidCraft's `crates/ui-egui/src/view_tiles.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09`
+(MIT OR Apache-2.0). PCBcraft uses its existing view identities, canvas grids,
+panel placement and window transfer logic with the shared toolkit's panel surfaces.
+
 ## SolidCraft v0.62.0 library consolidation
 
 The shared UI, viewport/rendering, vendored egui/winit patches and six direct
@@ -10,6 +17,12 @@ commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09`. This replaces the split
 `de3c68956eebed3aa0ac0ba26e91492fa6adaea8` UI and
 `f8c2d0d9db0c64e53e885526fed3247143da1c09` kernel dependency pins. Historical
 source ports and independently copied assets below retain their recorded revisions.
+
+Board outline dimensions use the unmodified `solidcraft-sketch` (MIT OR Apache-2.0) and
+`cad-values` (Apache-2.0) libraries at the same revision. PCBcraft
+maps board geometry to sketch dimension frames and paints the resulting
+lines, arrows and labels with the board theme. The sketch dependency uses
+no default features.
 
 The release's Rust UI code, theme tokens and icon parser are MIT OR Apache-2.0;
 SolidCore retains its Apache-2.0 NVIDIA notices. `solidcraft-look` includes MIT/Apache
@@ -137,6 +150,12 @@ uses Y down, places items from a paper corner so one template fits every paper
 size, stores JSON, and fixes the value columns instead of measuring label widths.
 The zone band, its markers, the frame renderer and the Browser Frame menu are
 original PCBcraft work.
+
+## QR code encoding
+
+[QR code drawings](docs/pcb/qr-codes.md) are encoded with `qrcodegen` 1.8.0 (MIT, Project Nayuki),
+an unmodified crates.io dependency pinned by Cargo.lock. It has no dependencies of its own. The
+merging of squares into printed rectangles is original PCBcraft work.
 
 ## Layer-aware spatial queries
 
@@ -2264,3 +2283,16 @@ copper preparation and existing Craft menu/field/painter adapters. The demonstra
 fixture is built through PCBcraft authoring/library/project commands. No external
 EDA implementation, artwork, dependency or native format was added; curved board
 drawing authoring reuses the model merged in #1097.
+
+## Shared Craft plugin host
+
+`craft-plugin` and `craft-plugin-wasm` are consumed from
+[SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+release-branch commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09` (tag `v0.62.0`,
+the revision `main` already uses for every other SolidCraft crate above; merges
+SolidCraft `main` commit `b46c34ecec520f849c120f0b5d47cd61f6e505a7` with an
+identical tree `7eafa4c255912d1cc992c3370628103d60691ffa`, descending from
+`de3c68956eeb` and `c8d28cfcfd7d`), copyright (c) 2026 SolidCraft contributors,
+under `MIT OR Apache-2.0`, used unmodified. They are wired behind the opt-in
+`plugins` Cargo feature on `pcbcraft-engine` (`craft-plugin-wasm` on x86-64 and
+AArch64 only), with no vendoring.

@@ -96,6 +96,11 @@ pub use replace_path::REPLACE_TRACK_PATH;
 pub mod meander;
 mod tune;
 pub use tune::TUNE_TRACK_LENGTH;
+mod pair_route;
+pub use pair_route::{BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead};
+pub(crate) use pair_route::{sideways_steps_schema, validate_sideways_steps};
+pub mod bundle_route;
+pub use bundle_route::{ROUTE_BUNDLE, bundle_span_nm};
 pub mod replacements;
 pub(in crate::board) use profile_connectivity::profile_pad_connections;
 /// A directly dragged segment retains its source UUID, layer and width.
@@ -402,7 +407,7 @@ pub struct CopperPresentation {
     pub net_gaps: BTreeMap<Uuid, NetGap>,
     /// Intent membership index behind each routed object's entry in `names`, so a caller can
     /// look up the persistent net of the same island without re-resolving it.
-    pub(crate) routed_members: BTreeMap<Uuid, usize>,
+    pub routed_members: BTreeMap<Uuid, usize>,
     /// The membership table that indexed `routed_members` when it was the accepted persistent
     /// memberships; `None` when board intent was empty and indices are raw net indices.
     pub(crate) accepted_intent: Option<super::via_nets::Memberships>,
@@ -450,7 +455,8 @@ pub(crate) struct Land {
     pub(super) plated_slot: Option<super::slot::ResolvedPlatedSlot>,
     /// Physical layer group within one electrical pad.
     pub(super) group: usize,
-    pub(super) asymmetric_drill: Option<(Point, i64)>,
+    /// Centre and diameter of the plated round hole through this land.
+    pub(super) round_drill: Option<(Point, i64)>,
     pub(super) center: Point,
     shape: PadShape,
     analytic: Option<super::view::AnalyticLand>,
@@ -466,9 +472,9 @@ impl Land {
         Ok(())
     }
 
-    /// Minimum ring at a centered round drill on this land's layer group.
+    /// Smallest ring of copper around the plated round hole on this land's layer group.
     pub(super) fn circular_ring_nm(&self) -> Option<f64> {
-        self.asymmetric_drill.map(|(center, drill)| self.contour().boundary_margin_nm(center) - drill as f64 / 2.)
+        self.round_drill.map(|(center, drill)| self.contour().boundary_margin_nm(center) - drill as f64 / 2.)
     }
 
     /// Derive the outer copper contour, which also bounds a pad's contained plated hole.
@@ -508,10 +514,12 @@ impl<'a> BoardView<'a> {
 
     /// Where routed copper would go if footprint `id` took the given pose: the tracks whose ends
     /// ride on its pads, with those ends moved as `pcb.set_footprint_transform` would move them.
-    /// For previews only; nothing is edited, and an unknown ID carries nothing. Circular
-    /// copper returns an error rather than an incomplete straight-only preview.
+    /// For previews only; nothing is edited, and an unknown ID carries nothing. Teardrops and an
+    /// arc that ends on one of its pads return the error the move itself would give.
     pub fn carried_tracks(self, id: &str, position: Point, rotation: u16, bottom: bool) -> Result<Vec<Track>, String> {
-        self.require_linear_copper()?;
+        self.require_no_teardrops()?;
+        let moved = BTreeSet::from([id.to_owned()]);
+        self.require_no_attached_arcs(&moved)?;
         let Some(number) = crate::schematic::wiring::parse_id(id, "footprint-").filter(|_| !self.tracks().is_empty()) else {
             return Ok(Vec::new());
         };
@@ -521,7 +529,27 @@ impl<'a> BoardView<'a> {
         let footprint = &mut board.footprints[index];
         (footprint.x_nm, footprint.y_nm, footprint.rotation, footprint.bottom) = (position.x_nm, position.y_nm, rotation, bottom);
         let Some(after) = next.board_view(self.target) else { return Ok(Vec::new()) };
-        carry(self, after, &BTreeSet::from([id.to_owned()])).map_err(str::to_owned)
+        carry(self, after, &moved).map_err(str::to_owned)
+    }
+
+    /// Refuse to move the `moved` footprints (by footprint ID) when a circular track ends on one
+    /// of their pads. A straight track stretches to follow its pad, but an arc cannot stretch and
+    /// stay a circular arc, so the move would leave it behind. The message names the part. An arc
+    /// that only passes over a pad, or ends on a pad of another part, does not count.
+    pub fn require_no_attached_arcs(self, moved: &BTreeSet<String>) -> Result<(), String> {
+        if self.arc_tracks().is_empty() || moved.is_empty() {
+            return Ok(());
+        }
+        let pads = carrying_lands(self, moved);
+        let attached =
+            self.arc_tracks().iter().find_map(|arc| [arc.start, arc.end].into_iter().find_map(|end| carrier(&pads, arc.layer, arc.width_nm, end)));
+        let Some(land) = attached else { return Ok(()) };
+        let (id, pad) = &land.key;
+        let part = self.footprints().find(|footprint| footprint.id == *id).map_or_else(|| id.clone(), |footprint| super::near::label(&footprint));
+        Err(format!(
+            "{part} cannot move: a circular track ends on its pad {pad}, and circular tracks cannot follow a part. \
+             Replace that circular track with straight tracks or delete it, then move the part."
+        ))
     }
 
     /// Resolve one unambiguous intended net per copper island, including explicit isolated vias
@@ -542,26 +570,32 @@ impl<'a> BoardView<'a> {
     /// including circular arcs. When IDs are omitted, no additional registry reconciliation is
     /// performed. Teardrops return an error before any partial geometry is resolved.
     pub fn copper_presentation(self, include_ids: bool) -> Result<CopperPresentation, String> {
-        self.presentation(include_ids, true)
+        self.presentation(include_ids, self.filled_zones().and_then(Result::ok).as_deref())
+    }
+
+    /// [`Self::copper_presentation`] without IDs, with islands from `fill` instead of the live
+    /// one, for a captured run. `None` takes them from routed copper and pads.
+    pub(crate) fn copper_presentation_from(self, fill: Option<&super::fill::Fill>) -> Result<CopperPresentation, String> {
+        self.presentation(false, fill)
     }
 
     /// Resolve islands and nets from routed copper and pads alone, ignoring any
     /// filled zone, so the result does not depend on fill state. Display names
     /// only; teardrops return an error.
     pub(crate) fn routed_copper_presentation(self) -> Result<CopperPresentation, String> {
-        self.presentation(false, false)
+        self.presentation(false, None)
     }
 
-    /// Shared presentation pass; `use_fill` takes islands from a ready zone fill
-    /// when one exists, otherwise from routed copper and pads.
-    fn presentation(self, include_ids: bool, use_fill: bool) -> Result<CopperPresentation, String> {
+    /// Shared presentation pass; takes islands from `fill`, or from routed copper and pads
+    /// without one.
+    fn presentation(self, include_ids: bool, fill: Option<&super::fill::Fill>) -> Result<CopperPresentation, String> {
         self.require_no_teardrops()?;
         let (lands, pad_memberships) = lands_and_pad_memberships(self, include_ids);
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let items = CopperItems { lands: &lands, tracks, vias, arcs };
-        let (copper, members) = match self.filled_zones().filter(|_| use_fill) {
-            Some(Ok(fill)) => (fill.copper.clone(), fill.members.clone()),
-            _ => islands_with_arcs(items)?,
+        let (copper, members) = match fill {
+            Some(fill) => (fill.copper.clone(), fill.members.clone()),
+            None => islands_with_arcs(items)?,
         };
         let join_pads = vias.iter().any(|v| v.net_assignment.is_some());
         let physical_representatives = join_pads.then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
@@ -747,7 +781,7 @@ pub(super) fn lands_from_footprints<'a>(footprints: impl Iterator<Item = super::
 pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land> + use<> {
     let base = pad.default_copper_land();
     let entries = pad.stack.map_or_else(Vec::new, |stack| stack.copper);
-    let drill = if entries.is_empty() { None } else { pad.drill_nm.map(|diameter| (pad.center, diameter)) };
+    let drill = pad.drill_nm.map(|diameter| (pad.center, diameter));
     let mut layers = match pad.copper_layers {
         Some(CopperLayers::Resolved { layers, .. }) => layers,
         _ => Vec::new(),
@@ -760,7 +794,7 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
     let membership = pad.net_membership;
     let center = pad.center;
     let plated_slot = pad.plated_slot;
-    let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, asymmetric_drill| Land {
+    let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, round_drill| Land {
         key,
         corners: land.corners,
         layers,
@@ -768,7 +802,7 @@ pub(super) fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<
         role_membership,
         plated_slot,
         group,
-        asymmetric_drill,
+        round_drill,
         center: land.center,
         shape: land.shape,
         analytic: land.analytic,
@@ -1906,11 +1940,10 @@ fn carrying_lands(view: BoardView<'_>, moved: &BTreeSet<String>) -> Vec<(Land, P
         .collect()
 }
 
-/// Use the same physical pad overlap policy for individual poses and group translation.
-fn carrier<'a>(old: &'a [(Land, PadContour)], track: &Track, end: Point) -> Option<&'a Land> {
-    old.iter()
-        .find(|(land, contour)| land.layers.contains(&track.layer) && contour.overlaps_segment(end, end, track.width_nm as f64 / 2.))
-        .map(|(land, _)| land)
+/// The selected pad that holds a track or arc end of the given layer and width. Individual poses,
+/// group translation and the attached-arc refusal share this overlap policy.
+fn carrier(old: &[(Land, PadContour)], layer: Uuid, width_nm: i64, end: Point) -> Option<&Land> {
+    old.iter().find(|(land, contour)| land.layers.contains(&layer) && contour.overlaps_segment(end, end, width_nm as f64 / 2.)).map(|(land, _)| land)
 }
 
 /// Capture which track ends follow selected pads, outside pointer-motion frames.
@@ -1923,7 +1956,8 @@ pub(super) fn carried_ends(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTr
     view.tracks()
         .iter()
         .filter_map(|track| {
-            let ends = (carrier(&old, track, track.start).is_some(), carrier(&old, track, track.end).is_some());
+            let held = |end| carrier(&old, track.layer, track.width_nm, end).is_some();
+            let ends = (held(track.start), held(track.end));
             (ends.0 || ends.1).then_some((track.id, ends))
         })
         .collect()
@@ -1931,10 +1965,14 @@ pub(super) fn carried_ends(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTr
 
 /// Bring routed copper along with the `moved` footprints (by footprint ID) of `next`, which
 /// differs from `before` only in their placements; see [`carry`]. Refuses the edit when a
-/// carried track would collapse or leave the coordinate range, or when the moved pads or the
-/// carried tracks would join two nets. On success returns the tracks it installed, which is
-/// what the footprint-move commands report to their callers.
+/// circular track ends on a moved pad, when a carried track would collapse or leave the
+/// coordinate range, or when the moved pads or the carried tracks would join two nets, also
+/// through a circular track. On success returns the tracks it installed, which is what the
+/// footprint-move commands report to their callers.
 pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
+    if let Some(view) = before.board_target().and_then(|target| before.board_view(target)) {
+        view.require_no_attached_arcs(moved).map_err(CommandError::InvalidParams)?;
+    }
     let dragged = install_carried_tracks(before, next, moved)?;
     let added: BTreeSet<Uuid> = dragged.tracks.iter().map(|track| track.id).collect();
     if let Some(join) = short_for_copper_edit(next, &added, moved).map_err(CommandError::InvalidParams)? {
@@ -1945,6 +1983,8 @@ pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSe
 
 /// Update attached track ends in a private placement candidate before validating its contacts.
 /// Returns the installed tracks; without a board view nothing is carried and the list is empty.
+/// Circular tracks stay where they are, so the caller first refuses a moved part that holds one
+/// (see [`BoardView::require_no_attached_arcs`]).
 pub(super) fn install_carried_tracks(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
     let Some(target) = before.board_target() else { return Ok(DraggedTracks::default()) };
     let none = DraggedTracks { board: Some(target.board), tracks: Vec::new() };
@@ -2018,22 +2058,23 @@ impl Session {
 
     /// Run `pcb.add_tracks` through the shared copper-preparation pipeline and return its
     /// loop-removal diff (and revision), plus the created track and via IDs when published.
-    /// On a dry run, nothing changes and undo is untouched.
+    /// On a dry run, nothing changes and undo is untouched; a route with a corner radius still
+    /// lists its `reduced_corners`.
     pub(crate) fn add_tracks_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
         let mut job = self.prepare_copper_edit(ADD_TRACKS, params)?;
         while !job.step(usize::MAX) {}
-        let mut prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
         let board = prepared.source().target().board;
         let dry_run = prepared.dry_run();
         let report = prepared.loop_removal().map(|report| report.report(board, dry_run));
-        let created = prepared.take_created();
+        let created = prepared.created_report();
         self.commit_copper_edit(prepared)?;
         let mut result = match report {
             Some(report) => json!({"revision": self.revision(), "loop_removal": report}),
             None => json!({"revision": self.revision()}),
         };
         if let (Some(created), Some(fields)) = (created, result.as_object_mut()) {
-            fields.extend(created.report());
+            fields.extend(created);
         }
         Ok(result)
     }
@@ -2050,12 +2091,15 @@ pub(crate) struct CreatedCopper {
     tracks: Vec<Uuid>,
     vias: Vec<Uuid>,
     replacement_tracks: Vec<Uuid>,
+    /// What a requested corner radius did to the route.
+    corners: Option<super::round_corners::route::RouteCorners>,
 }
 
 impl CreatedCopper {
     /// Reply fields for the creating command: `track_ids`, `via_ids` and
     /// `replacement_track_ids` (each possibly empty) for a route, or `via_id` for a standalone
-    /// via.
+    /// via. A route with a corner radius adds `arc_ids` and `reduced_corners`, the corners that
+    /// got a smaller radius than the requested one, 0 for a sharp one.
     pub(crate) fn report(&self) -> serde_json::Map<String, Value> {
         let mut fields = serde_json::Map::new();
         if self.command == ADD_VIA {
@@ -2066,8 +2110,20 @@ impl CreatedCopper {
             fields.insert("track_ids".into(), json!(self.tracks));
             fields.insert("via_ids".into(), json!(self.vias));
             fields.insert("replacement_track_ids".into(), json!(self.replacement_tracks));
+            if let Some(corners) = &self.corners {
+                fields.insert("arc_ids".into(), json!(corners.arcs.iter().map(|(arc, _)| arc).collect::<Vec<_>>()));
+            }
+            if let Some(reduced) = self.reduced_corners() {
+                fields.insert("reduced_corners".into(), reduced);
+            }
         }
         fields
+    }
+
+    /// The `reduced_corners` of the reply, or `None` for a route without a corner radius.
+    fn reduced_corners(&self) -> Option<Value> {
+        let corners = self.corners.as_ref()?;
+        Some(corners.reduced.iter().map(|(vertex, at, radius_nm)| json!({"vertex": vertex, "at": at, "radius_nm": radius_nm})).collect())
     }
 }
 

@@ -233,6 +233,109 @@ fn dim_inactive_layers_is_view_local_and_exposed_to_live_control() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
 
+/// A view preset saved from the Layers card brings back layers, overlays, selection filters and
+/// the active layer in one click, marks itself while the view still shows it, and leaves the
+/// project, its revision and undo alone.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn view_presets_save_apply_rename_and_delete_from_the_layers_card() {
+    let mut h = board();
+    let before = h.state().session.inspect();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let (top, bottom) = (layer(&h, "Top"), layer(&h, "Bottom"));
+    click(&mut h, "View presets");
+    assert!(h.get_by_label("Inner copper").accesskit_node().is_disabled(), "a two-layer board has no inner copper");
+    assert!(h.get_by_label("Update from this view").accesskit_node().is_disabled());
+    click(&mut h, "Bottom side");
+    let state = &h.state().views.active.board;
+    assert_eq!(state.active_layer, Some(bottom.clone()));
+    assert!(state.hidden_layers.contains(&top) && !state.hidden_layers.contains(&bottom));
+    click(&mut h, "Dim inactive layers");
+    click(&mut h, "Net names");
+    let view = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view, &json!({"tracks":false})).unwrap();
+    click(&mut h, "View presets");
+    click(&mut h, "Save this view…");
+    h.run();
+    h.get_by_label("Name").focus();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_label("Name").type_text("top side");
+    h.run();
+    click(&mut h, "Save");
+    h.get_by_label("A built-in view preset has that name.");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_label("Name").type_text("Bottom review");
+    h.run();
+    click(&mut h, "Save");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let saved = h.state().views.active.board.hidden_layers.clone();
+    click(&mut h, "View presets");
+    click(&mut h, "Top side");
+    click(&mut h, "Dim inactive layers");
+    h.state_mut().set_selection_filters(view, &json!({"tracks":true})).unwrap();
+    h.run();
+    assert_ne!(h.state().views.active.board.hidden_layers, saved);
+    click(&mut h, "View presets");
+    click(&mut h, "Bottom review");
+    let active = &h.state().views.active;
+    assert_eq!(active.board.hidden_layers, saved);
+    assert_eq!(active.board.active_layer, Some(bottom));
+    assert!(!active.filters.tracks);
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+    let ctx = h.ctx.clone();
+    let names = |h: &Harness<'_, PcbApp>| crate::window_commands::inspect_editor(h.state())["view_presets"]["saved"].clone();
+    assert_eq!(names(&h), json!(["Bottom review"]));
+    h.state_mut().run_window_command(&ctx, "view.rename_preset", &json!({"preset":"bottom review","name":"Back"})).unwrap();
+    assert_eq!(names(&h), json!(["Back"]));
+    click(&mut h, "View presets");
+    click(&mut h, "Delete");
+    click(&mut h, "Back…");
+    click(&mut h, "Delete");
+    assert_eq!(names(&h), json!([]));
+    assert_eq!(h.state().views.active.board.hidden_layers, saved, "deleting a preset leaves the view as it is");
+}
+
+/// The window commands take presets by name, refuse what the menu refuses without changing the
+/// view, and an assigned shortcut applies the same preset.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn view_presets_follow_commands_and_assigned_shortcuts() {
+    let mut h = board();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    let run = |h: &mut Harness<'_, PcbApp>, id: &str, params: serde_json::Value| h.state_mut().run_window_command(&ctx, id, &params);
+    let initial = h.state().views.active.board.hidden_layers.clone();
+    for (id, params) in [
+        ("view.apply_preset", json!({"view":view,"preset":"Inner copper"})),
+        ("view.apply_preset", json!({"view":view,"preset":"Missing"})),
+        ("view.apply_preset", json!({"view":999,"preset":"Top side"})),
+        ("view.save_preset", json!({"view":view,"name":"All layers"})),
+        ("view.rename_preset", json!({"preset":"Top side","name":"Front"})),
+        ("view.delete_preset", json!({"preset":"Missing"})),
+    ] {
+        assert!(run(&mut h, id, params.clone()).is_err(), "{id} {params}");
+    }
+    assert_eq!(h.state().views.active.board.hidden_layers, initial);
+    run(&mut h, "view.save_preset", json!({"view":view,"name":"Start"})).unwrap();
+    run(&mut h, "view.apply_preset", json!({"view":view,"preset":"top assembly"})).unwrap();
+    assert!(run(&mut h, "view.save_preset", json!({"view":view,"name":"start"})).is_err(), "replacing needs to be asked for");
+    run(&mut h, "view.save_preset", json!({"view":view,"name":"start","replace":true})).unwrap();
+    let assembly = h.state().views.active.board.hidden_layers.clone();
+    h.state_mut().keymap.bind(crate::keymap::BOARD_VIEW_PRESET_TOP, "F7", false).unwrap();
+    h.state_mut().keymap.bind(crate::keymap::BOARD_VIEW_PRESET_SAVED_1, "F8", false).unwrap();
+    h.key_press(egui::Key::F7);
+    h.run();
+    assert_eq!(h.state().views.active.board.active_layer, Some(layer(&h, "Top")));
+    assert_ne!(h.state().views.active.board.hidden_layers, assembly);
+    h.key_press(egui::Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.hidden_layers, assembly, "the first saved preset kept its place when replaced");
+}
+
 /// Compact resizing reveals the active row without requiring a hunt through the scrolling card.
 #[test]
 fn compact_layers_reveal_the_active_row_after_resize() {
@@ -560,4 +663,18 @@ fn side_records_follow_manual_toggles_withdrawn_offers_and_forked_views() {
     fork.board.accept_side_offer();
     assert!(visible_back.iter().all(|id| !fork.board.hidden_layers.contains(id)));
     assert!(visible_back.iter().all(|id| h.state().views.active.board.hidden_layers.contains(id)), "the source view keeps its own choice");
+}
+
+/// A narrow pane stacks the actions and checkboxes instead of clipping their second column.
+#[test]
+fn narrow_layers_stack_controls() {
+    let mut h = board();
+    h.state_mut().browser.open = false;
+    h.set_size(egui::vec2(540., 900.));
+    h.run();
+    for (first, second) in [("Board setup…", "View presets"), ("Show all", "Isolate active"), ("Net names", "Net colors")] {
+        let a = h.get_by_label(first).rect();
+        let b = h.get_by_label(second).rect();
+        assert!(b.top() >= a.bottom(), "{second} should appear below {first}: {b:?}, {a:?}");
+    }
 }

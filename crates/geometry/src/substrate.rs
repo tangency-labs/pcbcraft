@@ -338,7 +338,7 @@ pub(super) struct Region {
 }
 
 /// Match the authored Board Outline's existing total vertex limit; keep the exact pair checks bounded.
-const MAX_OUTLINE_POINTS: usize = 4096;
+pub const MAX_OUTLINE_POINTS: usize = 4096;
 
 /// Turn paths into degree-two cycles in board coordinates, without snapping or reversing the
 /// authored document. Consuming each path at most once also bounds malformed input.

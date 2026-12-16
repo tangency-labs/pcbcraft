@@ -139,11 +139,11 @@ fn reviewed_replay_uses_ordinary_fill_history_and_native_reopen() {
     assert_eq!(view(&s).zones().len(), 1);
 }
 
-/// A distant arc does not invalidate an exact authored match. It does not grant this
-/// generator permission to write a new zone, or let Apply reuse a stale review.
+/// A distant arc does not invalidate an exact authored match, and a whole-board zone can be
+/// created on the arc's layer. Neither lets Apply reuse a stale review.
 #[test]
-fn circular_board_confirms_an_exact_existing_zone_without_editing() {
-    use crate::board::arc::{SET_ARCS, UNSUPPORTED};
+fn circular_board_confirms_an_exact_existing_zone_and_creates_a_new_one() {
+    use crate::board::arc::SET_ARCS;
 
     let (mut s, layer, _, _) = fixture();
     let [_, other]: [Uuid; 2] = copper_layers(&s).try_into().unwrap();
@@ -193,9 +193,9 @@ fn circular_board_confirms_an_exact_existing_zone_without_editing() {
     let mismatch = params(&s, layer, Options { priority: options.priority + 1, ..options.clone() });
     assert!(refuses(&mut s, PREVIEW_PLANE_ZONE, &mismatch).to_string().contains(&original.zone.to_string()));
     let mut empty = params(&s, other, options);
-    assert!(matches!(refuses(&mut s, PREVIEW_PLANE_ZONE, &empty), CommandError::Unavailable(reason) if reason == UNSUPPORTED));
+    let fresh = empty.clone();
     empty["acceptance"] = json!(would_create.acceptance);
-    assert!(matches!(refuses(&mut s, APPLY_PLANE_ZONE, &empty), CommandError::Unavailable(reason) if reason == UNSUPPORTED));
+    assert!(refuses(&mut s, APPLY_PLANE_ZONE, &empty).to_string().contains("Preview again"));
     assert_eq!(s.revision(), revision);
     assert_eq!((s.undo.len(), s.redo.len()), history);
     assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
@@ -203,6 +203,14 @@ fn circular_board_confirms_an_exact_existing_zone_without_editing() {
     let (generation, current) = view(&s).completed_zone_fill().unwrap();
     assert_eq!(generation, stamp);
     assert!(Arc::ptr_eq(&current, &retained));
+
+    let arcs = view(&s).arc_tracks().to_vec();
+    let review = preview(&mut s, &fresh);
+    assert!(accept(&mut s, fresh, &review).created);
+    assert_eq!(s.undo.len(), history.0 + 1);
+    assert_eq!((view(&s).zones().len(), view(&s).arc_tracks()), (2, arcs.as_slice()));
+    let fill = s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(fill["zone_fill"]["result"]["state"], "ready", "the new zone pours around the arc: {fill}");
 }
 
 /// Expanding stock changes edge clipping, not the generated zone's authored envelope.
@@ -826,12 +834,12 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
     assert_eq!(view(&s).zones()[0].net, net);
 }
 
-/// Outline-tied planes persist under board format 89 (`TIED_PLANE_BOARD_FORMAT`), keeping untied
-/// boards byte-identical on earlier formats, refusing `outline_tie` in formats < 89, refusing
-/// format 89 without any tied zone, refusing format 90 as newer, coexisting with format-88 solder
+/// Outline-tied planes persist under board format 94 (`TIED_PLANE_BOARD_FORMAT`), keeping untied
+/// boards byte-identical on earlier formats, refusing `outline_tie` in formats < 94, refusing
+/// format 94 without any tied zone, refusing format 95 as newer, coexisting with format-88 solder
 /// mask rules, and reverting format when broken.
 #[test]
-fn tied_plane_persists_in_board_format_89_and_reverts_when_broken() {
+fn tied_plane_persists_in_board_format_94_and_reverts_when_broken() {
     use crate::board::zones::SET_ZONE;
     use crate::persistence::{TIED_PLANE_BOARD_FORMAT, test_board_path};
 
@@ -846,7 +854,7 @@ fn tied_plane_persists_in_board_format_89_and_reverts_when_broken() {
     let baseline_format = format_of(&untied_docs);
     assert_ne!(baseline_format, TIED_PLANE_BOARD_FORMAT);
 
-    // Create a tied plane -> saves as pcbcraft-board/89.
+    // Create a tied plane -> saves as pcbcraft-board/94.
     let mut args = params(&s, layer, Options { connection: Connection::Solid, ..Options::default() });
     args["pullback_nm"] = json!(500_000);
     args["tie_to_outline"] = json!(true);
@@ -858,27 +866,27 @@ fn tied_plane_persists_in_board_format_89_and_reverts_when_broken() {
     let reopened = decode_documents(&tied_docs).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), tied_docs);
 
-    // Earlier formats refuse outline_tie; format 89 without a tied zone is refused; format 90 is newer.
+    // Earlier formats refuse outline_tie; format 94 without a tied zone is refused; format 95 is newer.
     let relabel = |docs: &crate::persistence::Documents, from: &str, to: &str| {
         let mut copy = docs.clone();
         let text = String::from_utf8(copy[&path].clone()).unwrap().replacen(from, to, 1);
         copy.insert(path.clone(), text.into_bytes());
         decode_documents(&copy).map(drop).unwrap_err()
     };
-    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, &baseline_format).contains("outline_tie requires board format pcbcraft-board/89"));
+    assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, &baseline_format).contains("outline_tie requires board format pcbcraft-board/94"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/87").contains("relation witnesses on slanted edges"));
     assert!(relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("solder mask rules require board format pcbcraft-board/88"));
-    assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 89 requires a zone tied to the Board Outline"));
-    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/90");
-    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/90; this version reads formats up to pcbcraft-board/89"));
+    assert!(relabel(&untied_docs, &baseline_format, TIED_PLANE_BOARD_FORMAT).contains("format 94 requires a zone tied to the Board Outline"));
+    let newer = relabel(&tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/95");
+    assert!(newer.contains("saved by a newer PCBCraft in format pcbcraft-board/95; this version reads formats up to pcbcraft-board/94"));
 
-    // Coexists with a format-88 solder mask rule under format 89, and reverts to 88 when the tie breaks.
+    // Coexists with a format-88 solder mask rule under format 94, and reverts to 88 when the tie breaks.
     let values = json!(crate::board::rules::Values::default());
     s.apply(crate::SET_RULES, &json!({"board":board,"expected_revision":s.revision(),"rules":values,"solder_mask":{"min_mask_sliver_nm":100_000}}))
         .unwrap();
     let masked_tied_docs = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(format_of(&masked_tied_docs), TIED_PLANE_BOARD_FORMAT);
-    assert!(relabel(&masked_tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("outline_tie requires board format pcbcraft-board/89"));
+    assert!(relabel(&masked_tied_docs, TIED_PLANE_BOARD_FORMAT, "pcbcraft-board/88").contains("outline_tie requires board format pcbcraft-board/94"));
     let reopened = decode_documents(&masked_tied_docs).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), masked_tied_docs);
 

@@ -1,5 +1,8 @@
 # Simulation library
 
+For running analyses, probes and waveforms, see
+[Simulate a schematic](../../docs/schematic/simulation.md).
+
 In the Symbol picker, choose **Simulation** alongside **Basic components** and
 **Power**. Place a **Voltage source** or **Current source** and connect it to the circuit. PCBcraft saves
 the placed symbol definition with the project. To remove the collection from the
@@ -7,7 +10,8 @@ catalog, clear **Enabled** on the **Simulation** row in **Preferences → Librar
 Projects can still use simulation sources already placed on their schematics.
 
 The desktop Simulation workspace supports independent voltage and current sources, diodes,
-NPN and PNP transistors, and the resistors and capacitors from Basic components.
+NPN and PNP transistors, and the Basic-components **Resistor**, **Resistor (rectangle)** and
+**Capacitor**. **Capacitor (polarized)** has no model yet.
 The generic diode and transistor symbols provide starter parameters. Both transistor
 models set the zero-bias junction capacitances to 8 pF at the base–emitter
 junction (`CJE`) and 4 pF at the base–collector junction (`CJC`). For a specific
