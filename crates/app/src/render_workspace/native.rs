@@ -1,4 +1,4 @@
-use super::{gpu, raytrace};
+use super::{components::Bodies, gpu, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
 use egui::{Context, Rect, Ui, emath::GuiRounding};
@@ -28,6 +28,7 @@ pub(super) struct Request {
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
     pub(super) fill_generation: Option<u64>,
+    pub(super) library_generation: u64,
     pub(super) color_generation: u64,
     pub(super) visible_layers: u128,
     pub(super) visibility: Visibility,
@@ -37,6 +38,7 @@ impl Request {
     /// A pour can finish or be removed without changing the authored revision.
     fn source_is_current(self, session: &Session) -> bool {
         self.revision == session.revision()
+            && self.library_generation == session.libraries().generation()
             && self.fill_generation
                 == (self
                     .visibility
@@ -49,6 +51,8 @@ impl Request {
 #[derive(Clone)]
 pub(super) struct SceneInput {
     pub(super) project: Arc<Project>,
+    catalog: Arc<pcbcraft_engine::library::sources::Catalog>,
+    pub(super) bodies: Option<Arc<Bodies>>,
     pub(super) fill: Option<Arc<Fill>>,
     pub(super) colors: Arc<super::scene::Colors>,
 }
@@ -84,6 +88,7 @@ impl Progress {
 }
 
 struct Mesh {
+    bodies: Option<Arc<Bodies>>,
     bounds: Bounds,
     thickness: Thickness,
     scene: GpuScene,
@@ -91,6 +96,7 @@ struct Mesh {
 
 #[derive(Default)]
 pub(crate) struct State {
+    bodies: Option<Arc<Bodies>>,
     target: Option<BoardTarget>,
     layers: Option<BTreeSet<Uuid>>,
     surface_layers: BTreeSet<Uuid>,
@@ -271,6 +277,7 @@ impl State {
             "smd" => &mut self.visibility.smd,
             "through_hole" => &mut self.visibility.through_hole,
             "vias" => &mut self.visibility.vias,
+            "components" => &mut self.visibility.components,
             "plating" => &mut self.visibility.plating,
             "layout_copper_colors" => &mut self.use_layout_copper,
             _ => return Err("Unknown 3D visibility filter.".into()),
@@ -418,6 +425,7 @@ impl Worker {
 }
 
 /// Resolve the captured board and keep SolidCore errors local to this preview.
+/// Pack the board and optional verified package models into one depth-tested scene.
 fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCache>) -> Result<Mesh, String> {
     let project = &input.project;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
@@ -425,8 +433,18 @@ fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCa
         *cache = Some(gpu::PreviewCache::new(project, board, request.revision)?);
     }
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
-    let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
-    Ok(Mesh { bounds, thickness: cache.thickness, scene })
+    let (mut bounds, mut scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
+    let bodies = request.visibility.components.then(|| cache.components(project, &input.catalog, input.bodies.as_deref()));
+    if let Some(bodies) = &bodies {
+        let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
+        bodies.visit(|points, normal| {
+            for p in points {
+                bounds.add(p);
+                scene.tri(gpu::vector(p), gpu::vector(normal), slot);
+            }
+        });
+    }
+    Ok(Mesh { bodies, bounds, thickness: cache.thickness, scene })
 }
 
 impl PcbApp {
@@ -541,6 +559,7 @@ impl PcbApp {
                 Ok((mesh, pipeline)) => {
                     state.key = state.key.wrapping_add(1);
                     state.displayed = Some(request);
+                    state.bodies = mesh.bodies;
                     state.empty = mesh.scene.tris.is_empty();
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
                     state.error = None;
@@ -836,11 +855,14 @@ impl PcbApp {
             target,
             revision: self.session.revision(),
             fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
+            library_generation: self.session.libraries().generation(),
             color_generation: state.color_generation,
             visible_layers,
             visibility: state.visibility,
         });
         let input = snapshot.as_ref().map(|project| SceneInput {
+            catalog: self.session.model_catalog(),
+            bodies: state.bodies.clone(),
             project: Arc::clone(project),
             fill: completed_fill.map(|(_, fill)| fill),
             colors: Arc::clone(&state.colors),
@@ -979,6 +1001,8 @@ impl PcbApp {
                 && let Some(message) = current.and_then(|request| self.render_worker.raytrace.progress(request))
             {
                 chrome::render_notice(ui, notices, message, true);
+            } else if state.bodies.as_ref().is_some_and(|bodies| bodies.skipped > 0) {
+                chrome::render_notice(ui, notices, "Some component models could not be displayed.", false);
             }
         } else {
             match (&state.error, state.target, &state.mesh) {
@@ -1220,6 +1244,7 @@ fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches:
 
 #[cfg(test)]
 mod tests {
+    mod populated;
     use super::super::copper;
     use super::*;
     use crate::tests::{click, click_canvas_at, harness, queue_click, resistor_at_origin, resistor_with_board_at_origin};
@@ -1327,7 +1352,7 @@ mod tests {
             run(app, "view.set_render_card", json!({"view":view,"card":card,"collapsed":true})).unwrap();
         }
         run(app, "view.set_render_card", json!({"view":view,"card":"layers","collapsed":false})).unwrap();
-        for filter in ["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating"] {
+        for filter in ["substrate", "tracks", "pours", "smd", "through_hole", "vias", "components", "plating"] {
             run(app, "view.set_render_visibility", json!({"view":view,"filter":filter,"visible":false})).unwrap();
         }
         run(app, "view.set_render_visibility", json!({"view":view,"filter":"layout_copper_colors","visible":true})).unwrap();
@@ -1347,7 +1372,7 @@ mod tests {
         assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true}));
         assert_eq!(
             inspected["visibility"],
-            json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false})
+            json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false,"components":false})
         );
         assert_eq!(inspected["layout_copper_colors"], true);
         assert_eq!(inspected["orientation"], "right");
@@ -1357,6 +1382,7 @@ mod tests {
             target,
             revision: app.session.revision(),
             fill_generation: None,
+            library_generation: 0,
             color_generation: 0,
             visible_layers: 0,
             visibility: Visibility::default(),
@@ -1566,7 +1592,16 @@ mod tests {
         app.place_render(&ctx, Placement::Here).unwrap();
         let state = app.views.active.render.as_mut().unwrap();
         state.layers = Some(BTreeSet::from([layer]));
-        state.visibility = Visibility { substrate: false, tracks: false, pours: true, smd: false, through_hole: false, vias: false, plating: false };
+        state.visibility = Visibility {
+            substrate: false,
+            tracks: false,
+            pours: true,
+            smd: false,
+            through_hole: false,
+            vias: false,
+            plating: false,
+            components: false,
+        };
         wait_for_preview_matching(&mut h, |request| request.fill_generation == Some(generation));
         assert_preview_empty(&h, false);
 

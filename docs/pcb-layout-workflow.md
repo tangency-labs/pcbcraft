@@ -228,12 +228,18 @@ mask artwork. Covered exterior tracks, vias and pours subtly warm the mask color
 on their side of the board. Silkscreen shows footprint references, footprint artwork, board drawings
 and board text on their assigned face. Hide the substrate and exterior layers to inspect inner copper at evenly
 spaced preview depths. **Visibility filters** controls tracks, copper pours, surface-mount pads, through-hole
-pads, vias and plating. These controls apply to the current pane and keep its
+pads, vias, plating and components. These controls apply to the current pane and keep its
 camera in place. Mask and silkscreen use their PCB Layout layer colors.
 Click a swatch in **Layers** to edit that layer's color. The picker shares the
 palette with PCB Layout. Copper starts with a metallic finish, and applying a
 copper color from the 3D viewer turns on **Use layout colors for copper** in
 that pane.
+
+Placed parts appear in **3D render** when their selected package has a
+[STEP model](libraries/library-workspace.md#how-to-import-a-3d-model) pinned
+in the project and its bytes are available. Turn off **Components** in
+**Visibility filters** to inspect the pads beneath them. Moving, rotating or
+flipping a footprint updates its model, including after Undo and Redo.
 
 The 10-layer BGA example shows the [finished board](book/images/board-3d-bga-finished.png),
 the [L3 ground pour in isolation](book/images/board-3d-bga-ground-plane.png), and

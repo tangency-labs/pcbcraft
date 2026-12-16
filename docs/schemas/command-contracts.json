@@ -38459,6 +38459,7 @@
               "smd",
               "through_hole",
               "vias",
+              "components",
               "plating",
               "layout_copper_colors"
             ],
