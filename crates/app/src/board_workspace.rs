@@ -737,16 +737,27 @@ impl PcbApp {
             .project()
             .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
             .and_then(|board| crate::board_outline_corners::default_target_drawing(board, self.views.active.board.drawing.selected.as_deref()));
-        let corners = [RibbonTool {
-            icon: ToolIcon::Chamfer,
-            label: "Chamfer",
-            description: "Chamfer corners of a board outline",
+        use pcbcraft_engine::board::drawing::CornerStyle;
+        let can_round = chamfer_target.as_ref().is_some_and(|d| {
+            self.session
+                .project()
+                .and_then(|p| p.board_view(self.views.active.board.target?))
+                .is_some_and(|v| crate::board_outline_corners::can_round(v, d))
+        });
+        let corners = [
+            (CornerStyle::Chamfer, ToolIcon::Chamfer, "Chamfer", "Chamfer corners of a board outline", chamfer_target.is_some()),
+            (CornerStyle::Round, ToolIcon::Fillet, "Round", "Round corners of a board outline", can_round),
+        ]
+        .map(|(style, icon, label, description, available)| RibbonTool {
+            icon,
+            label,
+            description,
             shortcut: "",
-            enabled: enabled && !editing && chamfer_target.is_some(),
-            active: matches!(self.dialog, Dialog::OutlineCorners(_)),
+            enabled: enabled && !editing && available,
+            active: matches!(&self.dialog, Dialog::OutlineCorners(e) if e.style==style),
             menu_check: None,
-        }];
-        if workspace::ribbon_group(ui, "Corners", &corners) == Some(0)
+        });
+        if let Some(index) = workspace::ribbon_group(ui, "Corners", &corners)
             && let Some(drawing) = chamfer_target
             && let Some(source) = self.views.active.input(&self.session)
         {
@@ -755,7 +766,12 @@ impl PcbApp {
             self.views.active.board.dimension.cancel();
             self.views.active.board.drawing.cancel();
             self.views.active.board.drawing.select(Some(drawing.id.to_string()));
-            self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: None });
+            self.begin_outline_corners(crate::board_outline_corners::OpenRequest {
+                style: if index == 1 { CornerStyle::Round } else { CornerStyle::Chamfer },
+                source,
+                drawing: drawing.id,
+                corners: None,
+            });
         }
         let has_silkscreen = self
             .session

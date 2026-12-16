@@ -4050,6 +4050,8 @@ dependencies = [
 name = "pcbcraft-geometry"
 version = "0.2.0"
 dependencies = [
+ "cad-geom",
+ "cad-values",
  "cavalier_contours",
  "log",
  "pcbcraft-units",
