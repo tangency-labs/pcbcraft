@@ -35,6 +35,12 @@ use serde::{Deserialize, Serialize};
 use chat::{Chat, Item, State};
 use settings::Settings;
 
+/// The main workspace supplies the panel bounds and the desktop decoration policy.
+pub(super) struct Workspace {
+    pub bounds: Rect,
+    pub integrated_titlebar: bool,
+}
+
 /// Longest tool input or output shown on its card.
 const MAX_TOOL_DETAIL: usize = 2000;
 
@@ -227,7 +233,7 @@ impl Assistant {
     pub(super) fn show(
         &mut self,
         ctx: &Context,
-        workspace: Option<Rect>,
+        workspace: Option<Workspace>,
         session: &Session,
         can_edit: bool,
         has_document: bool,
@@ -247,7 +253,7 @@ impl Assistant {
             self.connect_on_first_frame = false;
             self.connect(ctx);
         }
-        let Some(workspace) = workspace else {
+        let Some(Workspace { bounds: workspace, integrated_titlebar }) = workspace else {
             self.release_focus(ctx);
             self.window_placed = false;
             return;
@@ -261,7 +267,7 @@ impl Assistant {
                 }
                 None
             }
-            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document, keymap),
+            Visibility::Open if self.popped => self.show_window(ctx, session, can_edit, has_document, keymap, integrated_titlebar),
             Visibility::Open => {
                 let mut dock = self.dock;
                 let (action, rect) = chrome::drawer(ctx, workspace, &mut dock, self.connection_status(), |ui| {
@@ -286,9 +292,18 @@ impl Assistant {
         can_edit: bool,
         has_document: bool,
         keymap: &crate::keymap::Keymap,
+        integrated_titlebar: bool,
     ) -> Option<chrome::Action> {
         let title = session.project().map_or_else(|| "Assistant".to_owned(), |p| format!("{} — Assistant", p.name));
-        let mut builder = egui::ViewportBuilder::default().with_title(title).with_app_id(crate::APP_ID).with_min_inner_size([320.0, 320.0]);
+        let builder = egui::ViewportBuilder::default().with_title(title).with_app_id(crate::APP_ID).with_min_inner_size([320.0, 320.0]);
+        // Embedded egui windows use the default title bar as their drag handle.
+        let mut builder = if ctx.embed_viewports() {
+            builder
+        } else if integrated_titlebar {
+            crate::desktop_window_chrome(builder)
+        } else {
+            builder.with_decorations(true)
+        };
         if !self.window_placed {
             builder = match self.window_place {
                 Some((position, size)) => builder.with_position(position).with_inner_size(size),
@@ -318,7 +333,9 @@ impl Assistant {
                 self.panel_rect = Some(ui.max_rect());
             }
             let status = self.connection_status();
-            chrome::window(ui, status, |ui| self.panel(ui, session, can_edit, has_document))
+            chrome::window(ui, status, integrated_titlebar && class != egui::ViewportClass::EmbeddedWindow, |ui| {
+                self.panel(ui, session, can_edit, has_document)
+            })
         })
     }
 

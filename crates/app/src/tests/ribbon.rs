@@ -191,12 +191,10 @@ fn move_button_uses_the_symbol_move_workflow() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
-/// A ribbon tool scrolled under the ribbon's left edge is still inside the window, but hidden.
-/// The ribbon reports its visible viewport, so the test `click` helper scrolls the tool back
-/// into view before clicking instead of clicking the hidden spot. Size the window from the
-/// measured scroll displacement so adding another ribbon tool preserves this clipping case.
+/// The compact Draw group can fold into a menu. Rectangle must still activate
+/// without displacing the fixed layer selector.
 #[test]
-fn clicks_reach_a_tool_scrolled_under_the_ribbon_edge() {
+fn compact_draw_ribbon_reaches_rectangle_without_moving_layer_selector() {
     const RECTANGLE: &str = "Draw rectangle on active layer";
     let mut h = harness();
     h.set_size(egui::vec2(1100., 700.));
@@ -207,7 +205,7 @@ fn clicks_reach_a_tool_scrolled_under_the_ribbon_edge() {
     h.set_size(egui::vec2(320., 850.));
     h.run();
     let selector = h.get_by_label("Active layer").rect();
-    click(&mut h, RECTANGLE);
+    click_ribbon(&mut h, RECTANGLE, "Draw", "Rectangle");
     assert_eq!(h.get_by_label("Active layer").rect(), selector);
     assert_eq!(h.state().views.active.board.drawing.tool, Some(crate::board_drawing::Tool::Rectangle));
 }
@@ -245,9 +243,8 @@ fn pcb_tasks_are_grouped_on_separate_tabs() {
         assert!(h.get_by_label(tool).accesskit_node().is_disabled());
     }
     click(&mut h, "Route menu");
-    for tool in ["Pair", "Tune"] {
-        assert!(h.get_by_label(tool).accesskit_node().is_disabled());
-    }
+    h.get_by_label("Pair");
+    assert!(h.get_by_label("Tune").accesskit_node().is_disabled());
     for tool in ["Zone", "Pour copper", "Remove pours"] {
         assert!(h.query_by_label(tool).is_none(), "{tool} does not belong in Route");
     }

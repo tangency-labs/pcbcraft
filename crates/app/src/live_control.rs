@@ -97,6 +97,7 @@ enum RequestDecision {
 /// preparing an edit, publishing it, waiting for a response or talking to the peer.
 #[derive(Default)]
 struct RequestAuthority {
+    trace: crate::diagnostics::RequestTrace,
     decision: Mutex<RequestDecision>,
     setup_upload: Mutex<Option<SetupUpload>>,
 }
@@ -266,6 +267,7 @@ impl Request {
 
     /// Record how long the request waited in the channel before the UI thread took it.
     fn mark_ui_taken(&self) {
+        self.authority.trace.taken();
         self.with_timing(|timing| {
             timing.editor.ui_wait_ns = timing.editor.ui_wait_ns.saturating_add(elapsed_ns(timing.enqueued_at));
         });
@@ -305,6 +307,13 @@ impl Request {
     /// Dispatch on the editor thread. Effectful package completion and bulk component edits
     /// acquire the socket's commit grant after validation and preparation.
     pub(super) fn dispatch(&self, app: &mut PcbApp, ctx: &egui::Context) -> Result<Value, Failure> {
+        let result = self.dispatch_inner(app, ctx);
+        self.authority.trace.completed(app, result.is_ok());
+        result
+    }
+
+    /// Dispatch with the existing deadline and optional phase timing.
+    fn dispatch_inner(&self, app: &mut PcbApp, ctx: &egui::Context) -> Result<Value, Failure> {
         let authorize = || {
             if self.authority.grant_commit(self.deadline) {
                 Ok(())
@@ -328,7 +337,8 @@ impl Request {
     }
 
     /// Send the editor's answer. A failure keeps its message in `error` and adds its stable
-    /// `code` and `details`. A peer that has already given up is ignored.
+    /// `code` and `details`. If the peer has gone away, record a known cancellation
+    /// here because the socket can no longer report it through `send_live_reply`.
     pub(super) fn answer(mut self, result: Result<Value, Failure>) {
         let warnings = std::mem::take(&mut self.warnings);
         let response = if self.timing.is_some() {
@@ -350,7 +360,11 @@ impl Request {
         let Request { body, reply, authority, .. } = self;
         drop(body);
         authority.finish_setup_upload();
-        let _ = reply.try_send(response);
+        if let Err(mpsc::TrySendError::Disconnected(response)) = reply.try_send(response)
+            && response["code"] == ErrorCode::Cancelled.as_str()
+        {
+            authority.trace.cancelled();
+        }
     }
 }
 
@@ -1847,6 +1861,7 @@ fn receive_setup_upload(
 /// writing one direct [`CallRecord`] to `timing_sink` when editor-side timing is active.
 #[allow(clippy::too_many_arguments)]
 fn send_live_reply(
+    trace: crate::diagnostics::RequestTrace,
     peer: &mut craft_control::loopback::Connection,
     mut response: Value,
     client_requested_timing: bool,
@@ -1857,21 +1872,23 @@ fn send_live_reply(
     command: Option<&str>,
     request_bytes: usize,
 ) {
+    trace.result(&response);
     if client_requested_timing {
         if let Some(fields) = response.as_object_mut()
             && let Ok(encoded) = serde_json::to_value(editor_timing)
         {
             fields.insert(WIRE_TIMING_KEY.to_owned(), encoded);
         }
-        let _ = peer.send(&response);
+        trace.sent(peer.send(&response).is_ok());
         return;
     }
     let Some(sink) = timing_sink else {
-        let _ = peer.send(&response);
+        trace.sent(peer.send(&response).is_ok());
         return;
     };
     let ok = response.get("result").is_some();
     let send = peer.send_timed(&response);
+    trace.sent(send.is_ok());
     let (serialize_extra_ns, send_ns, reply_bytes) = match send {
         Ok(timing) => (timing.serialize_ns, timing.write_ns, timing.bytes),
         Err(_) => (0, 0, 0),
@@ -1997,6 +2014,7 @@ fn serve_peer(
             let method = body["method"].as_str().unwrap_or("<setup_upload>").to_owned();
             let command = body["params"]["command"].as_str().map(str::to_owned);
             send_live_reply(
+                crate::diagnostics::RequestTrace::new(&body),
                 &mut peer,
                 failed_reply(&failure),
                 client_requested_timing,
@@ -2031,9 +2049,11 @@ fn serve_peer(
         let editor_dispatch_ns = dispatch_start.map_or(0, elapsed_ns);
         let method = body["method"].as_str().unwrap_or("<invalid>").to_owned();
         let command = body["params"]["command"].as_str().map(str::to_owned);
+        let trace = crate::diagnostics::RequestTrace::new(&body);
         drop(body);
         drop(setup);
         send_live_reply(
+            trace,
             &mut peer,
             failed_reply(&failure),
             client_requested_timing,
@@ -2046,6 +2066,7 @@ fn serve_peer(
         );
         return;
     }
+    let trace = crate::diagnostics::RequestTrace::new(&body);
     let (reply, response) = mpsc::sync_channel(1);
     let budget = wait.for_request(&body);
     let deferred = is_deferred_job(&body);
@@ -2054,7 +2075,7 @@ fn serve_peer(
     let deadline = Instant::now() + budget;
     let staged = setup.is_some();
     let upload = setup.map(|permit| SetupUpload::Queued(std::mem::take(&mut body), permit));
-    let authority = Arc::new(RequestAuthority { setup_upload: Mutex::new(upload), ..RequestAuthority::default() });
+    let authority = Arc::new(RequestAuthority { trace, setup_upload: Mutex::new(upload), ..RequestAuthority::default() });
     let editor_dispatch_ns = dispatch_start.map_or(0, elapsed_ns);
     let request_timing = timed.then(|| Arc::new(Mutex::new(LiveRequestTiming::new(authenticate_ns, editor_dispatch_ns))));
     if let Err(rejected) = send.try_send(Request {
@@ -2069,6 +2090,7 @@ fn serve_peer(
         drop(rejected);
         authority.finish_setup_upload();
         send_live_reply(
+            trace,
             &mut peer,
             json!({"error": "The PCBCraft editor is busy", "code": ErrorCode::Busy.as_str(), "details": {}}),
             client_requested_timing,
@@ -2085,9 +2107,11 @@ fn serve_peer(
     let mut answered = false;
     while !stop.load(Ordering::Acquire) {
         if (staged && authenticated_generation != generation.load(Ordering::Acquire)) || peer.peer_closed_or_pending_input().unwrap_or(true) {
+            trace.disconnected();
             break;
         }
         let Some(wait) = authority.next_wait(deadline) else {
+            trace.timeout();
             // A deferred job publishes only through its commit grant, which now refuses, so it is
             // safe to say nothing changed. Prefer an answer the editor sent just in time. Other
             // requests may already be running on the editor thread: close without a reply so the
@@ -2098,6 +2122,7 @@ fn serve_peer(
                     .as_ref()
                     .map_or_else(EditorTiming::default, |t| t.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot());
                 send_live_reply(
+                    trace,
                     &mut peer,
                     deferred_reply(answer, deadline, command.as_deref(), budget),
                     client_requested_timing,
@@ -2119,6 +2144,7 @@ fn serve_peer(
                     .as_ref()
                     .map_or_else(EditorTiming::default, |t| t.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot());
                 send_live_reply(
+                    trace,
                     &mut peer,
                     response,
                     client_requested_timing,
@@ -2133,7 +2159,10 @@ fn serve_peer(
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                trace.disconnected();
+                break;
+            }
         }
     }
     if !answered && let Some(timing) = &request_timing {
@@ -4393,7 +4422,7 @@ mod package_completion_tests {
 }
 
 #[cfg(test)]
-mod timing_tests {
+pub(crate) mod timing_tests {
     use super::*;
     use std::io::Cursor;
 
@@ -4403,6 +4432,24 @@ mod timing_tests {
         live::Remote,
         timing::{SessionKind, TimingSink, WIRE_TIMING_KEY, run_id},
     };
+
+    /// Exercise TRACE in the isolated diagnostic test process. Compare an actual JSON-RPC
+    /// transcript and hold a separate request past its deadline without polling the editor.
+    pub(crate) fn start_diagnostic_test(root: std::path::PathBuf) -> crate::diagnostics::Guard {
+        let mut seed = pcbcraft_engine::Session::default();
+        seed.apply("project.new", &json!({"name":"sensitive project"})).unwrap();
+        let project = seed.snapshot().unwrap();
+        let transcript = [json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect_project","arguments":{}}})];
+        let baseline = run_live_mcp(Arc::clone(&project), &transcript, None, None);
+        let guard = crate::diagnostics::start(Some(root), None, None);
+        assert_eq!(baseline, run_live_mcp(project, &transcript, None, None));
+        let endpoint = LiveControl::start_with_wait(&egui::Context::default(), Duration::from_millis(100)).unwrap();
+        let mut client =
+            Connection::connect(endpoint.port, &endpoint.token, json!({"method":"project.inspect","params":{}}), Duration::from_secs(5)).unwrap();
+        assert!(client.receive(4096).map_or(true, |reply| reply.is_none()));
+        assert!(endpoint.poll().unwrap().is_none());
+        guard
+    }
 
     /// Every record carries `record_version` 1, this process's run id and a UTC RFC 3339 start
     /// time (`YYYY-MM-DDThh:mm:ss.ffffffZ`). Start times follow the system clock, which may step

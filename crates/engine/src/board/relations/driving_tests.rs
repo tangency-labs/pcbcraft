@@ -46,7 +46,6 @@ fn footprint_id(s: &Session, index: usize) -> String {
 #[test]
 fn editing_a_driving_value_moves_the_second_pick_and_its_followers() {
     let mut s = fixture(false);
-    let plain_format = board_format(&s);
     let (a0, a1, a2) = (pick(&mut s, 0, "fp.origin", None), pick(&mut s, 1, "fp.origin", None), pick(&mut s, 2, "fp.origin", None));
     let to_first = add(&mut s, "horizontal", origin(), a0.clone());
     let first_to_third = add(&mut s, "horizontal", a0, a2);
@@ -95,13 +94,13 @@ fn editing_a_driving_value_moves_the_second_pick_and_its_followers() {
     assert_eq!(run(&mut reopened, LIST, json!({})).unwrap()["relations"], run(&mut s, LIST, json!({})).unwrap()["relations"]);
     assert_eq!(positions(&reopened), positions(&s));
 
-    // Back to reference: nothing moves and the earlier header returns.
+    // Back to reference: nothing moves and the reference-only header returns.
     let placed = positions(&s);
     for id in [&to_first, &first_to_third, &vertical] {
         assert_eq!(edit(&mut s, id, json!({"driving":false})).unwrap()["moved"], json!([]));
     }
     assert_eq!(positions(&s), placed);
-    assert_eq!(board_format(&s), plain_format);
+    assert_eq!(board_format(&s), crate::persistence::RELATIONS_BOARD_FORMAT);
 }
 
 /// A driving dimension from the board origin refuses a native move across its first pick. As a
@@ -426,7 +425,7 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     };
     let error = as_header("pcbcraft-board/80");
     assert!(
-        error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"),
+        error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93 or 94"),
         "{error}"
     );
     for header in ["pcbcraft-board/73", "pcbcraft-board/81"] {
@@ -435,7 +434,7 @@ fn driving_rows_with_an_island_area_limit_select_format_82() {
     }
 
     // Clearing the limit leaves only the driving row: format 80. Making the row a reference
-    // leaves the limit plus a reference relation: format 93 (and deleting the relation returns 73).
+    // leaves the limit plus a reference relation: format 94 (and deleting the relation returns 73).
     let cleared = crate::board::zones::Options { min_unconnected_island_area_nm2: 0, ..s.project().unwrap().board.zones[0].options.clone() };
     run(&mut s, crate::board::zones::SET_ZONE, json!({"zone":zone,"options":cleared})).unwrap();
     assert_eq!(board_format(&s), "pcbcraft-board/80");

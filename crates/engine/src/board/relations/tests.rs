@@ -319,7 +319,7 @@ fn a_cat_ref_ordered_measurement_and_refusal() {
     assert!(matches!(catalog::measure(&resolver, Kind::Gap, &[right,left]), Some(Measure::Projection {signed_nm,..}) if signed_nm == -gap));
 }
 
-/// F1 round-trips the original closed tags, adds no clipboard bytes, saves board/93 while a
+/// F1 round-trips the original closed tags, adds no clipboard bytes, saves board/94 while a
 /// relation exists, and drops the record and the header once the final row has gone. Known driving rows,
 /// unsupported headers and a null record are refused intact.
 #[test]
@@ -386,11 +386,11 @@ fn a_format_p1_clipboard_and_driving_row_reader() {
     assert!(board.get("relations").is_none());
 }
 
-/// A board with relations saves board/93 and reopens with the same relation and bytes. The
+/// A board with relations saves board/94 and reopens with the same relation and bytes. The
 /// pre-release board/39 and board/58 labels are unsupported, and deleting the last relation
 /// restores the plain header and bytes.
 #[test]
-fn a_format_relations_select_board_93_and_reopen() {
+fn a_format_relations_select_board_94_and_reopen() {
     let mut s = fixture(false);
     let plain = bytes(&s);
     let a = pick(&mut s, 0, "fp.origin", None);
@@ -438,22 +438,11 @@ fn a_format_relations_select_board_93_and_reopen() {
     assert_eq!(bytes(&reopened), plain);
 }
 
-/// Builds before board/93 saved reference-only relations under pre-relation headers (board/59
-/// through board/73, 75, 79 and 81). One switch decides whether such a board is read (and saved
-/// as board/93 next time) or refused; both sides run here. Either way a board without relations
-/// keeps its header and bytes, and a header before board/59, board/93 without relations, or a
-/// header after board/93 is refused.
+/// The production reader upgrades #506-era boards without losing their dimensions. Disabling
+/// compatibility refuses the same records; neither policy permits pre-59 or future headers.
 #[test]
 fn a_format_early_relation_headers_follow_the_one_switch() {
-    use crate::persistence::{CURRENT_BOARD_FORMAT, EARLY_RELATION_HEADERS_OVERRIDE, EarlyRelationHeaders, RELATIONS_BOARD_FORMAT};
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            EARLY_RELATION_HEADERS_OVERRIDE.with(|cell| cell.set(None));
-        }
-    }
-    let _reset = Reset;
-    let set = |policy: Option<EarlyRelationHeaders>| EARLY_RELATION_HEADERS_OVERRIDE.with(|cell| cell.set(policy));
+    use crate::persistence::{CURRENT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT, decode_documents_with_relation_policy};
     let mut s = fixture(false);
     let plain = bytes(&s);
     let a = pick(&mut s, 0, "fp.origin", None);
@@ -471,17 +460,15 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         documents.insert(path.clone(), serde_json::to_vec_pretty(&value).unwrap());
         documents
     };
-    let refused = |format: &str| format!("{path}: reference-only relations require board format 93; {format} cannot carry a relations record");
-    // Early pre-relation headers written beside reference-only relations before board/93: the
-    // plain header, and the via protection header, which needs its own record.
-    let early_plain = edited(&docs, &|board| board["format"] = json!(CURRENT_BOARD_FORMAT));
+    let refused = |format: &str| format!("{path}: reference-only relations require board format 94; {format} cannot carry a relations record");
+    let early_plain = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/59"));
+    let early_flagged = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/60"));
     let early_protected = edited(&docs, &|board| {
         board["format"] = json!("pcbcraft-board/68");
         board["via_protection"] = json!("plugged");
     });
 
-    set(Some(EarlyRelationHeaders::Read));
-    for early in [&early_plain, &early_protected] {
+    for early in [&early_plain, &early_flagged, &early_protected] {
         let project = decode_documents(early).unwrap();
         assert!(!crate::persistence::has_current_write_formats(early, &project));
         let mut reopened = Session::default();
@@ -492,31 +479,33 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         assert_eq!(saved_board["format"], RELATIONS_BOARD_FORMAT);
         assert_eq!(saved_board["relations"], early_board["relations"]);
         assert_eq!(saved_board.get("via_protection"), early_board.get("via_protection"));
-        assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+        let upgraded = decode_documents(&saved).unwrap();
+        assert_eq!(upgraded.board.relations, s.project().unwrap().board.relations);
+        assert_eq!(encode_documents(upgraded.clone()).unwrap(), saved);
+        if early_board["format"] == "pcbcraft-board/60" {
+            assert!(upgraded.board.pad_override_format);
+        }
+        let error = decode_documents_with_relation_policy(early, false).unwrap_err();
+        assert_eq!(error, refused(early_board["format"].as_str().unwrap()));
     }
     let project = decode_documents(&early_plain).unwrap();
     let mut reopened = Session::default();
     reopened.open_snapshot(project);
     assert_eq!(bytes(&reopened), docs);
 
-    set(Some(EarlyRelationHeaders::Refuse));
-    assert_eq!(decode_documents(&early_plain).unwrap_err(), refused(CURRENT_BOARD_FORMAT));
-    assert_eq!(decode_documents(&early_protected).unwrap_err(), refused("pcbcraft-board/68"));
-
-    for policy in [EarlyRelationHeaders::Read, EarlyRelationHeaders::Refuse] {
-        set(Some(policy));
-        assert_eq!(encode_documents(decode_documents(&plain).unwrap()).unwrap(), plain, "{policy:?}");
-        assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs, "{policy:?}");
+    for read_early in [true, false] {
+        let decode = |input: &Documents| decode_documents_with_relation_policy(input, read_early);
+        assert_eq!(encode_documents(decode(&plain).unwrap()).unwrap(), plain);
+        assert_eq!(encode_documents(decode(&docs).unwrap()).unwrap(), docs);
         let marked = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/43"));
-        assert_eq!(decode_documents(&marked).unwrap_err(), refused("pcbcraft-board/43"), "{policy:?}");
+        assert_eq!(decode(&marked).unwrap_err(), refused("pcbcraft-board/43"));
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
-        assert_eq!(decode_documents(&bare).unwrap_err(), format!("{path}: board format 93 requires a relations record"), "{policy:?}");
+        assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 94 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/94"));
-            assert!(decode_documents(&raised).unwrap_err().contains("newer"), "{policy:?}");
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/95"));
+            assert!(decode(&raised).unwrap_err().contains("newer"));
         }
     }
-    set(None);
 }
 
 /// Pad and via marks share the current board format with a dimension on the marked pad. Mark edits do
@@ -926,8 +915,8 @@ fn sliced_track_ids(n: u128) -> Vec<Uuid> {
 
 /// This exact bundle is the source witness for the separate #443 reader. Its board/1 header
 /// cannot carry relations, so the bundle as stored is refused; with only the header raised to
-/// board/93 it is read, saving adopts the current project format, the board keeps board/93 and
-/// its relation, and re-encoding is byte-stable.
+/// the board/59 used by #506 it is read. Saving adopts the current project format and board/94
+/// and preserves the original relation through another reopen.
 #[test]
 fn a_format_intact_f1_fixture_for_baseline_reader_qualification() {
     const ROOT: &str = "sheets/00000000-0000-4000-8000-000000000003.json";
@@ -940,10 +929,10 @@ fn a_format_intact_f1_fixture_for_baseline_reader_qualification() {
     assert_eq!(fixture_board["format"], "pcbcraft-board/1");
     assert_eq!(
         decode_documents(&docs).unwrap_err(),
-        "board.json: reference-only relations require board format 93; pcbcraft-board/1 cannot carry a relations record"
+        "board.json: reference-only relations require board format 94; pcbcraft-board/1 cannot carry a relations record"
     );
     let mut docs = docs;
-    let raised = String::from_utf8(docs["board.json"].clone()).unwrap().replacen("pcbcraft-board/1", crate::persistence::RELATIONS_BOARD_FORMAT, 1);
+    let raised = String::from_utf8(docs["board.json"].clone()).unwrap().replacen("pcbcraft-board/1", "pcbcraft-board/59", 1);
     docs.insert("board.json".into(), raised.into_bytes());
     let mut s = Session::default();
     s.open_snapshot(decode_documents(&docs).unwrap());
@@ -2001,6 +1990,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             board::track::ADD_TRACKS => {
                 assert!(props.remove("remove_loops").is_some());
+                // The optional corner radius of a new route (#910).
+                assert_eq!(props.remove("corner_radius_nm"), Some(json!({"type": "integer", "minimum": 1, "maximum": 100_000_000})));
                 assert!(props.remove("dry_run").is_some());
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {

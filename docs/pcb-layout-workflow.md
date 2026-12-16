@@ -38,7 +38,7 @@ both PCB Layout and the 3D viewer for that layer.
 | --- | --- | --- |
 | Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
-| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment, whole-shape, corner chamfer and numeric dimension edits | Draw, Properties |
+| Draw | Active-layer lines and rectangles, Board Outline circles and arcs, corner chamfers, numeric dimensions and [silkscreen QR codes](pcb/qr-codes.md) | Draw, Properties |
 | Route | Tracks with an explicit width and clearance-aware 45° walkaround, **Shift+Left Click** or **Place next section** (with dimmed-tail preview while holding **Shift** or hovering the button, and **Ctrl+Shift+Click** for off-grid placement) to commit only the first previewed leg. Stable snapping to pads, track ends, circular arc ends and midpoints, and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete. [Circular arcs](pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout) are selected, moved, rotated, deleted and given a width or layer the same way | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
@@ -66,20 +66,43 @@ a selected corner is not between two straight edges, or the outline is not a
 closed chain. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
 describes the shared axis alignment and vertex controls.
 
-While one closed outline is selected, the canvas shows its overall width and
-height outside the shape and the length of each edge, numbered from 0, in the
-board's display units with the same exact text as the **Properties** fields.
-Width and height sit beyond the edge labels so neither hides the other. Edit them in **Properties**: **Width** keeps the left
-side (the right side in a flipped view) and moves everything past the middle on
-the other side, and **Height** keeps the top and moves everything past the
-middle below it, so corner chamfers near the moving side keep their size. **Edge _n_ length** moves only that edge's second
-corner along the edge, and **Corner _n_ X/Y** moves one corner to an exact
-position. Each entry is one undo step. A value that would cross the outline over
-itself, collapse an edge, or touch, cross or swallow another outline or cut-out
-is refused with the reason, and the outline stays as it was. Outlines with more
-than 64 corners show only width and height. The values are applied to the
-outline's corners; the dimensions are not stored as constraints, so a later drag
-does not keep them.
+With **Board Outline** active, choose a tool on **Draw**. For a single
+**Line**, click both endpoints and press **Enter**. For a **Circle**, click
+the center and a point on the rim. For an **Arc**, click the center, the
+start and then the end direction. The shorter sweep is used. Click the
+length, diameter or radius to edit it. A line keeps its first endpoint and
+direction. A circle keeps its center, and an arc keeps its center and sweep.
+Drag the rim of a circle or a standalone arc to resize it. To move the
+whole shape, select it and drag its center handle or press **M**.
+For an open chain, click a segment to edit its length. Its second point
+moves along the segment and the next segment shares that point. Separate
+drawings do not stay connected when you resize them.
+
+**Track / line width** sets the stroke for new drawings. To change an
+existing path, select it and edit **Properties → Line width**. This changes
+every segment's stroke without moving the board edge. A hairline has no
+physical stroke width. Use the button beside **Hairline** to apply the
+current width before editing it.
+
+Select a closed, straight-sided outline to see its overall width and height.
+Click an edge to show its length, or a corner to show X and Y. Click a value
+on the canvas and type a length or expression in the board's units. The preview
+shows what will move. Press **Enter** to apply it in one undo step or **Escape**
+to cancel. Double-click a corner to chamfer it. Width and height also remain
+available in **Properties**.
+
+Drag a dimension line or its value to reposition it in the current view.
+The arrows flip when space gets tight. Click the rim of a circular cutout
+made from two semicircles to see its diameter. Measurement
+positions are temporary and leave the saved board and undo history alone.
+
+Width keeps the left side (right in a flipped view) and moves vertices past
+the midpoint on the other side. Height keeps the top and moves vertices below
+the midpoint. Changing an edge length moves only its second corner along the
+edge, so the adjoining edge may change angle. An edit that crosses the outline,
+collapses an edge, or touches, crosses or swallows another outline or cutout
+leaves the board unchanged. The project saves the resulting geometry. These
+edits do not constrain later drags.
 
 Copper connectivity is derived from overlap on shared layers. Track edits and
 footprint transforms refuse new shorts in the copper they touch. DRC separately
@@ -205,12 +228,18 @@ mask artwork. Covered exterior tracks, vias and pours subtly warm the mask color
 on their side of the board. Silkscreen shows footprint references, footprint artwork, board drawings
 and board text on their assigned face. Hide the substrate and exterior layers to inspect inner copper at evenly
 spaced preview depths. **Visibility filters** controls tracks, copper pours, surface-mount pads, through-hole
-pads, vias and plating. These controls apply to the current pane and keep its
+pads, vias, plating and components. These controls apply to the current pane and keep its
 camera in place. Mask and silkscreen use their PCB Layout layer colors.
 Click a swatch in **Layers** to edit that layer's color. The picker shares the
 palette with PCB Layout. Copper starts with a metallic finish, and applying a
 copper color from the 3D viewer turns on **Use layout colors for copper** in
 that pane.
+
+Placed parts appear in **3D render** when their selected package has a
+[STEP model](libraries/library-workspace.md#how-to-import-a-3d-model) pinned
+in the project and its bytes are available. Turn off **Components** in
+**Visibility filters** to inspect the pads beneath them. Moving, rotating or
+flipping a footprint updates its model, including after Undo and Redo.
 
 The 10-layer BGA example shows the [finished board](book/images/board-3d-bga-finished.png),
 the [L3 ground pour in isolation](book/images/board-3d-bga-ground-plane.png), and
@@ -261,16 +290,16 @@ out-of-range or coincident centers, a new short, or exceeding the board limit of
 | Slice | Stored formats | Stored |
 | --- | --- | --- |
 | 1. Footprint moves carry copper | none | — |
-| 2. Board rules (implemented) | board/59–/73, /75, /79–/92 | Board-scoped rule records |
+| 2. Board rules (implemented) | board/59–/73, /75, /79–/93 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/59–/73, /75, /79–/92 | Zone outlines and island-removal settings; fills are not stored |
+| 4. Zones | board/59–/73, /75, /79–/93 | Zone outlines and island-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
-| Placed-footprint lock metadata | [board/59–/73, /75, /79–/92](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
-| Named layer groups | [board/59–/73, /75, /79–/92](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
-| Via stitch groups | [board/86–/92](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
+| Placed-footprint lock metadata | [board/59–/73, /75, /79–/93](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
+| Named layer groups | [board/59–/73, /75, /79–/93](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
+| Via stitch groups | [board/86–/93](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
 
-Current saves use board/59–/73, /75 or /79–/92 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with a zone's nonzero `min_unconnected_island_area_nm2`, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 79 with a multi-layer zone and length-matching groups or solder mask entries, 80 with a driving placement dimension, 81 with a multi-layer zone and an island area limit, 82 with an island area limit and a minimum width or driving dimension, 83 with reference intent, 84 with exact reference review lineage, 85 with drawing arcs, 86 with via stitch groups, 87 with a dimension on a slanted edge, 88 with a solder mask rule, 89 with a matching-group path member, 90 with Keep layout, 91 with a QR code, or 92 with a parallel run limit), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
+Current saves use board/59–/73, /75 or /79–/93 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with a zone's nonzero `min_unconnected_island_area_nm2`, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 79 with a multi-layer zone and length-matching groups or solder mask entries, 80 with a driving placement dimension, 81 with a multi-layer zone and an island area limit, 82 with an island area limit and a minimum width or driving dimension, 83 with reference intent, 84 with exact reference review lineage, 85 with drawing arcs, 86 with via stitch groups, 87 with a dimension on a slanted edge, 88 with a solder mask rule, 89 with a matching-group path member, 90 with Keep layout, 91 with a QR code, 92 with a parallel run limit, or 93 with a pair member or pair skew limit), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
 adopt the current format for their contents on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 
