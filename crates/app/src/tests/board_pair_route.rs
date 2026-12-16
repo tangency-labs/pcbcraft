@@ -352,7 +352,7 @@ fn pair_commit_equals_the_mcp_route_pair_result() {
 }
 
 /// With a corner radius in the ribbon, the request carries it and both tracks of each bend are
-/// added as arcs about one centre, in one undo step.
+/// added as arcs about one centre, and the steps at the pads as arcs too, in one undo step.
 #[test]
 fn a_corner_radius_rounds_the_routed_pair() {
     let mut h = pair_board(true);
@@ -381,7 +381,8 @@ fn a_corner_radius_rounds_the_routed_pair() {
     assert_eq!(h.state().message, None);
     let arcs = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().to_vec();
     let centers: std::collections::BTreeSet<_> = arcs.iter().map(|arc| (arc.center.x_nm, arc.center.y_nm)).collect();
-    assert_eq!((arcs.len(), centers.len()), (4, 2));
+    // Two bends share a centre between the tracks; each track's two steps at either end do not.
+    assert_eq!((arcs.len(), centers.len()), (12, 10));
     h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);

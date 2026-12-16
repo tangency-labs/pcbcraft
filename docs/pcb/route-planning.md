@@ -564,8 +564,10 @@ route, and the command turns it into two coupled tracks and checks them.
 - **Corner radius.** `corner_radius_nm` rounds the bends of the coupled run. The inner track of a
   bend gets an arc of that centreline radius and the outer track one about the same centre, a
   pitch larger, so the gap stays constant through the bend. Arc centres and ends are whole
-  nanometres, so a rounded pair runs 6 nm further apart than asked and never inside its clearance. Fan-in, fan-out and via corners stay
-  sharp. Without it every corner is sharp; to round tracks that are already routed, use
+  nanometres, so a rounded pair runs 6 nm further apart than asked and never inside its clearance.
+  The steps at the pads and at via pairs become arcs of the same radius, each track with its own
+  centre. Where there is less room they take the largest radius that fits, and where not even half
+  the track width fits they stay sharp. Without it every corner is sharp; to round tracks that are already routed, use
   [Round Corners](round-corners.md).
 - **Sideways steps.** `sideways_steps` marks centerline segments that shift the route and keep its
   direction, as `{"at": 1}` for the segment from point 1 to point 2. That segment may have any
@@ -578,7 +580,8 @@ route, and the command turns it into two coupled tracks and checks them.
 - **Sides.** The positive track takes the side that keeps both fans shortest;
   `positive_side` reports it, looking along the centerline from its first point on screen.
 - **Fan-in and fan-out.** Each track leaves its start pad straight along the centerline until it
-  is clear of the pad, steps onto its line at 45°, and the pair runs at its gap from there.
+  is clear of the pad, steps onto its line at 45°, and the pair runs at its gap from there. With a
+  corner radius the step is two opposite arcs, as a sideways step has them.
   Where the centerline starts between the pads, the coupled run starts later to make room for
   that; on a short first segment the straight part shrinks, then the step is taken inside the
   pad. With
@@ -635,9 +638,10 @@ contacts, shorts, net-class track widths and footprint rule areas. The reply's `
 report gives each member's `points` (the whole path through the via centres), its `sections`
 (`layer` and `points` per run), the `arcs` of rounded corners (the sharp `corner`, `center`, `start`, `end`, `direction` and
 `layer`), total `length_nm`, `barrel_nm` (the via barrels between the
-layers each via joins, from the stackup, `null` where a stratum has no thickness; a via at the
-route's end counts as far as the farthest layer where it meets a pad, via, track
-or arc),
+layers each via joins, from the stackup, `null` where a stratum has no thickness; a via
+counts between the outermost layers where it meets a pad, via, track or arc, the
+route's own tracks included: a via reached on L2 that also meets tracks on L1 and L3 counts
+from L1 to L3),
 `with_vias_nm`, `coupled_nm`, `fan_in_nm` at the start and end, the new `track_ids`, `arc_ids`
 and `via_ids` (empty on a dry run) and `routed`: the net's routed length with and without barrels
 and, with end pads, the pad-to-pad path as [`pcb.measure_routes`](route-length.md) measures it
@@ -645,8 +649,8 @@ on the routed board. `points` and `sections` keep the sharp corners; `length_nm`
 follow the arcs; the measured path leaves out track
 copper inside a pad or via land, so through a via pair it is shorter by the steps out to the
 vias. `vias` lists each via pair: its vertex `at`, `from_layer` and `to_layer`,
-its `span` (`kind: "through"` and the first and last copper layer), `pitch_nm`, `barrel_nm`
-and each member's via centre and ID. `coupled.gap_nm` is the measured edge-to-edge gap of the
+its `span` (`kind: "through"` and the first and last copper layer), `pitch_nm`, `barrel_nm` from
+the one layer to the other and each member's via centre and ID. `coupled.gap_nm` is the measured edge-to-edge gap of the
 coupled runs. `skew_nm` is the positive minus the negative length. It includes via barrels
 when both lengths are known and uses planar lengths for both members otherwise. `end_layer` is the layer the route ends
 on. `dry_run` runs every check and changes nothing.

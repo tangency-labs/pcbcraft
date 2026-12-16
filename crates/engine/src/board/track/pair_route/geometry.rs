@@ -444,6 +444,58 @@ pub(crate) fn escape(pad: Point, reach_nm: f64, join: Point, onward: Vector) -> 
     Some(points)
 }
 
+/// The smallest step sideways at a pad that is rounded. A smaller one is hidden by the track.
+const SMALLEST_ROUNDED_STEP_NM: f64 = 1_000.;
+/// The turn from a track onto its via and back.
+const EIGHTH_TURN: f64 = std::f64::consts::FRAC_PI_4;
+
+/// The way out of a pad like [`escape`], for a track whose corners become arcs: straight for
+/// `reach_nm`, then sideways in two opposite bends onto the track's line. Returns its corners and
+/// the radius of the two arcs, which is `radius_nm`, or the largest that fits before `join` where
+/// there is less room. `None` where not even `least_nm` fits, or the step is too small to see.
+pub(crate) fn rounded_escape(pad: Point, reach_nm: f64, join: Point, onward: Vector, radius_nm: i64, least_nm: i64) -> Option<(Vec<Point>, i64)> {
+    let (_, beside) = ahead_and_beside(pad, join, onward);
+    let edge = along(pad, onward, reach_nm.ceil() as i64);
+    let room = ahead_and_beside(edge, join, onward).0;
+    if beside < SMALLEST_ROUNDED_STEP_NM {
+        return None;
+    }
+    let fits = |radius: i64| step_ahead(beside, radius as f64) as f64 <= room;
+    let radius = largest(least_nm, radius_nm, fits)?;
+    let rest = room - step_ahead(beside, radius as f64) as f64;
+    // A rest too short for a track of its own goes to the straight part at the pad.
+    let [first, second] = sideways_step(edge, join, onward, radius as f64, rest > SMALLEST_REST_NM as f64).ok()?;
+    let mut points = vec![pad, first, second, join];
+    points.dedup();
+    Some((points, radius))
+}
+
+/// The radius for the 45° bend between a track and the leg to its via: `radius_nm`, or the largest
+/// that fits where the leg of `leg_nm` or the `run_nm` of track free for it is shorter. `None`
+/// where that is below `least_nm`.
+pub(crate) fn via_bend_radius(leg_nm: f64, run_nm: f64, radius_nm: i64, least_nm: i64) -> Option<i64> {
+    let room = leg_nm.min(run_nm) - SMALLEST_REST_NM as f64;
+    largest(least_nm, radius_nm, |radius| radius as f64 * (EIGHTH_TURN / 2.).tan() <= room)
+}
+
+/// The largest of `least..=most` that `fits`, when every smaller one fits too. `None` when even
+/// `least` does not, or the range is empty.
+fn largest(least: i64, most: i64, fits: impl Fn(i64) -> bool) -> Option<i64> {
+    if least > most || !fits(least) {
+        return None;
+    }
+    let (mut fitting, mut over) = (least, most + 1);
+    while over - fitting > 1 {
+        let middle = fitting + (over - fitting) / 2;
+        if fits(middle) {
+            fitting = middle;
+        } else {
+            over = middle;
+        }
+    }
+    Some(fitting)
+}
+
 /// The points from `pad` to `join` in at most two segments at multiples of 45°, ending in the
 /// direction closest to `onward`, the unit direction of the track the fan joins. A diagonal and
 /// a straight leg can be taken in either order; the order whose last leg turns least into
