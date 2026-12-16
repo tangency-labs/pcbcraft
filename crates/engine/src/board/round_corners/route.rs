@@ -75,7 +75,7 @@ pub(in crate::board) fn round_route(
     candidate: &Project,
     route: &[Uuid],
     radius_nm: i64,
-    query: Arc<ClearanceQuery>,
+    query: Option<Arc<ClearanceQuery>>,
 ) -> Result<(Option<Project>, RouteCorners), CommandError> {
     let mut result = RouteCorners::default();
     let segments = route_segments(candidate, route);
@@ -85,6 +85,7 @@ pub(in crate::board) fn round_route(
         return Ok((None, result));
     }
     let own: BTreeSet<String> = route.iter().map(Uuid::to_string).collect();
+    let query = query.ok_or_else(|| CommandError::Unavailable("Missing rounded route contacts".into()))?;
     let surroundings = Surroundings::new(source, candidate, &own, query)?;
     // Held corners consume no tangent length. Release their share before fitting neighbors.
     corners.retain(|corner| {
