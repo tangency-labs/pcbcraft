@@ -577,7 +577,10 @@ When the project `P` is in a Git repository, an editable headless session starte
 `file.versions` lists the checked-out branch, newest first, with the full `commit` ID,
 `date`, `author`, `message` (its first line) and `tags` of each commit. `limit` is 50 unless
 given and at most 1000; `truncated` says that older commits were left out. Commits that only
-changed other files are not listed.
+changed other files are not listed, including files of your own in the project's folders, such
+as a `variants/README.md`. Commits of merged branches are listed even when the merge kept the
+other side's project; a merge is listed when it changed the project against its first parent.
+Listing needs Git 2.31 or later.
 
 `file.restore_version` replaces the session's project, edits that are not saved included,
 with its content in that commit. This is one edit, which `edit.undo` takes back, and no file
@@ -587,10 +590,12 @@ new numbers even if the version had fewer. The reply has the `commit`, the `revi
 
 Both commands use the installed `git` to read the local repository. They create no commit, change
 no branch or index, and use no network. Git that is not installed, a project outside a
-repository, a branch or commit that cannot be read and a commit without the project return
-`unavailable`. A new branch without commits lists none. A Git command that runs longer than
-60 seconds, for example on a disk that stopped answering, is stopped and returns `unavailable`,
-so the session does not wait on it. A commit that holds a different
+repository, a branch or commit that cannot be read, an ID that is not a commit of the
+checked-out branch's history and a commit without the project return `unavailable`. A new
+branch without commits lists none. A Git command that runs longer than 60 seconds, for example
+on a disk that stopped answering, is killed and returns `unavailable`. A Git process caught in
+a disk read that the system cannot interrupt ends only when that read returns, so the session
+can wait longer in that case. A commit that holds a different
 project in the same place returns `invalid_params`.
 
 #### Compare with an earlier copy

@@ -229,3 +229,43 @@ fn commands_are_stopped_at_their_time_limit() {
     let (read, status) = result.unwrap();
     assert_eq!((read.as_slice(), status.code()), (b"answer".as_slice(), Some(3)));
 }
+
+/// Every commit that changed the project is listed, also one on a merged branch whose change the
+/// merge did not keep. A commit that changed only other files in the project's folders is not,
+/// so it never takes a place within the limit. Only commits of the branch's history are read.
+#[test]
+fn listed_versions_follow_the_whole_history() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let root = dir.path().join("board");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Board"})).unwrap();
+    let first = save(&session, &root, None);
+    let one = commit(dir.path(), "First");
+
+    git(dir.path(), &["checkout", "-q", "-b", "side"]);
+    place(&mut session, 0);
+    save(&session, &root, Some(&first));
+    let side = commit(dir.path(), "Side");
+    git(dir.path(), &["checkout", "-q", "-"]);
+    fs::create_dir_all(root.join("variants")).unwrap();
+    fs::write(root.join("variants").join("README.md"), "notes of the person").unwrap();
+    commit(dir.path(), "Notes");
+    git(dir.path(), &["merge", "-q", "-s", "ours", "--no-edit", "side"]);
+
+    let history = History::open(&root).unwrap();
+    let listed = history.versions(10).unwrap();
+    let mut ids: Vec<_> = listed.versions.iter().map(|version| version.commit.clone()).collect();
+    ids.sort();
+    let mut expected = vec![one.clone(), side.clone()];
+    expected.sort();
+    assert_eq!((ids, listed.truncated), (expected, false));
+    let short = history.versions(1).unwrap();
+    assert!(short.truncated && [&one, &side].contains(&&short.versions[0].commit), "{short:?}");
+
+    assert!(history.read(&side).unwrap().same_document(session.project().unwrap()));
+    let tree = git(dir.path(), &["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+    assert_eq!(history.read(&tree).unwrap_err(), "This ID does not name a commit.");
+    let elsewhere = git(dir.path(), &["commit-tree", &tree, "-m", "Elsewhere"]).trim().to_owned();
+    assert_eq!(history.read(&elsewhere).unwrap_err(), "This commit is not in the history of the checked-out branch.");
+}

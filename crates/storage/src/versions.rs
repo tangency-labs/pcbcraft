@@ -2,12 +2,13 @@
 //!
 //! This only reads: it runs the installed `git` with commands that change no branch, index or
 //! file, need no network, and start no program that the repository's settings name. Each command
-//! is stopped when it runs longer than [`TIME_LIMIT`], so a repository on a disk that does not
-//! answer cannot hold its caller.
+//! is asked to stop when it runs longer than [`TIME_LIMIT`]. A Git process caught in a disk read
+//! that the system cannot interrupt ends only when that read returns, and holds its caller until
+//! then.
 
 use pcbcraft_engine::{
     Project,
-    persistence::{ENTRY_POINT, Encoding, MAX_DOCUMENTS, MAX_STORED_BYTES, document_limit, is_document_path},
+    persistence::{ENTRY_POINT, Encoding, MAX_ARCHIVE_BYTES, MAX_DOCUMENTS, MAX_STORED_BYTES, document_limit, is_document_path},
 };
 use serde::Serialize;
 use std::{
@@ -24,9 +25,10 @@ use std::{
 
 /// The most versions one listing returns.
 pub const MAX_VERSIONS: usize = 1000;
-/// How long one Git command may run before it is stopped and its read fails. Listing a long
+/// How long one Git command may run before it is killed and its read fails. Listing a long
 /// history with path filters on a slow disk stays well within it; a Git that waits on a stalled
-/// disk or a lock does not.
+/// disk or a lock does not. A process in a disk read the system cannot interrupt dies only once
+/// that read returns, so the caller can wait longer then.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 /// How often the end of a Git process is checked once its output is read.
 const EXIT_POLL: Duration = Duration::from_millis(2);
@@ -48,7 +50,11 @@ pub const REDIRECTING_ENVIRONMENT: [&str; 11] = [
     "GIT_ICASE_PATHSPECS",
 ];
 /// Bytes of the version list that are read; far more than [`MAX_VERSIONS`] ordinary commits need.
+/// A list cut short here is reported as truncated.
 const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024;
+/// The fields of one commit in the version list after a marker byte that starts each record: ID,
+/// date, author, references and the first message line. The paths it changed follow.
+const LOG_FORMAT: &str = "--format=%x01%H%x00%aI%x00%an%x00%D%x00%s";
 /// Bytes of the file list of one version. The project folder can hold other files too.
 const MAX_TREE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -125,14 +131,31 @@ impl History {
     /// List at most `limit` commits that changed the project, newest first. A branch without
     /// commits, as in a new repository, has none; any other failure to read the current commit,
     /// such as a damaged branch, is an error rather than an empty list.
+    ///
+    /// Every commit reachable from `HEAD` counts, also on a merged branch whose change the merge
+    /// did not keep; a merge counts when it changed the project against its first parent. A
+    /// commit counts only when it changed a file that the project reads, not other files in its
+    /// folders. Needs Git 2.31 or later.
     pub fn versions(&self, limit: usize) -> Result<Versions, String> {
         let limit = limit.clamp(1, MAX_VERSIONS);
         if let Err(error) = self.read_command(&["rev-parse", "--verify", "HEAD^{commit}"], 256) {
             return if self.unborn() { Ok(Versions { versions: Vec::new(), truncated: false }) } else { Err(error) };
         }
-        let count = format!("--max-count={}", limit + 1);
-        let mut arguments =
-            vec!["log", "-z", "--format=%H%x00%aI%x00%an%x00%D%x00%s", "--decorate=full", "--decorate-refs=refs/tags/*", &count, "HEAD", "--"];
+        // The path filter only narrows what Git reports; each changed path is checked again below.
+        let mut arguments = vec![
+            "log",
+            "-z",
+            LOG_FORMAT,
+            "--decorate=full",
+            "--decorate-refs=refs/tags/*",
+            "--full-history",
+            "--diff-merges=first-parent",
+            "--no-renames",
+            "--relative",
+            "--name-only",
+            "HEAD",
+            "--",
+        ];
         let archive;
         match &self.stored {
             Stored::Archive(name) => {
@@ -153,26 +176,54 @@ impl History {
                 ":(glob)**/instances.json",
             ]),
         }
-        let output = self.read_command(&arguments, MAX_LIST_BYTES)?;
-        let mut versions = parse_log(&output)?;
-        let truncated = versions.len() > limit;
+        let (mut child, errors) = start(&mut self.command(&arguments))?;
+        let stdout = child.stdout.take();
+        let ((mut versions, ended), status) = supervise(child, TIME_LIMIT, |stop| {
+            let stdout = stdout.ok_or("Could not read from Git.")?;
+            let read = read_log(BufReader::new(stdout), |path| self.is_project_file(path), limit + 1, MAX_LIST_BYTES)?;
+            if read.1 != Ended::All {
+                // The rest of the list is not needed, and Git would wait for a reader.
+                stop();
+            }
+            Ok(read)
+        })?;
+        if ended == Ended::All {
+            explain(status, errors)?;
+        }
+        let truncated = ended != Ended::All || versions.len() > limit;
         versions.truncate(limit);
         Ok(Versions { versions, truncated })
     }
 
+    /// Whether `path`, relative to [`Self::folder`], is a file that the project reads: a project
+    /// document or the old entry file, or the archive itself.
+    fn is_project_file(&self, path: &str) -> bool {
+        match &self.stored {
+            Stored::Folder => is_document_path(path) || path == LEGACY_ENTRY_POINT,
+            Stored::Archive(name) => path == name,
+        }
+    }
+
     /// Read the project as it was in one commit. Files of the project that are not committed,
-    /// and the files on disk, play no part.
+    /// and the files on disk, play no part. The ID must name a commit in the history of the
+    /// checked-out branch, where [`Self::versions`] lists them; another object or a commit of
+    /// another branch is refused.
     pub fn read(&self, commit: &str) -> Result<Arc<Project>, String> {
         if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err("Name the version by its full commit ID.".into());
         }
+        if self.read_command(&["cat-file", "-t", commit], 64)?.trim_ascii() != b"commit" {
+            return Err("This ID does not name a commit.".into());
+        }
+        let (_, status, errors) = self.run(&["merge-base", "--is-ancestor", commit, "HEAD"], 256)?;
+        match status.code() {
+            Some(0) => {}
+            Some(1) => return Err("This commit is not in the history of the checked-out branch.".into()),
+            _ => explain(status, errors)?,
+        }
         let missing = || "The project is not in this version.".to_owned();
         let listed = self.read_command(&["ls-tree", "-r", "-z", commit, "--", "."], MAX_TREE_BYTES)?;
-        let wanted = |path: &str| match &self.stored {
-            Stored::Folder => is_document_path(path) || path == LEGACY_ENTRY_POINT,
-            Stored::Archive(name) => path == name,
-        };
-        let files: Vec<_> = parse_tree(&listed)?.into_iter().filter(|(path, _)| wanted(path)).collect();
+        let files: Vec<_> = parse_tree(&listed)?.into_iter().filter(|(path, _)| self.is_project_file(path)).collect();
         let has_entry = || files.iter().any(|(path, _)| path == ENTRY_POINT || path == LEGACY_ENTRY_POINT);
         if files.is_empty() || (self.stored == Stored::Folder && !has_entry()) {
             return Err(missing());
@@ -199,14 +250,8 @@ impl History {
         }
         // `--quiet` makes a missing name exit with 1 and nothing else; damage exits otherwise or
         // prints the commit the branch names.
-        let Ok((mut child, _errors)) = start(&mut self.command(&["rev-parse", "--verify", "--quiet", "HEAD"])) else { return false };
-        let output = child.stdout.take();
-        let ran = supervise(child, TIME_LIMIT, |_| {
-            let mut printed = Vec::new();
-            output.ok_or("Could not read from Git.")?.take(256).read_to_end(&mut printed).map_err(|error| error.to_string())?;
-            Ok(printed)
-        });
-        matches!(ran, Ok((printed, status)) if printed.is_empty() && status.code() == Some(1))
+        let ran = self.run(&["rev-parse", "--verify", "--quiet", "HEAD"], 256);
+        matches!(ran, Ok((printed, status, _)) if printed.is_empty() && status.code() == Some(1))
     }
 
     /// Write the contents of committed files below `target`, within the limits of a project.
@@ -238,13 +283,14 @@ impl History {
     /// Copy the answers of `git cat-file --batch`, which come in the order of `files`.
     fn copy_files(&self, files: &[(String, String)], mut output: impl BufRead, target: &Path) -> Result<(), String> {
         let read_error = |error: std::io::Error| format!("Could not read from Git: {error}");
-        let mut left = MAX_STORED_BYTES;
+        // An archive may be as large as the ordinary reader opens; folder files keep their limits.
+        let mut left = if self.stored == Stored::Folder { MAX_STORED_BYTES } else { MAX_ARCHIVE_BYTES };
         for (path, object) in files {
             let mut header = String::new();
             output.by_ref().take(256).read_line(&mut header).map_err(read_error)?;
             let size = header.trim_end().strip_prefix(&format!("{object} blob ")).and_then(|size| size.parse::<usize>().ok());
             let size = size.ok_or_else(|| format!("{path} is missing from the repository."))?;
-            let limit = if self.stored == Stored::Folder { document_limit(path) } else { MAX_STORED_BYTES };
+            let limit = if self.stored == Stored::Folder { document_limit(path) } else { MAX_ARCHIVE_BYTES };
             if size > limit || size > left {
                 return Err(format!("{path} is larger than a project file can be."));
             }
@@ -299,6 +345,15 @@ impl History {
     /// The output of one command that succeeded, which may not exceed `limit` bytes. A command
     /// that fails, answers too much or runs past [`TIME_LIMIT`] is an error.
     fn read_command(&self, arguments: &[&str], limit: u64) -> Result<Vec<u8>, String> {
+        let (output, status, errors) = self.run(arguments, limit)?;
+        explain(status, errors)?;
+        Ok(output)
+    }
+
+    /// Run one command to its end and return its output, how it ended and its error messages,
+    /// for the caller to judge. Output beyond `limit` bytes, a failed read and [`TIME_LIMIT`]
+    /// are errors.
+    fn run(&self, arguments: &[&str], limit: u64) -> Result<(Vec<u8>, ExitStatus, fs::File), String> {
         let (mut child, errors) = start(&mut self.command(arguments))?;
         let stdout = child.stdout.take();
         let (output, status) = supervise(child, TIME_LIMIT, |_| {
@@ -310,8 +365,7 @@ impl History {
             read.map_err(|error| format!("Could not read from Git: {error}"))?;
             Ok(output)
         })?;
-        explain(status, errors)?;
-        Ok(output)
+        Ok((output, status, errors))
     }
 }
 
@@ -391,28 +445,86 @@ fn explain(status: ExitStatus, mut errors: fs::File) -> Result<(), String> {
     Err(format!("Git could not read the repository: {}", line.trim_start_matches("fatal: ")))
 }
 
-/// Read the fields of `git log`, five per commit.
-fn parse_log(output: &[u8]) -> Result<Vec<Version>, String> {
-    let text = String::from_utf8_lossy(output);
-    if text.is_empty() {
-        return Ok(Vec::new());
+/// Where reading the version list stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    /// At the end of the list.
+    All,
+    /// Once enough commits were kept.
+    Enough,
+    /// At the byte limit, with older commits left out.
+    Cut,
+}
+
+/// One NUL-terminated field of the version list.
+enum Field {
+    Text(String),
+    End,
+    Cut,
+}
+
+/// Read the next field, within the `left` bytes that may still be read.
+fn field(output: &mut impl BufRead, left: &mut u64) -> Result<Field, String> {
+    let mut bytes = Vec::new();
+    let read = output.by_ref().take(*left).read_until(0, &mut bytes).map_err(|error| format!("Could not read from Git: {error}"))?;
+    *left -= read as u64;
+    if bytes.last() == Some(&0) {
+        bytes.pop();
+    } else if *left == 0 {
+        return Ok(Field::Cut);
+    } else if read == 0 {
+        return Ok(Field::End);
     }
-    let fields: Vec<&str> = text.strip_suffix('\0').unwrap_or(&text).split('\0').collect();
-    let (commits, rest) = fields.as_chunks::<5>();
-    // An empty last message leaves its field out together with the final separator.
-    let last = match rest {
-        [] => None,
-        [commit, date, author, tags] => Some([*commit, *date, *author, *tags, ""]),
-        _ => return Err("Git returned a list of versions that cannot be read.".into()),
-    };
-    let version = |[commit, date, author, tags, message]: [&str; 5]| Version {
-        commit: commit.into(),
-        date: date.into(),
-        author: author.into(),
-        message: message.into(),
-        tags: tags.split(", ").filter_map(|name| name.strip_prefix("tag: refs/tags/")).map(str::to_owned).collect(),
-    };
-    Ok(commits.iter().copied().chain(last).map(version).collect())
+    Ok(Field::Text(String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// Read the output of `git log -z --name-only` with [`LOG_FORMAT`]: each record is a marked
+/// header of five fields, then the paths that the commit changed. Keep the commits that changed
+/// a path `wanted` accepts, newest first, until `enough` are kept or `max_bytes` are read. A
+/// record that the byte limit cuts short is left out.
+fn read_log(mut output: impl BufRead, wanted: impl Fn(&str) -> bool, enough: usize, max_bytes: u64) -> Result<(Vec<Version>, Ended), String> {
+    let mut versions = Vec::new();
+    let mut left = max_bytes;
+    // The record being read and whether it changed a wanted path.
+    let mut current: Option<(Version, bool)> = None;
+    loop {
+        let text = match field(&mut output, &mut left)? {
+            Field::Text(text) => text,
+            Field::End => break,
+            Field::Cut => return Ok((versions, Ended::Cut)),
+        };
+        // The paths of a commit start on a new line.
+        let text = text.strip_prefix('\n').unwrap_or(&text);
+        let Some(commit) = text.strip_prefix('\u{1}') else {
+            if !text.is_empty() {
+                let (_, changed) = current.as_mut().ok_or("Git returned a list of versions that cannot be read.")?;
+                *changed |= wanted(text);
+            }
+            continue;
+        };
+        if let Some((version, true)) = current.take() {
+            versions.push(version);
+            if versions.len() >= enough {
+                return Ok((versions, Ended::Enough));
+            }
+        }
+        // An empty last message leaves its field out together with the final separator.
+        let mut header: [String; 4] = Default::default();
+        for slot in &mut header {
+            match field(&mut output, &mut left)? {
+                Field::Text(text) => *slot = text,
+                Field::End => break,
+                Field::Cut => return Ok((versions, Ended::Cut)),
+            }
+        }
+        let [date, author, references, message] = header;
+        let tags = references.split(", ").filter_map(|name| name.strip_prefix("tag: refs/tags/")).map(str::to_owned).collect();
+        current = Some((Version { commit: commit.to_owned(), date, author, message, tags }, false));
+    }
+    if let Some((version, true)) = current {
+        versions.push(version);
+    }
+    Ok((versions, Ended::All))
 }
 
 /// Read `git ls-tree`: the path and object ID of each ordinary file. Links and submodules are
