@@ -139,7 +139,8 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
     let object = query
         .objects()
         .iter()
-        .find(|object| object.kind == kind && object.name == name && object.layers.contains(&layer))
+        .filter(|object| object.kind == kind && object.name == name && object.layers.contains(&layer))
+        .max_by_key(|object| object.contour.touches(&PadContour::capsule(at, at, 0.)))
         .ok_or_else(|| CommandError::InvalidParams(format!("{key}: that copper is not on the route's layer")))?;
     let what = super::tune::describe(view, object);
     if !object.contour.touches(&PadContour::capsule(at, at, 0.)) {

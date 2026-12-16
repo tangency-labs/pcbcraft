@@ -77,17 +77,26 @@ pub(super) enum NoEnd {
 }
 
 impl Candidates {
-    /// The pads on `layer` that `allowed` takes, by board net and pad.
+    /// Pair commands address a unique number across the footprint.
     pub(super) fn new(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
+        Self::collect(view, layer, false, allowed)
+    }
+
+    /// Bundle commands can disambiguate equal numbers by the active layer.
+    pub(super) fn group(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
+        Self::collect(view, layer, true, allowed)
+    }
+
+    /// Count addresses before filtering by net so the picker agrees with command resolution.
+    fn collect(view: BoardView<'_>, layer: Uuid, by_layer: bool, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
         let mut pads = Vec::new();
         for footprint in view.footprints() {
-            // The command identifies a pad by footprint and number, even across layers.
             let mut counts = std::collections::BTreeMap::new();
-            for pad in &footprint.pads {
+            for pad in footprint.pads.iter().filter(|pad| !by_layer || pad.contact_on(layer).is_some()) {
                 *counts.entry(pad.number.clone()).or_insert(0usize) += 1;
             }
             for pad in footprint.pads {
-                if counts[&pad.number] != 1 {
+                if counts.get(&pad.number) != Some(&1) {
                     continue;
                 }
                 let (Some(center), Some(net)) = (pad.contact_on(layer), pad.net_membership) else { continue };
@@ -131,19 +140,23 @@ impl Candidates {
 #[derive(Clone, Debug)]
 pub(crate) struct EndPads {
     pub(super) layer: Uuid,
-    pads: BTreeSet<(String, String)>,
+    pads: std::collections::BTreeMap<String, BTreeSet<String>>,
 }
 
 impl EndPads {
     /// The `pads` on `layer` where a click would end the route, as `ends` tells by board net and pad.
     pub(super) fn new(layer: Uuid, pads: &Candidates, ends: impl Fn(usize, &Pad) -> bool) -> Self {
         let chosen = pads.pads.iter().filter(|(net, pad)| ends(*net, pad));
-        Self { layer, pads: chosen.map(|(_, pad)| (pad.footprint.clone(), pad.number.clone())).collect() }
+        let mut result = Self { layer, pads: Default::default() };
+        for (_, pad) in chosen {
+            result.pads.entry(pad.footprint.clone()).or_default().insert(pad.number.clone());
+        }
+        result
     }
 
     /// Whether `footprint`'s pad `number` is one of them.
     pub(crate) fn contains(&self, footprint: &str, number: &str) -> bool {
-        self.pads.iter().any(|(id, pad)| id == footprint && pad == number)
+        self.pads.get(footprint).is_some_and(|pads| pads.contains(number))
     }
 }
 
