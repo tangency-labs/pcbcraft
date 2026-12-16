@@ -62,6 +62,8 @@ mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod diagnostics;
 mod dialog_report;
 mod editor_layout;
 mod editor_view;
@@ -928,6 +930,10 @@ impl PcbApp {
         } else {
             self.session.apply(id, &params)
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "project.rename" {
+            diagnostics::rename(0, self.session.revision(), result.is_ok());
+        }
         let error = result.err();
         self.message = error.as_ref().map(ToString::to_string);
         let lost: Vec<_> = self.session.take_net_names_lost().iter().map(pcbcraft_engine::net_labels::name_loss::NetNameLoss::message).collect();
@@ -1110,7 +1116,7 @@ impl PcbApp {
     /// the file poll; the path is spent whether or not the worker starts. Mirrors a
     /// recent-project reopen: no picker or disk access runs on the editor thread, the
     /// ordinary completion path adopts or reports the result, and a worker that cannot start
-    /// reports in the status bar and prints the same line once to the launching terminal.
+    /// reports in the status bar and records one startup failure.
     /// A started worker marks the job so its failure also reaches the launching terminal.
     /// Only the native launcher sets a startup path.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1136,9 +1142,13 @@ impl PcbApp {
         std::path::absolute(&path).unwrap_or(path)
     }
 
-    /// Print one startup open failure line to the launching terminal, and keep it for tests.
+    /// The desktop logger records only the failure event. Hosts without diagnostics keep
+    /// the original terminal error, which can include the supplied path.
     #[cfg(not(target_arch = "wasm32"))]
     fn print_startup_failure(&mut self, error: &str) {
+        if diagnostics::startup_failure() {
+            return;
+        }
         eprintln!("{error}");
         #[cfg(test)]
         self.startup_reports.push(error.to_owned());
@@ -2226,6 +2236,8 @@ impl PcbApp {
                         let tool = match self.views.active.board.drawing.tool {
                             Some(board_drawing::Tool::Lines) => "Line · ",
                             Some(board_drawing::Tool::Rectangle) => "Rectangle · ",
+                            Some(board_drawing::Tool::Circle) => "Circle · ",
+                            Some(board_drawing::Tool::Arc) => "Arc · ",
                             Some(board_drawing::Tool::Code) => "QR code · ",
                             None => "",
                         };
@@ -3672,7 +3684,12 @@ impl PcbApp {
                 });
                 if submit {
                     // A bad name stays in the dialog to fix, so the person sees why.
-                    match self.session.apply(id, &json!({"name": text})) {
+                    let result = self.session.apply(id, &json!({"name":text}));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if id == "project.rename" {
+                        diagnostics::rename(0, self.session.revision(), result.is_ok());
+                    }
+                    match result {
                         Ok(_) => {
                             self.file_notice = None;
                             self.message = None;
@@ -4520,6 +4537,7 @@ impl eframe::App for PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn logic(&mut self, ctx: &egui::Context, frame: &mut Frame) {
         if frame.is_logic_only() {
+            let _pass = diagnostics::ui_pass(ctx);
             let now = self.autosave.now();
             self.native_project_tick(ctx, now);
         }
@@ -4528,6 +4546,8 @@ impl eframe::App for PcbApp {
     /// Draw visible hosts, then release a dismissed native root and
     /// flush changed presentation settings and desktop history without an electrical edit or save.
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _pass = diagnostics::ui_pass(ui.ctx());
         self.frame_cpu_ms = frame.info().cpu_usage.map_or(0.0, |seconds| f64::from(seconds) * 1000.0);
         let before = self.preferences.clone();
         let previous_keymap = self.keymap.clone();
@@ -4606,6 +4626,7 @@ impl eframe::App for PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn on_exit(&mut self) {
         let approved = self.close_discard_approved();
+        self.files.record_pending_exit();
         self.autosave.finish(&mut self.session, approved);
         self.recovery.finish_cleanup();
     }

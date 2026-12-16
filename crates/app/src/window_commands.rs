@@ -1341,7 +1341,17 @@ mod live {
                     name: "filter",
                     summary: "Render pane visibility filter",
                     required: true,
-                    kind: Kind::Choice(&["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating", "layout_copper_colors"]),
+                    kind: Kind::Choice(&[
+                        "substrate",
+                        "tracks",
+                        "pours",
+                        "smd",
+                        "through_hole",
+                        "vias",
+                        "components",
+                        "plating",
+                        "layout_copper_colors",
+                    ]),
                 },
                 Param { name: "visible", summary: "Whether to show the category or use layout colors", required: true, kind: Kind::Bool },
             ],
@@ -1892,7 +1902,7 @@ mod live {
             summary: "Open an unsaved copy of a bundled example project in place of the current one, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
             params: &[Param {
                 name: "example",
-                summary: "The example's stable ID: sensor-node or dual-led",
+                summary: "The example's stable ID: sensor-node, dual-led or stm32-led-controller",
                 required: true,
                 kind: Kind::Choice(crate::example_projects::IDS),
             }],
@@ -2302,7 +2312,7 @@ mod live {
                             .map(|board|board.layers().iter().filter(|layer|layer.purpose==pcbcraft_engine::board::setup::LayerPurpose::Copper)
                                 .map(|layer|json!({"layer":layer.id,"color":crate::board_appearance::hex(app.board_appearance.color(board,layer)),"overridden":app.board_appearance.overridden(board.target,&layer.id.to_string())})).collect::<Vec<_>>()),
                         "drawing_selection": view.board.drawing.selected,
-                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle",crate::board_drawing::Tool::Code=>"code"}),
+                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle",crate::board_drawing::Tool::Circle=>"circle",crate::board_drawing::Tool::Arc=>"arc",crate::board_drawing::Tool::Code=>"code"}),
                     })),
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.

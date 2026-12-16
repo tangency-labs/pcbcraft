@@ -483,7 +483,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
-| `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node` or `dual-led`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
+| `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node`, `dual-led` or `stm32-led-controller`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
 | `file.import_kicad` | Import an absolute `path` to a `.kicad_pro` with its companions, or to a root `.kicad_sch` and its child sheets, as a new unsaved project. An optional absolute `board` path selects the matching `.kicad_pcb`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the conversion report when the import succeeds |
 | `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open or KiCad import, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned opens or imports may still be running before abandoning is refused |
 | `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no import report is open; a loading import is stopped with `file.abandon` instead |
@@ -717,6 +717,63 @@ optional `footprints` list limits it to airwires touching those parts, and
 `limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
+
+## Desktop diagnostic logs
+
+Open **Report a bug → Local diagnostics** and set **Log file** to **INFO**
+before reproducing a problem. Choose **Review / refresh** to read the latest
+events, then **Copy log** or **Export log** to share that snapshot. Logs stay
+separate from the GitHub draft. **Clear** removes the retained logs after
+confirmation. Recording continues until the worker applies **OFF** or you quit.
+If a file write or a redirected stderr stream stalls, the dialog shows that
+settings, review or deletion are pending. The editor can still accept edits.
+
+For startup problems, launch the desktop with `pcbcraft --log-level warn --log-file info`.
+The first option sets stderr verbosity. The second sets the level for the rotating
+file in the desktop data directory. Each option overrides its corresponding
+environment variable for this launch. When an agent launches PCBcraft, you can
+also set the environment on the desktop process. For example, on Linux or macOS run
+
+```sh
+PCBCRAFT_LOG_FILE=info PCBCRAFT_LOG_STDERR=warn pcbcraft
+```
+
+Both settings accept `off`, `error`, `warn`, `info`, `debug` or `trace`.
+The file defaults to off and stderr to warn. Each level includes more severe events.
+WARN covers interrupted sessions, missed heartbeats and recovery, failed commands,
+timeouts, disconnects, dropped events and failed saves. INFO adds session and
+display details, live MCP requests, editor wait times, replies, project renames
+and save progress. DEBUG adds successful MCP answers and TRACE adds the end
+of synchronous editor dispatch. Diagnostic events never go to
+stdout. The dialog shows the path under the desktop data directory. Two
+128 KiB segments hold recent events and up to 256 KiB from the preceding
+logged session is retained. Only one desktop at a time can write there.
+If file logging fails, check stderr or the dialog. A full queue drops events
+so a slow filesystem cannot block editing.
+
+Timestamps are Unix milliseconds. Match `session` and `request` across MCP
+and editor events, then follow `operation` from the save request to the
+file worker result. A reply acknowledges starting a save. If the editor exits
+before it observes completion, it records `outcome=unknown`. A timeout alone
+also leaves the outcome unknown. A later `mcp.cancelled` for the same request
+can confirm cancellation. For folder archives, `file.save` records publication
+and `file.archive_cleanup` records the separate attempt to move the source to Trash.
+Check the saved project before retrying. A missing shutdown marker leaves
+the cause unknown. A late heartbeat means a paint or background logic callback
+has run for at least five seconds. The focus flag records the window state
+when that work began. A suspended desktop can also delay a callback. Idle
+windows do not schedule redraws for diagnostics.
+
+With the report dialog open, use `ui.handles` with the prefix
+`dialog:report_issue:diagnostics`. Click that handle to expand the section.
+The `:stderr` and `:file` menus expose choices such as `:stderr:warn` while
+open. The `:review` action loads a snapshot for `:copy` or `:export`.
+Export opens the native file picker. The `:clear` action requires a second
+click on `:confirm_clear` or `:cancel_clear` before the dialog proceeds.
+
+The event log uses catalog names, stable error codes and numeric IDs. It
+omits prompts, credentials, project contents, paths and raw arguments.
+Review the snapshot before sharing it.
 
 ## Per-phase call timing
 

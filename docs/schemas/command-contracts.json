@@ -12135,7 +12135,8 @@
           },
           "style": {
             "enum": [
-              "chamfer"
+              "chamfer",
+              "round"
             ],
             "type": "string"
           }
@@ -36875,7 +36876,8 @@
           "example": {
             "enum": [
               "sensor-node",
-              "dual-led"
+              "dual-led",
+              "stm32-led-controller"
             ],
             "type": "string"
           }
@@ -38623,6 +38625,7 @@
               "smd",
               "through_hole",
               "vias",
+              "components",
               "plating",
               "layout_copper_colors"
             ],

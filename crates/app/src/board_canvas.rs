@@ -588,6 +588,8 @@ pub(super) fn show(
         state.move_requested,
         filters.zones,
     );
+    let drawing_enabled =
+        enabled && state.draft.is_none() && state.box_drag.is_none() && !footprint_drag && !route.consumed && !zone.consumed && !state.tracks.busy();
     let edge = crate::board_drawing::interact(
         ui,
         &response,
@@ -598,7 +600,7 @@ pub(super) fn show(
         state.active_layer.as_deref(),
         &state.hidden_layers,
         source,
-        enabled && state.draft.is_none() && state.box_drag.is_none() && !footprint_drag && !route.consumed && !zone.consumed && !state.tracks.busy(),
+        drawing_enabled,
         state.move_requested,
         filters.graphics,
     );
@@ -625,7 +627,7 @@ pub(super) fn show(
         properties,
         inspection: inspection_pick.map(|pad| (pad, modifiers)),
         extend_inspection: extend_selection,
-        error: source.zip(route.error),
+        error: source.zip(route.error.or(edge.error)),
         clears_notice: source.zip(route.clears_notice),
         drawing_edit: edge.command,
         zone_edit: zone.command,
@@ -975,19 +977,8 @@ pub(super) fn show(
         );
         crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
     }
-    crate::board_drawing::paint(
-        &context,
-        rect,
-        camera,
-        project,
-        &mut state.zones,
-        state.tracks.width_nm,
-        &state.hidden_layers,
-        appearance,
-        palette,
-        None,
-    );
-    crate::board_drawing::paint(
+    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
+    let dimensioned = crate::board_drawing::paint(
         &context,
         rect,
         camera,
@@ -997,7 +988,6 @@ pub(super) fn show(
         &state.hidden_layers,
         appearance,
         None,
-        Some(unit),
     );
     if let Some(preview) = outline_preview {
         crate::board_outline_corners::paint_canvas_preview(&p, rect, camera, preview);
@@ -1312,6 +1302,18 @@ pub(super) fn show(
                 Err(error) => out.error = Some((source, error)),
             }
         }
+    }
+    if let Some(drawing) = dimensioned {
+        let editable = drawing_enabled
+            && filters.graphics
+            && !overlays.read_only
+            && state.drawing.source().is_none()
+            && out.drawing_edit.is_none()
+            && state.drawing.tool.is_none()
+            && outline_preview.is_none();
+        state.drawing.dimensions.show(ui, &response, camera, project, &drawing, unit, source.filter(|_| editable), edge.handle, &mut out);
+    } else {
+        state.drawing.dimensions = Default::default();
     }
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {
         response.on_hover_cursor(egui::CursorIcon::Grabbing);
