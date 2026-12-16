@@ -10513,6 +10513,10 @@ impl Session {
         allow_regeneration: bool,
     ) -> Result<board::relations::Disclosure, CommandError> {
         use board::relations;
+        // Only the outer candidate has all drawings and footprint poses in their final locations.
+        if let Some(previous) = previous {
+            board::plane_zone::sync_tied_zones(previous, project)?;
+        }
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if had_relations || project.board.relations.is_some() || !input.choices.is_empty() || input.review {
             relations::verify_final_with_contacts(previous, project, revision, input, contacts)?
@@ -10604,9 +10608,6 @@ impl Session {
                 && Self::teardrop_surroundings_changed(previous, &project)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
-            }
-            if relation_stage == RelationStage::Outer {
-                board::plane_zone::sync_tied_zones(previous, &mut project)?;
             }
         }
         // Materialize the legacy board address on the first physical edit, preserving
