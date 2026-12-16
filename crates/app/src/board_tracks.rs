@@ -1379,6 +1379,9 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
 /// frame and ignored while input is disabled. `over_pad` gives actual pad copper priority for picks.
 /// Selection and connected copper selection honor `kinds`; routing uses the full board geometry.
 /// The route popup owns input through dismissal and uses its opening point for via placement.
+/// While Route › Pair is armed it owns all of this input instead: clicks pick the pair, fix its
+/// vertices and finish on its pads, and V places a via for each track there and continues the pair
+/// on the paired layer. See [`pair::interact`].
 /// Circular arcs are selected like tracks. Straight tracks and vias keep their ordinary commands
 /// beside arcs; a selection holding an arc is deleted with the mixed `pcb.delete_items` and moved
 /// rigidly with `pcb.move_items`. Drag Track (D) reshapes straight tracks only.
@@ -1909,11 +1912,7 @@ pub(super) fn interact(
         );
         let released = release.is_some();
         let lost_pointer = segment.held && !released && !ui.input(|input| input.pointer.primary_down());
-        let release_over_canvas = release.is_some_and(|(position, _)| {
-            let ctx = &response.ctx;
-            let global = ctx.layer_transform_to_global(response.layer_id).map_or(position, |transform| transform * position);
-            response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
-        });
+        let release_over_canvas = release.is_some_and(|(position, _)| pointer_over_canvas(response, position));
         if lost_pointer || released && !release_over_canvas {
             state.segment = None;
             state.preparation.cancel();
@@ -2589,6 +2588,13 @@ pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Cam
     }
 }
 
+/// A release can be inside the canvas rectangle but over a floating card.
+fn pointer_over_canvas(response: &Response, position: Pos2) -> bool {
+    let ctx = &response.ctx;
+    let global = ctx.layer_transform_to_global(response.layer_id).map_or(position, |transform| transform * position);
+    response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
+}
+
 /// Resolve requests before copper painting, keeping displaced originals and replacement
 /// paths in the same frame. Cold work stays in the bounded snapshot queue.
 pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
@@ -2774,12 +2780,11 @@ fn paint_draft_groups(
 /// Hovering the status-bar Place next section button keeps the draft preview visible with tail
 /// sections dimmed while leaving the pointer outside the canvas unhidden.
 /// Paint the clearance envelope behind the draft copper at the same width used by DRC.
-/// A single-track draft retains its layer color while preparation is pending; readiness is
+/// A single track's draft retains its layer color while preparation is pending; readiness is
 /// status, not a different copper material that flashes on every pointer change. Validation uses
 /// the current reached path and its endpoint via, independently of the retained display preview.
-/// The pair tool paints with [`pair::paint`] instead: its tracks exist only as the command's
-/// validated preview, so the last accepted one is dimmed while a newer request is pending or
-/// refused.
+/// The pair tool shows the tracks of its last validated request instead, dimmed while a newer one
+/// is pending or was refused (see [`pair::paint`]).
 pub(super) fn paint_draft(
     painter: &egui::Painter,
     response: &Response,

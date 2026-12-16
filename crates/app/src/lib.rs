@@ -1804,11 +1804,12 @@ impl PcbApp {
     }
 
     /// How many fields [`Self::board_ribbon_controls`] draws in the PCB ribbon's controls area,
-    /// so the ribbon reserves room for each: layer, track width and via size always, plus the via
-    /// net while the via tool is armed and the pair width and gap while Route › Pair is armed.
+    /// so the ribbon reserves room for each: the layer, then the track width and via size, plus the
+    /// via net while the via tool is armed. While Route › Pair is armed it is the layer and the
+    /// pair's width, gap and corner radius.
     fn pinned_board_fields(&self) -> usize {
         let tracks = &self.views.active.board.tracks;
-        3 + usize::from(tracks.via_tool) + if tracks.pair.tool { 2 } else { 0 }
+        if tracks.pair.tool { 4 } else { 3 + usize::from(tracks.via_tool) }
     }
 
     /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
