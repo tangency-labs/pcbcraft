@@ -12135,7 +12135,8 @@
           },
           "style": {
             "enum": [
-              "chamfer"
+              "chamfer",
+              "round"
             ],
             "type": "string"
           }

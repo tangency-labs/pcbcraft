@@ -1021,3 +1021,54 @@ fn round_oblique_edges_then_chamfer_preserves_the_bend() {
         assert!((d.arc_geometry(&arc).unwrap().sweep() - std::f64::consts::FRAC_PI_4).abs() < 1e-6);
     }
 }
+
+/// A stroked technical path keeps its existing arc and ignores unrelated board geometry.
+#[test]
+fn curved_silkscreen_allows_chamfer_but_not_round() {
+    let mut s = configured_session();
+    let layer = s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer":layer, "closed":true,"stroke_nm":150_000,
+            "points":[pt(0,1),pt(1,0),pt(10,0),pt(10,10),pt(0,10)],
+            "arcs":[{"edge":0,"center":pt(1,1),"direction":"clockwise"}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let d = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.layer == layer).unwrap();
+    let outline = outline_layer(&s);
+    add_drawing(&mut s, outline, &mm(&[(9, 9), (11, 9), (11, 11), (9, 11)]), true, None);
+    let rev = s.revision();
+    let err = s
+        .execute(EDIT_OUTLINE_CORNERS, &json!({"drawing":d.id,"style":"round","size_nm":1_000_000,"corners":[3],"expected_revision":rev}))
+        .unwrap_err();
+    assert!(err.to_string().contains("Board Outline"));
+    assert_eq!(s.revision(), rev);
+    chamfer(&mut s, d.id, 1_000_000, &[3], false).unwrap();
+    let edited = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|e| e.id == d.id).unwrap();
+    assert_eq!(edited.arcs, d.arcs);
+    assert_eq!(edited.points[3..5], [pt(10, 9), pt(9, 10)]);
+}
+
+/// A remote round must not change the contact rules at the notch of an L-shaped outline.
+#[test]
+fn mixed_outline_preserves_old_contact_and_rejects_new_crossing() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let id = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 8), (8, 8), (8, 20), (0, 20)]), true, None);
+    s.execute(EDIT_OUTLINE_CORNERS, &json!({"drawing":id,"style":"round","size_nm":1_000_000,"corners":[5],"expected_revision":s.revision()}))
+        .unwrap();
+    add_drawing(&mut s, layer, &mm(&[(8, 10), (13, 10), (13, 11), (8, 11)]), true, None);
+    let rev = s.revision();
+    for dry in [true, false] {
+        let err = chamfer(&mut s, id, 6_000_000, &[3], dry).unwrap_err();
+        assert!(err.to_string().contains("another outline"), "{err}");
+    }
+    assert_eq!(s.revision(), rev);
+    // The cut ends at (8, 10), exactly where the two contours already meet.
+    chamfer(&mut s, id, 2_000_000, &[3], true).unwrap();
+    chamfer(&mut s, id, 1_000_000, &[3], false).unwrap();
+    assert_eq!(drawing_points(&s, id)[3..5], [pt(9, 8), pt(8, 9)]);
+}

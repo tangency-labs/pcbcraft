@@ -193,7 +193,7 @@ pub(super) fn segments_intersect(a: BoardPoint, b: BoardPoint, c: BoardPoint, d:
 }
 
 /// Iterate all directed edges of closed contour `points`, including the closing edge.
-fn contour_edges(points: &[BoardPoint]) -> impl Iterator<Item = (BoardPoint, BoardPoint)> + '_ {
+fn contour_edges(points: &[BoardPoint]) -> impl Iterator<Item = (BoardPoint, BoardPoint)> + Clone + '_ {
     points.iter().copied().zip(points.iter().copied().cycle().skip(1))
 }
 
@@ -246,6 +246,20 @@ fn crossing_on_segment(s: BoardPoint, e: BoardPoint, c: BoardPoint, d: BoardPoin
 /// contour, such as an endpoint rounded off its diagonal original edge, get no exemption, and a
 /// collinear overlap longer than one point is always new.
 fn edge_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old: bool, old: &[BoardPoint], c: BoardPoint, d: BoardPoint) -> bool {
+    new_line_contact(s, e, s_on_old, e_on_old, contour_edges(old), c, d)
+}
+
+/// Compare a straight cut against the original straight segments. Mixed paths pass only
+/// actual segments here so an arc's chord can never excuse a new crossing.
+fn new_line_contact(
+    s: BoardPoint,
+    e: BoardPoint,
+    s_on_old: bool,
+    e_on_old: bool,
+    mut old: impl Iterator<Item = (BoardPoint, BoardPoint)> + Clone,
+    c: BoardPoint,
+    d: BoardPoint,
+) -> bool {
     if !segments_intersect(s, e, c, d) {
         return false;
     }
@@ -261,12 +275,12 @@ fn edge_makes_new_contact(s: BoardPoint, e: BoardPoint, s_on_old: bool, e_on_old
     // Not collinear: the segments share exactly one point. An endpoint of `(c, d)` strictly inside
     // the edge, or a proper crossing, is new unless that point lies on the original contour.
     let inside_edge = |p: BoardPoint| p != s && p != e && turn(s, e, p) == 0 && between(s, e, p);
-    if [c, d].into_iter().any(|p| inside_edge(p) && !on_contour(old, p)) {
+    if [c, d].into_iter().any(|p| inside_edge(p) && !old.clone().any(|(a, b)| on_segment(a, b, p))) {
         return true;
     }
     if se_c.signum() * se_d.signum() < 0
         && turn(c, d, s).signum() * turn(c, d, e).signum() < 0
-        && !contour_edges(old).any(|(a, b)| crossing_on_segment(s, e, c, d, a, b))
+        && !old.any(|(a, b)| crossing_on_segment(s, e, c, d, a, b))
     {
         return true;
     }

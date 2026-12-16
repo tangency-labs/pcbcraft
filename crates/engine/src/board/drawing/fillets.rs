@@ -4,7 +4,7 @@ use super::*;
 use crate::board::{
     arc::Direction,
     drc::{ContourEdge, contour_edge_crossings, contour_edges_meet},
-    geometry::ArcEdge,
+    geometry::{ArcEdge, point_on_segment},
 };
 
 /// Keep arc-aware intersection and nesting tests identical to board DRC.
@@ -29,10 +29,38 @@ fn inside(p: Point, chain: &[ContourEdge]) -> Option<bool> {
     chain.iter().try_fold(false, |odd, &edge| Some(odd ^ (contour_edge_crossings(p, edge, true)? % 2 == 1)))
 }
 
+/// An unchanged arc or a straight subsegment can only retain existing contacts.
+/// Test both ends exactly so a trim rounded off a diagonal is still checked.
+fn retained(edge: ContourEdge, before: &[ContourEdge]) -> bool {
+    before.iter().any(|&old| match (edge, old) {
+        (ContourEdge::Line(s, e), ContourEdge::Line(a, b)) => point_on_segment(s, a, b) && point_on_segment(e, a, b),
+        (ContourEdge::Arc(a), ContourEdge::Arc(b)) => a == b,
+        _ => false,
+    })
+}
+
+/// A new cut may end at an existing contact. Keep the straight chamfer's exact
+/// crossing rules, but test curved edges on their actual sweeps.
+fn new_contact(edge: ContourEdge, other: ContourEdge, before: &[ContourEdge]) -> bool {
+    if !contour_edges_meet(edge, other) {
+        return false;
+    }
+    let (ContourEdge::Line(s, e), ContourEdge::Line(c, d)) = (edge, other) else {
+        return true;
+    };
+    let board = |p: Point| BoardPoint([p.x_nm, p.y_nm]);
+    let lines = before.iter().filter_map(|&edge| match edge {
+        ContourEdge::Line(a, b) => Some((board(a), board(b))),
+        ContourEdge::Arc(_) => None,
+    });
+    new_line_contact(board(s), board(e), inside(s, before).is_none(), inside(e, before).is_none(), lines, board(c), board(d))
+}
+
 /// Reject new contacts, cuts through the same path, and a cut that skips an entire hole.
-fn check(view: BoardView<'_>, items: &[Drawing], old: &Drawing, new: &Drawing) -> Result<(), CommandError> {
+fn check(view: BoardView<'_>, items: &[Drawing], old: &Drawing, new: &Drawing, style: CornerStyle) -> Result<(), CommandError> {
     let layers: BTreeSet<_> = view.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
-    if !layers.contains(&old.layer) {
+    let outline = layers.contains(&old.layer);
+    if !outline && style == CornerStyle::Round {
         return Err(CommandError::InvalidParams("Select a closed Board Outline drawing to round corners.".into()));
     }
     let before = edges(old);
@@ -45,6 +73,11 @@ fn check(view: BoardView<'_>, items: &[Drawing], old: &Drawing, new: &Drawing) -
             }
         }
     }
+    // Technical drawings must remain simple, but do not participate in the board profile.
+    if !outline {
+        return Ok(());
+    }
+    let changed: Vec<_> = after.iter().copied().filter(|&edge| !retained(edge, &before)).collect();
     if view.footprint_outline().next().is_some() {
         return Err(CommandError::InvalidParams("Curved outlines cannot yet be combined with footprint cutouts.".into()));
     }
@@ -54,7 +87,7 @@ fn check(view: BoardView<'_>, items: &[Drawing], old: &Drawing, new: &Drawing) -
             return Err(CommandError::CapExceeded("Board outline vertex limit exceeded.".into()));
         }
         let other = edges(d);
-        if after.iter().any(|&a| other.iter().any(|&b| contour_edges_meet(a, b)))
+        if changed.iter().any(|&a| other.iter().any(|&b| new_contact(a, b, &before)))
             || inside(d.points[0], &before) != inside(d.points[0], &after)
             || (d.closed && inside(old.points[0], &other) != inside(new.points[0], &other))
         {
@@ -138,7 +171,7 @@ pub(super) fn plan(
         }
     }
     next.validate().map_err(CommandError::InvalidParams)?;
-    check(view, &data.items, old, &next)?;
+    check(view, &data.items, old, &next, style)?;
     let plan = OutlineCornerPlan {
         drawing: old.id,
         style,
@@ -179,7 +212,7 @@ impl BoardView<'_> {
         if next.arc_geometry(&next.arcs[j])?.sweep() >= std::f64::consts::PI {
             return Err("The requested radius reverses the bend.".into());
         }
-        check(self, &items, old, &next).map_err(|e| e.to_string())?;
+        check(self, &items, old, &next, CornerStyle::Round).map_err(|e| e.to_string())?;
         Ok(next)
     }
 }

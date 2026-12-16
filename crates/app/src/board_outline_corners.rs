@@ -230,6 +230,34 @@ pub(super) fn default_target_drawing(view: pcbcraft_engine::board::view::BoardVi
         .cloned()
 }
 
+/// Fit both sampled paths, including any extrema between the authored vertices.
+pub(super) fn preview_projection(rect: Rect, original: &[Point], proposed: &[Point]) -> Option<impl Fn(Point) -> Pos2> {
+    let all_points = original.iter().chain(proposed);
+    let (mut min_x, mut max_x) = (i64::MAX, i64::MIN);
+    let (mut min_y, mut max_y) = (i64::MAX, i64::MIN);
+    for point in all_points {
+        min_x = min_x.min(point.x_nm);
+        max_x = max_x.max(point.x_nm);
+        min_y = min_y.min(point.y_nm);
+        max_y = max_y.max(point.y_nm);
+    }
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+
+    let pad = 22.0;
+    let inner = rect.shrink(pad);
+    let span_x = ((max_x - min_x) as f64).max(1.0);
+    let span_y = ((max_y - min_y) as f64).max(1.0);
+    let scale = (f64::from(inner.width()) / span_x).min(f64::from(inner.height()) / span_y);
+    let used_w = (span_x * scale) as f32;
+    let used_h = (span_y * scale) as f32;
+    let origin = Pos2::new(inner.left() + (inner.width() - used_w) * 0.5, inner.top() + (inner.height() - used_h) * 0.5);
+    Some(move |point: Point| -> Pos2 {
+        Pos2::new(origin.x + ((point.x_nm - min_x) as f64 * scale) as f32, origin.y + ((point.y_nm - min_y) as f64 * scale) as f32)
+    })
+}
+
 /// Paint an inline vector preview showing the original outline muted, the edited preview
 /// highlighted, and each corner numbered for clear identification.
 fn paint_inline_preview(ui: &mut Ui, drawing: &Drawing, preview: Option<&Preview>, chosen: &BTreeSet<usize>) {
@@ -241,34 +269,13 @@ fn paint_inline_preview(ui: &mut Ui, drawing: &Drawing, preview: Option<&Preview
 
     let original = &drawing.points;
     let closed = drawing.closed;
-    let all_points = original.iter().chain(preview.into_iter().flat_map(|plan| plan.after.iter()));
-    let (mut min_x, mut max_x) = (i64::MAX, i64::MIN);
-    let (mut min_y, mut max_y) = (i64::MAX, i64::MIN);
-    for point in all_points {
-        min_x = min_x.min(point.x_nm);
-        max_x = max_x.max(point.x_nm);
-        min_y = min_y.min(point.y_nm);
-        max_y = max_y.max(point.y_nm);
-    }
-    if min_x > max_x || min_y > max_y {
-        return;
-    }
-
-    let pad = 22.0;
-    let inner = rect.shrink(pad);
-    let span_x = ((max_x - min_x) as f64).max(1.0);
-    let span_y = ((max_y - min_y) as f64).max(1.0);
-    let scale = (f64::from(inner.width()) / span_x).min(f64::from(inner.height()) / span_y);
-    let used_w = (span_x * scale) as f32;
-    let used_h = (span_y * scale) as f32;
-    let origin = Pos2::new(inner.left() + (inner.width() - used_w) * 0.5, inner.top() + (inner.height() - used_h) * 0.5);
-    let to_screen = |point: Point| -> Pos2 {
-        Pos2::new(origin.x + ((point.x_nm - min_x) as f64 * scale) as f32, origin.y + ((point.y_nm - min_y) as f64 * scale) as f32)
-    };
+    let rendered = render_points(drawing);
+    let proposed = preview.map_or(&[][..], |plan| plan.rendered.as_slice());
+    let Some(to_screen) = preview_projection(rect, &rendered, proposed) else { return };
 
     // Draw original outline muted.
     if original.len() >= 2 {
-        let mut pts: Vec<Pos2> = render_points(drawing).into_iter().map(to_screen).collect();
+        let mut pts: Vec<Pos2> = rendered.iter().copied().map(&to_screen).collect();
         if closed && let Some(&first) = pts.first() {
             pts.push(first);
         }
@@ -277,10 +284,8 @@ fn paint_inline_preview(ui: &mut Ui, drawing: &Drawing, preview: Option<&Preview
     }
 
     // Draw corner preview highlighted.
-    if let Some(plan) = preview
-        && plan.after.len() >= 2
-    {
-        let mut pts: Vec<Pos2> = plan.rendered.iter().copied().map(to_screen).collect();
+    if proposed.len() >= 2 {
+        let mut pts: Vec<Pos2> = proposed.iter().copied().map(&to_screen).collect();
         if let Some(&first) = pts.first() {
             pts.push(first);
         }

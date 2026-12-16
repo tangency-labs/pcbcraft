@@ -329,3 +329,20 @@ fn context_round_then_properties_round_remaining_corners() {
     h.run();
     assert_eq!(arcs(&h), first);
 }
+
+/// The endpoints span only 1 mm vertically, while the semicircle adds another 5 mm.
+#[test]
+fn inline_corner_preview_fits_arc_extrema_on_either_path() {
+    use crate::board_outline_corners::{preview_projection, render_points};
+    use pcbcraft_engine::board::{arc::Direction, drawing::DrawingArc};
+    let (h, _) = board_with_outline(&[(0, 0), (10_000_000, 0), (10_000_000, -1_000_000), (0, -1_000_000)], true);
+    let mut d = h.state().session.project().unwrap().boards().next().unwrap().drawings().remove(0);
+    d.arcs.push(DrawingArc { edge: 0, center: Point { x_nm: 5_000_000, y_nm: 0 }, direction: Direction::Counterclockwise });
+    let sampled = render_points(&d);
+    assert!(sampled.iter().any(|p| p.y_nm > 4_900_000));
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 150.));
+    for (original, proposed) in [(&sampled, &d.points), (&d.points, &sampled)] {
+        let project = preview_projection(rect, original, proposed).unwrap();
+        assert!(sampled.iter().all(|&p| rect.shrink(21.).contains(project(p))));
+    }
+}
