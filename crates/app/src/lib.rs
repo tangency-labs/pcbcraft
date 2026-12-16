@@ -567,6 +567,9 @@ pub struct PcbApp {
     /// The running workers of Version History, which can outlive its dialog.
     #[cfg(not(target_arch = "wasm32"))]
     version_workers: project_versions::Workers,
+    /// The running restore of a version and how the last one ended, for live clients.
+    #[cfg(not(target_arch = "wasm32"))]
+    version_restores: project_versions::Restores,
     /// The BOM table's last choices, restored when it opens again in this session.
     bom_table: assembly_export::Table,
     /// A BOM file being chosen for the table's comparison.

@@ -113,21 +113,48 @@ fn a_version_is_chosen_and_restored() {
 }
 
 /// A live client restores by commit ID without the list. A version that is already open changes
-/// nothing, and one that is not there leaves the reason in the dialog.
+/// nothing, and one that is not there leaves the reason in the dialog. Each restore reports its
+/// end under the ID it started with.
 #[test]
 fn a_live_client_restores_by_commit() {
     let (mut h, _folder, commits) = opened();
     let revision = h.state().session.revision();
     for (commit, reason) in [(commits[1].as_str(), "already has the content"), (&"0".repeat(40), "Git could not read"), ("main", "full commit ID")] {
         run(&mut h, "file.restore_version", &json!({ "commit": commit })).unwrap();
+        let id = h.state().inspect_version_restores()["operation"]["id"].clone();
         let state = settle(&mut h);
         assert!(state["error"].as_str().unwrap().contains(reason), "{state}");
+        let ended = h.state().inspect_version_restores();
+        assert_eq!((&ended["last"]["id"], &ended["last"]["status"], &ended["last"]["error"]), (&id, &json!("failed"), &state["error"]));
         assert_eq!(h.state().session.revision(), revision);
         h.state_mut().dialog = Dialog::None;
     }
     run(&mut h, "file.restore_version", &json!({"commit":commits[0]})).unwrap();
     assert_eq!(settle(&mut h), Value::Null);
     assert_eq!(parts(&h), 1);
+    let ended = h.state().inspect_version_restores();
+    assert_eq!((&ended["operation"], &ended["last"]["id"], &ended["last"]["status"]), (&Value::Null, &json!(4), &json!("done")), "{ended}");
+    assert_eq!((&ended["last"]["commit"], &ended["last"]["revision"]), (&json!(commits[0]), &json!(h.state().session.revision())));
+}
+
+/// A restore whose dialog closes before the version is read ends as cancelled, and its late
+/// result changes nothing.
+#[test]
+fn a_closed_dialog_cancels_its_restore() {
+    let (mut h, _folder, commits) = opened();
+    let revision = h.state().session.revision();
+    run(&mut h, "file.restore_version", &json!({"commit":commits[0]})).unwrap();
+    let started = h.state().inspect_version_restores();
+    assert_eq!((&started["operation"]["id"], &started["operation"]["commit"]), (&json!(1), &json!(commits[0])));
+    h.state_mut().dialog = Dialog::None;
+    h.step();
+    let ended = h.state().inspect_version_restores();
+    assert_eq!((&ended["operation"], &ended["last"]["id"], &ended["last"]["status"]), (&Value::Null, &json!(1), &json!("cancelled")), "{ended}");
+    for _ in 0..20 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!((parts(&h), h.state().session.revision()), (2, revision));
 }
 
 /// An edit while the version is read refuses the restore, so no edit is lost unseen. A project

@@ -1,7 +1,8 @@
 //! Version History: the Git commits that changed the open project, and a restore of one of them.
 //!
 //! Git and the comparison of projects run on a worker. The dialog and live clients see the same
-//! state, and a restore is one undoable edit of the open project.
+//! state, and a restore is one undoable edit of the open project. Live clients follow each restore
+//! to its end by its ID in [`Restores`], also after the dialog is gone.
 
 use crate::{Dialog, PcbApp};
 use pcbcraft_chrome::{controls, library_sources, shell};
@@ -24,7 +25,8 @@ pub(super) const CLOSE: &str = "versions:close";
 const RESTORE: &str = "versions:restore";
 
 /// Workers that may read repositories at once. Closing the dialog does not stop its workers, and
-/// each can hold a thread, a Git process and a project while a disk does not answer.
+/// each can hold a thread, a Git process and a project while a disk does not answer; each Git
+/// command is stopped after [`pcbcraft_storage::versions::TIME_LIMIT`], which frees its worker.
 const MAX_WORKERS: usize = 4;
 
 /// Counts the running workers of every dialog, open or closed: each holds a clone until it ends.
@@ -76,8 +78,70 @@ impl<T: Send + 'static> Pending<T> {
 /// A version on its way into the project.
 #[derive(Debug)]
 struct Restoring {
+    /// Its ID in [`Restores`].
+    id: u64,
     commit: String,
     prepared: Pending<PreparedRestore>,
+}
+
+/// Restores started from Version History or `file.restore_version`, so a live client can tell how
+/// the one it started ended. IDs count this window's restores from 1; one runs at a time.
+#[derive(Debug, Default)]
+pub(crate) struct Restores {
+    started: u64,
+    /// The ID and commit of the restore that runs.
+    running: Option<(u64, String)>,
+    last: Option<Outcome>,
+}
+
+/// How a restore ended: `done` with the revision it made, or `failed` or `cancelled` with the
+/// reason.
+#[derive(Debug)]
+struct Outcome {
+    id: u64,
+    commit: String,
+    status: &'static str,
+    error: Option<String>,
+    revision: Option<u64>,
+}
+
+impl Restores {
+    /// The ID that the next restore takes.
+    fn next(&self) -> u64 {
+        self.started + 1
+    }
+
+    /// Note that restore `id` of `commit` started. One that still ran has lost its dialog, so it
+    /// is cancelled.
+    fn begin(&mut self, id: u64, commit: &str) {
+        if let Some(running) = self.running.as_ref().map(|(running, _)| *running) {
+            self.end(running, "cancelled", Some("Another restore replaced it.".into()), None);
+        }
+        self.started = id;
+        self.running = Some((id, commit.to_owned()));
+    }
+
+    /// Record how restore `id` ended, if it is the one that runs.
+    fn end(&mut self, id: u64, status: &'static str, error: Option<String>, revision: Option<u64>) {
+        if let Some((_, commit)) = self.running.take_if(|(running, _)| *running == id) {
+            self.last = Some(Outcome { id, commit, status, error, revision });
+        }
+    }
+
+    /// The running restore and how the last one ended. A `last.id` beyond the ID a client
+    /// started means that a later restore replaced its result.
+    fn inspect(&self) -> Value {
+        json!({
+            "operation": self.running.as_ref().map(|(id, commit)| json!({"id": id, "commit": commit})),
+            "last": self.last.as_ref().map(|last| json!({
+                "id": last.id,
+                "commit": last.commit,
+                "status": last.status,
+                "error": last.error,
+                "revision": last.revision,
+            })),
+        })
+    }
 }
 
 /// The open Version History dialog.
@@ -101,16 +165,17 @@ impl Edit {
         Ok(Self { path, listing: Some(listing), listed: None, selected: None, restoring: None, error: None })
     }
 
-    /// Read `commit` and prepare it as an edit of `current`.
-    fn restore(&mut self, commit: String, current: Arc<Project>, workers: &Workers, ctx: &egui::Context) -> Result<(), String> {
-        let (path, id) = (self.path.clone(), commit.clone());
+    /// Read `commit` and prepare it as an edit of `current`, as restore `id`. Refused, and nothing
+    /// started, while every worker is busy.
+    fn restore(&mut self, id: u64, commit: String, current: Arc<Project>, workers: &Workers, ctx: &egui::Context) -> Result<(), String> {
+        let (path, wanted) = (self.path.clone(), commit.clone());
         let prepared = Pending::start(workers, ctx, move || {
-            let version = History::open(&path)?.read(&id)?;
+            let version = History::open(&path)?.read(&wanted)?;
             PreparedRestore::new(current, &version).map_err(|error| error.to_string())
         })?;
         self.error = None;
         self.selected = Some(commit.clone());
-        self.restoring = Some(Restoring { commit, prepared });
+        self.restoring = Some(Restoring { id, commit, prepared });
         Ok(())
     }
 
@@ -160,14 +225,22 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Restore `commit` as the dialog does, and open the dialog while that runs.
+    /// Restore `commit` as the dialog does, and open the dialog while that runs. Its ID is
+    /// `version_restore.operation.id` in the editor's inspection until it ends.
     pub(super) fn restore_version(&mut self, commit: &str, ctx: &egui::Context) -> Result<(), String> {
         let current = self.session.snapshot().ok_or("No project is open.")?;
         self.show_versions(ctx)?;
         if let Dialog::Versions(edit) = &mut self.dialog {
-            edit.restore(commit.to_owned(), current, &self.version_workers, ctx)?;
+            let id = self.version_restores.next();
+            edit.restore(id, commit.to_owned(), current, &self.version_workers, ctx)?;
+            self.version_restores.begin(id, commit);
         }
         Ok(())
+    }
+
+    /// The running restore and how the last one ended, for live clients.
+    pub(super) fn inspect_version_restores(&self) -> Value {
+        self.version_restores.inspect()
     }
 
     /// The dialog's state for live clients, `null` while it is closed.
@@ -177,7 +250,24 @@ impl PcbApp {
 
     /// Take finished worker results and publish a prepared restore. A hidden window does this
     /// too. The dialog closes after a restore, and when the project is no longer the one it reads.
+    /// A restore whose dialog is gone without its result, closed or replaced, is then recorded as
+    /// cancelled; its worker's late result is dropped.
     pub(super) fn poll_versions(&mut self, ctx: &egui::Context) {
+        self.poll_version_dialog(ctx);
+        let open = match &self.dialog {
+            Dialog::Versions(edit) => edit.restoring.as_ref().map(|restoring| restoring.id),
+            _ => None,
+        };
+        if let Some(running) = self.version_restores.running.as_ref().map(|(running, _)| *running)
+            && open != Some(running)
+        {
+            let reason = "Version History closed before the version was restored.";
+            self.version_restores.end(running, "cancelled", Some(reason.into()), None);
+        }
+    }
+
+    /// Take the open dialog's worker results, as [`Self::poll_versions`] describes.
+    fn poll_version_dialog(&mut self, ctx: &egui::Context) {
         let source = self.versions_source();
         let Dialog::Versions(edit) = &mut self.dialog else { return };
         if source.as_ref() != Some(&edit.path) {
@@ -195,7 +285,7 @@ impl PcbApp {
             }
         }
         if let Some(result) = edit.restoring.as_ref().and_then(|restoring| restoring.prepared.take())
-            && let Some(Restoring { commit, .. }) = edit.restoring.take()
+            && let Some(Restoring { id, commit, .. }) = edit.restoring.take()
         {
             changed = true;
             let name = edit.version(&commit).map_or_else(
@@ -211,13 +301,17 @@ impl PcbApp {
                 Err(error) => Err(error),
             };
             match published {
-                Ok(_) => {
+                Ok(revision) => {
+                    self.version_restores.end(id, "done", None, Some(revision));
                     self.dialog = Dialog::None;
                     self.views.sync(&self.session);
                     self.message = None;
                     self.file_notice = Some(format!("Restored {name}"));
                 }
-                Err(error) => edit.error = Some(error),
+                Err(error) => {
+                    self.version_restores.end(id, "failed", Some(error.clone()), None);
+                    edit.error = Some(error);
+                }
             }
         }
         if changed {
@@ -280,9 +374,12 @@ impl PcbApp {
         if restore
             && idle
             && let (Some(commit), Some(current)) = (edit.selected.clone(), self.session.snapshot())
-            && let Err(error) = edit.restore(commit, current, &self.version_workers, ctx)
         {
-            edit.error = Some(error);
+            let id = self.version_restores.next();
+            match edit.restore(id, commit.clone(), current, &self.version_workers, ctx) {
+                Ok(()) => self.version_restores.begin(id, &commit),
+                Err(error) => edit.error = Some(error),
+            }
         }
         self.dialog = Dialog::Versions(edit);
     }
