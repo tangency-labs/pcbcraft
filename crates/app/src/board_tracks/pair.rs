@@ -334,6 +334,9 @@ impl PairTool {
     /// Switch the next leg between turning towards the pointer and stepping sideways. The choice shows
     /// at the pointer for a moment and stays for later pairs.
     pub(crate) fn toggle_offset(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() || self.via_pending() {
+            return;
+        }
         self.offset = !self.offset;
         let label = if self.offset { "Sideways offset" } else { "Angle" };
         self.note.show(label, ctx);
@@ -354,10 +357,10 @@ impl PairTool {
     /// wheel turned over the canvas with Alt held, which is taken from the input so it does not zoom
     /// too. The steps are round numbers in `unit` (see [`radius_step::stepped`]). The ribbon field
     /// follows, also while it is being edited, and the new value shows at the pointer for a moment.
-    /// Without an armed tool or with input disabled, queued steps are dropped.
+    /// Drop partial and queued input while disarmed, disabled or waiting for a click or via to validate.
     pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
-        if !self.tool || !enabled || self.pending_via.is_some() {
-            self.radius.steps = 0;
+        if !self.tool || !enabled || self.pending.is_some() || self.pending_via.is_some() {
+            self.radius.forget_steps();
             return;
         }
         self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
@@ -798,6 +801,7 @@ fn pair_menu(
     ui: &mut Ui,
     routing: bool,
     (switch, joined): (bool, bool),
+    pending: bool,
     offset: bool,
     keys: &[String; 3],
     (corners, corners_key): (Posture, &str),
@@ -819,15 +823,15 @@ fn pair_menu(
     if MenuItem::new(flip).tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
         return Some(PairAction::Posture);
     }
-    if MenuItem::new("90° corners").toggle(corners == Posture::Orthogonal).shortcut(corners_key).show(ui) {
+    if MenuItem::new("90° corners").toggle(corners == Posture::Orthogonal).shortcut(corners_key).enabled(!pending).show(ui) {
         return Some(PairAction::Corners);
     }
-    if MenuItem::new(if offset { "Turn towards the pointer" } else { "Step sideways" }).shortcut(&keys[2]).show(ui) {
+    if MenuItem::new(if offset { "Turn towards the pointer" } else { "Step sideways" }).shortcut(&keys[2]).enabled(!pending).show(ui) {
         return Some(PairAction::Offset);
     }
     menu::separator(ui);
     for (label, shortcut, steps) in [("Larger corner radius", &keys[0], 1), ("Smaller corner radius", &keys[1], -1)] {
-        if MenuItem::new(label).shortcut(shortcut).show(ui) {
+        if MenuItem::new(label).shortcut(shortcut).enabled(!pending).show(ui) {
             return Some(PairAction::Radius(steps));
         }
     }
@@ -894,7 +898,15 @@ pub(super) fn interact(
     let switch = state.pair.draft.as_ref().is_some_and(|draft| paired_layer(view, draft.current_layer(), hidden).is_some());
     let joined = state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1);
     let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| {
-        pair_menu(ui, routing, (switch, joined), state.pair.offset, &state.pair.keys, (state.corners, &state.corners_key))
+        pair_menu(
+            ui,
+            routing,
+            (switch, joined),
+            state.pair.pending.is_some() || state.pair.via_pending(),
+            state.pair.offset,
+            &state.pair.keys,
+            (state.corners, &state.corners_key),
+        )
     })
     .and_then(|menu| menu.inner);
     if action == Some(PairAction::Cancel) {

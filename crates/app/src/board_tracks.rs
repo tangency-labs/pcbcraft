@@ -475,7 +475,7 @@ impl State {
     pub(super) fn step_corner_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
         let routing = self.tool && !self.radius.active || self.radius.temporary();
         if !routing || self.pair.tool || self.bundle.tool || !enabled {
-            self.corner_radius.steps = 0;
+            self.corner_radius.forget_steps();
             return;
         }
         self.radius_keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN].map(|id| keymap.display_or_empty(id));
@@ -488,16 +488,19 @@ impl State {
     /// The corners known to get less than the current radius.
     fn known_corners(&self, points: &[Point]) -> &[(usize, i64)] {
         let (generation, corners) = &self.reduced_corners;
-        if !corners.is_empty() && *generation == self.preparation.ready_generation() && self.preparation.ready_route_points_match(points) {
+        if !corners.is_empty()
+            && *generation == self.preparation.ready_generation()
+            && self.preparation.ready_route_points_match(points, self.corner_radius.requested())
+        {
             corners
         } else {
             &[]
         }
     }
 
-    fn rounded(&self, points: &[Point], layers: &[&str], widths: Option<&[i64]>) -> rounded::RoundedPath {
+    fn rounded(&self, points: &[Point], layers: &[&str], widths: Option<&[i64]>, tolerance_nm: f64) -> rounded::RoundedPath {
         let width = |index: usize| widths.map_or(self.width_nm, |widths| widths[index]);
-        rounded::RoundedPath::new(points, layers, width, self.corner_radius.nm, self.known_corners(points))
+        rounded::RoundedPath::new(points, layers, width, self.corner_radius.nm, self.known_corners(points), tolerance_nm)
     }
 
     /// Change between 45° and 90° corners for the sections that follow. Returns the new choice.
@@ -761,6 +764,7 @@ impl State {
     }
     /// Drop the tool, any unfinished route and pending key requests. Selection and sizes remain.
     pub(super) fn cancel(&mut self) {
+        self.corner_radius.forget_steps();
         self.radius.reset();
         self.radius.active = false;
         self.last_route_head = None;
@@ -789,6 +793,7 @@ impl State {
     /// Escape drops an unfinished route first, then exits the tool, then clears the selection.
     /// Returns false when there was nothing to escape.
     pub(super) fn escape(&mut self) -> bool {
+        self.corner_radius.forget_steps();
         if self.pair.tool {
             // A pending pair commit is withdrawn first and keeps its draft for another try.
             let committing = self.preparation.committing();
@@ -1340,7 +1345,7 @@ fn add(state: &mut State, draft: Draft) -> Option<Command> {
     let count = draft.points.len() - 1;
     let widths = draft.segment_widths.as_deref();
     let (straight, rounded) = if state.corner_radius.requested().is_some() {
-        let lines = state.rounded(&draft.points, &layers, widths).lines(0..count).into_iter();
+        let lines = state.rounded(&draft.points, &layers, widths, 100.).lines(0..count).into_iter();
         (0, lines.map(|(first, line)| (layers[first].to_owned(), line, widths.map_or(state.width_nm, |widths| widths[first]))).collect())
     } else {
         (count, Vec::new())
@@ -2902,8 +2907,18 @@ fn paint_draft_groups(
 
     let paint_clearance_group = |p: &egui::Painter, segments: std::ops::Range<usize>, vias: &[usize]| {
         if let Some(lines) = rounded {
-            for (first, line) in lines(segments) {
-                pcbcraft_chrome::board::routing_path(p, line, width_at(first), Some(clearance), color_of(layers[first]));
+            let end = segments.end;
+            let mut paths = lines(segments).into_iter().peekable();
+            while let Some((first, line)) = paths.next() {
+                let last = paths.peek().map_or(end, |(next, _)| *next);
+                pcbcraft_chrome::board::routing_path_section(
+                    p,
+                    line,
+                    width_at(first),
+                    Some(clearance),
+                    color_of(layers[first]),
+                    [first == 0, last + 1 == path.len()],
+                );
             }
         } else {
             for index in segments {
@@ -2920,8 +2935,18 @@ fn paint_draft_groups(
 
     let paint_copper_group = |p: &egui::Painter, segments: std::ops::Range<usize>, vias: &[usize]| {
         if let Some(lines) = rounded {
-            for (first, line) in lines(segments) {
-                pcbcraft_chrome::board::routing_path(p, line, width_at(first), None, color_of(layers[first]));
+            let end = segments.end;
+            let mut paths = lines(segments).into_iter().peekable();
+            while let Some((first, line)) = paths.next() {
+                let last = paths.peek().map_or(end, |(next, _)| *next);
+                pcbcraft_chrome::board::routing_path_section(
+                    p,
+                    line,
+                    width_at(first),
+                    None,
+                    color_of(layers[first]),
+                    [first == 0, last + 1 == path.len()],
+                );
             }
         } else {
             for index in segments {
@@ -3015,7 +3040,10 @@ pub(super) fn paint_draft(
             }
         }
         let layers = segment_layers(&draft.start, &changes, path.len());
-        let rounded = state.corner_radius.requested().map(|_| state.rounded(&path, &layers, widths.as_deref()));
+        let rounded = state
+            .corner_radius
+            .requested()
+            .map(|_| state.rounded(&path, &layers, widths.as_deref(), 250_000. / f64::from(width_px(camera, rect, 1_000_000).max(0.001))));
         let lines = rounded.as_ref().map(|rounded| {
             move |part: std::ops::Range<usize>| -> Vec<(usize, Vec<Pos2>)> {
                 let screen = |line: Vec<Point>| line.into_iter().map(|at| camera.screen(at, rect)).collect();
