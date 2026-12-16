@@ -214,6 +214,10 @@ impl Preparation {
     pub(super) fn publication_waits(&self) -> bool {
         self.paused && self.ready.as_ref().zip(self.wanted.as_ref()).is_some_and(|(ready, wanted)| wanted.commit && ready.key == wanted.key)
     }
+    /// The parameters of the edit that awaits publication.
+    pub(super) fn committing_params(&self) -> Option<&Value> {
+        self.wanted.as_ref().filter(|wanted| wanted.commit).map(|wanted| &wanted.key.params)
+    }
     /// Only a prepared result for the current request may contribute drag geometry.
     pub(super) fn drag_displacements(&self) -> (&[Replacement], &[ViaMove]) {
         self.ready
