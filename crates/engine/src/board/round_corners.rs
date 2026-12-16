@@ -39,8 +39,19 @@ const ENDS_ROUNDING_NM: f64 = 2.0;
 /// A new arc may come this much closer than the replaced corner did: integer centres and
 /// tangent points each round by up to about a nanometre.
 const CLEARANCE_SLACK_NM: f64 = 2.0;
-/// A shortened segment this short or shorter is removed; the arcs at its ends then meet.
+/// A segment with an arc at one end that is left this short or shorter is removed. A longer rest stays, as
+/// it can join other copper at its untouched end.
 const MIN_REMAINING_NM: f64 = 2.0;
+/// The same for a segment between two arcs, which then meet. They may also overlap by this much: both
+/// ends of each arc round to whole nanometres.
+const MIN_BETWEEN_ARCS_NM: f64 = 4.0;
+
+/// How far from each other the tangent points of two arcs of `radii_nm` together, at the ends of one
+/// segment of `length_nm`, may lie and still count as one point. Rounding the segment's ends turns
+/// it a little, which moves the tangent points of a shallow bend by many nanometres.
+fn meeting_tolerance(length_nm: f64, radii_nm: f64) -> f64 {
+    MIN_BETWEEN_ARCS_NM + radii_nm * ENDS_ROUNDING_NM / (2. * length_nm.max(1.))
+}
 
 /// Most segment pairs at joints, and most parallel corner pairs across a differential pair's
 /// conductors, that one request may compare. Both grow with the square of the selection.
@@ -387,9 +398,10 @@ struct Bend {
 }
 
 /// Decide whether `b` bends in parallel with `a`: on the same layer, along parallel segments
-/// (in either travel direction), at one pitch on both legs within [`PITCH_TOLERANCE_NM`], with `b`
-/// wholly inside or wholly outside `a`'s turn. Returns `b` oriented like `a`, the pitch, and
-/// whether `b` is the inner conductor.
+/// (in either travel direction), at one pitch on both legs within [`PITCH_TOLERANCE_NM`] and what
+/// [`ENDS_ROUNDING_NM`] turns legs of their lengths, with `b` wholly inside or wholly outside `a`'s
+/// turn. Returns `b` oriented like `a`, the pitch on the longer leg, where rounding matters least,
+/// and whether `b` is the inner conductor.
 fn partner(a: &Corner, b: &Corner) -> Option<(Corner, f64, bool)> {
     if a.layer != b.layer {
         return None;
@@ -403,10 +415,19 @@ fn partner(a: &Corner, b: &Corner) -> Option<(Corner, f64, bool)> {
         let offset = vector(a.at, candidate.at);
         let (side_in, side_out) = (cross(a.d1, offset) * a.turn, cross(a.d2, offset) * a.turn);
         let (pitch_in, pitch_out) = (side_in.abs(), side_out.abs());
-        if pitch_in < 1. || (pitch_in - pitch_out).abs() > PITCH_TOLERANCE_NM || side_in.signum() != side_out.signum() {
+        let legs = [norm(vector(a.incoming.1, a.at)), norm(vector(a.at, a.outgoing.1))];
+        let turned = norm(offset) * ENDS_ROUNDING_NM / legs[0].min(legs[1]);
+        if pitch_in < 1. || (pitch_in - pitch_out).abs() > PITCH_TOLERANCE_NM + turned || side_in.signum() != side_out.signum() {
             continue;
         }
-        return Some((candidate, (pitch_in + pitch_out) / 2., side_in > 0.));
+        let pitch = if turned < 1. {
+            (pitch_in + pitch_out) / 2.
+        } else if legs[0] > legs[1] {
+            pitch_in
+        } else {
+            pitch_out
+        };
+        return Some((candidate, pitch, side_in > 0.));
     }
     None
 }
@@ -780,7 +801,8 @@ fn check_room(tracks: &[Vec<Track>; 2], bends: &[[Corner; 2]], radius_nm: i64, n
         for (&segment, cuts) in cuts {
             let track = &tracks[member][segment];
             let length = norm(vector(track.start, track.end));
-            if cuts.iter().map(|cut| cut.length_nm).sum::<f64>() > length + 10. {
+            let radii = cuts.iter().map(|cut| cut.radius_nm).sum();
+            if cuts.iter().map(|cut| cut.length_nm).sum::<f64>() > length + 6. + meeting_tolerance(length, radii) {
                 return Err(does_not_fit(length, cuts, Radius::Nm(radius_nm), &name(member, track)));
             }
         }
@@ -789,7 +811,8 @@ fn check_room(tracks: &[Vec<Track>; 2], bends: &[[Corner; 2]], radius_nm: i64, n
 }
 
 /// Shorten every segment that ends at a planned corner to the arc's tangent point, and drop a
-/// segment the arcs consume entirely. Refuses the edit at the first segment whose corners need
+/// segment the arcs consume entirely, see [`meeting_tolerance`]; a piece longer than a quarter of the
+/// track's width always stays. Refuses the edit at the first segment whose corners need
 /// more of it than it has, naming the corner and the largest request that would fit there; for a
 /// pair that is the inner radius, so the outer corner's pitch is already taken off. Returns the
 /// remaining tracks, and by board index how much was left of each dropped segment. `name` words a
@@ -818,16 +841,22 @@ fn shorten(
             }
         }
         let along = dot(vector(track.start, track.end), vector(original.start, original.end));
-        if along < 0. {
+        let rest = norm(vector(track.start, track.end));
+        let meeting = match cuts.as_slice() {
+            [(.., first), (.., second)] => meeting_tolerance(norm(vector(original.start, original.end)), first.radius_nm + second.radius_nm),
+            _ => MIN_REMAINING_NM,
+        };
+        if along < 0. && rest > meeting {
             let cuts: Vec<Cut> = cuts
                 .iter()
                 .map(|(at, _, cut, plan)| Cut { at: *at, length_nm: *cut, radius_nm: plan.radius_nm, offset_nm: plan.offset_nm })
                 .collect();
             return Err(does_not_fit(norm(vector(original.start, original.end)), &cuts, requested, &name(original)));
         }
-        let rest = norm(vector(track.start, track.end));
-        if rest <= MIN_REMAINING_NM {
-            dropped.insert(index, rest);
+        // What is left between two arcs only goes while their round ends overlap well without it.
+        let short = if along < 0. { meeting } else { meeting.min((original.width_nm as f64 / 4.).max(MIN_REMAINING_NM)) };
+        if rest <= short {
+            dropped.insert(index, if along < 0. { -rest } else { rest });
         }
     }
     let mut index = 0..;

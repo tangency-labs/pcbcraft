@@ -23,6 +23,10 @@
 //! Before the join is fixed, such a click routes from the start pads' midpoint. Enter, End or a
 //! double-click finishes at the fixed vertices without end pads.
 //!
+//! **Sideways steps.** With O the next leg keeps the route's direction and steps sideways to the
+//! pointer, as one of the command's `sideways_steps`; `/` then takes the step early or late. The
+//! vertex moves ahead when the pointer is too near for the bends.
+//!
 //! **Layer changes.** V (or PgUp/PgDn for front/back copper, as for a single track) places a via
 //! pair at the pointer's centerline point and continues on the other layer, as KiCad's pair
 //! router does: the point becomes a fixed vertex with a `layer_changes` entry, and the view's
@@ -41,12 +45,17 @@
 //! take up the small offset instead.
 use super::*;
 use pcbcraft_engine::board::round_corners::MAX_RADIUS_NM;
-use pcbcraft_engine::board::track::{BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, pair_for_membership};
+use pcbcraft_engine::board::track::{
+    BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead,
+};
 use pcbcraft_engine::schematic::MAX_CENTER_NM;
 use serde_json::Value;
 
-/// How long a stepped corner radius stays at the pointer, in seconds.
-const RADIUS_NOTE_S: f64 = 1.2;
+/// How long a change made with a key or the wheel stays at the pointer, in seconds.
+const NOTE_S: f64 = 1.2;
+
+/// A pointer this near the route's line goes straight on instead of stepping sideways: one micrometre.
+const SMALLEST_STEP_NM: f64 = 1_000.;
 
 /// One pad the pair runs from or to: its `{footprint, pad}` address and centre.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,11 +112,37 @@ struct Draft {
     /// The midpoint of the start pads, then where the pair joins, the end of the coupled stub that
     /// leaves the join (see [`join_stub`]) and the fixed centerline vertices.
     points: Vec<Point>,
+    /// Segments between fixed vertices that step sideways, by the index of their first vertex.
+    steps: Vec<SidewaysStep>,
     /// The larger class clearance of the two start pads, for the clearance halo.
     clearance_nm: i64,
 }
 
 impl Draft {
+    /// The fixed vertices and steps extended to `to`: [`course_to`], or [`course_from_via`] when the
+    /// last vertex has a via pair. Once the join is fixed the course runs from it, so the leg from
+    /// the start pads' midpoint to the join is never a bend of the pair.
+    fn course_to(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+        match self.points.split_first() {
+            Some((start, from_join)) if !from_join.is_empty() => {
+                let (course, steps) = self.course_after_join(to, style, extend);
+                (std::iter::once(*start).chain(course).collect(), shifted(&steps, 1))
+            }
+            _ => course_to(&self.points, &self.steps, to, style, extend),
+        }
+    }
+
+    /// [`Draft::course_to`] from the join on, with the steps counted from it, as the command gets
+    /// it. The whole draft before the join is fixed.
+    fn course_after_join(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+        let at_via = self.changes.last().is_some_and(|(vertex, _)| vertex + 1 == self.points.len());
+        let course = if at_via { course_from_via } else { course_to };
+        match self.points.split_first() {
+            Some((_, from_join)) if !from_join.is_empty() => course(from_join, &shifted(&self.steps, -1), to, style, extend),
+            _ => course(&self.points, &self.steps, to, style, extend),
+        }
+    }
+
     /// The layer the route is on after its last via pair; the starting layer without one.
     fn current_layer(&self) -> &str {
         self.changes.last().map_or(self.layer.as_str(), |(_, layer)| layer.as_str())
@@ -125,6 +160,7 @@ impl Draft {
         let count = self.points.len();
         let before = self.changes.len();
         self.changes.retain(|(at, _)| *at < count);
+        self.steps.retain(|step| step.at + 1 < count);
         self.changes.len() != before
     }
 
@@ -268,6 +304,16 @@ pub(crate) enum Size {
 /// The centerline width, gap and corner radius of a request.
 type Sizes = (i64, i64, i64);
 
+/// How the next leg of the centerline is drawn.
+#[derive(Clone, Copy, Debug)]
+struct Style {
+    /// Take the diagonal leg, or the step sideways, first.
+    diagonal_first: bool,
+    /// Step sideways and keep the direction instead of turning towards the pointer.
+    offset: bool,
+    sizes: Sizes,
+}
+
 /// The Route Differential Pair tool of one board view, never saved in files.
 #[derive(Debug, Default)]
 pub(crate) struct PairTool {
@@ -304,10 +350,12 @@ pub(crate) struct PairTool {
     pub(crate) radius_steps: i32,
     /// The part of a step that a touchpad has scrolled so far with Alt held.
     radius_scroll: f32,
-    /// The new radius shown at the pointer after a step, and the time it goes away.
-    radius_note: Option<(String, f64)>,
-    /// The keys of the two radius steps, larger then smaller, as the menu shows them.
-    radius_keys: [String; 2],
+    /// Whether the next leg steps sideways and keeps its direction, instead of turning.
+    offset: bool,
+    /// What a key or the wheel just changed, shown at the pointer, and the time it goes away.
+    note: Option<(String, f64)>,
+    /// The keys of the larger and the smaller radius and of the sideways step, as the menu shows them.
+    keys: [String; 3],
     /// Ribbon field text, whether the field is being edited and whether its text was changed
     /// since it took focus, per [`Size`].
     pub(crate) text: [String; 3],
@@ -343,7 +391,7 @@ impl PairTool {
         self.shown = None;
         self.radius_steps = 0;
         self.radius_scroll = 0.;
-        self.radius_note = None;
+        self.note = None;
         self.converge = None;
     }
 
@@ -359,6 +407,19 @@ impl PairTool {
         self.converge = Some(if at_pads { "pair" } else { "pads" });
     }
 
+    /// Switch the next leg between turning towards the pointer and stepping sideways. The choice shows
+    /// at the pointer for a moment and stays for later pairs.
+    pub(crate) fn toggle_offset(&mut self, ctx: &egui::Context) {
+        self.offset = !self.offset;
+        let label = if self.offset { "Sideways offset" } else { "Angle" };
+        self.note = Some((label.into(), ctx.input(|input| input.time) + NOTE_S));
+    }
+
+    /// How the next leg is drawn.
+    fn style(&self) -> Style {
+        Style { diagonal_first: self.diagonal_first, offset: self.offset, sizes: self.sizes() }
+    }
+
     /// Apply this frame's corner radius steps: those queued by the shortcuts and the menu, and the
     /// wheel turned over the canvas with Alt held, which is taken from the input so it does not zoom
     /// too. The steps are round numbers in `unit` (see [`radius_step::stepped`]). The ribbon field
@@ -369,7 +430,8 @@ impl PairTool {
         if !self.tool || !enabled {
             return;
         }
-        self.radius_keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN].map(|id| keymap.display_or_empty(id));
+        self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
+            .map(|id| keymap.display_or_empty(id));
         let wheel = if response.contains_pointer() {
             response.ctx.input_mut(|input| radius_step::take_wheel(&mut input.events, &mut self.radius_scroll))
         } else {
@@ -383,7 +445,28 @@ impl PairTool {
         self.refit_stub();
         self.text[2] = units::edit_label(self.radius_nm, unit);
         let label = if self.radius_nm == 0 { "Sharp corners".into() } else { format!("Radius {}", units::label(self.radius_nm, unit)) };
-        self.radius_note = Some((label, response.ctx.input(|input| input.time) + RADIUS_NOTE_S));
+        self.note = Some((label, response.ctx.input(|input| input.time) + NOTE_S));
+    }
+
+    /// What the status bar says while the tool is armed: its next clicks and keys, with the shortcuts
+    /// that can be changed as they are set, and before the join only how to fix it. An action without a shortcut is left out.
+    pub(crate) fn prompt(&self, keymap: &crate::keymap::Keymap) -> String {
+        if !self.routing() {
+            return "Route pair · Click a pad of a saved differential pair · Esc cancel".into();
+        }
+        if !self.joined() {
+            return "Route pair · Click where the tracks start running together · / switch where they converge · Backspace undo · Esc cancel".into();
+        }
+        let key = |id, action: &str| match keymap.display_or_empty(id) {
+            keys if keys.is_empty() => String::new(),
+            keys => format!(" · {keys} {action}"),
+        };
+        format!(
+            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip{}{}{} · V via pair · Backspace undo · Enter or End finish · Esc cancel",
+            key(crate::keymap::BOARD_ROUTE_OFFSET, "offset"),
+            key(crate::keymap::BOARD_RADIUS_DOWN, "smaller radius"),
+            key(crate::keymap::BOARD_RADIUS_UP, "larger radius"),
+        )
     }
 
     /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
@@ -490,7 +573,6 @@ impl PairTool {
     /// new sizes no longer fit.
     fn refit_stub(&mut self) {
         let length_nm = stub_nm(self.sizes());
-        // A layer change fixes the via position even if it is on the stub.
         if let Some(draft) = self.draft.as_mut().filter(|draft| draft.changes.is_empty()) {
             refit_stub(&mut draft.points, length_nm);
         }
@@ -615,6 +697,98 @@ fn centerline_to(points: &[Point], to: Point, diagonal_first: bool, (width_nm, g
     if straight_through(&other, at) { other } else { chosen }
 }
 
+/// The fixed vertices and sideways steps extended to `to` in `style`: an angle as
+/// [`centerline_to`] draws it, or a step sideways (see [`stepped_to`]). A point that does not lie
+/// ahead can not be reached by a step, so it gets an angle.
+fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    if style.offset
+        && let Some(course) = stepped_to(points, steps, to, style, extend)
+    {
+        return course;
+    }
+    // The bends of the steps so far, so a new bend finds the room they leave.
+    let (width_nm, gap_nm, radius_nm) = style.sizes;
+    let drawn = pair_centerline(points, steps, width_nm + gap_nm, radius_nm).unwrap_or_else(|_| points.to_vec());
+    let line = centerline_to(&drawn, to, style.diagonal_first, style.sizes);
+    (points.iter().copied().chain(line[drawn.len()..].iter().copied()).collect(), steps.to_vec())
+}
+
+/// As [`course_to`], from a last vertex that has a via pair. A route runs straight on from one, so the
+/// other leg order is taken when only that does, and a free point (`extend`) beside the line moves
+/// onto it. End pads stay where they are, and so does a point behind the via pair; the command
+/// explains why those are refused.
+fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    let chosen = course_to(points, steps, to, style, extend);
+    let at = points.len().saturating_sub(1);
+    let Some(d) = at.checked_sub(1).and_then(|segment| run_direction(points, steps, segment)) else { return chosen };
+    let straight_on = |(line, steps): &(Vec<Point>, Vec<SidewaysStep>)| {
+        // An early step with sharp corners bends at its own start, so the drawn line decides.
+        let drawn = pair_centerline(line, steps, style.sizes.0 + style.sizes.1, style.sizes.2).unwrap_or_else(|_| line.clone());
+        let next = drawn.iter().rposition(|point| *point == points[at]).and_then(|start| drawn.get(start + 1));
+        next.is_none_or(|next| {
+            let (x, y) = ((next.x_nm - points[at].x_nm) as f64, (next.y_nm - points[at].y_nm) as f64);
+            (x * d.1 - y * d.0).abs() < 1. && x * d.0 + y * d.1 > 0.
+        })
+    };
+    if straight_on(&chosen) {
+        return chosen;
+    }
+    let flipped = Style { diagonal_first: !style.diagonal_first, ..style };
+    let other = course_to(points, steps, to, flipped, extend);
+    if straight_on(&other) {
+        return other;
+    }
+    let (unit, last) = ((d.0.round() as i64, d.1.round() as i64), points[at]);
+    let ahead = ((to.x_nm - last.x_nm) * unit.0 + (to.y_nm - last.y_nm) * unit.1) / (unit.0.abs() + unit.1.abs());
+    if !extend || ahead <= 0 {
+        return chosen;
+    }
+    let on_line = Point { x_nm: last.x_nm + unit.0 * ahead, y_nm: last.y_nm + unit.1 * ahead };
+    course_to(points, steps, on_line, style, extend)
+}
+
+/// The fixed vertices extended to `to` without a change of direction: straight on, with one step
+/// sideways when `to` lies beside that line. With `extend` the new vertex moves ahead until the
+/// step's bends fit, so a small shift needs no aiming; end pads stay where they are. `None` when `to`
+/// is not ahead of the last vertex.
+fn stepped_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> Option<(Vec<Point>, Vec<SidewaysStep>)> {
+    let last = *points.last()?;
+    let delta = (to.x_nm - last.x_nm, to.y_nm - last.y_nm);
+    let direction = if points.len() > 1 {
+        run_direction(points, steps, points.len() - 2)?
+    } else {
+        // At the pads the route sets off along the axis on which the pointer is farther away.
+        run_direction(&[last, to], &[SidewaysStep { at: 0, early: false }], 0)?
+    };
+    let sign = |component: f64| if component.abs() < 1e-9 { 0 } else { component.signum() as i64 };
+    let unit = (sign(direction.0), sign(direction.1));
+    let length = ((unit.0 * unit.0 + unit.1 * unit.1) as f64).sqrt();
+    let ahead = (delta.0 * unit.0 + delta.1 * unit.1) as f64 / length;
+    let beside = (delta.0 * unit.1 - delta.1 * unit.0) as f64 / length;
+    if ahead <= 0. {
+        return None;
+    }
+    let mut end = to;
+    let (mut points, mut steps) = (points.to_vec(), steps.to_vec());
+    if beside.abs() < SMALLEST_STEP_NM {
+        // Straight on, exactly in the direction of the route.
+        let whole = (ahead / length).round() as i64;
+        end = Point { x_nm: last.x_nm + unit.0 * whole, y_nm: last.y_nm + unit.1 * whole };
+    } else {
+        let (width_nm, gap_nm, radius_nm) = style.sizes;
+        let needed = step_ahead(beside.round() as i64, width_nm + gap_nm, radius_nm) as f64 + 2.;
+        if extend && ahead < needed {
+            let farther = ((needed - ahead) / length).ceil() as i64;
+            end = Point { x_nm: end.x_nm + unit.0 * farther, y_nm: end.y_nm + unit.1 * farther };
+        }
+        steps.push(SidewaysStep { at: points.len() - 1, early: style.diagonal_first });
+    }
+    if end != last {
+        points.push(end);
+    }
+    Some((points, steps))
+}
+
 /// How much of both its legs an arc of `radius_nm` takes up at the interior point `at` of `line`:
 /// the radius times the tangent of half the turn. Zero where the line runs straight on.
 fn bend_length(line: &[Point], at: usize, radius_nm: f64) -> f64 {
@@ -703,45 +877,22 @@ fn refit_stub(points: &mut Vec<Point>, length_nm: i64) {
     }
 }
 
-/// The centerline that the command gets for the draft extended to `target`. Before the join is
-/// fixed it is [`join_stub`] at a free target, and the whole route from the start pads' midpoint
-/// to end pads. After it, the fixed vertices from the join on, extended as [`centerline_to`] does.
-fn centerline(draft: &Draft, target: &Target, diagonal_first: bool, sizes: Sizes) -> Vec<Point> {
-    let middle = draft.start.midpoint();
-    match (draft.points.len(), target) {
-        (1, Target::Free(join)) => join_stub(middle, *join, stub_nm(sizes)).unwrap_or_default(),
-        (1, Target::Pads(_)) => centerline_to(&draft.points, target.point(), diagonal_first, sizes),
-        (_, Target::Free(at)) if on_stub(&draft.points, *at) => draft.points[1..].to_vec(),
-        _ if draft.changes.last().is_some_and(|(at, _)| *at + 1 == draft.points.len()) => {
-            from_via(&draft.points[1..], target.point(), diagonal_first, sizes, matches!(target, Target::Free(_)))
-        }
-        _ => centerline_to(&draft.points[1..], target.point(), diagonal_first, sizes),
+/// The centerline and sideways steps that the command gets for the draft extended to `target`.
+/// Before the join is fixed it is [`join_stub`] at a free target, and the whole route from the
+/// start pads' midpoint to end pads. After it, the fixed vertices from the join on, extended as
+/// [`course_to`] does, with the steps counted from the join.
+fn centerline(draft: &Draft, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
+    match (draft.points.as_slice(), target) {
+        ([middle], Target::Free(join)) => (join_stub(*middle, *join, stub_nm(style.sizes)).unwrap_or_default(), Vec::new()),
+        ([_, from_join @ ..], Target::Free(at)) if on_stub(&draft.points, *at) => (from_join.to_vec(), shifted(&draft.steps, -1)),
+        _ => draft.course_after_join(target.point(), style, matches!(target, Target::Free(_))),
     }
 }
 
-/// A via must be crossed straight even with sharp corners. Prefer a leg order that reaches
-/// the target. Only project free points ahead of the via when neither order works.
-fn from_via(points: &[Point], to: Point, diagonal_first: bool, sizes: Sizes, free: bool) -> Vec<Point> {
-    let chosen = centerline_to(points, to, diagonal_first, sizes);
-    let [.., previous, last] = points else { return chosen };
-    let at = points.len() - 1;
-    if chosen.len() == points.len() || straight_through(&chosen, at) {
-        return chosen;
-    }
-    let other = centerline_to(points, to, !diagonal_first, sizes);
-    if straight_through(&other, at) {
-        return other;
-    }
-    // The incoming leg is horizontal, vertical or 45 degrees.
-    let dx = (last.x_nm - previous.x_nm).signum();
-    let dy = (last.y_nm - previous.y_nm).signum();
-    let dot = (to.x_nm - last.x_nm) * dx + (to.y_nm - last.y_nm) * dy;
-    if !free || dot <= 0 {
-        return chosen;
-    }
-    let ahead = dot / (dx.abs() + dy.abs());
-    let on_line = Point { x_nm: last.x_nm + ahead * dx, y_nm: last.y_nm + ahead * dy };
-    extended(points, on_line, diagonal_first)
+/// `steps` with each vertex index moved by `by`; a step that would fall before the first vertex is
+/// dropped.
+fn shifted(steps: &[SidewaysStep], by: isize) -> Vec<SidewaysStep> {
+    steps.iter().filter_map(|step| Some(SidewaysStep { at: step.at.checked_add_signed(by)?, early: step.early })).collect()
 }
 
 /// Whether `at` lies on the coupled stub fixed with the join, from the join to the stub's end,
@@ -850,21 +1001,14 @@ fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, dr
     }
 }
 
-/// The `pcb.route_pair` parameters for the draft's [`centerline`] to `target`, with the draft's
-/// via pairs as `layer_changes`, end pads when the target is a pad pair and `converge` as
-/// `start_converge` when one was chosen. Via sizes are left to the command (net class, else
-/// board preference), as for MCP. A corner radius of zero is left out. `None` while the
-/// centerline has a single point.
-fn params(
-    draft: &Draft,
-    target: &Target,
-    (diagonal_first, converge): (bool, Option<&str>),
-    sizes: Sizes,
-    board: Uuid,
-    dry_run: bool,
-) -> Option<Value> {
-    let (width_nm, gap_nm, radius_nm) = sizes;
-    let centerline = centerline(draft, target, diagonal_first, sizes);
+/// The `pcb.route_pair` parameters for the draft's [`centerline`] to `target` in `style`, with
+/// its sideways steps, the draft's via pairs as `layer_changes`, end pads when the target is a pad
+/// pair and `converge` as `start_converge` when one was chosen. Via sizes are left to the command
+/// (net class, else board preference), as for MCP. A corner radius of zero is left out. `None`
+/// while the centerline has a single point.
+fn params(draft: &Draft, target: &Target, (style, converge): (Style, Option<&str>), board: Uuid, dry_run: bool) -> Option<Value> {
+    let (centerline, steps) = centerline(draft, target, style);
+    let (width_nm, gap_nm, radius_nm) = style.sizes;
     if centerline.len() < 2 {
         return None;
     }
@@ -876,6 +1020,9 @@ fn params(
     });
     if radius_nm > 0 {
         params["corner_radius_nm"] = json!(radius_nm);
+    }
+    if !steps.is_empty() {
+        params["sideways_steps"] = json!(steps);
     }
     if !draft.changes.is_empty() {
         // The command's centerline starts at the join, one vertex after the start pads' midpoint.
@@ -901,7 +1048,7 @@ fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command,
     let pair = &state.pair;
     let draft = pair.draft.as_ref().ok_or("No pair route to finish.")?;
     let target = target.unwrap_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())));
-    let params = params(draft, &target, (pair.diagonal_first, pair.converge), pair.sizes(), board, false)
+    let params = params(draft, &target, (pair.style(), pair.converge), board, false)
         .ok_or("Click where the pair starts running together, then where it runs, before finishing it.")?;
     Ok(Command::new(draft.source, ROUTE_PAIR, params))
 }
@@ -913,6 +1060,8 @@ enum PairAction {
     Back,
     SwitchLayer,
     Posture,
+    /// Switch between an angle and a step sideways.
+    Offset,
     /// Step the corner radius: up as positive.
     Radius(i32),
     Cancel,
@@ -920,9 +1069,10 @@ enum PairAction {
 
 /// Present the pair tool's commands in the shared canvas menu. Escape cancels the same step as
 /// the canvas shortcut. Switch layer is enabled while routing when another visible copper layer
-/// exists (`switch`); `/` names what it does before and after the join (`joined`).
-/// `radius_keys` are the shortcuts of the larger and the smaller corner radius.
-fn pair_menu(ui: &mut Ui, routing: bool, (switch, joined): (bool, bool), radius_keys: &[String; 2]) -> Option<PairAction> {
+/// exists (`switch`); `/` names what it does before and after the join (`joined`). `offset` tells
+/// whether the next leg steps sideways. `keys` are the shortcuts of the larger and the smaller
+/// corner radius and of the switch between angle and offset.
+fn pair_menu(ui: &mut Ui, routing: bool, (switch, joined): (bool, bool), offset: bool, keys: &[String; 3]) -> Option<PairAction> {
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.close();
         return Some(PairAction::Cancel);
@@ -940,8 +1090,11 @@ fn pair_menu(ui: &mut Ui, routing: bool, (switch, joined): (bool, bool), radius_
     if MenuItem::new(flip).tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
         return Some(PairAction::Posture);
     }
+    if MenuItem::new(if offset { "Turn towards the pointer" } else { "Step sideways" }).shortcut(&keys[2]).show(ui) {
+        return Some(PairAction::Offset);
+    }
     menu::separator(ui);
-    for (label, shortcut, steps) in [("Larger corner radius", &radius_keys[0], 1), ("Smaller corner radius", &radius_keys[1], -1)] {
+    for (label, shortcut, steps) in [("Larger corner radius", &keys[0], 1), ("Smaller corner radius", &keys[1], -1)] {
         if MenuItem::new(label).shortcut(shortcut).show(ui) {
             return Some(PairAction::Radius(steps));
         }
@@ -1009,7 +1162,7 @@ pub(super) fn interact(
     let switch = state.pair.draft.as_ref().is_some_and(|draft| paired_layer(view, draft.current_layer(), hidden).is_some());
     let joined = state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1);
     let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| {
-        pair_menu(ui, routing, (switch, joined), &state.pair.radius_keys)
+        pair_menu(ui, routing, (switch, joined), state.pair.offset, &state.pair.keys)
     })
     .and_then(|menu| menu.inner);
     if action == Some(PairAction::Cancel) {
@@ -1045,6 +1198,10 @@ pub(super) fn interact(
             state.pair.diagonal_first = !state.pair.diagonal_first;
         }
     }
+    if action == Some(PairAction::Offset) {
+        state.pair.toggle_offset(ui.ctx());
+        return out;
+    }
     if let Some(PairAction::Radius(steps)) = action {
         state.pair.radius_steps += steps;
         ui.ctx().request_repaint();
@@ -1076,23 +1233,20 @@ pub(super) fn interact(
             return out;
         };
         let at = pair_grid_target(pointer, camera, rect, draft.start.midpoint(), !ui.input(|input| input.modifiers.ctrl));
-        let (diagonal_first, sizes) = (state.pair.diagonal_first, state.pair.sizes());
+        let style = state.pair.style();
         // A via pair on the join's stub, or less than a pair pitch past the last fixed vertex, sits
         // on that vertex: a leg that short leaves the tracks no room to step out to the vias. The
         // centerline keeps to the limit that clicks keep to.
-        let near = draft.points.last().is_some_and(|last| distance2(*last, at) < i128::from(sizes.0 + sizes.1).pow(2));
-        let points = if on_stub(&draft.points, at) || near {
-            draft.points.clone()
-        } else {
-            std::iter::once(draft.points[0]).chain(centerline(draft, &Target::Free(at), diagonal_first, sizes)).collect()
-        };
+        let near = draft.points.last().is_some_and(|last| distance2(*last, at) < i128::from(style.sizes.0 + style.sizes.1).pow(2));
+        let (points, steps) =
+            if on_stub(&draft.points, at) || near { (draft.points.clone(), draft.steps.clone()) } else { draft.course_to(at, style, true) };
         if points.len() > MAX_CENTERLINE_POINTS + 1 {
             out.error =
                 Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
             return out;
         }
         let mut proposed = draft.clone();
-        proposed.points = points;
+        (proposed.points, proposed.steps) = (points, steps);
         match proposed.switch_layer(next) {
             Ok(()) => state.pair.pending_via = Some(proposed),
             Err(error) => out.error = Some(error),
@@ -1136,7 +1290,8 @@ pub(super) fn interact(
             Ok((pair, start, clearance_nm)) => {
                 let points = vec![start.midpoint()];
                 state.pair.drop_draft();
-                state.pair.draft = Some(Draft { source, layer: layer.to_owned(), changes: Vec::new(), pair, start, points, clearance_nm });
+                state.pair.draft =
+                    Some(Draft { source, layer: layer.to_owned(), changes: Vec::new(), pair, start, points, steps: Vec::new(), clearance_nm });
             }
             Err(error) => out.error = Some(error),
         }
@@ -1171,10 +1326,10 @@ pub(super) fn interact(
 /// substitute another target while validation runs. Refusal leaves the prior prefix intact.
 fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     let pair = &mut state.pair;
-    let sizes = pair.sizes();
+    let style = pair.style();
     let (Some((at, finish)), Some(draft)) = (pair.pending, &mut pair.draft) else { return };
     let target = Target::Free(at);
-    let Some(request) = params(draft, &target, (pair.diagonal_first, pair.converge), sizes, board, true) else {
+    let Some(request) = params(draft, &target, (style, pair.converge), board, true) else {
         pair.pending = None;
         return;
     };
@@ -1190,13 +1345,15 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         return;
     }
     pair.pending = None;
-    let points = centerline(draft, &target, pair.diagonal_first, sizes);
+    let (points, steps) = centerline(draft, &target, style);
     if points.len() > MAX_CENTERLINE_POINTS {
         out.error = Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
         return;
     }
     draft.points.truncate(1);
     draft.points.extend(points);
+    // The checked steps count from the join; the draft's count from the start pads' midpoint.
+    draft.steps = shifted(&steps, 1);
     if finish && draft.points.len() > 3 {
         match commit(state, board, None) {
             Ok(command) => out.command = Some(command),
@@ -1209,7 +1366,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
 /// layer remain active until that exact dry run is ready.
 fn via_preview(pair: &PairTool, draft: &Draft, board: Uuid) -> Option<Value> {
     let target = Target::Free(*draft.points.last()?);
-    params(draft, &target, (pair.diagonal_first, pair.converge), pair.sizes(), board, true)
+    params(draft, &target, (pair.style(), pair.converge), board, true)
 }
 
 /// Adopt a validated via step, or leave the current draft intact on refusal.
@@ -1253,9 +1410,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     let pair = &state.pair;
     let request = match &pair.pending_via {
         Some(proposed) => via_preview(pair, proposed, view.target.board),
-        None => {
-            pair.target.as_ref().and_then(|target| params(draft, target, (pair.diagonal_first, pair.converge), pair.sizes(), view.target.board, true))
-        }
+        None => pair.target.as_ref().and_then(|target| params(draft, target, (pair.style(), pair.converge), view.target.board, true)),
     };
     let Some(params) = request else {
         state.preparation.cancel();
@@ -1274,6 +1429,18 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
 }
 
+/// Whether a dry run and the command that commits a route ask for the same tracks.
+fn same_route(preview: &Value, finished: &Value) -> bool {
+    let asked = |params: &Value| {
+        let mut params = params.clone();
+        if let Some(fields) = params.as_object_mut() {
+            fields.remove("dry_run");
+        }
+        params
+    };
+    asked(preview) == asked(finished)
+}
+
 /// Paint the draft: both tracks of the latest validated preview with their clearance halo, each
 /// section in its layer's colour, and its via pairs (all dimmed while a newer request is pending
 /// or was refused), the centerline guide, markers on the start and end pads, and the routing
@@ -1286,7 +1453,11 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
     let pair = &state.pair;
     if let Some(draft) = &pair.draft {
         if let Some(shown) = &pair.shown {
-            let current = Some(&shown.params) == pair.requested.as_ref() && state.preparation.refusal().is_none();
+            // While a finished route is being published, only its own tracks are current.
+            let current = match state.preparation.committing_params() {
+                Some(finished) => same_route(&shown.params, finished),
+                None => Some(&shown.params) == pair.requested.as_ref() && state.preparation.refusal().is_none(),
+            };
             let dimmed = pcbcraft_chrome::board::deferred_preview_painter(painter);
             let p = if current { painter } else { &dimmed };
             let width = width_px(camera, rect, shown.width_nm);
@@ -1310,7 +1481,8 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             }
         }
         let target = pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())), Clone::clone);
-        let guide = centerline(draft, &target, pair.diagonal_first, pair.sizes());
+        let (points, steps) = centerline(draft, &target, pair.style());
+        let guide = pair_centerline(&points, &steps, pair.width_nm + pair.gap_nm, pair.radius_nm).unwrap_or(points);
         for segment in guide.windows(2) {
             pcbcraft_chrome::board::airwire(painter, camera.screen(segment[0], rect), camera.screen(segment[1], rect));
         }
@@ -1340,7 +1512,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(grid_target(pointer, camera, rect, snap_to_grid), rect), false);
     }
-    if let (Some(pointer), Some((label, until))) = (pointer, &pair.radius_note) {
+    if let (Some(pointer), Some((label, until))) = (pointer, &pair.note) {
         let left = until - painter.ctx().input(|input| input.time);
         if left > 0. {
             let size = pcbcraft_chrome::board::dimension_label_size(painter, label);
@@ -1363,13 +1535,32 @@ mod tests {
             let reachable = p(9_000_000, 2_000_000);
             let beside = p(6_000_000, 4_000_000);
             for flipped in [false, true] {
-                assert_eq!(from_via(&fixed, reachable, flipped, sizes, true)[2..], [p(7_000_000, 0), reachable]);
-                assert_eq!(from_via(&fixed, beside, flipped, sizes, true)[2..], [p(6_000_000, 0)]);
-                assert_eq!(from_via(&fixed, beside, flipped, sizes, false).last(), Some(&beside));
+                assert_eq!(
+                    course_from_via(&fixed, &[], reachable, Style { diagonal_first: flipped, sizes, offset: false }, true).0[2..],
+                    [p(7_000_000, 0), reachable]
+                );
+                assert_eq!(
+                    course_from_via(&fixed, &[], beside, Style { diagonal_first: flipped, sizes, offset: false }, true).0[2..],
+                    [p(6_000_000, 0)]
+                );
+                assert_eq!(
+                    course_from_via(&fixed, &[], beside, Style { diagonal_first: flipped, sizes, offset: false }, false).0.last(),
+                    Some(&beside)
+                );
                 let behind = p(1_000_000, 2_000_000);
-                assert_eq!(from_via(&fixed, behind, flipped, sizes, true).last(), Some(&behind));
+                assert_eq!(
+                    course_from_via(&fixed, &[], behind, Style { diagonal_first: flipped, sizes, offset: false }, true).0.last(),
+                    Some(&behind)
+                );
             }
         }
+    }
+
+    #[test]
+    fn finish_ignores_only_the_dry_run_flag() {
+        let fixed = json!({"points":[1,2]});
+        assert!(same_route(&json!({"points":[1,2],"dry_run":true}), &fixed));
+        assert!(!same_route(&json!({"points":[1,2,3],"dry_run":true}), &fixed));
     }
 
     /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
@@ -1484,6 +1675,44 @@ mod tests {
         // A second vertex on the same straight run counts the whole run.
         let split = [p(0, 0), p(2_000_000, 0), p(2_900_000, 900_000), p(3_000_000, 1_000_000)];
         assert_eq!(centerline_to(&split, p(6_000_000, 2_000_000), false, sizes)[4], p(5_000_000, 1_000_000));
+    }
+
+    /// A step keeps the direction, moves ahead until its bends fit, and leaves the next leg going
+    /// the same way. Behind the route and without `offset` the leg is an angle.
+    #[test]
+    fn a_step_sideways_keeps_the_direction_of_the_route() {
+        let style = Style { diagonal_first: false, offset: true, sizes: (200_000, 200_000, 500_000) };
+        let fixed = [p(0, 0), p(2_000_000, 0)];
+        let (points, steps) = course_to(&fixed, &[], p(2_100_000, 100_000), style, true);
+        assert_eq!(steps, [SidewaysStep { at: 1, early: false }]);
+        let needed = step_ahead(100_000, 400_000, 500_000);
+        assert!(points[2].y_nm == 100_000 && (points[2].x_nm - 2_000_000 - needed).abs() < 5, "{points:?}");
+        assert!(pair_centerline(&points, &steps, 400_000, 500_000).is_ok());
+        let pads = course_to(&fixed, &[], p(2_100_000, 100_000), style, false).0;
+        assert_eq!(pads[2], p(2_100_000, 100_000), "end pads stay where they are");
+
+        let (on, steps) = course_to(&points, &steps, p(9_000_000, 100_200), style, true);
+        assert_eq!((on[3], steps.len()), (p(9_000_000, 100_000), 1), "straight on along the new line");
+        let (turned, _) = course_to(&on, &steps, p(8_000_000, 3_000_000), style, true);
+        assert!(turned.len() > 4, "a point behind is reached with an angle: {turned:?}");
+        let angle = Style { offset: false, ..style };
+        assert_eq!(
+            course_to(&fixed, &[], p(6_000_000, 1_000_000), angle, true).0,
+            centerline_to(&fixed, p(6_000_000, 1_000_000), false, style.sizes)
+        );
+
+        // A route may start with a step. A 45° leg after it does not change the step's direction.
+        let (first, steps) = course_to(&[p(0, 0)], &[], p(5_000_000, 700_000), style, true);
+        assert_eq!((first.as_slice(), steps.len()), ([p(0, 0), p(5_000_000, 700_000)].as_slice(), 1));
+        let next = Style { offset: false, diagonal_first: true, ..style };
+        let (line, _) = course_to(&first, &steps, p(9_000_000, 2_000_000), next, true);
+        assert!(line.len() > 3, "{line:?}");
+        let drawn = pair_centerline(&line, &steps, 400_000, 500_000).unwrap();
+        assert!(drawn[1].y_nm == 0 && drawn[1].x_nm > 0, "the step still leaves the pads horizontally: {drawn:?}");
+
+        let diagonal = [p(0, 0), p(2_000_000, 2_000_000)];
+        let (points, steps) = course_to(&diagonal, &[], p(4_000_000, 3_900_000), style, true);
+        assert_eq!((points[2], steps.len()), (p(4_000_000, 3_900_000), 1));
     }
 
     /// GUI regression (#85): the start midpoint 37 µm off a 0.127 mm grid with a vertex clicked

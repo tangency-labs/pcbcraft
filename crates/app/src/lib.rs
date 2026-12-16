@@ -2335,15 +2335,7 @@ impl PcbApp {
                         }));
                     }
                     if self.views.active.board.tracks.pair.tool {
-                        ui.label(dim(if self.views.active.board.tracks.pair.routing() {
-                            if self.views.active.board.tracks.pair.joined() {
-                                "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · V via pair · Backspace undo · Enter or End finish · Esc cancel"
-                            } else {
-                                "Route pair · Click where the tracks start running together · / switch where they converge · Backspace undo · Esc cancel"
-                            }
-                        } else {
-                            "Route pair · Click a pad of a saved differential pair · Esc cancel"
-                        }));
+                        ui.label(dim(self.views.active.board.tracks.pair.prompt(&self.keymap)));
                     }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));
@@ -3123,6 +3115,9 @@ impl PcbApp {
     /// before the board's tool shortcuts while a pair route is in progress, so none of them can
     /// replace the tool, and after them otherwise.
     fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
+        if self.keymap.consume(ctx, keymap::BOARD_ROUTE_OFFSET) {
+            self.views.active.board.tracks.pair.toggle_offset(ctx);
+        }
         let larger = self.keymap.consume(ctx, keymap::BOARD_RADIUS_UP);
         let smaller = self.keymap.consume(ctx, keymap::BOARD_RADIUS_DOWN);
         let tracks = &mut self.views.active.board.tracks;

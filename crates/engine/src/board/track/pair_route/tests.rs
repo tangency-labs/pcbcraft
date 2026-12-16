@@ -338,6 +338,90 @@ fn a_point_on_a_straight_run_leaves_room_for_the_arc_before_it() {
     assert_eq!(path(&[p(10 * MM + 50_000, 6 * MM + 50_000), p(11 * MM, 7 * MM)]), whole);
 }
 
+/// A step sideways keeps its direction: two opposite arcs, each with the full radius, meet where the
+/// step is small, and a larger one has a straight 45° part between them. The gap is constant, the
+/// whole length is counted and the route goes on in the direction it came.
+#[test]
+fn a_sideways_step_keeps_the_direction_and_the_radius() {
+    let mut f = fixture();
+    let before = f.s.snapshot().unwrap();
+    let radius = 500_000;
+    for (sideways, early) in [(50_000, true), (100_000, false), (-200_000, true), (350_000, false), (1_500_000, true)] {
+        let ahead = super::step_ahead(sideways, 400_000, radius);
+        assert!(ahead < 2_600_000);
+        for spare in [0, 700_000] {
+            let end = p(10 * MM + ahead + spare, 6 * MM + sideways);
+            let mut params = request(&f, &[p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), end, p(end.x_nm + MM, end.y_nm)]);
+            params["corner_radius_nm"] = json!(radius);
+            params["sideways_steps"] = json!([{"at":1,"early":early}]);
+            let reply = route(&mut f.s, params).unwrap_or_else(|error| panic!("{sideways} nm: {error}"));
+            let report = &reply["route_pair"];
+            let gap = &report["coupled"]["gap_nm"];
+            assert!(gap["min"].as_i64() >= Some(200_000) && gap["max"].as_i64() <= Some(200_010), "{sideways}: {gap}");
+            let board = &f.s.project().unwrap().board;
+            for member in ["positive", "negative"] {
+                let lengths = [&report[member]["routed"]["net_length_nm"], &report[member]["length_nm"]].map(|nm| nm.as_i64().unwrap());
+                assert!(lengths[0].abs_diff(lengths[1]) <= 2, "{sideways}: {reply}");
+                let ids = report[member]["arc_ids"].as_array().unwrap();
+                let arcs: Vec<_> = ids.iter().map(|id| board.arcs.iter().find(|arc| json!(arc.id) == *id).unwrap()).collect();
+                assert_eq!(arcs.len(), 2, "{sideways}");
+                assert_ne!(arcs[0].direction, arcs[1].direction);
+                for arc in arcs {
+                    let turned = (arc.radius_squared_nm2().unwrap() as f64).sqrt();
+                    assert!(turned > radius as f64 - 3., "{sideways}: {turned}");
+                }
+                let tracks = report[member]["track_ids"].as_array().unwrap();
+                for id in tracks {
+                    let track = board.tracks.iter().find(|track| json!(track.id) == *id).unwrap();
+                    assert!(geometry::distance(track.start, track.end) > 100., "{sideways}: a sliver is left, {track:?}");
+                }
+            }
+            f.s.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(f.s.snapshot().unwrap().board, before.board);
+        }
+        let near = p(10 * MM + ahead - 100, 6 * MM + sideways);
+        let mut params = request(&f, &[p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), near]);
+        params["corner_radius_nm"] = json!(radius);
+        params["sideways_steps"] = json!([{"at":1}]);
+        let error = route(&mut f.s, params).unwrap_err();
+        assert!(error.contains(&format!("needs {ahead} nm ahead")), "{error}");
+    }
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), p(14 * MM, 6_300_000)]);
+    params["sideways_steps"] = json!([{"at":1},{"at":2}]);
+    assert!(route(&mut f.s, params.clone()).unwrap_err().contains("no point after it"));
+    // Without a radius the step is a 45° leg.
+    params["sideways_steps"] = json!([{"at":1}]);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params).unwrap();
+    assert!(reply["route_pair"]["positive"]["arcs"].as_array().is_none_or(Vec::is_empty), "{reply}");
+}
+
+/// Whole nanometres turn the short leg of a small step, the more the smaller it is. Such a step is
+/// still taken, keeps the clearance and leaves no sliver between its arcs.
+#[test]
+fn a_tiny_sideways_step_is_rounded_too() {
+    let mut f = fixture();
+    for radius in [100_000, 500_000, 1_234_567, 3 * MM] {
+        for sideways in [1_000, 2_540, 5_001, 10_000, 25_400, 50_800, 63_500, 127_000, -12_700, -33_333] {
+            let end = p(10 * MM + 3 * MM, 6 * MM + sideways);
+            let mut params = request(&f, &[p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), end, p(end.x_nm + MM, end.y_nm)]);
+            params["corner_radius_nm"] = json!(radius);
+            params["sideways_steps"] = json!([{"at":1}]);
+            let reply = route(&mut f.s, params).unwrap_or_else(|error| panic!("{sideways} nm at {radius} nm: {error}"));
+            let report = &reply["route_pair"];
+            assert!(report["coupled"]["gap_nm"]["min"].as_i64() >= Some(200_000), "{sideways} nm at {radius} nm: {report}");
+            for member in ["positive", "negative"] {
+                assert_eq!(report[member]["arc_ids"].as_array().unwrap().len(), 2, "{sideways} nm at {radius} nm: {report}");
+                let ids = report[member]["track_ids"].as_array().unwrap();
+                for track in f.s.project().unwrap().board.tracks.iter().filter(|track| ids.contains(&json!(track.id))) {
+                    assert!(geometry::distance(track.start, track.end) > 200., "{sideways} nm at {radius} nm: {track:?}");
+                }
+            }
+            f.s.apply("edit.undo", &json!({})).unwrap();
+        }
+    }
+}
+
 /// A centerline that starts and ends midway between the pads: each track leaves its pad straight
 /// until it is off the pad, steps onto its line at 45°, and the pair closes in only after that.
 #[test]
@@ -1009,6 +1093,36 @@ fn omitted_via_sizes_fit_both_net_classes() {
     params["dry_run"] = json!(true);
     let reply = route(&mut f.s, params).unwrap();
     assert_eq!((&reply["route_pair"]["via_diameter_nm"], &reply["route_pair"]["via_drill_nm"]), (&json!(600_000), &json!(300_000)));
+}
+
+/// The second bend of a sharp step can fall on the step's second point. A layer change there is still
+/// found: taken where the route ends, and refused as a turn where it goes on.
+#[test]
+fn a_layer_change_keeps_its_point_when_a_sharp_step_bends_there() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let step = [p(7 * MM, 6 * MM), p(10 * MM, 6 * MM), p(14 * MM, 7 * MM), p(20 * MM, 7 * MM)];
+    for early in [false, true] {
+        let mut attempt = |line: &[Point]| {
+            let mut params = request(&f, line);
+            params["sideways_steps"] = json!([{"at":1,"early":early}]);
+            params["layer_changes"] = json!([change(2, back)]);
+            params["dry_run"] = json!(true);
+            route(&mut f.s, params)
+        };
+        let reply = attempt(&step[..3]).unwrap_or_else(|error| panic!("early {early}: {error}"));
+        assert_eq!(reply["route_pair"]["vias"][0]["at"], 2, "early {early}");
+        let through = attempt(&step);
+        if early {
+            through.unwrap();
+        } else {
+            let error = through.unwrap_err();
+            assert!(error.contains("centerline point 2") && error.contains("turns there"), "{error}");
+        }
+    }
+    let mut params = request(&f, &step);
+    params["sideways_steps"] = json!([{"at":u64::MAX}]);
+    assert!(route(&mut f.s, params).is_err());
 }
 
 /// Classes that only ask for a wide annular ring leave the preferred sizes unfit together. An omitted

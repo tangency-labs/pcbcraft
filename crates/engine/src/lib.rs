@@ -423,6 +423,8 @@ enum ParamKind {
     TrackId,
     TrackIds,
     LayerChanges,
+    /// Centerline segments of a pair route that step sideways.
+    SidewaysSteps,
     TrackEnds,
     ArcTracks,
     ArcIds,
@@ -861,6 +863,7 @@ impl ParamKind {
                 schema
             }
             Self::LayerChanges => board::track::layer_changes_schema(),
+            Self::SidewaysSteps => board::track::sideways_steps_schema(),
             Self::ViaMoves => board::track::replacements::via_moves_schema(),
             Self::TrackReplacements => board::track::replacements::schema(),
             Self::TrackEnds => {
@@ -2018,6 +2021,7 @@ impl ParamKind {
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
+            Self::SidewaysSteps => board::track::validate_sideways_steps(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
             Self::LabelPins => schematic::label_pins::validate_pins(value),
             Self::LabelPinStyle if serde_json::from_value::<schematic::label_pins::Kind>(value.clone()).is_ok() => Ok(()),
@@ -4993,7 +4997,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ROUTE_PAIR,
         title: "Route Differential Pair",
-        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in up to three 45-degree or straight segments. At each layer_changes vertex both tracks step out at 45 degrees to a through via pair placed symmetrically about the centerline, at least a via diameter plus the pair's clearance apart, and continue on the new layer. corner_radius_nm rounds those bends into concentric arcs, so the gap stays constant through them. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch or has no room for the corner radius, a layer change is not on a straight run, has too little room for its via pitch or goes to a layer no via spans, or any track or via would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths, via pairs with their span and barrel length, and each net's routed length as pcb.measure_routes measures it, skew counting via barrels; dry_run changes nothing.",
+        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in up to three 45-degree or straight segments. At each layer_changes vertex both tracks step out at 45 degrees to a through via pair placed symmetrically about the centerline, at least a via diameter plus the pair's clearance apart, and continue on the new layer. corner_radius_nm rounds those bends into concentric arcs, so the gap stays constant through them. A segment in sideways_steps shifts the route sideways and keeps its direction, with two opposite arcs that turn less than 45 degrees when the shift is small. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch or has no room for the corner radius, a layer change is not on a straight run, has too little room for its via pitch or goes to a layer no via spans, or any track or via would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths, via pairs with their span and barrel length, and each net's routed length as pcb.measure_routes measures it, skew counting via barrels; dry_run changes nothing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5041,6 +5045,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Round the bends of the coupled tracks: centerline radius of the inner track's arc in integer nanometers, the outer track bending about the same center; omitted keeps sharp corners",
                 kind: ParamKind::CornerRadius,
+            },
+            Param {
+                name: "sideways_steps",
+                required: false,
+                summary: "Centerline segments that shift the route sideways and keep its direction, by the index of their first point; the segment may then have any angle, and its second point is the distance ahead and sideways. early takes the step right after the first point instead of right before the second. Refused, naming the distance ahead that is needed, when the second point is too near for the corner radius",
+                kind: ParamKind::SidewaysSteps,
             },
             Param {
                 name: "layer_changes",

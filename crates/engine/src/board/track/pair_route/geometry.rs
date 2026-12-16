@@ -109,12 +109,11 @@ fn segments_meet(a: Point, b: Point, c: Point, d: Point) -> bool {
     (o1 == 0 && within(a, b, c)) || (o2 == 0 && within(a, b, d)) || (o3 == 0 && within(c, d, a)) || (o4 == 0 && within(c, d, b))
 }
 
-/// Check a centerline before offsetting it. Refuses, naming the offending point or segment by
-/// its zero-based index: two coincident consecutive points, a segment that is not at a
-/// multiple of 45°, a turn sharper than 90° at an interior point, and a centerline that
-/// crosses or touches itself between non-adjacent segments. A straight-through interior point
-/// is accepted.
-pub(crate) fn check_centerline(points: &[Point]) -> Result<(), String> {
+/// Check the points of a centerline one segment at a time. Refuses, naming the offending one by its
+/// zero-based index: fewer than two points, two coincident consecutive points and a segment that is
+/// not at a multiple of 45°. The segments in `steps` may have any angle: they step sideways (see
+/// [`sideways_step`]).
+pub(crate) fn check_segments(points: &[Point], steps: impl Fn(usize) -> bool) -> Result<(), String> {
     if points.len() < 2 {
         return Err("the centerline needs at least two points".into());
     }
@@ -122,27 +121,41 @@ pub(crate) fn check_centerline(points: &[Point]) -> Result<(), String> {
         if pair[0] == pair[1] {
             return Err(format!("centerline points {index} and {} coincide", index + 1));
         }
-        if !is_octilinear(pair[0], pair[1]) {
+        if !is_octilinear(pair[0], pair[1]) && !steps(index) {
             return Err(format!(
                 "centerline segment {index} from ({}, {}) to ({}, {}) is not at a multiple of 45°; use horizontal, vertical or 45° segments",
                 pair[0].x_nm, pair[0].y_nm, pair[1].x_nm, pair[1].y_nm
             ));
         }
     }
+    Ok(())
+}
+
+/// Check the course of a centerline before offsetting it. Refuses a turn sharper than 90° at an
+/// interior point, and a centerline that crosses or touches itself between non-adjacent segments.
+/// The offending points are named by their `numbers`. A straight-through interior point is accepted.
+pub(crate) fn check_turns(points: &[Point], numbers: &[usize]) -> Result<(), String> {
     for (index, triple) in points.windows(3).enumerate() {
         if dot(direction(triple[0], triple[1]), direction(triple[1], triple[2])) < -1e-9 {
-            return Err(format!("the centerline turns by more than 90° at point {}; use 45° or 90° turns", index + 1));
+            return Err(format!("the centerline turns by more than 90° at point {}; use 45° or 90° turns", numbers[index + 1]));
         }
     }
-    let segments = points.len() - 1;
+    let segments = points.len().saturating_sub(1);
     for first in 0..segments {
         for second in first + 2..segments {
             if segments_meet(points[first], points[first + 1], points[second], points[second + 1]) {
-                return Err(format!("the centerline crosses or touches itself at segments {first} and {second}"));
+                return Err(format!("the centerline crosses or touches itself at segments {} and {}", numbers[first], numbers[second]));
             }
         }
     }
     Ok(())
+}
+
+/// Both [`check_segments`] and [`check_turns`] for a centerline without sideways steps, naming
+/// points and segments by their own indices.
+pub(crate) fn check_centerline(points: &[Point]) -> Result<(), String> {
+    check_segments(points, |_| false)?;
+    check_turns(points, &(0..points.len()).collect::<Vec<_>>())
 }
 
 /// One offset track, or why the pitch does not fit a bend.
@@ -155,7 +168,7 @@ pub(crate) enum Offset {
     TooTight { segment: usize, length_nm: i64, needed_nm: i64 },
 }
 
-/// Offset a checked centerline (see [`check_centerline`]) by `half_pitch_nm` to `side`.
+/// Offset a checked centerline (see [`check_turns`]) by `half_pitch_nm` to `side`.
 /// End vertices move along their segment's normal; an interior vertex moves to the mitre point
 /// `h (n1 + n2) / (1 + n1·n2)`, which lies `h` from both adjacent segments' lines. Every offset
 /// segment must keep at least 2 nm along its centerline segment's direction, so that rounding
@@ -181,12 +194,69 @@ pub(crate) fn runs_straight(a: Point, b: Point, c: Point) -> bool {
     dot(direction(a, b), direction(b, c)) > 1. - 1e-9
 }
 
-/// The indices of the points of a checked centerline (see [`check_centerline`]) where it turns, with
+/// The indices of the points of a checked centerline (see [`check_turns`]) where it turns, with
 /// its first and last point. A point the line runs straight through is no bend and is left out, so
 /// the whole straight run around it has room for the bends at its ends.
 pub(crate) fn turning_points(points: &[Point]) -> Vec<usize> {
     let last = points.len().saturating_sub(1);
     (0..points.len()).filter(|&at| at == 0 || at == last || !runs_straight(points[at - 1], points[at], points[at + 1])).collect()
+}
+
+/// How far ahead a step of `sideways_nm` needs when its two bends have `radius_nm` on the
+/// centerline, with the turn of each bend and the part of the straight runs each takes up. Two
+/// opposite arcs meet directly where the step is small enough, turning by less than 45°; a larger
+/// step turns by 45° with a straight part between. Without a radius the step is a 45° leg.
+fn step_shape(sideways_nm: f64, radius_nm: f64) -> (f64, f64, f64) {
+    let eighth = std::f64::consts::FRAC_PI_4;
+    let turn = if sideways_nm < 2. * radius_nm * (1. - eighth.cos()) { (1. - sideways_nm / (2. * radius_nm)).acos() } else { eighth };
+    let bend = radius_nm * (turn / 2.).tan();
+    (2. * bend + sideways_nm / turn.tan(), turn, bend)
+}
+
+/// The shortest distance ahead, in whole nanometres, for a step of `sideways_nm` with bends of
+/// `radius_nm` on the centerline.
+pub(crate) fn step_ahead(sideways_nm: f64, radius_nm: f64) -> i64 {
+    if sideways_nm < 1. { 0 } else { step_shape(sideways_nm, radius_nm).0.ceil() as i64 }
+}
+
+/// The two bends of a step sideways from `from` to `to`, which keeps the octilinear unit direction
+/// `d`: the first on the line through `from`, the second on the line through `to`. The step is
+/// taken as soon as its bend of `radius_nm` allows with `early`, otherwise as late. Refused, with
+/// the distance ahead that it needs and the one it has, when `to` is not far enough ahead.
+pub(crate) fn sideways_step(from: Point, to: Point, d: Vector, radius_nm: f64, early: bool) -> Result<[Point; 2], (i64, i64)> {
+    if radius_nm == 0. {
+        return sharp_step(from, to, d, early);
+    }
+    let (ahead, beside) = ahead_and_beside(from, to, d);
+    let needed = step_ahead(beside, radius_nm);
+    // The points are whole nanometres, so a step of exactly the needed length may measure less.
+    if ahead + 2. < needed as f64 {
+        return Err((needed, ahead.round() as i64));
+    }
+    let (_, turn, bend) = step_shape(beside, radius_nm);
+    let leg = beside / turn.tan();
+    let (first, second) = if early { (bend, ahead - bend - leg) } else { (ahead - bend - leg, bend) };
+    let back = (-d.0, -d.1);
+    Ok([along(from, d, first.round() as i64), along(to, back, second.round() as i64)])
+}
+
+/// [`sideways_step`] without a radius, in whole nanometres, so its leg is at exactly 45° to `d`.
+fn sharp_step(from: Point, to: Point, d: Vector, early: bool) -> Result<[Point; 2], (i64, i64)> {
+    let axis = |component: f64| if component.abs() < 1e-9 { 0 } else { component.signum() as i64 };
+    let (x, y) = (axis(d.0), axis(d.1));
+    let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
+    // Grid steps along `d` outside the leg. A diagonal run leaves the rest of the longer axis to it.
+    let straight = if x != 0 && y != 0 { (dx * x).min(dy * y) } else { dx * x + dy * y - (dx * y - dy * x).abs() };
+    if straight < 0 {
+        let (ahead, beside) = ahead_and_beside(from, to, d);
+        return Err((beside.ceil() as i64, ahead.floor() as i64));
+    }
+    let moved = Point { x_nm: x * straight, y_nm: y * straight };
+    Ok(if early {
+        [from, Point { x_nm: to.x_nm - moved.x_nm, y_nm: to.y_nm - moved.y_nm }]
+    } else {
+        [Point { x_nm: from.x_nm + moved.x_nm, y_nm: from.y_nm + moved.y_nm }, to]
+    })
 }
 
 /// `point` moved along the octilinear unit direction `d` by at least `length_nm`, staying on

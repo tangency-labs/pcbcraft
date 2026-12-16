@@ -848,6 +848,11 @@ impl State {
     pub(super) fn committing(&self) -> bool {
         self.preparation.committing() || self.planning.committing()
     }
+    /// Whether a finished copper edit is prepared and held back by [`Self::pause_publication`].
+    #[cfg(test)]
+    pub(crate) fn publication_waits(&self) -> bool {
+        self.preparation.publication_waits()
+    }
     /// Hold back or release the publication of finished copper edits.
     #[cfg(test)]
     pub(crate) fn pause_publication(&mut self, paused: bool) {
@@ -1373,7 +1378,8 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
     Some(response.ctx.layer_transform_from_global(response.layer_id).map_or(pointer, |transform| transform * pointer))
 }
 
-/// Route on the active copper layer, or select tracks and vias when no tool owns input. V drops a
+/// Route on the active copper layer, or select tracks and vias when no tool owns input. While the
+/// pair tool is armed it takes over all of this input (see [`pair::interact`]). V drops a
 /// via at the pointer and continues on the paired layer, reported through `switch_layer`.
 /// Release over chrome, stale input, disabled input or a hidden/changed layer never
 /// commits an unfinished route. Key requests (Delete, Enter, Backspace, `/`, V) are consumed every
@@ -2596,6 +2602,7 @@ fn pointer_over_canvas(response: &Response, position: Pos2) -> bool {
     response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
 }
 
+/// Request the preview of the armed tool, the pair tool's own when that is armed.
 /// Resolve requests before copper painting, keeping displaced originals and replacement
 /// paths in the same frame. Cold work stays in the bounded snapshot queue.
 pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {

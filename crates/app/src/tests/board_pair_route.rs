@@ -678,8 +678,14 @@ fn arming_pair_keeps_a_finished_route_and_drops_the_dimension_tool() {
     h.drag_at(pos);
     h.run_steps(1);
     h.drop_at(pos);
-    h.run_steps(5);
-    assert!(h.state().views.active.board.tracks.committing());
+    for _ in 0..300 {
+        h.step();
+        if h.state().views.active.board.tracks.publication_waits() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.state().views.active.board.tracks.publication_waits(), "the route is prepared and held back");
     h.state_mut().start_route_pair();
     h.run_steps(5);
     assert!(h.state().views.active.board.tracks.committing(), "choosing Pair again leaves the finished route in place");

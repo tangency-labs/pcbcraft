@@ -242,3 +242,40 @@ fn a_late_fan_swaps_the_two_legs() {
     assert_eq!(fan_with(p(0, 0), p(5_000, 0), onward, true).unwrap(), [p(0, 0), p(5_000, 0)]);
     assert!(fan_with(p(0, 0), p(-5_000, 0), onward, true).is_none());
 }
+
+/// A step sideways keeps its direction. A small one is two opposite arcs that meet, a larger one
+/// has a straight 45° part, and both fit exactly into the distance ahead that is named for them.
+#[test]
+fn a_sideways_step_is_as_short_as_its_arcs_allow() {
+    let right = (1., 0.);
+    for (sideways, radius) in [(10_000., 700_000.), (100_000., 700_000.), (400_000., 700_000.), (500_000., 700_000.), (2_000_000., 700_000.)] {
+        let ahead = step_ahead(sideways, radius);
+        let to = p(ahead, sideways as i64);
+        let [a, b] = sideways_step(p(0, 0), to, right, radius, true).unwrap();
+        assert_eq!((a.y_nm, b.y_nm), (0, to.y_nm));
+        let lean = ((b.y_nm - a.y_nm) as f64).atan2((b.x_nm - a.x_nm) as f64);
+        let bend = radius * (lean / 2.).tan();
+        assert!((a.x_nm as f64 - bend).abs() < 3. && ((to.x_nm - b.x_nm) as f64 - bend).abs() < 3., "{sideways}: {a:?} {b:?}");
+        let straight = distance(a, b) - 2. * bend;
+        if sideways < 2. * radius * (1. - std::f64::consts::FRAC_1_SQRT_2) {
+            assert!(straight.abs() < 3. && lean < std::f64::consts::FRAC_PI_4, "{sideways}: {straight}");
+        } else {
+            assert!(straight > 0. && (lean - std::f64::consts::FRAC_PI_4).abs() < 1e-5, "{sideways}: {straight}");
+        }
+        assert_eq!(sideways_step(p(0, 0), p(ahead - 10, to.y_nm), right, radius, true), Err((ahead, ahead - 10)));
+        // With room to spare the step is taken early or late.
+        let far = p(ahead + 1_000_000, to.y_nm);
+        let [late, _] = sideways_step(p(0, 0), far, right, radius, false).unwrap();
+        assert!((late.x_nm - a.x_nm - 1_000_000).abs() < 3);
+        assert_eq!(sideways_step(p(0, 0), far, right, radius, true).unwrap()[0], a);
+    }
+    assert_eq!(sideways_step(p(0, 0), p(300, 100), right, 0., true), Ok([p(0, 0), p(100, 100)]), "without a radius it is a 45° leg");
+    // That leg stays at exactly 45°: nothing less far ahead than it is long will do.
+    assert_eq!(sideways_step(p(0, 0), p(100, 100), right, 0., false), Ok([p(0, 0), p(100, 100)]));
+    assert_eq!(sideways_step(p(0, 0), p(99, 100), right, 0., true), Err((100, 99)));
+    let diagonal = direction(p(0, 0), p(1, 1));
+    assert_eq!(sideways_step(p(0, 0), p(300, 301), diagonal, 0., true), Ok([p(0, 0), p(0, 1)]), "a shift of a nanometre is a leg too");
+    assert_eq!(sideways_step(p(0, 0), p(300, 100), diagonal, 0., false), Ok([p(100, 100), p(300, 100)]));
+    let [a, b] = sideways_step(p(0, 0), p(3_000_000, 2_800_000), diagonal, 700_000., true).unwrap();
+    assert!(a.x_nm == a.y_nm && 3_000_000 - b.x_nm == 2_800_000 - b.y_nm, "{a:?} {b:?}");
+}

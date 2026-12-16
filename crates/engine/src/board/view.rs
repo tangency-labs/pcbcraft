@@ -246,8 +246,9 @@ impl PadLand {
     }
 
     /// Where a track can end on this land: its centre, or the middle of the outline's largest
-    /// triangle when a notch or an opening leaves the centre bare. `None` when the outline cannot
-    /// be divided into triangles.
+    /// triangle when a notch or an opening leaves the centre bare. In whole nanometres the middle of
+    /// a triangle thinner than that can miss it, and one of its corners is used then. `None` when
+    /// none of these points is on the land, or the outline cannot be divided into triangles.
     fn contact_point(&self) -> Option<Point> {
         let polygon = match &self.shape {
             super::definition::PadShape::Polygon { points, .. } => Some(points),
@@ -271,8 +272,9 @@ impl PadLand {
         });
         let area = |[a, b, c]: &[[f64; 2]; 3]| ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
         let largest = corners.max_by(|a, b| area(a).total_cmp(&area(b)))?;
-        let middle = |axis: usize| (largest.iter().map(|corner| corner[axis]).sum::<f64>() / 3.).round() as i64;
-        Some(Point { x_nm: middle(0), y_nm: middle(1) }).filter(|&point| self.contains_point(point))
+        let middle = [0, 1].map(|axis| largest.iter().map(|corner| corner[axis]).sum::<f64>() / 3.);
+        let whole = |[x, y]: [f64; 2]| Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
+        std::iter::once(middle).chain(largest).map(whole).find(|point| self.contains_point(*point))
     }
 }
 

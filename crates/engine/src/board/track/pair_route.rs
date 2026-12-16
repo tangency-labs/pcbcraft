@@ -5,7 +5,8 @@
 //! tracks at a constant pitch and fans each track in from its pad, and out to an optional end
 //! pad. At each `layer_changes` vertex both tracks step out at 45° to a through via pair,
 //! symmetric about the centerline, and continue on the new layer. With `corner_radius_nm` the
-//! bends of the coupled runs become concentric arcs, planned by [`round_corners`]. This module checks the pads
+//! bends of the coupled runs become concentric arcs, planned by [`round_corners`]. A segment marked
+//! in `sideways_steps` shifts the route and keeps its direction, see [`sideways`]. This module checks the pads
 //! against the pair's nets, checks both members' tracks and vias against each other at the
 //! clearance between the pair's nets and against all other copper and the board edge with the
 //! clearance rules DRC uses, and builds the candidate the copper job then validates and
@@ -14,8 +15,12 @@ use super::*;
 use crate::board::{arc::geometry::ArcGeometry, clearance, clearance::ClearanceQuery, round_corners, route_length, work::Source};
 use crate::nets::{ClassTarget, PairState};
 use geometry::{Offset, Side};
+use sideways::Expanded;
 
 pub(super) mod geometry;
+mod sideways;
+pub use sideways::{SidewaysStep, pair_centerline, run_direction, step_ahead};
+pub(crate) use sideways::{schema as sideways_steps_schema, validate as validate_sideways_steps};
 
 /// Route both tracks of a saved differential pair along one centerline, with fan-in from
 /// their start pads and optional fan-out to end pads, in one undo step.
@@ -494,7 +499,7 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// is not a copper layer; `width_nm` is below the board minimum; `gap_nm` is zero or below the
 /// clearance between the pair's nets; only one end pad is given; a pad is missing, has no
 /// copper on its layer (`layer` at the start, the last change's layer at the end), or is not on
-/// its member's net; the centerline is malformed (see [`geometry::check_centerline`]) or a bend
+/// its member's net; the centerline is malformed (see [`geometry::check_turns`]) or a bend
 /// is too tight for the pitch; a layer change is misplaced, goes to a layer no via spans (see
 /// [`through_span`]), sits where the centerline turns, or has too little straight centerline
 /// either side for its via pitch; a change at the last point is combined with end pads; a fan
@@ -511,8 +516,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let layer: Uuid = param(params, "layer")?;
     let width_nm: i64 = param(params, "width_nm")?;
     let gap_nm: i64 = param(params, "gap_nm")?;
-    let centerline: Vec<Point> = param(params, "centerline")?;
-    let changes: Vec<LayerChange> = if params.get("layer_changes").is_some() { param(params, "layer_changes")? } else { Vec::new() };
+    let asked: Vec<Point> = param(params, "centerline")?;
+    let steps: Vec<SidewaysStep> = if params.get("sideways_steps").is_some() { param(params, "sideways_steps")? } else { Vec::new() };
+    let mut changes: Vec<LayerChange> = if params.get("layer_changes").is_some() { param(params, "layer_changes")? } else { Vec::new() };
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let corner_radius_nm = params.get("corner_radius_nm").and_then(Value::as_i64);
     if corner_radius_nm.is_some() && !project.board.teardrops.is_empty() {
@@ -545,7 +551,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     if let Some(radius_nm) = corner_radius_nm {
         round_corners::check_radius(width_nm, radius_nm as f64, None)?;
     }
-    geometry::check_centerline(&centerline).map_err(CommandError::InvalidParams)?;
+    geometry::check_segments(&asked, |segment| steps.iter().any(|step| step.at == segment)).map_err(CommandError::InvalidParams)?;
+    // From here on the centerline has the bends of its sideways steps; `numbers` gives the point of
+    // the request that messages and the report name.
+    let Expanded { points: centerline, numbers } =
+        sideways::expand(&asked, &steps, sideways::centre_radius(gap_nm + width_nm, corner_radius_nm.unwrap_or(0)))
+            .map_err(CommandError::InvalidParams)?;
+    geometry::check_turns(&centerline, &numbers).map_err(CommandError::InvalidParams)?;
 
     // Layer changes: at increasing vertices after the first, each to another copper layer a
     // via spans, where the centerline runs straight on (or at its last point).
@@ -553,16 +565,19 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let last = centerline.len() - 1;
     let (mut previous, mut current) = (0, layer);
     let mut spans = Vec::with_capacity(changes.len());
-    for (number, change) in changes.iter().enumerate() {
-        if change.at <= previous || change.at > last {
-            return Err(CommandError::InvalidParams(misplaced_layer_change(number, change.at, previous, centerline.len())));
+    for (number, change) in changes.iter_mut().enumerate() {
+        let asked_at = change.at;
+        if asked_at >= asked.len() || asked_at <= numbers[previous] {
+            return Err(CommandError::InvalidParams(misplaced_layer_change(number, asked_at, numbers[previous], asked.len())));
         }
+        // The point itself comes before the bends of a step that starts there.
+        change.at = numbers.partition_point(|number| *number < asked_at);
         spans.push(through_span(&stack, view, number, current, change.layer).map_err(CommandError::InvalidParams)?);
         if change.at < last && !geometry::runs_straight(centerline[change.at - 1], centerline[change.at], centerline[change.at + 1]) {
             return Err(CommandError::InvalidParams(format!(
                 "layer change {} at centerline point {}: the centerline turns there, and a via pair needs it to run straight on through the vias; place the change on a straight run and turn after it",
                 number + 1,
-                change.at
+                asked_at
             )));
         }
         (previous, current) = (change.at, change.layer);
@@ -638,11 +653,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             let trims = i64::from(segment == 0 && from_via.is_some()) + i64::from(segment == segments - 1 && to_via.is_some());
             let length = geometry::distance(original[segment], original[segment + 1]);
             if trims > 0 && length < (trims * spread_nm + 6) as f64 {
-                let at = if segment == 0 && from_via.is_some() { first } else { end };
+                let at = numbers[if segment == 0 && from_via.is_some() { first } else { end }];
                 return Err(CommandError::InvalidParams(format!(
                     "the via pair at centerline point {at} needs {spread_nm} nm of straight centerline on each side to step the tracks out to its {} nm via pitch ({via_diameter_nm} nm vias, {between} nm clearance, {drill_pitch_nm} nm between drill centres), but segment {} is only {} nm; lengthen the segment, use smaller vias or widen the gap",
                     pitch_nm + 2 * spread_nm,
-                    vertices[segment],
+                    numbers[vertices[segment]],
                     length.round() as i64
                 )));
             }
@@ -662,7 +677,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let offset = |section: &Section, side: Side| match geometry::offset(&section.centerline, side, half_pitch) {
         Offset::Track(points) => Ok(points),
         Offset::TooTight { segment, length_nm, needed_nm } => {
-            let (segment, next) = (section.vertices[segment], section.vertices[segment + 1]);
+            let (segment, next) = (numbers[section.vertices[segment]], numbers[section.vertices[segment + 1]]);
             Err(CommandError::InvalidParams(format!(
                 "the bend at centerline segment {segment} (points {segment} and {next}) is too tight for a {pitch_nm} nm pitch: the segment is {length_nm} nm and needs at least {needed_nm} nm; lengthen it or reduce width_nm or gap_nm"
             )))
@@ -756,7 +771,21 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         });
     }
     check_new_drills(view, &members, &via_pairs, via_drill_nm, source.effective.hole_spacing.hole_to_hole_nm)?;
-    let via_key = |via: usize| format!("the via pair at centerline point {}", via_pairs[via].at);
+    let via_key = |via: usize| format!("the via pair at centerline point {}", numbers[via_pairs[via].at]);
+    // A later via pair can come back to any earlier one, so all of them are compared.
+    for (index, first) in via_pairs.iter().enumerate() {
+        for second in &via_pairs[index + 1..] {
+            let between_drills = first.centers.iter().flat_map(|a| second.centers.iter().map(|b| geometry::distance(*a, *b)));
+            let apart = between_drills.fold(f64::INFINITY, f64::min);
+            if apart < drill_pitch_nm as f64 {
+                return Err(CommandError::InvalidParams(format!(
+                    "the via pairs at centerline points {} and {} are {apart:.0} nm apart, so their {via_drill_nm} nm drills would overlap or come too close; place them at least {drill_pitch_nm} nm apart",
+                    numbers[first.at], numbers[second.at]
+                )));
+            }
+        }
+    }
+
     // Full tracks: fan-in from a pad or via, coupled run, fan-out to a via or pad. Where a fan's
     // diagonal next to the pad would come too close to other copper, such as the partner's pad, it
     // leaves the pad straight and converges next to the coupled run instead.
@@ -1033,7 +1062,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         .map(|(index, via)| {
             let id = |member: usize| if dry_run { Value::Null } else { json!(via_ids[member][index]) };
             json!({
-                "at": via.at,
+                "at": numbers[via.at],
                 "from_layer": via.from,
                 "to_layer": via.to,
                 "span": {"kind": "through", "from": via.span.0, "to": via.span.1},

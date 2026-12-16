@@ -209,6 +209,15 @@ impl Preparation {
     pub(super) fn committing(&self) -> bool {
         self.wanted.as_ref().is_some_and(|w| w.commit)
     }
+    /// Whether the edit to publish is prepared and only held back by `paused`.
+    #[cfg(test)]
+    pub(super) fn publication_waits(&self) -> bool {
+        self.paused && self.ready.as_ref().zip(self.wanted.as_ref()).is_some_and(|(ready, wanted)| wanted.commit && ready.key == wanted.key)
+    }
+    /// The parameters of the edit that awaits publication.
+    pub(super) fn committing_params(&self) -> Option<&Value> {
+        self.wanted.as_ref().filter(|wanted| wanted.commit).map(|wanted| &wanted.key.params)
+    }
     /// Only a prepared result for the current request may contribute drag geometry.
     pub(super) fn drag_displacements(&self) -> (&[Replacement], &[ViaMove]) {
         self.ready
@@ -263,10 +272,6 @@ impl Preparation {
         layer: Option<&str>,
         sizes: (i64, i64, i64),
     ) -> Option<Result<Completion, String>> {
-        #[cfg(test)]
-        if self.paused {
-            return None;
-        }
         let obsolete = self.wanted.as_ref().is_some_and(|w| Some(w.key.source) != source || w.key.layer.as_deref() != layer || w.key.sizes != sizes)
             || self.context.as_ref().is_some_and(|c| !c.source().is_current(session));
         if obsolete {
@@ -322,6 +327,11 @@ impl Preparation {
                 self.wanted = None;
                 return Some(Err(self.notice.clone().unwrap_or_else(|| "Copper preparation failed".into())));
             }
+            return None;
+        }
+        // Hold back only the publication: the work is still prepared, and dropped when it is stale.
+        #[cfg(test)]
+        if self.publication_waits() {
             return None;
         }
         if let Some(ready) = self.ready.take() {
