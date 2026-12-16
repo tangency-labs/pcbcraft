@@ -84,15 +84,19 @@ pub fn pair_for_membership(view: BoardView<'_>, membership: usize) -> Result<Opt
         crate::board::power::resolve_net_membership(project, view, &target).ok().map(|(membership, _)| membership)
     };
     for pair in project.differential_pairs() {
-        let (Some(positive), Some(negative)) = (resolve(pair.positive), resolve(pair.negative)) else { continue };
-        let found = BoardPair { id: pair.id, name: pair.name.clone(), positive, negative };
-        let Some(role) = found.role(membership) else { continue };
+        let (positive, negative) = (resolve(pair.positive), resolve(pair.negative));
+        if positive != Some(membership) && negative != Some(membership) {
+            continue;
+        }
         if let PairState::NeedsReview { reason } = &pair.state {
             return Err(format!("Differential pair {} needs review ({reason}); review it in Rules before routing it.", pair.name));
         }
+        let (Some(positive), Some(negative)) = (positive, negative) else { continue };
         if positive == negative {
             return Err(format!("The nets of differential pair {} are connected to each other.", pair.name));
         }
+        let found = BoardPair { id: pair.id, name: pair.name.clone(), positive, negative };
+        let role = if positive == membership { PairRole::Positive } else { PairRole::Negative };
         return Ok(Some((found, role)));
     }
     Ok(None)
@@ -116,9 +120,8 @@ struct Member {
     lands: [Option<PadContour>; 2],
 }
 
-/// Resolve one pad parameter on `layer`: where a track meets it, its address and its copper. The pad must exist, have
-/// copper on the route's layer, and belong to `membership`; each refusal names the parameter,
-/// the pad and its footprint reference, and the nets involved.
+/// Resolve one pad parameter to its contact on `layer`, its address and its copper. The address
+/// must name one land with copper on that layer and the expected net membership.
 fn pad_on_net(
     view: BoardView<'_>,
     query: &ClearanceQuery,
@@ -134,12 +137,13 @@ fn pad_on_net(
         .find(|footprint| footprint.id == footprint_id)
         .ok_or_else(|| CommandError::NotFound(format!("{key}: unknown footprint {footprint_id}")))?;
     let reference = if footprint.reference.is_empty() { footprint_id.to_owned() } else { footprint.reference.to_string() };
-    // A footprint can repeat a number, so the land on the route's layer goes first.
-    let named = || footprint.pads.iter().filter(|pad| pad.number == number);
-    let pad = named()
-        .find(|pad| pad.contact_on(layer).is_some())
-        .or_else(|| named().next())
-        .ok_or_else(|| CommandError::NotFound(format!("{key}: {reference} has no pad {number}")))?;
+    let mut lands = footprint.pads.iter().filter(|pad| pad.number == number);
+    let pad = lands.next().ok_or_else(|| CommandError::NotFound(format!("{key}: {reference} has no pad {number}")))?;
+    if lands.next().is_some() {
+        return Err(CommandError::InvalidParams(format!(
+            "{key}: pad {number} of {reference} has multiple lands. Pair routing requires a pad number with one land."
+        )));
+    }
     let object = query
         .objects()
         .iter()
@@ -204,6 +208,22 @@ fn way_out(
     let notched = land.filter(|land| land.rounded_core().is_none());
     let returns = |land: &PadContour| points.windows(2).skip(1).any(|leg| land.overlaps_segment(leg[0], leg[1], half_width_nm));
     (!notched.is_some_and(returns)).then_some(points)
+}
+
+/// An explicit pad escape must finish parallel to the coupled run. In automatic mode,
+/// check copper before preferring this escape to the ordinary fans.
+fn escape_fits(
+    points: &[Point],
+    onward: geometry::Vector,
+    converge: Option<&str>,
+    clear: impl Fn(&[Point]) -> Result<bool, CommandError>,
+) -> Result<bool, CommandError> {
+    match converge {
+        Some("pads") => {
+            Ok(points.len() < 2 || geometry::dot(geometry::direction(points[points.len() - 2], points[points.len() - 1]), onward) > 1. - 1e-9)
+        }
+        _ => clear(points),
+    }
 }
 
 /// Concatenate polyline pieces, dropping a point equal to the one before it.
@@ -750,6 +770,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             barrel_nm: stackup.distance(from, change.layer),
         });
     }
+    check_new_drills(view, &members, &via_pairs, via_drill_nm, source.effective.hole_spacing.hole_to_hole_nm)?;
     let via_key = |via: usize| format!("the via pair at centerline point {}", numbers[via_pairs[via].at]);
     // A later via pair can come back to any earlier one, so all of them are compared.
     for (index, first) in via_pairs.iter().enumerate() {
@@ -793,8 +814,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                     let escape = (converge != Some("pair"))
                         .then(|| way_out(member.lands[0].as_ref(), (member.start.0, reaches[0][member_index]), coupled[0], onward, half_width_nm));
                     match escape.flatten() {
-                        Some(points) => points,
-                        None => fan_for(&format!("start_{}", member.role), (member.start.0, converge), coupled[0], onward, clear)?,
+                        Some(points) if escape_fits(&points, onward, converge, clear)? => points,
+                        _ => fan_for(&format!("start_{}", member.role), (member.start.0, converge), coupled[0], onward, clear)?,
                     }
                 }
             };
@@ -816,8 +837,8 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                     let escape = (converge != Some("pair"))
                         .then(|| way_out(member.lands[1].as_ref(), (*at, reaches[1][member_index]), coupled[tail], onward, half_width_nm));
                     let mut out = match escape.flatten() {
-                        Some(points) => points,
-                        None => fan_for(&format!("end_{}", member.role), (*at, converge), coupled[tail], onward, clear)?,
+                        Some(points) if escape_fits(&points, onward, converge, clear)? => points,
+                        _ => fan_for(&format!("end_{}", member.role), (*at, converge), coupled[tail], onward, clear)?,
                     };
                     out.reverse();
                     plan.fan_out_nm = geometry::path_length(&out);
@@ -1030,9 +1051,11 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     };
     let positive = report_member(0, &positive_target);
     let negative = report_member(1, &negative_target);
-    // Skew counts via barrels as pcb.measure_routes does, when the stackup gives their length.
-    let total = |member: &Value| member["with_vias_nm"].as_i64().or_else(|| member["length_nm"].as_i64()).unwrap_or_default();
-    let skew = total(&positive) - total(&negative);
+    // Use the same length basis for both members when a stackup distance is unknown.
+    let skew = match (positive["with_vias_nm"].as_i64(), negative["with_vias_nm"].as_i64()) {
+        (Some(positive), Some(negative)) => positive - negative,
+        _ => positive["length_nm"].as_i64().unwrap_or_default() - negative["length_nm"].as_i64().unwrap_or_default(),
+    };
     let via_rows: Vec<Value> = via_pairs
         .iter()
         .enumerate()
@@ -1106,6 +1129,48 @@ impl Session {
         let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Pair routing returned no result.".into()))?;
         self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Pair routing returned no report.".into()))
     }
+}
+
+/// Keep the pair's new via drills out of every existing hole and out of each other, measured
+/// drill edge to drill edge: they may not touch, and keep `hole_to_hole_nm` when the board
+/// sets it. Same-net copper may overlap, so the copper checks do not catch a drill placed in or
+/// beside a drill of its own net.
+///
+/// # Errors
+///
+/// [`CommandError::InvalidParams`] naming the new via and the hole it would reach.
+fn check_new_drills(
+    view: BoardView<'_>,
+    members: &[Member],
+    via_pairs: &[ViaPair],
+    via_drill_nm: i64,
+    hole_to_hole_nm: Option<i64>,
+) -> Result<(), CommandError> {
+    if via_pairs.is_empty() {
+        return Ok(());
+    }
+    let limit = hole_to_hole_nm.unwrap_or(0);
+    let radius = via_drill_nm as f64 / 2.;
+    let new: Vec<(String, Point, PadContour)> = via_pairs
+        .iter()
+        .flat_map(|via| members.iter().zip(via.centers).map(|(member, at)| (member.role.to_string(), at, PadContour::capsule(at, at, radius))))
+        .collect();
+    let existing = crate::board::drc::drilled_holes(view);
+    for (index, (role, at, drill)) in new.iter().enumerate() {
+        let earlier = new[..index].iter().map(|(role, at, contour)| (format!("the new {role} via drill at ({}, {})", at.x_nm, at.y_nm), contour));
+        for (name, contour) in existing.iter().map(|(name, contour)| (format!("hole {name}"), contour)).chain(earlier) {
+            let gap = drill.gap(contour);
+            if gap <= 0. || gap < limit as f64 {
+                let how = if gap <= 0. { "overlap or touch".to_owned() } else { format!("come {gap:.0} nm from") };
+                let rule = if limit > 0 { format!(", inside the {limit} nm hole-to-hole rule") } else { String::new() };
+                return Err(CommandError::InvalidParams(format!(
+                    "the new {role} via drill at ({}, {}) would {how} {name}{rule}; move the via pair",
+                    at.x_nm, at.y_nm
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
