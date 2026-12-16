@@ -28,6 +28,10 @@ const RESTORE: &str = "versions:restore";
 /// each can hold a thread, a Git process and a project while a disk does not answer; each Git
 /// command is stopped after [`pcbcraft_storage::versions::TIME_LIMIT`], which frees its worker.
 const MAX_WORKERS: usize = 4;
+/// Why a worker is refused while [`MAX_WORKERS`] still run.
+const BUSY: &str = "The repository is still being read for earlier requests. Try again when its disk responds.";
+/// Why a project without a saved location has no versions.
+const SAVE_FIRST: &str = "Save the project first. Its versions come from the Git repository it is saved in.";
 
 /// Counts the running workers of every dialog, open or closed: each holds a clone until it ends.
 #[derive(Debug, Default)]
@@ -48,7 +52,7 @@ impl<T: Send + 'static> Pending<T> {
     /// [`MAX_WORKERS`] earlier ones still run.
     fn start(workers: &Workers, ctx: &egui::Context, work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<Self, String> {
         if workers.running() >= MAX_WORKERS {
-            return Err("The repository is still being read for earlier requests. Try again when its disk responds.".into());
+            return Err(BUSY.into());
         }
         let slot = Arc::clone(&workers.0);
         let (send, receive) = mpsc::sync_channel(1);
@@ -220,21 +224,27 @@ impl PcbApp {
 
     /// Open the dialog and start reading the list. Refused without a saved project.
     pub(super) fn show_versions(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        let path = self.versions_source().ok_or("Save the project first. Its versions come from the Git repository it is saved in.")?;
+        let path = self.versions_source().ok_or(SAVE_FIRST)?;
         self.dialog = Dialog::Versions(Box::new(Edit::open(path, &self.version_workers, ctx)?));
         Ok(())
     }
 
     /// Restore `commit` as the dialog does, and open the dialog while that runs. Its ID is
     /// `version_restore.operation.id` in the editor's inspection until it ends.
+    ///
+    /// The list and the restore each need a worker, and both are admitted before the new dialog
+    /// replaces the open one: a refusal leaves the open dialog, and a restore it runs, as they are.
     pub(super) fn restore_version(&mut self, commit: &str, ctx: &egui::Context) -> Result<(), String> {
         let current = self.session.snapshot().ok_or("No project is open.")?;
-        self.show_versions(ctx)?;
-        if let Dialog::Versions(edit) = &mut self.dialog {
-            let id = self.version_restores.next();
-            edit.restore(id, commit.to_owned(), current, &self.version_workers, ctx)?;
-            self.version_restores.begin(id, commit);
+        let path = self.versions_source().ok_or(SAVE_FIRST)?;
+        if self.version_workers.running() + 2 > MAX_WORKERS {
+            return Err(BUSY.into());
         }
+        let mut edit = Edit::open(path, &self.version_workers, ctx)?;
+        let id = self.version_restores.next();
+        edit.restore(id, commit.to_owned(), current, &self.version_workers, ctx)?;
+        self.dialog = Dialog::Versions(Box::new(edit));
+        self.version_restores.begin(id, commit);
         Ok(())
     }
 

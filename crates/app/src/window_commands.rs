@@ -1894,7 +1894,7 @@ mod live {
         WindowCommand {
             id: "file.restore_version",
             title: "Restore Version",
-            summary: "Replace the open project's content with a version from its Git repository, in one undo step. The saved files stay as they are until the next save. Version History is open while the version is read. Keep inspect_editor's `version_restore.operation.id` and poll until `version_restore.last.id` equals it: `last.status` is `done` with the new `revision`, or `failed` or `cancelled` with the `error`. A greater `last.id` means a later restore replaced the result.",
+            summary: "Replace the open project's content with a version from its Git repository, in one undo step. The saved files stay as they are until the next save. Version History is open while the version is read. Keep `version_restore.operation.id` from this command's reply, which carries inspect_editor unless `inspect` is false, and poll until `version_restore.last.id` equals it: `last.status` is `done` with the new `revision`, or `failed` or `cancelled` with the `error`. A greater `last.id` means a later restore replaced the result.",
             params: &[Param {
                 name: "commit",
                 summary: "The full commit ID, as inspect_editor lists it after file.versions",

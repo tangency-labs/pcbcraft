@@ -201,3 +201,42 @@ fn left_behind_workers_are_limited() {
     }
     assert!(Pending::start(&workers, &ctx, || Ok(())).is_ok());
 }
+
+/// A restore refused for want of workers leaves the open dialog and the restore it runs alone:
+/// that restore still ends on its own and is not cancelled.
+#[test]
+fn a_refused_restore_keeps_the_running_one() {
+    let (mut h, _folder, commits) = opened();
+    let ctx = h.ctx.clone();
+    let stalled = |h: &App| {
+        let (release, wait) = mpsc::channel::<()>();
+        let pending = Pending::start(&h.state().version_workers, &ctx, move || {
+            wait.recv().map_err(|error| error.to_string())?;
+            Err::<PreparedRestore, _>("Released.".to_owned())
+        })
+        .unwrap();
+        (release, pending)
+    };
+    let (release, prepared) = stalled(&h);
+    let path = h.state().versions_source().unwrap();
+    let restoring = Restoring { id: 1, commit: commits[0].clone(), prepared };
+    let edit = Edit { path, listing: None, listed: None, selected: None, restoring: Some(restoring), error: None };
+    h.state_mut().dialog = Dialog::Versions(Box::new(edit));
+    h.state_mut().version_restores.begin(1, &commits[0]);
+    let others: Vec<_> = (0..2).map(|_| stalled(&h)).collect();
+
+    let error = run(&mut h, "file.restore_version", &json!({"commit":commits[1]})).unwrap_err();
+    assert!(error.contains("still being read"), "{error}");
+    h.step();
+    assert_eq!(h.state().inspect_versions()["restoring"], json!(commits[0]));
+    assert_eq!(h.state().inspect_version_restores()["operation"]["id"], json!(1));
+
+    release.send(()).unwrap();
+    let state = settle(&mut h);
+    assert_eq!(state["error"], json!("Released."));
+    let ended = h.state().inspect_version_restores();
+    assert_eq!((&ended["last"]["id"], &ended["last"]["status"]), (&json!(1), &json!("failed")), "{ended}");
+    for (release, _) in others {
+        release.send(()).unwrap();
+    }
+}
