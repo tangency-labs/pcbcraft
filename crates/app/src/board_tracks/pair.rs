@@ -490,7 +490,8 @@ impl PairTool {
     /// new sizes no longer fit.
     fn refit_stub(&mut self) {
         let length_nm = stub_nm(self.sizes());
-        if let Some(draft) = self.draft.as_mut() {
+        // A layer change fixes the via position even if it is on the stub.
+        if let Some(draft) = self.draft.as_mut().filter(|draft| draft.changes.is_empty()) {
             refit_stub(&mut draft.points, length_nm);
         }
     }
@@ -711,19 +712,36 @@ fn centerline(draft: &Draft, target: &Target, diagonal_first: bool, sizes: Sizes
         (1, Target::Free(join)) => join_stub(middle, *join, stub_nm(sizes)).unwrap_or_default(),
         (1, Target::Pads(_)) => centerline_to(&draft.points, target.point(), diagonal_first, sizes),
         (_, Target::Free(at)) if on_stub(&draft.points, *at) => draft.points[1..].to_vec(),
+        _ if draft.changes.last().is_some_and(|(at, _)| *at + 1 == draft.points.len()) => {
+            from_via(&draft.points[1..], target.point(), diagonal_first, sizes, matches!(target, Target::Free(_)))
+        }
         _ => centerline_to(&draft.points[1..], target.point(), diagonal_first, sizes),
     }
 }
 
-/// The draft's vertices extended to `to` as [`centerline_to`] does, from the join on once there
-/// is one, so the leg from the start pads' midpoint to the join is never a bend of the pair.
-fn extend(points: &[Point], to: Point, diagonal_first: bool, sizes: Sizes) -> Vec<Point> {
-    match points.split_first() {
-        Some((start, from_join)) if !from_join.is_empty() => {
-            std::iter::once(*start).chain(centerline_to(from_join, to, diagonal_first, sizes)).collect()
-        }
-        _ => centerline_to(points, to, diagonal_first, sizes),
+/// A via must be crossed straight even with sharp corners. Prefer a leg order that reaches
+/// the target. Only project free points ahead of the via when neither order works.
+fn from_via(points: &[Point], to: Point, diagonal_first: bool, sizes: Sizes, free: bool) -> Vec<Point> {
+    let chosen = centerline_to(points, to, diagonal_first, sizes);
+    let [.., previous, last] = points else { return chosen };
+    let at = points.len() - 1;
+    if chosen.len() == points.len() || straight_through(&chosen, at) {
+        return chosen;
     }
+    let other = centerline_to(points, to, !diagonal_first, sizes);
+    if straight_through(&other, at) {
+        return other;
+    }
+    // The incoming leg is horizontal, vertical or 45 degrees.
+    let dx = (last.x_nm - previous.x_nm).signum();
+    let dy = (last.y_nm - previous.y_nm).signum();
+    let dot = (to.x_nm - last.x_nm) * dx + (to.y_nm - last.y_nm) * dy;
+    if !free || dot <= 0 {
+        return chosen;
+    }
+    let ahead = dot / (dx.abs() + dy.abs());
+    let on_line = Point { x_nm: last.x_nm + ahead * dx, y_nm: last.y_nm + ahead * dy };
+    extended(points, on_line, diagonal_first)
 }
 
 /// Whether `at` lies on the coupled stub fixed with the join, from the join to the stub's end,
@@ -1063,7 +1081,11 @@ pub(super) fn interact(
         // on that vertex: a leg that short leaves the tracks no room to step out to the vias. The
         // centerline keeps to the limit that clicks keep to.
         let near = draft.points.last().is_some_and(|last| distance2(*last, at) < i128::from(sizes.0 + sizes.1).pow(2));
-        let points = if on_stub(&draft.points, at) || near { draft.points.clone() } else { extend(&draft.points, at, diagonal_first, sizes) };
+        let points = if on_stub(&draft.points, at) || near {
+            draft.points.clone()
+        } else {
+            std::iter::once(draft.points[0]).chain(centerline(draft, &Target::Free(at), diagonal_first, sizes)).collect()
+        };
         if points.len() > MAX_CENTERLINE_POINTS + 1 {
             out.error =
                 Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
@@ -1331,6 +1353,24 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn via_exit_keeps_direction_at_every_radius() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let fixed = [p(0, 0), p(4_000_000, 0)];
+        for radius in [0, 500_000] {
+            let sizes = (200_000, 200_000, radius);
+            let reachable = p(9_000_000, 2_000_000);
+            let beside = p(6_000_000, 4_000_000);
+            for flipped in [false, true] {
+                assert_eq!(from_via(&fixed, reachable, flipped, sizes, true)[2..], [p(7_000_000, 0), reachable]);
+                assert_eq!(from_via(&fixed, beside, flipped, sizes, true)[2..], [p(6_000_000, 0)]);
+                assert_eq!(from_via(&fixed, beside, flipped, sizes, false).last(), Some(&beside));
+                let behind = p(1_000_000, 2_000_000);
+                assert_eq!(from_via(&fixed, behind, flipped, sizes, true).last(), Some(&behind));
+            }
+        }
+    }
 
     /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
     /// nothing follows the stub; points past it or beside it extend the route.
