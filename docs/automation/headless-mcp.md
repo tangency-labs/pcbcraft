@@ -587,7 +587,10 @@ new numbers even if the version had fewer. The reply has the `commit`, the `revi
 
 Both commands use the installed `git` to read the local repository. They create no commit, change
 no branch or index, and use no network. Git that is not installed, a project outside a
-repository and a commit without the project return `unavailable`. A commit that holds a different
+repository, a branch or commit that cannot be read and a commit without the project return
+`unavailable`. A new branch without commits lists none. A Git command that runs longer than
+60 seconds, for example on a disk that stopped answering, is stopped and returns `unavailable`,
+so the session does not wait on it. A commit that holds a different
 project in the same place returns `invalid_params`.
 
 #### Compare with an earlier copy

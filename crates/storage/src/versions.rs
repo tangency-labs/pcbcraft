@@ -1,7 +1,9 @@
 //! Earlier versions of a project from the Git repository it is stored in.
 //!
 //! This only reads: it runs the installed `git` with commands that change no branch, index or
-//! file, need no network, and start no program that the repository's settings name.
+//! file, need no network, and start no program that the repository's settings name. Each command
+//! is stopped when it runs longer than [`TIME_LIMIT`], so a repository on a disk that does not
+//! answer cannot hold its caller.
 
 use pcbcraft_engine::{
     Project,
@@ -12,12 +14,22 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    sync::Arc,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc, Mutex, PoisonError,
+        mpsc::{self, RecvTimeoutError},
+    },
+    time::Duration,
 };
 
 /// The most versions one listing returns.
 pub const MAX_VERSIONS: usize = 1000;
+/// How long one Git command may run before it is stopped and its read fails. Listing a long
+/// history with path filters on a slow disk stays well within it; a Git that waits on a stalled
+/// disk or a lock does not.
+pub const TIME_LIMIT: Duration = Duration::from_secs(60);
+/// How often the end of a Git process is checked once its output is read.
+const EXIT_POLL: Duration = Duration::from_millis(2);
 /// The entry file of project folders saved before [`ENTRY_POINT`] replaced it.
 const LEGACY_ENTRY_POINT: &str = "project.pc";
 /// Environment variables that point Git at another repository or change what a path argument
@@ -110,12 +122,13 @@ impl History {
         Ok(history)
     }
 
-    /// List at most `limit` commits that changed the project, newest first. A project that was
-    /// never committed has none.
+    /// List at most `limit` commits that changed the project, newest first. A branch without
+    /// commits, as in a new repository, has none; any other failure to read the current commit,
+    /// such as a damaged branch, is an error rather than an empty list.
     pub fn versions(&self, limit: usize) -> Result<Versions, String> {
         let limit = limit.clamp(1, MAX_VERSIONS);
-        if self.read_command(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], 256).is_err() {
-            return Ok(Versions { versions: Vec::new(), truncated: false });
+        if let Err(error) = self.read_command(&["rev-parse", "--verify", "HEAD^{commit}"], 256) {
+            return if self.unborn() { Ok(Versions { versions: Vec::new(), truncated: false }) } else { Err(error) };
         }
         let count = format!("--max-count={}", limit + 1);
         let mut arguments =
@@ -177,27 +190,49 @@ impl History {
         crate::preview(&path).map_err(|error| format!("Could not open this version: {error}"))
     }
 
+    /// Whether the checked-out branch has no commit yet, as in a new repository: `HEAD` names a
+    /// branch and that branch does not exist. A detached or unreadable `HEAD`, a branch that names
+    /// a missing commit, and a Git that cannot answer all count as not unborn.
+    fn unborn(&self) -> bool {
+        if self.read_command(&["symbolic-ref", "--quiet", "HEAD"], 1024).is_err() {
+            return false;
+        }
+        // `--quiet` makes a missing name exit with 1 and nothing else; damage exits otherwise or
+        // prints the commit the branch names.
+        let Ok((mut child, _errors)) = start(&mut self.command(&["rev-parse", "--verify", "--quiet", "HEAD"])) else { return false };
+        let output = child.stdout.take();
+        let ran = supervise(child, TIME_LIMIT, |_| {
+            let mut printed = Vec::new();
+            output.ok_or("Could not read from Git.")?.take(256).read_to_end(&mut printed).map_err(|error| error.to_string())?;
+            Ok(printed)
+        });
+        matches!(ran, Ok((printed, status)) if printed.is_empty() && status.code() == Some(1))
+    }
+
     /// Write the contents of committed files below `target`, within the limits of a project.
     fn write_files(&self, files: &[(String, String)], target: &Path) -> Result<(), String> {
         let (mut child, errors) = start(self.command(&["cat-file", "--batch"]).stdin(Stdio::piped()))?;
-        let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err("Could not read from Git.".into());
-        };
+        let (input, output) = (child.stdin.take(), child.stdout.take());
         let names: String = files.iter().map(|(_, object)| format!("{object}\n")).collect();
-        let result = std::thread::scope(|scope| {
-            // Git answers while it is still being asked, so one side has to wait on its own thread.
-            let asking = scope.spawn(move || input.write_all(names.as_bytes()));
-            let result = self.copy_files(files, BufReader::new(output), target);
-            if result.is_err() {
-                let _ = child.kill();
-            }
-            match (result, asking.join()) {
-                (Ok(()), Ok(Err(error))) => Err(format!("Could not read from Git: {error}")),
-                (result, _) => result,
-            }
-        });
-        let ended = finish(child, errors);
-        result.and(ended)
+        let ((), status) = supervise(child, TIME_LIMIT, |stop| {
+            let (Some(mut input), Some(output)) = (input, output) else {
+                return Err("Could not read from Git.".into());
+            };
+            std::thread::scope(|scope| {
+                // Git answers while it is still being asked, so one side has to wait on its own
+                // thread. A failed copy stops Git first, so a write that Git no longer reads ends.
+                let asking = scope.spawn(move || input.write_all(names.as_bytes()));
+                let result = self.copy_files(files, BufReader::new(output), target);
+                if result.is_err() {
+                    stop();
+                }
+                match (result, asking.join()) {
+                    (Ok(()), Ok(Err(error))) => Err(format!("Could not read from Git: {error}")),
+                    (result, _) => result,
+                }
+            })
+        })?;
+        explain(status, errors)
     }
 
     /// Copy the answers of `git cat-file --batch`, which come in the order of `files`.
@@ -261,22 +296,21 @@ impl History {
         command
     }
 
-    /// The output of one command, which may not exceed `limit` bytes.
+    /// The output of one command that succeeded, which may not exceed `limit` bytes. A command
+    /// that fails, answers too much or runs past [`TIME_LIMIT`] is an error.
     fn read_command(&self, arguments: &[&str], limit: u64) -> Result<Vec<u8>, String> {
         let (mut child, errors) = start(&mut self.command(arguments))?;
-        let mut output = Vec::new();
-        let read = child.stdout.take().map(|stdout| stdout.take(limit + 1).read_to_end(&mut output));
-        if output.len() as u64 > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("The repository's answer is too long.".into());
-        }
-        if let Some(Err(error)) = read {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("Could not read from Git: {error}"));
-        }
-        finish(child, errors)?;
+        let stdout = child.stdout.take();
+        let (output, status) = supervise(child, TIME_LIMIT, |_| {
+            let mut output = Vec::new();
+            let read = stdout.ok_or("Could not read from Git.")?.take(limit + 1).read_to_end(&mut output);
+            if output.len() as u64 > limit {
+                return Err("The repository's answer is too long.".into());
+            }
+            read.map_err(|error| format!("Could not read from Git: {error}"))?;
+            Ok(output)
+        })?;
+        explain(status, errors)?;
         Ok(output)
     }
 }
@@ -294,9 +328,59 @@ fn start(command: &mut Command) -> Result<(Child, fs::File), String> {
     Ok((child, errors))
 }
 
-/// Wait for Git and turn a failure into its own first line of explanation.
-fn finish(mut child: Child, mut errors: fs::File) -> Result<(), String> {
-    let status = child.wait().map_err(|error| format!("Could not wait for Git: {error}"))?;
+/// Run `work`, which reads what `child` answers, and wait for the child to end. `work` gets a
+/// function that stops the child, for a failure that leaves it blocked on a pipe nobody serves.
+///
+/// The child is stopped and waited for when `work` fails, and when `work` and the child have not
+/// both finished within `limit`; the error then says that Git did not answer in time. Otherwise
+/// the result of `work` comes back with how the child ended, for the caller to judge. Stopping
+/// ends `work` only through the child's pipes closing: the commands here start no other program
+/// that could hold them open.
+fn supervise<T>(child: Child, limit: Duration, work: impl FnOnce(&dyn Fn()) -> Result<T, String>) -> Result<(T, ExitStatus), String> {
+    let child = Mutex::new(child);
+    let lock = || child.lock().unwrap_or_else(PoisonError::into_inner);
+    // Killing a child that has already been waited for does nothing, so this never reaches a
+    // process that reused its ID.
+    let stop = || {
+        let _ = lock().kill();
+    };
+    let (finished, done) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let deadline = scope.spawn(move || {
+            let expired = matches!(done.recv_timeout(limit), Err(RecvTimeoutError::Timeout));
+            if expired {
+                stop();
+            }
+            expired
+        });
+        let result = work(&stop);
+        if result.is_err() {
+            stop();
+        }
+        let ended = loop {
+            // The lock is released before sleeping or stopping, so the deadline can stop Git.
+            let polled = lock().try_wait();
+            match polled {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => std::thread::sleep(EXIT_POLL),
+                Err(error) => {
+                    stop();
+                    let _ = lock().wait();
+                    break Err(format!("Could not wait for Git: {error}"));
+                }
+            }
+        };
+        let _ = finished.send(());
+        // A deadline thread that could not report counts as expired, so nothing is taken as read.
+        if deadline.join().unwrap_or(true) {
+            return Err(format!("Git did not answer within {} seconds and was stopped.", limit.as_secs()));
+        }
+        Ok((result?, ended?))
+    })
+}
+
+/// Turn a failed Git command into its own first line of explanation.
+fn explain(status: ExitStatus, mut errors: fs::File) -> Result<(), String> {
     if status.success() {
         return Ok(());
     }

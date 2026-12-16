@@ -175,3 +175,57 @@ fn missing_repositories_and_versions_are_explained() {
     let damaged = commit(dir.path(), "Damaged");
     assert!(history.read(&damaged).unwrap_err().contains("Could not open this version"));
 }
+
+/// Only a branch without commits has no versions. A branch whose commit is missing from the
+/// repository is an error, not an empty list.
+#[test]
+fn a_damaged_branch_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    let root = dir.path().join("board");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Board"})).unwrap();
+    save(&session, &root, None);
+    let history = History::open(&root).unwrap();
+    assert_eq!(history.versions(10).unwrap(), Versions { versions: Vec::new(), truncated: false });
+
+    let head = commit(dir.path(), "First");
+    fs::remove_file(dir.path().join(".git").join("objects").join(&head[..2]).join(&head[2..])).unwrap();
+    let error = history.versions(10).unwrap_err();
+    assert!(error.contains("Git could not read"), "{error}");
+}
+
+/// A command still running at its time limit is stopped and waited for, and the read fails with
+/// the reason; so does one whose reader gives up early. One that ends in time keeps its output
+/// and exit status.
+#[cfg(unix)]
+#[test]
+fn commands_are_stopped_at_their_time_limit() {
+    use std::time::Instant;
+    let run = |script: &str, limit: Duration, give_up: bool| {
+        let (mut child, _errors) = start(Command::new("sh").args(["-c", script]).stdout(Stdio::piped())).unwrap();
+        let output = child.stdout.take().unwrap();
+        let began = Instant::now();
+        let result = supervise(child, limit, |_| {
+            if give_up {
+                return Err("given up".to_owned());
+            }
+            let mut read = Vec::new();
+            output.take(64).read_to_end(&mut read).map_err(|error| error.to_string())?;
+            Ok(read)
+        });
+        (result, began.elapsed())
+    };
+
+    let (result, took) = run("exec sleep 30", Duration::from_millis(200), false);
+    assert!(result.unwrap_err().contains("did not answer within"));
+    assert!(took < Duration::from_secs(10), "{took:?}");
+
+    let (result, took) = run("exec sleep 30", Duration::from_secs(30), true);
+    assert_eq!(result.unwrap_err(), "given up");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+
+    let (result, _) = run("printf answer; exit 3", Duration::from_secs(30), false);
+    let (read, status) = result.unwrap();
+    assert_eq!((read.as_slice(), status.code()), (b"answer".as_slice(), Some(3)));
+}
