@@ -677,7 +677,12 @@ fn pair_skew_limit_fails_a_skewed_pair() {
             "max_pair_skew_nm":limit})
     };
     let group = session.execute(CREATE, &params(&session, Value::Null)).unwrap()["matching_group"]["id"].clone();
-    let report = |session: &mut Session| session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0].clone();
+    let report = |session: &mut Session| {
+        let result = session.execute(REPORT, &json!({"group":group})).unwrap();
+        assert_eq!(result["matching_group_report"]["version"], 2);
+        result["matching_group_report"]["groups"][0].clone()
+    };
+    assert_eq!(session.execute(REPORT, &json!({})).unwrap()["matching_group_report"]["version"], 2);
     let pair_row = |evaluated: &Value| evaluated["members"].as_array().unwrap().iter().find(|row| row["member"] == pair_member).unwrap().clone();
 
     let unlimited = report(&mut session);

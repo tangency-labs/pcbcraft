@@ -24,8 +24,10 @@ use uuid::Uuid;
 /// Evaluate a board's matching groups, or one group, against the routed lengths.
 pub const REPORT: &str = "pcb.matching_group_report";
 
-/// Version of the matching-group report contract, raised when the report shape changes.
-pub(crate) const REPORT_VERSION: u8 = 1;
+/// A length-only report retains its original verdict semantics. In version 2
+/// skew can independently fail a group even when every length passes.
+const LENGTH_REPORT_VERSION: u8 = 1;
+const PAIR_REPORT_VERSION: u8 = 2;
 
 /// Whether one member meets the group's tolerance: proven within, proven out, or unknown
 /// because a length it depends on is missing.
@@ -229,7 +231,7 @@ fn conventions() -> Value {
         "compared_length": "routed track and arc length_nm; via barrels are reported in with_vias_nm but not compared",
         "absolute": "target is the longest measured member; deviation_nm is the member minus the target",
         "relative_to_reference": "target is the reference member's length; deviation_nm is the member minus the reference",
-        "status": "fail when a member is proven out of tolerance, incomplete when a member is unmeasured or cannot be judged, pass otherwise"
+        "status": "fail when a member exceeds length tolerance or its pair skew limit, incomplete when a member is unmeasured or cannot be judged, pass otherwise"
     })
 }
 
@@ -293,12 +295,17 @@ impl Session {
             }
             None => project.board.matching_groups.iter().collect(),
         };
+        let version = if groups.iter().any(|group| super::has_pair_matching(std::slice::from_ref(*group))) {
+            PAIR_REPORT_VERSION
+        } else {
+            LENGTH_REPORT_VERSION
+        };
         let lengths = measure_members(project, view, groups.iter().flat_map(|group| group.members.iter()));
         let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths)).collect();
         Ok(json!({
             "revision": self.revision(),
             "matching_group_report": {
-                "version": REPORT_VERSION,
+                "version": version,
                 "board": target.board,
                 "groups": reports,
                 "conventions": conventions()

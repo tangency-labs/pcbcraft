@@ -589,11 +589,13 @@ pub(crate) fn validate_members_param(value: &Value) -> Result<(), &'static str> 
     )
 }
 
-/// Validate one member object's shape for catalog checks.
+/// Only individual paths and nets can be tuned without introducing pair skew.
 pub(crate) fn validate_member_param(value: &Value) -> Result<(), &'static str> {
-    named::<_, Member>(value.clone())
-        .map(|_| ())
-        .map_err(|_| "must be a member object such as {\"kind\":\"net\",\"net\":\"<uuid>\"} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}")
+    match named::<_, Member>(value.clone()) {
+        Ok(Member::Net { .. } | Member::Path { .. }) => Ok(()),
+        Ok(Member::Pair { .. }) => Err("cannot tune one side of a differential pair because it would add skew"),
+        Err(_) => Err("must be a net or path member object"),
+    }
 }
 
 /// Validate an optional reference's shape for catalog checks.
@@ -611,28 +613,32 @@ pub(crate) fn validate_tolerance_param(value: &Value) -> Result<(), &'static str
     named::<_, Tolerance>(value.clone()).map(|_| ()).map_err(|_| "must be {\"kind\":\"absolute\"|\"relative_to_reference\",\"length_nm\":<integer>}")
 }
 
-/// The member objects published in command schemas: a net, a pad-to-pad signal path or a
-/// differential pair.
-fn member_variants() -> Vec<Value> {
+/// Only these variants are valid for single-track length tuning.
+fn tunable_variants() -> Vec<Value> {
     let pad = crate::board::track::pad_address_schema();
     vec![
         json!({"type":"object","additionalProperties":false,"required":["kind","net"],"properties":{
             "kind":{"const":"net"},"net":{"type":"string","format":"uuid"}}}),
         json!({"type":"object","additionalProperties":false,"required":["kind","from","to"],"properties":{
             "kind":{"const":"path"},"from":pad,"to":pad}}),
-        json!({"type":"object","additionalProperties":false,"required":["kind","pair"],"properties":{
-            "kind":{"const":"pair"},"pair":{"type":"string","format":"uuid"}}}),
     ]
 }
 
-/// One member object of any of the three kinds: net, path or pair.
+fn member_variants() -> Vec<Value> {
+    let mut variants = tunable_variants();
+    variants.push(json!({"type":"object","additionalProperties":false,"required":["kind","pair"],"properties":{
+            "kind":{"const":"pair"},"pair":{"type":"string","format":"uuid"}}}));
+    variants
+}
+
+/// A single member for the length tuner.
 pub(crate) fn member_schema() -> Value {
-    json!({"oneOf": member_variants()})
+    json!({"oneOf": tunable_variants()})
 }
 
 /// Schema of the `members` parameter.
 pub(crate) fn members_schema() -> Value {
-    json!({"type":"array","minItems":MIN_MEMBERS,"maxItems":MAX_MEMBERS,"uniqueItems":true,"items":member_schema()})
+    json!({"type":"array","minItems":MIN_MEMBERS,"maxItems":MAX_MEMBERS,"uniqueItems":true,"items":{"oneOf":member_variants()}})
 }
 
 /// Schema of the optional `reference` parameter.

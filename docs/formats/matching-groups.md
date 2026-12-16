@@ -205,8 +205,13 @@ To bring a short member to the target, give the group and member to
 [`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group); it
 reads the target from this same evaluation.
 
-The reply carries `revision` and `matching_group_report` with `version` 1,
-`board`, `groups` and `conventions`. Each entry of `groups` has:
+The reply carries `revision` and `matching_group_report` with `version`,
+`board`, `groups` and `conventions`. Reports use version 2 when any requested
+group contains a pair or sets a pair skew limit. A version 2 group can fail
+on skew alone, so read each member’s `failures` to distinguish skew from
+length. Other reports keep version 1 and its length-only verdict.
+
+Each entry of `groups` has:
 
 | Field | Meaning |
 | --- | --- |
