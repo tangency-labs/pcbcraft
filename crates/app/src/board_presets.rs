@@ -372,7 +372,8 @@ impl PcbApp {
             (PairSize::Radius, "Corner radius", "Differential pair corner radius", "pair_radius"),
         ];
         let unit = self.preferences.units;
-        let row = SizeRow { view: self.views.active.id(), unit, enabled: !self.views.active.board.tracks.committing(), compact };
+        let tracks = &self.views.active.board.tracks;
+        let row = SizeRow { view: self.views.active.id(), unit, enabled: !tracks.committing() && !tracks.pair.via_pending(), compact };
         let pair = &mut self.views.active.board.tracks.pair;
         for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
             let shown = units::edit_label(pair.size(size), unit);
