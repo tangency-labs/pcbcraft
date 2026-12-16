@@ -233,12 +233,23 @@ impl Preparation {
     }
     /// The corners of the latest route that get less than the requested corner radius, with the
     /// radius each gets, once the route is validated. `None` before that and for other edits.
-    pub(super) fn ready_reduced_corners(&self) -> Option<Vec<(Point, i64)>> {
+    pub(super) fn ready_reduced_corners(&self) -> Option<Vec<(usize, i64)>> {
         let ready = self.ready.as_ref().filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key))?;
         let report = ready.edit.created_report()?;
-        let corner = |corner: &Value| Some((serde_json::from_value(corner["at"].clone()).ok()?, corner["radius_nm"].as_i64()?));
+        let corner = |corner: &Value| Some((usize::try_from(corner["vertex"].as_u64()?).ok()?, corner["radius_nm"].as_i64()?));
         report.get("reduced_corners")?.as_array()?.iter().map(corner).collect()
     }
+    /// A retained canvas path can differ from the geometry the current worker validated.
+    pub(super) fn ready_route_points_match(&self, points: &[Point]) -> bool {
+        self.ready.as_ref().and_then(|ready| ready.key.params["points"].as_array()).is_some_and(|prepared| {
+            prepared.len() == points.len()
+                && prepared
+                    .iter()
+                    .zip(points)
+                    .all(|(point, expected)| point["x_nm"].as_i64() == Some(expected.x_nm) && point["y_nm"].as_i64() == Some(expected.y_nm))
+        })
+    }
+
     /// Whether the latest pointer's candidate has completed the ordinary command validation.
     pub(super) fn ready(&self) -> bool {
         self.ready.is_some() && self.wanted.is_some()
@@ -737,6 +748,39 @@ mod tests {
         s.commit_copper_edit(edit).unwrap();
         assert_eq!(s.revision(), revision + 1);
         assert_eq!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks()[0].end.x_nm, 99_000_000);
+    }
+
+    /// The corner reductions of a checked route belong to its points: a route with other points
+    /// gets none of them, and asking for a new route drops the old ready result before the new
+    /// one is answered.
+    #[test]
+    fn a_retargeted_route_drops_the_previous_corner_reductions() {
+        let (s, view, layer) = fixture();
+        let mut state = State::default();
+        let sizes = (250_000, 600_000, 300_000);
+        let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 1_000_000 }];
+        let edit = |points| {
+            let mut edit = command(&s, &view, &layer, 1_000_000);
+            edit.params["points"] = json!(points);
+            edit.params["corner_radius_nm"] = json!(2_000_000);
+            edit
+        };
+        state.preparation.request(edit(points), Some(layer.clone()), sizes, false).unwrap();
+        for _ in 0..30 {
+            assert!(poll(&mut state.preparation, &s, &view, &layer).is_none());
+            if state.preparation.ready() {
+                break;
+            }
+        }
+        let reduced = state.preparation.ready_reduced_corners().expect("short path has a validated reduction");
+        assert_eq!(reduced.len(), 1);
+        state.reduced_corners = (state.preparation.ready_generation(), reduced.clone());
+        assert_eq!(state.known_corners(&points), reduced);
+        let mut longer = points;
+        longer[2].y_nm = 4_000_000;
+        assert!(state.known_corners(&longer).is_empty());
+        state.preparation.request(edit(longer), Some(layer), sizes, false).unwrap();
+        assert!(state.known_corners(&points).is_empty(), "the old result is invalidated before the new route is ready");
     }
 
     /// Changing only the Stop endpoint invalidates a queued farther hover. The closer

@@ -1,7 +1,7 @@
 //! Round the bends of tracks that run side by side, before they are on a board. Every shared bend
 //! becomes one arc per track about the same centre, so the tracks keep their distances through it.
 
-use super::{Corner, MIN_REMAINING_NM, Planned, Radius, check_radius, dot, norm, plan_arc, rounded, shorten, vector};
+use super::{Corner, MIN_REMAINING_NM, Planned, Radius, Remainders, check_radius, dot, norm, plan_arc, rounded, shorten, vector};
 use crate::{
     CommandError,
     board::{arc::ArcTrack, track::Track},
@@ -28,7 +28,8 @@ pub(in crate::board) struct RoundedLane {
     pub(in crate::board) corners: Vec<Point>,
     /// How much shorter the shared bends make the lane.
     pub(in crate::board) shared_saved_nm: f64,
-    /// How much shorter each bend of its own makes the lane, with the segment that arrives there.
+    /// How much shorter each bend of its own makes the lane, with the segment that arrives there,
+    /// and what is left of a segment that only its own bends used up, with that segment.
     pub(in crate::board) own_saved_nm: Vec<(usize, f64)>,
 }
 
@@ -70,13 +71,23 @@ pub(in crate::board) fn round_lanes(
             if own {
                 plans.extend(own_bends(lane, &plans, radius_nm)?);
             }
-            let (tracks, dropped) = shorten(&lane.tracks, &plans, Radius::Nm(radius_nm), |track| name(index, track))?;
+            let (tracks, mut dropped) = shorten(&lane.tracks, &plans, Radius::Nm(radius_nm), Remainders::JoinLaneArcs, |track| name(index, track))?;
             let saved = |plan: &Planned| plan.replaced_nm - plan.arc.length_nm().unwrap_or_default() as f64;
+            // A fan join can touch two bends. Remove its residual once, leaving only the
+            // shared run's residuals for the parallel length.
+            let own_saved_nm = plans[shared..]
+                .iter()
+                .map(|plan| {
+                    let arriving = plan.corner.incoming.0;
+                    let residual = [arriving, plan.corner.outgoing.0].into_iter().filter_map(|i| dropped.remove(&i)).sum::<f64>();
+                    (arriving, saved(plan) + residual)
+                })
+                .collect();
             Ok(RoundedLane {
                 tracks,
                 corners: plans.iter().map(|plan| plan.corner.at).collect(),
                 shared_saved_nm: plans[..shared].iter().map(saved).sum::<f64>() + dropped.values().sum::<f64>(),
-                own_saved_nm: plans[shared..].iter().map(|plan| (plan.corner.incoming.0, saved(plan))).collect(),
+                own_saved_nm,
                 arcs: plans.into_iter().map(|plan| plan.arc).collect(),
             })
         })
