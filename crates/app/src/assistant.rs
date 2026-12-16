@@ -577,6 +577,11 @@ impl Assistant {
         self.chat.turn_open()
     }
 
+    /// Chat can connect even when the local endpoint fails to start.
+    pub(crate) fn connected(&self) -> bool {
+        self.chat.connected()
+    }
+
     /// The chat endpoint's current request generation, if it is running.
     pub(crate) fn generation(&self) -> Option<u64> {
         self.chat.generation()
@@ -1266,6 +1271,16 @@ mod chat_tests {
 
     fn option(id: &str, kind: &str) -> PermissionOption {
         PermissionOption { id: id.to_owned(), name: id.to_owned(), kind: kind.to_owned() }
+    }
+
+    #[test]
+    fn diagnostics_restrict_history_for_chat_without_endpoint() {
+        let mut app = PcbApp::default();
+        app.assistant.chat.attach(Box::new(Fake(Arc::default())), entry());
+        assert!(app.assistant.generation().is_none());
+        assert!(app.assistant.connected());
+        app.assistant.chat.disconnect();
+        assert!(!app.assistant.connected());
     }
 
     /// The window, the scripted agent and the chat endpoint's port and token file.

@@ -723,11 +723,15 @@ report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#place
 Open **Report a bug → Local diagnostics** and set **Log file** to **INFO**
 before reproducing a problem. Choose **Review / refresh** to read the latest
 events, then **Copy log** or **Export log** to share that snapshot. Logs stay
-separate from the GitHub draft. While live MCP is enabled or the Assistant is connected,
-the dialog only shows events from this desktop session and disables **Clear**.
-Disable live MCP and disconnect the Assistant to review earlier sessions. **Clear** asks for confirmation and
-deletes the reviewed logs only if they have not changed. If another session
-writes new events, refresh the preview before confirming again.
+separate from the GitHub draft. While live MCP is enabled or the Assistant
+is connected, the dialog only shows retained events from this desktop
+session, including archived events, and disables **Clear**. This also applies
+when the Assistant can chat without project access.
+
+Disable live MCP and disconnect the Assistant to review earlier sessions.
+**Clear** asks for confirmation. If the logs change or a new connection
+attempt starts before the worker commits the deletion, review the logs
+again before confirming.
 Recording continues until the worker applies **OFF** or you quit.
 If a file write or a redirected stderr stream stalls, the dialog shows that
 settings, review or deletion are pending. The editor can still accept edits.

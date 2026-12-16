@@ -570,6 +570,7 @@ impl LiveControl {
 
     /// Bind the endpoint with explicit waits and optional direct-request timing sink.
     fn start_with_waits_and_timing(ctx: &egui::Context, wait: Waits, timing_sink: Option<TimingSink>) -> io::Result<Self> {
+        crate::diagnostics::revoke_pending_clear();
         let listener = Listener::bind(0)?;
         listener.set_nonblocking(true)?;
         let port = listener.port()?;

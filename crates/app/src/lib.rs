@@ -3848,7 +3848,7 @@ impl PcbApp {
             }
             Dialog::Report(mut draft) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                draft.diagnostics.set_live(self.live_control.is_some() || self.assistant.generation().is_some());
+                draft.diagnostics.set_live(self.live_control.is_some() || self.assistant.connected());
                 if issue_report::show(ctx, &mut draft) == issue_report::Outcome::Open {
                     self.dialog = Dialog::Report(draft);
                 }

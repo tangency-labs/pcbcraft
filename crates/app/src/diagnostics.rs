@@ -8,7 +8,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{
-        OnceLock,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -24,7 +24,16 @@ const TRACE: usize = 5;
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
+/// Invalidate queued offline confirmations before attempting to open a listener.
+/// This also covers Assistant connections that continue after a failed bind.
+pub(crate) fn revoke_pending_clear() {
+    if let Some(log) = LOGGER.get() {
+        log.revoke_pending_clear();
+    }
+}
+
 struct Logger {
+    clear_epoch: Arc<AtomicU64>,
     tx: SyncSender<Message>,
     path: Option<PathBuf>,
     stderr: AtomicUsize,
@@ -41,7 +50,7 @@ struct Logger {
 enum Review {
     Session,
     All,
-    Clear(String),
+    Clear { expected: String, epoch: u64, current: Arc<AtomicU64> },
 }
 
 enum Message {
@@ -99,6 +108,7 @@ pub fn start(storage: Option<PathBuf>, stderr: Option<Level>, file: Option<Level
         start: Instant::now(),
         beat: 0.into(),
         focused: false.into(),
+        clear_epoch: Arc::default(),
         backend: OnceLock::new(),
     };
     let worker = logger.tx.clone();
@@ -160,6 +170,14 @@ fn now() -> u128 {
 }
 
 impl Logger {
+    fn revoke_pending_clear(&self) {
+        self.clear_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn confirm_clear(&self, expected: String) -> Review {
+        Review::Clear { expected, epoch: self.clear_epoch.load(Ordering::SeqCst), current: Arc::clone(&self.clear_epoch) }
+    }
+
     fn begin_pass(&self, focused: bool) -> UiPass<'_> {
         self.focused.store(focused, Ordering::Relaxed);
         self.beat.store(self.start.elapsed().as_millis() as u64 + 1, Ordering::Release);
@@ -307,7 +325,7 @@ impl<'a, W: Write> Output<'a, W> {
                         _ => Err(std::io::ErrorKind::NotFound.into()),
                     };
                     let _ = reply.send(result.map_err(|e| match e.kind() {
-                        std::io::ErrorKind::InvalidInput => "Logs changed. Review them again before clearing.",
+                        std::io::ErrorKind::InvalidInput => "Logs or access changed. Review again before clearing.",
                         _ => "Could not access local logs. Check permissions and other running windows.",
                     }));
                 }

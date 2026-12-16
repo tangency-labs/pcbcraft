@@ -1,6 +1,6 @@
 //! Two segments per session, plus the preceding session. Keep the writer lock across
 //! rotations so a second desktop cannot truncate a running editor's log.
-use super::Review;
+use super::{Ordering, Review};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -133,24 +133,29 @@ impl Log {
     pub(super) fn review(&mut self, action: Review, session: &str) -> io::Result<String> {
         let mut recent = read(&self.dir.join(OLDER), LIMIT)?;
         recent.push_str(&read(&self.dir.join(CURRENT), LIMIT)?);
-        if matches!(action, Review::Session) {
-            let field = format!("session={session}");
-            return Ok(recent.split_inclusive('\n').filter(|line| line.split_whitespace().nth(2) == Some(field.as_str())).collect());
-        }
-
         let mut text = read(&self.dir.join(PREVIOUS), 2 * LIMIT)?;
         // A stop between publishing previous.log and creating the rollover marker
         // leaves both intact source segments alongside their exact combined copy.
         if text != recent {
             text.push_str(&recent);
         }
+        if matches!(action, Review::Session) {
+            let field = format!("session={session}");
+            return Ok(text.split_inclusive('\n').filter(|line| line.split_whitespace().nth(2) == Some(field.as_str())).collect());
+        }
+
         if self.file.is_none()
             && let Some(id) = self.marker()?
         {
             text.push_str(&format!("session.interrupted previous={id} cause=unknown\n"));
         }
-        let Review::Clear(expected) = action else { return Ok(text) };
+        let Review::Clear { expected, epoch, current } = action else { return Ok(text) };
         if expected.is_empty() || expected != text {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // Commit under the writer lock after all reads. A connection attempt
+        // that won the race revokes this confirmation even if it already ended.
+        if current.compare_exchange(epoch, epoch.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         for name in [PREVIOUS, OLDER, "previous.tmp"] {

@@ -12,6 +12,7 @@ fn test_logger(path: PathBuf) -> Logger {
         start: Instant::now(),
         beat: 0.into(),
         focused: false.into(),
+        clear_epoch: Arc::default(),
         backend: OnceLock::new(),
     }
 }
@@ -63,7 +64,7 @@ fn rotation_interruption_review_and_clear() {
     }
     assert!(files::review_closed(path, Review::All, "test").unwrap().contains("event=11"));
     let reviewed = files::review_closed(path, Review::All, "test").unwrap();
-    assert!(files::review_closed(path, Review::Clear(reviewed), "test").unwrap().is_empty());
+    assert!(files::review_closed(path, test_logger(path.into()).confirm_clear(reviewed), "test").unwrap().is_empty());
     assert!(files::review_closed(path, Review::All, "test").unwrap().is_empty());
     assert!(files::Log::open(path, "3-3").unwrap().1.is_none());
 }
@@ -158,6 +159,7 @@ fn closed_review_does_not_repeat_a_published_archive() {
     std::fs::write(path.join("desktop.1.log"), first).unwrap();
     std::fs::write(path.join("desktop.log"), last).unwrap();
     assert_eq!(files::review_closed(path, Review::All, "2-2").unwrap(), combined);
+    assert_eq!(files::review_closed(path, Review::Session, "1-1").unwrap(), combined);
     assert_eq!(std::fs::read_to_string(path.join("desktop.log")).unwrap(), last);
 }
 
@@ -178,8 +180,25 @@ fn delayed_clear_preserves_another_sessions_logs() {
     assert_eq!(second.review(Review::Session, "2-2").unwrap(), line);
     second.finish().unwrap();
     drop(second);
-    let stale = files::review_closed(path, Review::Clear(snapshot.clone()), "1-1").unwrap_err();
+    assert_eq!(files::review_closed(path, Review::Session, "1-1").unwrap(), snapshot);
+    let stale = files::review_closed(path, test_logger(path.into()).confirm_clear(snapshot.clone()), "1-1").unwrap_err();
     assert_eq!(stale.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(files::review_closed(path, Review::All, "1-1").unwrap(), format!("{snapshot}{line}"));
     assert_eq!(files::review_closed(path, Review::Session, "2-2").unwrap(), line);
+}
+
+#[test]
+fn connection_revokes_delayed_clear_even_when_history_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let log = test_logger(path.into());
+    let snapshot = "1 INFO session=1-1 retained\n";
+    std::fs::write(path.join("desktop.log"), snapshot).unwrap();
+    let queued = log.confirm_clear(snapshot.into());
+    log.revoke_pending_clear();
+    let error = files::review_closed(path, queued, "1-1").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(files::review_closed(path, Review::All, "1-1").unwrap(), snapshot);
+    files::review_closed(path, log.confirm_clear(snapshot.into()), "1-1").unwrap();
+    assert!(files::review_closed(path, Review::All, "1-1").unwrap().is_empty());
 }

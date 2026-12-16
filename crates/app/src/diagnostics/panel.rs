@@ -113,7 +113,7 @@ impl Panel {
                 let action = if self.live {
                     Review::Session
                 } else if clear {
-                    Review::Clear(self.text.clone())
+                    log.confirm_clear(self.text.clone())
                 } else {
                     Review::All
                 };
