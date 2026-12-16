@@ -150,7 +150,7 @@
   sections outside the validated scope are `unsupported`, never extrapolated. A band decision
   needs an explicit error bound. See [Impedance estimate](../pcb/impedance.md).
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
-  or reaches a net or pad-to-pad target, in one undo step, refusing bumps that would break
+  or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break
   clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).
 - `pcb.route_pair` routes both tracks of a saved differential pair along a 45° centerline at a
   constant gap, with fan-in from the start pads and optional fan-out to end pads, in one undo
