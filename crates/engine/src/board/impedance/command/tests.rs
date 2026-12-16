@@ -236,23 +236,11 @@ fn inner_layer_target_gets_the_undecided_band() {
 /// are still estimated.
 #[test]
 fn a_hatched_plane_below_the_trace_is_unsupported() {
-    let mut s = fixture();
-    for x in 0..2 {
-        apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
-    }
-    let pins: Vec<Value> = s.project().unwrap().symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect();
-    apply(&mut s, CONNECT_PINS, json!({"from":pins[0],"to":pins[1]}));
-    let layers = copper(&s);
-    let (project, scope, net) = {
-        let project = s.project().unwrap();
-        let net = project.net_registry.records[0].id;
-        (project.id, project.net_scope(), net)
-    };
+    let (mut s, layers, target) = zone_fixture();
     let track = track(&mut s, layers[0], 360_000);
     let zone = |s: &mut Session, left: i64, options: Options| {
         let points: Vec<Value> =
             [(left, 35), (left + 20, 35), (left + 20, 45), (left, 45)].map(|(x, y)| json!({"x_nm":x*1_000_000,"y_nm":y*1_000_000})).into();
-        let target = json!({"kind":"persistent","project":project,"scope":scope,"net":net});
         apply(s, ADD_ZONE, json!({"layer":layers[1],"target":target,"points":points,"options":options}));
     };
     let hatched = Options { hatch: Some(Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..Options::default() };
@@ -269,6 +257,35 @@ fn a_hatched_plane_below_the_trace_is_unsupported() {
     assert!(report["reasons"][0].as_str().unwrap().contains("hatched"), "{}", report["reasons"]);
     assert!(report.get("estimate").is_none());
     assert_eq!(report["band"]["decision"], Value::Null);
+}
+
+/// A board with one net and its copper layers, and the zone target for that net.
+fn zone_fixture() -> (Session, Vec<Uuid>, Value) {
+    let mut s = fixture();
+    for x in 0..2 {
+        apply(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let pins: Vec<Value> = s.project().unwrap().symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect();
+    apply(&mut s, CONNECT_PINS, json!({"from":pins[0],"to":pins[1]}));
+    let layers = copper(&s);
+    let project = s.project().unwrap();
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":project.net_registry.records[0].id});
+    (s, layers, target)
+}
+
+/// A track whose ends both lie in cutouts of a hatched zone still crosses the hatched copper
+/// between them, so it is unsupported.
+#[test]
+fn a_track_between_cutouts_of_a_hatched_plane_is_unsupported() {
+    let (mut s, layers, target) = zone_fixture();
+    let track = track(&mut s, layers[0], 360_000);
+    let mm = |x: i64, y: i64| json!({"x_nm":x*1_000_000,"y_nm":y*1_000_000});
+    let points = [mm(-5, 30), mm(15, 30), mm(15, 50), mm(-5, 50)];
+    let holes = [[mm(-1, 39), mm(1, 39), mm(1, 41), mm(-1, 41)], [mm(9, 39), mm(11, 39), mm(11, 41), mm(9, 41)]];
+    let options = Options { hatch: Some(Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..Options::default() };
+    apply(&mut s, ADD_ZONE, json!({"layer":layers[1],"target":target,"points":points,"holes":holes,"options":options}));
+    let report = estimate(&mut s, json!({"track":track})).unwrap();
+    assert_eq!(report["status"], "unsupported", "{report}");
 }
 
 /// Malformed requests are refused before any estimate.
