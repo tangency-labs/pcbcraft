@@ -24049,6 +24049,13 @@
           "dry_run": {
             "type": "boolean"
           },
+          "end_converge": {
+            "enum": [
+              "pads",
+              "pair"
+            ],
+            "type": "string"
+          },
           "end_negative": {
             "additionalProperties": false,
             "properties": {
@@ -24098,6 +24105,29 @@
             "format": "uuid",
             "type": "string"
           },
+          "layer_changes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "maximum": 255,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "layer": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "at",
+                "layer"
+              ],
+              "type": "object"
+            },
+            "maxItems": 255,
+            "type": "array"
+          },
           "pair": {
             "format": "uuid",
             "maxLength": 36,
@@ -24106,6 +24136,13 @@
               "const": "00000000-0000-0000-0000-000000000000"
             },
             "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+            "type": "string"
+          },
+          "start_converge": {
+            "enum": [
+              "pads",
+              "pair"
+            ],
             "type": "string"
           },
           "start_negative": {
@@ -24143,6 +24180,16 @@
               "pad"
             ],
             "type": "object"
+          },
+          "via_diameter_nm": {
+            "maximum": 10000000,
+            "minimum": 50001,
+            "type": "integer"
+          },
+          "via_drill_nm": {
+            "maximum": 9999999,
+            "minimum": 50000,
+            "type": "integer"
           },
           "width_nm": {
             "maximum": 10000000,
@@ -28017,6 +28064,16 @@
                   "required": [
                     "to"
                   ]
+                },
+                {
+                  "required": [
+                    "group"
+                  ]
+                },
+                {
+                  "required": [
+                    "member"
+                  ]
                 }
               ]
             },
@@ -28026,13 +28083,62 @@
           },
           {
             "not": {
-              "required": [
-                "add_length_nm"
+              "anyOf": [
+                {
+                  "required": [
+                    "group"
+                  ]
+                },
+                {
+                  "required": [
+                    "member"
+                  ]
+                },
+                {
+                  "required": [
+                    "add_length_nm"
+                  ]
+                }
               ]
             },
             "required": [
               "target_length_nm",
               "target"
+            ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "target_length_nm"
+                  ]
+                },
+                {
+                  "required": [
+                    "target"
+                  ]
+                },
+                {
+                  "required": [
+                    "from"
+                  ]
+                },
+                {
+                  "required": [
+                    "to"
+                  ]
+                },
+                {
+                  "required": [
+                    "add_length_nm"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "group",
+              "member"
             ]
           }
         ],
@@ -28091,12 +28197,87 @@
             "minimum": 0,
             "type": "integer"
           },
+          "group": {
+            "format": "uuid",
+            "type": "string"
+          },
           "layout": {
             "enum": [
               "spread",
               "packed"
             ],
             "type": "string"
+          },
+          "member": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "net"
+                  },
+                  "net": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "net"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "from": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "footprint": {
+                        "pattern": "^footprint-[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      "pad": {
+                        "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "footprint",
+                      "pad"
+                    ],
+                    "type": "object"
+                  },
+                  "kind": {
+                    "const": "path"
+                  },
+                  "to": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "footprint": {
+                        "pattern": "^footprint-[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      "pad": {
+                        "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "footprint",
+                      "pad"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "from",
+                  "to"
+                ],
+                "type": "object"
+              }
+            ]
           },
           "side": {
             "enum": [
