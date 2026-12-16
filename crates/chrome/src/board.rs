@@ -225,9 +225,12 @@ pub fn routing_clearance(p: &Painter, [a, b]: [Pos2; 2], width: f32, clearance: 
 /// round, like the ends of the track it becomes.
 pub fn routing_path(p: &Painter, mut points: Vec<Pos2>, width: f32, clearance: Option<f32>, color: Color32) {
     // Points closer than this make spikes in a wide see-through line, as where two arcs almost meet.
+    let first = points.first().copied();
     let last = points.last().copied();
     points.dedup_by(|next, kept| next.distance(*kept) < 0.25);
-    if let (Some(last), Some(end)) = (last, points.last_mut()) {
+    if points.len() == 1 && first != last {
+        points.extend(last);
+    } else if let (Some(last), Some(end)) = (last, points.last_mut()) {
         *end = last;
     }
     if points.len() < 2 {

@@ -581,7 +581,7 @@ route, and the command turns it into two coupled tracks and checks them.
   `positive_side` reports it, looking along the centerline from its first point on screen.
 - **Fan-in and fan-out.** Each track leaves its start pad straight along the centerline until it
   is clear of the pad, steps onto its line at 45°, and the pair runs at its gap from there. With a
-  corner radius the step is two opposite arcs, as a sideways step has them.
+  corner radius the step normally uses two opposite arcs. A transition stays sharp when convergence is set to `"pair"` or a rounded escape cannot clear adjacent copper.
   Where the centerline starts between the pads, the coupled run starts later to make room for
   that; on a short first segment the straight part shrinks, then the step is taken inside the
   pad. With
@@ -770,8 +770,7 @@ The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `
 is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
 radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
-refused with a radius, because loop removal does not follow arcs: add the route without one, then
-round it with [`pcb.round_track_corners`](round-corners.md). A board with teardrops refuses a corner radius on a route with a corner
+refused with a radius, because loop removal does not follow arcs. Omit `remove_loops` for a rounded route. A board with teardrops refuses a corner radius on a route with a corner
 to round, as it does every arc edit; a straight route is added as drawn. The `prefix` of a circular guide takes no radius.
 
 In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the

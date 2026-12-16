@@ -3343,7 +3343,9 @@ impl PcbApp {
             }
             // A pair route in progress has first access to its keys, before a shortcut saved for
             // one of them could replace the tool and drop the route.
-            if self.views.active.board.tracks.pair.routing() && !self.views.active.board.tracks.tool {
+            if (self.views.active.board.tracks.pair.routing() || self.views.active.board.tracks.bundle.progress().0 > 0)
+                && !self.views.active.board.tracks.tool
+            {
                 self.pair_tool_keys(ctx, route_keys);
             }
             if self.keymap.consume(ctx, keymap::BOARD_ROUTE_GROUP) {
@@ -3383,7 +3385,7 @@ impl PcbApp {
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
             } else if (self.views.active.board.tracks.pair.tool && !self.views.active.board.tracks.pair.routing())
-                || self.views.active.board.tracks.bundle.tool
+                || (self.views.active.board.tracks.bundle.tool && self.views.active.board.tracks.bundle.progress().0 == 0)
             {
                 self.pair_tool_keys(ctx, route_keys);
             }

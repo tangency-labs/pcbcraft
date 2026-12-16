@@ -299,7 +299,7 @@ fn a_dry_run_lists_reduced_corners_and_loop_removal_is_refused() {
     );
     assert!(reply.get("arc_ids").is_none() && reply.get("track_ids").is_none(), "nothing was created: {reply}");
     let refused = run(&mut s, ADD_TRACKS, route(json!({"remove_loops": true}))).unwrap_err().to_string();
-    assert!(refused.contains("pcb.round_track_corners"), "{refused}");
+    assert!(refused.contains("Omit remove_loops") && !refused.contains("pcb.round_track_corners"), "{refused}");
     assert_eq!(s.revision(), revision);
 }
 
@@ -360,4 +360,36 @@ fn a_straight_route_with_a_radius_is_added_on_a_board_with_teardrops() {
         run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 100_000, "points": bent, "corner_radius_nm": 2 * MM})).unwrap_err().to_string();
     assert!(refused.contains(UNSUPPORTED), "{refused}");
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+#[test]
+fn a_held_corner_releases_its_share_to_the_next_bend() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let corner = p(-50., -30.);
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"points":[p(-45.,-35.),corner]})).unwrap();
+    let reply = rounded(&mut s, &[p(-60., -30.), corner, p(-50., -28.), p(-40., -28.)], 1_500_000);
+    assert_eq!(arcs(&s, &reply).iter().map(radius).collect::<Vec<_>>(), [1_500_000]);
+}
+
+#[test]
+fn checked_radii_distinguish_repeated_positions_on_different_layers() {
+    let s = routed_fixture();
+    let layers = copper_layers(&s);
+    let path = [p(-60., -30.), p(-50., -30.), p(-50., -20.), p(-40., -20.), p(-40., -30.), p(-50., -30.), p(-50., -40.)];
+    let segments: Vec<_> = path
+        .windows(2)
+        .enumerate()
+        .map(|(i, ends)| Track {
+            id: Uuid::nil(),
+            locked: false,
+            layer: layers[usize::from(i >= 3)],
+            width_nm: 250_000,
+            start: ends[0],
+            end: ends[1],
+        })
+        .collect();
+    let drawn = preview(&segments, MM, &[(1, 0)]);
+    assert!(!drawn.arcs.iter().any(|(i, _)| *i == 1));
+    assert!(drawn.arcs.iter().any(|(i, _)| *i == 5));
 }

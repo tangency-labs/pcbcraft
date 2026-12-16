@@ -273,6 +273,12 @@ pub(super) fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, sty
     (points.iter().copied().chain(line[drawn.len()..].iter().copied()).collect(), steps.to_vec())
 }
 
+/// The final drawn leg may be the diagonal part of a sideways step.
+pub(super) fn incoming(points: &[Point], steps: &[SidewaysStep], sizes: Sizes) -> Option<(f64, f64)> {
+    let drawn = pair_centerline(points, steps, sizes.span_nm, sizes.radius_nm).ok()?;
+    run_direction(&drawn, &[], drawn.len().checked_sub(2)?)
+}
+
 /// As [`course_to`], from a last vertex that has a via pair. A route runs straight on from one, so the
 /// other leg order is taken when only that does, and a free point (`extend`) beside the line moves
 /// onto it. End pads stay where they are, and so does a point behind the via pair; the command
@@ -280,7 +286,7 @@ pub(super) fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, sty
 pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
     let chosen = course_to(points, steps, to, style, extend);
     let at = points.len().saturating_sub(1);
-    let Some(d) = at.checked_sub(1).and_then(|segment| run_direction(points, steps, segment)) else { return chosen };
+    let Some(d) = incoming(points, steps, style.sizes) else { return chosen };
     let straight_on = |(line, steps): &(Vec<Point>, Vec<SidewaysStep>)| {
         // An early step with sharp corners bends at its own start, so the drawn line decides.
         let drawn = pair_centerline(line, steps, style.sizes.span_nm, style.sizes.radius_nm).unwrap_or_else(|_| line.clone());
@@ -403,9 +409,10 @@ pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView
     for footprint in view.footprints() {
         let id = footprint.id.clone();
         for pad in footprint.pads {
-            let Some(land) = pad.copper_land_on(layer) else { continue };
-            let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
-            let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
+            let over = pad.copper_land_on(layer).is_some_and(|land| {
+                let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
+                egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free)
+            });
             let Some(center) = pad.contact_on(layer) else { continue };
             let distance = camera.screen(center, rect).distance(pointer);
             let rank = if over { 0. } else { distance };
@@ -585,5 +592,12 @@ mod tests {
             let steps = course_from_via(&fixed, &[], p(9_000_000, 1_000_000), style, true).1;
             assert_eq!(steps, [SidewaysStep { at: 1, early: false }], "flipped {flipped}");
         }
+    }
+
+    #[test]
+    fn late_sharp_step_enters_the_vias_diagonally() {
+        let line = [p(0, 0), p(5_000_000, 0), p(9_000_000, 1_000_000)];
+        let (x, y) = incoming(&line, &[SidewaysStep { at: 1, early: false }], sizes(0)).unwrap();
+        assert!(x > 0. && (x - y).abs() < 1e-9);
     }
 }
