@@ -128,6 +128,34 @@ fn unconnected_findings_name_legacy_nets_by_their_terminal() {
     assert_eq!(json!(job_report(&s)), json!(report));
 }
 
+/// Hatch lines narrower than the minimum track width, as import or a later rule change can
+/// leave them, are a track width finding on the zone; lines at the minimum pass.
+#[test]
+fn hatch_lines_below_the_minimum_track_width_are_reported() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let front = copper_layers(&s)[0];
+    let pad = {
+        let line = view(&s).ratsnest().unwrap().lines[0].clone();
+        format!("{}:{}", line.from.footprint, line.from.pad.number.as_str())
+    };
+    let target = view(&s).net_class_target_for_copper(&pad).unwrap().unwrap();
+    let hatch = crate::board::zones::Hatch { line_width_nm: 200_000, gap_nm: 500_000, angle_mdeg: 0 };
+    let options = crate::board::zones::Options { hatch: Some(hatch), ..Default::default() };
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"layer":front,"target":target,"points":[p(0,0),p(5_000_000,0),p(5_000_000,5_000_000),p(0,5_000_000)],"options":options,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let zone = view(&s).zones()[0].id.to_string();
+    let on_zone = |report: &Report| report.violations.iter().filter(|v| v.kind == Kind::TrackWidth && v.items == [zone.clone()]).count();
+    assert_eq!(on_zone(&check(&s)), 0, "0.2 mm meets the 0.15 mm minimum");
+    let strict = view(&s).check_design(Rules { min_track_width_nm: 250_000, ..Rules::default() });
+    assert_eq!(on_zone(&strict), 1);
+    assert!(strict.violations.iter().any(|v| v.message.starts_with("Hatch lines are 0.200 mm wide")), "{:#?}", strict.violations);
+}
+
 /// A thin track through the 0.45 mm gap between two nets' lands is 0.175 mm from each, below a
 /// 0.2 mm clearance, so both pairs are reported; a 0.15 mm rule accepts it.
 #[test]
