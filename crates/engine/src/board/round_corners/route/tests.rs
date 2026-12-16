@@ -345,7 +345,10 @@ fn a_straight_route_with_a_radius_is_added_on_a_board_with_teardrops() {
     run(&mut s, EDIT_TEARDROPS, json!({"board": intent.board.board, "edits": {"add": [Record::from(intent)], "remove": []}})).unwrap();
     assert!(!view(&s).teardrops().is_empty());
 
-    let straight = rounded(&mut s, &[p(-60., -35.), p(-50., -35.)], 2 * MM);
+    // Straight via teardrops ask every route for explicit copper dimensions.
+    let straight =
+        run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 100_000, "points": [p(-60., -35.), p(-50., -35.)], "corner_radius_nm": 2 * MM}))
+            .unwrap();
     assert_eq!(straight["track_ids"].as_array().unwrap().len(), 1, "{straight}");
     // The radius report is kept: no arcs, no reduced corners.
     assert_eq!((&straight["arc_ids"], &straight["reduced_corners"]), (&json!([]), &json!([])), "{straight}");
@@ -353,7 +356,8 @@ fn a_straight_route_with_a_radius_is_added_on_a_board_with_teardrops() {
 
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let bent = [p(-60., -30.), p(-50., -30.), p(-45., -25.)];
-    let refused = run(&mut s, ADD_TRACKS, json!({"layer": layer, "points": bent, "corner_radius_nm": 2 * MM})).unwrap_err().to_string();
+    let refused =
+        run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 100_000, "points": bent, "corner_radius_nm": 2 * MM})).unwrap_err().to_string();
     assert!(refused.contains(UNSUPPORTED), "{refused}");
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
