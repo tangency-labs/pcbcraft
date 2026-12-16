@@ -832,6 +832,73 @@ fn tied_plane_with_pullback_tracks_outline_edits_in_same_undo_step_until_broken(
     s.apply(SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"points":custom})).unwrap();
     assert_eq!(view(&s).zones()[0].points, custom);
     assert_eq!(view(&s).zones()[0].net, net);
+
+    // A positional record must not turn the independent polygon back into a generated one.
+    let malformed = json!({"board":board,"expected_revision":s.revision(),"zone":zone_id,"outline_tie":[500_000]});
+    assert!(matches!(refuses(&mut s, SET_ZONE, &malformed), CommandError::InvalidParams(_)));
+    assert_eq!(view(&s).zones()[0].points, custom);
+    assert_eq!(view(&s).zones()[0].outline_tie, None);
+}
+
+/// A follower's cutout is temporarily outside translated stock, but inside the completed move.
+#[test]
+fn tied_plane_move_resolves_the_profile_after_dimension_followers() {
+    use crate::board::{
+        clipboard::BoardSelection,
+        definition::USER_ARTWORK_FORMAT,
+        movement::{MOVE_ITEMS, MovePlan},
+        relations::{
+            commands::EDIT,
+            tests::{add, pick, run},
+        },
+    };
+    let (mut s, layer, _, _) = fixture();
+    drawing(&mut s, &STOCK, true);
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let follower = board.footprints().iter().position(|f| f.x_nm == 0).unwrap();
+    let leader = board.footprints().iter().position(|f| f.x_nm == 16_000_000).unwrap();
+    let leader_id = format!("footprint-{}", board.footprints()[leader].id);
+    let key = board.footprints()[follower].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.to_owned();
+    // The shared definition puts the leftmost cutout at X = -4..-3 mm, inside stock starting at -5 mm.
+    definition.outline_cutouts = vec![[(-4, 2), (-3, 2), (-3, 3), (-4, 3)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 }).to_vec()];
+    s.open_snapshot(Arc::new(project));
+    let a = pick(&mut s, leader, "fp.origin", None);
+    let b = pick(&mut s, follower, "fp.origin", None);
+    let relation = add(&mut s, "horizontal", a, b);
+    run(&mut s, EDIT, json!({"id":relation,"edit":{"driving":true}})).unwrap();
+    let mut args = params(&s, layer, Options::default());
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    accept(&mut s, args, &review);
+    let source = s.snapshot().unwrap();
+    let items = json!({"drawings":[view(&s).drawings()[0].id],"footprints":[leader_id]});
+    let plan = MovePlan::new(source.clone(), view(&s).target, BoardSelection::parse(&items).unwrap()).unwrap();
+    let delta = Point { x_nm: 3_000_000, y_nm: 0 };
+    assert!(plan.at(delta).is_err(), "without followers the cutout is outside stock");
+    assert!(plan.connected_at(delta).is_err());
+    for preserve in [false, true] {
+        let shown = plan.followed_at(delta, preserve).unwrap();
+        assert_eq!(shown.board.footprints()[follower].x_nm, delta.x_nm);
+        assert_eq!(shown.board.zones[0].points[0].x_nm, -1_500_000);
+        let mut request = json!({"items":items,"expected_revision":s.revision(),"dx_nm":delta.x_nm,"dy_nm":0,"preserve_contacts":preserve});
+        let revision = s.revision();
+        s.apply(MOVE_ITEMS, &request).unwrap();
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(s.project().unwrap().board, shown.board);
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(s.project().unwrap().board, source.board);
+
+        // The dimension carries X only: shifting stock up too leaves the cutout outside for real.
+        let invalid = Point { y_nm: 12_000_000, ..delta };
+        assert!(plan.followed_at(invalid, preserve).unwrap_err().to_string().contains("cutout"));
+        request["dy_nm"] = json!(invalid.y_nm);
+        request["expected_revision"] = json!(s.revision());
+        assert!(refuses(&mut s, MOVE_ITEMS, &request).to_string().contains("cutout"));
+    }
 }
 
 /// Outline-tied planes persist under board format 94 (`TIED_PLANE_BOARD_FORMAT`), keeping untied
@@ -900,6 +967,39 @@ fn tied_plane_persists_in_board_format_94_and_reverts_when_broken() {
     let broken_docs = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(format_of(&broken_docs), baseline_format);
     assert_eq!(encode_documents(decode_documents(&broken_docs).unwrap()).unwrap(), broken_docs);
+}
+
+/// The stored polygon must represent the authored inset, regardless of start vertex or winding.
+#[test]
+fn tied_plane_decode_checks_stored_geometry_and_record_shape() {
+    let (mut s, layer, _, _) = fixture();
+    drawing(&mut s, &STOCK, true);
+    let mut args = params(&s, layer, Options::default());
+    args["pullback_nm"] = json!(500_000);
+    args["tie_to_outline"] = json!(true);
+    let review = preview(&mut s, &args);
+    accept(&mut s, args, &review);
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&saved);
+    let decode = |edit: fn(&mut Value)| {
+        let mut docs = saved.clone();
+        let mut board: Value = serde_json::from_slice(&docs[&path]).unwrap();
+        edit(&mut board);
+        docs.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+        decode_documents(&docs)
+    };
+    decode(|b| b["zones"][0]["points"].as_array_mut().unwrap().rotate_left(1)).unwrap();
+    decode(|b| b["zones"][0]["points"].as_array_mut().unwrap().reverse()).unwrap();
+    let mismatch = decode(|b| b["zones"][0]["outline_tie"]["pullback_nm"] = json!(1_000_000)).unwrap_err();
+    assert!(mismatch.contains("points do not match"), "{mismatch}");
+    let missing = decode(|b| {
+        b.as_object_mut().unwrap().remove("graphics");
+    })
+    .unwrap_err();
+    assert!(missing.contains("closed Board Outline"), "{missing}");
+    let positional = decode(|b| b["zones"][0]["outline_tie"] = json!([500_000])).unwrap_err();
+    assert!(positional.contains("outline_tie object"), "{positional}");
+    assert!(decode(|b| b["zones"][0]["outline_tie"] = Value::Null).is_err());
 }
 
 /// Pullback inset handles L-shaped concave outlines, collapsed short edges via planar fallback,

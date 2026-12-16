@@ -3033,6 +3033,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    if tied_plane_format {
+        crate::board::plane_zone::validate_stored_ties(project_data).map_err(|e| format!("board.json: {e}"))?;
+    }
     if let Some(groups) = board.matching_groups {
         Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
         crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;

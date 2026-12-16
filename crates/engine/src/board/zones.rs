@@ -175,10 +175,34 @@ impl SettingWarning {
 
 /// Links a plane zone's outer outline to the Board Outline at a fixed inward pullback.
 /// While present, any Board Outline edit regenerates this zone's outline in the same undo step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct OutlineTie {
     pub pullback_nm: i64,
+}
+
+// Both the command and native record require named fields, never a positional array.
+impl<'de> Deserialize<'de> for OutlineTie {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct TieObject;
+        impl<'de> serde::de::Visitor<'de> for TieObject {
+            type Value = OutlineTie;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an outline_tie object with pullback_nm")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<OutlineTie, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Record {
+                    pullback_nm: i64,
+                }
+                let Record { pullback_nm } = Record::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(OutlineTie { pullback_nm })
+            }
+        }
+        de.deserialize_map(TieObject)
+    }
 }
 
 impl OutlineTie {

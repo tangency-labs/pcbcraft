@@ -202,6 +202,22 @@ pub(super) fn outline_polygon_for_pullback(view: BoardView<'_>, pullback_nm: i64
     inset_exterior_polygon(&exterior, pullback_nm)
 }
 
+/// Check stored points against the complete native board, not against an intermediate edit or
+/// during stepped per-zone validation. A tie must never silently change copper on reopen.
+pub(crate) fn validate_stored_ties(project: &Project) -> Result<(), String> {
+    let view = project.board_target().and_then(|target| project.board_view(target)).ok_or("Missing board for outline-tied zone.")?;
+    let exterior = view.closed_stock_exterior()?;
+    for zone in &project.board.zones {
+        if let Some(tie) = zone.outline_tie {
+            let expected = inset_exterior_polygon(&exterior, tie.pullback_nm)?;
+            if !same_polygon(&zone.points, &expected) {
+                return Err(format!("Zone {} points do not match its outline_tie pullback from the Board Outline.", zone.id));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Synchronize every outline-tied zone on `next` whenever the Board Outline changed relative to
 /// `previous`. Runs inside the same undoable transaction; any refusal rolls back the whole edit.
 pub(crate) fn sync_tied_zones(previous: &Project, next: &mut Project) -> Result<(), CommandError> {
