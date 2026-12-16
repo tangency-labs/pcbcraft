@@ -1,5 +1,6 @@
 //! Two segments per session, plus the preceding session. Keep the writer lock across
 //! rotations so a second desktop cannot truncate a running editor's log.
+use super::Review;
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -39,19 +40,11 @@ fn remove(path: &Path) -> io::Result<()> {
 }
 
 /// Read or discard a previous run without initiating a new logging session.
-pub(super) fn review_closed(dir: &Path, clear: bool) -> io::Result<String> {
+pub(super) fn review_closed(dir: &Path, action: Review, session: &str) -> io::Result<String> {
     if !dir.try_exists()? {
         return Ok(String::new());
     }
-    let mut disk = Log::acquire(dir)?;
-    let mut text = disk.review(clear)?;
-    if !clear && let Some(session) = disk.marker()? {
-        text.push_str(&format!("session.interrupted previous={session} cause=unknown\n"));
-    }
-    if clear {
-        disk.finish()?;
-    }
-    Ok(text)
+    Log::acquire(dir)?.review(action, session)
 }
 
 impl Log {
@@ -135,28 +128,42 @@ impl Log {
         Ok(())
     }
 
-    /// Read oldest first. Clear in place when recording so new events stay visible.
-    pub(super) fn review(&mut self, clear: bool) -> io::Result<String> {
-        let mut text = String::new();
-        for name in [PREVIOUS, OLDER, CURRENT] {
-            let path = self.dir.join(name);
-            if clear {
-                if name == CURRENT
-                    && let Some(file) = &self.file
-                {
-                    file.set_len(0)?;
-                    self.size = 0;
-                } else {
-                    remove(&path)?;
-                }
-            } else {
-                text.push_str(&read(&path, if name == PREVIOUS { 2 * LIMIT } else { LIMIT })?);
-            }
+    /// Read and check the reviewed snapshot under the same writer lock as deletion.
+    /// A live connection can request this session only, even after recording stops.
+    pub(super) fn review(&mut self, action: Review, session: &str) -> io::Result<String> {
+        let mut recent = read(&self.dir.join(OLDER), LIMIT)?;
+        recent.push_str(&read(&self.dir.join(CURRENT), LIMIT)?);
+        if matches!(action, Review::Session) {
+            let field = format!("session={session}");
+            return Ok(recent.split_inclusive('\n').filter(|line| line.split_whitespace().nth(2) == Some(field.as_str())).collect());
         }
-        if clear {
-            remove(&self.dir.join("previous.tmp"))?;
+
+        let mut text = read(&self.dir.join(PREVIOUS), 2 * LIMIT)?;
+        // A stop between publishing previous.log and creating the rollover marker
+        // leaves both intact source segments alongside their exact combined copy.
+        if text != recent {
+            text.push_str(&recent);
         }
-        Ok(text)
+        if self.file.is_none()
+            && let Some(id) = self.marker()?
+        {
+            text.push_str(&format!("session.interrupted previous={id} cause=unknown\n"));
+        }
+        let Review::Clear(expected) = action else { return Ok(text) };
+        if expected.is_empty() || expected != text {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        for name in [PREVIOUS, OLDER, "previous.tmp"] {
+            remove(&self.dir.join(name))?;
+        }
+        if let Some(file) = &self.file {
+            file.set_len(0)?;
+            self.size = 0;
+        } else {
+            remove(&self.dir.join(CURRENT))?;
+            self.finish()?;
+        }
+        Ok(String::new())
     }
 
     pub(super) fn finish(&mut self) -> io::Result<()> {

@@ -38,10 +38,16 @@ struct Logger {
     backend: OnceLock<&'static str>,
 }
 
+enum Review {
+    Session,
+    All,
+    Clear(String),
+}
+
 enum Message {
     Event(u128, usize, String),
     Settings(usize, usize),
-    Review { clear: bool, reply: SyncSender<Result<String, &'static str>> },
+    Review { action: Review, reply: SyncSender<Result<String, &'static str>> },
     Shutdown(SyncSender<()>),
 }
 
@@ -294,13 +300,16 @@ impl<'a, W: Write> Output<'a, W> {
                     self.configure(stderr, file, false);
                     self.log.applying.store(false, Ordering::Release);
                 }
-                Ok(Message::Review { clear, reply }) => {
+                Ok(Message::Review { action, reply }) => {
                     let result = match (&mut self.disk, &self.log.path) {
-                        (Some(disk), _) => disk.review(clear),
-                        (_, Some(path)) => files::review_closed(path, clear),
+                        (Some(disk), _) => disk.review(action, &self.session),
+                        (_, Some(path)) => files::review_closed(path, action, &self.session),
                         _ => Err(std::io::ErrorKind::NotFound.into()),
                     };
-                    let _ = reply.send(result.map_err(|_| "Could not access local logs. Check permissions and other running windows."));
+                    let _ = reply.send(result.map_err(|e| match e.kind() {
+                        std::io::ErrorKind::InvalidInput => "Logs changed. Review them again before clearing.",
+                        _ => "Could not access local logs. Check permissions and other running windows.",
+                    }));
                 }
                 Ok(Message::Shutdown(done)) => {
                     self.write(now(), INFO, "session.shutdown");

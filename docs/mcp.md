@@ -723,8 +723,12 @@ report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#place
 Open **Report a bug → Local diagnostics** and set **Log file** to **INFO**
 before reproducing a problem. Choose **Review / refresh** to read the latest
 events, then **Copy log** or **Export log** to share that snapshot. Logs stay
-separate from the GitHub draft. **Clear** removes the retained logs after
-confirmation. Recording continues until the worker applies **OFF** or you quit.
+separate from the GitHub draft. While live MCP is enabled or the Assistant is connected,
+the dialog only shows events from this desktop session and disables **Clear**.
+Disable live MCP and disconnect the Assistant to review earlier sessions. **Clear** asks for confirmation and
+deletes the reviewed logs only if they have not changed. If another session
+writes new events, refresh the preview before confirming again.
+Recording continues until the worker applies **OFF** or you quit.
 If a file write or a redirected stderr stream stalls, the dialog shows that
 settings, review or deletion are pending. The editor can still accept edits.
 
@@ -756,7 +760,8 @@ and editor events, then follow `operation` from the save request to the
 file worker result. A reply acknowledges starting a save. If the editor exits
 before it observes completion, it records `outcome=unknown`. A timeout alone
 also leaves the outcome unknown. A later `mcp.cancelled` for the same request
-can confirm cancellation. For folder archives, `file.save` records publication
+confirms the editor cancelled the request, even if it queued its reply just
+after the socket stopped listening. For folder archives, `file.save` records publication
 and `file.archive_cleanup` records the separate attempt to move the source to Trash.
 Check the saved project before retrying. A missing shutdown marker leaves
 the cause unknown. A late heartbeat means a paint or background logic callback
@@ -768,8 +773,8 @@ With the report dialog open, use `ui.handles` with the prefix
 `dialog:report_issue:diagnostics`. Click that handle to expand the section.
 The `:stderr` and `:file` menus expose choices such as `:stderr:warn` while
 open. The `:review` action loads a snapshot for `:copy` or `:export`.
-Export opens the native file picker. The `:clear` action requires a second
-click on `:confirm_clear` or `:cancel_clear` before the dialog proceeds.
+Export opens the native file picker. The `:clear` action stays disabled during
+live automation.
 
 The event log uses catalog names, stable error codes and numeric IDs. It
 omits prompts, credentials, project contents, paths and raw arguments.

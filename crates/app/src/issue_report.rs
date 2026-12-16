@@ -35,7 +35,7 @@ pub(crate) struct Draft {
     /// The outcome of the latest handoff, shown under the actions.
     pub notice: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
-    diagnostics: crate::diagnostics::Panel,
+    pub(super) diagnostics: crate::diagnostics::Panel,
     saving: Option<Receiver<Result<&'static str, String>>>,
     /// Captures the exact file text without opening an OS picker during a UI test.
     #[cfg(test)]
