@@ -221,6 +221,12 @@ impl Chat {
     /// or a model endpoint that PCBCraft talks to itself with its stored key. The bridge needs
     /// `pcbcraft-cli` beside the app; without it the agent can talk but not reach the project.
     pub(super) fn connect(&mut self, ctx: &egui::Context, entry: Entry) {
+        // A failed key lookup or working-directory setup can leave the report
+        // open without ever starting an endpoint or attaching a backend.
+        if let Err(error) = crate::diagnostics::revoke_pending_clear() {
+            self.state = State::Failed(error.to_string());
+            return;
+        }
         self.disconnect();
         let key = match (entry.kind.is_api() && entry.key).then(|| super::host::endpoint_key(&entry.id, &entry.base_url)) {
             None => None,

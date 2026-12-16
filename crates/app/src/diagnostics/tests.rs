@@ -225,3 +225,30 @@ fn connection_cannot_open_during_deletion_or_reuse_an_old_preview() {
     log.revoke_pending_clear().unwrap();
     assert!(!refreshed.valid());
 }
+
+#[test]
+fn partial_segments_keep_sessions_separate_during_review_and_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let previous = "1 INFO session=A partial";
+    let older = "2 INFO session=B partial";
+    let current = "3 INFO session=C event\n";
+    let review = |id| files::review_closed(path, Review::Session, id).unwrap();
+    std::fs::write(path.join("previous.log"), previous).unwrap();
+    std::fs::write(path.join("desktop.1.log"), older).unwrap();
+    std::fs::write(path.join("desktop.log"), current).unwrap();
+    assert_eq!(review("A"), format!("{previous}\n"));
+    assert_eq!(review("B"), format!("{older}\n"));
+    assert_eq!(review("C"), current);
+
+    let repaired = format!("{older}\n{current}");
+    for archive in [format!("{older}{current}"), repaired.clone()] {
+        std::fs::write(path.join("previous.log"), archive).unwrap();
+        assert_eq!(files::review_closed(path, Review::All, "D").unwrap(), repaired);
+        assert_eq!(review("B"), format!("{older}\n"));
+        assert_eq!(review("C"), current);
+    }
+    let (mut disk, _) = files::Log::open(path, "D").unwrap();
+    assert_eq!(disk.review(Review::Session, "B").unwrap(), format!("{older}\n"));
+    assert_eq!(disk.review(Review::Session, "C").unwrap(), current);
+}

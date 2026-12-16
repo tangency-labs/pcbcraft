@@ -31,6 +31,15 @@ fn read(path: &Path, limit: u64) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// A failed write can leave the last record without its newline. Keep the next
+/// segment's first record separate before archiving or matching session fields.
+fn append_segment(text: &mut String, next: &str) {
+    if !text.is_empty() && !text.ends_with('\n') && !next.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(next);
+}
+
 /// Treat missing segments as already cleared and surface other failures.
 fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
@@ -88,7 +97,7 @@ impl Log {
         let mut disk = Self::acquire(dir)?;
         let prior = disk.marker()?.filter(|id| id != session);
         let mut recent = read(&dir.join(OLDER), LIMIT)?;
-        recent.push_str(&read(&dir.join(CURRENT), LIMIT)?);
+        append_segment(&mut recent, &read(&dir.join(CURRENT), LIMIT)?);
         let field = format!("session={session}");
         if !recent.is_empty() && recent.lines().next_back().and_then(|l| l.split_whitespace().nth(2)) != Some(field.as_str()) {
             let tmp = dir.join("previous.tmp");
@@ -131,13 +140,19 @@ impl Log {
     /// Read and check the reviewed snapshot under the same writer lock as deletion.
     /// A live connection can request this session only, even after recording stops.
     pub(super) fn review(&mut self, action: Review, session: &str) -> io::Result<String> {
-        let mut recent = read(&self.dir.join(OLDER), LIMIT)?;
-        recent.push_str(&read(&self.dir.join(CURRENT), LIMIT)?);
-        let mut text = read(&self.dir.join(PREVIOUS), 2 * LIMIT)?;
-        // A stop between publishing previous.log and creating the rollover marker
-        // leaves both intact source segments alongside their exact combined copy.
-        if text != recent {
-            text.push_str(&recent);
+        let older = read(&self.dir.join(OLDER), LIMIT)?;
+        let current = read(&self.dir.join(CURRENT), LIMIT)?;
+        // An archive can contain two full segments plus one repaired newline.
+        let mut text = read(&self.dir.join(PREVIOUS), 2 * LIMIT + 1)?;
+        // Interrupted rollover can leave a raw legacy archive or a repaired
+        // archive alongside its sources. Prefer the sources in either case.
+        let raw_duplicate = text.strip_prefix(&older) == Some(current.as_str());
+        let mut recent = older;
+        append_segment(&mut recent, &current);
+        if raw_duplicate || text == recent {
+            text = recent;
+        } else {
+            append_segment(&mut text, &recent);
         }
         if matches!(action, Review::Session) {
             let field = format!("session={session}");
@@ -147,7 +162,7 @@ impl Log {
         if self.file.is_none()
             && let Some(id) = self.marker()?
         {
-            text.push_str(&format!("session.interrupted previous={id} cause=unknown\n"));
+            append_segment(&mut text, &format!("session.interrupted previous={id} cause=unknown\n"));
         }
         let Review::Clear { expected, permit } = action else { return Ok(text) };
         if expected.is_empty() || expected != text {

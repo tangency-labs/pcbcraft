@@ -24,6 +24,13 @@ const TRACE: usize = 5;
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
+#[cfg(test)]
+#[cfg(unix)]
+pub(crate) fn preview_validity() -> impl Fn() -> bool {
+    let permit = LOGGER.get().unwrap().review_permit().unwrap();
+    move || permit.valid()
+}
+
 /// Connection startup must never wait for disk I/O on the UI thread.
 pub(crate) fn revoke_pending_clear() -> std::io::Result<()> {
     LOGGER.get().map_or(Ok(()), Logger::revoke_pending_clear)

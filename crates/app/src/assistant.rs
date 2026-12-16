@@ -1273,6 +1273,30 @@ mod chat_tests {
         PermissionOption { id: id.to_owned(), name: id.to_owned(), kind: kind.to_owned() }
     }
 
+    // Isolate the process-wide logger and force tempdir creation to fail before bind.
+    #[cfg(unix)]
+    #[test]
+    fn diagnostics_revoke_preview_before_assistant_workdir_failure() {
+        const CHILD: &str = "PCBCRAFT_TEST_ASSISTANT_WORKDIR_FAILURE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("TMPDIR", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let _guard = crate::diagnostics::start(None, None, None);
+        let valid = crate::diagnostics::preview_validity();
+        assert!(valid());
+        let mut chat = Chat::default();
+        chat.connect(&egui::Context::default(), entry());
+        assert!(matches!(chat.state, State::Failed(ref msg) if msg.contains("working folder")));
+        assert!(!valid());
+    }
+
     #[test]
     fn diagnostics_restrict_history_for_chat_without_endpoint() {
         let mut app = PcbApp::default();
