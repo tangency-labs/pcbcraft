@@ -1404,6 +1404,7 @@ mod tests {
                     course_from_via(&fixed, &[], beside, Style { bend: Bend { flipped, ..Bend::default() }, sizes, offset: false }, false).0.last(),
                     Some(&beside)
                 );
+                // Behind the via pair the route turns back along the line, to run under itself.
                 let behind = p(1_000_000, 2_000_000);
                 assert_eq!(
                     course_from_via(&fixed, &[], behind, Style { bend: Bend { flipped, ..Bend::default() }, sizes, offset: false }, true).0.last(),
