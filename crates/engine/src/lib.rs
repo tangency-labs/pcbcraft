@@ -2300,6 +2300,7 @@ impl Command {
         if self.id == ADD_TRACKS {
             schema["if"] = json!({"required":["segment_widths_nm"]});
             schema["then"] = board::track::segment_width_arity_schema();
+            schema["not"] = json!({"required":["corner_radius_nm","remove_loops"],"properties":{"remove_loops":{"const":true}}});
         }
         if self.id == ROUTE_PAIR {
             // End pads fan out both tracks or neither.
@@ -4687,7 +4688,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_TRACKS,
         title: "Route Track",
-        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`, and with `corner_radius_nm` the new arcs as `arc_ids`.",
+        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`, and with `corner_radius_nm` the new arcs as `arc_ids`. Omit `corner_radius_nm` when `remove_loops` is true.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
