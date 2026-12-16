@@ -379,6 +379,18 @@ fn the_plan_compares_the_asked_gap_and_counts_its_members() {
     assert_eq!(plan(&members[..1], &line, 200_000, |_, _| 200_000).unwrap_err(), Refusal::Count(1));
 }
 
+/// Moving the start inwards for the fans must not cost the bend beside it its room: where the
+/// moved start would leave the first segment too short for the lanes, the drawn start is kept and
+/// the fans join it sideways.
+#[test]
+fn moving_the_start_for_the_fans_keeps_the_room_for_a_bend() {
+    let member = |start| Member { start, end: None, width_nm: 200_000 };
+    let members = [member(p(0, 300_000)), member(p(0, -300_000))];
+    let line = [p(0, 0), p(300_000, 0), p(300_000, 10 * MM)];
+    let planned = plan(&members, &line, 200_000, |_, _| 200_000).unwrap();
+    assert!(planned.iter().all(|track| track.run[0].x_nm == 0), "{planned:?}");
+}
+
 #[test]
 fn a_clearance_only_candidate_cannot_narrow_the_coupled_run() {
     let member = |start| Member { start, end: None, width_nm: 200_000 };

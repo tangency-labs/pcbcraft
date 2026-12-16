@@ -634,6 +634,26 @@ fn the_tracks_converge_where_asked() {
     assert!(route(&mut f.s, req).unwrap_err().contains("pads or pair"));
 }
 
+/// Without a named convergence, copper in the way of the step out past the pad and of the 45° leg
+/// next to the pads makes the track converge next to the coupled run instead of being refused.
+#[test]
+fn an_obstructed_way_out_converges_next_to_the_pair() {
+    let mut f = fixture();
+    let pads: Vec<Point> = f.start.iter().map(|address| pad_center(&f.s, address)).collect();
+    let (x, y) = (pads[0].x_nm, (pads[0].y_nm + pads[1].y_nm) / 2);
+    let project = f.s.project().unwrap();
+    let net = project.differential_pairs()[0].negative;
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    let at = p(x + 800_000, pads[0].y_nm + 600_000);
+    apply(&mut f.s, crate::ADD_VIA, json!({"at":at,"target":target,"via_diameter_nm":500_000,"via_drill_nm":250_000}));
+    let mut req = request(&f, &[p(x + 2 * MM, y), p(x + 8 * MM, y)]);
+    req["dry_run"] = json!(true);
+    let reply = route(&mut f.s, req).unwrap();
+    let track = points(&reply, "positive");
+    assert_eq!((track[0], track[1].y_nm), (pads[0], pads[0].y_nm), "{track:?}");
+    assert!(track[1].x_nm - pads[0].x_nm > MM, "the 45° leg is next to the coupled run: {track:?}");
+}
+
 /// Foreign copper on the way is refused and named, with the board unchanged.
 #[test]
 fn refuses_and_names_a_foreign_obstacle() {
@@ -752,6 +772,35 @@ fn refuses_a_track_inside_its_net_class_edge_clearance() {
     let error = route(&mut f.s, params).unwrap_err();
     assert!(error.contains("positive track") && error.contains("6000000 nm edge clearance"), "{error}");
     assert_eq!(f.s.revision(), revision);
+}
+
+/// A route can turn straight back at a via pair and run back on the other layer: each track
+/// leaves its via on the same side as it came, so it runs under its own track, and the tracks
+/// never cross. Turning back without a via pair is still refused.
+#[test]
+fn turns_straight_back_at_a_via_pair() {
+    let mut f = fixture();
+    let [_, back] = [copper_layers(&f.s)[0], copper_layers(&f.s)[1]];
+    let centerline = [p(7 * MM, 6 * MM), p(15 * MM, 6 * MM), p(10 * MM, 6 * MM)];
+    let mut params = request(&f, &centerline);
+    params["layer_changes"] = json!([change(1, back)]);
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!(report["vias"].as_array().map(Vec::len), Some(1));
+    let ys = |member: &str, section: usize| -> Vec<i64> {
+        let points: Vec<Point> = serde_json::from_value(report[member]["sections"][section]["points"].clone()).unwrap();
+        points.iter().map(|point| point.y_nm).collect()
+    };
+    for member in ["positive", "negative"] {
+        let (front, back) = (ys(member, 0), ys(member, 1));
+        let side = |y: i64| (y - 6 * MM).signum();
+        let coupled = |ys: &[i64]| ys.iter().copied().filter(|y| (y - 6 * MM).abs() < MM).map(side).collect::<Vec<_>>();
+        let sides: Vec<i64> = coupled(&front).into_iter().chain(coupled(&back)).filter(|side| *side != 0).collect();
+        assert!(sides.windows(2).all(|pair| pair[0] == pair[1]), "{member} stays on its side: {front:?} {back:?}");
+    }
+    let plain = request(&f, &centerline);
+    let refused = route(&mut f.s, plain).unwrap_err();
+    assert!(refused.contains("more than 90°"), "{refused}");
 }
 
 /// A centerline vertex as a `layer_changes` row: the via pair at `at` takes both tracks to `layer`.
@@ -931,7 +980,7 @@ fn with_changes(f: &Fixture, centerline: &[Point], changes: Value, end: bool) ->
 }
 
 /// No via spans a layer that is not copper, a change must leave the current layer, a via
-/// pair needs the centerline to run straight on through it, and a change at the last point
+/// pair needs the centerline to run straight on or straight back through it, and a change at the last point
 /// cannot also fan out to end pads. Each is refused by name with the board unchanged.
 #[test]
 fn refuses_layer_changes_no_via_pair_can_make() {
@@ -1371,5 +1420,23 @@ fn a_via_pair_keeps_its_drills_out_of_existing_holes() {
         );
         assert_eq!(f.s.revision(), revision, "dry_run {dry_run}");
         assert_eq!(f.s.project().unwrap().board.vias.len(), 1, "dry_run {dry_run}");
+    }
+}
+
+#[test]
+fn a_free_end_leaves_the_full_run_for_a_via_bend() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(13 * MM, 6 * MM), p(14_025_000, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["via_diameter_nm"] = json!(1_100_000);
+    params["via_drill_nm"] = json!(400_000);
+    params["corner_radius_nm"] = json!(MM);
+    let reply = route(&mut f.s, params).unwrap();
+    for member in ["positive", "negative"] {
+        let ids = reply["route_pair"][member]["arc_ids"].as_array().unwrap();
+        let project = f.s.project().unwrap();
+        let arc = project.board.arcs.iter().find(|a| a.layer == back && ids.contains(&json!(a.id))).unwrap();
+        assert!(((arc.radius_squared_nm2().unwrap() as f64).sqrt() - MM as f64).abs() < 3.);
     }
 }

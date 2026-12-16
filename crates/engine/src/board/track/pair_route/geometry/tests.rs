@@ -279,3 +279,24 @@ fn a_sideways_step_is_as_short_as_its_arcs_allow() {
     let [a, b] = sideways_step(p(0, 0), p(3_000_000, 2_800_000), diagonal, 700_000., true).unwrap();
     assert!(a.x_nm == a.y_nm && 3_000_000 - b.x_nm == 2_800_000 - b.y_nm, "{a:?} {b:?}");
 }
+
+/// A right-angle corner becomes its arc: every sample lies one radius from the centre inside the
+/// turn, the sharp corner itself is gone, and the ends stay where they were.
+#[test]
+fn a_rounded_path_follows_the_arc_instead_of_the_corner() {
+    const MM: i64 = 1_000_000;
+    let corner = p(10 * MM, 0);
+    let path = rounded_path(&[p(0, 0), corner, p(10 * MM, 10 * MM)], 2 * MM);
+    assert_eq!((path[0], path[path.len() - 1]), (p(0, 0), p(10 * MM, 10 * MM)));
+    assert!(!path.contains(&corner), "{path:?}");
+    let arc = &path[1..path.len() - 1];
+    assert!(arc.len() > 8, "{path:?}");
+    let center = p(8 * MM, 2 * MM);
+    assert!(arc.iter().all(|point| (distance(*point, center) - (2 * MM) as f64).abs() <= 1.), "{path:?}");
+    assert_eq!((arc[0], arc[arc.len() - 1]), (p(8 * MM, 0), p(10 * MM, 2 * MM)));
+    // A straight run and a corner without room for the arc stay as they are.
+    let straight = [p(0, 0), p(5 * MM, 0), p(10 * MM, 0)];
+    assert_eq!(rounded_path(&straight, 2 * MM), straight);
+    let tight = [p(0, 0), p(MM, 0), p(MM, MM)];
+    assert_eq!(rounded_path(&tight, 2 * MM), tight);
+}

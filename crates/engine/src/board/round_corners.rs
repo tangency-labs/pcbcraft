@@ -398,8 +398,9 @@ struct Bend {
 /// Decide whether `b` bends in parallel with `a`: on the same layer, along parallel segments
 /// (in either travel direction), at one pitch on both legs within [`PITCH_TOLERANCE_NM`] and what
 /// [`ENDS_ROUNDING_NM`] turns legs of their lengths, with `b` wholly inside or wholly outside `a`'s
-/// turn. Returns `b` oriented like `a`, the pitch on the longer leg, where rounding matters least,
-/// and whether `b` is the inner conductor.
+/// turn. Returns `b` oriented like `a`, the pitch, and whether `b` is the inner conductor. The
+/// pitch is the average of both legs' pitches when the legs' end rounding turns the offset by
+/// less than 1 nm, and otherwise the pitch on the longer leg, where rounding matters least.
 fn partner(a: &Corner, b: &Corner) -> Option<(Corner, f64, bool)> {
     if a.layer != b.layer {
         return None;
@@ -744,7 +745,8 @@ pub(super) fn round_pair(
         }
     }
     let mut result = RoundedPair { shared: planned[0].len(), ..Default::default() };
-    for bend in own {
+    let mut own_plans = Vec::new();
+    for (slot, bend) in own.iter().enumerate() {
         let Some(corner) = corner(bend.member, bend.arriving) else {
             result.own_saved_nm.push(0.);
             continue;
@@ -754,15 +756,24 @@ pub(super) fn round_pair(
         let centre = corner.centre(r);
         let plan = plan_arc(&corner, centre, rounded(centre), (r, 0.), crate::fresh_id()?)?;
         result.own_saved_nm.push(plan.replaced_nm - plan.arc.length_nm().unwrap_or_default() as f64);
+        own_plans.push((slot, bend.member, bend.arriving));
         planned[bend.member].push(plan);
     }
     for (member, plans) in planned.iter().enumerate() {
-        let (left, dropped) = shorten(&tracks[member], plans, radius, Remainders::JoinLaneArcs, |track| name(member, track))?;
+        let (left, mut dropped) = shorten(&tracks[member], plans, radius, Remainders::JoinLaneArcs, |track| name(member, track))?;
         result.tracks[member] = left;
         result.corners[member] = plans.iter().map(|plan| plan.corner.at).collect();
         result.arcs[member] = plans.iter().map(|plan| plan.arc.clone()).collect();
         let arcs: i64 = plans.iter().map(|plan| plan.arc.length_nm().unwrap_or_default()).sum();
         result.saved_nm[member] = plans.iter().map(|plan| plan.replaced_nm).sum::<f64>() + dropped.values().sum::<f64>() - arcs as f64;
+        // Charge a dropped remainder once, even when both adjacent fan corners were rounded.
+        for &(slot, owner, arriving) in &own_plans {
+            if member == owner {
+                for index in [arriving, arriving + 1] {
+                    result.own_saved_nm[slot] += dropped.remove(&index).unwrap_or_default();
+                }
+            }
+        }
     }
     Ok(result)
 }
@@ -880,6 +891,7 @@ fn shorten(
             [(.., first), (.., second)] => meeting_tolerance(norm(vector(original.start, original.end)), first.radius_nm + second.radius_nm),
             _ => MIN_REMAINING_NM,
         };
+        let meeting = meeting.min((original.width_nm as f64 / 4.).max(MIN_REMAINING_NM));
         if along < 0. && rest > meeting {
             let cuts: Vec<Cut> = cuts
                 .iter()

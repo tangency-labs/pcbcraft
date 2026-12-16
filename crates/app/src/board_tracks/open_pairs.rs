@@ -117,6 +117,9 @@ fn scale(d: (i64, i64)) -> f64 {
 pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair) -> Vec<OpenPair> {
     let ends = open_ends(view, &[pair.positive, pair.negative]);
     let [positive, negative] = ends.as_slice() else { return Vec::new() };
+    if positive.len().saturating_mul(negative.len()) > 65_536 {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     for a in positive {
         for b in negative {
@@ -141,23 +144,29 @@ pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair) -> Vec<OpenPair>
 }
 
 /// The places on `layer` where tracks of every one of `nets` end in the open side by side: each open
-/// end of the first net with the nearest one of every other net that goes on in the same direction.
-/// None on a board whose copper nets cannot be resolved.
+/// end of the first net with one of every other net that goes on in the same direction, chosen by
+/// [`compact`]. None on a board whose copper nets cannot be resolved.
 pub(super) fn open_groups(view: BoardView<'_>, layer: Uuid, nets: &[usize]) -> Vec<OpenGroup> {
     let mut ends = open_ends(view, nets);
     for ends in &mut ends {
         ends.retain(|end| end.layer == layer);
     }
     let Some((first, others)) = ends.split_first() else { return Vec::new() };
+    if first.len().saturating_mul(others.iter().map(Vec::len).sum()) > 65_536 {
+        return Vec::new();
+    }
     let beside_seed = |seed: &End| {
-        let mut group = vec![*seed];
-        for ends in others {
-            let level = ends.iter().filter(|end| {
-                let (ahead, beside) = along_and_beside(seed.at, end.at, seed.onward);
-                end.onward == seed.onward && ahead.abs() <= beside.abs() + end.width_nm
-            });
-            group.push(*level.min_by_key(|end| super::course::distance2(seed.at, end.at))?);
-        }
+        let levels: Vec<Vec<End>> = others
+            .iter()
+            .map(|ends| {
+                let level = ends.iter().filter(|end| {
+                    let (ahead, beside) = along_and_beside(seed.at, end.at, seed.onward);
+                    end.onward == seed.onward && ahead.abs() <= beside.abs() + end.width_nm
+                });
+                level.copied().collect()
+            })
+            .collect();
+        let group = compact(seed, &levels)?;
         let joint = |end: &End| end.track.map(|(track, at)| serde_json::json!({"track": track, "at": at}));
         Some(OpenGroup {
             ends: group.iter().map(|end| end.at).collect(),
@@ -167,6 +176,38 @@ pub(super) fn open_groups(view: BoardView<'_>, layer: Uuid, nets: &[usize]) -> V
         })
     };
     first.iter().filter_map(beside_seed).collect()
+}
+
+/// Most combinations of level ends that [`compact`] compares; past that each net takes its nearest.
+const COMBINATIONS: usize = 64;
+
+/// `seed` and one of `levels` for each other net: the combination that lies narrowest across the
+/// direction in which the tracks go on, then nearest to `seed`. A second end of one net beside the
+/// group so does not displace the one between its neighbours. With more than [`COMBINATIONS`] to
+/// compare, each net takes its end nearest to `seed`. `None` when a net has no end level with `seed`.
+fn compact(seed: &End, levels: &[Vec<End>]) -> Option<Vec<End>> {
+    if levels.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let distance = |end: &End| super::course::distance2(seed.at, end.at);
+    let count = levels.iter().try_fold(1_usize, |count, ends| count.checked_mul(ends.len()).filter(|count| *count <= COMBINATIONS));
+    let Some(count) = count else {
+        return std::iter::once(Some(*seed)).chain(levels.iter().map(|ends| ends.iter().min_by_key(|end| distance(end)).copied())).collect();
+    };
+    let cost = |group: &Vec<End>| {
+        let across = group.iter().map(|end| along_and_beside(seed.at, end.at, seed.onward).1);
+        let (low, high) = across.fold((0, 0), |(low, high), beside| (low.min(beside), high.max(beside)));
+        (high - low, group.iter().map(distance).sum::<i128>())
+    };
+    let combination = |mut index: usize| {
+        let mut group = vec![*seed];
+        for ends in levels {
+            group.push(ends[index % ends.len()]);
+            index /= ends.len();
+        }
+        group
+    };
+    (0..count).map(combination).min_by_key(cost)
 }
 
 /// For each of `nets`, the ends of its tracks and arcs that touch no pad, via or other copper of that
@@ -201,6 +242,9 @@ fn open_ends(view: BoardView<'_>, nets: &[usize]) -> Vec<Vec<End>> {
     let mut found: Vec<Vec<End>> = copper.iter().map(NetCopper::open_ends).collect();
     if found.iter().any(|ends| !ends.is_empty()) {
         let lands: Vec<_> = view.footprints().flat_map(|footprint| footprint.pads).collect();
+        if lands.len().saturating_mul(found.iter().map(Vec::len).sum()) > 2_000_000 {
+            return Vec::new();
+        }
         for ends in &mut found {
             ends.retain(|end| !lands.iter().any(|pad| pad.copper_land_on(end.layer).is_some_and(|land| land.contains_point(end.at))));
         }
@@ -234,7 +278,7 @@ impl NetCopper<'_> {
             let clockwise = arc.direction == pcbcraft_engine::board::arc::Direction::Clockwise;
             for (at, ahead) in [(arc.start, 1.), (arc.end, -1.)] {
                 let (x, y) = ((at.x_nm - arc.center.x_nm) as f64, (at.y_nm - arc.center.y_nm) as f64);
-                let sign = if clockwise { -ahead } else { ahead };
+                let sign = if clockwise { ahead } else { -ahead };
                 if let Some(onward) = octilinear((-y * sign, x * sign), 10.) {
                     ends.push((arc.id, End { track: None, layer: arc.layer, at, onward, width_nm: arc.width_nm }));
                 }
@@ -248,6 +292,9 @@ impl NetCopper<'_> {
         }
         let on_via: HashSet<_> = vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
         ends.retain(|(_, End { layer, at, .. })| met[&(*layer, at.x_nm, at.y_nm)] == 1 && !on_via.contains(&(at.x_nm, at.y_nm)));
+        if ends.len().saturating_mul(tracks.len() + arcs.len() + vias.len()) > 2_000_000 {
+            return Vec::new();
+        }
         let free = |id: Uuid, end: &End| {
             let reach = |width_nm: i64| width_nm as f64 / 2.;
             let touched = tracks.iter().any(|track| {
@@ -356,6 +403,16 @@ impl OpenGroup {
 }
 
 impl OpenPair {
+    /// The positive member must remain on the same side of the run at both ends.
+    pub(super) fn matches_order(&self, pads: [Point; 2], fixed: &[Point]) -> bool {
+        let [a, b] = pads;
+        let [first, next, ..] = fixed else { return true };
+        let heading = ((next.x_nm - first.x_nm).signum(), (next.y_nm - first.y_nm).signum());
+        let start = along_and_beside(b, a, heading).1;
+        let end = along_and_beside(self.ends[1], self.ends[0], self.onward).1;
+        (start >= 0) == (end >= 0)
+    }
+
     /// Whether tracks `pitch_nm` apart, centre to centre, run straight into these: each has to land
     /// on the old one.
     pub(super) fn fits(&self, pitch_nm: i64) -> bool {
@@ -382,7 +439,7 @@ impl OpenPair {
 /// The fixed centerline vertices and steps extended to `to`, arriving in the direction `d` in which
 /// the open tracks go on from there.
 ///
-/// A last vertex almost in line with them is moved into line, along its own leg where it has one:
+/// A sideways step absorbs a small offset without moving a fixed vertex:
 /// the grid of the new route seldom meets the one of the old. From elsewhere the route runs
 /// straight out of the pads or on from the vertex, turns by 45° and turns again in line with the
 /// tracks. Without room for that, or flipped, it bends once, or a second time `lead_nm` before the
@@ -397,18 +454,13 @@ fn course_into(
     let Some(&last) = line.last() else { return (vec![to], steps) };
     let at = line.len() - 1;
     let (ahead, beside) = along_and_beside(last, to, d);
-    if ahead > 0 && beside.abs() <= near_nm {
-        let leg = at.checked_sub(1).filter(|before| !steps.iter().any(|step| step.at == *before));
-        let before = leg.and_then(|before| octilinear(((last.x_nm - line[before].x_nm) as f64, (last.y_nm - line[before].y_nm) as f64), 0.));
-        match before {
-            // At the pads the route may start anywhere between them.
-            _ if at == 0 => line[0] = Point { x_nm: to.x_nm - d.0 * ahead_on(d, ahead), y_nm: to.y_nm - d.1 * ahead_on(d, ahead) },
-            Some(p) if p.0 * d.1 != p.1 * d.0 => {
-                let t = beside / (p.0 * d.1 - p.1 * d.0);
-                line[at] = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
-            }
-            _ if beside != 0 => steps.push(SidewaysStep { at, early: flipped }),
-            _ => {}
+    let parallel = at.checked_sub(1).is_some_and(|i| along_and_beside(line[i], last, d).1 == 0);
+    if ahead > 0 && beside.abs() <= near_nm && (at == 0 || parallel || beside == 0) {
+        // Only the unfixed start between the pads can move to meet the centreline.
+        if at == 0 {
+            line[0] = Point { x_nm: to.x_nm - d.0 * ahead_on(d, ahead), y_nm: to.y_nm - d.1 * ahead_on(d, ahead) };
+        } else if beside != 0 {
+            steps.push(SidewaysStep { at, early: false });
         }
         line.push(to);
         return (line, steps);
@@ -574,13 +626,18 @@ mod tests {
         assert_eq!(course(&[near], (1, 0)), [near, p(10_000_000, 1_500_000), end]);
     }
 
-    /// A last vertex that misses the line by a grid rounding moves along its own leg, the start
-    /// moves freely, and a run that already goes that way steps over.
     #[test]
-    fn a_vertex_almost_in_line_is_moved_into_line() {
+    fn a_nearby_fixed_vertex_stays_put() {
         let end = p(10_000_000, 5_000_000);
-        assert_eq!(course(&[p(2_000_000, 1_000_000), p(9_995_000, 1_000_000)], true), [p(2_000_000, 1_000_000), p(10_000_000, 1_000_000), end]);
-        assert_eq!(course(&[p(8_000_000, 1_000_000), p(9_995_000, 2_995_000)], false), [p(8_000_000, 1_000_000), p(10_000_000, 3_000_000), end]);
+        for last in [p(9_995_000, 1_000_000), p(9_995_000, 2_995_000)] {
+            let fixed = [p(2_000_000, 1_000_000), last];
+            let line = course(&fixed, true);
+            assert!(line.starts_with(&fixed));
+            assert_eq!(line.last(), Some(&end));
+        }
+        let fixed = [p(0, 0), p(0, 1)];
+        assert!(down().matches_order(down().ends, &fixed));
+        assert!(!down().matches_order([down().ends[1], down().ends[0]], &fixed));
         assert_eq!(course(&[p(10_005_000, 1_000_000)], false), [p(10_000_000, 1_000_000), end]);
         let straight = [p(9_995_000, 1_000_000), p(9_995_000, 2_000_000)];
         let (line, steps) = down().course(&straight, &[], Approach { flipped: false, ..APPROACH });
@@ -616,6 +673,17 @@ mod tests {
         assert_eq!((arcs.meet(&widths, (100_000, 0, 100_000)), arcs.meet(&widths, (200_000, 0, 100_000))), (meeting(100_000, false, 0), None));
         let uneven = OpenGroup { ends: vec![p(0, 0), p(700_000, 500_000), p(300_000, 0)], ..even };
         assert_eq!((uneven.middle(), uneven.meet(&widths, (100_000, 0, 100_000))), (p(350_000, 500_000), meeting(100_000, true, 500_000)));
+    }
+
+    /// A second end of one net level with the group, but outside it, does not take the place of the
+    /// one between its neighbours, although it lies nearer to the first net's end.
+    #[test]
+    fn a_group_takes_the_narrowest_ends() {
+        let end = |x_nm| End { track: None, layer: Uuid::nil(), at: p(x_nm, 0), onward: (0, 1), width_nm: 250_000 };
+        let levels = [vec![end(-400_000), end(450_000)], vec![end(900_000)]];
+        let group = compact(&end(0), &levels).unwrap();
+        assert_eq!(group.iter().map(|end| end.at.x_nm).collect::<Vec<_>>(), [0, 450_000, 900_000]);
+        assert!(compact(&end(0), &[vec![end(450_000)], Vec::new()]).is_none(), "every net needs an end");
     }
 
     /// Ends that are not level meet at the one farther back.

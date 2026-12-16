@@ -284,6 +284,8 @@ pub struct CopperEditJob {
     merge_report_budget: usize,
     report: Option<Value>,
     created: Option<CreatedCopper>,
+    /// Keep the sharp edit while the browser projects its contacts in bounded batches.
+    rounding: Option<Box<(CandidateEdit, crate::board::clearance::preparation::Preparation)>>,
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
@@ -490,6 +492,7 @@ impl Session {
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
             created: None,
+            rounding: None,
             work: 0,
             result: None,
             class_islands: None,
@@ -1309,14 +1312,25 @@ impl CopperEditJob {
 
     /// Round the corners of a new route that asks for a corner radius, before the candidate is
     /// checked. The arcs join the added copper, and a segment that they use up leaves it.
-    /// Refused on a board with teardrops, as every arc edit is.
-    fn round_route(&mut self, candidate: Option<Project>) -> Result<Option<Project>, CommandError> {
+    /// A route with a corner to round is refused on a board with teardrops, as every arc edit is;
+    /// a route without one, such as a single straight segment, is added as drawn.
+    fn round_route(
+        &mut self,
+        candidate: Option<Project>,
+        query: Option<Arc<crate::board::clearance::ClearanceQuery>>,
+    ) -> Result<Option<Project>, CommandError> {
         let radius_nm = if self.command == ADD_TRACKS { self.params.get("corner_radius_nm").and_then(Value::as_i64) } else { None };
         let (Some(radius_nm), Some(created), Some(sharp)) = (radius_nm, self.created.as_mut(), candidate.as_ref()) else { return Ok(candidate) };
+        if !round_corners::route::has_corner(sharp, &created.tracks) {
+            // Nothing to round: the reply still reports no arcs and no reduced corners.
+            created.corners = Some(round_corners::route::RouteCorners::default());
+            return Ok(candidate);
+        }
         if !sharp.board.teardrops.is_empty() {
             return Err(CommandError::Unavailable(teardrop::UNSUPPORTED.into()));
         }
-        let (rounded, corners) = round_corners::route::round_route(&self.context.source, sharp, &created.tracks, radius_nm)?;
+        let query = query.ok_or_else(|| CommandError::Unavailable("Missing rounded route contacts".into()))?;
+        let (rounded, corners) = round_corners::route::round_route(&self.context.source, sharp, &created.tracks, radius_nm, query)?;
         created.tracks.retain(|id| !corners.removed.contains(id));
         for (arc, arriving) in &corners.arcs {
             self.added.insert(*arc);
@@ -1469,23 +1483,43 @@ impl CopperEditJob {
                 self.relation_only_contacts = true;
             }
             0 => {
-                if self.command == ADD_TRACKS {
-                    refuse_loop_flags_with_displacements(self.command, &self.params)?;
-                    self.displacements = replacements::Changes::from_params(&self.params)?;
-                }
-                // A pair or bundle route plans and builds its candidate here, on the worker, from the snapshot.
-                let CandidateEdit { candidate, added, route, replacements, report, first_segment_width_nm, contact_check, created } =
-                    if self.command == super::pair_route::ROUTE_PAIR {
+                let (edit, query) = if let Some(mut pending) = self.rounding.take() {
+                    let Some(query) = pending.1.step(budget)? else {
+                        self.rounding = Some(pending);
+                        return Ok(false);
+                    };
+                    (pending.0, Some(query))
+                } else {
+                    if self.command == ADD_TRACKS {
+                        refuse_loop_flags_with_displacements(self.command, &self.params)?;
+                        self.displacements = replacements::Changes::from_params(&self.params)?;
+                    }
+                    // A pair or bundle route plans and builds its candidate here, on the worker, from the snapshot.
+                    let edit = if self.command == super::pair_route::ROUTE_PAIR {
                         super::pair_route::candidate(&self.context.source, &self.params)?
                     } else if self.command == super::bundle_route::ROUTE_BUNDLE {
                         super::bundle_route::candidate(&self.context.source, &self.params)?
                     } else {
                         edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?
                     };
+                    if self.command == ADD_TRACKS
+                        && self.params.get("corner_radius_nm").and_then(Value::as_i64).is_some()
+                        && let (Some(sharp), Some(created)) = (&edit.candidate, &edit.created)
+                        && sharp.board.teardrops.is_empty()
+                        && round_corners::route::has_corner(sharp, &created.tracks)
+                    {
+                        let mut source = self.context.source.clone();
+                        source.snapshot = Arc::new(sharp.clone());
+                        self.rounding = Some(Box::new((edit, crate::board::clearance::preparation::Preparation::new(source))));
+                        return Ok(false);
+                    }
+                    (edit, None)
+                };
+                let CandidateEdit { candidate, added, route, replacements, report, first_segment_width_nm, contact_check, created } = edit;
                 self.created = created;
                 self.added = added;
                 self.route = route;
-                let candidate = self.round_route(candidate)?;
+                let candidate = self.round_route(candidate, query)?;
                 self.report = report;
                 self.contact_check = contact_check;
                 self.replacement_origins = replacements;
@@ -2089,7 +2123,7 @@ fn refuse_loop_flags_with_displacements(command: &'static str, params: &Value) -
     }
     if remove_loops && params.get("corner_radius_nm").is_some() {
         return Err(CommandError::InvalidParams(
-            "remove_loops cannot be combined with corner_radius_nm, because loop removal does not follow arcs. Add the route without a radius, then round its corners with pcb.round_track_corners.".into(),
+            "remove_loops cannot be combined with corner_radius_nm, because loop removal does not follow arcs. Omit remove_loops to add the rounded route.".into(),
         ));
     }
     Ok(())
