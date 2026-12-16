@@ -1195,17 +1195,16 @@ remain cut-outs.
 Board Outline is also available without a copper setup. Fit and layer visibility
 include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
-cut-out edge like the outer board edge. To bevel corners on an outer contour or
-cut-out, use **Draw → Corners → Chamfer**, **Properties → Chamfer corners…**, or
-right-click a selected corner or edge. Each chosen corner is replaced by a straight
-segment at the entered distance in the board's display units (remembered locally
-for the next use), with live preview before commit and one undo step; invalid
-distances, overlapping chamfers on one edge, non-straight corners and open chains
-are refused without editing the board. To size an outline numerically, select it: the
-canvas shows its width, height and edge lengths, and **Properties** edits them
-and each corner position, one undo step per entry. Edits that would make the
-outline cross itself or another outline are refused, keeping the last accepted
-outline.
+cut-out edge like the outer board edge. To edit a closed outer contour
+or cutout, choose **Draw → Corners → Round** or **Chamfer**. You can also
+right-click a corner to edit just that join. Round fits a tangent arc of the
+entered radius between two straight edges. Chamfer cuts back both edges by
+the entered distance. Preview the selected corners before applying them in
+one undo step. Leave some straight length between adjacent edits.
+
+Click a rounded corner and edit its radius on the canvas to move both tangent
+points along the adjoining edges. The board stores the resulting arc. Curved
+outlines currently prevent fabrication export and whole-board pours.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units

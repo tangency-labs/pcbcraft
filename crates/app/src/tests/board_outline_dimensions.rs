@@ -576,3 +576,36 @@ fn edit_closed_silkscreen_on_canvas() {
     assert_eq!(outline(&h, id), mm(&[(8, 8), (32, 8), (32, 20), (10, 22)]));
     assert_eq!(outline(&h, outer), mm(&[(0, 0), (40, 0), (40, 30), (0, 30)]));
 }
+
+/// Editing a fillet drives the two tangent joins, with the rest of the outline fixed.
+#[test]
+fn drive_rounded_corner_from_canvas() {
+    let (mut h, id) = selected_outline(&[(0, 0), (40, 0), (40, 30), (0, 30)]);
+    let rev = h.state().session.revision();
+    click_tab(&mut h, "Draw");
+    click(&mut h, "Round corners of a board outline");
+    let field = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Corner radius");
+    field.click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Corner radius").type_text("4 mm");
+    h.run();
+    assert_eq!(h.state().session.revision(), rev);
+    assert!(matches!(&h.state().dialog,Dialog::OutlineCorners(e) if e.canvas_preview().is_some_and(|p|p.after.len()>8)));
+    click(&mut h, "Apply");
+    let before = outline(&h, id);
+    assert_eq!(before[..2], mm(&[(0, 4), (4, 0)]));
+    let d = h.state().session.project().unwrap().boards().next().unwrap().drawings().remove(0);
+    let at = d.arc_geometry(&d.arcs[0]).unwrap().midpoint();
+    let pos = h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
+    click_canvas_at(&mut h, pos);
+    type_on_canvas(&mut h, "Outline corner radius", "6 mm");
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(outline(&h, id)[..2], mm(&[(0, 6), (6, 0)]), "{:?}", painted_text(&h));
+    assert_eq!(outline(&h, id)[2..], before[2..]);
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(outline(&h, id), before);
+}
