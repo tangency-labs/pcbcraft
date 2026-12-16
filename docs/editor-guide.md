@@ -1229,7 +1229,7 @@ or press **Enter** to finish at the last clicked vertex.
 **.** and **,** make it larger and smaller, and so does the wheel over the canvas with
 **Alt** held. Every corner of
 the route gets the radius, also those already placed. A corner without room or clearance for it gets
-the largest radius that fits, or stays sharp, so a radius never stops a route
+the largest radius that fits, or stays sharp. On boards with teardrops, set the radius to zero before routing bends
 ([how it is chosen](pcb/route-planning.md#rounded-corners)).
 
 The route preview uses a lighter shade of each segment's copper layer color. A
@@ -1457,7 +1457,7 @@ To route both tracks of a saved differential pair together, choose **Layout → 
 or press **6**. Click a pad of the pair, click centerline vertices, and click a pad of the pair
 at the far end to finish there, or press **Enter**, **End** or double-click to finish at the last
 vertex. **Pair width**, **Pair gap** and **Corner radius** sit in the ribbon while the tool is
-armed; a radius of at least half the track width bends both tracks in arcs about one centre, and 0
+armed. A radius of at least half the track width bends both tracks about one centre if it fits. If a bend is too tight, reduce the radius or lengthen the legs. A radius of 0
 keeps the corners sharp. **.** and **,**, or the wheel over the canvas with **Alt** held, change the radius while
 you route. **O** shifts the route sideways without changing its direction, and back. The preview is
 the command's dry run, and a refusal is explained in the status bar; see
