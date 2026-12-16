@@ -319,6 +319,49 @@ fn an_obstructed_midpoint_does_not_hide_a_larger_clear_arc() {
     assert!((8 * MM..10 * MM).contains(&radius(&made[0])), "{}", radius(&made[0]));
 }
 
+/// On a board with teardrops, a corner radius on a straight route has nothing to round, so the
+/// route is added as drawn; a route with a corner to round is still refused and changes nothing.
+#[test]
+fn a_straight_route_with_a_radius_is_added_on_a_board_with_teardrops() {
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record, UNSUPPORTED, ViaTeardrop};
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    // Teardrops need a closed Board Outline; this one encloses the fixture and the routes below.
+    let edge = view(&s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    let corners = [p(-100., -100.), p(100., -100.), p(100., 100.), p(-100., 100.)];
+    run(&mut s, crate::ADD_DRAWING, json!({"layer": edge, "points": corners, "closed": true})).unwrap();
+    run(&mut s, ADD_VIA, json!({"at": p(-60., -40.), "via_diameter_nm": 500_000, "via_drill_nm": 300_000})).unwrap();
+    run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 100_000, "points": [p(-60., -40.), p(-59.4, -40.)]})).unwrap();
+    let board = view(&s);
+    let via = board.vias().iter().find(|via| via.at == p(-60., -40.)).unwrap().id;
+    let track = board.tracks().iter().find(|track| track.start == p(-60., -40.)).unwrap().id;
+    let intent = ViaTeardrop {
+        id: Uuid::from_u128(1),
+        board: board.target,
+        via,
+        track,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    run(&mut s, EDIT_TEARDROPS, json!({"board": intent.board.board, "edits": {"add": [Record::from(intent)], "remove": []}})).unwrap();
+    assert!(!view(&s).teardrops().is_empty());
+
+    // Straight via teardrops ask every route for explicit copper dimensions.
+    let straight =
+        run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 100_000, "points": [p(-60., -35.), p(-50., -35.)], "corner_radius_nm": 2 * MM}))
+            .unwrap();
+    assert_eq!(straight["track_ids"].as_array().unwrap().len(), 1, "{straight}");
+    // The radius report is kept: no arcs, no reduced corners.
+    assert_eq!((&straight["arc_ids"], &straight["reduced_corners"]), (&json!([]), &json!([])), "{straight}");
+    assert!(view(&s).arc_tracks().is_empty());
+
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let bent = [p(-60., -30.), p(-50., -30.), p(-45., -25.)];
+    let refused =
+        run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 100_000, "points": bent, "corner_radius_nm": 2 * MM})).unwrap_err().to_string();
+    assert!(refused.contains(UNSUPPORTED), "{refused}");
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
 #[test]
 fn a_held_corner_releases_its_share_to_the_next_bend() {
     let mut s = routed_fixture();

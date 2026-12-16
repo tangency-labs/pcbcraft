@@ -807,7 +807,9 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
     // with the end pads' index in `reaches` for the fans at pads.
     let least_radius_nm = (width_nm + 1) / 2;
     // The way between a pad and the track's end `at` next to it, with the bends to round. A
-    // convergence of `pair` skips the ways that step out just past the pad.
+    // convergence of `pair` skips the ways that step out just past the pad. Without a named
+    // convergence, a step out past the pad that `clear` rejects gives way to the fans, which try
+    // the other convergence; a named one is kept, and the later checks name what is in its way.
     let way = |land: &Option<PadContour>,
                at: Point,
                reach_nm: f64,
@@ -822,8 +824,10 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
             .filter(|_| near)
             .and_then(|radius| geometry::rounded_escape(at, reach_nm, coupled_end, onward, radius, least_radius_nm))
             .filter(|(points, _)| stays_off(land.as_ref(), points, half_width_nm));
+        // The rounded copper is checked, not its sharp corners: an arc keeps farther from copper
+        // outside a corner than the corner does.
         if let Some((points, radius)) = rounded
-            && escape_fits(&points, onward, converge, clear)?
+            && escape_fits(&points, onward, converge, |sharp: &[Point]| clear(&geometry::rounded_path(sharp, radius)))?
         {
             let bends = points[1..points.len() - 1].iter().map(|corner| (*corner, radius)).collect();
             return Ok((points, bends));

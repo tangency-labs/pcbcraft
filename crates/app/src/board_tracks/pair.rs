@@ -21,8 +21,9 @@
 //! one straight leg and one 45° leg, or a horizontal and a vertical one after Ctrl+/, swapped
 //! with `/`. Clicking fixes the vertices up to the pointer; clicking a pad of the pair finishes
 //! on that pad and its partner, at their midpoint. Before the join is fixed, such a click routes
-//! from the start pads' midpoint. Enter, End or a double-click finishes at the fixed vertices
-//! without end pads.
+//! from the start pads' midpoint. Clicking where tracks of the same pair end in the open joins
+//! them, with the last leg in line with them. Enter, End or a double-click finishes at the fixed
+//! vertices without end pads.
 //!
 //! **Sideways steps.** With O the next leg keeps the route's direction and steps sideways to the
 //! pointer, as one of the command's `sideways_steps`; `/` then takes the step early or late. The
@@ -48,6 +49,7 @@ use super::course::{
     Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_from_via, course_to, distance2, grid_from, pad_at, same_route,
     with_arcs,
 };
+use super::open_pairs::{Approach, OpenPair, open_pairs};
 use super::planning::Bend;
 use super::radius_step::{CornerRadius, Note, label_at};
 use super::*;
@@ -97,6 +99,8 @@ struct Draft {
     steps: Vec<SidewaysStep>,
     /// The larger class clearance of the two start pads, for the clearance halo.
     clearance_nm: i64,
+    /// Where tracks of the pair already on the board end in the open, for this route to meet.
+    open: Vec<OpenPair>,
     /// The pads it can end on, once found.
     end_pads: Option<EndPads>,
 }
@@ -124,6 +128,55 @@ impl Draft {
             Some((_, from_join)) if !from_join.is_empty() => course(from_join, &shifted(&self.steps, -1), to, style, extend),
             _ => course(&self.points, &self.steps, to, style, extend),
         }
+    }
+
+    /// The centerline to `target` from the join on, as the command gets it (see
+    /// [`Self::course_after_join`]): to a free point as [`Self::course_to`] extends it, to pads without
+    /// moving their midpoint, and straight into open tracks.
+    fn course(&self, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
+        match target {
+            Target::Free(point) => self.course_after_join(*point, style, true),
+            Target::Pads(ends) => self.course_after_join(ends.midpoint(), style, false),
+            Target::Open(open) => {
+                let Sizes { pitch_nm, span_nm, radius_nm } = style.sizes;
+                // The room for a 90° bend of the outer track, and a little for the fans' rounding.
+                let lead_nm = radius_nm + span_nm + 10_000;
+                let (a, b) = (self.start.positive.center, self.start.negative.center);
+                let side_by_side = (a.x_nm - b.x_nm).abs() > (a.y_nm - b.y_nm).abs();
+                let approach = Approach {
+                    near_nm: pitch_nm / 2,
+                    lead_nm,
+                    orthogonal: style.bend.posture == Posture::Orthogonal,
+                    flipped: style.bend.flipped,
+                    exit: if side_by_side { (0, 1) } else { (1, 0) },
+                };
+                match self.points.split_first() {
+                    Some((_, from_join)) if !from_join.is_empty() => {
+                        let steps = shifted(&self.steps, -1);
+                        if self.changes.last().is_some_and(|(vertex, _)| vertex + 1 == self.points.len())
+                            && let Some((x, y)) = super::course::incoming(from_join, &steps, style.sizes)
+                        {
+                            let mut fixed = from_join.to_vec();
+                            let last = from_join[from_join.len() - 1];
+                            let lead = Point {
+                                x_nm: last.x_nm + (lead_nm as f64 * x).round() as i64,
+                                y_nm: last.y_nm + (lead_nm as f64 * y).round() as i64,
+                            };
+                            if lead != open.middle() {
+                                fixed.push(lead);
+                            }
+                            return open.course(&fixed, &steps, approach);
+                        }
+                        open.course(from_join, &steps, approach)
+                    }
+                    _ => open.course(&self.points, &self.steps, approach),
+                }
+            }
+        }
+    }
+
+    fn matches_order(&self, open: &OpenPair) -> bool {
+        open.matches_order([self.start.positive.center, self.start.negative.center], self.points.get(1..).unwrap_or_default())
     }
 
     /// The layer the route is on after its last via pair; the starting layer without one.
@@ -170,11 +223,13 @@ impl Draft {
     }
 }
 
-/// Where the centerline goes after its fixed vertices: a free point, or the pads it ends on.
+/// Where the centerline goes after its fixed vertices: a free point, the pads it ends on, or the
+/// open ends of tracks of the same pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
     Free(Point),
     Pads(Ends),
+    Open(OpenPair),
 }
 
 impl Target {
@@ -183,6 +238,7 @@ impl Target {
         match self {
             Self::Free(point) => *point,
             Self::Pads(ends) => ends.midpoint(),
+            Self::Open(open) => open.middle(),
         }
     }
 }
@@ -394,7 +450,7 @@ impl PairTool {
             keys => format!(" · {keys} {action}"),
         };
         format!(
-            "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip{}{}{} · V via pair · Backspace undo · Enter or End finish · Esc cancel",
+            "Route pair · Click to fix a vertex · Click an outlined pad or an open end of the pair to finish · / flip{}{}{} · V via pair · Backspace undo · Enter or End finish · Esc cancel",
             key(crate::keymap::BOARD_ROUTE_OFFSET, "offset"),
             key(crate::keymap::BOARD_RADIUS_DOWN, "smaller radius"),
             key(crate::keymap::BOARD_RADIUS_UP, "larger radius"),
@@ -657,12 +713,12 @@ fn refit_stub(points: &mut Vec<Point>, length_nm: i64) {
 
 /// The centerline and sideways steps that the command gets for the draft extended to `target`.
 /// Before the join is fixed it is [`join_stub`] at a free target, and the whole route from the
-/// start pads' midpoint to end pads. After it, [`Draft::course_after_join`].
+/// start pads' midpoint to end pads or open tracks. After it, [`Draft::course`].
 fn centerline(draft: &Draft, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
     match (draft.points.as_slice(), target) {
         ([middle], Target::Free(join)) => (join_stub(*middle, *join, stub_nm(style.sizes)).unwrap_or_default(), Vec::new()),
         ([_, from_join @ ..], Target::Free(at)) if on_stub(&draft.points, *at) => (from_join.to_vec(), shifted(&draft.steps, -1)),
-        _ => draft.course_after_join(target.point(), style, matches!(target, Target::Free(_))),
+        _ => draft.course(target, style),
     }
 }
 
@@ -722,11 +778,28 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
 /// The target under the pointer: a pad of the pair with copper on the route's current layer,
 /// other than the start pads, ends the route on it and its partner; anything else is a point of
 /// the grid laid from the start midpoint (Ctrl bypasses the grid). A click is refused on a
-/// pair pad whose partner cannot be found and on the copper of any other net's pad.
-fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<Refusal>) {
+/// pair pad whose partner cannot be found and on the copper of any other net's pad. Near open ends
+/// of the pair's own tracks on the route's layer, the route runs straight into them.
+fn target_at(
+    pointer: Pos2,
+    camera: &Camera,
+    rect: Rect,
+    view: BoardView<'_>,
+    draft: &Draft,
+    (snap_to_grid, pitch_nm): (bool, i64),
+) -> (Target, Option<Refusal>) {
     let free = Target::Free(grid_from(pointer, camera, rect, draft.start.midpoint(), snap_to_grid));
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
-    let Some(hit) = pad_at(pointer, camera, rect, view, layer) else { return (free, None) };
+    let hit = pad_at(pointer, camera, rect, view, layer);
+    if !hit.as_ref().is_some_and(|hit| hit.over)
+        && let Some(open) = draft
+            .open
+            .iter()
+            .find(|open| open.layer == layer && open.fits(pitch_nm) && draft.matches_order(open) && open.under(pointer, camera, rect))
+    {
+        return (Target::Open(*open), None);
+    }
+    let Some(hit) = hit else { return (free, None) };
     if draft.start.contains(&hit.pad.footprint, &hit.pad.number) {
         return (free, None);
     }
@@ -1066,6 +1139,7 @@ pub(super) fn interact(
             Ok((pair, start, clearance_nm)) => {
                 let points = vec![start.midpoint()];
                 state.pair.drop_draft();
+                let open = open_pairs(view, &pair);
                 state.pair.draft = Some(Draft {
                     source,
                     layer: layer.to_owned(),
@@ -1076,6 +1150,7 @@ pub(super) fn interact(
                     points,
                     steps: Vec::new(),
                     clearance_nm,
+                    open,
                     end_pads: None,
                 });
             }
@@ -1083,13 +1158,13 @@ pub(super) fn interact(
         }
         return out;
     };
-    let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+    let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.sizes().pitch_nm));
     if let Some(refusal) = refusal {
         out.error = Some(refusal.message());
         return out;
     }
     match target {
-        Target::Pads(_) => match commit(state, view.target.board, Some(target)) {
+        Target::Pads(_) | Target::Open(_) => match commit(state, view.target.board, Some(target)) {
             Ok(command) => out.command = Some(command),
             Err(error) => out.error = Some(error),
         },
@@ -1190,7 +1265,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pair pad whose partner cannot be found is refused, so nothing is previewed there.
-        let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+        let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.sizes().pitch_nm));
         (state.pair.target, state.pair.off_route) = match refusal {
             None => (Some(target), None),
             Some(Refusal::OffRoute(reason)) => (Some(target), Some(reason)),
@@ -1273,8 +1348,18 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         }
         let end = match &target {
             Target::Pads(end) => Some(end),
-            Target::Free(_) => None,
+            Target::Free(_) | Target::Open(_) => None,
         };
+        let landed = !matches!(target, Target::Free(_));
+        // Like the outlined pads, the open ends that the route can finish on are marked.
+        for at in draft
+            .open
+            .iter()
+            .filter(|open| open.layer.to_string() == draft.current_layer() && open.fits(pair.sizes().pitch_nm) && draft.matches_order(open))
+            .flat_map(|open| open.ends)
+        {
+            pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));
+        }
         for pad in [&draft.start.positive, &draft.start.negative].into_iter().chain(end.into_iter().flat_map(|end| [&end.positive, &end.negative])) {
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(pad.center, rect));
         }
@@ -1283,8 +1368,8 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         {
             painter.ctx().set_cursor_icon(egui::CursorIcon::None);
             // A click fixes the settled point that the guide ends on, not the pointer's grid point.
-            let aim = if end.is_some() { target.point() } else { guide.last().copied().unwrap_or(target.point()) };
-            pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(aim, rect), end.is_some());
+            let aim = if landed { target.point() } else { guide.last().copied().unwrap_or(target.point()) };
+            pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(aim, rect), landed);
         }
     } else if anchor.is_none()
         && let Some(pointer) = pointer

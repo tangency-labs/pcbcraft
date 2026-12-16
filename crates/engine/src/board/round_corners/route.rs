@@ -7,7 +7,7 @@ use crate::{
     CommandError, Project,
     board::{
         arc::ArcTrack,
-        clearance::{ClearanceQuery, ObjectKind},
+        clearance::{ClearanceQuery, ObjectKind, index::Tree},
         drc::{Outline, edge_gap},
         footprint_rule_area::{CopperKeepouts, Restriction},
         geometry::Contour,
@@ -45,7 +45,7 @@ pub(in crate::board) struct RouteCorners {
 
 /// The board around the route, for judging one corner's arc.
 struct Surroundings<'a> {
-    query: ClearanceQuery,
+    query: Arc<ClearanceQuery>,
     keepouts: CopperKeepouts,
     outline: Outline,
     rules: Values,
@@ -55,6 +55,7 @@ struct Surroundings<'a> {
     joined: BTreeMap<String, (Vec<usize>, usize)>,
     /// Where other copper is joined to a track's centerline, by layer; a via is on every layer.
     joints: Vec<(Point, Option<Uuid>)>,
+    joint_index: Tree,
 }
 
 /// Round the corners of `route`, the segments that a new path added to `candidate`, in path
@@ -74,17 +75,18 @@ pub(in crate::board) fn round_route(
     candidate: &Project,
     route: &[Uuid],
     radius_nm: i64,
+    query: Option<Arc<ClearanceQuery>>,
 ) -> Result<(Option<Project>, RouteCorners), CommandError> {
     let mut result = RouteCorners::default();
-    let all = &candidate.board.tracks;
-    let segments: Vec<Track> =
-        route.iter().filter_map(|id| all.binary_search_by_key(id, |track| track.id).ok().map(|index| all[index].clone())).collect();
+    let segments = route_segments(candidate, route);
     let mut corners = corners(&segments, &mut result.reduced);
+
     if corners.is_empty() {
         return Ok((None, result));
     }
     let own: BTreeSet<String> = route.iter().map(Uuid::to_string).collect();
-    let surroundings = Surroundings::new(source, candidate, &own)?;
+    let query = query.ok_or_else(|| CommandError::Unavailable("Missing rounded route contacts".into()))?;
+    let surroundings = Surroundings::new(source, candidate, &own, query)?;
     // Held corners consume no tangent length. Release their share before fitting neighbors.
     corners.retain(|corner| {
         if surroundings.held(corner) {
@@ -162,6 +164,19 @@ pub fn preview(segments: &[Track], radius_nm: i64, known: &[(usize, i64)]) -> Ro
     }
 }
 
+/// The segments of `route` on `candidate`, in path order; an identity that is not on the board is
+/// skipped.
+fn route_segments(candidate: &Project, route: &[Uuid]) -> Vec<Track> {
+    let all = &candidate.board.tracks;
+    route.iter().filter_map(|id| all.binary_search_by_key(id, |track| track.id).ok().map(|index| all[index].clone())).collect()
+}
+
+/// Whether `route` on `candidate` has a corner that [`round_route`] could round: a straight path,
+/// a straight joint and a change of layer have none, so a radius has nothing to change there.
+pub(in crate::board) fn has_corner(candidate: &Project, route: &[Uuid]) -> bool {
+    !corners(&route_segments(candidate, route), &mut Vec::new()).is_empty()
+}
+
 /// The corners of a path that can be rounded, with those that cannot added to `sharp`. A straight
 /// joint and a change of layer are not corners.
 fn corners(segments: &[Track], sharp: &mut Vec<(usize, Point, i64)>) -> Vec<Corner> {
@@ -209,10 +224,7 @@ fn fitting_radii(segments: &[Track], corners: &[Corner], radius_nm: i64) -> Vec<
 
 impl<'a> Surroundings<'a> {
     /// Capture what the arcs of the route `own` have to respect on `candidate`.
-    fn new(source: &Source, candidate: &Project, own: &'a BTreeSet<String>) -> Result<Self, CommandError> {
-        let mut working = source.clone();
-        working.snapshot = Arc::new(candidate.clone());
-        let query = ClearanceQuery::for_source(&working)?;
+    fn new(source: &Source, candidate: &Project, own: &'a BTreeSet<String>, query: Arc<ClearanceQuery>) -> Result<Self, CommandError> {
         let view = candidate.board_view(source.target()).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         let keepouts = CopperKeepouts::forbidding(view, &[Restriction::Tracks]).map_err(CommandError::Unavailable)?;
         let joined = query
@@ -227,14 +239,29 @@ impl<'a> Surroundings<'a> {
         for object in query.objects().iter().filter(|object| object.kind == ObjectKind::Pad) {
             joints.extend(object.layers.iter().map(|layer| (object.at, Some(*layer))));
         }
-        Ok(Self { outline: view.outline_edges(), rules: source.effective.values, query, keepouts, own, joined, joints })
+        let joint_index = Tree::new(
+            joints
+                .iter()
+                .map(|(p, _)| {
+                    let (x, y) = (p.x_nm as f64, p.y_nm as f64);
+                    [x, y, x, y]
+                })
+                .collect(),
+        );
+        Ok(Self { outline: view.outline_edges(), rules: source.effective.values, query, keepouts, own, joined, joints, joint_index })
+    }
+
+    /// Only joints near the removed portion can be lost when a turn is rounded.
+    fn nearby(&self, a: Point, b: Point) -> impl Iterator<Item = &(Point, Option<Uuid>)> {
+        let bounds = [a.x_nm.min(b.x_nm) as f64, a.y_nm.min(b.y_nm) as f64, a.x_nm.max(b.x_nm) as f64, a.y_nm.max(b.y_nm) as f64];
+        self.joint_index.candidates(bounds, JOINT_NM + 2.).into_iter().map(|i| &self.joints[i])
     }
 
     /// A third endpoint holds this corner on its own layer. Layerless vias count on every layer.
     fn held(&self, corner: &Corner) -> bool {
         // The corner's own two segments end here; anything else that does holds the corner.
         let held = |(at, layer): &&(Point, Option<Uuid>)| *at == corner.at && layer.is_none_or(|layer| layer == corner.layer);
-        self.joints.iter().filter(held).take(3).count() > 2
+        self.nearby(corner.at, corner.at).filter(held).take(3).count() > 2
     }
 
     /// The arc of the largest radius up to `largest` that `corner` can take, or `None` when it
@@ -306,7 +333,7 @@ impl<'a> Surroundings<'a> {
                     && along < length
                     && (norm(from).powi(2) - along * along).max(0.).sqrt() <= JOINT_NM
             };
-            if self.joints.iter().any(holds) {
+            if self.nearby(tangent, corner.at).any(holds) {
                 return Ok(false);
             }
         }

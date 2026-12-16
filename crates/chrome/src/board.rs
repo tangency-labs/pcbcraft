@@ -229,7 +229,13 @@ pub fn routing_path(p: &Painter, points: Vec<Pos2>, width: f32, clearance: Optio
 
 /// Only exposed ends get a cap. Adjacent spans share their cross section.
 pub fn routing_path_section(p: &Painter, mut points: Vec<Pos2>, width: f32, clearance: Option<f32>, color: Color32, caps: [bool; 2]) {
-    points.dedup();
+    // Points closer than this make spikes in a wide see-through line, as where two arcs almost meet.
+    let last = points.last().copied();
+    points.dedup_by(|next, kept| next.distance(*kept) < 0.25);
+    if let (Some(last), Some(end)) = (last, points.last_mut()) {
+        *end = last;
+    }
+
     if points.len() < 2 {
         return;
     }

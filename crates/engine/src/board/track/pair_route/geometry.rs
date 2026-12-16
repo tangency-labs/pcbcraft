@@ -471,6 +471,46 @@ pub(crate) fn rounded_escape(pad: Point, reach_nm: f64, join: Point, onward: Vec
     Some((points, radius))
 }
 
+/// Samples along each arc of [`rounded_path`]; a 90° arc of 2 mm then strays under 3 µm inside its chords.
+const ARC_SAMPLES: usize = 16;
+
+/// The centerline of `points` as copper with arcs of `radius_nm`: each inner corner becomes its
+/// arc, sampled as a polyline, so clearance checks see the rounded copper instead of the sharp
+/// corner. A corner that runs straight on, or whose arc needs more than either leg beside it,
+/// stays sharp. The first and last points are kept.
+pub(crate) fn rounded_path(points: &[Point], radius_nm: i64) -> Vec<Point> {
+    let radius = radius_nm as f64;
+    let mut path = Vec::with_capacity(points.len() * (ARC_SAMPLES + 1));
+    let Some(&first) = points.first() else { return path };
+    path.push(first);
+    for corner in points.windows(3) {
+        let (a, b, c) = (corner[0], corner[1], corner[2]);
+        let (arriving, leaving) = (direction(a, b), direction(b, c));
+        let turn = dot(arriving, leaving).clamp(-1., 1.).acos();
+        let tangent = radius * (turn / 2.).tan();
+        if turn < 1e-9 || !tangent.is_finite() || tangent > distance(a, b) || tangent > distance(b, c) {
+            path.push(b);
+            continue;
+        }
+        // The centre lies on the inside of the turn, one radius from where the arc leaves the leg.
+        let sign = (arriving.0 * leaving.1 - arriving.1 * leaving.0).signum();
+        let inside = (-arriving.1 * sign, arriving.0 * sign);
+        let from = (b.x_nm as f64 - arriving.0 * tangent, b.y_nm as f64 - arriving.1 * tangent);
+        let center = (from.0 + inside.0 * radius, from.1 + inside.1 * radius);
+        let (x, y) = (from.0 - center.0, from.1 - center.1);
+        for step in 0..=ARC_SAMPLES {
+            let angle = sign * turn * step as f64 / ARC_SAMPLES as f64;
+            let (sin, cos) = angle.sin_cos();
+            path.push(Point { x_nm: (center.0 + x * cos - y * sin).round() as i64, y_nm: (center.1 + x * sin + y * cos).round() as i64 });
+        }
+    }
+    if let Some(&last) = points.last().filter(|_| points.len() > 1) {
+        path.push(last);
+    }
+    path.dedup();
+    path
+}
+
 /// The radius for the 45° bend between a track and the leg to its via: `radius_nm`, or the largest
 /// that fits where the leg of `leg_nm` or the `run_nm` of track free for it is shorter. `None`
 /// where that is below `least_nm`.

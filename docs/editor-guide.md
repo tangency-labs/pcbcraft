@@ -1229,7 +1229,7 @@ or press **Enter** to finish at the last clicked vertex.
 **.** and **,** make it larger and smaller, and so does the wheel over the canvas with
 **Alt** held. Every corner of
 the route gets the radius, also those already placed. A corner without room or clearance for it gets
-the largest radius that fits, or stays sharp. On boards with teardrops, set the radius to zero before routing
+the largest radius that fits, or stays sharp. On boards with teardrops, set the radius to zero before routing bends
 ([how it is chosen](pcb/route-planning.md#rounded-corners)).
 
 The route preview uses a lighter shade of each segment's copper layer color. A
