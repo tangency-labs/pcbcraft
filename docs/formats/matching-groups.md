@@ -92,7 +92,10 @@ pair is listed under `historical_members` and reported as unmeasured, and
 that later needs review is still measured, with the review reason listed. Every
 create and update checks that no pair is listed with one of its own nets, so a
 group that a later pair edit made overlap must drop one of them at its next
-change.
+change. Until repaired, the report sets `membership_error` to
+`pair_net_in_group` and withholds the tuning target. The group is
+`incomplete` unless a skew violation independently proves failure.
+Reopening the board repeats this check against the current pair assignments.
 
 ## Commands
 
