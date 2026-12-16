@@ -1319,13 +1319,22 @@ impl CopperEditJob {
         candidate: Option<Project>,
         query: Option<Arc<crate::board::clearance::ClearanceQuery>>,
     ) -> Result<Option<Project>, CommandError> {
-        let radius_nm = if self.command == ADD_TRACKS { self.params.get("corner_radius_nm").and_then(Value::as_i64) } else { None };
+        let radius_nm = match self.command {
+            ADD_TRACKS => self.params.get("corner_radius_nm"),
+            crate::board::circular_guide::ROUTE_GUIDE => self.params.get("prefix").and_then(|p| p.get("corner_radius_nm")),
+            _ => None,
+        }
+        .and_then(Value::as_i64);
         let (Some(radius_nm), Some(created), Some(sharp)) = (radius_nm, self.created.as_mut(), candidate.as_ref()) else { return Ok(candidate) };
         // The shared classifier reports sharp width transitions even when no arc is needed.
-        if !sharp.board.teardrops.is_empty() && round_corners::route::has_corner(sharp, &created.tracks) {
-            return Err(CommandError::Unavailable(teardrop::UNSUPPORTED.into()));
-        }
-        let (rounded, corners) = round_corners::route::round_route(&self.context.source, sharp, &created.tracks, radius_nm, query)?;
+        let (rounded, corners) = round_corners::route::round_route(
+            &self.context.source,
+            sharp,
+            &created.tracks,
+            radius_nm,
+            self.command == crate::board::circular_guide::ROUTE_GUIDE,
+            query,
+        )?;
         created.tracks.retain(|id| !corners.removed.contains(id));
         for (arc, arriving) in &corners.arcs {
             self.added.insert(*arc);
@@ -1371,15 +1380,40 @@ impl CopperEditJob {
                 }
                 self.displacements =
                     replacements::Changes::from_params(prefix)?.or(Some(replacements::Changes { tracks: Vec::new(), vias: Vec::new() }));
-                let edit = edit_candidate(&self.context.source.snapshot, ADD_TRACKS, prefix, self.displacements.as_ref())?;
-                let candidate = edit.candidate.ok_or_else(|| CommandError::InvalidParams("The route prefix adds no copper.".into()))?;
+                let (edit, contacts) = if let Some(mut pending) = self.rounding.take() {
+                    let Some(contacts) = pending.1.step(budget)? else {
+                        self.rounding = Some(pending);
+                        return Ok(false);
+                    };
+                    (pending.0, Some(contacts))
+                } else {
+                    let edit = edit_candidate(&self.context.source.snapshot, ADD_TRACKS, prefix, self.displacements.as_ref())?;
+                    if prefix.get("corner_radius_nm").and_then(Value::as_i64).is_some()
+                        && let (Some(sharp), Some(created)) = (&edit.candidate, &edit.created)
+                        && sharp.board.teardrops.is_empty()
+                        && round_corners::route::has_corner(sharp, &created.tracks)
+                    {
+                        let mut source = self.context.source.clone();
+                        source.snapshot = Arc::new(sharp.clone());
+                        self.rounding = Some(Box::new((edit, crate::board::clearance::preparation::Preparation::new(source))));
+                        return Ok(false);
+                    }
+                    (edit, None)
+                };
+                let prefix = prefix.clone();
                 self.added = edit.added;
                 self.route = edit.route;
+                self.created = edit.created;
+                let candidate = self
+                    .round_route(edit.candidate, contacts)?
+                    .ok_or_else(|| CommandError::InvalidParams("The route prefix adds no copper.".into()))?;
+                // The guide report owns all prefix IDs, including any newly rounded corners.
+                self.created = None;
                 self.first_segment_width_nm = edit.first_segment_width_nm;
                 self.replacement_origins = Some(edit.replacements.unwrap_or_default());
                 prefix_ids = Some(self.added.iter().copied().collect::<Vec<_>>());
                 working.snapshot = Arc::new(candidate);
-                self.circular_prefix = Some(prefix.clone());
+                self.circular_prefix = Some(prefix);
             }
             let (candidate, arc, mut report) = crate::board::radius_route::candidate(&working, &query, &self.params)?;
             if let Some(ids) = prefix_ids {

@@ -263,7 +263,7 @@ fn fan_for(
 ) -> Result<Vec<Point>, CommandError> {
     let mut ways = geometry::fans(pad, join, onward);
     if let Some(converge) = converge
-        && let Some(index) = ways.iter().position(|way| geometry::converges_at_pad(way) == (converge == "pads"))
+        && let Some(index) = ways.iter().position(|way| geometry::converges_at_pad(way, onward) == (converge == "pads"))
     {
         return Ok(ways.swap_remove(index));
     }
@@ -276,7 +276,7 @@ fn fan_for(
         )));
     }
     let mut order: Vec<usize> = (0..ways.len()).collect();
-    order.sort_by_key(|index| !geometry::converges_at_pad(&ways[*index]));
+    order.sort_by_key(|index| !geometry::converges_at_pad(&ways[*index], onward));
     for index in order {
         if ways.len() == 1 || clear(&ways[index])? {
             return Ok(ways.swap_remove(index));
@@ -503,7 +503,8 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// A via pair sits at its centerline vertex, one via per member, symmetric about the
 /// centerline and perpendicular to it: each track steps out at 45° by `spread`, so the vias are
 /// at least a via diameter plus the clearance between the nets apart, centre to centre, and the
-/// next run starts `spread` beyond the vertex with the tracks stepping back in at 45°.
+/// next run steps back in at 45° either straight ahead or straight back on the new layer.
+/// On reversal the tracks keep their physical sides, reversing their order relative to travel.
 ///
 /// Each track leaves its pad straight along the centerline until it is off the pad, then steps onto its
 /// coupled line at 45° (see [`geometry::escape`]). Where the centerline starts or ends between the
@@ -521,7 +522,7 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// copper on its layer (`layer` at the start, the last change's layer at the end), or is not on
 /// its member's net; the centerline is malformed (see [`geometry::check_turns`]) or a bend
 /// is too tight for the pitch; a layer change is misplaced, goes to a layer no via spans (see
-/// [`through_span`]), sits where the centerline turns, or has too little straight centerline
+/// [`through_span`]), turns off the arrival axis, or has too little straight centerline
 /// either side for its via pitch; a change at the last point is combined with end pads; a fan
 /// would turn back; the corner radius is below half the track width, also on a route without bends, or a bend has no
 /// room for it, or the board has teardrops, which arcs do not support yet; the drills of two via
@@ -530,12 +531,12 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// or any track or via would come within clearance of other copper or the board edge (the net
 /// class's edge clearance when one applies, as DRC resolves it), the obstacle named.
 pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit, CommandError> {
-    candidate_with_via_bends(source, params, true)
+    candidate_with_via_bends(source, params, true, true)
 }
 
 /// Retry a blocked rounded via approach once with sharp via transitions. All coupled bends,
 /// pad escapes and clearance checks still apply to the second candidate.
-fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -> Result<CandidateEdit, CommandError> {
+fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, round_pads: bool) -> Result<CandidateEdit, CommandError> {
     let project = source.snapshot.as_ref();
     let view = project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let pair_id: Uuid = param(params, "pair")?;
@@ -839,7 +840,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
         // Asked to converge next to the pair, the track skips the step just past the pad.
         let near = converge != Some("pair");
         let rounded = corner_radius_nm
-            .filter(|_| near)
+            .filter(|_| near && (round_pads || converge.is_some()))
             .and_then(|radius| geometry::rounded_escape(at, reach_nm, coupled_end, onward, radius, least_radius_nm))
             .filter(|(points, _)| stays_off(land.as_ref(), points, half_width_nm));
         // The rounded copper is checked, not its sharp corners: an arc keeps farther from copper
@@ -1076,7 +1077,10 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
     };
     if let Err(error) = check_clearance() {
         if round_vias && own_ends.contains(&None) && matches!(error, CommandError::InvalidParams(_)) {
-            return candidate_with_via_bends(source, params, false);
+            return candidate_with_via_bends(source, params, false, round_pads);
+        }
+        if round_pads && own_ends.iter().any(Option::is_some) && matches!(error, CommandError::InvalidParams(_)) {
+            return candidate_with_via_bends(source, params, round_vias, false);
         }
         return Err(error);
     }

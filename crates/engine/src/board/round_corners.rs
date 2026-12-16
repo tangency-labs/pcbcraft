@@ -855,8 +855,10 @@ enum Remainders {
 }
 
 /// Shorten every segment that ends at a planned corner to the arc's tangent point, and drop a
-/// segment the arcs consume entirely, see [`meeting_tolerance`]; a piece longer than a quarter of the
-/// track's width always stays. Refuses the edit at the first segment whose corners need
+/// segment the arcs consume entirely. `Preserve` keeps every forward remainder because even a
+/// short segment may carry an external contact. `JoinLaneArcs` can drop one within the meeting
+/// tolerance, capped at a quarter width subject to the minimum remainder floor.
+/// Refuses the edit at the first segment whose corners need
 /// more of it than it has, naming the corner and the largest request that would fit there; for a
 /// pair that is the inner radius, so the outer corner's pitch is already taken off. Returns the
 /// remaining tracks, and by board index how much was left of each dropped segment. `name` words a

@@ -693,7 +693,12 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    from it first and bends later. **O** switches to a sideways offset: the route keeps its
    direction and steps over to the pointer's line, early or late with **/**. If the pointer is
    too near for the two bends, the next vertex moves ahead as far as they need. **O** again
-   turns towards the pointer as before.
+   turns towards the pointer as before. Near the midpoint between a pair of pads the route can
+   end on, a free point snaps to it, and near the horizontal or vertical line through that
+   midpoint it snaps onto the line, which is drawn to the midpoint, so the pair runs straight
+   into its end pads. The horizontal and vertical lines through the midpoint of the start pads
+   snap the same way, so the pair can leave them straight. **Ctrl** turns this snapping off along
+   with the grid.
 4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
    Clicked before the join, the centerline runs from the start pads' midpoint instead.
@@ -774,7 +779,7 @@ is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `trac
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
 radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
 refused with a radius, because loop removal does not follow arcs. Omit `remove_loops` for a rounded route. A board with teardrops refuses a corner radius on a route with a corner
-to round, as it does every arc edit; a straight route is added as drawn. The `prefix` of a circular guide takes no radius.
+to round, as it does every arc edit; a straight route is added as drawn. A circular guide accepts `prefix.corner_radius_nm` for the tracks leading into its arc.
 
 In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the
 arcs at once; a corner that other copper leaves less room settles when the candidate has been
@@ -868,8 +873,8 @@ on the view's copper worker, and finishing is one undo step.
    are marked. Near them the route runs to them, in line with the old tracks, and a click finishes there.
    Where the old tracks lie about as far apart as the **Track gap** would lay the new ones, the new ones
    take the old half's gap and run straight into them. Others close up or spread to them, up to three
-   times their own width across. Where a net ends there more than once, the ends that lie closest
-   together across are taken. The nets have to lie in the same order in both halves. Rounded bends
+   times their own width across. For up to 64 combinations per starting end, the router chooses the tightest group
+   across the row. Above that limit it takes the nearest end of each net to the starting end. The nets have to lie in the same order in both halves. Rounded bends
    lay three or more tracks a few nanometres wider apart than the gap, so they cannot meet tracks that
    lie at the clearance; the pointer then says so, and sharp corners meet them.
 

@@ -557,9 +557,10 @@ pub(crate) fn fan(pad: Point, join: Point, onward: Vector) -> Option<Vec<Point>>
     fans(pad, join, onward).into_iter().next()
 }
 
-/// Whether `way`, a fan from [`fans`], takes its 45° leg next to the pad: its first leg is diagonal.
-pub(crate) fn converges_at_pad(way: &[Point]) -> bool {
-    way.len() == 3 && way[1].x_nm != way[0].x_nm && way[1].y_nm != way[0].y_nm
+/// Whether `way`, a fan from [`fans`], takes its 45° leg next to the pad: its first leg is at 45° to the coupled run.
+pub(crate) fn converges_at_pad(way: &[Point], onward: Vector) -> bool {
+    let diagonal = onward.0.abs() > 0.5 && onward.1.abs() > 0.5;
+    way.len() == 3 && ((way[1].x_nm != way[0].x_nm && way[1].y_nm != way[0].y_nm) != diagonal)
 }
 
 /// Every way [`fan`] can take, best first: the one it takes, then the other order of its legs if

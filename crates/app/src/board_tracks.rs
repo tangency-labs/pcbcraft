@@ -1507,7 +1507,7 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
 }
 
 /// Route on the active copper layer, or select tracks and vias when no tool owns input. While the
-/// pair tool is armed it takes over all of this input (see [`pair::interact`]). V drops a
+/// pair or track group tool is armed it owns input (see [`pair::interact`] and [`bundle::interact`]). V drops a
 /// via at the pointer and continues on the paired layer, reported through `switch_layer`.
 /// Release over chrome, stale input, disabled input or a hidden/changed layer never
 /// commits an unfinished route. Key requests (Delete, Enter, Backspace, `/`, V) are consumed every
@@ -2759,7 +2759,7 @@ fn pointer_over_canvas(response: &Response, position: Pos2) -> bool {
     response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
 }
 
-/// Request the preview of the armed tool, the pair tool's own when that is armed.
+/// The armed pair or track group tool owns its preview before single-track planning runs.
 /// Resolve requests before copper painting, keeping displaced originals and replacement
 /// paths in the same frame. Cold work stays in the bounded snapshot queue.
 pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {

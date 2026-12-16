@@ -714,7 +714,10 @@ fn a_pointer_behind_a_via_pair_routes_straight_back() {
     let request = pair.requested().unwrap();
     let centerline: Vec<Point> = serde_json::from_value(request["centerline"].clone()).unwrap();
     assert!(centerline.last().unwrap().y_nm > -7_620_000, "return leg must extend beyond the vias: {centerline:?}");
-    assert_eq!(centerline.last().map(|point| point.x_nm), Some(0), "onto the line behind the via pair: {centerline:?}");
+    let via = centerline.iter().position(|at| *at == p(0, -7_620_000)).unwrap();
+    assert_eq!(centerline[via + 1].x_nm, 0, "leave the via straight back: {centerline:?}");
+    assert!(centerline[via + 1].y_nm > centerline[via].y_nm);
+    assert_eq!(centerline.last(), Some(&p(508_000, -3_810_000)), "then reach the snapped pointer");
 }
 
 /// Board vias as `(centre, diameter, drill)`, sorted, for comparing two routes.

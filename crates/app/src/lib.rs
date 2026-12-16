@@ -3120,12 +3120,12 @@ impl PcbApp {
     /// A pair in progress or a group with a picked pad gets these keys before board shortcuts.
     fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
         let group = self.views.active.board.tracks.bundle.tool;
-        if self.keymap.consume(ctx, keymap::BOARD_ROUTE_OFFSET) {
+        if ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_ROUTE_OFFSET, true)) {
             let tracks = &mut self.views.active.board.tracks;
             if group { tracks.bundle.toggle_offset(ctx) } else { tracks.pair.toggle_offset(ctx) }
         }
-        let larger = self.keymap.consume(ctx, keymap::BOARD_RADIUS_UP);
-        let smaller = self.keymap.consume(ctx, keymap::BOARD_RADIUS_DOWN);
+        let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_UP, true));
+        let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_DOWN, true));
         let corners = self.keymap.consume(ctx, keymap::BOARD_ROUTE_CORNERS);
         let tracks = &mut self.views.active.board.tracks;
         tracks.corners_requested = corners;
@@ -3375,8 +3375,8 @@ impl PcbApp {
             self.views.active.board.tracks.drag_segment_requested = self.keymap.consume(ctx, keymap::BOARD_DRAG_TRACK);
             if self.views.active.board.tracks.tool {
                 let corners = self.keymap.consume(ctx, keymap::BOARD_ROUTE_CORNERS);
-                let larger = self.keymap.consume(ctx, keymap::BOARD_RADIUS_UP);
-                let smaller = self.keymap.consume(ctx, keymap::BOARD_RADIUS_DOWN);
+                let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_UP, true));
+                let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_DOWN, true));
                 let tracks = &mut self.views.active.board.tracks;
                 tracks.corners_requested = corners;
                 tracks.corner_radius.steps += i32::from(larger) - i32::from(smaller);
