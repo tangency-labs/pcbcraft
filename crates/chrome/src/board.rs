@@ -219,6 +219,22 @@ pub fn routing_clearance(p: &Painter, [a, b]: [Pos2; 2], width: f32, clearance: 
     p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
+/// Paint a previewed route as one line through `points`, in the previews' lighter `color`, or the
+/// clearance around it when `clearance` is given. Segments drawn one by one overlap at their
+/// joints, which shows as a row of dots along a curve when the ink is see-through.
+pub fn routing_path(p: &Painter, mut points: Vec<Pos2>, width: f32, clearance: Option<f32>, color: Color32) {
+    points.dedup();
+    if points.len() < 2 {
+        return;
+    }
+    let width = width.max(1.);
+    let stroke = match clearance {
+        Some(clearance) => Stroke::new(width + 2. * clearance, canvas_scheme::active().text.gamma_multiply(0.19)),
+        None => Stroke::new(width, copper_emphasis(color, Some(true))),
+    };
+    p.add(Shape::line(points, stroke));
+}
+
 /// Paint the projected finished opening without a copper annulus or pad label.
 pub fn non_plated_hole(p: &Painter, center: Pos2, radius: f32, selected: bool) {
     let s = canvas_scheme::active();

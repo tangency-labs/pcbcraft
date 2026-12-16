@@ -154,8 +154,8 @@
   clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).
 - `pcb.route_pair` routes both tracks of a saved differential pair along a 45° centerline at a
   constant gap, with fan-in from the start pads and optional fan-out to end pads, in one undo
-  step, changing layers through symmetric through-via pairs at `layer_changes` vertices with
-  lengths and skew that count the via barrels. Pads off the pair's nets, a gap below the nets'
+  step, with bends as arcs about one centre when a corner radius is given, changing layers through symmetric through-via pairs at `layer_changes` vertices with
+  lengths and skew that count the via barrels when the stackup gives their thickness. Pads off the pair's nets, a gap below the nets'
   clearance, too-tight bends, via pairs without room for their pitch and copper within clearance
   are refused. **Route › Pair** (6) drives it from the canvas: start on a pair pad, click
   where the pair joins (/ chooses where the tracks converge), click centerline vertices, press V for a via pair, and finish on the far pads, with a live dry-run
@@ -393,8 +393,7 @@ selection and editing, including Drag Track, remain enabled beside arcs, and the
 click and box selection, move, rotate, delete, clipboard, snapping and
 width/layer in Properties. Other board edits work beside arcs too, including
 footprint moves, zones, graphics, rules, board setup and Update PCB. A footprint cannot move
-while an arc ends on one of its pads. Track merging, unrouting, differential pair
-routing, the voltage-drop context and teardrops still refuse boards containing arcs.
+while an arc ends on one of its pads. Track merging, unrouting, the voltage-drop context and teardrops still refuse boards containing arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or
@@ -419,7 +418,7 @@ commands. It survives undo, save/reopen and first-board creation without storing
 a second connectivity graph. [Differential pair records](../formats/net-registry-storage.md#differential-pair-records)
 retain explicit positive and negative net UUIDs and stored review intent.
 [Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
-edit and remove them, with one Undo per change. Pairs do not affect routing yet.
+edit and remove them, with one Undo per change. Route › Pair and `pcb.route_pair` route both nets of a saved pair along the path you give; they do not search for one.
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
 persistent nets, or of signal paths through series parts, with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
