@@ -713,7 +713,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    last vertex together with any via pair on it. The preview chooses the leg order that keeps
    the centerline straight through the vias, even with sharp corners. If neither order works,
    a free point ahead of the vias snaps onto the incoming line. For a destination pad that
-   requires an immediate turn, click straight ahead first, then route to the pad.
+   requires an immediate turn, click straight ahead first, then route to the pad. The line
+   arrives diagonally when its 45° leg comes last: press **/** before **V** to bend first and
+   reach the vias on the straight leg.
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
 the centerline and markers on the pads.
