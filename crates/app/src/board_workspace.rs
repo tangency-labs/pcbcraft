@@ -756,9 +756,6 @@ impl PcbApp {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
         self.active_layer_field(ui, compact);
         self.board_size_controls(ui, enabled, compact);
-        if self.views.active.board.tracks.pair.tool {
-            self.pair_size_controls(ui, compact);
-        }
         if self.views.active.board.tracks.via_tool {
             let revision = self.session.revision();
             if let Some(project) = self.session.project() {
