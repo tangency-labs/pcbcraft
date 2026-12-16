@@ -306,7 +306,7 @@ impl PadView {
     /// Returns `None` if the layer has no copper or no usable contact point.
     pub fn contact_on(&self, layer: Uuid) -> Option<Point> {
         if self.through_hole {
-            let CopperLayers::Resolved { layers, .. } = self.copper_layers.as_ref()?;
+            let CopperLayers::Resolved { layers, .. } = self.copper_layers.as_ref()? else { return None };
             layers.contains(&layer).then_some(self.center)
         } else {
             self.copper_land_on(layer)?.contact_point()
