@@ -508,7 +508,7 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
     }
 }
 
-/// Pad and via marks share the current board format with a dimension on the marked pad. Mark edits do
+/// Pad and via marks share format 94 with a dimension on the marked pad. Mark edits do
 /// not change the reference and invalidate an older Cut approval; new Cut previews refuse marks.
 #[test]
 fn a_format_board_43_marks_and_relations_round_trip_and_refuse_cut() {

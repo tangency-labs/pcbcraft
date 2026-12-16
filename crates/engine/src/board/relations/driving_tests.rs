@@ -278,7 +278,7 @@ fn driving_rows_need_board_format_80_and_one_driver_per_axis() {
 
 /// Format 80 carries every format 75 and 79 record alongside driving relations, while formats
 /// 75 and 79 themselves refuse driving rows; switching the last driving relation back to a
-/// reference returns the board to its earlier format.
+/// reference selects format 94 until the last relation is deleted.
 #[test]
 fn driving_rows_combine_with_format_75_and_79_records() {
     let mut s = fixture(false);
