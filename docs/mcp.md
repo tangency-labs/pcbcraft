@@ -712,6 +712,58 @@ optional `footprints` list limits it to airwires touching those parts, and
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
 
+## Desktop diagnostic logs
+
+Open **Report a bug → Local diagnostics** and set **Log file** to **INFO**
+before reproducing a problem. Choose **Review / refresh** to read the latest
+events, then **Copy log** or **Export log** to share that snapshot. Logs stay
+separate from the GitHub draft. **Clear** removes the retained logs after
+confirmation. Recording continues until you select **OFF** or quit.
+
+For startup problems, launch the desktop with `pcbcraft --log-level warn --log-file info`.
+The first option sets stderr verbosity. The second sets the level for the rotating
+file in the desktop data directory. Each option overrides its corresponding
+environment variable for this launch. When an agent launches PCBcraft, you can
+also set the environment on the desktop process. For example, on Linux or macOS run
+
+```sh
+PCBCRAFT_LOG_FILE=info PCBCRAFT_LOG_STDERR=warn pcbcraft
+```
+
+Both settings accept `off`, `error`, `warn`, `info`, `debug` or `trace`.
+The file defaults to off and stderr to warn. Each level includes more severe events.
+WARN covers interrupted sessions, missed heartbeats and recovery, failed commands,
+timeouts, disconnects, dropped events and failed saves. INFO adds session and
+display details, live MCP requests, editor wait times, replies, project renames
+and save progress. DEBUG adds successful MCP answers and TRACE adds the end
+of synchronous editor dispatch. Diagnostic events never go to
+stdout. The dialog shows the path under the desktop data directory. Two
+128 KiB segments hold recent events and up to 256 KiB from the preceding
+logged session is retained. Only one desktop at a time can write there.
+If file logging fails, check stderr or the dialog. A full queue drops events
+so a slow filesystem cannot block editing.
+
+Timestamps are Unix milliseconds. Match `session` and `request` across MCP
+and editor events, then follow `operation` from the save request to the
+file worker result. A reply acknowledges starting a save. A pending save
+without a final result has an unknown outcome, even after a client timeout.
+Check the saved project before retrying. A missing shutdown marker leaves
+the cause unknown. A late heartbeat means a paint or background logic callback
+has run for at least five seconds. The focus flag records the window state
+when that work began. A suspended desktop can also delay a callback. Idle
+windows do not schedule redraws for diagnostics.
+
+With the report dialog open, use `ui.handles` with the prefix
+`dialog:report_issue:diagnostics`. Click that handle to expand the section.
+The `:stderr` and `:file` menus expose choices such as `:stderr:warn` while
+open. The `:review` action loads a snapshot for `:copy` or `:export`.
+Export opens the native file picker. The `:clear` action requires a second
+click on `:confirm_clear` or `:cancel_clear` before the dialog proceeds.
+
+The event log uses catalog names, stable error codes and numeric IDs. It
+omits prompts, credentials, project contents, paths and raw arguments.
+Review the snapshot before sharing it.
+
 ## Per-phase call timing
 
 Per-phase call timing is off by default and changes no MCP tool result, error

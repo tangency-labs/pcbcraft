@@ -141,6 +141,11 @@ keeps it; **Close** or Escape discards it. A project open that finishes while th
 draft and updates the generated details, and a held project action such as a delayed close waits until the
 form is closed. Neither action changes the open project.
 
+On desktop, expand **Local diagnostics** in the report form and set **Log file** to **INFO** before
+reproducing an issue. **Review / refresh** loads recent events, including the previous logged session.
+You can copy, export or clear the local logs. They stay separate from the report draft.
+See [desktop diagnostic logs](mcp.md#desktop-diagnostic-logs) for launch settings and retention.
+
 The **Search commands** control at the right end of the ribbon, **File → Search
 Commands…** or, on the desktop, **Ctrl+K** (also in the Parts Library and the definition editors)
 expands the control in place into a field that finds any command by its name, ID, summary or EDA synonyms
@@ -1577,10 +1582,12 @@ Use the Footprint Editor's **Courtyard** controls for courtyard outlines.
 Open `project.json`, its project folder, or a `.pc` archive from **File → Open…**.
 On desktop, `pcbcraft <path>` opens one such target as the app starts, including
 through a symlink to a project folder or archive; a failed
-open reports in the status bar and leaves Home usable. `pcbcraft` takes no
-options and at most one path, and a usage error exits before the window opens.
+open reports in the status bar and leaves Home usable. Use `pcbcraft --help` to see the launch
+options. For example, `pcbcraft --log-level debug --log-file info board.pc` opens one project
+with [desktop diagnostics](mcp.md#desktop-diagnostic-logs). Invalid options or multiple
+project paths cause the launcher to exit before opening a window.
 Quote paths containing spaces, for example `pcbcraft "C:\boards\my board\project.json"`
-on Windows. Startup errors also go to stderr when a handle is available. Windows
+on Windows. The desktop logs startup failures to stderr by default and keeps the full error in the app. Windows
 release builds use the GUI subsystem and do not attach to the launching console;
 redirect stderr with `2>startup-error.txt` to capture diagnostics. A failed open
 still appears in the status bar.

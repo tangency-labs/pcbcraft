@@ -4230,3 +4230,20 @@ fn named_ratsnest_net_controls_reach_the_view_filter() {
     assert!(h.state().views.active.board.ratsnest_nets.hides(Some(nets[1].0)));
     assert_eq!(h.state().session.inspect(), before);
 }
+
+/// Run inside the isolated desktop logger test so UI input cannot affect other tests.
+pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
+    h.state_mut().automation.observing = true;
+    h.run();
+    const PREFIX: &str = "dialog:report_issue:diagnostics";
+    click_handle(h, PREFIX);
+    let listed = command(h, "ui.handles", json!({"window":0,"prefix":PREFIX})).unwrap();
+    for action in ["file", "stderr", "review", "copy", "export", "clear"] {
+        assert!(listed["handles"].as_array().unwrap().iter().any(|t| t["name"] == format!("{PREFIX}:{action}")), "{listed}");
+    }
+    click_handle(h, &format!("{PREFIX}:stderr"));
+    click_handle(h, &format!("{PREFIX}:stderr:warn"));
+    click_handle(h, &format!("{PREFIX}:clear"));
+    click_handle(h, &format!("{PREFIX}:cancel_clear"));
+    click_handle(h, &format!("{PREFIX}:review"));
+}
