@@ -149,6 +149,10 @@ impl Draft {
                     Some((lead, split)) => {
                         let (mut points, steps) = self.course_after_join(lead, style, false);
                         points.push(split);
+                        // A short lead can leave too little forward room for a sideways step.
+                        if pair_centerline(&points, &steps, style.sizes.span_nm, style.sizes.radius_nm).is_err() {
+                            return self.course_after_join(ends.midpoint(), style, false);
+                        }
                         (points, steps)
                     }
                     None => self.course_after_join(ends.midpoint(), style, false),
