@@ -2938,13 +2938,16 @@ fn paint_draft_groups(
             let mut paths = lines(segments).into_iter().peekable();
             while let Some((first, line)) = paths.next() {
                 let last = paths.peek().map_or(end, |(next, _)| *next);
+                // At a sharp split the incoming span owns the cap. A rounded
+                // split ends at the tangent instead of the original vertex.
+                let cap_end = last + 1 == path.len() || line.last() == path.get(last);
                 pcbcraft_chrome::board::routing_path_section(
                     p,
                     line,
                     width_at(first),
                     Some(clearance),
                     color_of(layers[first]),
-                    [first == 0, last + 1 == path.len()],
+                    [first == 0, cap_end],
                 );
             }
         } else {
@@ -2966,14 +2969,10 @@ fn paint_draft_groups(
             let mut paths = lines(segments).into_iter().peekable();
             while let Some((first, line)) = paths.next() {
                 let last = paths.peek().map_or(end, |(next, _)| *next);
-                pcbcraft_chrome::board::routing_path_section(
-                    p,
-                    line,
-                    width_at(first),
-                    None,
-                    color_of(layers[first]),
-                    [first == 0, last + 1 == path.len()],
-                );
+                // At a sharp split the incoming span owns the cap. A rounded
+                // split ends at the tangent instead of the original vertex.
+                let cap_end = last + 1 == path.len() || line.last() == path.get(last);
+                pcbcraft_chrome::board::routing_path_section(p, line, width_at(first), None, color_of(layers[first]), [first == 0, cap_end]);
             }
         } else {
             for index in segments {
