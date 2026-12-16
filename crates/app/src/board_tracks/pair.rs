@@ -155,13 +155,24 @@ impl Draft {
                 }
             }
             Target::Free(point) => {
-                // Keep an intentional alignment even within the usual half-pitch settling tolerance.
-                let aligned = self.middles.iter().copied().chain([self.start.midpoint()]).any(|p| p.x_nm == point.x_nm || p.y_nm == point.y_nm);
-                let mut style = style;
-                if aligned && !style.offset && !self.changes.last().is_some_and(|(v, _)| v + 1 == self.points.len()) {
-                    style.sizes.pitch_nm = 0;
+                // Only protect the aligned coordinate. Settling the other axis avoids
+                // adding a tiny extra turn when the join stub ends just off the grid.
+                let course = self.course_after_join(*point, style, true);
+                if !style.offset
+                    && self.changes.last().is_none_or(|(v, _)| v + 1 != self.points.len())
+                    && let Some(end) = course.0.last()
+                    && self
+                        .middles
+                        .iter()
+                        .copied()
+                        .chain([self.start.midpoint()])
+                        .any(|p| (p.x_nm == point.x_nm && end.x_nm != point.x_nm) || (p.y_nm == point.y_nm && end.y_nm != point.y_nm))
+                {
+                    let mut exact = style;
+                    exact.sizes.pitch_nm = 0;
+                    return self.course_after_join(*point, exact, true);
                 }
-                self.course_after_join(*point, style, true)
+                course
             }
             Target::Open(open) => {
                 let (a, b) = (self.start.positive.center, self.start.negative.center);
