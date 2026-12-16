@@ -153,28 +153,42 @@ fn sample_cap(mut requests: Vec<usize>, mut available: usize) -> Result<usize> {
 fn outline_paths(board: BoardView<'_>, profile: Profile) -> Result<Vec<OutlinePath>> {
     let invalid = |message: String| GeometryError::new(ErrorCode::InvalidParams, message);
     let drawings = board.profile_drawings().map_err(invalid)?;
+    let paths = sample_paths(&drawings, profile, 500.)?;
+    // A chord can cut across a nearby opening even when the authored arc clears it.
+    // Retry once for both display consumers, keeping the same global vertex ceiling.
+    if drawings.len() > 1 && drawings.iter().any(|d| !d.arcs.is_empty()) && substrate::validate_outline_cutouts(&paths, &[]).is_err() {
+        let refined = sample_paths(&drawings, profile, 10.)?;
+        substrate::validate_outline_cutouts(&refined, &[])?;
+        return Ok(refined);
+    }
+    Ok(paths)
+}
+
+/// Preserve each authored endpoint and distribute the spare vertices at this tolerance.
+fn sample_paths(drawings: &[pcbcraft_engine::board::drawing::Drawing], profile: Profile, tolerance_nm: f64) -> Result<Vec<OutlinePath>> {
+    let invalid = |message: String| GeometryError::new(ErrorCode::InvalidParams, message);
     let authored = drawings.iter().map(|d| d.points.len()).sum::<usize>();
     let available =
         substrate::MAX_OUTLINE_POINTS.checked_sub(authored).ok_or_else(|| invalid("Board outline exceeds the substrate vertex limit.".into()))?;
     let mut requests = Vec::new();
-    for d in &drawings {
+    for d in drawings {
         if !d.arcs.is_empty() && matches!(profile, Profile::Exact) {
             return Err(invalid("Exact board solids do not yet support curved Board Outline drawings".into()));
         }
         for edge in &d.arcs {
-            requests.push(d.arc_geometry(edge).map_err(invalid)?.display_segments(500.) - 1);
+            requests.push(d.arc_geometry(edge).map_err(invalid)?.display_segments(tolerance_nm) - 1);
         }
     }
     let cap = sample_cap(requests, available)?;
     drawings
-        .into_iter()
+        .iter()
         .map(|drawing| {
             let mut points = Vec::new();
             for (i, &point) in drawing.points.iter().enumerate() {
                 points.push(board1_point(point));
                 if let Ok(index) = drawing.arcs.binary_search_by_key(&i, |arc| arc.edge) {
                     let arc = drawing.arc_geometry(&drawing.arcs[index]).map_err(invalid)?;
-                    let mut samples = arc.sample_segments(arc.display_segments(500.).min(cap.saturating_add(1)));
+                    let mut samples = arc.sample_segments(arc.display_segments(tolerance_nm).min(cap.saturating_add(1)));
                     // Deduplicate with both endpoints present so a rounded sample cannot
                     // repeat the following join, including the last edge back to the start.
                     samples.dedup();

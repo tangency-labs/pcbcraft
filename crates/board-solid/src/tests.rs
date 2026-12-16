@@ -770,3 +770,28 @@ fn tiny_circle_has_distinct_neighbors_including_closure() {
     assert!(points.windows(2).all(|w| w[0] != w[1]));
     assert_ne!(points.first(), points.last());
 }
+
+/// At 500 nm the top chord of this circle cuts through a slot 200 nm inside the arc.
+/// Both the surface artwork and the mesh must retain the narrow strip of material.
+#[test]
+fn refine_chords_that_cross_a_valid_cutout() {
+    let mut session = board(None);
+    let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}));
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({"layer":layer,"points":[{"x_nm":-4_400_000,"y_nm":0},{"x_nm":4_400_000,"y_nm":0}],"arcs":arcs,"closed":true}),
+    );
+    draw(&mut session, &[[-10_000, -4_399_800], [10_000, -4_399_800], [10_000, -4_000_000], [-10_000, -4_000_000]], true);
+    let board = view(&session);
+    let coarse = sample_paths(&board.profile_drawings().unwrap(), Profile::Display, 500.).unwrap();
+    assert!(substrate::validate_outline_cutouts(&coarse, &[]).is_err());
+    let stock = display_outline(board).unwrap();
+    let (mesh, _) = display_board(board, 50_000).unwrap();
+    for (y, inside) in [(4_399_900, true), (4_200_000, false)] {
+        assert_eq!(stock.contains([101, y]).unwrap(), Some(inside));
+        assert_eq!(frame_hits(&mesh, [101, y]), [inside; 2]);
+    }
+    assert!(BoardSolid::build(board).is_err());
+}
