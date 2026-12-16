@@ -4592,7 +4592,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::arc::SET_ARCS,
         title: "Store Circular Tracks",
-        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, zone refill, fabrication, arc transforms, item moves and board clipboard account for arcs. Other board edits also run beside arcs. Track merge, unroute, pair routing, the voltage-drop context and teardrop edits refuse boards with arcs. One undo step; dry_run returns the full before/after lists without changes.",
+        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, zone refill, fabrication, arc transforms, item moves and board clipboard account for arcs. Other board edits also run beside arcs. Track merge, unroute, the voltage-drop context and teardrop edits refuse boards with arcs. One undo step; dry_run returns the full before/after lists without changes.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
@@ -5003,7 +5003,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ROUTE_PAIR,
         title: "Route Differential Pair",
-        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in at most two 45-degree or straight segments. At each layer_changes vertex both tracks step out at 45 degrees to a through via pair placed symmetrically about the centerline, at least a via diameter plus the pair's clearance apart, and continue on the new layer. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch, a layer change is not on a straight run, has too little room for its via pitch or goes to a layer no via spans, or any track or via would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths, via pairs with their span and barrel length, and each net's routed length as pcb.measure_routes measures it, skew counting via barrels; dry_run changes nothing.",
+        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in up to three 45-degree or straight segments. At each layer_changes vertex both tracks step out at 45 degrees to a through via pair placed symmetrically about the centerline, at least a via diameter plus the pair's clearance apart, and continue on the new layer. corner_radius_nm rounds those bends into concentric arcs, so the gap stays constant through them. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch or has no room for the corner radius, a layer change is not on a straight run, has too little room for its via pitch or goes to a layer no via spans, or any track or via would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths, via pairs with their span and barrel length, and each net's routed length as pcb.measure_routes measures it, skew counting via barrels; dry_run changes nothing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5045,6 +5045,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Pad on the negative net the track fans out to at the centerline's end; give with end_positive",
                 kind: ParamKind::PadAddress,
+            },
+            Param {
+                name: "corner_radius_nm",
+                required: false,
+                summary: "Round the bends of the coupled tracks: centerline radius of the inner track's arc in integer nanometers, the outer track bending about the same center; omitted keeps sharp corners",
+                kind: ParamKind::CornerRadius,
             },
             Param {
                 name: "layer_changes",

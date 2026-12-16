@@ -33,6 +33,9 @@ pub const MAX_RADIUS_WIDTHS: f64 = 100.0;
 const PITCH_TOLERANCE_NM: f64 = 2.0;
 /// Sine of the largest angle between two segment directions still treated as parallel.
 const PARALLEL_SINE: f64 = 1e-6;
+/// How far rounding the two ends of a segment to whole nanometres can move one end sideways
+/// against the other.
+const ENDS_ROUNDING_NM: f64 = 2.0;
 /// A new arc may come this much closer than the replaced corner did: integer centres and
 /// tangent points each round by up to about a nanometre.
 const CLEARANCE_SLACK_NM: f64 = 2.0;
@@ -237,9 +240,17 @@ impl Corner {
     }
 }
 
-/// Whether two unit directions point the same way within [`PARALLEL_SINE`].
-fn parallel(a: Vec2, b: Vec2) -> bool {
-    cross(a, b).abs() < PARALLEL_SINE && dot(a, b) > 0.
+/// Whether two segments, each from its corner to its far end, run parallel: within
+/// [`PARALLEL_SINE`], and within what [`ENDS_ROUNDING_NM`] turns segments of their lengths. Without
+/// the second part a short segment of a planned pair would not count as parallel to its partner.
+fn parallel(a: (Point, Point), b: (Point, Point)) -> bool {
+    let (a, b) = (vector(a.0, a.1), vector(b.0, b.1));
+    let (long, other) = (norm(a), norm(b));
+    if long == 0. || other == 0. {
+        return false;
+    }
+    let rounding = ENDS_ROUNDING_NM / long + ENDS_ROUNDING_NM / other;
+    cross(a, b).abs() / (long * other) < PARALLEL_SINE + rounding && dot(a, b) > 0.
 }
 
 /// Whether two of `selected` meet end to end at an angle on one layer. This only looks at the
@@ -384,7 +395,9 @@ fn partner(a: &Corner, b: &Corner) -> Option<(Corner, f64, bool)> {
         return None;
     }
     for candidate in [b.clone(), b.reversed()] {
-        if !parallel(a.d1, candidate.d1) || !parallel(a.d2, candidate.d2) {
+        if !parallel((a.incoming.1, a.at), (candidate.incoming.1, candidate.at))
+            || !parallel((a.at, a.outgoing.1), (candidate.at, candidate.outgoing.1))
+        {
             continue;
         }
         let offset = vector(a.at, candidate.at);
@@ -630,12 +643,163 @@ fn plan_arc(corner: &Corner, centre: Vec2, centre_nm: Point, (radius, offset): (
     Ok(Planned { corner: corner.clone(), radius_nm: radius, offset_nm: offset, arc, replaced_nm: consumed.0 + consumed.1, consumed })
 }
 
+/// Refuse a radius below half the track width, where the inside edge of the arc would fold over.
+/// `corner` is named in the message when the radius is for one corner.
+pub(crate) fn check_radius(width_nm: i64, r: f64, corner: Option<Point>) -> Result<(), CommandError> {
+    if 2. * r < width_nm as f64 {
+        let place = corner.map_or_else(String::new, |corner| format!(" at the corner at {}", at(corner)));
+        return Err(CommandError::InvalidValue {
+            reason: "radius_too_small",
+            message: format!("a {r:.0} nm radius is less than half the {width_nm} nm track width{place}; use at least {} nm", (width_nm + 1) / 2),
+        });
+    }
+    Ok(())
+}
+
+/// The tracks of two conductors that run side by side, with their shared bends rounded.
+#[derive(Default)]
+pub(super) struct RoundedPair {
+    /// What is left of each conductor's segments.
+    pub(super) tracks: [Vec<Track>; 2],
+    /// Each conductor's arcs, in the order of the bends.
+    pub(super) arcs: [Vec<ArcTrack>; 2],
+    /// The sharp corner each arc replaces.
+    pub(super) corners: [Vec<Point>; 2],
+    /// How much shorter each conductor's centerline is than with sharp corners.
+    pub(super) saved_nm: [f64; 2],
+}
+
+/// Round the bends that the two conductors of a planned pair route share, before either is on a
+/// board. `tracks` holds each conductor's segments in path order, and a bend names the segment
+/// that arrives at it in each; the next segment leaves it. The inner conductor gets `radius_nm`,
+/// and the outer one an arc about the same centre. A bend that runs straight on is left alone.
+/// `name` words a conductor's segment for a refusal.
+///
+/// # Errors
+/// The first bend where the radius is below half the track width, does not fit its segments, or
+/// gives an arc too short to export.
+pub(super) fn round_pair(
+    tracks: [Vec<Track>; 2],
+    bends: &[[usize; 2]],
+    radius_nm: i64,
+    name: impl Fn(usize, &Track) -> String,
+) -> Result<RoundedPair, CommandError> {
+    let radius = Radius::Nm(radius_nm);
+    let mut planned: [Vec<Planned>; 2] = Default::default();
+    let corner = |member: usize, index: usize| {
+        let (incoming, outgoing) = (&tracks[member][index], &tracks[member][index + 1]);
+        Corner::new(incoming.end, incoming.layer, incoming.width_nm, (index, incoming.start), (index + 1, outgoing.end)).ok()
+    };
+    let bends: Vec<[Corner; 2]> = bends.iter().filter_map(|&[a, b]| Some([corner(0, a)?, corner(1, b)?])).collect();
+    check_room(&tracks, &bends, radius_nm, &name)?;
+    for [first, second] in bends {
+        let Some((second, pitch, second_inner)) = partner(&first, &second) else {
+            return Err(CommandError::InvalidValue {
+                reason: "pair_corner_unmatched",
+                message: format!("the two tracks do not bend in parallel at {}", at(first.at)),
+            });
+        };
+        let inner = if second_inner { &second } else { &first };
+        let r = radius.for_width(inner.width_nm);
+        check_radius(inner.width_nm, r, Some(inner.at))?;
+        let centre = inner.centre(r);
+        let centre_nm = rounded(centre);
+        for (plans, (corner, is_inner)) in planned.iter_mut().zip([(&first, !second_inner), (&second, second_inner)]) {
+            let offset = if is_inner { 0. } else { pitch };
+            plans.push(plan_arc(corner, centre, centre_nm, (r + offset, offset), crate::fresh_id()?)?);
+        }
+    }
+    let mut result = RoundedPair::default();
+    for (member, plans) in planned.iter().enumerate() {
+        let (left, dropped) = shorten(&tracks[member], plans, radius, |track| name(member, track))?;
+        result.tracks[member] = left;
+        result.corners[member] = plans.iter().map(|plan| plan.corner.at).collect();
+        result.arcs[member] = plans.iter().map(|plan| plan.arc.clone()).collect();
+        let arcs: i64 = plans.iter().map(|plan| plan.arc.length_nm().unwrap_or_default()).sum();
+        result.saved_nm[member] = plans.iter().map(|plan| plan.replaced_nm).sum::<f64>() + dropped.values().sum::<f64>() - arcs as f64;
+    }
+    Ok(result)
+}
+
+/// What one rounded corner takes from a segment.
+struct Cut {
+    at: Point,
+    length_nm: f64,
+    /// The arc's radius: the requested one plus `offset_nm`.
+    radius_nm: f64,
+    offset_nm: f64,
+}
+
+/// The refusal for a segment of `length_nm` whose corners need more than that, with the largest
+/// request that would fit there. `cuts` is not empty; `who` words the segment.
+fn does_not_fit(length_nm: f64, cuts: &[Cut], requested: Radius, who: &str) -> CommandError {
+    let needed: f64 = cuts.iter().map(|cut| cut.length_nm).sum();
+    // Each cut grows with its arc's radius, of which only the requested part can change.
+    let fixed: f64 = cuts.iter().map(|cut| cut.length_nm * cut.offset_nm / cut.radius_nm).sum();
+    let share = (length_nm - fixed) / (needed - fixed);
+    let asked = cuts.first().map_or(0., |cut| cut.radius_nm - cut.offset_nm);
+    let (request, largest) = match requested {
+        Radius::Nm(nm) => (format!("radius {nm} nm"), format!("{:.0} nm", (asked * share + 0.01).floor())),
+        Radius::Widths(widths) => {
+            (format!("radius {widths} track widths ({asked:.0} nm)"), format!("{} track widths", (widths * share * 1000.).floor() / 1000.))
+        }
+    };
+    let limit = if share > 0. {
+        format!("the largest radius that fits there is about {largest}")
+    } else {
+        "no radius fits there, because the outer conductor's arc is larger by the pair's pitch".into()
+    };
+    let corner = cuts.first().map_or_else(String::new, |cut| at(cut.at));
+    CommandError::InvalidValue {
+        reason: "radius_does_not_fit",
+        message: format!(
+            "the {request} does not fit at the corner at {corner}: {who} is {length_nm:.0} nm long but its rounded corners need {needed:.0} nm of it; {limit}"
+        ),
+    }
+}
+
+/// Refuse a planned pair whose corners need more of a segment than it has, before its arcs are
+/// matched: on a segment that short, whole nanometres turn the tracks enough to look askew, which
+/// would be a misleading reason. `bends` holds both conductors' corners of each bend. A shortage
+/// of a few nanometres is left to [`shorten`], which knows the rounded arcs.
+fn check_room(tracks: &[Vec<Track>; 2], bends: &[[Corner; 2]], radius_nm: i64, name: impl Fn(usize, &Track) -> String) -> Result<(), CommandError> {
+    let mut cuts: [BTreeMap<usize, Vec<Cut>>; 2] = Default::default();
+    for bend in bends {
+        let across = vector(bend[0].at, bend[1].at);
+        let half = bend[0].deflection() / 2.;
+        let second_inner = dot(across, bend[0].inward()) > 0.;
+        for (member, corner) in bend.iter().enumerate() {
+            let offset_nm = if (member == 1) == second_inner { 0. } else { norm(across) * half.cos() };
+            let radius = radius_nm as f64 + offset_nm;
+            for segment in [corner.incoming.0, corner.outgoing.0] {
+                cuts[member].entry(segment).or_default().push(Cut { at: corner.at, length_nm: radius * half.tan(), radius_nm: radius, offset_nm });
+            }
+        }
+    }
+    for (member, cuts) in cuts.iter().enumerate() {
+        for (&segment, cuts) in cuts {
+            let track = &tracks[member][segment];
+            let length = norm(vector(track.start, track.end));
+            if cuts.iter().map(|cut| cut.length_nm).sum::<f64>() > length + 10. {
+                return Err(does_not_fit(length, cuts, Radius::Nm(radius_nm), &name(member, track)));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Shorten every segment that ends at a planned corner to the arc's tangent point, and drop a
 /// segment the arcs consume entirely. Refuses the edit at the first segment whose corners need
 /// more of it than it has, naming the corner and the largest request that would fit there; for a
 /// pair that is the inner radius, so the outer corner's pitch is already taken off. Returns the
-/// remaining tracks, and by board index how much was left of each dropped segment.
-fn shorten(tracks: &[Track], planned: &[Planned], requested: Radius) -> Result<(Vec<Track>, BTreeMap<usize, f64>), CommandError> {
+/// remaining tracks, and by board index how much was left of each dropped segment. `name` words a
+/// segment for the refusal.
+fn shorten(
+    tracks: &[Track],
+    planned: &[Planned],
+    requested: Radius,
+    name: impl Fn(&Track) -> String,
+) -> Result<(Vec<Track>, BTreeMap<usize, f64>), CommandError> {
     let mut ends: BTreeMap<usize, Vec<(Point, Point, f64, &Planned)>> = BTreeMap::new();
     for plan in planned {
         ends.entry(plan.corner.incoming.0).or_default().push((plan.corner.at, plan.arc.start, plan.consumed.0, plan));
@@ -655,32 +819,11 @@ fn shorten(tracks: &[Track], planned: &[Planned], requested: Radius) -> Result<(
         }
         let along = dot(vector(track.start, track.end), vector(original.start, original.end));
         if along < 0. {
-            let length = norm(vector(original.start, original.end));
-            let needed: f64 = cuts.iter().map(|cut| cut.2).sum();
-            let (vertex, _, _, first) = cuts[0];
-            // Each cut grows with its arc's radius, of which only the requested part can change.
-            let fixed: f64 = cuts.iter().map(|(_, _, cut, plan)| cut * plan.offset_nm / plan.radius_nm).sum();
-            let share = (length - fixed) / (needed - fixed);
-            let asked = first.radius_nm - first.offset_nm;
-            let (request, largest) = match requested {
-                Radius::Nm(nm) => (format!("radius {nm} nm"), format!("{:.0} nm", (asked * share + 0.01).floor())),
-                Radius::Widths(widths) => {
-                    (format!("radius {widths} track widths ({asked:.0} nm)"), format!("{} track widths", (widths * share * 1000.).floor() / 1000.))
-                }
-            };
-            let limit = if share > 0. {
-                format!("the largest radius that fits there is about {largest}")
-            } else {
-                "no radius fits there, because the outer conductor's arc is larger by the pair's pitch".into()
-            };
-            return Err(CommandError::InvalidValue {
-                reason: "radius_does_not_fit",
-                message: format!(
-                    "the {request} does not fit at the corner at {}: track {} is {length:.0} nm long but its rounded corners need {needed:.0} nm of it; {limit}",
-                    at(vertex),
-                    original.id
-                ),
-            });
+            let cuts: Vec<Cut> = cuts
+                .iter()
+                .map(|(at, _, cut, plan)| Cut { at: *at, length_nm: *cut, radius_nm: plan.radius_nm, offset_nm: plan.offset_nm })
+                .collect();
+            return Err(does_not_fit(norm(vector(original.start, original.end)), &cuts, requested, &name(original)));
         }
         let rest = norm(vector(track.start, track.end));
         if rest <= MIN_REMAINING_NM {
@@ -749,17 +892,7 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
             None => None,
         };
         let r = radius.for_width(corner.width_nm);
-        if 2. * r < corner.width_nm as f64 {
-            return Err(CommandError::InvalidValue {
-                reason: "radius_too_small",
-                message: format!(
-                    "a {r:.0} nm radius is less than half the {} nm track width at the corner at {}; use at least {} nm",
-                    corner.width_nm,
-                    at(corner.at),
-                    (corner.width_nm + 1) / 2
-                ),
-            });
-        }
+        check_radius(corner.width_nm, r, Some(corner.at))?;
         let centre = corner.centre(r);
         let centre_nm = rounded(centre);
         planned[index] = Some(plan_arc(corner, centre, centre_nm, (r, 0.), crate::fresh_id()?)?);
@@ -769,7 +902,7 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
         }
     }
     let mut planned: Vec<Planned> = planned.into_iter().flatten().collect();
-    let (shortened, mut dropped) = shorten(tracks, &planned, radius)?;
+    let (shortened, mut dropped) = shorten(tracks, &planned, radius, |track| format!("track {}", track.id))?;
     let removed: BTreeSet<Uuid> = dropped.keys().map(|&index| tracks[index].id).collect();
     // Count what was left of a dropped segment once, at the first corner on it.
     for plan in &mut planned {
