@@ -1321,7 +1321,7 @@ impl CopperEditJob {
     ) -> Result<Option<Project>, CommandError> {
         let radius_nm = if self.command == ADD_TRACKS { self.params.get("corner_radius_nm").and_then(Value::as_i64) } else { None };
         let (Some(radius_nm), Some(created), Some(sharp)) = (radius_nm, self.created.as_mut(), candidate.as_ref()) else { return Ok(candidate) };
-        if !round_corners::route::has_corner(sharp, &created.tracks) {
+        if !sharp.board.teardrops.is_empty() && !round_corners::route::has_corner(sharp, &created.tracks) {
             // Nothing to round: the reply still reports no arcs and no reduced corners.
             created.corners = Some(round_corners::route::RouteCorners::default());
             return Ok(candidate);
@@ -1329,7 +1329,6 @@ impl CopperEditJob {
         if !sharp.board.teardrops.is_empty() {
             return Err(CommandError::Unavailable(teardrop::UNSUPPORTED.into()));
         }
-        let query = query.ok_or_else(|| CommandError::Unavailable("Missing rounded route contacts".into()))?;
         let (rounded, corners) = round_corners::route::round_route(&self.context.source, sharp, &created.tracks, radius_nm, query)?;
         created.tracks.retain(|id| !corners.removed.contains(id));
         for (arc, arriving) in &corners.arcs {
