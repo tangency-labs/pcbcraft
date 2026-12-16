@@ -2290,3 +2290,21 @@ identical tree `7eafa4c255912d1cc992c3370628103d60691ffa`, descending from
 under `MIT OR Apache-2.0`, used unmodified. They are wired behind the opt-in
 `plugins` Cargo feature on `pcbcraft-engine` (`craft-plugin-wasm` on x86-64 and
 AArch64 only), with no vendoring.
+
+## Signal Trio component models
+
+[Signal Trio](examples/signal-trio.pc) embeds six unmodified STEP files from
+KiCad's 3D package library. Each file retains its original notice and is
+licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
+with the [KiCad library exception](examples/signal-trio-model-license.md).
+The schematic, board and native part definitions are PCBCraft work. The
+table identifies the upstream release and SHA-256 of each embedded file.
+
+| Model and release | Copyright | SHA-256 |
+| --- | --- | --- |
+| [C_0603_1608Metric](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Capacitor_SMD.3dshapes/C_0603_1608Metric.step)  9.0.0 | Copyright (C) 2017, kicad StepUp | `4857b3dc717675bf1fb22edda622ac3b3ae03cf44d81eefaf3fa3ba3a86d84c1` |
+| [LED_0603_1608Metric](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/LED_SMD.3dshapes/LED_0603_1608Metric.step)  9.0.0 | Copyright (C) 2018, kicad StepUp | `98343205ec260ec165026ba2d44329a23096779ac36c553ea84aa7b370242e6d` |
+| [LQFP-32_7x7mm_P0.8mm](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_QFP.3dshapes/LQFP-32_7x7mm_P0.8mm.step)  10.0.0 | Copyright (C) 2025, KiCAD | `be0e412f1c66fee70039b0e109e0cc7c823161dda97593718afa97569bc61ce3` |
+| [PinHeader_1x05_P2.54mm_Vertical](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x05_P2.54mm_Vertical.step)  9.0.0 | Copyright (C) 2017, kicad StepUp | `f03b716e453f6d4f2a111a227c671d96f92708e72a5a663cd4889296d021f4c3` |
+| [R_0603_1608Metric](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Resistor_SMD.3dshapes/R_0603_1608Metric.step)  9.0.0 | Copyright (C) 2018, kicad StepUp | `1875571c326d0d9e96f36b4efeb8094068ef7619f0a449c781caf0b49c2e5861` |
+| [SOT-23](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_TO_SOT_SMD.3dshapes/SOT-23.step)  10.0.0 | Copyright (C) 2025, KiCAD | `dd5d1711204e1d8d26cd11490923bd84340820baa69538c385a4300ec2539bc0` |

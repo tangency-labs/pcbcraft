@@ -437,7 +437,8 @@ fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCa
     let bodies = request.visibility.components.then(|| cache.components(project, &input.catalog, input.bodies.as_deref()));
     if let Some(bodies) = &bodies {
         let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
-        bodies.visit(|points, normal| {
+        bodies.visit(|points, normal, color| {
+            let slot = color.map_or(slot, |rgba| scene.color(rgba));
             for p in points {
                 bounds.add(p);
                 scene.tri(gpu::vector(p), gpu::vector(normal), slot);

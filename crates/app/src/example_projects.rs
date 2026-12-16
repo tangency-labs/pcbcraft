@@ -26,10 +26,10 @@ pub(crate) struct Example {
 
 /// The stable IDs of [`EXAMPLES`], in Home order, for the window command's parameter schema.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) const IDS: &[&str] = &["sensor-node", "dual-led"];
+pub(crate) const IDS: &[&str] = &["sensor-node", "dual-led", "signal-trio"];
 
 /// The bundled examples in the order Home shows them.
-pub(crate) static EXAMPLES: [Example; 2] = [
+pub(crate) static EXAMPLES: [Example; 3] = [
     Example {
         id: "sensor-node",
         title: "Sensor node",
@@ -41,6 +41,12 @@ pub(crate) static EXAMPLES: [Example; 2] = [
         title: "Dual LED flasher",
         description: "Two-transistor LED flasher on a routed two-layer board",
         bytes: include_bytes!("../../../examples/dual-led.pc"),
+    },
+    Example {
+        id: "signal-trio",
+        title: "Signal Trio",
+        description: "STM32 LED controller with embedded 3D component models",
+        bytes: include_bytes!("../../../examples/signal-trio.pc"),
     },
 ];
 
@@ -140,7 +146,7 @@ mod tests {
     fn bundled_examples_have_stable_unique_ids() {
         let ids: Vec<_> = EXAMPLES.iter().map(|example| example.id).collect();
         assert_eq!(ids, IDS);
-        assert_eq!(IDS, ["sensor-node", "dual-led"]);
+        assert_eq!(IDS, ["sensor-node", "dual-led", "signal-trio"]);
         for example in &EXAMPLES {
             assert_eq!(find(example.id).map(|found| found.title), Some(example.title));
             assert_ne!(example.id, example.title);
@@ -151,7 +157,7 @@ mod tests {
         assert!(find("0").is_none());
     }
 
-    /// Both bundled archives decode into a project with a schematic preview, and each decode is
+    /// All bundled archives decode into a project with a schematic preview, and each decode is
     /// an independent copy of the same content.
     #[test]
     fn bundled_example_archives_open_with_previews() {

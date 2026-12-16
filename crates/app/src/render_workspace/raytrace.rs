@@ -249,8 +249,8 @@ pub(super) fn build_scene(
     let (mesh, thickness) = pcbcraft_board_solid::display_board(board, super::copper::CHORD_NM).map_err(|err| err.to_string())?;
     let mut surfaces = BTreeMap::<_, Mesh>::new();
     let mut bounds = Aabb3::EMPTY;
-    let mut append = |material, layer, points: [Vec3; 3], normals: [Vec3; 3]| {
-        let output = surfaces.entry((material, colors.rgba(material, layer))).or_default();
+    let mut append = |material, rgba, points: [Vec3; 3], normals: [Vec3; 3]| {
+        let output = surfaces.entry((material, rgba)).or_default();
         let vertex = output.positions.len() as u32;
         output.positions.extend(points);
         output.normals.extend(normals);
@@ -266,12 +266,12 @@ pub(super) fn build_scene(
         thickness.nm(),
         super::copper::RAYTRACE_OFFSET_MM,
         scene::Selection { layers: request.visible_layers, visibility: request.visibility, fill, artwork_only: false },
-        &mut append,
+        |material, layer, points, normals| append(material, colors.rgba(material, layer), points, normals),
     )?;
     if request.visibility.components
         && let Some(bodies) = bodies
     {
-        bodies.visit(|points, n| append(Material::Component, None, points, [n; 3]));
+        bodies.visit(|points, n, color| append(Material::Component, color.unwrap_or_else(|| colors.rgba(Material::Component, None)), points, [n; 3]));
     }
     cancel.check().map_err(|err| err.to_string())?;
     let meshes = surfaces.into_iter().map(|((material, color), mesh)| material_mesh(material, color, mesh)).collect::<Result<_, _>>()?;
