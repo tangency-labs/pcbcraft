@@ -1327,10 +1327,14 @@ impl CopperEditJob {
         .and_then(Value::as_i64);
         let (Some(radius_nm), Some(created), Some(sharp)) = (radius_nm, self.created.as_mut(), candidate.as_ref()) else { return Ok(candidate) };
         // The shared classifier reports sharp width transitions even when no arc is needed.
-        if !sharp.board.teardrops.is_empty() && round_corners::route::has_corner(sharp, &created.tracks) {
-            return Err(CommandError::Unavailable(teardrop::UNSUPPORTED.into()));
-        }
-        let (rounded, corners) = round_corners::route::round_route(&self.context.source, sharp, &created.tracks, radius_nm, query)?;
+        let (rounded, corners) = round_corners::route::round_route(
+            &self.context.source,
+            sharp,
+            &created.tracks,
+            radius_nm,
+            self.command == crate::board::circular_guide::ROUTE_GUIDE,
+            query,
+        )?;
         created.tracks.retain(|id| !corners.removed.contains(id));
         for (arc, arriving) in &corners.arcs {
             self.added.insert(*arc);

@@ -109,20 +109,7 @@ struct Draft {
 }
 
 impl Draft {
-    /// The fixed vertices and steps extended to `to`: [`course_to`], or [`course_from_via`] when the
-    /// last vertex has a via pair. Once the join is fixed the course runs from it, so the leg from
-    /// the start pads' midpoint to the join is never a bend of the pair.
-    fn course_to(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
-        match self.points.split_first() {
-            Some((start, from_join)) if !from_join.is_empty() => {
-                let (course, steps) = self.course_after_join(to, style, extend);
-                (std::iter::once(*start).chain(course).collect(), shifted(&steps, 1))
-            }
-            _ => course_to(&self.points, &self.steps, to, style, extend),
-        }
-    }
-
-    /// [`Draft::course_to`] from the join on, with the steps counted from it, as the command gets
+    /// The course from the join on, with the steps counted from it, as the command gets
     /// it. The whole draft before the join is fixed.
     fn course_after_join(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
         let at_via = self.changes.last().is_some_and(|(vertex, _)| vertex + 1 == self.points.len());
@@ -134,23 +121,18 @@ impl Draft {
     }
 
     /// The centerline to `target` from the join on, as the command gets it (see
-    /// [`Self::course_after_join`]): to a free point as [`Self::course_to`] extends it, to pads without
+    /// [`Self::course_after_join`]): to a free point as [`Self::course_after_join`] extends it, to pads without
     /// moving their midpoint, and straight into open tracks.
     fn course(&self, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
         match target {
-            Target::Free(point) => {
+            Target::Free(point, axes) => {
                 // Only protect the aligned coordinate. Settling the other axis avoids
                 // adding a tiny extra turn when the join stub ends just off the grid.
                 let course = self.course_after_join(*point, style, true);
                 if !style.offset
                     && self.changes.last().is_none_or(|(v, _)| v + 1 != self.points.len())
                     && let Some(end) = course.0.last()
-                    && self
-                        .middles
-                        .iter()
-                        .copied()
-                        .chain([self.start.midpoint()])
-                        .any(|p| (p.x_nm == point.x_nm && end.x_nm != point.x_nm) || (p.y_nm == point.y_nm && end.y_nm != point.y_nm))
+                    && ((axes.0 && end.x_nm != point.x_nm) || (axes.1 && end.y_nm != point.y_nm))
                 {
                     let mut exact = style;
                     exact.sizes.pitch_nm = 0;
@@ -271,7 +253,7 @@ impl Draft {
 /// open ends of tracks of the same pair.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
-    Free(Point),
+    Free(Point, (bool, bool)),
     Pads(Ends),
     Open(OpenPair),
 }
@@ -280,7 +262,7 @@ impl Target {
     /// The centerline's last point for this target.
     fn point(&self) -> Point {
         match self {
-            Self::Free(point) => *point,
+            Self::Free(point, _) => *point,
             Self::Pads(ends) => ends.midpoint(),
             Self::Open(open) => open.middle(),
         }
@@ -352,7 +334,7 @@ pub(crate) struct PairTool {
     pub(crate) tool: bool,
     draft: Option<Draft>,
     /// Free click and double-click intent held until this exact vertex passes its dry run.
-    pending: Option<(Point, bool)>,
+    pending: Option<(Point, (bool, bool), bool)>,
     /// A proposed via step held until its exact dry run passes.
     pending_via: Option<Draft>,
     /// Last refusal from this tool, so recovery never clears a different status message.
@@ -777,8 +759,8 @@ fn refit_stub(points: &mut Vec<Point>, length_nm: i64) {
 /// start pads' midpoint to end pads or open tracks. After it, [`Draft::course`].
 fn centerline(draft: &Draft, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
     match (draft.points.as_slice(), target) {
-        ([middle], Target::Free(join)) => (join_stub(*middle, *join, stub_nm(style.sizes)).unwrap_or_default(), Vec::new()),
-        ([_, from_join @ ..], Target::Free(at)) if draft.changes.is_empty() && on_stub(&draft.points, *at) => {
+        ([middle], Target::Free(join, _)) => (join_stub(*middle, *join, stub_nm(style.sizes)).unwrap_or_default(), Vec::new()),
+        ([_, from_join @ ..], Target::Free(at, _)) if draft.changes.is_empty() && on_stub(&draft.points, *at) => {
             (from_join.to_vec(), shifted(&draft.steps, -1))
         }
         _ => draft.course(target, style),
@@ -834,7 +816,11 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
         let name = view.net_membership_name(membership).unwrap_or_else(|| "This pad's net".into());
         format!("{name} is not in a saved differential pair. Save the pair under Rules › Differential pairs, or start on a pad of a saved pair.")
     })?;
-    let other = partner(view, &partners(view, layer, &pair, None), &hit.pad, pair.partner(role))?;
+    let starts = partners(view, layer, &pair, None);
+    if !starts.on(membership).any(|pad| pad == &hit.pad) {
+        return Err("Choose a uniquely numbered pair pad.".into());
+    }
+    let other = partner(view, &starts, &hit.pad, pair.partner(role))?;
     Ok((pair, ends(role, hit.pad, other)))
 }
 
@@ -851,7 +837,8 @@ fn target_at(
     draft: &Draft,
     (snap_to_grid, style): (bool, Style),
 ) -> (Target, Option<Refusal>) {
-    let free = Target::Free(free_point(pointer, camera, rect, draft, snap_to_grid));
+    let (at, axes) = free_point(pointer, camera, rect, draft, snap_to_grid);
+    let free = Target::Free(at, axes);
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let hit = pad_at(pointer, camera, rect, view, layer);
     if !hit.as_ref().is_some_and(|hit| hit.over)
@@ -884,14 +871,14 @@ fn target_at(
 /// the start pads, when the pointer is within [`SNAP_PX`] of it on screen, so the pair leaves its
 /// start pads and runs into its end pads straight. With `snap_to_grid` false (Ctrl held) the exact
 /// pointer position is used.
-fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> Point {
+fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to_grid: bool) -> (Point, (bool, bool)) {
     let start = draft.start.midpoint();
     let at = grid_from(pointer, camera, rect, start, snap_to_grid);
     if !snap_to_grid {
-        return at;
+        return (at, (false, false));
     }
-    let aligned = to_middles(pointer, camera, rect, at, (&draft.middles, &[start]));
-    if aligned == start { camera.unsnapped(pointer, rect) } else { aligned }
+    let (aligned, axes) = to_middles(pointer, camera, rect, at, (&draft.middles, &[start]));
+    if aligned == start { (camera.unsnapped(pointer, rect), (false, false)) } else { (aligned, axes) }
 }
 
 /// `at` moved onto the middle nearest the pointer within [`SNAP_PX`] on screen, else onto the
@@ -899,26 +886,26 @@ fn free_point(pointer: Pos2, camera: &Camera, rect: Rect, draft: &Draft, snap_to
 /// keeping its other coordinate; unchanged when none is that near. A point of `lines` is never
 /// snapped onto, only lined up with. Distances are measured on screen from the pointer, so a
 /// rotated or mirrored view aligns the same way.
-fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> Point {
+fn to_middles(pointer: Pos2, camera: &Camera, rect: Rect, at: Point, (middles, lines): (&[Point], &[Point])) -> (Point, (bool, bool)) {
     let near = |point: Point| camera.screen(point, rect).distance(pointer);
     if let Some(middle) = middles.iter().copied().filter(|middle| near(*middle) <= SNAP_PX).min_by(|a, b| near(*a).total_cmp(&near(*b))) {
-        return middle;
+        return (middle, (true, true));
     }
     let free = camera.unsnapped(pointer, rect);
-    let mut best: Option<(f32, Point)> = None;
+    let mut best: Option<(f32, Point, (bool, bool))> = None;
     for middle in middles.iter().chain(lines) {
         let lines = [
             (Point { x_nm: middle.x_nm, y_nm: free.y_nm }, Point { x_nm: middle.x_nm, y_nm: at.y_nm }),
             (Point { x_nm: free.x_nm, y_nm: middle.y_nm }, Point { x_nm: at.x_nm, y_nm: middle.y_nm }),
         ];
-        for (foot, aligned) in lines {
+        for (i, (foot, aligned)) in lines.into_iter().enumerate() {
             let distance = near(foot);
-            if distance <= SNAP_PX && best.is_none_or(|(nearest, _)| distance < nearest) {
-                best = Some((distance, aligned));
+            if distance <= SNAP_PX && best.is_none_or(|(nearest, ..)| distance < nearest) {
+                best = Some((distance, aligned, (i == 0, i == 1)));
             }
         }
     }
-    best.map_or(at, |(_, aligned)| aligned)
+    best.map_or((at, (false, false)), |(_, aligned, axes)| (aligned, axes))
 }
 
 /// The `pcb.route_pair` parameters for the draft's [`centerline`] to `target` in `style`, with
@@ -973,7 +960,7 @@ fn params(
 fn commit(state: &State, board: Uuid, target: Option<Target>) -> Result<Command, String> {
     let pair = &state.pair;
     let draft = pair.draft.as_ref().ok_or("No pair route to finish.")?;
-    let target = target.unwrap_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())));
+    let target = target.unwrap_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint()), (false, false)));
     let params = params(draft, &target, (pair.style(state.corners), pair.converge), (pair.width_nm, pair.gap_nm), board, false)
         .ok_or("Click where the pair starts running together, then where it runs, before finishing it.")?;
     Ok(Command::new(draft.source, ROUTE_PAIR, params))
@@ -1128,7 +1115,7 @@ pub(super) fn interact(
         }
         return out;
     }
-    if let Some((_, finish)) = &mut state.pair.pending {
+    if let Some((_, _, finish)) = &mut state.pair.pending {
         *finish |= keys.finish || action == Some(PairAction::Finish);
         if keys.backspace || action == Some(PairAction::Back) {
             state.pair.pending = None;
@@ -1185,7 +1172,7 @@ pub(super) fn interact(
         let (Some(next), Some(pointer)) = (next.filter(|next| *next != current), pointer.filter(|point| rect.contains(*point))) else {
             return out;
         };
-        let at = free_point(pointer, camera, rect, draft, !ui.input(|input| input.modifiers.ctrl));
+        let (at, axes) = free_point(pointer, camera, rect, draft, !ui.input(|input| input.modifiers.ctrl));
         let style = state.pair.style(state.corners);
         // A via pair on the join's stub, or less than a pair pitch past the last fixed vertex, sits
         // on that vertex: a leg that short leaves the tracks no room to step out to the vias. The
@@ -1197,7 +1184,8 @@ pub(super) fn interact(
         {
             (draft.points.clone(), draft.steps.clone())
         } else {
-            draft.course_to(at, style, true)
+            let (course, steps) = draft.course(&Target::Free(at, axes), style);
+            (std::iter::once(draft.points[0]).chain(course).collect(), shifted(&steps, 1))
         };
         if points.len() > MAX_CENTERLINE_POINTS + 1 {
             out.error =
@@ -1280,11 +1268,11 @@ pub(super) fn interact(
             Ok(command) => out.command = Some(command),
             Err(error) => out.error = Some(error),
         },
-        Target::Free(at) => {
+        Target::Free(at, axes) => {
             // A click on a start pad, such as the second click of a double-click there, adds nothing.
             let on_start = pad_at(pointer, camera, rect, view, layer_id).is_some_and(|hit| draft.start.contains(&hit.pad.footprint, &hit.pad.number));
             if !on_start {
-                state.pair.pending = Some((at, response.double_clicked()));
+                state.pair.pending = Some((at, axes, response.double_clicked()));
                 settle_click(state, view.target.board, &mut out);
                 if state.pair.pending.is_some() {
                     ui.ctx().request_repaint();
@@ -1300,8 +1288,8 @@ pub(super) fn interact(
 fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     let style = state.pair.style(state.corners);
     let pair = &mut state.pair;
-    let (Some((at, finish)), Some(draft)) = (pair.pending, &mut pair.draft) else { return };
-    let target = Target::Free(at);
+    let (Some((at, axes, finish)), Some(draft)) = (pair.pending, &mut pair.draft) else { return };
+    let target = Target::Free(at, axes);
     let Some(request) = params(draft, &target, (style, pair.converge), (pair.width_nm, pair.gap_nm), board, true) else {
         pair.pending = None;
         return;
@@ -1337,7 +1325,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
 /// Use the proposed via frame's fixed endpoint for validation. The current draft and canvas
 /// layer remain active until that exact dry run is ready.
 fn via_preview(pair: &PairTool, draft: &Draft, corners: Posture, board: Uuid) -> Option<Value> {
-    let target = Target::Free(*draft.points.last()?);
+    let target = Target::Free(*draft.points.last()?, (false, false));
     params(draft, &target, (pair.style(corners), pair.converge), (pair.width_nm, pair.gap_nm), board, true)
 }
 
@@ -1374,9 +1362,9 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     if state.preparation.committing() || Some(draft.current_layer()) != active {
         return;
     }
-    if let Some((at, _)) = state.pair.pending {
+    if let Some((at, axes, _)) = state.pair.pending {
         state.pair.off_route = None;
-        state.pair.target = Some(Target::Free(at));
+        state.pair.target = Some(Target::Free(at, axes));
     } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pair pad whose partner cannot be found is refused, so nothing is previewed there.
@@ -1451,7 +1439,8 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
                 );
             }
         }
-        let target = pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())), Clone::clone);
+        let target =
+            pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint()), (false, false)), Clone::clone);
         let (points, steps) = centerline(draft, &target, pair.style(state.corners));
         let guide = pair_centerline(&points, &steps, pair.width_nm + pair.gap_nm, pair.radius.nm).unwrap_or(points);
         for segment in guide.windows(2) {
@@ -1463,9 +1452,9 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         }
         let end = match &target {
             Target::Pads(end) => Some(end),
-            Target::Free(_) | Target::Open(_) => None,
+            Target::Free(..) | Target::Open(_) => None,
         };
-        let landed = !matches!(target, Target::Free(_));
+        let landed = !matches!(target, Target::Free(..));
         // Like the outlined pads, the open ends that the route can finish on are marked.
         for at in draft
             .open
@@ -1481,7 +1470,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         }
         // A free point lined up with the middle of a pair of end or start pads shows the line it is on.
         if !painter.ctx().input(|i| i.modifiers.ctrl)
-            && let (Target::Free(at), Some(aim)) = (&target, guide.last())
+            && let (Target::Free(at, _), Some(aim)) = (&target, guide.last())
         {
             let start = draft.start.midpoint();
             for middle in draft.middles.iter().chain([&start]).filter(|middle| {
@@ -1528,7 +1517,7 @@ mod tests {
         let camera = Camera::default();
         let rect = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1000., 800.));
         let middle = camera.unsnapped(egui::pos2(600., 400.), rect);
-        let at = |pointer: Pos2| to_middles(pointer, &camera, rect, camera.unsnapped(pointer, rect), (&[middle], &[]));
+        let at = |pointer: Pos2| to_middles(pointer, &camera, rect, camera.unsnapped(pointer, rect), (&[middle], &[])).0;
         assert_eq!(at(egui::pos2(603., 402.)), middle, "onto the middle");
         let level = at(egui::pos2(300., 404.));
         assert_eq!(level.y_nm, middle.y_nm, "onto the line through it");
@@ -1539,7 +1528,7 @@ mod tests {
         assert_eq!(at(egui::pos2(300., 300.)), away, "too far from both lines");
         // The start pads' middle is lined up with but never snapped onto.
         let start = camera.unsnapped(egui::pos2(100., 200.), rect);
-        let from_start = |pointer: Pos2| to_middles(pointer, &camera, rect, camera.unsnapped(pointer, rect), (&[], &[start]));
+        let from_start = |pointer: Pos2| to_middles(pointer, &camera, rect, camera.unsnapped(pointer, rect), (&[], &[start])).0;
         assert_eq!(from_start(egui::pos2(400., 203.)).y_nm, start.y_nm, "level with the start pads");
         assert_ne!(from_start(egui::pos2(101., 201.)), start, "not onto the start pads' middle");
     }

@@ -321,7 +321,7 @@ pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Poin
         let next = drawn.iter().rposition(|point| *point == points[at]).and_then(|start| drawn.get(start + 1));
         next.is_none_or(|next| {
             let (x, y) = ((next.x_nm - points[at].x_nm) as f64, (next.y_nm - points[at].y_nm) as f64);
-            (x * d.1 - y * d.0).abs() < 1. && x * d.0 + y * d.1 > 0.
+            (x * d.1 - y * d.0).abs() < 1. && (x * d.0 + y * d.1).abs() > 0.
         })
     };
     if straight_on(&chosen) {

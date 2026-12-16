@@ -117,15 +117,17 @@ fn scale(d: (i64, i64)) -> f64 {
 pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair) -> Vec<OpenPair> {
     let ends = open_ends(view, &[pair.positive, pair.negative]);
     let [positive, negative] = ends.as_slice() else { return Vec::new() };
-    if positive.len().saturating_mul(negative.len()) > 65_536 {
-        return Vec::new();
+    let mut rows = std::collections::BTreeMap::new();
+    for b in negative {
+        rows.entry((b.layer, b.onward)).or_insert_with(Vec::new).push(b);
     }
+    let mut budget = 65_536_usize;
     let mut found = Vec::new();
     for a in positive {
-        for b in negative {
-            if a.layer != b.layer || a.onward != b.onward {
-                continue;
-            }
+        let Some(row) = rows.get(&(a.layer, a.onward)) else { continue };
+        let Some(left) = budget.checked_sub(row.len()) else { return Vec::new() };
+        budget = left;
+        for b in row {
             let (ahead, beside) = along_and_beside(a.at, b.at, a.onward);
             let scale = scale(a.onward);
             let width_nm = a.width_nm.min(b.width_nm);
