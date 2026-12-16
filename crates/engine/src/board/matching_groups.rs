@@ -479,6 +479,13 @@ pub(crate) fn validate_members_param(value: &Value) -> Result<(), &'static str> 
     )
 }
 
+/// Validate one member object's shape for catalog checks.
+pub(crate) fn validate_member_param(value: &Value) -> Result<(), &'static str> {
+    named::<_, Member>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "must be a member object such as {\"kind\":\"net\",\"net\":\"<uuid>\"} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}")
+}
+
 /// Validate an optional reference's shape for catalog checks.
 pub(crate) fn validate_reference_param(value: &Value) -> Result<(), &'static str> {
     if value.is_null() {
@@ -506,7 +513,7 @@ fn member_variants() -> Vec<Value> {
 }
 
 /// One member object of either kind.
-fn member_schema() -> Value {
+pub(crate) fn member_schema() -> Value {
     json!({"oneOf": member_variants()})
 }
 
@@ -532,8 +539,14 @@ pub(crate) fn tolerance_schema() -> Value {
 }
 
 /// Parse the addressed group UUID.
-fn group_id(params: &Value) -> Result<Uuid, CommandError> {
+pub(crate) fn group_id(params: &Value) -> Result<Uuid, CommandError> {
     serde_json::from_value(params["group"].clone()).map_err(|_| CommandError::InvalidParams("`group` must be a matching group UUID.".into()))
+}
+
+/// Parse the `member` parameter: one member object with named fields, net or path.
+pub(crate) fn member_param(params: &Value) -> Result<Member, CommandError> {
+    named::<_, Member>(params["member"].clone())
+        .map_err(|error| CommandError::InvalidParams(format!("`member` must be a matching-group member object: {error}")))
 }
 
 /// Whether a command edits matching groups through [`MatchingGroupEditJob`]. Live hosts run

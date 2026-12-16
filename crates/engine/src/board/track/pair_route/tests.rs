@@ -679,6 +679,35 @@ fn refuses_pads_off_the_pairs_nets() {
     assert!(error.contains("start_positive") && error.contains("not the pair's positive net"), "{error}");
 }
 
+/// Preview and commit both refuse when a start or end address could mean more than one land.
+#[test]
+fn refuses_ambiguous_pair_pad_addresses() {
+    for (number, parameter) in [("2", "start_positive"), ("1", "end_positive")] {
+        let mut f = fixture();
+        let mut project = f.s.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let key = basic_components("resistor-0402").unwrap().key();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        let mut duplicate = definition.pads.iter().find(|pad| pad.number == number).unwrap().clone();
+        duplicate.center.y_nm += MM;
+        definition.pads.push(duplicate);
+        f.s.open_snapshot(project);
+
+        let mut params = request(&f, &[p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)]);
+        params["end_positive"] = f.end[0].clone();
+        params["end_negative"] = f.end[1].clone();
+        let before = f.s.snapshot().unwrap();
+        let revision = f.s.revision();
+        for dry_run in [true, false] {
+            params["dry_run"] = json!(dry_run);
+            let error = route(&mut f.s, params.clone()).unwrap_err();
+            assert!(error.contains(parameter) && error.contains("has multiple lands"), "{error}");
+            assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+            assert_eq!(f.s.revision(), revision);
+        }
+    }
+}
+
 /// Two 45° corners turning the same way around a segment too short for the inner track are
 /// refused with the length the segment would need.
 #[test]
@@ -1170,7 +1199,7 @@ fn refuses_via_pairs_whose_drills_overlap() {
         route(&mut f.s, params)
     };
     let error = attempt(DEFAULT_VIA_DRILL_NM / 2).unwrap_err();
-    assert!(error.contains("points 1 and 2") && error.contains("drills"), "{error}");
+    assert!(error.contains("via drill") && error.contains("overlap or touch the new"), "{error}");
     attempt(2 * MM).unwrap();
 }
 
@@ -1187,7 +1216,7 @@ fn refuses_drills_that_overlap_farther_along_the_route() {
     params["gap_nm"] = json!(2 * MM);
     params["dry_run"] = json!(true);
     let error = route(&mut f.s, params).unwrap_err();
-    assert!(error.contains("points 1 and 6") && error.contains("drills"), "{error}");
+    assert!(error.contains("via drill") && error.contains("overlap or touch the new"), "{error}");
 }
 
 /// The two vias of a pair move apart until their drills keep the board's hole spacing.
@@ -1333,4 +1362,34 @@ fn an_unavailable_convergence_is_refused() {
     assert!(error.to_string().contains("cannot converge next to the coupled run"), "{error}");
     let straight = fan_for("start", (pad, Some("pair")), p(3 * MM, 0), (1., 0.), clear).unwrap();
     assert_eq!(straight, vec![pad, p(3 * MM, 0)]);
+}
+
+/// A new via drill may not land in or beside an existing hole of its own net, which the copper
+/// checks allow: with a positive-net via 0.1 mm from where the pair's positive via goes, both
+/// the preview and the commit are refused, naming the new via and the hole, and the board is
+/// left unchanged.
+#[test]
+fn a_via_pair_keeps_its_drills_out_of_existing_holes() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let project = f.s.project().unwrap();
+    let positive = project.differential_pairs().iter().find(|pair| pair.id == f.pair).unwrap().positive;
+    let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: positive };
+    apply(&mut f.s, crate::ADD_VIA, json!({"at":p(12_100_000, 5_600_000),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let existing = f.s.project().unwrap().board.vias[0].id;
+    let revision = f.s.revision();
+    let params = with_changes(&f, &[p(7 * MM, 6 * MM), p(12 * MM, 6 * MM), p(23 * MM, 6 * MM)], json!([change(1, back)]), false);
+    for dry_run in [true, false] {
+        let mut request = params.clone();
+        request["dry_run"] = json!(dry_run);
+        let error = route(&mut f.s, request).unwrap_err();
+        assert!(
+            error.contains("new positive via drill at (12000000, 5600000)")
+                && error.contains("overlap or touch")
+                && error.contains(&existing.to_string()),
+            "dry_run {dry_run}: {error}"
+        );
+        assert_eq!(f.s.revision(), revision, "dry_run {dry_run}");
+        assert_eq!(f.s.project().unwrap().board.vias.len(), 1, "dry_run {dry_run}");
+    }
 }
