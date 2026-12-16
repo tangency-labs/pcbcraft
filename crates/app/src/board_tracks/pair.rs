@@ -119,6 +119,30 @@ struct Draft {
 }
 
 impl Draft {
+    /// The fixed vertices and steps extended to `to`: [`course_to`], or [`course_from_via`] when the
+    /// last vertex has a via pair. Once the join is fixed the course runs from it, so the leg from
+    /// the start pads' midpoint to the join is never a bend of the pair.
+    fn course_to(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+        match self.points.split_first() {
+            Some((start, from_join)) if !from_join.is_empty() => {
+                let (course, steps) = self.course_after_join(to, style, extend);
+                (std::iter::once(*start).chain(course).collect(), shifted(&steps, 1))
+            }
+            _ => course_to(&self.points, &self.steps, to, style, extend),
+        }
+    }
+
+    /// [`Draft::course_to`] from the join on, with the steps counted from it, as the command gets
+    /// it. The whole draft before the join is fixed.
+    fn course_after_join(&self, to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+        let at_via = self.changes.last().is_some_and(|(vertex, _)| vertex + 1 == self.points.len());
+        let course = if at_via { course_from_via } else { course_to };
+        match self.points.split_first() {
+            Some((_, from_join)) if !from_join.is_empty() => course(from_join, &shifted(&self.steps, -1), to, style, extend),
+            _ => course(&self.points, &self.steps, to, style, extend),
+        }
+    }
+
     /// The layer the route is on after its last via pair; the starting layer without one.
     fn current_layer(&self) -> &str {
         self.changes.last().map_or(self.layer.as_str(), |(_, layer)| layer.as_str())
@@ -549,7 +573,7 @@ impl PairTool {
     /// new sizes no longer fit.
     fn refit_stub(&mut self) {
         let length_nm = stub_nm(self.sizes());
-        if let Some(draft) = self.draft.as_mut() {
+        if let Some(draft) = self.draft.as_mut().filter(|draft| draft.changes.is_empty()) {
             refit_stub(&mut draft.points, length_nm);
         }
     }
@@ -689,6 +713,40 @@ fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, 
     (points.iter().copied().chain(line[drawn.len()..].iter().copied()).collect(), steps.to_vec())
 }
 
+/// As [`course_to`], from a last vertex that has a via pair. A route runs straight on from one, so the
+/// other leg order is taken when only that does, and a free point (`extend`) beside the line moves
+/// onto it. End pads stay where they are, and so does a point behind the via pair; the command
+/// explains why those are refused.
+fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    let chosen = course_to(points, steps, to, style, extend);
+    let at = points.len().saturating_sub(1);
+    let Some(d) = at.checked_sub(1).and_then(|segment| run_direction(points, steps, segment)) else { return chosen };
+    let straight_on = |(line, steps): &(Vec<Point>, Vec<SidewaysStep>)| {
+        // An early step with sharp corners bends at its own start, so the drawn line decides.
+        let drawn = pair_centerline(line, steps, style.sizes.0 + style.sizes.1, style.sizes.2).unwrap_or_else(|_| line.clone());
+        let next = drawn.iter().rposition(|point| *point == points[at]).and_then(|start| drawn.get(start + 1));
+        next.is_none_or(|next| {
+            let (x, y) = ((next.x_nm - points[at].x_nm) as f64, (next.y_nm - points[at].y_nm) as f64);
+            (x * d.1 - y * d.0).abs() < 1. && x * d.0 + y * d.1 > 0.
+        })
+    };
+    if straight_on(&chosen) {
+        return chosen;
+    }
+    let flipped = Style { diagonal_first: !style.diagonal_first, ..style };
+    let other = course_to(points, steps, to, flipped, extend);
+    if straight_on(&other) {
+        return other;
+    }
+    let (unit, last) = ((d.0.round() as i64, d.1.round() as i64), points[at]);
+    let ahead = ((to.x_nm - last.x_nm) * unit.0 + (to.y_nm - last.y_nm) * unit.1) / (unit.0.abs() + unit.1.abs());
+    if !extend || ahead <= 0 {
+        return chosen;
+    }
+    let on_line = Point { x_nm: last.x_nm + unit.0 * ahead, y_nm: last.y_nm + unit.1 * ahead };
+    course_to(points, steps, on_line, style, extend)
+}
+
 /// The fixed vertices extended to `to` without a change of direction: straight on, with one step
 /// sideways when `to` lies beside that line. With `extend` the new vertex moves ahead until the
 /// step's bends fit, so a small shift needs no aiming; end pads stay where they are. `None` when `to`
@@ -824,24 +882,10 @@ fn refit_stub(points: &mut Vec<Point>, length_nm: i64) {
 /// start pads' midpoint to end pads. After it, the fixed vertices from the join on, extended as
 /// [`course_to`] does, with the steps counted from the join.
 fn centerline(draft: &Draft, target: &Target, style: Style) -> (Vec<Point>, Vec<SidewaysStep>) {
-    let free = matches!(target, Target::Free(_));
-    match (draft.points.split_first(), target) {
-        (Some((middle, [])), Target::Free(join)) => (join_stub(*middle, *join, stub_nm(style.sizes)).unwrap_or_default(), Vec::new()),
-        (Some((_, from_join)), Target::Free(at)) if on_stub(&draft.points, *at) => (from_join.to_vec(), shifted(&draft.steps, -1)),
-        (Some((_, from_join)), _) if !from_join.is_empty() => course_to(from_join, &shifted(&draft.steps, -1), target.point(), style, free),
-        _ => course_to(&draft.points, &draft.steps, target.point(), style, free),
-    }
-}
-
-/// The draft's vertices and steps extended to `to` as [`course_to`] does, from the join on once
-/// there is one, so the leg from the start pads' midpoint to the join is never a bend of the pair.
-fn course(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
-    match points.split_first() {
-        Some((start, from_join)) if !from_join.is_empty() => {
-            let (course, steps) = course_to(from_join, &shifted(steps, -1), to, style, extend);
-            (std::iter::once(*start).chain(course).collect(), shifted(&steps, 1))
-        }
-        _ => course_to(points, steps, to, style, extend),
+    match (draft.points.as_slice(), target) {
+        ([middle], Target::Free(join)) => (join_stub(*middle, *join, stub_nm(style.sizes)).unwrap_or_default(), Vec::new()),
+        ([_, from_join @ ..], Target::Free(at)) if on_stub(&draft.points, *at) => (from_join.to_vec(), shifted(&draft.steps, -1)),
+        _ => draft.course_after_join(target.point(), style, matches!(target, Target::Free(_))),
     }
 }
 
@@ -1194,11 +1238,8 @@ pub(super) fn interact(
         // on that vertex: a leg that short leaves the tracks no room to step out to the vias. The
         // centerline keeps to the limit that clicks keep to.
         let near = draft.points.last().is_some_and(|last| distance2(*last, at) < i128::from(style.sizes.0 + style.sizes.1).pow(2));
-        let (points, steps) = if on_stub(&draft.points, at) || near {
-            (draft.points.clone(), draft.steps.clone())
-        } else {
-            course(&draft.points, &draft.steps, at, style, true)
-        };
+        let (points, steps) =
+            if on_stub(&draft.points, at) || near { (draft.points.clone(), draft.steps.clone()) } else { draft.course_to(at, style, true) };
         if points.len() > MAX_CENTERLINE_POINTS + 1 {
             out.error =
                 Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
@@ -1388,6 +1429,18 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     }
 }
 
+/// Whether a dry run and the command that commits a route ask for the same tracks.
+fn same_route(preview: &Value, finished: &Value) -> bool {
+    let asked = |params: &Value| {
+        let mut params = params.clone();
+        if let Some(fields) = params.as_object_mut() {
+            fields.remove("dry_run");
+        }
+        params
+    };
+    asked(preview) == asked(finished)
+}
+
 /// Paint the draft: both tracks of the latest validated preview with their clearance halo, each
 /// section in its layer's colour, and its via pairs (all dimmed while a newer request is pending
 /// or was refused), the centerline guide, markers on the start and end pads, and the routing
@@ -1400,7 +1453,11 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
     let pair = &state.pair;
     if let Some(draft) = &pair.draft {
         if let Some(shown) = &pair.shown {
-            let current = Some(&shown.params) == pair.requested.as_ref() && state.preparation.refusal().is_none();
+            // While a finished route is being published, only its own tracks are current.
+            let current = match state.preparation.committing_params() {
+                Some(finished) => same_route(&shown.params, finished),
+                None => Some(&shown.params) == pair.requested.as_ref() && state.preparation.refusal().is_none(),
+            };
             let dimmed = pcbcraft_chrome::board::deferred_preview_painter(painter);
             let p = if current { painter } else { &dimmed };
             let width = width_px(camera, rect, shown.width_nm);
@@ -1468,6 +1525,43 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn via_exit_keeps_direction_at_every_radius() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let fixed = [p(0, 0), p(4_000_000, 0)];
+        for radius in [0, 500_000] {
+            let sizes = (200_000, 200_000, radius);
+            let reachable = p(9_000_000, 2_000_000);
+            let beside = p(6_000_000, 4_000_000);
+            for flipped in [false, true] {
+                assert_eq!(
+                    course_from_via(&fixed, &[], reachable, Style { diagonal_first: flipped, sizes, offset: false }, true).0[2..],
+                    [p(7_000_000, 0), reachable]
+                );
+                assert_eq!(
+                    course_from_via(&fixed, &[], beside, Style { diagonal_first: flipped, sizes, offset: false }, true).0[2..],
+                    [p(6_000_000, 0)]
+                );
+                assert_eq!(
+                    course_from_via(&fixed, &[], beside, Style { diagonal_first: flipped, sizes, offset: false }, false).0.last(),
+                    Some(&beside)
+                );
+                let behind = p(1_000_000, 2_000_000);
+                assert_eq!(
+                    course_from_via(&fixed, &[], behind, Style { diagonal_first: flipped, sizes, offset: false }, true).0.last(),
+                    Some(&behind)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn finish_ignores_only_the_dry_run_flag() {
+        let fixed = json!({"points":[1,2]});
+        assert!(same_route(&json!({"points":[1,2],"dry_run":true}), &fixed));
+        assert!(!same_route(&json!({"points":[1,2,3],"dry_run":true}), &fixed));
+    }
 
     /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
     /// nothing follows the stub; points past it or beside it extend the route.
