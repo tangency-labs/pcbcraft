@@ -455,7 +455,7 @@ fn stackup_layers(view: BoardView<'_>, topology: &Topology) -> Vec<(Uuid, String
 }
 
 /// The routed length of one matching-group member: a persistent net between its only two pads,
-/// or a signal path through series parts.
+/// a signal path through series parts, or a differential pair's two sides combined.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemberLength {
     /// The net's board name, when it has one; `None` for a signal path.
@@ -474,12 +474,35 @@ pub(crate) struct MemberLength {
     pub stubs: usize,
     /// Footprint IDs of the series parts a signal path crosses, in walking order; empty for a net.
     pub series_parts: Vec<String>,
+    /// Tracks, arcs and vias on the measured path, over every segment; empty unless measured.
+    pub objects: Vec<Uuid>,
+    /// Whether `objects` lists the whole path; a long path's report lists only the first
+    /// objects of each segment.
+    pub objects_complete: bool,
+    /// Persistent nets the measured path runs on, in walking order: the member's own net, or
+    /// each path segment's net that has a registered identity; empty unless measured.
+    pub nets: Vec<Uuid>,
+    /// A pair member's name, skew and per-side measurements; `None` for a net or a path.
+    pub pair: Option<Value>,
 }
 
 impl MemberLength {
     /// A net that could not be measured, with its status and reasons.
     fn missing(name: Option<String>, status: &'static str, reasons: Vec<String>, pads: Vec<Value>) -> Self {
-        Self { name, status, reasons, pads, length_nm: None, with_vias_nm: None, stubs: 0, series_parts: Vec::new() }
+        Self {
+            name,
+            status,
+            reasons,
+            pads,
+            length_nm: None,
+            with_vias_nm: None,
+            stubs: 0,
+            series_parts: Vec::new(),
+            objects: Vec::new(),
+            objects_complete: false,
+            nets: Vec::new(),
+            pair: None,
+        }
     }
 }
 
@@ -551,7 +574,21 @@ pub(crate) fn measure_two_pad_net_in(
         with_vias_nm: path["with_vias_nm"].as_i64(),
         stubs: path["stub_total"].as_u64().unwrap_or(0) as usize,
         series_parts: Vec::new(),
+        objects: path_objects(&path),
+        objects_complete: objects_complete(&path),
+        nets: vec![net],
+        pair: None,
     }
+}
+
+/// The object UUIDs a path report lists in `objects`.
+fn path_objects(path: &Value) -> Vec<Uuid> {
+    path["objects"].as_array().into_iter().flatten().filter_map(|object| object.as_str()?.parse().ok()).collect()
+}
+
+/// Whether a path report's `objects` lists every object it counts in `object_total`.
+fn objects_complete(path: &Value) -> bool {
+    path["objects"].as_array().map(|objects| objects.len() as u64) == path["object_total"].as_u64()
 }
 
 /// The string list in one report field.
@@ -590,7 +627,8 @@ pub(crate) fn measure_path_member(
     };
     let series_parts: Vec<String> =
         report["series_parts"].as_array().into_iter().flatten().filter_map(|part| part["footprint"].as_str().map(str::to_owned)).collect();
-    let stubs = report["segments"].as_array().into_iter().flatten().filter_map(|segment| segment["stub_total"].as_u64()).sum::<u64>() as usize;
+    let segments: Vec<&Value> = report["segments"].as_array().into_iter().flatten().collect();
+    let stubs = segments.iter().filter_map(|segment| segment["stub_total"].as_u64()).sum::<u64>() as usize;
     MemberLength {
         name: None,
         status,
@@ -600,6 +638,14 @@ pub(crate) fn measure_path_member(
         with_vias_nm: report["with_vias_nm"].as_i64(),
         stubs,
         series_parts,
+        objects: segments.iter().copied().flat_map(path_objects).collect(),
+        objects_complete: !segments.is_empty() && segments.iter().copied().all(objects_complete),
+        nets: if status == "measured" {
+            segments.iter().filter_map(|segment| segment["net"]["target"]["net"].as_str()?.parse().ok()).collect()
+        } else {
+            Vec::new()
+        },
+        pair: None,
     }
 }
 
@@ -607,10 +653,17 @@ pub(crate) fn measure_path_member(
 /// the same zone-free topology the measurement uses: `0` when it is not part of the net, `1`
 /// when other copper joins it only at its ends, and more when a pad, via or track meets it
 /// partway along, so that a path can walk only part of it. A net over the copper cap has no
-/// edges and is refused, since membership cannot be decided.
-pub(crate) fn net_pieces(project: &Project, view: BoardView<'_>, target: &ClassTarget, object: Uuid) -> Result<usize, CommandError> {
+/// edges and is refused, since membership cannot be decided. `copper` is the board's prepared
+/// copper, which a caller asking about several nets prepares once.
+pub(crate) fn net_pieces(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: &graph::BoardCopper<'_>,
+    target: &ClassTarget,
+    object: Uuid,
+) -> Result<usize, CommandError> {
     let (membership, persistent) = resolve_net_membership(project, view, target)?;
-    let topology = graph::topology(view, membership, persistent, ZoneCopper::Ignore)?;
+    let topology = graph::topology_in(copper, membership, persistent, ZoneCopper::Ignore)?;
     if topology.capped {
         return Err(CommandError::Unavailable(topology.refusals().join("; ")));
     }

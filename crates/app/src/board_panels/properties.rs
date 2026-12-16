@@ -57,13 +57,41 @@ pub(super) fn footprint_transform(
     })
 }
 
-/// Edit one closed drawing's dimensions in place: width and height, then each edge length and
-/// corner position when it has at most [`crate::board_outline_dimensions::MAX_DIMENSION_ROWS`]
-/// corners. Each field submits `pcb.set_outline_dimension` once, on release or confirmation, and only when the value changed;
-/// the caller adds the board and `revision`. Width and height keep the smaller-coordinate side and
-/// an edge length keeps the edge's first corner, matching the command's default anchors. Length
-/// drafts belong to `view`, the drawing and `revision`. Publishes
-/// `outline_dimension:<view>:<drawing>:{width|height|edge:<i>|corner:<i>:x|corner:<i>:y}`.
+/// Edit a drawing's physical stroke independently of its centreline. SET_DRAWING
+/// replaces arc data, so include every original circular edge even for a width edit.
+pub(super) fn line_width(
+    ui: &mut Ui,
+    drawing: &pcbcraft_engine::board::drawing::Drawing,
+    unit: units::Unit,
+    view: crate::editor_view::ViewId,
+    revision: u64,
+    default_nm: i64,
+) -> Option<(&'static str, serde_json::Value)> {
+    use pcbcraft_engine::board::track::{MAX_WIDTH_NM, MIN_WIDTH_NM};
+    ui.label("Line width");
+    let handle = format!("drawing_width:{}:{}", view.0, drawing.id);
+    let width = if let Some(width) = drawing.stroke_nm {
+        committed_length(ui, ("Drawing line width", (view, drawing.id), Some(&handle)), width, MIN_WIDTH_NM..=MAX_WIDTH_NM, unit, revision, false)
+    } else {
+        ui.horizontal(|ui| {
+            ui.label("Hairline");
+            let label = format!("Use {}", units::edit_label(default_nm, unit));
+            pcbcraft_chrome::controls::named_button(ui, true, label, handle).clicked().then_some(default_nm)
+        })
+        .inner
+    };
+    ui.end_row();
+    width.map(|width| {
+        let mut params = serde_json::json!({"drawing":drawing.id,"points":drawing.points,"closed":drawing.closed,"stroke_nm":width});
+        if !drawing.arcs.is_empty() {
+            params["arcs"] = serde_json::json!(drawing.arcs);
+        }
+        (pcbcraft_engine::SET_DRAWING, params)
+    })
+}
+
+/// Keep overall size available in Properties. Individual edge and corner edits live on the canvas.
+/// Width and height use the command's default smaller-coordinate anchor.
 pub(super) fn outline_dimensions(
     ui: &mut Ui,
     drawing: &pcbcraft_engine::board::drawing::Drawing,
@@ -71,7 +99,7 @@ pub(super) fn outline_dimensions(
     view: crate::editor_view::ViewId,
     revision: u64,
 ) -> Option<(&'static str, serde_json::Value)> {
-    use pcbcraft_engine::board::drawing::dimensions::{MAX_DIMENSION_NM, extent, segment_length_nm};
+    use pcbcraft_engine::board::drawing::dimensions::{MAX_DIMENSION_NM, extent};
     let handle = format!("outline_dimension:{}:{}", view.0, drawing.id);
     let salt = (view, drawing.id);
     let points = &drawing.points;
@@ -83,32 +111,6 @@ pub(super) fn outline_dimensions(
         let target = format!("{handle}:{name}");
         if let Some(value) = committed_length(ui, (accessible, salt, Some(&target)), high - low, 1..=MAX_DIMENSION_NM, unit, revision, false) {
             edit = Some(serde_json::json!({"drawing":drawing.id,"dimension":name,"value_nm":value}));
-        }
-        ui.end_row();
-    }
-    let n = points.len();
-    if n > crate::board_outline_dimensions::MAX_DIMENSION_ROWS {
-        property(ui, "Corner fields", &format!("Up to {} corners", crate::board_outline_dimensions::MAX_DIMENSION_ROWS));
-        return edit.map(|params| (pcbcraft_engine::SET_OUTLINE_DIMENSION, params));
-    }
-    let limit = pcbcraft_engine::schematic::MAX_CENTER_NM;
-    for (index, point) in points.iter().enumerate() {
-        for (axis, value) in [("x", point.x_nm), ("y", point.y_nm)] {
-            ui.label(format!("Corner {index} {}", axis.to_uppercase()));
-            let accessible = format!("Outline corner {index} {}", axis.to_uppercase());
-            let target = format!("{handle}:corner:{index}:{axis}");
-            if let Some(moved) = committed_length(ui, (&accessible, salt, Some(&target)), value, -limit..=limit, unit, revision, false) {
-                let (x_nm, y_nm) = if axis == "x" { (moved, point.y_nm) } else { (point.x_nm, moved) };
-                edit = Some(serde_json::json!({"drawing":drawing.id,"dimension":"corner","vertex":index,"x_nm":x_nm,"y_nm":y_nm}));
-            }
-            ui.end_row();
-        }
-        ui.label(format!("Edge {index}"));
-        let accessible = format!("Outline edge {index} length");
-        let target = format!("{handle}:edge:{index}");
-        let length = segment_length_nm(*point, points[(index + 1) % n]);
-        if let Some(value) = committed_length(ui, (&accessible, salt, Some(&target)), length, 1..=MAX_DIMENSION_NM, unit, revision, false) {
-            edit = Some(serde_json::json!({"drawing":drawing.id,"dimension":"edge_length","edge":index,"value_nm":value}));
         }
         ui.end_row();
     }
@@ -146,8 +148,7 @@ pub(super) enum CopperAction {
 /// Committed numeric fields take priority over a simultaneous net-chooser request.
 /// Mixed track widths show the first width and set all of them; vias
 /// of different sizes show "Mixed" and stay read-only, since each via field sends both sizes.
-/// Selected circular arcs come first through [`arc_properties`]. On a board with circular arcs
-/// the lock and via protection controls are disabled, because the engine refuses those edits there.
+/// Selected circular arcs come first through [`arc_properties`].
 /// While selected tracks meet at a sharp corner, "Corner radius" shows 0, and a committed radius
 /// sends `pcb.round_track_corners` for the selected tracks. Without such a corner it is hidden.
 pub(super) fn copper_properties(
@@ -179,7 +180,6 @@ pub(super) fn copper_properties(
     if tracks.is_empty() && vias.is_empty() {
         return None;
     }
-    let linear = target.arc_tracks().is_empty();
     let any_locked = tracks.iter().any(|track| track.locked) || vias.iter().any(|via| via.locked);
     let all_locked = tracks.iter().all(|track| track.locked) && vias.iter().all(|via| via.locked);
     let mut lock = if all_locked {
@@ -191,17 +191,13 @@ pub(super) fn copper_properties(
     };
     let original_lock = lock;
     ui.label("Lock");
-    let response = ui
-        .add_enabled_ui(linear, |ui| {
-            pcbcraft_chrome::controls::Choice::from_id_salt(("copper_lock", salt)).selected_text(lock).show_ui(ui, |ui| {
-                for (key, label) in [("unlocked", "Unlocked"), ("locked", "Locked")] {
-                    let option = ui.selectable_value(&mut lock, label, label);
-                    automation::publish(ui, &option, format!("{handle}:lock:{key}"));
-                }
-            })
-        })
-        .inner;
-    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled() && linear, "Copper lock"));
+    let response = pcbcraft_chrome::controls::Choice::from_id_salt(("copper_lock", salt)).selected_text(lock).show_ui(ui, |ui| {
+        for (key, label) in [("unlocked", "Unlocked"), ("locked", "Locked")] {
+            let option = ui.selectable_value(&mut lock, label, label);
+            automation::publish(ui, &option, format!("{handle}:lock:{key}"));
+        }
+    });
+    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Copper lock"));
     automation::publish(ui, &response.response, format!("{handle}:lock"));
     ui.end_row();
     if lock != original_lock {
@@ -296,7 +292,7 @@ pub(super) fn copper_properties(
             });
         }
         ui.end_row();
-        if let Some(action) = via_protection(ui, &vias, linear, &handle, salt) {
+        if let Some(action) = via_protection(ui, &vias, &handle, salt) {
             // As with Net, a width committed earlier in this frame is published first.
             return Some(match edit {
                 Some((command, params)) => CopperAction::Command(command, params),
@@ -444,11 +440,10 @@ fn arc_properties(
 /// Differing values show "Mixed". Choosing a value that every selected via already has submits
 /// nothing. Locked vias stay editable because protection changes no copper. Publishes
 /// `{handle}:via_protection` and one `{handle}:via_protection:{value}` target per choice, with
-/// `board_default` for following the board default. With `enabled` false the choice is shown only.
+/// `board_default` for following the board default.
 fn via_protection(
     ui: &mut Ui,
     vias: &[&pcbcraft_engine::board::track::Via],
-    enabled: bool,
     handle: &str,
     salt: impl std::hash::Hash + std::fmt::Debug,
 ) -> Option<CopperAction> {
@@ -463,19 +458,15 @@ fn via_protection(
         Some(Some(value)) => value.label(),
     };
     ui.label("Protection");
-    let response = ui
-        .add_enabled_ui(enabled, |ui| {
-            pcbcraft_chrome::controls::Choice::from_id_salt(("via_protection", salt)).selected_text(shown).show_ui(ui, |ui| {
-                let option = ui.selectable_value(&mut protection, Some(None), "Board default");
-                automation::publish(ui, &option, format!("{handle}:via_protection:board_default"));
-                for value in ViaProtection::ALL {
-                    let option = ui.selectable_value(&mut protection, Some(Some(value)), value.label());
-                    automation::publish(ui, &option, format!("{handle}:via_protection:{}", value.as_str()));
-                }
-            })
-        })
-        .inner;
-    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled() && enabled, "Via protection"));
+    let response = pcbcraft_chrome::controls::Choice::from_id_salt(("via_protection", salt)).selected_text(shown).show_ui(ui, |ui| {
+        let option = ui.selectable_value(&mut protection, Some(None), "Board default");
+        automation::publish(ui, &option, format!("{handle}:via_protection:board_default"));
+        for value in ViaProtection::ALL {
+            let option = ui.selectable_value(&mut protection, Some(Some(value)), value.label());
+            automation::publish(ui, &option, format!("{handle}:via_protection:{}", value.as_str()));
+        }
+    });
+    response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Via protection"));
     automation::publish(ui, &response.response, format!("{handle}:via_protection"));
     ui.end_row();
     if protection == original {

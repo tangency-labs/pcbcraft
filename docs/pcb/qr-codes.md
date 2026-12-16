@@ -1,11 +1,11 @@
 # QR codes on silkscreen
 
-**Draw > QR code** places a QR code on a silkscreen layer, for example a link to a board's
+**Draw > Silkscreen > QR code** places a QR code on a silkscreen layer, for example a link to a board's
 documentation or its part number and revision.
 
 ## Place a code
 
-1. Choose **Draw > QR code**. The form needs a board with a silkscreen layer, which
+1. Choose **Draw > Silkscreen > QR code**. The form needs a board with a silkscreen layer, which
    [board setup](../pcb-layout-workflow.md) adds.
 2. Choose the **Layer** and type the **Text**, at most 512 bytes. Line breaks are kept, so a
    contact card works.

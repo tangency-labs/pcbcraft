@@ -8,7 +8,8 @@ part form with an alignment or as no body. Model import reads a STEP file, check
 every solid, and publishes the record with its asset `models/assets/<sha256>.step`
 (`library.prepare_model_import`, `app.library_import_model`). A project pins
 each loaded record that its parts' packages bind, and `project.set_model_storage`
-links or embeds them; no panel uses a model record yet. This page settles the
+links or embeds them. `pcb.inspect_model_states` reports the [state](#model-states)
+of each placed footprint through MCP; no panel shows it yet. This page settles the
 shared contract for [#86](https://github.com/tangency-labs/pcbcraft/issues/86)
 so that later slices can build on it: the standalone 3D view, STEP export, the
 board solid and `board/1` for the Craft bridge
@@ -338,6 +339,17 @@ they are mutually exclusive:
 A partial read is never used: if any solid is refused, the model is
 `unreadable` and contributes no body.
 
+`pcb.inspect_model_states` reports these states for one board, in board order:
+each row names the footprint, its component and reference, the state, the bound
+model, the storage mode the bytes were looked for in and, when there is more to
+say, the reason, such as each refused entity. A footprint follows its component's
+package; a board-only placement is `unbound`. The editor only classifies the
+snapshot; reading library bytes, hashing them and running the STEP reader happen
+on a worker, one model at a time. The reader's verdict depends only on the exact
+bytes, so a session keeps it by SHA-256; library bytes are verified again on every
+check. An Embed model whose record does not allow redistribution is looked for in
+the libraries, as Embed leaves it linked.
+
 | Consumer | Behaviour |
 | --- | --- |
 | 3D view | Draws `bound` bodies only. Every other component is listed in the coverage report with its state and drawn without a body |
@@ -416,5 +428,7 @@ height stands in for a missing model in a mechanical output.
    orbit/pan/zoom/Fit, and a recoverable missing/unreadable state. See the
    [library preview controls](../libraries/library-workspace.md#how-to-import-a-3d-model).
 
-Placed component models in the board 3D view, STEP export and `board/1` follow
-from these. Library preview does not require project pinning or Link/Embed.
+7. The [desktop board view](../pcb/board-3d-view.md#component-models) renders
+   placed components from pinned package bindings using Link or Embed.
+   Library preview remains independent of project pinning. Project-driven
+   STEP assembly export and `board/1` integration are separate work.
