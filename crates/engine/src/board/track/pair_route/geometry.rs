@@ -176,6 +176,47 @@ pub(crate) fn offset(points: &[Point], side: Side, half_pitch_nm: f64) -> Offset
     )
 }
 
+/// Whether the centerline runs straight on through `b`, from `a` to `c`.
+pub(crate) fn runs_straight(a: Point, b: Point, c: Point) -> bool {
+    dot(direction(a, b), direction(b, c)) > 1. - 1e-9
+}
+
+/// `point` moved along the octilinear unit direction `d` by at least `length_nm`, staying on
+/// the 45° grid: an axis step moves `length_nm`, a diagonal step moves the same whole number of
+/// nanometres on both axes, rounded up. `point` itself for a length of zero or less.
+pub(crate) fn along(point: Point, d: Vector, length_nm: i64) -> Point {
+    if length_nm <= 0 {
+        return point;
+    }
+    let diagonal = d.0.abs() > 1e-9 && d.1.abs() > 1e-9;
+    let step = if diagonal { (length_nm as f64 / std::f64::consts::SQRT_2 - 1e-6).ceil() as i64 } else { length_nm };
+    let axis = |component: f64| {
+        if component > 1e-9 {
+            step
+        } else if component < -1e-9 {
+            -step
+        } else {
+            0
+        }
+    };
+    Point { x_nm: point.x_nm + axis(d.0), y_nm: point.y_nm + axis(d.1) }
+}
+
+/// Where one member's via sits in a via pair: from `track_end`, the member's coupled track end
+/// before the pair, one 45° step forward along `d` (the incoming centerline direction) and
+/// outward to `side`, moving `spread_nm` both forward and away from the centerline. Components
+/// round away from zero, so the two vias are never nearer each other than asked. `track_end`
+/// itself when `spread_nm` is zero or less.
+pub(crate) fn via_at(track_end: Point, d: Vector, side: Side, spread_nm: i64) -> Point {
+    if spread_nm <= 0 {
+        return track_end;
+    }
+    let n = left_normal(d);
+    let sign = side.sign();
+    let (x, y) = ((d.0 + sign * n.0) * spread_nm as f64, (d.1 + sign * n.1) * spread_nm as f64);
+    Point { x_nm: track_end.x_nm + away(x), y_nm: track_end.y_nm + away(y) }
+}
+
 /// How each vertex moves for every nanometre a track is offset to the left: along the normal at
 /// the two ends, and to the mitre point `(n1 + n2) / (1 + n1·n2)` in between, which stays the
 /// same distance from both adjacent segments' lines.
@@ -273,8 +314,19 @@ fn separation(left: &[Point], right: &[Point]) -> f64 {
 /// `onward` wins, the diagonal first on a tie. `[join]` when the pad centre is the join point.
 /// `None` when even the better order would turn back by more than 90° into the track.
 pub(crate) fn fan(pad: Point, join: Point, onward: Vector) -> Option<Vec<Point>> {
+    fans(pad, join, onward).into_iter().next()
+}
+
+/// Whether `way`, a fan from [`fans`], takes its 45° leg next to the pad: its first leg is diagonal.
+pub(crate) fn converges_at_pad(way: &[Point]) -> bool {
+    way.len() == 3 && way[1].x_nm != way[0].x_nm && way[1].y_nm != way[0].y_nm
+}
+
+/// Every way [`fan`] can take, best first: the one it takes, then the other order of its legs if
+/// that does not turn back either. Empty when both would.
+pub(crate) fn fans(pad: Point, join: Point, onward: Vector) -> Vec<Vec<Point>> {
     if pad == join {
-        return Some(vec![join]);
+        return vec![vec![join]];
     }
     let candidates = if is_octilinear(pad, join) {
         vec![vec![pad, join]]
@@ -288,8 +340,11 @@ pub(crate) fn fan(pad: Point, join: Point, onward: Vector) -> Option<Vec<Point>>
         ]
     };
     let score = |points: &Vec<Point>| dot(direction(points[points.len() - 2], join), onward);
-    let best = candidates.into_iter().reduce(|best, next| if score(&next) > score(&best) + 1e-12 { next } else { best })?;
-    (score(&best) >= -1e-9).then_some(best)
+    let mut candidates: Vec<_> = candidates.into_iter().filter(|points| score(points) >= -1e-9).collect();
+    if candidates.len() == 2 && score(&candidates[1]) > score(&candidates[0]) + 1e-12 {
+        candidates.swap(0, 1);
+    }
+    candidates
 }
 
 /// [`fan`], or with `late` set the same two legs in the other order: straight out of the pad

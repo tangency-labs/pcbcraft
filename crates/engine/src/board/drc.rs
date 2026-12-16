@@ -1884,6 +1884,7 @@ mod parallel_tests;
 
 mod courtyard;
 mod holes;
+pub(in crate::board) use holes::drilled_holes;
 mod mask;
 mod parallel;
 pub(crate) mod placement;

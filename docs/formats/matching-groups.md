@@ -5,8 +5,9 @@ routed lengths: for example the six RGMII receive lines and their clock, with
 the clock as the reference and ±1 mm allowed. This covers the first two slices of
 [#306](https://github.com/tangency-labs/pcbcraft/issues/306): authoring,
 storage and inspection, and a read-only
-[evaluation against routed lengths](#evaluating-groups). DRC, the router and
-tuning do not read groups. There is no editor panel; groups are authored through
+[evaluation against routed lengths](#evaluating-groups).
+[Length tuning](../pcb/length-tuning.md#tuning-to-a-matching-group) can bring a
+member to its group's target. DRC and the router do not read groups. There is no editor panel; groups are authored through
 the shared commands below, from headless or live MCP.
 
 ## The record
@@ -86,7 +87,8 @@ board's net registry and have active intent, not `needs_review`. The pair
 records live in the registry of the board the group belongs to, so a pair UUID
 from another board's or project's registry is `unknown_pair`. A pair that is
 later removed, or whose sides change, stays in the group by its UUID. A removed
-pair is listed under `historical_members` and reported as unmeasured; a pair
+pair is listed under `historical_members` and reported as unmeasured, and
+`nets.create_pair` refuses its UUID while a group lists it; a pair
 that later needs review is still measured, with the review reason listed. Every
 create and update checks that no pair is listed with one of its own nets, so a
 group that a later pair edit made overlap must drop one of them at its next
@@ -198,6 +200,10 @@ evaluated; an unknown `group` is `not_found`. A board without groups reports an
 empty list. One request shares the board's copper geometry and schematic-to-board
 net correspondence across groups. It measures each distinct member net once,
 including a scan for zones on that net.
+
+To bring a short member to the target, give the group and member to
+[`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group); it
+reads the target from this same evaluation.
 
 The reply carries `revision` and `matching_group_report` with `version` 1,
 `board`, `groups` and `conventions`. Each entry of `groups` has:
@@ -344,6 +350,5 @@ makes a saved board unreadable. See
 ## Next steps
 
 Members measured between chosen pads of a branched net, path members with
-explicitly named series parts, skew limits from pair classes, DRC findings, tuning
-([#85](https://github.com/tangency-labs/pcbcraft/issues/85)), pair classes and
-an editor panel are separate work.
+explicitly named series parts, skew limits from pair classes, DRC findings, pair classes
+and an editor panel are separate work.
