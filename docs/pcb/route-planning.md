@@ -587,7 +587,9 @@ route, and the command turns it into two coupled tracks and checks them.
   pad. With
   `end_positive` and `end_negative` (both or neither) the tracks fan out to those pads the same
   way. Without them the tracks end beside the centerline's last point, half a pitch to each
-  side; the last entry of each member's `points` is where to continue.
+  side; the last entry of each member's `points` is where to continue. Each pad number used
+  by the route must identify one land on its footprint. Preview and commit refuse a number
+  shared by multiple lands.
 - **Layer changes.** `layer_changes` lists centerline vertices, after the first and in
   increasing order, where both tracks change copper layer, in the same `{"at", "layer"}` form
   as [`pcb.add_tracks`](#command): the route starts on `layer` and continues on each change's
@@ -627,6 +629,8 @@ The command refuses, with the board, revision and history unchanged:
   side for its via pitch (the vertex, segment, pitch and via size are named);
 - a fan that would turn back into the coupled run, or tracks and vias of the two members that
   come within their clearance of each other;
+- a new via drill that would overlap or touch an existing hole, of any net, or come closer
+  to it than the board's hole-to-hole rule when one is set (the new via and the hole are named);
 - any track or via coming within clearance of other copper or the board edge (its net class's
   edge clearance when one applies), naming the obstacle as `pcb.tune_track_length` does, and
   copper that would join two nets.
@@ -649,8 +653,8 @@ copper inside a pad or via land, so through a via pair it is shorter by the step
 vias. `vias` lists each via pair: its vertex `at`, `from_layer` and `to_layer`,
 its `span` (`kind: "through"` and the first and last copper layer), `pitch_nm`, `barrel_nm` from
 the one layer to the other and each member's via centre and ID. `coupled.gap_nm` is the measured edge-to-edge gap of the
-coupled runs and `skew_nm` the positive minus the negative length, counting via barrels as
-`pcb.measure_routes` does when the stackup gives them for both members. `end_layer` is the layer the route ends
+coupled runs. `skew_nm` is the positive minus the negative length. It includes via barrels
+when both lengths are known and uses planar lengths for both members otherwise. `end_layer` is the layer the route ends
 on. `dry_run` runs every check and changes nothing.
 
 Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
