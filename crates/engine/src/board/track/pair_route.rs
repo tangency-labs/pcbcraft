@@ -848,14 +848,25 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         }
         fan_for(key, (at, converge), coupled_end, onward, clear).map(|points| (points, Vec::new()))
     };
+    // Rounding a diagonal trim and a via centre independently can leave a one-nanometre
+    // stub. Use the direct leg between the actual endpoints, still subject to clearance checks.
+    let via_leg = |mut fan: Vec<Point>| {
+        if let [via, corner, end] = fan[..]
+            && (geometry::distance(via, corner) <= 1.5 || geometry::distance(corner, end) <= 1.5)
+        {
+            fan.remove(1);
+        }
+        fan
+    };
     // The radius for the bend between a section's end and a via, whose leg is `fan`.
     let via_bend = |section: &Section, fan: &[Point], starting: bool| {
         let &[via, track_end] = fan else { return None };
         let line = &section.centerline;
         let last = line.len() - 1;
         let run = if last == 1 {
-            // The other end of a straight run may need as much.
-            geometry::distance(line[0], line[1]) / 2.
+            // A free end needs no tangent budget.
+            let free_end = starting && section.to_via.is_none() && members[0].end.is_none();
+            geometry::distance(line[0], line[1]) / if free_end { 1. } else { 2. }
         } else {
             let (a, b, c) = if starting { (0, 1, 2) } else { (last, last - 1, last - 2) };
             geometry::distance(line[a], line[b]) - geometry::bend_room(line[a], line[b], line[c], half_pitch, corner_radius_nm? as f64)
@@ -877,13 +888,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             };
             let fan_in = match section.from_via {
                 Some(via) => {
-                    let fan = fan_for(
+                    let fan = via_leg(fan_for(
                         &via_key(via),
                         (via_pairs[via].centers[member_index], None),
                         coupled[0],
                         geometry::direction(coupled[0], coupled[1]),
                         clear,
-                    )?;
+                    )?);
                     steps_aside.extend(via_bend(section, &fan, true).map(|(corner, radius)| (member_index, index, corner, radius, None)));
                     fan
                 }
@@ -904,13 +915,13 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             };
             let fan_out = match (section.to_via, &member.end) {
                 (Some(via), _) => {
-                    let mut out = fan_for(
+                    let mut out = via_leg(fan_for(
                         &via_key(via),
                         (via_pairs[via].centers[member_index], None),
                         coupled[tail],
                         geometry::direction(coupled[tail], coupled[tail - 1]),
                         clear,
-                    )?;
+                    )?);
                     steps_aside.extend(via_bend(section, &out, false).map(|(corner, radius)| (member_index, index, corner, radius, None)));
                     out.reverse();
                     out

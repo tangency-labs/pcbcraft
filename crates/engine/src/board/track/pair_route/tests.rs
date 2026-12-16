@@ -1402,3 +1402,21 @@ fn a_via_pair_keeps_its_drills_out_of_existing_holes() {
         assert_eq!(f.s.project().unwrap().board.vias.len(), 1, "dry_run {dry_run}");
     }
 }
+
+#[test]
+fn a_free_end_leaves_the_full_run_for_a_via_bend() {
+    let mut f = fixture();
+    let back = copper_layers(&f.s)[1];
+    let mut params = request(&f, &[p(7 * MM, 6 * MM), p(13 * MM, 6 * MM), p(14_025_000, 6 * MM)]);
+    params["layer_changes"] = json!([change(1, back)]);
+    params["via_diameter_nm"] = json!(1_100_000);
+    params["via_drill_nm"] = json!(400_000);
+    params["corner_radius_nm"] = json!(MM);
+    let reply = route(&mut f.s, params).unwrap();
+    for member in ["positive", "negative"] {
+        let ids = reply["route_pair"][member]["arc_ids"].as_array().unwrap();
+        let project = f.s.project().unwrap();
+        let arc = project.board.arcs.iter().find(|a| a.layer == back && ids.contains(&json!(a.id))).unwrap();
+        assert!(((arc.radius_squared_nm2().unwrap() as f64).sqrt() - MM as f64).abs() < 3.);
+    }
+}
