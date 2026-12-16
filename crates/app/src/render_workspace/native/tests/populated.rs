@@ -126,8 +126,8 @@ fn missing_link_drops_cached_models() {
 
 /// The bundled board must supply its own model bytes to both views in a fresh session.
 #[test]
-fn signal_trio_renders_embedded_colors_offline() {
-    let project = crate::example_projects::find("signal-trio").unwrap().decode().unwrap();
+fn stm32_led_controller_renders_embedded_colors_offline() {
+    let project = crate::example_projects::find("stm32-led-controller").unwrap().decode().unwrap();
     let request = Request {
         view: ViewId(0),
         target: project.board_target().unwrap(),

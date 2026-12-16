@@ -1902,7 +1902,7 @@ mod live {
             summary: "Open an unsaved copy of a bundled example project in place of the current one, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
             params: &[Param {
                 name: "example",
-                summary: "The example's stable ID: sensor-node, dual-led or signal-trio",
+                summary: "The example's stable ID: sensor-node, dual-led or stm32-led-controller",
                 required: true,
                 kind: Kind::Choice(crate::example_projects::IDS),
             }],

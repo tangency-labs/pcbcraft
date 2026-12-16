@@ -2291,12 +2291,12 @@ under `MIT OR Apache-2.0`, used unmodified. They are wired behind the opt-in
 `plugins` Cargo feature on `pcbcraft-engine` (`craft-plugin-wasm` on x86-64 and
 AArch64 only), with no vendoring.
 
-## Signal Trio component models
+## STM32 LED Controller component models
 
-[Signal Trio](examples/signal-trio.pc) embeds six unmodified STEP files from
+[STM32 LED Controller](examples/stm32-led-controller.pc) embeds six unmodified STEP files from
 KiCad's 3D package library. Each file retains its original notice and is
 licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
-with the [KiCad library exception](examples/signal-trio-model-license.md).
+with the [KiCad library exception](#kicad-libraries-license).
 The schematic, board and native part definitions are PCBCraft work. The
 table identifies the upstream release and SHA-256 of each embedded file.
 
@@ -2308,3 +2308,31 @@ table identifies the upstream release and SHA-256 of each embedded file.
 | [PinHeader_1x05_P2.54mm_Vertical](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x05_P2.54mm_Vertical.step)  9.0.0 | Copyright (C) 2017, kicad StepUp | `f03b716e453f6d4f2a111a227c671d96f92708e72a5a663cd4889296d021f4c3` |
 | [R_0603_1608Metric](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Resistor_SMD.3dshapes/R_0603_1608Metric.step)  9.0.0 | Copyright (C) 2018, kicad StepUp | `1875571c326d0d9e96f36b4efeb8094068ef7619f0a449c781caf0b49c2e5861` |
 | [SOT-23](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_TO_SOT_SMD.3dshapes/SOT-23.step)  10.0.0 | Copyright (C) 2025, KiCAD | `dd5d1711204e1d8d26cd11490923bd84340820baa69538c385a4300ec2539bc0` |
+
+### KiCad Libraries License
+
+The KiCad libraries are licensed under the [Creative Commons CC-BY-SA 4.0 License](https://creativecommons.org/licenses/by-sa/4.0/legalcode), with the following exception:
+
+---------
+
+_To the extent that the creation of electronic designs that use 'Licensed Material' can be considered to be 'Adapted Material', then the copyright holder waives article 3 of the license with respect to these designs and any generated files which use data provided as part of the 'Licensed Material'._
+
+---------
+
+You can read more about KiCad library licensing [here](http://kicad.org/libraries/license).
+
+**What does this mean?**
+
+KiCad libraries are licensed in such a way to ensure free use of library data for commercial, closed, and non-commercial projects without restriction. KiCad does not wish to exert any control over designs produced using the library data, or force users to reveal proprietary information contained in their designs. Neither do we wish to force users to attribute the KiCad libraries _within their design_.
+
+Use of the library data in a project does not (by itself) require that the design or any files generated from the design are licensed under the CC-BY-SA 4.0 License. You are free to use the library data in your own projects without the obligation to share your project files under this or any other license agreement.
+
+However, if you wish to redistribute the KiCad libraries, or parts thereof (including in modified form) as a collection then the exception above does not apply. Redistributed library collections must be shared under the same license agreement. Under these circumstances, the libraries must also retain attribution information, including the license documents which are distributed with the library files.
+
+----------------------
+
+**Warranty**
+
+The KiCad libraries are provided in the hope that they will be useful, but are provided without warranty of any kind, express or implied.
+
+The KiCad libraries are compiled by the KiCad community - if you find an error in the library data, please help the community and contribute a fix!

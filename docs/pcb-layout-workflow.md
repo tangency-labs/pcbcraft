@@ -218,12 +218,12 @@ in the project and its bytes are available. Turn off **Components** in
 **Visibility filters** to inspect the pads beneath them. Moving, rotating or
 flipping a footprint updates its model, including after Undo and Redo.
 
-On desktop, open **Signal Trio** under **Example projects** on Home to see
+On desktop, open **STM32 LED Controller** under **Example projects** on Home to see
 the colors stored in the embedded STEP models. Both the interactive view and
 ray tracing use face colors where present, then body colors, then the default
 component material. Surfaces are opaque and repeated placements share colors.
 
-![Signal Trio with a gold header, STM32 and three LEDs in the desktop ray tracer](book/images/signal-trio.png)
+![STM32 LED Controller with a gold header, STM32 and three LEDs in the desktop ray tracer](book/images/stm32-led-controller.png)
 
 The 10-layer BGA example shows the [finished board](book/images/board-3d-bga-finished.png),
 the [L3 ground pour in isolation](book/images/board-3d-bga-ground-plane.png), and
