@@ -168,7 +168,7 @@ pub(crate) struct BundleTool {
     pub(crate) notice: Option<String>,
     /// A free click, and whether it finishes the route, held until the dry run for exactly that
     /// course passes, so a refused vertex is never fixed.
-    pending: Option<(Point, bool)>,
+    pending: Option<(Point, bool, Style)>,
     #[cfg(test)]
     pub(crate) hold_click: bool,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
@@ -240,8 +240,12 @@ impl BundleTool {
 
     /// Apply this frame's corner radius steps, as [`super::pair::PairTool::step_radius`] does for a pair.
     pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
-        if !self.tool || !enabled {
-            self.radius.steps = 0;
+        if !self.tool || !enabled || self.pending.is_some() {
+            if self.tool && enabled {
+                self.radius.discard_input(response);
+            } else {
+                self.radius.forget_steps();
+            }
             return;
         }
         self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
@@ -449,13 +453,18 @@ impl BundleTool {
 }
 
 /// `hit` as a member of the group, with the width and clearance its net's rules give there.
-fn member(view: BoardView<'_>, hit: Hit, rules: Option<pcbcraft_engine::board::class_rules::Applied>) -> Result<Member, String> {
+fn member(
+    view: BoardView<'_>,
+    hit: Hit,
+    explicit: Option<i64>,
+    rules: Option<pcbcraft_engine::board::class_rules::Applied>,
+) -> Result<Member, String> {
     let membership = hit.membership.ok_or_else(|| format!("Pad {} has no net. Pick pads with a net to route.", hit.pad.number))?;
     let base = view.effective_rules().values;
     let (mut width_nm, mut clearance_nm) = (base.preferred_track_width_nm, base.clearance_nm);
 
     if let Some(policy) = rules.filter(|policy| policy.has_dimensions()) {
-        width_nm = policy.track_width(None).map_err(|error| error.to_string())?;
+        width_nm = policy.track_width(explicit).map_err(|error| error.to_string())?;
         clearance_nm = clearance_nm.max(policy.clearance_nm().map_err(|error| error.to_string())?);
     }
     Ok(Member { pad: hit.pad, membership, width_nm, clearance_nm })
@@ -560,7 +569,7 @@ fn course(draft: &Draft, target: &Target, style: Style) -> Option<(Vec<Point>, V
 /// fewer than two nets, over a pad to pick, or while the centerline has a single point.
 fn params(tool: &BundleTool, target: &Target, corners: Posture, board: Uuid, dry_run: bool) -> Option<Value> {
     let draft = tool.draft.as_ref().filter(|draft| draft.members.len() > 1)?;
-    let (centerline, steps) = course(draft, target, tool.style(corners))?;
+    let (centerline, steps) = course(draft, target, tool.pending.map_or_else(|| tool.style(corners), |(_, _, style)| style))?;
     if centerline.len() < 2 {
         return None;
     }
@@ -704,7 +713,7 @@ fn pick_box(state: &mut State, view: BoardView<'_>, source: ViewInput, layer: &s
             refusal = Some(format!("A group has at most {MAX_NETS} tracks."));
             break;
         }
-        match member(view, hit, rules) {
+        match member(view, hit, state.bundle.width_override, rules) {
             Ok(member) => draft.members.push(member),
             Err(error) => refusal = Some(error),
         }
@@ -875,8 +884,9 @@ pub(super) fn interact(
     let Ok(layer_id) = Uuid::parse_str(layer) else { return out };
     if let Some(start) = box_start.filter(|start| start.distance(pointer) >= SMALLEST_BOX_PX) {
         let window = Rect::from_two_pos(start, rect.clamp(pointer));
+        let before = state.bundle.progress().0;
         out.error = pick_box(state, view, source, layer, pads_in(window, camera, rect, view, layer_id)).err();
-        out.advanced = out.error.is_none();
+        out.advanced = out.error.is_none() && state.bundle.progress().0 != before;
         return out;
     }
     if !rect.contains(pointer) {
@@ -909,7 +919,7 @@ pub(super) fn interact(
         },
         Target::Free(_) if draft.members.len() < 2 => out.error = Some("Pick at least two pads on different nets.".into()),
         Target::Free(at) => {
-            state.bundle.pending = Some((at, response.double_clicked() && left));
+            state.bundle.pending = Some((at, response.double_clicked() && left, state.bundle.style(state.corners)));
             settle_click(state, view.target.board, &mut out);
             if state.bundle.pending.is_some() {
                 ui.ctx().request_repaint();
@@ -929,7 +939,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     if state.bundle.hold_click {
         return;
     }
-    let Some((at, finish)) = state.bundle.pending else { return };
+    let Some((at, finish, style)) = state.bundle.pending else { return };
     let target = Target::Free(at);
     let Some(request) = params(&state.bundle, &target, corners, board, true) else {
         state.bundle.pending = None;
@@ -947,7 +957,6 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         return;
     }
     state.bundle.pending = None;
-    let style = state.bundle.style(corners);
     let Some(draft) = &mut state.bundle.draft else { return };
     let Some((points, steps)) = course(draft, &target, style).filter(|(points, _)| points.len() > 1) else { return };
     out.advanced = draft.points != points || draft.steps != steps;
@@ -969,7 +978,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     if state.preparation.committing() || Some(draft.layer.as_str()) != active {
         return;
     }
-    if let Some((at, _)) = state.bundle.pending {
+    if let Some((at, _, _)) = state.bundle.pending {
         (state.bundle.target, state.bundle.off_route) = (Some(Target::Free(at)), None);
     } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
@@ -980,6 +989,10 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
             Some(Refusal::OffRoute(reason) | Refusal::Blocked(reason)) => (Some(target), Some(reason)),
             Some(Refusal::NoEnds(_)) => (None, None),
         };
+    }
+    if let Some(Target::Open(group, _)) = &state.bundle.target {
+        let refreshed = state.bundle.open().into_iter().find(|(row, _)| *row == group.as_ref()).and_then(|(_, meeting)| meeting.ok());
+        state.bundle.target = refreshed.map(|meeting| Target::Open(group.clone(), meeting));
     }
     let source = draft.source;
     let tool = &state.bundle;

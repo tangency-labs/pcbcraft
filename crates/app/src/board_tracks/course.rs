@@ -135,19 +135,23 @@ impl Candidates {
 #[derive(Clone, Debug)]
 pub(crate) struct EndPads {
     pub(super) layer: Uuid,
-    pads: BTreeSet<(String, String)>,
+    pads: std::collections::BTreeMap<String, BTreeSet<String>>,
 }
 
 impl EndPads {
     /// The `pads` on `layer` where a click would end the route, as `ends` tells by board net and pad.
     pub(super) fn new(layer: Uuid, pads: &Candidates, ends: impl Fn(usize, &Pad) -> bool) -> Self {
         let chosen = pads.pads.iter().filter(|(net, pad)| ends(*net, pad));
-        Self { layer, pads: chosen.map(|(_, pad)| (pad.footprint.clone(), pad.number.clone())).collect() }
+        let mut result = Self { layer, pads: Default::default() };
+        for (_, pad) in chosen {
+            result.pads.entry(pad.footprint.clone()).or_default().insert(pad.number.clone());
+        }
+        result
     }
 
     /// Whether `footprint`'s pad `number` is one of them.
     pub(crate) fn contains(&self, footprint: &str, number: &str) -> bool {
-        self.pads.iter().any(|(id, pad)| id == footprint && pad == number)
+        self.pads.get(footprint).is_some_and(|pads| pads.contains(number))
     }
 }
 
