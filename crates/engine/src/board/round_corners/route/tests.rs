@@ -227,7 +227,7 @@ fn a_dry_run_lists_reduced_corners_and_loop_removal_is_refused() {
     );
     assert!(reply.get("arc_ids").is_none() && reply.get("track_ids").is_none(), "nothing was created: {reply}");
     let refused = run(&mut s, ADD_TRACKS, route(json!({"remove_loops": true}))).unwrap_err().to_string();
-    assert!(refused.contains("pcb.round_track_corners"), "{refused}");
+    assert!(refused.contains("Omit remove_loops") && !refused.contains("pcb.round_track_corners"), "{refused}");
     assert_eq!(s.revision(), revision);
 }
 
