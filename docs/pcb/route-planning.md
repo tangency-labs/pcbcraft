@@ -565,9 +565,9 @@ route, and the command turns it into two coupled tracks and checks them.
   bend gets an arc of that centreline radius and the outer track one about the same centre, a
   pitch larger, so the gap stays constant through the bend. Arc centres and ends are whole
   nanometres, so a rounded pair runs 6 nm further apart than asked and never inside its clearance.
-  The steps at the pads and at via pairs become arcs of the same radius, each track with its own
-  centre. Where there is less room they take the largest radius that fits, and where not even half
-  the track width fits they stay sharp. Without it every corner is sharp; to round tracks that are already routed, use
+  Pad and via steps can use smaller arcs or stay sharp when space or clearance is limited.
+  Pair-side convergence keeps the pad fan sharp. Without a radius every corner is sharp.
+  To round tracks that are already routed, use
   [Round Corners](round-corners.md).
 - **Sideways steps.** `sideways_steps` marks centerline segments that shift the route and keep its
   direction, as `{"at": 1}` for the segment from point 1 to point 2. That segment may have any
@@ -581,7 +581,8 @@ route, and the command turns it into two coupled tracks and checks them.
   `positive_side` reports it, looking along the centerline from its first point on screen.
 - **Fan-in and fan-out.** Each track leaves its start pad straight along the centerline until it
   is clear of the pad, steps onto its line at 45°, and the pair runs at its gap from there. With a
-  corner radius the step is two opposite arcs, as a sideways step has them.
+  corner radius the pad-side step can use two opposite arcs. Pair-side convergence and
+  pad escapes without room for those arcs use sharp bends.
   Where the centerline starts between the pads, the coupled run starts later to make room for
   that; on a short first segment the straight part shrinks, then the step is taken inside the
   pad. With

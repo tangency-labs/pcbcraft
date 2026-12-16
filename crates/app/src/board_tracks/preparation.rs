@@ -240,14 +240,18 @@ impl Preparation {
         report.get("reduced_corners")?.as_array()?.iter().map(corner).collect()
     }
     /// A retained canvas path can differ from the geometry the current worker validated.
-    pub(super) fn ready_route_points_match(&self, points: &[Point]) -> bool {
-        self.ready.as_ref().and_then(|ready| ready.key.params["points"].as_array()).is_some_and(|prepared| {
-            prepared.len() == points.len()
-                && prepared
-                    .iter()
-                    .zip(points)
-                    .all(|(point, expected)| point["x_nm"].as_i64() == Some(expected.x_nm) && point["y_nm"].as_i64() == Some(expected.y_nm))
-        })
+    pub(super) fn ready_route_points_match(&self, points: &[Point], radius: Option<i64>) -> bool {
+        self.ready
+            .as_ref()
+            .filter(|ready| ready.key.params["corner_radius_nm"].as_i64() == radius)
+            .and_then(|ready| ready.key.params["points"].as_array())
+            .is_some_and(|prepared| {
+                prepared.len() == points.len()
+                    && prepared
+                        .iter()
+                        .zip(points)
+                        .all(|(point, expected)| point["x_nm"].as_i64() == Some(expected.x_nm) && point["y_nm"].as_i64() == Some(expected.y_nm))
+            })
     }
 
     /// Whether the latest pointer's candidate has completed the ordinary command validation.
@@ -779,6 +783,8 @@ mod tests {
         let reduced = state.preparation.ready_reduced_corners().expect("short path has a validated reduction");
         assert_eq!(reduced.len(), 1);
         state.reduced_corners = (state.preparation.ready_generation(), reduced.clone());
+        assert!(state.known_corners(&points).is_empty());
+        state.corner_radius.nm = 2_000_000;
         assert_eq!(state.known_corners(&points), reduced);
         let mut longer = points;
         longer[2].y_nm = 4_000_000;

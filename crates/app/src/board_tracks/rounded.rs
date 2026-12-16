@@ -15,9 +15,15 @@ use uuid::Uuid;
 
 /// Points along an arc from its start to its end, close enough to look round.
 pub(super) fn arc_points(arc: &ArcGeometry) -> Vec<Point> {
-    const STEP: f64 = std::f64::consts::PI / 36.;
+    // Cached paths have no camera. Use a conservative 100 nm sagitta for those.
+    sampled_arc(arc, 100.)
+}
+
+/// Limit the sagitta in board units and bound allocation at extreme zoom.
+fn sampled_arc(arc: &ArcGeometry, tolerance_nm: f64) -> Vec<Point> {
+    let step = (2. * (1. - tolerance_nm / arc.radius()).clamp(0., 1.).acos()).min(std::f64::consts::PI / 36.);
     let turn = if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
-    let pieces = (arc.sweep() / STEP).ceil().max(1.) as usize;
+    let pieces = (arc.sweep() / step).ceil().clamp(1., 4096.) as usize;
     let between = (1..pieces).map(|piece| {
         let (x, y) = arc.point_at_angle(arc.start_angle() + turn * piece as f64 / pieces as f64);
         Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
@@ -36,7 +42,14 @@ pub(super) struct RoundedPath {
 impl RoundedPath {
     /// Round `points` with `radius_nm`. `layers` and `widths` give each segment's layer and
     /// width; `known` are the corners that the latest answer gave a smaller radius.
-    pub(super) fn new(points: &[Point], layers: &[&str], widths: impl Fn(usize) -> i64, radius_nm: i64, known: &[(usize, i64)]) -> Self {
+    pub(super) fn new(
+        points: &[Point],
+        layers: &[&str],
+        widths: impl Fn(usize) -> i64,
+        radius_nm: i64,
+        known: &[(usize, i64)],
+        tolerance_nm: f64,
+    ) -> Self {
         // Only whether two segments share a layer matters here.
         let layer = |index: usize| layers.iter().position(|name| *name == layers[index]).unwrap_or(index);
         let segments: Vec<_> = (0..points.len().saturating_sub(1)).map(|index| (widths(index), layer(index))).collect();
@@ -57,7 +70,7 @@ impl RoundedPath {
         let mut vertices: Vec<_> = points.iter().map(|point| vec![*point]).collect();
         for (vertex, arc) in arcs {
             if let Ok(arc) = ArcGeometry::from_track(&arc) {
-                vertices[vertex] = arc_points(&arc);
+                vertices[vertex] = sampled_arc(&arc, tolerance_nm);
             }
         }
         Self { vertices, segments }
@@ -96,7 +109,7 @@ mod tests {
     #[test]
     fn parts_of_a_rounded_path_join() {
         let points = [p(0, 0), p(10, 0), p(10, 10), p(20, 10)];
-        let path = RoundedPath::new(&points, &["top", "top", "bottom"], |_| 250_000, 2 * MM, &[]);
+        let path = RoundedPath::new(&points, &["top", "top", "bottom"], |_| 250_000, 2 * MM, &[], 100.);
         let fixed = path.lines(0..1);
         let rest = path.lines(1..3);
         assert_eq!(fixed, [(0, vec![p(0, 0), p(8, 0)])]);
@@ -104,7 +117,7 @@ mod tests {
         assert_eq!((rest[0].1[0], *rest[0].1.last().unwrap()), (p(8, 0), p(10, 10)));
         assert!(rest[0].1.contains(&p(10, 2)), "the arc ends on the next leg");
         assert_eq!(rest[1].1, [p(10, 10), p(20, 10)], "a via keeps the corner");
-        let sharp = RoundedPath::new(&points, &["top"; 3], |_| 250_000, 2 * MM, &[(1, 0), (2, 0)]);
+        let sharp = RoundedPath::new(&points, &["top"; 3], |_| 250_000, 2 * MM, &[(1, 0), (2, 0)], 100.);
         assert_eq!(sharp.lines(0..3)[0].1.iter().filter(|at| **at == p(10, 0)).count(), 2);
     }
 }
