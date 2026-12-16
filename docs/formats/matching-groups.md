@@ -5,8 +5,9 @@ routed lengths: for example the six RGMII receive lines and their clock, with
 the clock as the reference and ±1 mm allowed. This covers the first two slices of
 [#306](https://github.com/tangency-labs/pcbcraft/issues/306): authoring,
 storage and inspection, and a read-only
-[evaluation against routed lengths](#evaluating-groups). DRC, the router and
-tuning do not read groups. There is no editor panel; groups are authored through
+[evaluation against routed lengths](#evaluating-groups).
+[Length tuning](../pcb/length-tuning.md#tuning-to-a-matching-group) can bring a
+member to its group's target. DRC and the router do not read groups. There is no editor panel; groups are authored through
 the shared commands below, from headless or live MCP.
 
 ## The record
@@ -200,6 +201,10 @@ empty list. One request shares the board's copper geometry and schematic-to-boar
 net correspondence across groups. It measures each distinct member net once,
 including a scan for zones on that net.
 
+To bring a short member to the target, give the group and member to
+[`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group); it
+reads the target from this same evaluation.
+
 The reply carries `revision` and `matching_group_report` with `version` 1,
 `board`, `groups` and `conventions`. Each entry of `groups` has:
 
@@ -345,6 +350,5 @@ makes a saved board unreadable. See
 ## Next steps
 
 Members measured between chosen pads of a branched net, path members with
-explicitly named series parts, skew limits from pair classes, DRC findings, tuning
-([#85](https://github.com/tangency-labs/pcbcraft/issues/85)), pair classes and
-an editor panel are separate work.
+explicitly named series parts, skew limits from pair classes, DRC findings, pair classes
+and an editor panel are separate work.

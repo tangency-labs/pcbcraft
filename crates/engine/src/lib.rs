@@ -435,6 +435,8 @@ enum ParamKind {
     MatchingMembers,
     /// An optional matching-group reference member, or null.
     MatchingReference,
+    /// One matching-group member object, net or path.
+    MatchingMember,
     /// A matching-group length tolerance; its sign and bound are checked by the command.
     MatchingTolerance,
     /// An optional matching-group intra-pair skew limit, or null; its sign and bound are checked by the command.
@@ -446,6 +448,8 @@ enum ParamKind {
     MeanderSide,
     /// How a tuned segment's meander bumps are chosen and placed.
     MeanderLayout,
+    /// Where a differential pair's tracks converge between their pads and the coupled run.
+    PairConverge,
     FootprintPitch,
     /// Radius of a circle footprints are arranged on.
     CircleRadius,
@@ -851,6 +855,7 @@ impl ParamKind {
             Self::TeardropEdits => board::teardrop::schema(),
             Self::MatchingMembers => board::matching_groups::members_schema(),
             Self::MatchingReference => board::matching_groups::reference_schema(),
+            Self::MatchingMember => board::matching_groups::member_schema(),
             Self::MatchingTolerance => board::matching_groups::tolerance_schema(),
             Self::MatchingPairSkew => board::matching_groups::pair_skew_schema(),
             Self::PreviousRoute => {
@@ -867,6 +872,7 @@ impl ParamKind {
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
             Self::MeanderSide => json!({"type":"string","enum":board::track::meander::Side::ALL}),
             Self::MeanderLayout => json!({"type":"string","enum":board::track::meander::Layout::ALL}),
+            Self::PairConverge => json!({"type":"string","enum":board::track::PAIR_CONVERGE}),
             Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
             Self::CircleRadius => board::transform::circle::radius_schema(),
             Self::CircleStart => board::transform::circle::angle_schema(0),
@@ -1619,6 +1625,7 @@ impl ParamKind {
                 .map_err(|_| "must contain bounded add and remove lists with valid teardrop dimensions"),
             Self::MatchingMembers => board::matching_groups::validate_members_param(value),
             Self::MatchingReference => board::matching_groups::validate_reference_param(value),
+            Self::MatchingMember => board::matching_groups::validate_member_param(value),
             Self::MatchingTolerance => board::matching_groups::validate_tolerance_param(value),
             Self::MatchingPairSkew => board::matching_groups::validate_pair_skew_param(value),
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
@@ -1830,6 +1837,8 @@ impl ParamKind {
             Self::MeanderSide => Err("must be left, right or both"),
             Self::MeanderLayout if value.as_str().is_some_and(|layout| board::track::meander::Layout::ALL.contains(&layout)) => Ok(()),
             Self::MeanderLayout => Err("must be spread or packed"),
+            Self::PairConverge if value.as_str().is_some_and(|at| board::track::PAIR_CONVERGE.contains(&at)) => Ok(()),
+            Self::PairConverge => Err("must be pads or pair"),
             Self::PlacementDirection if value.as_str().is_some_and(|name| board::near::DIRECTIONS.contains(&name)) => Ok(()),
             Self::PlacementDirection => Err("must be auto, left, right, above or below"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
@@ -2205,8 +2214,8 @@ impl Command {
     /// `if`/`then`, a top-level `oneOf` of exclusive forms) are added here by command ID.
     /// Zone commands add their whole-object layer selector: exactly one of `layer` or `layers`
     /// when adding, at most one when editing.
-    /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
-    /// `target` (and optional `from`/`to`).
+    /// `pcb.tune_track_length` takes `add_length_nm` alone, `target_length_nm` with `target`
+    /// (and optional `from`/`to`), or `group` with `member`.
     /// `pcb.route_pair` takes both end pads or neither.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
@@ -2297,11 +2306,15 @@ impl Command {
             schema["dependentRequired"] = json!({"end_positive": ["end_negative"], "end_negative": ["end_positive"]});
         }
         if self.id == TUNE_TRACK_LENGTH {
-            // An added length alone, or a target length with the net (and optional pads) it measures.
+            // An added length alone, a target length with the net (and optional pads) it measures,
+            // or a matching group with the member tuned to its target.
             let measurement = ["target_length_nm", "target", "from", "to"].map(|key| json!({"required": [key]}));
+            let group = ["group", "member"].map(|key| json!({"required": [key]}));
+            let add = json!({"required": ["add_length_nm"]});
             schema["oneOf"] = json!([
-                {"required": ["add_length_nm"], "not": {"anyOf": measurement}},
-                {"required": ["target_length_nm", "target"], "not": {"required": ["add_length_nm"]}}
+                {"required": ["add_length_nm"], "not": {"anyOf": measurement.iter().chain(&group).collect::<Vec<_>>()}},
+                {"required": ["target_length_nm", "target"], "not": {"anyOf": group.iter().chain([&add]).collect::<Vec<_>>()}},
+                {"required": ["group", "member"], "not": {"anyOf": measurement.iter().chain([&add]).collect::<Vec<_>>()}}
             ]);
             // A measured span names both pads or neither.
             schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
@@ -4899,7 +4912,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: TUNE_TRACK_LENGTH,
         title: "Tune Track Length",
-        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, or brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
+        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, or brings a matching-group member to its group's target, in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -4907,18 +4920,30 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "add_length_nm",
                 required: false,
-                summary: "Centerline length to add in integer nanometers; give this or target_length_nm",
+                summary: "Centerline length to add in integer nanometers; give exactly one of this, target_length_nm and group",
                 kind: ParamKind::RuleLength,
             },
             Param {
                 name: "target_length_nm",
                 required: false,
-                summary: "Routed length to reach in integer nanometers, for the net in target or between from and to; give this or add_length_nm",
+                summary: "Routed length to reach in integer nanometers, for the net in target or between from and to; give exactly one of this, add_length_nm and group",
                 kind: ParamKind::RuleLength,
             },
             Param { name: "target", required: false, summary: "Scoped net target whose length target_length_nm sets", kind: ParamKind::ClassTarget },
             Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },
             Param { name: "to", required: false, summary: "Pad the measured path ends at; give with from", kind: ParamKind::PadAddress },
+            Param {
+                name: "group",
+                required: false,
+                summary: "Matching group UUID whose target, as pcb.matching_group_report computes it, the member is tuned to; give with member instead of add_length_nm or target_length_nm",
+                kind: ParamKind::ClassId,
+            },
+            Param {
+                name: "member",
+                required: false,
+                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path",
+                kind: ParamKind::MatchingMember,
+            },
             Param {
                 name: "amplitude_max_nm",
                 required: true,
@@ -4978,7 +5003,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ROUTE_PAIR,
         title: "Route Differential Pair",
-        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in at most two 45-degree or straight segments. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch, or either track would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths and each net's routed length as pcb.measure_routes measures it; dry_run changes nothing.",
+        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in at most two 45-degree or straight segments. At each layer_changes vertex both tracks step out at 45 degrees to a through via pair placed symmetrically about the centerline, at least a via diameter plus the pair's clearance apart, and continue on the new layer. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch, a layer change is not on a straight run, has too little room for its via pitch or goes to a layer no via spans, or any track or via would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths, via pairs with their span and barrel length, and each net's routed length as pcb.measure_routes measures it, skew counting via barrels; dry_run changes nothing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5020,6 +5045,36 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Pad on the negative net the track fans out to at the centerline's end; give with end_positive",
                 kind: ParamKind::PadAddress,
+            },
+            Param {
+                name: "layer_changes",
+                required: false,
+                summary: "Centerline vertices, after the first and in increasing order, where a through via pair takes both tracks to another copper layer; the centerline must run straight on through each, and a change at the last vertex ends both tracks on their vias",
+                kind: ParamKind::LayerChanges,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via pad diameter for layer changes in integer nanometers; omitted uses the net class at the start pads, else the board preference",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: false,
+                summary: "Via drill diameter for layer changes in integer nanometers, smaller than the pad; omitted uses the net class at the start pads, else the board preference",
+                kind: ParamKind::ViaDrill,
+            },
+            Param {
+                name: "start_converge",
+                required: false,
+                summary: "Where the tracks from the start pads turn towards each other: pads (a 45-degree leg next to the pads, then straight into the coupled run) or pair (straight out of the pads, then a 45-degree leg next to the coupled run). Omitted takes pads unless that comes within clearance of other copper",
+                kind: ParamKind::PairConverge,
+            },
+            Param {
+                name: "end_converge",
+                required: false,
+                summary: "As start_converge, for the fans to the end pads",
+                kind: ParamKind::PairConverge,
             },
             Param {
                 name: "dry_run",

@@ -72,6 +72,8 @@ pub const SCHEMATIC_LEAVE_SHEET: &str = "schematic.leave_sheet";
 
 // Board
 pub const BOARD_ROUTE: &str = "board.route";
+/// Start Route › Pair, which routes both tracks of a differential pair together.
+pub const BOARD_ROUTE_PAIR: &str = "board.route_pair";
 pub const BOARD_VIA: &str = "board.via";
 pub const BOARD_MEASURE: &str = "board.measure";
 pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
@@ -346,6 +348,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(SCHEMATIC_LEAVE_SHEET, "Schematic", "Leave sheet", &["Alt+Backspace"], Scope::Schematic),
     // Board
     spec(BOARD_ROUTE, "Board", "Route track", &["X"], Scope::Board),
+    spec(BOARD_ROUTE_PAIR, "Board", "Route differential pair", &["6"], Scope::Board),
     spec(BOARD_VIA, "Board", "Place via", &["Ctrl+Shift+X"], Scope::Board),
     spec(BOARD_MEASURE, "Board", "Measure distance", &["Ctrl+Shift+M"], Scope::Board),
     spec(BOARD_POUR_COPPER, "Board", "Pour copper", &["B"], Scope::Board),
@@ -498,6 +501,14 @@ impl Keymap {
                 continue;
             };
             keymap.set_keys(spec, keys);
+        }
+        // A saved binding predating Route Pair owns 6. Leave Pair available in the ribbon.
+        if !keymap.custom.contains_key(BOARD_ROUTE_PAIR)
+            && SHORTCUTS.iter().any(|spec| {
+                scopes_clash(spec.scope, Scope::Board) && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| key == "6"))
+            })
+        {
+            keymap.custom.insert(BOARD_ROUTE_PAIR.to_owned(), Vec::new());
         }
         keymap.drop_conflicting_overrides();
         keymap
@@ -1767,6 +1778,17 @@ mod tests {
         assert_eq!(km.bind(LIBRARY_PLACE_LINE, "Equals", false), Ok(()));
         assert_eq!(km.bind(BOARD_MEASURE, "Shift+Equals", false), Ok(()));
         assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
+    }
+
+    /// Pair shortcuts leave pre-existing board and schematic assignments intact across reloads.
+    #[test]
+    fn pair_defaults_preserve_saved_keys() {
+        let saved = Keymap::load(&json!({BOARD_MOVE:"6",SCHEMATIC_MOVE:"End"}));
+        let loaded = Keymap::load(&saved.prefs());
+        assert_eq!(loaded.keys(BOARD_MOVE), ["6"]);
+        assert_eq!(loaded.keys(SCHEMATIC_MOVE), ["End"]);
+        assert!(loaded.keys(BOARD_ROUTE_PAIR).is_empty());
+        assert_eq!(Keymap::default().keys(BOARD_ROUTE_PAIR), ["6"]);
     }
 
     #[test]

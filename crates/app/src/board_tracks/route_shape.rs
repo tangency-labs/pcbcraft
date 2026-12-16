@@ -119,6 +119,7 @@ impl State {
         self.via_tool = false;
         self.via_target = None;
         self.via_choices = None;
+        self.pair.cancel();
         self.radius.active = true;
         self.radius.guided = true;
         self.radius.set_approaching(self.draft.is_some());
