@@ -266,3 +266,17 @@ fn untouched_rings_keep_nearly_straight_corners() {
     assert_eq!(pieces.len(), 1);
     assert_eq!(pieces[0].holes, shape.holes);
 }
+
+/// The published split line takes 2–64 points, so a longer line is refused before it runs and
+/// the schema says so.
+#[test]
+fn a_split_line_is_limited_to_the_published_point_count() {
+    let mut s = board();
+    let id = add(&mut s, 0, &mm(&[(0, 0), (20, 0), (20, 10), (0, 10)]));
+    let line: Vec<_> = (0..=MAX_LINE_POINTS as i64).map(|step| Point { x_nm: 5 * MM + step * 1_000, y_nm: -3 * MM + step * 300_000 }).collect();
+    let error = run(&mut s, SPLIT_ZONE, json!({"zone":id,"line":line})).unwrap_err();
+    assert!(error.to_string().contains("2–64"), "{error}");
+    let schema = crate::command(SPLIT_ZONE).unwrap().to_json();
+    let line = &schema["params"]["properties"]["line"];
+    assert_eq!((line["minItems"].clone(), line["maxItems"].clone()), (json!(2), json!(MAX_LINE_POINTS)));
+}

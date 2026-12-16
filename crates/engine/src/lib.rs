@@ -394,6 +394,8 @@ enum ParamKind {
     /// The most findings and net rows one route-quality report lists.
     RouteQualityLimit,
     DrawingPoints,
+    /// The 2 to [`board::zones::reshape::MAX_LINE_POINTS`] vertices of a zone's dividing line.
+    SplitLine,
     DrawingArcs,
     BoardDrawingText,
     BoardDrawingCode,
@@ -807,6 +809,7 @@ impl ParamKind {
                 schema["minItems"] = json!(1);
                 schema
             }
+            Self::SplitLine => board::drawing::geometry_schema(board::zones::reshape::MAX_LINE_POINTS),
             Self::DrawingArcs => board::drawing::arcs_schema(),
             Self::BoardDrawingText => {
                 json!({"type":"object","additionalProperties":false,"required":["content","height_nm","width_nm","rotation_mdeg","horizontal","vertical","mirrored"],"properties":{
@@ -1414,6 +1417,13 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::SplitLine
+                if value.as_array().is_some_and(|v| {
+                    (2..=board::zones::reshape::MAX_LINE_POINTS).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())
+                }) =>
+            {
+                Ok(())
+            }
             Self::DrawingArcs => {
                 let Some(items) = value.as_array() else {
                     return Err("must contain at most 256 circular arc edge records");
@@ -1893,6 +1903,7 @@ impl ParamKind {
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
+            Self::SplitLine => Err("must contain 2–64 bounded vertices"),
             Self::BoardDrawingText => {
                 serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
             }
@@ -4283,7 +4294,7 @@ const CATALOG: &[Command] = &[
                 name: "line",
                 required: false,
                 summary: "2–64 points of the dividing line, from outside the zone or on its edge to outside or on its edge; give line or by_layer",
-                kind: ParamKind::DrawingPoints,
+                kind: ParamKind::SplitLine,
             },
             Param {
                 name: "by_layer",

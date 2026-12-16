@@ -28077,8 +28077,8 @@
               ],
               "type": "object"
             },
-            "maxItems": 2048,
-            "minItems": 1,
+            "maxItems": 64,
+            "minItems": 2,
             "type": "array"
           },
           "zone": {
