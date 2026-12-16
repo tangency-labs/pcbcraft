@@ -35,6 +35,71 @@ fn ui_automation_ignores_detached_assistant_targets() {
     assert!(h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":"button:Dock Assistant"})).is_err());
 }
 
+#[test]
+fn embedded_assistant_keeps_its_project_title() {
+    for integrated in [false, true] {
+        let mut h = harness();
+        resistor_with_board_at_origin(&mut h);
+        h.ctx.set_embed_viewports(true);
+        h.state_mut().integrated_titlebar = integrated;
+        h.run();
+        click(&mut h, "Assistant");
+        click(&mut h, "Pop out Assistant");
+        h.run_steps(4);
+        let title = format!("{} — Assistant", h.state().session.project().unwrap().name);
+        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == title)));
+        h.get_by_label("Dock Assistant");
+    }
+}
+
+/// The pop-out inherits the desktop frame policy and its window controls target only the Assistant.
+#[test]
+fn detached_assistant_uses_the_host_titlebar_policy() {
+    for integrated in [false, true] {
+        let (mut h, peers) = many_windows();
+        h.state_mut().integrated_titlebar = integrated;
+        h.run();
+        click(&mut h, "Assistant");
+        click(&mut h, "Pop out Assistant");
+        let id = ViewportId::from_hash_of("pcbcraft_assistant");
+        let child = peers.borrow()[&id].clone();
+        child.borrow_mut().size = Some(vec2(320.0, 480.0));
+        h.run_steps(4);
+        assert_eq!(child.borrow().decorations, Some(!integrated || cfg!(target_os = "macos")));
+        let has = |label: &str| child.borrow().nodes.values().any(|node| node.label() == Some(label));
+        assert_eq!(has("Close Assistant"), !integrated);
+        assert_eq!(has("Close window"), integrated);
+        if integrated {
+            let mut right = child_rect(&child, "New chat").right();
+            for (label, command) in [
+                ("Minimize window", ViewportCommand::Minimized(true)),
+                ("Maximize window", ViewportCommand::Maximized(true)),
+                ("Close window", ViewportCommand::Close),
+            ] {
+                let rect = child_rect(&child, label);
+                assert!(rect.left() >= right && rect.right() <= 320.0, "{label} {rect:?}");
+                right = rect.right();
+                focus(&mut h, &child, true);
+                let pos = rect.center();
+                child.borrow_mut().events.push(Event::PointerMoved(pos));
+                h.run();
+                for pressed in [true, false] {
+                    child.borrow_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                    h.step();
+                }
+                assert!(h.output().viewport_output[&id].commands.contains(&command), "{label}");
+                assert!(!h.output().viewport_output[&ViewportId::ROOT].commands.contains(&command));
+            }
+            child.borrow_mut().close = true;
+            h.run_steps(4);
+            assert!(!h.output().viewport_output.contains_key(&id));
+        } else {
+            child_click_at(&mut h, &child, child_rect(&child, "Dock Assistant").center());
+            h.get_by_label("Pop out Assistant");
+        }
+    }
+}
+
 /// Named geometry remains window-local even though immediate hosts share the toolkit registry.
 #[test]
 fn ui_automation_lookup_keeps_detached_hosts_separate() {

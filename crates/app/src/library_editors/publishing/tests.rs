@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 /// Original connector/header definitions exercise the complete host folder and catalog path.
 #[allow(clippy::unwrap_used)]
-fn fixture() -> (PcbApp, tempfile::TempDir) {
+pub(in crate::library_editors) fn fixture() -> (PcbApp, tempfile::TempDir) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workshop");
     let manifest = engine::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();

@@ -268,7 +268,7 @@ footprints unchanged. A group no via carries is `not_found`. Locked vias refuse 
 group change and a removal that would delete them. `project.boards[].vias[]` reports
 `stitch_group` when a via has one. Copies and pastes leave the group behind, and
 `pcb.cut` refuses a selection with a grouped via; use `pcb.move_items`. Both
-commands return `unavailable` while the board stores arcs or teardrops.
+commands return `unavailable` while the board stores teardrops.
 Through live MCP the whole request travels in the editor's first 64 KiB frame,
 which holds about 1,600 via UUIDs; a longer `vias` list fails with
 `connection_failed` before the editor receives it, and no via changes. To group a
@@ -277,7 +277,7 @@ splitting the list into several live requests makes each one its own undo step.
 
 `pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
-copper on the same island removes the redundant old segments (and redundant
+copper on the same island removes the redundant old segments, straight and circular (and redundant
 internal vias, plus any authored teardrops attached to removed copper) in the
 same undo step while keeping pad connectivity and copper outside the cycle
 unchanged. A ring that already had two old paths before the route keeps both and
@@ -298,7 +298,7 @@ island keeps all its old copper and still lists the reasons above. Overly dense 
 the loop-removal contact or expansion bound are refused with `cap_exceeded`
 without mutating the board.
 When `remove_loops` or `dry_run` is true, the response is `revision` plus
-`loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`,
+`loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`, `removed_arcs`,
 `removed_vias`, `removed_teardrops`, `kept_narrower`, `kept_locked`, `changed`,
 `dry_run`), plus `track_ids`, `via_ids` and `replacement_track_ids` when
 published. Previewing loop removals requires both `dry_run: true` and
@@ -306,7 +306,9 @@ published. Previewing loop removals requires both `dry_run: true` and
 planning removals); with `dry_run` true, revision and history stay unchanged and
 nothing is published. When either `remove_loops` or `dry_run` is true, callers
 must omit `replacements` and `via_moves` completely, including empty arrays,
-because loop removal would treat displaced copper as old copper.
+because loop removal would treat displaced copper as old copper. `remove_loops: true`
+cannot be combined with `corner_radius_nm` either, because loop removal does not
+follow arcs.
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a
@@ -321,8 +323,8 @@ and `width_nm` default to the run's own; a run of mixed widths needs `width_nm`.
 candidate removes the run first and then checks the new path as `pcb.add_tracks`
 does: copper that would join two different nets, or enter a footprint rule area that
 forbids tracks on that layer, is refused, and so is a locked segment in the run. Each
-refusal names the problem and leaves the board, revision and history unchanged. A
-board with arc tracks is refused with `unavailable`, as for other copper edits. The
+refusal names the problem and leaves the board, revision and history unchanged. On a
+board with arc tracks the new path is checked against the arcs too. The
 new path must also keep every contact the run had: each pad, other track or via
 that the run's copper touches must still touch the new path, on its layer and at
 its width, by the same contact test the connectivity uses. A narrower `width_nm` or
