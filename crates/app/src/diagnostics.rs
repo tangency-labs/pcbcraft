@@ -30,6 +30,7 @@ struct Logger {
     stderr: AtomicUsize,
     file: AtomicUsize,
     lost: AtomicUsize,
+    applying: AtomicBool,
     failed: AtomicBool,
     start: Instant,
     beat: AtomicU64,
@@ -87,6 +88,7 @@ pub fn start(storage: Option<PathBuf>, stderr: Option<Level>, file: Option<Level
         stderr: stderr.into(),
         file: file.into(),
         lost: 0.into(),
+        applying: false.into(),
         failed: false.into(),
         start: Instant::now(),
         beat: 0.into(),
@@ -156,6 +158,19 @@ impl Logger {
         self.focused.store(focused, Ordering::Relaxed);
         self.beat.store(self.start.elapsed().as_millis() as u64 + 1, Ordering::Release);
         UiPass(&self.beat)
+    }
+
+    /// Only the worker publishes thresholds. A queued request remains pending even if
+    /// a write under the previous configuration fails before the worker reaches it.
+    fn request_settings(&self, stderr: usize, file: usize) -> bool {
+        if self.applying.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if self.tx.try_send(Message::Settings(stderr, file)).is_err() {
+            self.applying.store(false, Ordering::Release);
+            return false;
+        }
+        true
     }
 
     fn enabled(&self, level: usize) -> bool {
@@ -233,6 +248,8 @@ impl<'a, W: Write> Output<'a, W> {
                 None => self.file_error(),
             }
         }
+        self.log.stderr.store(self.stderr, Ordering::Relaxed);
+        self.log.file.store(self.file, Ordering::Relaxed);
         let name = if startup { "session.start" } else { "log.settings" };
         self.write(
             now(),
@@ -273,7 +290,10 @@ impl<'a, W: Write> Output<'a, W> {
             self.check();
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Message::Event(time, level, fields)) => self.write(time, level, &fields),
-                Ok(Message::Settings(stderr, file)) => self.configure(stderr, file, false),
+                Ok(Message::Settings(stderr, file)) => {
+                    self.configure(stderr, file, false);
+                    self.log.applying.store(false, Ordering::Release);
+                }
                 Ok(Message::Review { clear, reply }) => {
                     let result = match (&mut self.disk, &self.log.path) {
                         (Some(disk), _) => disk.review(clear),

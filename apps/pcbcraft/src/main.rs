@@ -77,7 +77,8 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
-/// Read the command line and open the desktop window. A usage error prints to stderr and exits
+/// With only `--help` or `-h`, print usage to stdout and return success before logging or opening a window.
+/// Otherwise read the command line and open the desktop window. A usage error prints to stderr and exits
 /// with status 2 before any window opens. Otherwise the app starts with the integrated title bar
 /// and the animated launch splash, then opens a project named on the command line. A launch with
 /// a live MCP connection file skips the splash and starts that connection.
@@ -185,6 +186,7 @@ mod cli_tests {
         assert_eq!(error, Err(USAGE));
     }
 
+    /// Independent stderr and file thresholds preserve both project and connection paths.
     #[test]
     fn logging_options_are_independent_and_preserve_paths() -> Result<(), &'static str> {
         for name in ["off", "error", "warn", "info", "debug", "trace"] {

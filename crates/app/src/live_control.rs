@@ -337,7 +337,8 @@ impl Request {
     }
 
     /// Send the editor's answer. A failure keeps its message in `error` and adds its stable
-    /// `code` and `details`. A peer that has already given up is ignored.
+    /// `code` and `details`. If the peer has gone away, record a known cancellation
+    /// here because the socket can no longer report it through `send_live_reply`.
     pub(super) fn answer(mut self, result: Result<Value, Failure>) {
         let warnings = std::mem::take(&mut self.warnings);
         let response = if self.timing.is_some() {
@@ -359,7 +360,11 @@ impl Request {
         let Request { body, reply, authority, .. } = self;
         drop(body);
         authority.finish_setup_upload();
-        let _ = reply.try_send(response);
+        if let Err(mpsc::TrySendError::Disconnected(response)) = reply.try_send(response)
+            && response["code"] == ErrorCode::Cancelled.as_str()
+        {
+            authority.trace.cancelled();
+        }
     }
 }
 
@@ -4441,8 +4446,8 @@ pub(crate) mod timing_tests {
         let endpoint = LiveControl::start_with_wait(&egui::Context::default(), Duration::from_millis(100)).unwrap();
         let mut client =
             Connection::connect(endpoint.port, &endpoint.token, json!({"method":"project.inspect","params":{}}), Duration::from_secs(5)).unwrap();
-        let _held = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(client.receive(4096).map_or(true, |reply| reply.is_none()));
+        assert!(endpoint.poll().unwrap().is_none());
         guard
     }
 

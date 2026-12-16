@@ -666,6 +666,17 @@ impl ProjectFiles {
         self.job.as_ref().filter(|job| job.operation == "save").map(|_| self.completed + 1)
     }
 
+    /// Exit can precede delivery of the worker result. Do not wait, infer failure,
+    /// or report a newer revision than the snapshot submitted to the worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn record_pending_exit(&self) {
+        if let Some(job) = &self.job
+            && job.operation == "save"
+        {
+            crate::diagnostics::save(self.completed + 1, job.revision, "save", "unknown");
+        }
+    }
+
     /// Describe migration or manifest generation where it affects the next save.
     pub(super) fn open_notice(&self) -> String {
         if let Some(notice) = self.saved.as_ref().filter(|saved| saved.opened.is_some()).and_then(|saved| saved.upgrades.notice()) {
@@ -712,6 +723,8 @@ impl ProjectFiles {
         if operation == "import_kicad" {
             self.import_cancel = None;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut archive_cleanup = None;
         let mut finished = Finished { operation, status: "succeeded", path: destination, error: None };
         let update = match result {
             Ok(Outcome::Cancelled) => {
@@ -772,6 +785,7 @@ impl ProjectFiles {
                 self.example_baseline = None;
                 self.saved = Some(saved);
                 let text = if let Some(cleanup) = cleanup {
+                    archive_cleanup = Some(if cleanup.is_ok() { "succeeded" } else { "failed" });
                     let notice = match cleanup {
                         Ok(source) => {
                             self.recent.remove(&source);
@@ -813,7 +827,14 @@ impl ProjectFiles {
         self.completed += 1;
         #[cfg(not(target_arch = "wasm32"))]
         if operation == "save" {
-            crate::diagnostics::save(self.completed, revision, "save", if disconnected { "unknown" } else { finished.status });
+            // The MCP operation includes Trash, but publication is already complete
+            // whenever cleanup was attempted. Report the two outcomes independently.
+            if let Some(status) = archive_cleanup {
+                crate::diagnostics::save(self.completed, revision, "save", "succeeded");
+                crate::diagnostics::save(self.completed, revision, "archive_cleanup", status);
+            } else {
+                crate::diagnostics::save(self.completed, revision, "save", if disconnected { "unknown" } else { finished.status });
+            }
         }
         self.last = Some(finished);
         update

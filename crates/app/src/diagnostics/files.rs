@@ -8,6 +8,7 @@ use std::{
 const LIMIT: u64 = 128 * 1024;
 const CURRENT: &str = "desktop.log";
 const OLDER: &str = "desktop.1.log";
+const ROLLOVER: &str = "rollover.pending";
 const PREVIOUS: &str = "previous.log";
 
 pub(super) struct Log {
@@ -62,7 +63,21 @@ impl Log {
         }
         let lock = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
         lock.try_lock()?;
+        if dir.join(ROLLOVER).try_exists()? {
+            Self::finish_rollover(dir)?;
+        }
         Ok(Self { dir: dir.to_owned(), lock, size: 0, file: None })
+    }
+
+    /// Once the complete archive has been published, retry only removal of its
+    /// source segments. Keep the marker until both removals have succeeded.
+    fn finish_rollover(dir: &Path) -> io::Result<()> {
+        if !dir.join(PREVIOUS).symlink_metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        remove(&dir.join(OLDER))?;
+        remove(&dir.join(CURRENT))?;
+        remove(&dir.join(ROLLOVER))
     }
 
     /// Use the locked handle itself, including on systems where a second reader is denied.
@@ -87,8 +102,8 @@ impl Log {
             remove(&tmp)?;
             File::create_new(&tmp)?.write_all(recent.as_bytes())?;
             fs::rename(tmp, dir.join(PREVIOUS))?;
-            remove(&dir.join(OLDER))?;
-            remove(&dir.join(CURRENT))?;
+            File::create_new(dir.join(ROLLOVER))?;
+            Self::finish_rollover(dir)?;
         }
         disk.resume()?;
         disk.lock.set_len(0)?;

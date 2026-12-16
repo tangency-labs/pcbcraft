@@ -242,7 +242,18 @@ fn diagnostics_live_rename_and_save() {
         assert!(log.contains("file.save operation=2") && log.contains("outcome=failed"), "{log}");
         assert!(log.contains("ui_wait_us=") && log.contains("session.shutdown"), "{log}");
         assert!(log.contains("desktop.startup_failed") && !console.contains("sensitive"));
-        assert!(log.contains("mcp.timeout outcome=unknown"), "{log}");
+        let timeout = log.lines().find(|line| line.contains("mcp.timeout outcome=unknown")).unwrap();
+        let request = timeout.split_whitespace().find(|field| field.starts_with("request=")).unwrap();
+        assert_eq!(log.matches(&format!("mcp.cancelled outcome=cancelled {request} ")).count(), 1, "{log}");
+        for (operation, status) in [
+            ("save operation=2", "failed"),
+            ("save operation=3", "succeeded"),
+            ("archive_cleanup operation=3", "failed"),
+            ("save operation=4", "unknown"),
+        ] {
+            assert!(log.lines().any(|line| line.contains(&format!("file.{operation} ")) && line.ends_with(&format!("outcome={status}"))), "{log}");
+        }
+        assert!(!log.lines().any(|line| line.contains("file.save operation=3 ") && line.ends_with("outcome=failed")));
         assert!(log.contains("TRACE") && console.contains("TRACE"));
         assert!(!String::from_utf8_lossy(&output.stdout).contains("session="));
         assert!(!log.contains("sensitive") && !log.contains(&*root.to_string_lossy()));
@@ -264,6 +275,12 @@ fn diagnostics_live_rename_and_save() {
     window(&mut h, connection, "file.save_as", json!({"path":root.join("sensitive"),"format":"archive"}));
     finish_file(&mut h);
     assert_eq!(window_commands::inspect_editor(h.state())["file"]["last"]["status"], "failed");
+    // Untracked contents block Trash after the archive has been verified.
+    std::fs::write(root.join("sensitive folder/extra.txt"), "sensitive").unwrap();
+    window(&mut h, connection, "file.archive_folder", json!({"path":root.join("kept.pc"),"trash_source":true}));
+    finish_file(&mut h);
+    assert!(root.join("kept.pc").is_file() && root.join("sensitive folder/extra.txt").is_file());
+    assert_eq!(window_commands::inspect_editor(h.state())["file"]["last"]["status"], "failed");
     let result = tool(&mut h, connection, "execute", json!({"command":"sensitive.unknown","params":{"prompt":"sensitive prompt"}}));
     assert_eq!(result["isError"], true);
 
@@ -281,4 +298,10 @@ fn diagnostics_live_rename_and_save() {
     let exported = draft.saved_text.as_deref().unwrap();
     assert!(exported.contains("outcome=failed") && !exported.contains("sensitive") && !exported.contains(&token));
     assert!(!draft.text().contains("session="));
+
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.files.use_stand_in();
+    app.files.save(&app.session, None, &ctx).unwrap();
+    eframe::App::on_exit(app);
 }

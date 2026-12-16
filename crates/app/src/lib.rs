@@ -4598,6 +4598,7 @@ impl eframe::App for PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn on_exit(&mut self) {
         let approved = self.close_discard_approved();
+        self.files.record_pending_exit();
         self.autosave.finish(&mut self.session, approved);
         self.recovery.finish_cleanup();
     }

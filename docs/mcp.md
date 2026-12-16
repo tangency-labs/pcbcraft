@@ -718,7 +718,9 @@ Open **Report a bug → Local diagnostics** and set **Log file** to **INFO**
 before reproducing a problem. Choose **Review / refresh** to read the latest
 events, then **Copy log** or **Export log** to share that snapshot. Logs stay
 separate from the GitHub draft. **Clear** removes the retained logs after
-confirmation. Recording continues until you select **OFF** or quit.
+confirmation. Recording continues until the worker applies **OFF** or you quit.
+If a file write or a redirected stderr stream stalls, the dialog shows that
+settings, review or deletion are pending. The editor can still accept edits.
 
 For startup problems, launch the desktop with `pcbcraft --log-level warn --log-file info`.
 The first option sets stderr verbosity. The second sets the level for the rotating
@@ -745,8 +747,11 @@ so a slow filesystem cannot block editing.
 
 Timestamps are Unix milliseconds. Match `session` and `request` across MCP
 and editor events, then follow `operation` from the save request to the
-file worker result. A reply acknowledges starting a save. A pending save
-without a final result has an unknown outcome, even after a client timeout.
+file worker result. A reply acknowledges starting a save. If the editor exits
+before it observes completion, it records `outcome=unknown`. A timeout alone
+also leaves the outcome unknown. A later `mcp.cancelled` for the same request
+can confirm cancellation. For folder archives, `file.save` records publication
+and `file.archive_cleanup` records the separate attempt to move the source to Trash.
 Check the saved project before retrying. A missing shutdown marker leaves
 the cause unknown. A late heartbeat means a paint or background logic callback
 has run for at least five seconds. The focus flag records the window state

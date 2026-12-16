@@ -89,6 +89,11 @@ impl RequestTrace {
         }
     }
 
+    /// Record a cancellation the socket can no longer relay after timeout or disconnect.
+    pub(crate) fn cancelled(self) {
+        self.record(WARN, "cancelled outcome=cancelled");
+    }
+
     pub(crate) fn disconnected(self) {
         self.record(WARN, "disconnected outcome=unknown");
     }

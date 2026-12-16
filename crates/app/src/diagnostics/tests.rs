@@ -7,6 +7,7 @@ fn test_logger(path: PathBuf) -> Logger {
         stderr: WARN.into(),
         file: INFO.into(),
         lost: 0.into(),
+        applying: false.into(),
         failed: false.into(),
         start: Instant::now(),
         beat: 0.into(),
@@ -99,4 +100,47 @@ fn launch_overrides_and_invalid_environment_values() {
     assert_eq!(Level::resolve(None, Some("info"), 0), INFO);
     assert_eq!(Level::resolve(None, Some("invalid"), 0), 0);
     assert_eq!(Level::resolve(None, None, WARN), WARN);
+}
+
+/// Simulate interruption after publishing both segments and removing just the older one.
+#[test]
+fn rollover_retries_cleanup_without_replacing_the_complete_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let older = "1 INFO session=1-1 older\n";
+    let tail = "2 INFO session=1-1 tail\n";
+    let complete = format!("{older}{tail}");
+    std::fs::write(path.join("previous.log"), &complete).unwrap();
+    std::fs::write(path.join("desktop.log"), tail).unwrap();
+    std::fs::write(path.join("rollover.pending"), "").unwrap();
+    let (mut disk, _) = files::Log::open(path, "2-2").unwrap();
+    assert_eq!(disk.review(false).unwrap(), complete);
+    assert!(!path.join("rollover.pending").exists());
+}
+
+/// A write failure under the old configuration cannot discard a queued retry,
+/// even if the user chooses the same level again.
+#[test]
+fn queued_file_settings_take_effect_after_an_older_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    for level in [INFO, TRACE] {
+        let mut log = test_logger(dir.path().to_owned());
+        let (tx, rx) = mpsc::sync_channel(3);
+        log.tx = tx;
+        let mut output = Output::new(&log, WARN, INFO, Vec::new());
+        // This record exceeds the segment limit and fails under the old settings.
+        log.tx.try_send(Message::Event(1, INFO, "x".repeat(129 * 1024))).unwrap();
+        assert!(log.request_settings(WARN, level));
+        assert!(log.applying.load(Ordering::Acquire));
+        assert!(!log.request_settings(WARN, 0));
+        assert!(!log.enabled(TRACE));
+        let (done, _) = mpsc::sync_channel(1);
+        log.tx.try_send(Message::Shutdown(done)).unwrap();
+        output.run(rx);
+        assert!(String::from_utf8_lossy(&output.console).contains("log.file_unavailable"));
+        assert!(!log.applying.load(Ordering::Acquire));
+        assert!(log.enabled(level));
+        assert_eq!(output.file, level);
+        assert!(!log.failed.load(Ordering::Relaxed));
+    }
 }

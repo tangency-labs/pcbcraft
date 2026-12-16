@@ -30,22 +30,25 @@ impl Panel {
     /// Return the reviewed text only on a local export action. Logging is opt-in each run.
     fn content(&mut self, ui: &mut egui::Ui, log: &Logger, can_save: bool) -> Option<String> {
         let mut export = None;
+        let applying = log.applying.load(Ordering::Acquire);
         let mut stderr = log.stderr.load(Ordering::Relaxed);
         let mut file = log.file.load(Ordering::Relaxed);
         let before = (stderr, file);
-        ui.horizontal_wrapped(|ui| {
-            threshold(ui, "stderr", "stderr", &mut stderr);
-            threshold(ui, "file", "Log file", &mut file);
+        ui.add_enabled_ui(!applying, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                threshold(ui, "stderr", "stderr", &mut stderr);
+                threshold(ui, "file", "Log file", &mut file);
+            });
         });
         if before != (stderr, file) {
-            log.stderr.store(stderr, Ordering::Relaxed);
-            log.file.store(file, Ordering::Relaxed);
-            if log.tx.try_send(Message::Settings(stderr, file)).is_ok() {
-                self.notice = None;
+            self.notice = (!log.request_settings(stderr, file)).then_some("Logging is busy. Try again.");
+        }
+        if applying || before != (stderr, file) {
+            if log.applying.load(Ordering::Acquire) {
+                ui.label("Waiting for logging settings to take effect…");
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
             } else {
-                log.stderr.store(before.0, Ordering::Relaxed);
-                log.file.store(before.1, Ordering::Relaxed);
-                self.notice = Some("Logging is busy. Try again.");
+                ui.ctx().request_repaint();
             }
         }
         if log.failed.load(Ordering::Relaxed) {
@@ -56,7 +59,10 @@ impl Panel {
         }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(80)),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.label("Waiting for the logging worker…");
+                    ui.ctx().request_repaint_after(Duration::from_millis(200));
+                }
                 other => {
                     self.pending = None;
                     match other.unwrap_or(Err("Diagnostic worker unavailable.")) {
@@ -116,6 +122,8 @@ impl Panel {
         export
     }
 
+    /// Hide the panel when no logger is installed. Only offer export when `can_save`
+    /// permits it, returning the reviewed snapshot if the user chooses Export log.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, can_save: bool) -> Option<String> {
         let log = LOGGER.get()?;
         controls::named_collapsing(ui, "diagnostics", "Local diagnostics", false, None, PREFIX.into(), |ui| self.content(ui, log, can_save)).flatten()
