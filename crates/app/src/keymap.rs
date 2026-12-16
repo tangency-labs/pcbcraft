@@ -88,6 +88,11 @@ pub const BOARD_ROTATE_CW: &str = "board.rotate_cw";
 pub const BOARD_FLIP: &str = "board.flip";
 pub const BOARD_SELECT_CONNECTED: &str = "board.select_connected";
 pub const BOARD_DRAG_TRACK: &str = "board.drag_track";
+/// Make the corner radius larger while routing a differential pair.
+pub const BOARD_RADIUS_UP: &str = "board.corner_radius_up";
+/// Make the corner radius smaller while routing a differential pair; below half the track width the
+/// corners are sharp.
+pub const BOARD_RADIUS_DOWN: &str = "board.corner_radius_down";
 /// Switch between 45° and 90° corners while routing.
 pub const BOARD_ROUTE_CORNERS: &str = "board.route_corners";
 pub const BOARD_VIEW_PRESET_ALL: &str = "board.view_preset_all";
@@ -363,6 +368,8 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_FLIP, "Board", "Flip", &["F"], Scope::Board),
     spec(BOARD_SELECT_CONNECTED, "Board", "Select connected copper", &["U"], Scope::Board),
     spec(BOARD_DRAG_TRACK, "Board", "Drag track segment", &["D"], Scope::Board),
+    spec(BOARD_RADIUS_UP, "Board", "Larger corner radius while routing", &["Period"], Scope::Board),
+    spec(BOARD_RADIUS_DOWN, "Board", "Smaller corner radius while routing", &["Comma"], Scope::Board),
     spec(BOARD_ROUTE_CORNERS, "Board", "Switch 45° and 90° corners while routing", &["Ctrl+Slash"], Scope::Board),
     spec(BOARD_VIEW_PRESET_ALL, "Board", "View preset: all layers", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_TOP, "Board", "View preset: top side", &[], Scope::Board),

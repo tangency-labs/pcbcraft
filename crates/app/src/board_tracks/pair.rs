@@ -31,7 +31,8 @@
 //!
 //! **Corner radius.** The ribbon's radius is the command's `corner_radius_nm`: the inner track of
 //! each centerline bend gets that radius and the outer one an arc about the same centre. Zero
-//! keeps sharp corners.
+//! keeps sharp corners. Two keys and the wheel with Alt held step it while the preview is live (see
+//! [`radius_step`]); like a typed value, it applies to every corner of the draft.
 //!
 //! **Grid.** Free centerline points snap to the view's grid laid from the start midpoint, not
 //! from the board origin, so a pair leaves pads whose midpoint is off the grid in whole grid
@@ -43,6 +44,9 @@ use pcbcraft_engine::board::round_corners::MAX_RADIUS_NM;
 use pcbcraft_engine::board::track::{BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, pair_for_membership};
 use pcbcraft_engine::schematic::MAX_CENTER_NM;
 use serde_json::Value;
+
+/// How long a stepped corner radius stays at the pointer, in seconds.
+const RADIUS_NOTE_S: f64 = 1.2;
 
 /// One pad the pair runs from or to: its `{footprint, pad}` address and centre.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,6 +300,14 @@ pub(crate) struct PairTool {
     /// Corner radius of the inner track; zero keeps sharp corners. It follows no rule, so a board
     /// or rule change keeps it.
     radius_nm: i64,
+    /// Steps of the corner radius queued by the shortcuts or the menu, up as positive.
+    pub(crate) radius_steps: i32,
+    /// The part of a step that a touchpad has scrolled so far with Alt held.
+    radius_scroll: f32,
+    /// The new radius shown at the pointer after a step, and the time it goes away.
+    radius_note: Option<(String, f64)>,
+    /// The keys of the two radius steps, larger then smaller, as the menu shows them.
+    radius_keys: [String; 2],
     /// Ribbon field text, whether the field is being edited and whether its text was changed
     /// since it took focus, per [`Size`].
     pub(crate) text: [String; 3],
@@ -329,6 +341,9 @@ impl PairTool {
         self.target = None;
         self.requested = None;
         self.shown = None;
+        self.radius_steps = 0;
+        self.radius_scroll = 0.;
+        self.radius_note = None;
         self.converge = None;
     }
 
@@ -342,6 +357,33 @@ impl PairTool {
             None => self.shown.as_ref().is_some_and(|shown| converges_at_pads(&shown.positive)),
         };
         self.converge = Some(if at_pads { "pair" } else { "pads" });
+    }
+
+    /// Apply this frame's corner radius steps: those queued by the shortcuts and the menu, and the
+    /// wheel turned over the canvas with Alt held, which is taken from the input so it does not zoom
+    /// too. The steps are round numbers in `unit` (see [`radius_step::stepped`]). The ribbon field
+    /// follows, also while it is being edited, and the new value shows at the pointer for a moment.
+    /// Without an armed tool or with input disabled, queued steps are dropped.
+    pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
+        let queued = std::mem::take(&mut self.radius_steps);
+        if !self.tool || !enabled {
+            return;
+        }
+        self.radius_keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN].map(|id| keymap.display_or_empty(id));
+        let wheel = if response.contains_pointer() {
+            response.ctx.input_mut(|input| radius_step::take_wheel(&mut input.events, &mut self.radius_scroll))
+        } else {
+            0
+        };
+        let steps = queued.saturating_add(wheel);
+        if steps == 0 {
+            return;
+        }
+        self.radius_nm = radius_step::stepped(self.radius_nm, steps, self.width_nm, unit);
+        self.refit_stub();
+        self.text[2] = units::edit_label(self.radius_nm, unit);
+        let label = if self.radius_nm == 0 { "Sharp corners".into() } else { format!("Radius {}", units::label(self.radius_nm, unit)) };
+        self.radius_note = Some((label, response.ctx.input(|input| input.time) + RADIUS_NOTE_S));
     }
 
     /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
@@ -425,6 +467,7 @@ impl PairTool {
             Size::Radius if !(0..=MAX_RADIUS_NM).contains(&value) => Err(format!("Corner radius must be between 0 and {MAX_RADIUS_NM} nm.")),
             Size::Radius => {
                 self.radius_nm = value;
+                self.refit_stub();
                 Ok(())
             }
             Size::Width => {
@@ -442,13 +485,14 @@ impl PairTool {
         }
     }
 
-    /// Rebuild the coupled stub fixed with the join at the current pitch, while nothing follows
-    /// it. Once later vertices are fixed the stub stays, and the command names a bend the new
-    /// pitch no longer fits.
+    /// Rebuild the coupled stub fixed with the join at the current pitch and radius, while nothing
+    /// follows it. Once later vertices are fixed the stub stays, and the command names a bend the
+    /// new sizes no longer fit.
     fn refit_stub(&mut self) {
-        let pitch_nm = self.width_nm + self.gap_nm;
-        if let Some(draft) = self.draft.as_mut() {
-            refit_stub(&mut draft.points, pitch_nm);
+        let length_nm = stub_nm(self.sizes());
+        // A layer change fixes the via position even if it is on the stub.
+        if let Some(draft) = self.draft.as_mut().filter(|draft| draft.changes.is_empty()) {
+            refit_stub(&mut draft.points, length_nm);
         }
     }
 
@@ -627,26 +671,32 @@ const MAX_CENTERLINE_POINTS: usize = 256;
 /// The gap a pair starts with on a board whose rules allow zero copper clearance.
 const FALLBACK_GAP_NM: i64 = 100_000;
 
-/// Where the pair joins, at `join`, while that is still chosen: a coupled stub one pitch long that
-/// runs on away from `middle`, the start pads' midpoint, in the nearest of the eight directions.
-/// `None` when the join is the midpoint itself.
-fn join_stub(middle: Point, join: Point, pitch_nm: i64) -> Option<Vec<Point>> {
+/// How long the coupled stub after the join is: one pitch, and with rounded corners room for a
+/// corner at each end, so the inner track can turn at the join and again right after the stub.
+fn stub_nm((width_nm, gap_nm, radius_nm): Sizes) -> i64 {
+    width_nm + gap_nm + 2 * radius_nm
+}
+
+/// Where the pair joins, at `join`, while that is still chosen: a coupled stub `length_nm` long
+/// (see [`stub_nm`]) that runs on away from `middle`, the start pads' midpoint, in the nearest of
+/// the eight directions. `None` when the join is the midpoint itself.
+fn join_stub(middle: Point, join: Point, length_nm: i64) -> Option<Vec<Point>> {
     let (dx, dy) = ((join.x_nm - middle.x_nm) as f64, (join.y_nm - middle.y_nm) as f64);
     if dx == 0. && dy == 0. {
         return None;
     }
     let octant = (dy.atan2(dx) / std::f64::consts::FRAC_PI_4).round();
     let (sx, sy) = ((octant * std::f64::consts::FRAC_PI_4).cos().round() as i64, (octant * std::f64::consts::FRAC_PI_4).sin().round() as i64);
-    // A diagonal step of `pitch_nm / √2` on each axis keeps the stub at 45°.
-    let step = if sx != 0 && sy != 0 { (pitch_nm as f64 / std::f64::consts::SQRT_2).ceil() as i64 } else { pitch_nm };
+    // A diagonal step of `length_nm / √2` on each axis keeps the stub at 45°.
+    let step = if sx != 0 && sy != 0 { (length_nm as f64 / std::f64::consts::SQRT_2).ceil() as i64 } else { length_nm };
     Some(vec![join, Point { x_nm: join.x_nm + sx * step, y_nm: join.y_nm + sy * step }])
 }
 
-/// Rebuild the stub of `points`, the draft's start midpoint, join and stub end, at `pitch_nm`;
+/// Rebuild the stub of `points`, the draft's start midpoint, join and stub end, `length_nm` long;
 /// unchanged once later vertices follow the stub.
-fn refit_stub(points: &mut Vec<Point>, pitch_nm: i64) {
+fn refit_stub(points: &mut Vec<Point>, length_nm: i64) {
     if let [middle, join, _] = points[..]
-        && let Some(stub) = join_stub(middle, join, pitch_nm)
+        && let Some(stub) = join_stub(middle, join, length_nm)
     {
         points.truncate(1);
         points.extend(stub);
@@ -659,22 +709,39 @@ fn refit_stub(points: &mut Vec<Point>, pitch_nm: i64) {
 fn centerline(draft: &Draft, target: &Target, diagonal_first: bool, sizes: Sizes) -> Vec<Point> {
     let middle = draft.start.midpoint();
     match (draft.points.len(), target) {
-        (1, Target::Free(join)) => join_stub(middle, *join, sizes.0 + sizes.1).unwrap_or_default(),
+        (1, Target::Free(join)) => join_stub(middle, *join, stub_nm(sizes)).unwrap_or_default(),
         (1, Target::Pads(_)) => centerline_to(&draft.points, target.point(), diagonal_first, sizes),
         (_, Target::Free(at)) if on_stub(&draft.points, *at) => draft.points[1..].to_vec(),
+        _ if draft.changes.last().is_some_and(|(at, _)| *at + 1 == draft.points.len()) => {
+            from_via(&draft.points[1..], target.point(), diagonal_first, sizes, matches!(target, Target::Free(_)))
+        }
         _ => centerline_to(&draft.points[1..], target.point(), diagonal_first, sizes),
     }
 }
 
-/// The draft's vertices extended to `to` as [`centerline_to`] does, from the join on once there
-/// is one, so the leg from the start pads' midpoint to the join is never a bend of the pair.
-fn extend(points: &[Point], to: Point, diagonal_first: bool, sizes: Sizes) -> Vec<Point> {
-    match points.split_first() {
-        Some((start, from_join)) if !from_join.is_empty() => {
-            std::iter::once(*start).chain(centerline_to(from_join, to, diagonal_first, sizes)).collect()
-        }
-        _ => centerline_to(points, to, diagonal_first, sizes),
+/// A via must be crossed straight even with sharp corners. Prefer a leg order that reaches
+/// the target. Only project free points ahead of the via when neither order works.
+fn from_via(points: &[Point], to: Point, diagonal_first: bool, sizes: Sizes, free: bool) -> Vec<Point> {
+    let chosen = centerline_to(points, to, diagonal_first, sizes);
+    let [.., previous, last] = points else { return chosen };
+    let at = points.len() - 1;
+    if chosen.len() == points.len() || straight_through(&chosen, at) {
+        return chosen;
     }
+    let other = centerline_to(points, to, !diagonal_first, sizes);
+    if straight_through(&other, at) {
+        return other;
+    }
+    // The incoming leg is horizontal, vertical or 45 degrees.
+    let dx = (last.x_nm - previous.x_nm).signum();
+    let dy = (last.y_nm - previous.y_nm).signum();
+    let dot = (to.x_nm - last.x_nm) * dx + (to.y_nm - last.y_nm) * dy;
+    if !free || dot <= 0 {
+        return chosen;
+    }
+    let ahead = dot / (dx.abs() + dy.abs());
+    let on_line = Point { x_nm: last.x_nm + ahead * dx, y_nm: last.y_nm + ahead * dy };
+    extended(points, on_line, diagonal_first)
 }
 
 /// Whether `at` lies on the coupled stub fixed with the join, from the join to the stub's end,
@@ -846,13 +913,16 @@ enum PairAction {
     Back,
     SwitchLayer,
     Posture,
+    /// Step the corner radius: up as positive.
+    Radius(i32),
     Cancel,
 }
 
 /// Present the pair tool's commands in the shared canvas menu. Escape cancels the same step as
 /// the canvas shortcut. Switch layer is enabled while routing when another visible copper layer
-/// exists (`switch`); `/` names what it does before and after the join.
-fn pair_menu(ui: &mut Ui, routing: bool, (switch, joined): (bool, bool)) -> Option<PairAction> {
+/// exists (`switch`); `/` names what it does before and after the join (`joined`).
+/// `radius_keys` are the shortcuts of the larger and the smaller corner radius.
+fn pair_menu(ui: &mut Ui, routing: bool, (switch, joined): (bool, bool), radius_keys: &[String; 2]) -> Option<PairAction> {
     if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.close();
         return Some(PairAction::Cancel);
@@ -869,6 +939,12 @@ fn pair_menu(ui: &mut Ui, routing: bool, (switch, joined): (bool, bool)) -> Opti
     let flip = if joined || !routing { "Flip pair posture" } else { "Switch where the tracks converge" };
     if MenuItem::new(flip).tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
         return Some(PairAction::Posture);
+    }
+    menu::separator(ui);
+    for (label, shortcut, steps) in [("Larger corner radius", &radius_keys[0], 1), ("Smaller corner radius", &radius_keys[1], -1)] {
+        if MenuItem::new(label).shortcut(shortcut).show(ui) {
+            return Some(PairAction::Radius(steps));
+        }
     }
     menu::separator(ui);
     MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(PairAction::Cancel)
@@ -932,8 +1008,10 @@ pub(super) fn interact(
     let routing = state.pair.draft.is_some();
     let switch = state.pair.draft.as_ref().is_some_and(|draft| paired_layer(view, draft.current_layer(), hidden).is_some());
     let joined = state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1);
-    let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| pair_menu(ui, routing, (switch, joined)))
-        .and_then(|menu| menu.inner);
+    let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| {
+        pair_menu(ui, routing, (switch, joined), &state.pair.radius_keys)
+    })
+    .and_then(|menu| menu.inner);
     if action == Some(PairAction::Cancel) {
         state.escape();
         return out;
@@ -967,6 +1045,11 @@ pub(super) fn interact(
             state.pair.diagonal_first = !state.pair.diagonal_first;
         }
     }
+    if let Some(PairAction::Radius(steps)) = action {
+        state.pair.radius_steps += steps;
+        ui.ctx().request_repaint();
+        return out;
+    }
     if (keys.backspace || action == Some(PairAction::Back))
         && let Some(draft) = &mut state.pair.draft
     {
@@ -998,7 +1081,11 @@ pub(super) fn interact(
         // on that vertex: a leg that short leaves the tracks no room to step out to the vias. The
         // centerline keeps to the limit that clicks keep to.
         let near = draft.points.last().is_some_and(|last| distance2(*last, at) < i128::from(sizes.0 + sizes.1).pow(2));
-        let points = if on_stub(&draft.points, at) || near { draft.points.clone() } else { extend(&draft.points, at, diagonal_first, sizes) };
+        let points = if on_stub(&draft.points, at) || near {
+            draft.points.clone()
+        } else {
+            std::iter::once(draft.points[0]).chain(centerline(draft, &Target::Free(at), diagonal_first, sizes)).collect()
+        };
         if points.len() > MAX_CENTERLINE_POINTS + 1 {
             out.error =
                 Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
@@ -1190,7 +1277,8 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 /// Paint the draft: both tracks of the latest validated preview with their clearance halo, each
 /// section in its layer's colour, and its via pairs (all dimmed while a newer request is pending
 /// or was refused), the centerline guide, markers on the start and end pads, and the routing
-/// crosshair at the target. Before a route starts, only the crosshair follows the pointer.
+/// crosshair at the target. Before a route starts, only the crosshair follows the pointer. A corner
+/// radius that was just stepped shows beside the pointer for a moment.
 pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
@@ -1252,11 +1340,37 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(grid_target(pointer, camera, rect, snap_to_grid), rect), false);
     }
+    if let (Some(pointer), Some((label, until))) = (pointer, &pair.radius_note) {
+        let left = until - painter.ctx().input(|input| input.time);
+        if left > 0. {
+            let size = pcbcraft_chrome::board::dimension_label_size(painter, label);
+            pcbcraft_chrome::board::dimension_label(painter, pointer + egui::vec2(16. + size.x / 2., 16. + size.y / 2.), label);
+            painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn via_exit_keeps_direction_at_every_radius() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let fixed = [p(0, 0), p(4_000_000, 0)];
+        for radius in [0, 500_000] {
+            let sizes = (200_000, 200_000, radius);
+            let reachable = p(9_000_000, 2_000_000);
+            let beside = p(6_000_000, 4_000_000);
+            for flipped in [false, true] {
+                assert_eq!(from_via(&fixed, reachable, flipped, sizes, true)[2..], [p(7_000_000, 0), reachable]);
+                assert_eq!(from_via(&fixed, beside, flipped, sizes, true)[2..], [p(6_000_000, 0)]);
+                assert_eq!(from_via(&fixed, beside, flipped, sizes, false).last(), Some(&beside));
+                let behind = p(1_000_000, 2_000_000);
+                assert_eq!(from_via(&fixed, behind, flipped, sizes, true).last(), Some(&behind));
+            }
+        }
+    }
 
     /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
     /// nothing follows the stub; points past it or beside it extend the route.
@@ -1286,7 +1400,8 @@ mod tests {
         assert_eq!(tool.size(Size::Gap), 150_000);
     }
 
-    /// A new width or gap rebuilds the stub fixed with the join, at the new pitch.
+    /// A new width, gap or radius rebuilds the stub fixed with the join; a radius lengthens it by
+    /// room for a corner at each end.
     #[test]
     fn a_size_change_refits_the_join_stub() {
         let p = |x_nm, y_nm| Point { x_nm, y_nm };
@@ -1296,6 +1411,11 @@ mod tests {
         points.push(p(1_000_000, -2_050_000));
         refit_stub(&mut points, 450_000);
         assert_eq!(points[2], p(0, -2_050_000), "a stub with vertices after it stays");
+        let mut tool = PairTool::default();
+        tool.defaults(250_000, 200_000);
+        assert_eq!(stub_nm(tool.sizes()), 450_000);
+        tool.select(Size::Radius, 300_000).unwrap();
+        assert_eq!(stub_nm(tool.sizes()), 1_050_000);
     }
 
     /// A second `/` goes back even when the first choice was refused and the preview still shows

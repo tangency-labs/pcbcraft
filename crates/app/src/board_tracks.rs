@@ -53,6 +53,7 @@ pub(crate) mod pair;
 mod planning;
 mod preparation;
 mod radius;
+mod radius_step;
 
 /// Screen distance within which the pointer snaps to a pad center, track end or via.
 const SNAP_PX: f32 = 8.;

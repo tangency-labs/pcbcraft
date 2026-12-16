@@ -664,6 +664,7 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    to it. **/** switches whether the tracks converge next to the pads or next to the pair
    (`start_converge`). Click where the pair should start running together: the click fixes that
    point and one pitch of the pair leading straight away from the pads, so the next leg can turn.
+   With a corner radius the stub is longer by two radii, so the turns at both of its ends fit.
 3. From there the centerline follows the pointer in the single-track posture: a straight leg
    and a 45° leg, swapped with **/**. Click to fix the vertices up to the pointer;
    **Backspace** removes the last one, the join last of all. Free points snap to the view's
@@ -684,9 +685,10 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    single track), as in KiCad's pair router: the pointer's centerline point becomes a fixed
    vertex with a via pair on it, the view's active layer follows and the route continues on the
    other layer. **V** again at the same point takes the pair back. **Backspace** removes the
-   last vertex together with any via pair on it. Keep the centerline straight through the via
-   pair; turning right after it is refused with a status message, so click once straight ahead
-   first.
+   last vertex together with any via pair on it. The preview chooses the leg order that keeps
+   the centerline straight through the vias, even with sharp corners. If neither order works,
+   a free point ahead of the vias snaps onto the incoming line. For a destination pad that
+   requires an immediate turn, click straight ahead first, then route to the pad.
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
 the centerline and markers on the pads.
@@ -705,6 +707,10 @@ the board's preferred track width and clearance; a typed value is kept for this 
 board or its rules change. Once you place a vertex beyond the join, use **Backspace** to return
 to the join before changing either size. There is no pair width or gap rule yet (#302). **Corner radius** next
 to them is the command's `corner_radius_nm`; 0 keeps sharp corners. The preview draws the arcs.
+While routing, **.** and **,** make the radius larger and smaller, and so does the wheel with
+**Alt** held; the plain wheel still zooms. The steps are round numbers in the display unit, finer
+for small radii. One step below half the track width gives sharp corners, and a step up from there
+a radius again. The radius applies to every corner of the route, also those already fixed.
 
 Changing the active layer any other way drops an unfinished pair route with a message. Via
 sizes come from the command's defaults (net class at the start pads, else the board's preferred

@@ -3118,6 +3118,21 @@ impl PcbApp {
         self.select(selected);
     }
 
+    /// Read the armed pair tool's keys into its requests: the corner radius shortcuts, then Enter
+    /// or End to finish, as KiCad's pair router does, Backspace, `/` and V for a via pair. Called
+    /// before the board's tool shortcuts while a pair route is in progress, so none of them can
+    /// replace the tool, and after them otherwise.
+    fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
+        let larger = self.keymap.consume(ctx, keymap::BOARD_RADIUS_UP);
+        let smaller = self.keymap.consume(ctx, keymap::BOARD_RADIUS_DOWN);
+        let tracks = &mut self.views.active.board.tracks;
+        tracks.pair.radius_steps += i32::from(larger) - i32::from(smaller);
+        tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
+        tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
+        tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
+        tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
+    }
+
     /// Route shortcuts only from the addressed view, outside text fields and dialogs. A different
     /// view leaves the keys unconsumed. Assistant focus suppresses canvas tools.
     /// On Home, Escape returns to the workspace and the canvas keys do nothing. In the workspace,
@@ -3319,11 +3334,7 @@ impl PcbApp {
             // A pair route in progress has first access to its keys, before a shortcut saved for
             // one of them could replace the tool and drop the route.
             if self.views.active.board.tracks.pair.routing() && !self.views.active.board.tracks.tool {
-                let tracks = &mut self.views.active.board.tracks;
-                tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
-                tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
-                tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
-                tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
+                self.pair_tool_keys(ctx, route_keys);
             }
             if self.keymap.consume(ctx, keymap::BOARD_ROUTE) {
                 self.start_route();
@@ -3356,12 +3367,7 @@ impl PcbApp {
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
             } else if self.views.active.board.tracks.pair.tool && !self.views.active.board.tracks.pair.routing() {
-                // The pair tool finishes with Enter or End, as KiCad's does, and V places a via pair.
-                let tracks = &mut self.views.active.board.tracks;
-                tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
-                tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
-                tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
-                tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
+                self.pair_tool_keys(ctx, route_keys);
             }
             if self.views.active.board.zones.tool == Some(board_drawing::Tool::Lines) {
                 self.views.active.board.zones.finish_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));

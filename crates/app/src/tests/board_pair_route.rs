@@ -387,6 +387,51 @@ fn a_corner_radius_rounds_the_routed_pair() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// The keys and the wheel with Alt held change the corner radius of the live preview without moving
+/// the pointer, dropping the draft or zooming; the plain wheel still zooms.
+#[test]
+fn the_corner_radius_steps_while_the_preview_is_live() {
+    let mut h = pair_board(true);
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -2_540_000));
+    hover_until_previewed(&mut h, p(5_080_000, -5_080_000));
+    let radius = |h: &Harness<'_, PcbApp>| {
+        let pair = &h.state().views.active.board.tracks.pair;
+        assert!(pair.routing());
+        (pair.size(crate::board_tracks::pair::Size::Radius), pair.requested().unwrap()["corner_radius_nm"].as_i64().unwrap_or(0))
+    };
+    assert_eq!(radius(&h), (0, 0));
+    h.key_press(Key::Period);
+    h.run();
+    let (first, requested) = radius(&h);
+    assert!(first > 0 && requested == first);
+    let zoom = h.state().views.active.camera.zoom();
+    let wheel = |modifiers| egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., 2.),
+        phase: egui::TouchPhase::Move,
+        modifiers,
+    };
+    h.event(wheel(Modifiers::ALT));
+    h.run();
+    let (larger, requested) = radius(&h);
+    assert!(larger > first && requested == larger);
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
+    for _ in 0..2 {
+        h.key_press(Key::Comma);
+        h.run();
+    }
+    assert_eq!(radius(&h), (first, first));
+    h.key_press(Key::Comma);
+    h.run();
+    assert_eq!(radius(&h), (0, 0), "a step below the smallest radius is a sharp corner");
+    h.event(wheel(Modifiers::NONE));
+    h.run();
+    assert!(h.state().views.active.camera.zoom() > zoom);
+    assert_eq!(radius(&h), (0, 0));
+}
+
 /// A pad whose net is in no saved pair explains why in the status bar, starts nothing and
 /// leaves the tool armed and the board unchanged.
 #[test]
@@ -709,6 +754,11 @@ fn v_on_the_join_stub_puts_the_via_pair_on_its_end() {
     let pair = &h.state().views.active.board.tracks.pair;
     assert_eq!(pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()));
     assert_eq!(pair.layer_changes(), Some([(2, bottom.clone())].as_slice()));
+    h.key_press(Key::Period);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.fixed_centerline(), Some([p(0, 0), join, stub].as_slice()));
+    h.key_press(Key::Comma);
+    h.run();
     // Just past the stub's end it goes there too, and the route still previews on the new layer.
     via_pair_at(&mut h, stub);
     via_pair_at(&mut h, p(0, stub.y_nm - 58_000));
