@@ -2973,18 +2973,20 @@ mod tests {
     }
 
     /// A hatched zone keeps its line width, gap and angle, and the report names the settings left
-    /// out. One without both lengths, or with an unknown fill mode, is left out.
+    /// out, including a moved grid origin. One without both lengths, or with an unknown fill mode,
+    /// is left out.
     #[test]
     fn imports_the_grid_of_a_hatched_zone() {
-        let source = |fill: &str| {
+        let source_with = |fill: &str, extra: &str| {
             format!(
                 r#"{}{OUTLINE}
-                (zone (net "joined") (layer "F.Cu") (name "Grid")
+                (zone (net "joined") (layer "F.Cu") (name "Grid") {extra}
                   (fill yes {fill} (thermal_gap 0.3) (thermal_bridge_width 0.4))
                   (polygon (pts (xy 7 8) (xy 23 8) (xy 23 14) (xy 7 14)))))"#,
                 ROUTED_BOARD.strip_suffix(')').unwrap()
             )
         };
+        let source = |fill: &str| source_with(fill, "");
         for (orientation, angle) in [("", 0), ("(hatch_orientation 45)", 45_000), ("(hatch_orientation -20)", 70_000), ("(hatch_orientation 90)", 0)]
         {
             let fill = format!("(mode hatch) (hatch_thickness 0.3) (hatch_gap 0.9) {orientation} (hatch_min_hole_area 0.15)");
@@ -2993,7 +2995,13 @@ mod tests {
             let view = imported.project.boards().next().unwrap();
             let [zone] = view.zones() else { panic!("expected one imported zone") };
             assert_eq!(zone.options.hatch, Some(board::zones::Hatch { line_width_nm: 300_000, gap_nm: 900_000, angle_mdeg: angle }), "{orientation}");
+            assert!(!imported.report.notes().any(|(note, _)| note.contains("grid position")));
         }
+        let fill = "(mode hatch) (hatch_thickness 0.3) (hatch_gap 0.9)";
+        let moved = source_with(fill, r#"(property (layer "F.Cu") (hatch_position (xy 0.2 0.3)))"#);
+        let imported = import(super::super::import(SCHEMATIC, "Hatched zone").unwrap(), &moved).unwrap();
+        assert!(imported.report.notes().any(|(note, _)| note.contains("Grid") && note.contains("hatch grid position left out")));
+        assert!(imported.project.boards().next().unwrap().zones()[0].options.hatch.is_some());
         for (fill, reason) in [
             ("(mode hatch) (hatch_gap 0.9)", "hatched fill has no line width"),
             ("(mode hatch) (hatch_thickness 0.3)", "hatched fill has no gap"),
