@@ -19,12 +19,14 @@ use pcbcraft_engine::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Lines and rectangle outlines use the active layer. A code carries its own silkscreen layer. Copper becomes conductive segments;
+/// Lines and rectangles use the active layer. Arcs and circles use Board Outline. A code carries its own silkscreen layer. Copper becomes conductive segments;
 /// technical layers retain independently editable graphics with physical stroke widths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
     Lines,
     Rectangle,
+    Circle,
+    Arc,
     /// Waiting for the click that places a prepared QR code.
     Code,
 }
@@ -42,6 +44,44 @@ struct Edit {
     drawing: Drawing,
     drag: Drag,
     held: bool,
+    handle: Option<Handle>,
+    radial: Option<RadialDrag>,
+}
+
+#[derive(Clone, Debug)]
+struct RadialDrag {
+    center: Point,
+    last: Option<(i64, Result<Drawing, String>)>,
+}
+
+impl Edit {
+    /// Keep arc centers and endpoints together for both the paint pass and the final command.
+    fn preview(&self) -> Result<Drawing, String> {
+        if let Some(radial) = &self.radial {
+            return radial.last.as_ref().map(|(_, result)| result.clone()).unwrap_or_else(|| Err("Choose a radius.".into()));
+        }
+        let mut candidate = self.drawing.clone();
+        if !candidate.arcs.is_empty()
+            && let Some((from, to)) = candidate.points.first().zip(self.drag.points.first())
+        {
+            let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
+            for arc in &mut candidate.arcs {
+                arc.center.x_nm = arc.center.x_nm.saturating_add(dx);
+                arc.center.y_nm = arc.center.y_nm.saturating_add(dy);
+            }
+        }
+        candidate.points.clone_from(&self.drag.points);
+        Ok(candidate)
+    }
+}
+
+/// Only standalone outline curves expose a center grip for translation.
+fn radial_center(view: BoardView<'_>, drawing: &Drawing) -> Option<Point> {
+    if drawing.arcs.is_empty() || drawing.is_anchored() || !view.layers().iter().any(|l| l.id == drawing.layer && l.purpose == LayerPurpose::Outline)
+    {
+        return None;
+    }
+    drawing.single_arc().map(|_| drawing.arcs[0].center).or_else(|| pcbcraft_engine::board::circular_guide::drawing_geometry(drawing).map(|x| x.0))
 }
 
 /// A context action bound to the view and geometry that were under the pointer when it opened.
@@ -116,6 +156,7 @@ pub(super) struct State {
     pub(super) tool: Option<Tool>,
     pub(super) selected: Option<String>,
     selected_many: BTreeSet<uuid::Uuid>,
+    pub(super) dimensions: crate::board_outline_dimensions::Editor,
     pub(super) delete_requested: bool,
     pub(super) finish_requested: bool,
     pub(super) backspace_requested: bool,
@@ -168,6 +209,8 @@ impl Command {
 
 #[derive(Default)]
 pub(super) struct Interaction {
+    pub(super) handle: Option<Handle>,
+    pub(super) error: Option<String>,
     pub(super) consumed: bool,
     pub(super) command: Option<Command>,
 }
@@ -219,11 +262,13 @@ impl State {
     }
     /// Replace all drawing editing targets; a single target also enables its existing inspector.
     pub(super) fn select_many(&mut self, selected: BTreeSet<uuid::Uuid>) {
+        self.dimensions = Default::default();
         self.selected = if selected.len() == 1 { selected.first().map(ToString::to_string) } else { None };
         self.selected_many = selected;
     }
     /// A click or competing category replaces a previous group rather than leaving hidden targets.
     pub(super) fn select(&mut self, selected: Option<String>) {
+        self.dimensions = Default::default();
         self.selected_many.clear();
         self.selected = selected;
     }
@@ -250,6 +295,7 @@ impl State {
     }
     /// Drop all drawing gestures when focus, workspace, layer or project authority changes.
     pub(super) fn cancel(&mut self) {
+        self.dimensions = Default::default();
         self.zone_source = None;
         self.tool = None;
         self.code = None;
@@ -263,7 +309,7 @@ impl State {
     }
     /// Escape cancels unfinished geometry first, then exits a tool, then clears a drawing selection.
     pub(super) fn escape(&mut self) -> bool {
-        if self.draft.take().is_some() || self.edit.take().is_some() {
+        if self.dimensions.dismiss() || self.draft.take().is_some() || self.edit.take().is_some() {
             return true;
         }
         if self.tool.take().is_some() {
@@ -291,6 +337,11 @@ pub(super) fn can_draw(view: BoardView<'_>, active: Option<&str>, hidden: &BTree
     view.layers().iter().any(|layer| active == Some(layer.id.to_string().as_str()) && !hidden.contains(&layer.id.to_string()))
 }
 
+/// Curve authoring is restricted to the board profile, including interior cutouts.
+pub(super) fn outline_active(view: BoardView<'_>, active: Option<&str>) -> bool {
+    view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Outline && active == Some(layer.id.to_string().as_str()))
+}
+
 /// The board adapter passes geometry and width, leaving document records in the board editor.
 fn path(drawing: &Drawing) -> Path<'_> {
     Path { points: &drawing.points, closed: drawing.closed, stroke_nm: drawing.stroke_nm }
@@ -311,6 +362,17 @@ fn hit(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, drawing:
             .code_bounds()
             .is_some_and(|area| canvas.hit_body(pointer, Path { points: &area.corners(), closed: true, stroke_nm: None }));
     }
+    if let Some(arc) = drawing.single_arc() {
+        let pt = camera.unsnapped(pointer, rect);
+        let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        return arc.distance_to_point((pt.x_nm as f64, pt.y_nm as f64)) * f64::from(scale)
+            <= 5. + f64::from(drawing.stroke_nm.unwrap_or_default() as f32 * scale * 0.5);
+    }
+    if let Some((center, radius)) = pcbcraft_engine::board::circular_guide::drawing_geometry(drawing) {
+        let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        return (pointer.distance(camera.screen(center, rect)) - radius as f32 * scale).abs()
+            <= 5. + drawing.stroke_nm.unwrap_or_default() as f32 * scale * 0.5;
+    }
     canvas.hit_edge(pointer, path(drawing)) || (drawing.filled && canvas.hit_body(pointer, path(drawing)))
 }
 
@@ -327,14 +389,16 @@ fn drag_target<'a>(
 ) -> Option<(&'a Drawing, Option<Handle>)> {
     let canvas = Canvas { camera, rect };
     let handle = |drawing: &'a Drawing| {
-        if drawing.is_anchored() {
+        if drawing.is_anchored() || drawing.single_arc().is_some() || pcbcraft_engine::board::circular_guide::drawing_geometry(drawing).is_some() {
             return hit(pointer, camera, rect, view, drawing).then_some((drawing, None));
         }
         let handle = canvas.handle(pointer, path(drawing))?;
         Some((drawing, drawing.arcs.is_empty().then_some(handle)))
     };
     selected
-        .and_then(handle)
+        .filter(|d| radial_center(view, d).is_some_and(|c| camera.screen(c, rect).distance(pointer) <= 6.))
+        .map(|d| (d, None))
+        .or_else(|| selected.and_then(handle))
         .or_else(|| drawings.iter().rev().find_map(handle))
         .or_else(|| selected.filter(|drawing| canvas.hit_body(pointer, path(drawing))).map(|drawing| (drawing, None)))
 }
@@ -399,7 +463,7 @@ fn command(source: ViewInput, id: &'static str, mut params: Value) -> Command {
 }
 
 /// Replace existing authored geometry through the same transaction used by command clients.
-fn update_path(source: ViewInput, zone: bool, drawing: &Drawing) -> Command {
+pub(super) fn update_path(source: ViewInput, zone: bool, drawing: &Drawing) -> Command {
     if zone {
         command(source, pcbcraft_engine::board::zones::SET_ZONE, json!({"zone":drawing.id,"points":drawing.points}))
     } else {
@@ -541,6 +605,7 @@ pub(super) fn interact(
     if let Some(tool) = state.tool {
         out.consumed = true;
         if !can_draw(view, active, hidden)
+            || (matches!(tool, Tool::Circle | Tool::Arc) && !outline_active(view, active))
             || (state.zone
                 && !view.layers().iter().any(|layer| Some(layer.id.to_string()).as_deref() == active && layer.purpose == LayerPurpose::Copper))
         {
@@ -569,7 +634,35 @@ pub(super) fn interact(
         let at = draft_snap(pointer, camera, rect, &drawings, state, ui.input(|input| input.modifiers.alt)).point;
         if response.clicked() {
             if let Some(draft) = &mut state.draft {
-                if tool == Tool::Rectangle {
+                if tool == Tool::Arc {
+                    let center = draft.points[0];
+                    if draft.points.len() == 1 {
+                        if at != center {
+                            draft.points.push(at);
+                        }
+                    } else if let Some((end, direction)) = crate::board_outline_dimensions::solver::arc(center, draft.points[1], at) {
+                        let mut edit = command(
+                            draft.source,
+                            pcbcraft_engine::ADD_DRAWING,
+                            json!({"layer":draft.layer,"stroke_nm":width_nm,"points":[draft.points[1],end],"closed":false,"arcs":[{"edge":0,"center":center,"direction":direction}]}),
+                        );
+                        edit.retry = state.draft.take();
+                        out.command = Some(edit);
+                    }
+                } else if tool == Tool::Circle {
+                    let center = draft.points[0];
+                    if center != at {
+                        let opposite = Point { x_nm: 2 * center.x_nm - at.x_nm, y_nm: 2 * center.y_nm - at.y_nm };
+                        let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":center,"direction":"clockwise"}));
+                        let mut edit = command(
+                            draft.source,
+                            pcbcraft_engine::ADD_DRAWING,
+                            json!({"layer":draft.layer,"stroke_nm":width_nm,"points":[at,opposite],"closed":true,"arcs":arcs}),
+                        );
+                        edit.retry = state.draft.take();
+                        out.command = Some(edit);
+                    }
+                } else if tool == Tool::Rectangle {
                     if let Some(points) = rectangle(draft.points[0], at) {
                         out.command = create_path(draft.source, view, &draft.layer, &points, true, width_nm, state.zone_target.as_ref());
                         if let Some(command) = &mut out.command {
@@ -612,18 +705,35 @@ pub(super) fn interact(
             && let Some((drawing, handle)) =
                 if move_requested { selected.map(|drawing| (drawing, None)) } else { drag_target(origin, camera, rect, view, selected, &drawings) }
         {
+            let radial = radial_center(view, drawing)
+                .filter(|center| !move_requested && camera.screen(*center, rect).distance(origin) > 6. && hit(origin, camera, rect, view, drawing))
+                .map(|center| RadialDrag { center, last: None });
             state.select(Some(drawing.id.to_string()));
             state.edit = Some(Edit {
                 source,
                 drawing: drawing.clone(),
                 drag: Drag::new(Canvas { camera, rect }, path(drawing), origin, handle),
                 held: !move_requested,
+                handle,
+                radial,
             });
         }
     }
     if let Some(edit) = &mut state.edit {
         out.consumed = true;
-        if let Some(pointer) = pointer {
+        out.handle = edit.handle;
+        if let Some(pointer) = pointer
+            && let Some(radial) = &mut edit.radial
+        {
+            let at = if modifiers.alt { camera.unsnapped(pointer, rect) } else { camera.snap(pointer, rect) };
+            let radius = pcbcraft_engine::board::drawing::dimensions::segment_length_nm(radial.center, at);
+            if radial.last.as_ref().map(|v| v.0) != Some(radius) {
+                use crate::board_outline_dimensions::solver;
+                let result =
+                    if edit.drawing.closed { solver::circle(view, &edit.drawing, 2 * radius) } else { solver::resize(&edit.drawing, 0, radius) };
+                radial.last = Some((radius, result));
+            }
+        } else if let Some(pointer) = pointer {
             let canvas = Canvas { camera, rect };
             let external = drawings.iter().filter(|drawing| drawing.id != edit.drawing.id).flat_map(|drawing| drawing.points.iter().copied());
             edit.drag.update(canvas, pointer, external, modifiers.alt);
@@ -631,17 +741,14 @@ pub(super) fn interact(
         let completed = if edit.held { response.drag_stopped_by(PointerButton::Primary) } else { response.clicked() && !move_requested };
         if completed {
             if response.contains_pointer() {
-                let mut candidate = edit.drawing.clone();
-                if !candidate.arcs.is_empty()
-                    && let Some((from, to)) = candidate.points.first().zip(edit.drag.points.first())
-                {
-                    let (dx, dy) = (to.x_nm - from.x_nm, to.y_nm - from.y_nm);
-                    for arc in &mut candidate.arcs {
-                        arc.center.x_nm = arc.center.x_nm.saturating_add(dx);
-                        arc.center.y_nm = arc.center.y_nm.saturating_add(dy);
+                let mut candidate = match edit.preview() {
+                    Ok(d) => d,
+                    Err(error) => {
+                        out.error = Some(error);
+                        state.edit = None;
+                        return out;
                     }
-                }
-                candidate.points.clone_from(&edit.drag.points);
+                };
                 if candidate.arcs.is_empty() && !candidate.closed && candidate.points.len() > 3 && candidate.points.first() == candidate.points.last()
                 {
                     candidate.points.pop();
@@ -667,6 +774,15 @@ pub(super) fn interact(
             }
         } else {
             state.select(selected.map(|id| id.to_string()));
+            if !state.zone
+                && let Some(at) = pointer
+                && let Some(drawing) = drawings.iter().find(|d| Some(d.id) == selected)
+                && drawing.arcs.is_empty()
+                && !drawing.is_anchored()
+                && let Some(handle) = (Canvas { camera, rect }).handle(at, path(drawing))
+            {
+                state.dimensions.pick(source, handle);
+            }
         }
         out.consumed = selected.is_some();
     }
@@ -692,11 +808,23 @@ fn paint_code(
     crate::board_code::paint(painter, &cached.1, color, |at| camera.screen(Point { x_nm: centre.x_nm + at.x_nm, y_nm: centre.y_nm + at.y_nm }, rect));
 }
 
+/// Use the same screen tolerance and bounded sampling as rounded copper.
+pub(super) fn paint_arc(
+    p: &egui::Painter,
+    arc: &pcbcraft_engine::board::arc::geometry::ArcGeometry,
+    camera: &Camera,
+    rect: Rect,
+    stroke: egui::Stroke,
+) {
+    let tolerance = 0.25 * pcbcraft_engine::schematic::GRID_NM as f64 / f64::from(camera.unit_step());
+    let points = arc.display_points(tolerance).into_iter().map(|pt| camera.screen(pt, rect)).collect();
+    p.add(egui::Shape::line(points, stroke));
+}
+
 /// Paint only visible layer graphics and disposable previews; selected vertices are handles,
 /// not copper pads or electrical edit selections. Physical widths scale with the camera;
 /// legacy hairlines retain their original presentation.
-/// With `dimensions`, a single selected closed non-zone drawing also shows its width, height and
-/// edge lengths in that unit, following an in-progress drag.
+/// Return the visible selected outline for dimension placement, following an in-progress drag.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &egui::Painter,
@@ -708,20 +836,28 @@ pub(super) fn paint(
     hidden: &BTreeSet<String>,
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
-    dimensions: Option<pcbcraft_chrome::units::Unit>,
-) {
+) -> Option<Drawing> {
     let layers = view.layers();
     let mut visible_fills = BTreeSet::new();
     let mut visible_codes = BTreeSet::new();
     let mut dimensioned = None;
     for mut drawing in state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())) {
         if let Some(edit) = state.edit.as_ref().filter(|edit| edit.drawing.id == drawing.id) {
-            drawing.points.clone_from(&edit.drag.points);
+            if let Ok(candidate) = edit.preview() {
+                drawing = candidate;
+            }
         } else if let Some(committed) = state.committed.as_ref().filter(|committed| committed.id == drawing.id) {
             drawing = committed.clone();
         }
         let selected = state.selected.as_ref() == Some(&drawing.id.to_string()) || state.selected_many.contains(&drawing.id);
-        if dimensions.is_some() && !state.zone && drawing.closed && !drawing.is_anchored() && state.selected.as_ref() == Some(&drawing.id.to_string())
+        if !state.zone
+            && ((drawing.closed && drawing.arcs.is_empty())
+                || (layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline)
+                    && (drawing.arcs.is_empty()
+                        || drawing.single_arc().is_some()
+                        || pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing).is_some())))
+            && !drawing.is_anchored()
+            && state.selected.as_ref() == Some(&drawing.id.to_string())
         {
             dimensioned = Some(drawing.clone());
         }
@@ -760,6 +896,12 @@ pub(super) fn paint(
             paint_code(painter, rect, camera, &mut state.code_inks, drawing.id, &code, centre, color);
             continue;
         }
+        if selected
+            && !state.zone
+            && let Some(center) = radial_center(view, &drawing)
+        {
+            pcbcraft_chrome::board::vertex_handles(painter, [camera.screen(center, rect)], pcbcraft_chrome::canvas_scheme::active().selection);
+        }
         if let Some((center, radius)) = pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing) {
             let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
             let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
@@ -768,6 +910,12 @@ pub(super) fn paint(
                 radius as f32 * scale,
                 egui::Stroke::new(drawing.stroke_nm.map_or(1., |w| w as f32 * scale).max(1.), color),
             );
+            continue;
+        }
+        if let Some(arc) = drawing.single_arc() {
+            let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            paint_arc(painter, &arc, camera, rect, egui::Stroke::new((drawing.stroke_nm.unwrap_or_default() as f32 * scale).max(1.), color));
             continue;
         }
         let screen: Vec<_> = drawing.points.iter().map(|point| camera.screen(*point, rect)).collect();
@@ -834,9 +982,6 @@ pub(super) fn paint(
         (Canvas { camera, rect }).paint_guides(painter, snap);
     }
     state.code_inks.retain(|id, _| visible_codes.contains(id));
-    if let (Some(drawing), Some(unit)) = (&dimensioned, dimensions) {
-        crate::board_outline_dimensions::paint(painter, rect, camera, drawing, unit);
-    }
     if let Some(snap) = state.edit.as_ref().and_then(|edit| edit.drag.alignment) {
         (Canvas { camera, rect }).paint_guides(painter, snap);
     }
@@ -846,28 +991,49 @@ pub(super) fn paint(
         let visible: Vec<_> = state.geometry(view, hidden).into_iter().filter(|drawing| !hidden.contains(&drawing.layer.to_string())).collect();
         let snap = draft_snap(pointer, camera, rect, &visible, state, painter.ctx().input(|input| input.modifiers.alt));
         let at = snap.point;
-        let points = if state.tool == Some(Tool::Rectangle) {
-            rectangle(draft.points[0], at).unwrap_or_else(|| vec![draft.points[0], at])
+        if state.tool == Some(Tool::Arc) {
+            let center = draft.points[0];
+            let stroke = egui::Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().selection);
+            if let Some(&start) = draft.points.get(1) {
+                if let Some((end, direction)) = crate::board_outline_dimensions::solver::arc(center, start, at)
+                    && let Ok(arc) = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_stroke(center, start, end, direction, 100_000)
+                {
+                    paint_arc(painter, &arc, camera, rect, stroke);
+                }
+            } else {
+                painter.line_segment([camera.screen(center, rect), camera.screen(at, rect)], stroke);
+            }
+            pcbcraft_chrome::board::drawing_target(painter, camera.screen(center, rect));
+        } else if state.tool == Some(Tool::Circle) {
+            let center = camera.screen(draft.points[0], rect);
+            let rim = camera.screen(at, rect);
+            painter.circle_stroke(center, center.distance(rim), egui::Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().selection));
+            pcbcraft_chrome::board::drawing_target(painter, center);
         } else {
-            let mut points = draft.points.clone();
-            points.push(at);
-            points
-        };
-        pcbcraft_chrome::board::drawing(
-            painter,
-            points.iter().map(|point| camera.screen(*point, rect)).collect(),
-            state.tool == Some(Tool::Rectangle),
-            Some(width_nm as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32),
-            false,
-            true,
-            view.layers()
-                .iter()
-                .find(|layer| layer.id.to_string() == draft.layer)
-                .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer)),
-        );
+            let points = if state.tool == Some(Tool::Rectangle) {
+                rectangle(draft.points[0], at).unwrap_or_else(|| vec![draft.points[0], at])
+            } else {
+                let mut points = draft.points.clone();
+                points.push(at);
+                points
+            };
+            pcbcraft_chrome::board::drawing(
+                painter,
+                points.iter().map(|point| camera.screen(*point, rect)).collect(),
+                state.tool == Some(Tool::Rectangle),
+                Some(width_nm as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32),
+                false,
+                true,
+                view.layers()
+                    .iter()
+                    .find(|layer| layer.id.to_string() == draft.layer)
+                    .map_or(pcbcraft_chrome::canvas_scheme::active().text, |layer| appearance.color(view, layer)),
+            );
+        }
         (Canvas { camera, rect }).paint_guides(painter, snap);
         pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));
     }
+    dimensioned
 }
 
 #[cfg(test)]

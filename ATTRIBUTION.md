@@ -18,6 +18,12 @@ commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09`. This replaces the split
 `f8c2d0d9db0c64e53e885526fed3247143da1c09` kernel dependency pins. Historical
 source ports and independently copied assets below retain their recorded revisions.
 
+Board outline dimensions use the unmodified `solidcraft-sketch` (MIT OR Apache-2.0) and
+`cad-values` (Apache-2.0) libraries at the same revision. PCBcraft
+maps board geometry to sketch dimension frames and paints the resulting
+lines, arrows and labels with the board theme. The sketch dependency uses
+no default features.
+
 The release's Rust UI code, theme tokens and icon parser are MIT OR Apache-2.0;
 SolidCore retains its Apache-2.0 NVIDIA notices. `solidcraft-look` includes MIT/Apache
 code, interface SVG artwork under `LicenseRef-SolidCraft-Brand`, and IBM Plex fonts

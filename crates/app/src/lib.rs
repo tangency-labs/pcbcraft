@@ -2232,6 +2232,8 @@ impl PcbApp {
                         let tool = match self.views.active.board.drawing.tool {
                             Some(board_drawing::Tool::Lines) => "Line · ",
                             Some(board_drawing::Tool::Rectangle) => "Rectangle · ",
+                            Some(board_drawing::Tool::Circle) => "Circle · ",
+                            Some(board_drawing::Tool::Arc) => "Arc · ",
                             Some(board_drawing::Tool::Code) => "QR code · ",
                             None => "",
                         };

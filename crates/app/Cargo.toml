@@ -31,6 +31,8 @@ name = "board_perf_window"
 required-features = ["performance-harness"]
 
 [dependencies]
+cad-values = { workspace = true }
+solidcraft-sketch = { workspace = true }
 pcbcraft-chrome = { workspace = true }
 pcbcraft-engine = { workspace = true }
 pcbcraft-geometry = { path = "../geometry" }
