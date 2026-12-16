@@ -400,6 +400,9 @@ impl PairTool {
     /// Switch the next leg between turning towards the pointer and stepping sideways. The choice shows
     /// at the pointer for a moment and stays for later pairs.
     pub(crate) fn toggle_offset(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() || self.via_pending() {
+            return;
+        }
         self.offset = !self.offset;
         let label = if self.offset { "Sideways offset" } else { "Angle" };
         self.note.show(label, ctx);
@@ -420,10 +423,10 @@ impl PairTool {
     /// wheel turned over the canvas with Alt held, which is taken from the input so it does not zoom
     /// too. The steps are round numbers in `unit` (see [`radius_step::stepped`]). The ribbon field
     /// follows, also while it is being edited, and the new value shows at the pointer for a moment.
-    /// Without an armed tool or with input disabled, queued steps are dropped.
+    /// Drop partial and queued input while disarmed, disabled or waiting for a click or via to validate.
     pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
-        if !self.tool || !enabled || self.pending_via.is_some() {
-            self.radius.steps = 0;
+        if !self.tool || !enabled || self.pending.is_some() || self.pending_via.is_some() {
+            self.radius.forget_steps();
             return;
         }
         self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
