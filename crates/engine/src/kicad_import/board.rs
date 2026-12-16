@@ -3013,6 +3013,31 @@ mod tests {
         }
     }
 
+    /// Hatched zones that fill the native zone capacity ahead of a solid zone in the file do not
+    /// displace it: the solid zone is imported and the last hatched one is reported left out.
+    #[test]
+    fn hatched_zones_do_not_take_capacity_from_a_later_solid_zone() {
+        let zone = |x: f64, y: f64, fill: &str| {
+            format!(
+                r#"(zone (net "joined") (layer "F.Cu") (fill yes {fill})
+                  (polygon (pts (xy {x} {y}) (xy {} {y}) (xy {} {}) (xy {x} {}))))"#,
+                x + 0.8,
+                x + 0.8,
+                y + 0.3,
+                y + 0.3
+            )
+        };
+        let hatched = (0..board::zones::MAX_ZONES)
+            .map(|index| zone(7.0 + (index % 16) as f64, 8.0 + (index / 16) as f64 * 0.375, "(mode hatch) (hatch_thickness 0.3) (hatch_gap 0.9)"))
+            .collect::<String>();
+        let source = format!("{}{OUTLINE}{hatched}{})", ROUTED_BOARD.strip_suffix(')').unwrap(), zone(20.0, 13.0, ""));
+        let imported = import(super::super::import(SCHEMATIC, "Hatched zones").unwrap(), &source).unwrap();
+        let zones = imported.project.boards().next().unwrap().zones();
+        assert_eq!(zones.len(), board::zones::MAX_ZONES);
+        assert_eq!(zones.iter().filter(|zone| zone.options.hatch.is_none()).count(), 1);
+        assert_eq!(imported.report.notes().filter(|(note, _)| note.contains("native board zone capacity reached")).count(), 1);
+    }
+
     /// Saved reference geometry can corroborate contacts or report a changed physical partition.
     #[test]
     fn compares_cached_zone_contacts_with_native_refill() {

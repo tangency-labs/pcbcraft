@@ -18,7 +18,8 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Transfer eligible zones as native outlines. Promote their net identities in a single graph
+/// Transfer eligible zones as native outlines, allocating the zone and vertex capacity to solid
+/// zones before hatched ones. Promote their net identities in a single graph
 /// pass. An unsupported record leaves no partial layer expansion or persistent net. `record_ids` names
 /// zones without a KiCad UUID and every layer after a zone's first.
 #[allow(clippy::too_many_arguments)]
@@ -42,7 +43,10 @@ pub(super) fn import(
     let mut pending = Vec::new();
     let mut count = 0;
     let mut vertices = 0;
-    for record in source {
+    // Solid zones claim the native capacity first, so hatched zones earlier in the file cannot
+    // displace copper that imported before hatches were supported. The stored order is by ID.
+    let solid_first = source.iter().filter(|record| record.hatch.is_none()).chain(source.iter().filter(|record| record.hatch.is_some()));
+    for record in solid_first {
         let Some(net) = source_net(record.net.as_ref(), names).ok().flatten() else {
             omit(report, record, "missing or inconsistent copper net");
             continue;
