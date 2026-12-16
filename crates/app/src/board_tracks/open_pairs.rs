@@ -67,6 +67,10 @@ pub(super) fn open_pairs(view: BoardView<'_>, pair: &BoardPair) -> Vec<OpenPair>
         let name = view.net_membership_name(membership);
         open_ends(view, |id| name.is_some() && copper.names.get(&id) == name.as_ref())
     });
+    // An optional snap target must not allocate a Cartesian product on fragmented nets.
+    if positive.len().saturating_mul(negative.len()) > 65_536 {
+        return Vec::new();
+    }
     let mut found = Vec::new();
     for a in &positive {
         for b in &negative {
@@ -111,7 +115,7 @@ fn open_ends(view: BoardView<'_>, on_net: impl Fn(Uuid) -> bool) -> Vec<End> {
         let clockwise = arc.direction == pcbcraft_engine::board::arc::Direction::Clockwise;
         for (at, ahead) in [(arc.start, 1.), (arc.end, -1.)] {
             let (x, y) = ((at.x_nm - arc.center.x_nm) as f64, (at.y_nm - arc.center.y_nm) as f64);
-            let sign = if clockwise { -ahead } else { ahead };
+            let sign = if clockwise { ahead } else { -ahead };
             if let Some(onward) = octilinear((-y * sign, x * sign), 10.) {
                 ends.push((arc.id, End { layer: arc.layer, at, onward, width_nm: arc.width_nm }));
             }
@@ -125,6 +129,11 @@ fn open_ends(view: BoardView<'_>, on_net: impl Fn(Uuid) -> bool) -> Vec<End> {
     }
     let on_via: HashSet<_> = vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
     ends.retain(|(_, End { layer, at, .. })| met[&(*layer, at.x_nm, at.y_nm)] == 1 && !on_via.contains(&(at.x_nm, at.y_nm)));
+    // Bound the fallback geometry checks after removing exact neighbours.
+    const MAX_PROBES: usize = 2_000_000;
+    if ends.len().saturating_mul(tracks.len() + arcs.len() + vias.len()) > MAX_PROBES {
+        return Vec::new();
+    }
     let free = |id: Uuid, end: &End| {
         let reach = |width_nm: i64| width_nm as f64 / 2.;
         let touched = tracks.iter().any(|track| {
@@ -144,11 +153,24 @@ fn open_ends(view: BoardView<'_>, on_net: impl Fn(Uuid) -> bool) -> Vec<End> {
         return Vec::new();
     }
     let lands: Vec<_> = view.footprints().flat_map(|footprint| footprint.pads).collect();
+    if ends.len().saturating_mul(lands.len()) > MAX_PROBES {
+        return Vec::new();
+    }
     ends.retain(|(_, end)| !lands.iter().any(|pad| pad.copper_land_on(end.layer).is_some_and(|land| land.contains_point(end.at))));
     ends.into_iter().map(|(_, end)| end).collect()
 }
 
 impl OpenPair {
+    /// The positive member must remain on the same side of the run at both ends.
+    pub(super) fn matches_order(&self, pads: [Point; 2], fixed: &[Point]) -> bool {
+        let [a, b] = pads;
+        let [first, next, ..] = fixed else { return true };
+        let heading = ((next.x_nm - first.x_nm).signum(), (next.y_nm - first.y_nm).signum());
+        let start = along_and_beside(b, a, heading).1;
+        let end = along_and_beside(self.ends[1], self.ends[0], self.onward).1;
+        (start >= 0) == (end >= 0)
+    }
+
     /// Whether tracks `pitch_nm` apart, centre to centre, run straight into these: each has to land
     /// on the old one.
     pub(super) fn fits(&self, pitch_nm: i64) -> bool {
@@ -178,7 +200,7 @@ impl OpenPair {
     /// The fixed centerline vertices and steps extended to [`Self::middle`], arriving in the
     /// direction in which the tracks go on.
     ///
-    /// A last vertex almost in line with them is moved into line, along its own leg where it has one:
+    /// A sideways step absorbs a small offset without moving a fixed vertex:
     /// the grid of the new route seldom meets the one of the old. From elsewhere the route runs
     /// straight out of the pads or on from the vertex, turns by 45° and turns again in line with the
     /// tracks. Without room for that, or flipped, it bends once, or a second time `lead_nm` before the
@@ -195,17 +217,11 @@ impl OpenPair {
         let at = line.len() - 1;
         let (ahead, beside) = along_and_beside(last, to, d);
         if ahead > 0 && beside.abs() <= near_nm {
-            let leg = at.checked_sub(1).filter(|before| !steps.iter().any(|step| step.at == *before));
-            let before = leg.and_then(|before| octilinear(((last.x_nm - line[before].x_nm) as f64, (last.y_nm - line[before].y_nm) as f64), 0.));
-            match before {
-                // At the pads the route may start anywhere between them.
-                _ if at == 0 => line[0] = Point { x_nm: to.x_nm - d.0 * ahead_on(d, ahead), y_nm: to.y_nm - d.1 * ahead_on(d, ahead) },
-                Some(p) if p.0 * d.1 != p.1 * d.0 => {
-                    let t = beside / (p.0 * d.1 - p.1 * d.0);
-                    line[at] = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
-                }
-                _ if beside != 0 => steps.push(SidewaysStep { at, early: flipped }),
-                _ => {}
+            // Only the unfixed start between the pads can move to meet the centreline.
+            if at == 0 {
+                line[0] = Point { x_nm: to.x_nm - d.0 * ahead_on(d, ahead), y_nm: to.y_nm - d.1 * ahead_on(d, ahead) };
+            } else if beside != 0 {
+                steps.push(SidewaysStep { at, early: false });
             }
             line.push(to);
             return (line, steps);
@@ -372,13 +388,16 @@ mod tests {
         assert_eq!(course(&[near], (1, 0)), [near, p(10_000_000, 1_500_000), end]);
     }
 
-    /// A last vertex that misses the line by a grid rounding moves along its own leg, the start
-    /// moves freely, and a run that already goes that way steps over.
     #[test]
-    fn a_vertex_almost_in_line_is_moved_into_line() {
+    fn a_nearby_fixed_vertex_stays_put() {
         let end = p(10_000_000, 5_000_000);
-        assert_eq!(course(&[p(2_000_000, 1_000_000), p(9_995_000, 1_000_000)], true), [p(2_000_000, 1_000_000), p(10_000_000, 1_000_000), end]);
-        assert_eq!(course(&[p(8_000_000, 1_000_000), p(9_995_000, 2_995_000)], false), [p(8_000_000, 1_000_000), p(10_000_000, 3_000_000), end]);
+        for last in [p(9_995_000, 1_000_000), p(9_995_000, 2_995_000)] {
+            let fixed = [p(2_000_000, 1_000_000), last];
+            assert_eq!(course(&fixed, true), [fixed[0], last, end]);
+        }
+        let fixed = [p(0, 0), p(0, 1)];
+        assert!(down().matches_order(down().ends, &fixed));
+        assert!(!down().matches_order([down().ends[1], down().ends[0]], &fixed));
         assert_eq!(course(&[p(10_005_000, 1_000_000)], false), [p(10_000_000, 1_000_000), end]);
         let straight = [p(9_995_000, 1_000_000), p(9_995_000, 2_000_000)];
         let (line, steps) = down().course(&straight, &[], Approach { flipped: false, ..APPROACH });

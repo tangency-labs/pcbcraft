@@ -7,7 +7,7 @@ use crate::{
     CommandError, Project,
     board::{
         arc::ArcTrack,
-        clearance::{ClearanceQuery, ObjectKind},
+        clearance::{ClearanceQuery, ObjectKind, index::Tree},
         drc::{Outline, edge_gap},
         footprint_rule_area::{CopperKeepouts, Restriction},
         geometry::Contour,
@@ -55,6 +55,7 @@ struct Surroundings<'a> {
     joined: BTreeMap<String, (Vec<usize>, usize)>,
     /// Where other copper is joined to a track's centerline, by layer; a via is on every layer.
     joints: Vec<(Point, Option<Uuid>)>,
+    joint_index: Tree,
 }
 
 /// Round the corners of `route`, the segments that a new path added to `candidate`, in path
@@ -230,13 +231,28 @@ impl<'a> Surroundings<'a> {
         for object in query.objects().iter().filter(|object| object.kind == ObjectKind::Pad) {
             joints.extend(object.layers.iter().map(|layer| (object.at, Some(*layer))));
         }
-        Ok(Self { outline: view.outline_edges(), rules: source.effective.values, query, keepouts, own, joined, joints })
+        let joint_index = Tree::new(
+            joints
+                .iter()
+                .map(|(p, _)| {
+                    let (x, y) = (p.x_nm as f64, p.y_nm as f64);
+                    [x, y, x, y]
+                })
+                .collect(),
+        );
+        Ok(Self { outline: view.outline_edges(), rules: source.effective.values, query, keepouts, own, joined, joints, joint_index })
+    }
+
+    /// Only joints near the removed portion can be lost when a turn is rounded.
+    fn nearby(&self, a: Point, b: Point) -> impl Iterator<Item = &(Point, Option<Uuid>)> {
+        let bounds = [a.x_nm.min(b.x_nm) as f64, a.y_nm.min(b.y_nm) as f64, a.x_nm.max(b.x_nm) as f64, a.y_nm.max(b.y_nm) as f64];
+        self.joint_index.candidates(bounds, JOINT_NM + 2.).into_iter().map(|i| &self.joints[i])
     }
 
     fn held(&self, corner: &Corner) -> bool {
         // The corner's own two segments end here; anything else that does holds the corner.
         let held = |(at, layer): &&(Point, Option<Uuid>)| *at == corner.at && layer.is_none_or(|layer| layer == corner.layer);
-        self.joints.iter().filter(held).take(3).count() > 2
+        self.nearby(corner.at, corner.at).filter(held).take(3).count() > 2
     }
 
     /// The arc of the largest radius up to `largest` that `corner` can take, or `None` when it
@@ -306,7 +322,7 @@ impl<'a> Surroundings<'a> {
                     && along < length
                     && (norm(from).powi(2) - along * along).max(0.).sqrt() <= JOINT_NM
             };
-            if self.joints.iter().any(holds) {
+            if self.nearby(tangent, corner.at).any(holds) {
                 return Ok(false);
             }
         }

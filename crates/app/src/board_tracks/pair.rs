@@ -151,11 +151,32 @@ impl Draft {
                     exit: if side_by_side { (0, 1) } else { (1, 0) },
                 };
                 match self.points.split_first() {
-                    Some((_, from_join)) if !from_join.is_empty() => open.course(from_join, &shifted(&self.steps, -1), approach),
+                    Some((_, from_join)) if !from_join.is_empty() => {
+                        let steps = shifted(&self.steps, -1);
+                        if self.changes.last().is_some_and(|(vertex, _)| vertex + 1 == self.points.len())
+                            && let Some((x, y)) = super::course::incoming(from_join, &steps, style.sizes)
+                        {
+                            let mut fixed = from_join.to_vec();
+                            let last = from_join[from_join.len() - 1];
+                            let lead = Point {
+                                x_nm: last.x_nm + (lead_nm as f64 * x).round() as i64,
+                                y_nm: last.y_nm + (lead_nm as f64 * y).round() as i64,
+                            };
+                            if lead != open.middle() {
+                                fixed.push(lead);
+                            }
+                            return open.course(&fixed, &steps, approach);
+                        }
+                        open.course(from_join, &steps, approach)
+                    }
                     _ => open.course(&self.points, &self.steps, approach),
                 }
             }
         }
+    }
+
+    fn matches_order(&self, open: &OpenPair) -> bool {
+        open.matches_order([self.start.positive.center, self.start.negative.center], self.points.get(1..).unwrap_or_default())
     }
 
     /// The layer the route is on after its last via pair; the starting layer without one.
@@ -768,7 +789,10 @@ fn target_at(
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let hit = pad_at(pointer, camera, rect, view, layer);
     if !hit.as_ref().is_some_and(|hit| hit.over)
-        && let Some(open) = draft.open.iter().find(|open| open.layer == layer && open.fits(pitch_nm) && open.under(pointer, camera, rect))
+        && let Some(open) = draft
+            .open
+            .iter()
+            .find(|open| open.layer == layer && open.fits(pitch_nm) && draft.matches_order(open) && open.under(pointer, camera, rect))
     {
         return (Target::Open(*open), None);
     }
@@ -1319,7 +1343,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         for at in draft
             .open
             .iter()
-            .filter(|open| open.layer.to_string() == draft.current_layer() && open.fits(pair.sizes().pitch_nm))
+            .filter(|open| open.layer.to_string() == draft.current_layer() && open.fits(pair.sizes().pitch_nm) && draft.matches_order(open))
             .flat_map(|open| open.ends)
         {
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));
