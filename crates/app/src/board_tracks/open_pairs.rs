@@ -490,7 +490,8 @@ fn course_into(
         if at == 0 {
             line[0] = Point { x_nm: to.x_nm - d.0 * ahead_on(d, ahead), y_nm: to.y_nm - d.1 * ahead_on(d, ahead) };
         } else if beside != 0 {
-            steps.push(SidewaysStep { at, early: false });
+            // Complete the lateral shift before the row so the last leg enters it straight.
+            steps.push(SidewaysStep { at, early: true });
         }
         line.push(to);
         return (line, steps);

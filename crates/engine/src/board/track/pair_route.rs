@@ -530,12 +530,12 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// or any track or via would come within clearance of other copper or the board edge (the net
 /// class's edge clearance when one applies, as DRC resolves it), the obstacle named.
 pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit, CommandError> {
-    candidate_with_via_bends(source, params, true)
+    candidate_with_via_bends(source, params, true, true)
 }
 
 /// Retry a blocked rounded via approach once with sharp via transitions. All coupled bends,
 /// pad escapes and clearance checks still apply to the second candidate.
-fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -> Result<CandidateEdit, CommandError> {
+fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, round_pads: bool) -> Result<CandidateEdit, CommandError> {
     let project = source.snapshot.as_ref();
     let view = project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let pair_id: Uuid = param(params, "pair")?;
@@ -839,7 +839,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
         // Asked to converge next to the pair, the track skips the step just past the pad.
         let near = converge != Some("pair");
         let rounded = corner_radius_nm
-            .filter(|_| near)
+            .filter(|_| near && (round_pads || converge.is_some()))
             .and_then(|radius| geometry::rounded_escape(at, reach_nm, coupled_end, onward, radius, least_radius_nm))
             .filter(|(points, _)| stays_off(land.as_ref(), points, half_width_nm));
         // The rounded copper is checked, not its sharp corners: an arc keeps farther from copper
@@ -1076,7 +1076,10 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -
     };
     if let Err(error) = check_clearance() {
         if round_vias && own_ends.contains(&None) && matches!(error, CommandError::InvalidParams(_)) {
-            return candidate_with_via_bends(source, params, false);
+            return candidate_with_via_bends(source, params, false, round_pads);
+        }
+        if round_pads && own_ends.iter().any(Option::is_some) && matches!(error, CommandError::InvalidParams(_)) {
+            return candidate_with_via_bends(source, params, round_vias, false);
         }
         return Err(error);
     }

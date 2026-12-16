@@ -1462,10 +1462,11 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         // A free point lined up with the middle of a pair of end or start pads shows the line it is on.
         if !painter.ctx().input(|i| i.modifiers.ctrl)
             && let (Target::Free(at), Some(aim)) = (&target, guide.last())
-            && aim == at
         {
             let start = draft.start.midpoint();
-            for middle in draft.middles.iter().chain([&start]).filter(|middle| *middle != at && (middle.x_nm == at.x_nm || middle.y_nm == at.y_nm)) {
+            for middle in draft.middles.iter().chain([&start]).filter(|middle| {
+                *middle != aim && ((middle.x_nm == at.x_nm && aim.x_nm == at.x_nm) || (middle.y_nm == at.y_nm && aim.y_nm == at.y_nm))
+            }) {
                 pcbcraft_chrome::board::airwire(painter, camera.screen(*aim, rect), camera.screen(*middle, rect));
                 pcbcraft_chrome::board::drawing_target(painter, camera.screen(*middle, rect));
             }

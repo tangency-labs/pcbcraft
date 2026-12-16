@@ -357,14 +357,15 @@ pub fn dimension(p: &Painter, a: Pos2, b: Pos2, offset: Vec2, label: &str) {
 /// labels clear of each other before painting.
 pub fn dimension_label_size(p: &Painter, label: &str) -> Vec2 {
     let t = Tokens::plain();
-    p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text).size() + vec2(t.space_8, t.space_4)
+    p.layout(label.to_owned(), FontId::proportional(t.font_small), t.text, (p.clip_rect().width() - t.space_8).max(1.)).size()
+        + vec2(t.space_8, t.space_4)
 }
 
 /// Draw a dimension value in a small chip centred on `at`, as [`dimension`] and edge-length
 /// labels do. The chip is [`dimension_label_size`] big.
 pub fn dimension_label(p: &Painter, at: Pos2, label: &str) {
     let t = Tokens::plain();
-    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text);
+    let galley = p.layout(label.to_owned(), FontId::proportional(t.font_small), t.text, (p.clip_rect().width() - t.space_8).max(1.));
     let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
     p.rect(rect, t.radius_sm, t.panel, Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     p.galley(rect.center() - galley.size() / 2., galley, t.text);
