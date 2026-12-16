@@ -4134,8 +4134,8 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
 }
 
 /// Route › Pair is a live target: the Route menu row arms the tool, its width and gap are named
-/// ribbon fields that take typed values, and the pair canvas menu's Cancel disarms the tool
-/// without editing the project.
+/// ribbon fields that take typed values, the pair canvas menu names its Finish and Switch layer
+/// rows, and its Cancel disarms the tool without editing the project.
 #[test]
 fn named_route_pair_tool_and_its_size_fields() {
     let mut h = crate::tests::fill_harness();
@@ -4168,6 +4168,9 @@ fn named_route_pair_tool_and_its_size_fields() {
     h.run();
     let finish_pair = format!("canvas_menu:{view}:route_pair:Finish pair");
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":finish_pair})).unwrap_err().contains("disabled"));
+    // Switch layer is a named row too, enabled only while a pair route is in progress.
+    let switch_layer = format!("canvas_menu:{view}:route_pair:Switch layer");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":switch_layer})).unwrap_err().contains("disabled"));
     click_handle(&mut h, &format!("canvas_menu:{view}:route_pair:Cancel"));
     assert!(!h.state().views.active.board.tracks.pair.tool);
     assert_eq!(h.state().session.revision(), revision);
