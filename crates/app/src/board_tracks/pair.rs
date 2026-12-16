@@ -554,7 +554,8 @@ impl PairTool {
     /// new sizes no longer fit.
     fn refit_stub(&mut self) {
         let length_nm = stub_nm(self.sizes());
-        if let Some(draft) = self.draft.as_mut() {
+        // A layer change fixes the via position even if it is on the stub.
+        if let Some(draft) = self.draft.as_mut().filter(|draft| draft.changes.is_empty()) {
             refit_stub(&mut draft.points, length_nm);
         }
     }
@@ -1532,6 +1533,27 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn via_exit_keeps_direction_at_every_radius() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let fixed = [p(0, 0), p(4_000_000, 0)];
+        for radius in [0, 500_000] {
+            let sizes = (200_000, 200_000, radius);
+            let via = |to, flipped, free| {
+                course_from_via(&fixed, &[], to, Style { bend: Bend { flipped, ..Bend::default() }, offset: false, sizes }, free).0
+            };
+            let reachable = p(9_000_000, 2_000_000);
+            let beside = p(6_000_000, 4_000_000);
+            for flipped in [false, true] {
+                assert_eq!(via(reachable, flipped, true)[2..], [p(7_000_000, 0), reachable]);
+                assert_eq!(via(beside, flipped, true)[2..], [p(6_000_000, 0)]);
+                assert_eq!(via(beside, flipped, false).last(), Some(&beside));
+                let behind = p(1_000_000, 2_000_000);
+                assert_eq!(via(behind, flipped, true).last(), Some(&behind));
+            }
+        }
+    }
 
     /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
     /// nothing follows the stub; points past it or beside it extend the route.
