@@ -659,10 +659,13 @@ using or changing the board's rules; see
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to
 `end_positive`/`end_negative`, in one undo step. Bends are mitred so the gap
-stays constant. Pads off the pair's nets, a gap below the clearance between the
-nets, a bend too tight for the pitch and copper or board edge within clearance
-are refused, naming the cause. The reply reports both paths, coupled and fan-in
-lengths and each net's routed length; see
+stays constant. Optional `layer_changes` (as for `pcb.add_tracks`) put a through
+via pair on a centerline vertex and continue on another copper layer. Pads off
+the pair's nets, a gap below the clearance between the nets, a bend too tight
+for the pitch, a via pair without room for its pitch or on a layer no via spans,
+and copper or board edge within clearance are refused, naming the cause. The
+reply reports both paths, coupled and fan-in lengths, the via pairs, lengths
+with via barrels and each net's routed length; see
 [Differential pairs](pcb/route-planning.md#differential-pairs).
 
 `pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`

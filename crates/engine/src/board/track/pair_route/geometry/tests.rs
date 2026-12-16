@@ -103,6 +103,33 @@ fn fans_join_their_track_with_the_smallest_turn() {
     assert_eq!(fans(p(0, 0), p(500, 500), east).len(), 1);
 }
 
+/// `along` stays on the 45° grid and never moves less than asked: an axis step is exact, a
+/// diagonal step moves the same whole number of nanometres on both axes, rounded up.
+#[test]
+fn along_stays_on_the_grid_and_moves_at_least_the_length() {
+    assert_eq!(along(p(0, 0), (1., 0.), 200_000), p(200_000, 0));
+    assert_eq!(along(p(0, 0), (0., -1.), 200_000), p(0, -200_000));
+    let diagonal = along(p(0, 0), direction(p(0, 0), p(-1, 1)), 200_000);
+    assert_eq!(diagonal, p(-141_422, 141_422));
+    assert!(distance(p(0, 0), diagonal) >= 200_000.);
+    assert_eq!(along(p(5, 5), (1., 0.), 0), p(5, 5));
+}
+
+/// A via steps out from its track end at 45°, forward and away from the centerline on its own
+/// side, so the two vias of a pair are the track pitch plus twice the spread apart.
+#[test]
+fn vias_step_out_at_forty_five_degrees_on_their_own_side() {
+    let d = (1., 0.);
+    assert_eq!(via_at(p(0, -200_000), d, Side::Left, 200_000), p(200_000, -400_000));
+    assert_eq!(via_at(p(0, 200_000), d, Side::Right, 200_000), p(200_000, 400_000));
+    assert_eq!(via_at(p(0, 200_000), d, Side::Right, 0), p(0, 200_000));
+    // On a diagonal run the 45° step is along an axis, still `spread` out from the centerline.
+    let d = direction(p(0, 0), p(1, 1));
+    let left = via_at(p(0, 0), d, Side::Left, 100_000);
+    assert_eq!(left, p(141_422, 0));
+    assert!(runs_straight(p(0, 0), p(1, 0), p(5, 0)) && !runs_straight(p(0, 0), p(1, 0), p(2, 1)));
+}
+
 /// Lanes around two corners stay at least their own pitch from each neighbour on every segment,
 /// with unequal pitches, and never drift more than rounding from it.
 #[test]

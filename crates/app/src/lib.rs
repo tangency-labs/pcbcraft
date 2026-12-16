@@ -2336,7 +2336,7 @@ impl PcbApp {
                     if self.views.active.board.tracks.pair.tool {
                         ui.label(dim(if self.views.active.board.tracks.pair.routing() {
                             if self.views.active.board.tracks.pair.joined() {
-                                "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · Backspace undo · Enter or End finish · Esc cancel"
+                                "Route pair · Click to fix a vertex · Click an end pad of the pair to finish there · / flip · V via pair · Backspace undo · Enter or End finish · Esc cancel"
                             } else {
                                 "Route pair · Click where the tracks start running together · / switch where they converge · Backspace undo · Esc cancel"
                             }
@@ -3156,7 +3156,8 @@ impl PcbApp {
             && !egui::Popup::is_any_open(ctx)
             && !ctx.text_edit_focused()
         {
-            let routing = self.views.active.board.tracks.routing();
+            // A single-track or pair route in progress turns the front/back layer keys into a via.
+            let routing = self.views.active.board.tracks.routing() || self.views.active.board.tracks.pair.routing();
             let layer_direction = ctx.input_mut(|input| {
                 if self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_FRONT_LAYER, routing) {
                     Some("front")
@@ -3321,6 +3322,7 @@ impl PcbApp {
                 tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
+                tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
             }
             if self.keymap.consume(ctx, keymap::BOARD_ROUTE) {
                 self.start_route();
@@ -3353,11 +3355,12 @@ impl PcbApp {
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
             } else if self.views.active.board.tracks.pair.tool && !self.views.active.board.tracks.pair.routing() {
-                // The pair tool finishes with Enter or End, as KiCad's does; it places no vias yet.
+                // The pair tool finishes with Enter or End, as KiCad's does, and V places a via pair.
                 let tracks = &mut self.views.active.board.tracks;
                 tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
+                tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
             }
             if self.views.active.board.zones.tool == Some(board_drawing::Tool::Lines) {
                 self.views.active.board.zones.finish_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
