@@ -214,13 +214,8 @@ fn compact(seed: &End, levels: &[Vec<End>]) -> Option<Vec<End>> {
 /// net. Nothing when the board's copper nets cannot be resolved.
 fn open_ends(view: BoardView<'_>, nets: &[usize]) -> Vec<Vec<End>> {
     let Ok(copper) = view.copper_presentation(false) else { return Vec::new() };
-    let mut places = HashMap::new();
-    for (index, membership) in nets.iter().enumerate() {
-        if let Some(name) = view.net_membership_name(*membership) {
-            places.insert(name, index);
-        }
-    }
-    let place = |id: &Uuid| copper.names.get(id).and_then(|name| places.get(name)).copied();
+    let places: HashMap<_, _> = nets.iter().copied().enumerate().map(|(index, membership)| (membership, index)).collect();
+    let place = |id: &Uuid| copper.routed_members.get(id).and_then(|membership| places.get(membership)).copied();
     let mut copper = vec![NetCopper::default(); nets.len()];
     for track in view.tracks() {
         if let Some(index) = place(&track.id) {

@@ -210,7 +210,18 @@ impl Draft {
     /// Compare lanes using the first fixed run or, before the join is fixed, the proposed
     /// run to this row. Both snapping and endpoint markers use this decision.
     fn matches_order(&self, open: &OpenPair, style: Style) -> bool {
-        let pads = [self.start.positive.center, self.start.negative.center];
+        let mut pads = [self.start.positive.center, self.start.negative.center];
+        // A reversal changes left and right relative to the run without crossing the tracks.
+        for &(index, _) in &self.changes {
+            if index > 0 && index + 1 < self.points.len() {
+                let [a, b, c] = [self.points[index - 1], self.points[index], self.points[index + 1]];
+                let (x, y) = (i128::from(b.x_nm - a.x_nm), i128::from(b.y_nm - a.y_nm));
+                let (dx, dy) = (i128::from(c.x_nm - b.x_nm), i128::from(c.y_nm - b.y_nm));
+                if x * dy == y * dx && x * dx + y * dy < 0 {
+                    pads.swap(0, 1);
+                }
+            }
+        }
         if self.points.len() >= 3 {
             return open.matches_order(pads, &self.points[1..]);
         }
@@ -1183,6 +1194,8 @@ pub(super) fn interact(
         && let Some(draft) = &mut state.pair.draft
     {
         state.preparation.cancel();
+        state.pair.target = None;
+        state.pair.off_route = None;
         if draft.back_vertex() {
             out.switch_layer = Some(draft.current_layer().to_owned());
         }

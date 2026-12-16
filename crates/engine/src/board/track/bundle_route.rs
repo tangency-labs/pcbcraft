@@ -116,7 +116,12 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
             // A footprint can repeat a number, so the land on the route's layer goes first. Its copper there
             // can lie away from the pad's own point.
             let named = || placed.pads.iter().filter(|candidate| candidate.number == *pad);
-            let at = match named().find_map(|candidate| candidate.contact_on(layer)) {
+            let mut contacts = named().filter_map(|candidate| candidate.contact_on(layer));
+            let first = contacts.next();
+            if contacts.next().is_some() {
+                return Err(CommandError::InvalidParams(format!("{key}: pad {pad} of {footprint} has multiple contacts on this layer")));
+            }
+            let at = match first {
                 Some(contact) => contact,
                 None => named().next().ok_or_else(|| unknown(format!("pad {pad} of {footprint}")))?.center,
             };

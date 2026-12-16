@@ -97,6 +97,7 @@ impl Candidates {
                 }
             }
         }
+        pads.sort_by_key(|(net, _)| *net);
         Self { pads }
     }
 
@@ -109,7 +110,8 @@ impl Candidates {
     pub(super) fn nearest(&self, net: usize, from: &Pad) -> Result<&Pad, NoEnd> {
         let mut best: Option<((bool, i128), &Pad)> = None;
         let mut tied = None;
-        for (_, pad) in self.pads.iter().filter(|(on, _)| *on == net) {
+        let start = self.pads.partition_point(|(on, _)| *on < net);
+        for (_, pad) in self.pads[start..].iter().take_while(|(on, _)| *on == net) {
             let rank = (pad.footprint != from.footprint, distance2(from.center, pad.center));
             match best {
                 Some((nearest, _)) if rank > nearest => {}
