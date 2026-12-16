@@ -111,9 +111,8 @@ struct Member {
     lands: [Option<PadContour>; 2],
 }
 
-/// Resolve one pad parameter on `layer`: where a track meets it, its address and its copper. The pad must exist, have
-/// copper on the route's layer, and belong to `membership`; each refusal names the parameter,
-/// the pad and its footprint reference, and the nets involved.
+/// Resolve one pad parameter to its contact on `layer`, its address and its copper. The address
+/// must name one land with copper on that layer and the expected net membership.
 fn pad_on_net(
     view: BoardView<'_>,
     query: &ClearanceQuery,
@@ -129,12 +128,13 @@ fn pad_on_net(
         .find(|footprint| footprint.id == footprint_id)
         .ok_or_else(|| CommandError::NotFound(format!("{key}: unknown footprint {footprint_id}")))?;
     let reference = if footprint.reference.is_empty() { footprint_id.to_owned() } else { footprint.reference.to_string() };
-    // A footprint can repeat a number, so the land on the route's layer goes first.
-    let named = || footprint.pads.iter().filter(|pad| pad.number == number);
-    let pad = named()
-        .find(|pad| pad.contact_on(layer).is_some())
-        .or_else(|| named().next())
-        .ok_or_else(|| CommandError::NotFound(format!("{key}: {reference} has no pad {number}")))?;
+    let mut lands = footprint.pads.iter().filter(|pad| pad.number == number);
+    let pad = lands.next().ok_or_else(|| CommandError::NotFound(format!("{key}: {reference} has no pad {number}")))?;
+    if lands.next().is_some() {
+        return Err(CommandError::InvalidParams(format!(
+            "{key}: pad {number} of {reference} has multiple lands. Pair routing requires a pad number with one land."
+        )));
+    }
     let object = query
         .objects()
         .iter()
@@ -903,6 +903,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
             }
         }
     }
+    check_new_drills(view, &members, &via_pairs, via_drill_nm, source.effective.hole_spacing.hole_to_hole_nm)?;
     // The barrel length in use of a via at the route's end. Like `pcb.measure_routes`, it runs
     // between the outermost layers where the via has contact: the arriving track, and any pad, via,
     // track or arc it meets. The checks above refuse copper of any other net there.
@@ -1086,6 +1087,48 @@ impl Session {
         let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Pair routing returned no result.".into()))?;
         self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Pair routing returned no report.".into()))
     }
+}
+
+/// Keep the pair's new via drills out of every existing hole and out of each other, measured
+/// drill edge to drill edge: they may not touch, and keep `hole_to_hole_nm` when the board
+/// sets it. Same-net copper may overlap, so the copper checks do not catch a drill placed in or
+/// beside a drill of its own net.
+///
+/// # Errors
+///
+/// [`CommandError::InvalidParams`] naming the new via and the hole it would reach.
+fn check_new_drills(
+    view: BoardView<'_>,
+    members: &[Member],
+    via_pairs: &[ViaPair],
+    via_drill_nm: i64,
+    hole_to_hole_nm: Option<i64>,
+) -> Result<(), CommandError> {
+    if via_pairs.is_empty() {
+        return Ok(());
+    }
+    let limit = hole_to_hole_nm.unwrap_or(0);
+    let radius = via_drill_nm as f64 / 2.;
+    let new: Vec<(String, Point, PadContour)> = via_pairs
+        .iter()
+        .flat_map(|via| members.iter().zip(via.centers).map(|(member, at)| (member.role.to_string(), at, PadContour::capsule(at, at, radius))))
+        .collect();
+    let existing = crate::board::drc::drilled_holes(view);
+    for (index, (role, at, drill)) in new.iter().enumerate() {
+        let earlier = new[..index].iter().map(|(role, at, contour)| (format!("the new {role} via drill at ({}, {})", at.x_nm, at.y_nm), contour));
+        for (name, contour) in existing.iter().map(|(name, contour)| (format!("hole {name}"), contour)).chain(earlier) {
+            let gap = drill.gap(contour);
+            if gap <= 0. || gap < limit as f64 {
+                let how = if gap <= 0. { "overlap or touch".to_owned() } else { format!("come {gap:.0} nm from") };
+                let rule = if limit > 0 { format!(", inside the {limit} nm hole-to-hole rule") } else { String::new() };
+                return Err(CommandError::InvalidParams(format!(
+                    "the new {role} via drill at ({}, {}) would {how} {name}{rule}; move the via pair",
+                    at.x_nm, at.y_nm
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
