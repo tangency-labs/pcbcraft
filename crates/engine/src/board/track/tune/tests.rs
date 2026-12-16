@@ -308,7 +308,7 @@ fn a_bump_crossing_a_joined_arc_away_from_its_joint_is_refused() {
     // Bumps past the arc's reach leave its contact at the joint, and are planned.
     let length = (segment.end.x_nm - segment.start.x_nm).abs();
     assert!(length > 6_000_000, "the fixture's segment is {length} nm");
-    let clear = json!({"track":middle,"add_length_nm":1_000_000,"amplitude_max_nm":1_500_000,"layout":"packed","side":away,
+    let clear = json!({"track":middle,"add_length_nm":1_000_000,"amplitude_min_nm":300_000,"amplitude_max_nm":1_500_000,"layout":"packed","side":away,
         "from_nm":3_800_000,"to_nm":length - 1_000_000,"dry_run":true});
     tune(&mut s, clear).unwrap();
 }
