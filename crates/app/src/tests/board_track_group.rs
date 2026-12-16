@@ -1,0 +1,373 @@
+//! Route › Track group drives `pcb.route_bundle` through real canvas input: pads are picked by clicks
+//! or a box, the preview is the command's dry run, and finishing is one undo step.
+use super::board_pair_route::{BYSTANDER, PITCH, click_board, crowded_board, footprint_at, geometry, marked, p, pad_center, pair_board};
+use super::board_tracks::{at, tracks};
+use super::*;
+use crate::board_tracks::bundle::{BundleTool, Size};
+use pcbcraft_engine::{ROUTE_BUNDLE, persistence::encode_documents, schematic::Point};
+
+/// The tool's state in the active view.
+fn group<'h>(h: &'h Harness<'_, PcbApp>) -> &'h BundleTool {
+    &h.state().views.active.board.tracks.bundle
+}
+
+/// Two parts whose pads share two nets, with the tool armed from its key.
+fn armed<'a>() -> Harness<'a, PcbApp> {
+    let mut h = pair_board(false);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    assert!(group(&h).tool && !h.state().views.active.board.tracks.tool, "Shift+X arms the group tool only");
+    h
+}
+
+/// Pick both pads of the left part.
+fn pick_left(h: &mut Harness<'_, PcbApp>) {
+    let left = footprint_at(h, 0);
+    for number in ["1", "2"] {
+        let pad = pad_center(h, &left, number);
+        click_board(h, pad);
+        assert_eq!(h.state().message, None);
+    }
+    assert_eq!(group(h).progress(), (2, false));
+}
+
+/// Hover a board point until the tool shows a validated preview for it.
+fn previewed(h: &mut Harness<'_, PcbApp>, point: Point) -> usize {
+    let pos = at(h, point);
+    h.hover_at(pos);
+    h.run();
+    for _ in 0..300 {
+        if let Some(tracks) = group(h).preview_tracks() {
+            return tracks.len();
+        }
+        h.step();
+    }
+    panic!("no preview: {:?}", h.state().views.active.board.tracks.preparation_status());
+}
+
+/// Step until a clicked vertex is no longer pending: its dry run has fixed it or refused it.
+fn settled(h: &mut Harness<'_, PcbApp>) {
+    for _ in 0..300 {
+        if !group(h).fixed_centerline().1 {
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the click never settled");
+}
+
+/// Step until the edit after `revision` is published, giving the copper worker time to prepare it.
+fn published(h: &mut Harness<'_, PcbApp>, revision: u64) {
+    for _ in 0..300 {
+        if h.state().session.revision() != revision {
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let tracks = &h.state().views.active.board.tracks;
+    panic!("not published: committing {}, {:?}, {:?}", tracks.committing(), tracks.preparation_status(), group(h).progress());
+}
+
+/// A click on a far pad finishes every net on its own pad there, as one edit with the tracks that
+/// `pcb.route_bundle` adds for the same request. One Undo removes them.
+#[test]
+fn a_group_routes_like_the_command_in_one_step() {
+    let mut h = armed();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    pick_left(&mut h);
+    assert_eq!(previewed(&mut h, p(0, -2_540_000)), 2, "the tracks follow the pointer once two pads are picked");
+    let up = [p(0, -2_540_000), p(PITCH, -2_540_000)];
+    for at in up {
+        click_board(&mut h, at);
+    }
+    assert_eq!(group(&h).progress(), (2, true));
+    let (left, right) = (footprint_at(&h, 0), footprint_at(&h, PITCH));
+    let end = pad_center(&h, &right, "2");
+    previewed(&mut h, end);
+    click_board(&mut h, end);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    assert!(group(&h).tool && !group(&h).routing(), "the tool stays armed for the next group");
+    let routed = geometry(&tracks(&h));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let params = json!({
+        "layer": h.state().views.active.board.active_layer, "centerline": [p(0, 0), up[0], up[1], p(PITCH, 0)],
+        "gap_nm": board.effective_rules().values.clearance_nm,
+        "starts": [{"footprint":left,"pad":"1"}, {"footprint":left,"pad":"2"}],
+        "ends": [{"footprint":right,"pad":"2"}, {"footprint":right,"pad":"1"}],
+        "expected_revision": h.state().session.revision(),
+    });
+    h.state_mut().session.execute(ROUTE_BUNDLE, &params).unwrap();
+    assert_eq!(geometry(&tracks(&h)), routed);
+}
+
+/// A box picks the pads in it, a click on a picked pad takes it out, and Backspace takes back vertices
+/// before pads. Escape first drops the group, then the tool. Nothing of it edits the board.
+#[test]
+fn pads_are_picked_with_a_box_and_taken_back() {
+    let mut h = armed();
+    let revision = h.state().session.revision();
+    let (from, to) = (at(&h, p(-1_500_000, -1_000_000)), at(&h, p(1_500_000, 1_000_000)));
+    h.hover_at(from);
+    h.run();
+    h.drag_at(from);
+    h.run_steps(2);
+    h.hover_at(from.lerp(to, 0.5));
+    h.run_steps(2);
+    h.hover_at(to);
+    h.run_steps(2);
+    h.drop_at(to);
+    h.run_steps(20);
+    assert_eq!((h.state().message.clone(), group(&h).progress()), (None, (2, false)));
+
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "2");
+    click_board(&mut h, pad);
+    assert_eq!(group(&h).progress(), (1, false), "a second click takes the pad out");
+    click_board(&mut h, p(0, -2_540_000));
+    assert!(h.state().message.as_ref().is_some_and(|message| message.contains("at least two pads")), "{:?}", h.state().message);
+    click_board(&mut h, pad);
+    assert_eq!(h.state().message, None, "an accepted pick clears the notice");
+    click_board(&mut h, p(0, -2_540_000));
+    assert_eq!(group(&h).progress(), (2, true));
+    for left in [(2, false), (1, false), (0, false)] {
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(group(&h).progress(), left);
+    }
+    pick_left(&mut h);
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(group(&h).tool && !group(&h).routing());
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(!group(&h).tool);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
+/// A click whose course the command refuses, here one back along the last run, keeps the fixed
+/// vertices and reports why; the next valid click still extends the route.
+#[test]
+fn a_refused_vertex_keeps_the_route_so_far() {
+    let mut h = armed();
+    pick_left(&mut h);
+    previewed(&mut h, p(0, -2_540_000));
+    click_board(&mut h, p(0, -2_540_000));
+    let (fixed, _) = group(&h).fixed_centerline();
+    assert!(fixed.len() >= 2, "{fixed:?}");
+    click_board(&mut h, p(0, -1_270_000));
+    settled(&mut h);
+    assert!(h.state().message.is_some(), "the refusal is reported");
+    assert_eq!(group(&h).fixed_centerline().0, fixed, "the refused vertex is not fixed");
+    click_board(&mut h, p(PITCH, -2_540_000));
+    settled(&mut h);
+    assert!(group(&h).fixed_centerline().0.len() > fixed.len(), "a valid click still extends the route");
+}
+
+/// Enter pressed while a clicked vertex still waits for its dry run finishes the route once the
+/// vertex is fixed, instead of being dropped with the wait.
+#[test]
+fn enter_while_a_click_waits_finishes_after_it() {
+    let mut h = armed();
+    pick_left(&mut h);
+    let revision = h.state().session.revision();
+    let pos = at(&h, p(0, -2_540_000));
+    h.state_mut().views.active.board.tracks.bundle.hold_click = true;
+    // Stepped by hand: `run` would keep repainting until the dry run answered.
+    h.hover_at(pos);
+    h.run_steps(1);
+    h.drag_at(pos);
+    h.run_steps(1);
+    h.drop_at(pos);
+    h.run_steps(1);
+    assert!(group(&h).fixed_centerline().1, "the click still waits for its dry run");
+    h.key_press(Key::Enter);
+    h.run_steps(1);
+    h.state_mut().views.active.board.tracks.bundle.hold_click = false;
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+}
+
+/// An accepted pick clears only the group's own earlier refusal, never another status message.
+#[test]
+fn a_pick_keeps_a_message_that_the_group_did_not_show() {
+    let mut h = armed();
+    h.state_mut().message = Some("Save failed.".into());
+    let left = footprint_at(&h, 0);
+    let pad = pad_center(&h, &left, "1");
+    click_board(&mut h, pad);
+    assert_eq!(group(&h).progress(), (1, false));
+    assert_eq!(h.state().message.as_deref(), Some("Save failed."), "another tool's message stays");
+}
+
+/// The group's own refusal stays its own when the tool is armed again: the next accepted pick
+/// still clears it.
+#[test]
+fn a_refusal_from_before_rearming_is_cleared_by_the_next_pick() {
+    let mut h = armed();
+    click_board(&mut h, p(0, -5_080_000));
+    let refusal = h.state().message.clone();
+    assert!(refusal.as_deref().is_some_and(|message| message.starts_with("Click the pads")), "{refusal:?}");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    if !group(&h).tool {
+        // The key toggled the tool off; arm it again.
+        h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+        h.run();
+    }
+    assert!(group(&h).tool);
+    assert_eq!(h.state().message, refusal, "arming again leaves the message to the next pick");
+    let pad = pad_center(&h, &footprint_at(&h, 0), "1");
+    click_board(&mut h, pad);
+    assert_eq!((group(&h).progress(), h.state().message.clone()), ((1, false), None));
+}
+
+/// The radius keys round the bends of every track, the sideways key keeps the direction of the route,
+/// and Enter finishes at the last vertex.
+#[test]
+fn a_group_takes_a_radius_and_steps_sideways_while_routing() {
+    let mut h = armed();
+    let revision = h.state().session.revision();
+    pick_left(&mut h);
+    h.state_mut().views.active.board.tracks.bundle.select(Size::Radius, 500_000).unwrap();
+    click_board(&mut h, p(0, -2_540_000));
+    assert_eq!(group(&h).progress(), (2, true));
+    h.key_press(Key::Period);
+    h.run();
+    h.key_press(Key::O);
+    h.run();
+    // Both points must be on the visible canvas, or the click lands on the ribbon.
+    click_board(&mut h, p(1_270_000, -5_080_000));
+    h.key_press(Key::Enter);
+    published(&mut h, revision);
+    assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
+    let board = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().to_vec();
+    let widest = board.iter().map(|arc| (arc.radius_squared_nm2().unwrap() as f64).sqrt() as i64).max().unwrap();
+    assert!(board.len() >= 4 && widest > 500_000, "{} arcs up to {widest}", board.len());
+    // The step is taken late, so it ends in an arc at the last vertex.
+    let up = board.iter().map(|arc| arc.start.y_nm.min(arc.end.y_nm)).min().unwrap();
+    assert!((up + 5_080_000).abs() <= 2, "the tracks end beside the last vertex, to whole nanometres: {up}");
+}
+
+/// A pad of another net can be picked until the route leaves its pads. Then the far pads of the picked
+/// nets are marked as ends, and the other pad is refused with the name of its net.
+#[test]
+fn a_pad_of_another_net_explains_why_the_group_cannot_end_there() {
+    let mut h = crowded_board(false);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::X);
+    h.run();
+    pick_left(&mut h);
+    let [right, other] = [PITCH, BYSTANDER.x_nm].map(|x| footprint_at(&h, x));
+    let wrong = pad_center(&h, &other, "1");
+    let pos = at(&h, wrong);
+    h.hover_at(pos);
+    h.run();
+    assert_eq!(group(&h).off_route(), None, "it can still be picked");
+    assert!(h.state().views.active.board.tracks.end_pads().is_none());
+
+    // Straight on along the pads would squeeze the tracks together, so the route leaves upwards.
+    previewed(&mut h, p(0, -2_540_000));
+    click_board(&mut h, p(0, -2_540_000));
+    settled(&mut h);
+    assert_eq!(group(&h).progress(), (2, true), "{:?}", h.state().message);
+    assert_eq!(marked(&h), [(right.clone(), "1".to_owned()), (right, "2".to_owned())]);
+    h.hover_at(pos);
+    h.run();
+    let reason = group(&h).off_route().expect("the pad is not in the group").to_owned();
+    assert!(reason.ends_with(", not on this group"), "{reason}");
+    click_board(&mut h, wrong);
+    assert_eq!(h.state().message, Some(format!("{reason}. Click an outlined pad to finish there.")));
+    assert_eq!(group(&h).progress(), (2, true));
+
+    // Taken back and started with another pad, the group ends where its new tracks do.
+    for _ in 0..2 {
+        h.key_press(Key::Backspace);
+        h.run();
+    }
+    assert_eq!(group(&h).progress(), (1, false));
+    assert!(h.state().views.active.board.tracks.end_pads().is_none());
+    click_board(&mut h, wrong);
+    // The two pads now lie on a diagonal; the route leaves square to it.
+    previewed(&mut h, p(4_000_000, -4_000_000));
+    click_board(&mut h, p(4_000_000, -4_000_000));
+    settled(&mut h);
+    assert_eq!(group(&h).progress(), (2, true), "{:?}", h.state().message);
+    let ends = marked(&h);
+    assert!(ends.len() == 2 && ends.contains(&(other, "2".to_owned())), "{ends:?}");
+}
+
+/// A menu or chooser open elsewhere pauses the tool but keeps the picked pads and vertices.
+#[test]
+fn an_open_chooser_keeps_the_group() {
+    let mut h = armed();
+    pick_left(&mut h);
+    click_board(&mut h, p(0, -2_540_000));
+    egui::Popup::open_id(&h.ctx, egui::Id::unique("group_chooser_fixture"));
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    h.step();
+    assert_eq!(group(&h).progress(), (2, true));
+    egui::Popup::close_all(&h.ctx);
+    h.run();
+    assert_eq!(group(&h).progress(), (2, true));
+}
+
+/// A group routed from both sides meets in the middle: tracks at about the same distance run straight
+/// into the open ends of the first half, and others spread to them and end exactly on them.
+#[test]
+fn a_group_routed_from_both_sides_meets_in_the_middle() {
+    let mut h = armed();
+    let [left, right] = [0, PITCH].map(|x| footprint_at(&h, x));
+    let (middle, line) = (PITCH / 2, -2_547_300);
+    let gap = {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values.clearance_nm
+    };
+    let half = json!({
+        "layer": h.state().views.active.board.active_layer, "centerline": [p(0, 0), p(0, line), p(middle, line)], "gap_nm": gap,
+        "starts": [{"footprint":left,"pad":"1"}, {"footprint":left,"pad":"2"}],
+        "expected_revision": h.state().session.revision(),
+    });
+    h.state_mut().run(ROUTE_BUNDLE, &half);
+    assert_eq!(h.state().message, None);
+    h.run();
+    let ends = |h: &Harness<'_, PcbApp>| -> Vec<Point> {
+        tracks(h).iter().flat_map(|track| [track.start, track.end]).filter(|end| (end.x_nm - middle).abs() < 10).collect()
+    };
+    assert_eq!(ends(&h).len(), 2);
+    for (gap_nm, radius_nm) in [(gap, 0), (gap, 300_000), (gap * 2, 0), (gap * 2, 300_000)] {
+        let case = format!("gap {gap_nm}, radius {radius_nm}");
+        let revision = h.state().session.revision();
+        let tool = &mut h.state_mut().views.active.board.tracks.bundle;
+        tool.select(Size::Gap, gap_nm).unwrap();
+        tool.select(Size::Radius, radius_nm).unwrap();
+        for number in ["1", "2"] {
+            let pad = pad_center(&h, &right, number);
+            click_board(&mut h, pad);
+            assert_eq!(h.state().message, None, "{case}");
+        }
+        click_board(&mut h, p(PITCH, -2_540_000));
+        assert_eq!(group(&h).progress(), (2, true), "{case}");
+        let beside = p(middle + 50_000, line + 40_000);
+        previewed(&mut h, beside);
+        click_board(&mut h, beside);
+        published(&mut h, revision);
+        assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1), "{case}");
+        let met = ends(&h);
+        assert_eq!(met.len(), 4, "{case}");
+        for end in &met {
+            let near = met.iter().filter(|other| (other.x_nm - end.x_nm).abs() <= 3 && (other.y_nm - end.y_nm).abs() <= 3);
+            assert_eq!(near.count(), 2, "{case}: each new track ends on an old one: {met:?}");
+        }
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(ends(&h).len(), 2, "{case}");
+    }
+}

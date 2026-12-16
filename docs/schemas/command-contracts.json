@@ -5455,6 +5455,11 @@
             "format": "uuid",
             "type": "string"
           },
+          "corner_radius_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "dry_run": {
             "type": "boolean"
           },
@@ -20366,6 +20371,11 @@
             "minItems": 2,
             "type": "array"
           },
+          "corner_radius_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "dry_run": {
             "type": "boolean"
           },
@@ -20448,6 +20458,27 @@
           "layer": {
             "format": "uuid",
             "type": "string"
+          },
+          "sideways_steps": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "maximum": 254,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "early": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            },
+            "maxItems": 255,
+            "type": "array"
           },
           "starts": {
             "items": {
@@ -20642,6 +20673,11 @@
               ]
             },
             "properties": {
+              "corner_radius_nm": {
+                "maximum": 100000000,
+                "minimum": 1,
+                "type": "integer"
+              },
               "layer": {
                 "format": "uuid",
                 "type": "string"
@@ -24050,6 +24086,27 @@
             },
             "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
             "type": "string"
+          },
+          "sideways_steps": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "at": {
+                  "maximum": 254,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "early": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "at"
+              ],
+              "type": "object"
+            },
+            "maxItems": 255,
+            "type": "array"
           },
           "start_converge": {
             "enum": [
