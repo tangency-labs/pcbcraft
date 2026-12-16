@@ -1104,6 +1104,10 @@ board placements. **Layout → Modify menu → Delete** provides the same action
 package assignments are retained for re-placement, and undo restores the original
 placements. Active drawing tools and movement previews keep keyboard ownership.
 
+The **Layers** panel groups board setup and layer actions above the visibility
+checkboxes. In narrow panes the controls stack in one column. If the panel is
+short, scroll up in the layer list to reach the checkboxes.
+
 **Layers → Net names** shows readable pad, via and track names when they fit the
 copper. Each view keeps its own overlay choice; document history is unchanged.
 Accepted PCB names wait for reviewed Update PCB when the schematic has changed.
@@ -1225,6 +1229,13 @@ first. The routing menu has the same switch as **90° corners**, and **Router Se
 corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
 
+**Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
+**.** and **,** make it larger and smaller, and so does the wheel over the canvas with
+**Alt** held. Every corner of
+the route gets the radius, also those already placed. A corner without room or clearance for it gets
+the largest radius that fits, or stays sharp. On boards with teardrops, set the radius to zero before routing bends
+([how it is chosen](pcb/route-planning.md#rounded-corners)).
+
 The route preview uses a lighter shade of each segment's copper layer color. A
 halo shows the default copper clearance (0.2 mm) around the draft tracks and vias.
 Press **V** while routing to drop a through via at the pointer and continue on the
@@ -1236,7 +1247,7 @@ width field sets the pad diameter and drill (0.6 mm and 0.3 mm by default).
 **Backspace** removes the last via, returning to the previous layer, or else the
 last vertex. Right-click a point on the board and choose **Finish track** to
 validate and finish the route at that target. The menu also offers Place next
-section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, 90° corners, and Cancel. **Esc** or **Cancel**
+section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, 90° corners, the two corner radius steps, and Cancel. **Esc** or **Cancel**
 drops the unfinished route, and a second **Esc** exits the tool. The whole route
 is one Undo step. When copper
 joins two terminals of a net, their airwire disappears. A route that would connect
@@ -1451,8 +1462,9 @@ To route both tracks of a saved differential pair together, choose **Layout → 
 or press **6**. Click a pad of the pair, click centerline vertices, and click a pad of the pair
 at the far end to finish there, or press **Enter**, **End** or double-click to finish at the last
 vertex. **Pair width**, **Pair gap** and **Corner radius** sit in the ribbon while the tool is
-armed; a radius of at least half the track width bends both tracks in arcs about one centre, and 0
-keeps the corners sharp. The preview is
+armed. A radius of at least half the track width bends both tracks about one centre if it fits. If a bend is too tight, reduce the radius or lengthen the legs. A radius of 0
+keeps the corners sharp. **.** and **,**, or the wheel over the canvas with **Alt** held, change the radius while
+you route. **O** shifts the route sideways without changing its direction, and back. The preview is
 the command's dry run, and a refusal is explained in the status bar; see
 [Interactive pair routing](pcb/route-planning.md#interactive-pair-routing).
 

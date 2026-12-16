@@ -1254,3 +1254,12 @@ fn pair_matching_saves_under_its_own_board_format() {
     assert_eq!(save(&session), limited);
     assert!(relabel(&limited, "pcbcraft-board/92", "pcbcraft-board/71").contains("parallel run limits require board format"));
 }
+
+#[test]
+fn pairs_can_be_grouped_and_referenced_but_not_tuned_as_single_tracks() {
+    let pair = serde_json::json!({"kind":"pair","pair":"55555555-1111-4111-8111-111111111111"});
+    assert!(super::validate_reference_param(&pair).is_ok());
+    assert!(super::validate_member_param(&pair).is_err());
+    assert_eq!(super::member_schema()["oneOf"].as_array().unwrap().len(), 2);
+    assert_eq!(super::members_schema()["items"]["oneOf"].as_array().unwrap().len(), 3);
+}

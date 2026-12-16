@@ -165,9 +165,10 @@
   [Interactive pair routing](../pcb/route-planning.md#interactive-pair-routing).
 - `pcb.route_bundle` routes 2 to 32 nets side by side along a 45° centerline at a constant gap,
   from pads, vias or track ends and optionally out to matching ends, in one undo step. Orders
-  that would cross, too-tight bends and copper within clearance are refused. No canvas tool or
-  layer changes yet. See
-  [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
+  that would cross, too-tight bends and copper within clearance are refused. Bends can be
+  arcs about one centre, and a segment can step sideways. **Route › Track group** (Shift+X) drives it
+  from the canvas: pick the pads, click centerline vertices and finish on the far pads. No layer
+  changes yet. See [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
   layer and via pairs that hop to another layer and back, each with object IDs and a location.
