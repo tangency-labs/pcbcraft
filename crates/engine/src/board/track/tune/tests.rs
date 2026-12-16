@@ -309,7 +309,7 @@ fn a_bump_crossing_a_joined_arc_away_from_its_joint_is_refused() {
     let length = (segment.end.x_nm - segment.start.x_nm).abs();
     assert!(length > 6_000_000, "the fixture's segment is {length} nm");
     let clear = json!({"track":middle,"add_length_nm":1_000_000,"amplitude_max_nm":1_500_000,"layout":"packed","side":away,
-        "from_nm":4_500_000,"to_nm":length - 500_000,"dry_run":true});
+        "from_nm":3_800_000,"to_nm":length - 1_000_000,"dry_run":true});
     tune(&mut s, clear).unwrap();
 }
 
