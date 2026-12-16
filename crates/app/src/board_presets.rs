@@ -433,8 +433,8 @@ struct SizeRow {
 
 // Several tools share field titles. Keep the originating field with its status text.
 fn routing_error(ui: &egui::Ui, view: ViewId, key: &str, message: &mut Option<String>, error: Option<String>) {
-    let id = egui::Id::new("routing-field-error");
-    let owner = egui::Id::new((view.0, key));
+    let id = egui::Id::unique("routing-field-error");
+    let owner = egui::Id::unique((view.0, key));
     ui.data_mut(|data| {
         if let Some(error) = error {
             data.insert_temp(id, (owner, error.clone()));
