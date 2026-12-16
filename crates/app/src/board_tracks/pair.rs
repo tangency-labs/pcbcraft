@@ -44,9 +44,12 @@
 //! steps. A leg whose 45° or straight part would be shorter than half the pair pitch runs
 //! without it: such a sliver cannot carry two offset tracks, and at the end pads their fans
 //! take up the small offset instead.
-use super::course::{Hit, Pad, Sizes, Style, corner_arc, course_from_via, course_to, distance2, grid_from, pad_at, same_route, with_arcs};
+use super::course::{
+    Candidates, EndPads, Hit, NoEnd, Pad, Refusal, Sizes, Style, corner_arc, course_from_via, course_to, distance2, grid_from, pad_at, same_route,
+    with_arcs,
+};
 use super::planning::Bend;
-use super::radius_step::{CornerRadius, Note};
+use super::radius_step::{CornerRadius, Note, label_at};
 use super::*;
 use pcbcraft_engine::board::track::{
     BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership,
@@ -94,6 +97,8 @@ struct Draft {
     steps: Vec<SidewaysStep>,
     /// The larger class clearance of the two start pads, for the clearance halo.
     clearance_nm: i64,
+    /// The pads it can end on, once found.
+    end_pads: Option<EndPads>,
 }
 
 impl Draft {
@@ -254,6 +259,8 @@ pub(crate) struct PairTool {
     pub(crate) notice: Option<String>,
     /// The latest pointer target, kept when the pointer leaves the canvas.
     target: Option<Target>,
+    /// Why the pad under the pointer cannot end the route, shown at the pointer.
+    off_route: Option<String>,
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
@@ -307,6 +314,7 @@ impl PairTool {
         self.pending_via = None;
         self.draft = None;
         self.target = None;
+        self.off_route = None;
         self.requested = None;
         self.shown = None;
         self.radius.forget_steps();
@@ -391,6 +399,29 @@ impl PairTool {
             key(crate::keymap::BOARD_RADIUS_DOWN, "smaller radius"),
             key(crate::keymap::BOARD_RADIUS_UP, "larger radius"),
         )
+    }
+
+    /// Find the pads with a partner that the route in progress can end on, if not yet done for
+    /// the layer it is on.
+    pub(super) fn find_end_pads(&mut self, view: BoardView<'_>) {
+        let Some(draft) = &mut self.draft else { return };
+        let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return };
+        if draft.end_pads.as_ref().is_none_or(|ends| ends.layer != layer) {
+            let pads = partners(view, layer, &draft.pair, Some(&draft.start));
+            let has_partner = |net, pad: &Pad| draft.pair.role(net).is_some_and(|role| pads.nearest(draft.pair.partner(role), pad).is_ok());
+            draft.end_pads = Some(EndPads::new(layer, &pads, has_partner));
+        }
+    }
+
+    /// The pads the route in progress can end on.
+    pub(super) fn end_pads(&self) -> Option<&EndPads> {
+        self.draft.as_ref()?.end_pads.as_ref()
+    }
+
+    /// Why the pad under the pointer cannot end the route, if it cannot.
+    #[cfg(test)]
+    pub(crate) fn off_route(&self) -> Option<&str> {
+        self.off_route.as_deref()
     }
 
     /// Escape drops an unfinished pair route first, then disarms the tool. Returns false when
@@ -650,34 +681,22 @@ fn on_stub(points: &[Point], at: Point) -> bool {
     dx * py == dy * px && (0..=dx * dx + dy * dy).contains(&(dx * px + dy * py))
 }
 
-/// The partner of `pad`: the pad on board net `membership` with copper on `layer` nearest to
-/// it, among the same footprint's pads when it has any, otherwise among all pads. The pads of
-/// `start`, where the route already begins, are passed over. Refused when there is none, or when
-/// the two nearest are equally near.
-fn partner(view: BoardView<'_>, layer: Uuid, pad: &Pad, membership: usize, start: Option<&Ends>) -> Result<Pad, String> {
-    let (mut same, mut other) = (Vec::new(), Vec::new());
-    for footprint in view.footprints() {
-        let id = footprint.id.clone();
-        for candidate in footprint.pads {
-            let Some(center) = candidate.contact_on(layer).filter(|_| candidate.net_membership == Some(membership)) else { continue };
-            if start.is_some_and(|start| start.contains(&id, &candidate.number)) {
-                continue;
-            }
-            let found = (distance2(pad.center, center), Pad { footprint: id.clone(), number: candidate.number, center });
-            if id == pad.footprint { same.push(found) } else { other.push(found) }
-        }
-    }
-    let mut pool = if same.is_empty() { other } else { same };
-    pool.sort_by_key(|(distance, _)| *distance);
-    let name = view.net_membership_name(membership).unwrap_or_else(|| "the partner net".into());
-    match pool.as_slice() {
-        [] => Err(format!("No pad of {name} has copper on the active layer to pair with this pad.")),
-        [(first, a), (second, b), ..] if first == second => Err(format!(
-            "Pads {} and {} of {name} are equally near this pad, so its partner is ambiguous; start from the {name} pad instead.",
-            a.number, b.number
-        )),
-        [(_, nearest), ..] => Ok(nearest.clone()),
-    }
+/// The pads of `pair` with copper on `layer`, without those of `start`, where the route already begins.
+fn partners(view: BoardView<'_>, layer: Uuid, pair: &BoardPair, start: Option<&Ends>) -> Candidates {
+    Candidates::new(view, layer, |net, pad| pair.role(net).is_some() && !start.is_some_and(|start| start.contains(&pad.footprint, &pad.number)))
+}
+
+/// The partner of `pad` among `pads`: the nearest pad on board net `membership`, of the same footprint if it
+/// has any. Refused when there is none, or when the two nearest are equally near.
+fn partner(view: BoardView<'_>, pads: &Candidates, pad: &Pad, membership: usize) -> Result<Pad, String> {
+    let name = || view.net_membership_name(membership).unwrap_or_else(|| "the partner net".into());
+    pads.nearest(membership, pad).cloned().map_err(|missing| match missing {
+        NoEnd::None => format!("No pad of {} has copper on the active layer to pair with this pad.", name()),
+        NoEnd::Tie(a, b) => format!(
+            "Pads {a} and {b} of {name} are equally near this pad, so its partner is ambiguous; start from the {name} pad instead.",
+            name = name()
+        ),
+    })
 }
 
 /// Place `hit` and `other` by their roles in the pair.
@@ -696,25 +715,27 @@ fn start_ends(view: BoardView<'_>, layer: Uuid, hit: Hit) -> Result<(BoardPair, 
         let name = view.net_membership_name(membership).unwrap_or_else(|| "This pad's net".into());
         format!("{name} is not in a saved differential pair. Save the pair under Rules › Differential pairs, or start on a pad of a saved pair.")
     })?;
-    let other = partner(view, layer, &hit.pad, pair.partner(role), None)?;
+    let other = partner(view, &partners(view, layer, &pair, None), &hit.pad, pair.partner(role))?;
     Ok((pair, ends(role, hit.pad, other)))
 }
 
 /// The target under the pointer: a pad of the pair with copper on the route's current layer,
 /// other than the start pads, ends the route on it and its partner; anything else is a point of
-/// the grid laid from the start midpoint (Ctrl bypasses the grid). The error explains
-/// a pair pad whose partner cannot be found, for a click to report.
-fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<String>) {
+/// the grid laid from the start midpoint (Ctrl bypasses the grid). A click is refused on a
+/// pair pad whose partner cannot be found and on the copper of any other net's pad.
+fn target_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, draft: &Draft, snap_to_grid: bool) -> (Target, Option<Refusal>) {
     let free = Target::Free(grid_from(pointer, camera, rect, draft.start.midpoint(), snap_to_grid));
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let Some(hit) = pad_at(pointer, camera, rect, view, layer) else { return (free, None) };
     if draft.start.contains(&hit.pad.footprint, &hit.pad.number) {
         return (free, None);
     }
-    let Some(role) = hit.membership.and_then(|membership| draft.pair.role(membership)) else { return (free, None) };
-    match partner(view, layer, &hit.pad, draft.pair.partner(role), Some(&draft.start)) {
+    let Some(role) = hit.membership.and_then(|membership| draft.pair.role(membership)) else {
+        return (free, hit.off_route(view, "pair").map(Refusal::OffRoute));
+    };
+    match partner(view, &partners(view, layer, &draft.pair, Some(&draft.start)), &hit.pad, draft.pair.partner(role)) {
         Ok(other) => (Target::Pads(ends(role, hit.pad, other)), None),
-        Err(error) => (free, Some(error)),
+        Err(error) => (free, Some(Refusal::NoEnds(error))),
     }
 }
 
@@ -1055,15 +1076,16 @@ pub(super) fn interact(
                     points,
                     steps: Vec::new(),
                     clearance_nm,
+                    end_pads: None,
                 });
             }
             Err(error) => out.error = Some(error),
         }
         return out;
     };
-    let (target, error) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
-    if let Some(error) = error {
-        out.error = Some(error);
+    let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
+    if let Some(refusal) = refusal {
+        out.error = Some(refusal.message());
         return out;
     }
     match target {
@@ -1114,8 +1136,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         out.error = Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
         return;
     }
-    draft.points.truncate(1);
-    draft.points.extend(points);
+    draft.points = draft.points.first().copied().into_iter().chain(points).collect();
     // The checked steps count from the join; the draft's count from the start pads' midpoint.
     draft.steps = shifted(&steps, 1);
     if finish && draft.points.len() > 3 {
@@ -1170,7 +1191,11 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pair pad whose partner cannot be found is refused, so nothing is previewed there.
         let (target, refusal) = target_at(pointer, camera, rect, view, draft, snap_to_grid);
-        state.pair.target = refusal.is_none().then_some(target);
+        (state.pair.target, state.pair.off_route) = match refusal {
+            None => (Some(target), None),
+            Some(Refusal::OffRoute(reason)) => (Some(target), Some(reason)),
+            Some(Refusal::NoEnds(_)) => (None, None),
+        };
     }
     let pair = &state.pair;
     let request = match &pair.pending_via {
@@ -1200,7 +1225,8 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 /// section in its layer's colour, and its via pairs (all dimmed while a newer request is pending
 /// or was refused), the centerline guide, markers on the start and end pads, and the routing
 /// crosshair at the target. Before a route starts, only the crosshair follows the pointer. A corner
-/// radius that was just stepped shows beside the pointer for a moment.
+/// radius that was just stepped shows beside the pointer for a moment, and so does the reason why the
+/// pad there cannot end the route, for as long as the pointer is on it.
 pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
@@ -1268,7 +1294,10 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(grid_target(pointer, camera, rect, snap_to_grid), rect), false);
     }
     if let Some(pointer) = pointer {
-        pair.note.paint(painter, pointer);
+        match &pair.off_route {
+            Some(reason) => label_at(painter, pointer, reason),
+            None => pair.note.paint(painter, pointer),
+        }
     }
 }
 

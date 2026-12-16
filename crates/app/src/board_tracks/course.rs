@@ -27,6 +27,107 @@ impl Pad {
 pub(super) struct Hit {
     pub(super) pad: Pad,
     pub(super) membership: Option<usize>,
+    /// The pointer is on the pad's copper, not just near its centre.
+    pub(super) over: bool,
+}
+
+impl Hit {
+    /// Why a route cannot go to this pad of another net, for a pointer on its copper; `None` beside
+    /// it, where the route may well pass. `route` is what the tool routes: `pair`, say.
+    pub(super) fn off_route(&self, view: BoardView<'_>, route: &str) -> Option<String> {
+        let number = &self.pad.number;
+        self.over.then(|| match self.membership.and_then(|membership| view.net_membership_name(membership)) {
+            Some(net) => format!("Pad {number} is on {net}, not on this {route}"),
+            None => format!("Pad {number} has no net"),
+        })
+    }
+}
+
+/// Why a click at the pointer is refused.
+pub(super) enum Refusal {
+    /// The pad is on the route, but the other ends cannot be found. Nothing is previewed.
+    NoEnds(String),
+    /// The pad is not on the route. The preview goes on, since the pointer may only pass.
+    OffRoute(String),
+}
+
+impl Refusal {
+    /// What a click reports in the status bar.
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::NoEnds(message) => message,
+            Self::OffRoute(reason) => format!("{reason}. Click an outlined pad to finish there."),
+        }
+    }
+}
+
+/// The pads with copper on one layer that tracks of a route can end on, with their board nets.
+pub(super) struct Candidates {
+    pads: Vec<(usize, Pad)>,
+}
+
+/// Why no pad of a net can be chosen.
+pub(super) enum NoEnd {
+    /// The net has no pad.
+    None,
+    /// The two pads with these numbers are nearest and equally near.
+    Tie(String, String),
+}
+
+impl Candidates {
+    /// The pads on `layer` that `allowed` takes, by board net and pad.
+    pub(super) fn new(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
+        let mut pads = Vec::new();
+        for footprint in view.footprints() {
+            for pad in footprint.pads {
+                let (Some(center), Some(net)) = (pad.contact_on(layer), pad.net_membership) else { continue };
+                let pad = Pad { footprint: footprint.id.clone(), number: pad.number, center };
+                if allowed(net, &pad) {
+                    pads.push((net, pad));
+                }
+            }
+        }
+        Self { pads }
+    }
+
+    /// The pad on board net `net` nearest to `from`: one of the same footprint if it has any.
+    pub(super) fn nearest(&self, net: usize, from: &Pad) -> Result<&Pad, NoEnd> {
+        let mut best: Option<((bool, i128), &Pad)> = None;
+        let mut tied = None;
+        for (_, pad) in self.pads.iter().filter(|(on, _)| *on == net) {
+            let rank = (pad.footprint != from.footprint, distance2(from.center, pad.center));
+            match best {
+                Some((nearest, _)) if rank > nearest => {}
+                Some((nearest, _)) if rank == nearest => tied = tied.or(Some(pad)),
+                _ => (best, tied) = (Some((rank, pad)), None),
+            }
+        }
+        match (best, tied) {
+            (None, _) => Err(NoEnd::None),
+            (Some((_, pad)), Some(other)) => Err(NoEnd::Tie(pad.number.clone(), other.number.clone())),
+            (Some((_, pad)), None) => Ok(pad),
+        }
+    }
+}
+
+/// The pads a route in progress can end on while it is on one layer, by footprint and number.
+#[derive(Clone, Debug)]
+pub(crate) struct EndPads {
+    pub(super) layer: Uuid,
+    pads: BTreeSet<(String, String)>,
+}
+
+impl EndPads {
+    /// The `pads` on `layer` where a click would end the route, as `ends` tells by board net and pad.
+    pub(super) fn new(layer: Uuid, pads: &Candidates, ends: impl Fn(usize, &Pad) -> bool) -> Self {
+        let chosen = pads.pads.iter().filter(|(net, pad)| ends(*net, pad));
+        Self { layer, pads: chosen.map(|(_, pad)| (pad.footprint.clone(), pad.number.clone())).collect() }
+    }
+
+    /// Whether `footprint`'s pad `number` is one of them.
+    pub(crate) fn contains(&self, footprint: &str, number: &str) -> bool {
+        self.pads.iter().any(|(id, pad)| id == footprint && pad == number)
+    }
 }
 
 /// A rounded corner in the report of `pcb.route_pair` or `pcb.route_bundle`.
@@ -309,7 +410,7 @@ pub(super) fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView
             let distance = camera.screen(center, rect).distance(pointer);
             let rank = if over { 0. } else { distance };
             if (over || distance <= SNAP_PX) && best.as_ref().is_none_or(|(nearest, _)| rank < *nearest) {
-                let hit = Hit { pad: Pad { footprint: id.clone(), number: pad.number.clone(), center }, membership: pad.net_membership };
+                let hit = Hit { pad: Pad { footprint: id.clone(), number: pad.number.clone(), center }, membership: pad.net_membership, over };
                 best = Some((rank, hit));
             }
         }

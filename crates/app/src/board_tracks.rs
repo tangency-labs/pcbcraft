@@ -49,6 +49,7 @@ impl DragPolicy {
 }
 
 mod course;
+pub(crate) use course::EndPads;
 use drag::{ClearanceStop, DragBoundary, DragDrop};
 pub(crate) mod bundle;
 pub(crate) mod pair;
@@ -546,6 +547,18 @@ impl State {
     /// The current policy of this pane, independent of board document history.
     pub(super) fn policy(&self) -> (Mode, bool) {
         (self.mode, self.merge_same_net)
+    }
+
+    /// Find the pads that the pair or group route in progress can end on, once for each layer it
+    /// is on.
+    pub(super) fn find_end_pads(&mut self, view: BoardView<'_>) {
+        self.pair.find_end_pads(view);
+        self.bundle.find_end_pads(view);
+    }
+
+    /// The pads found by [`Self::find_end_pads`].
+    pub(super) fn end_pads(&self) -> Option<&EndPads> {
+        self.pair.end_pads().or_else(|| self.bundle.end_pads())
     }
 
     /// Existing board objects blocking the active Highlight route or a validated segment drag.

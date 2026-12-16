@@ -1,8 +1,8 @@
 //! Round the corners of one new route while it is added (#910). Every corner gets the requested
-//! radius, or the largest one that fits there; a corner without room for any stays sharp. So a
+//! radius, or the largest clear radius found; a corner without room for any stays sharp. So a
 //! corner radius never refuses a route that is accepted with sharp corners.
 
-use super::{CLEARANCE_SLACK_NM, Corner, Planned, Radius, check_radius, dot, norm, plan_arc, rounded, shorten, vector};
+use super::{CLEARANCE_SLACK_NM, Corner, Planned, Radius, Remainders, check_radius, dot, norm, plan_arc, rounded, shorten, vector};
 use crate::{
     CommandError, Project,
     board::{
@@ -23,8 +23,11 @@ use std::{
 };
 use uuid::Uuid;
 
-/// How often the search for the largest radius that keeps its distances halves what is left.
-const SEARCH_STEPS: usize = 10;
+/// Sample across the full radius range before refining the highest clear sample.
+/// This bounds the work per blocked bend even on a board with many obstacles.
+const RADIUS_BANDS: i64 = 16;
+/// Eight more halvings give a resolution of about 1/4096 of the original range.
+const SEARCH_STEPS: usize = 8;
 /// How near to the start of an arc a pad, a via or a track end may lie and still meet it there.
 const JOINT_NM: f64 = 4.;
 
@@ -35,8 +38,8 @@ pub(in crate::board) struct RouteCorners {
     pub(in crate::board) arcs: Vec<(Uuid, Uuid)>,
     /// Segments that the arcs at both their ends use up.
     pub(in crate::board) removed: BTreeSet<Uuid>,
-    /// Corners that did not get the requested radius, in path order: where, and the radius they
-    /// got, 0 for a corner that stays sharp.
+    /// Corners that did not get the requested radius, in path order: vertex index,
+    /// position and applied radius, with 0 for a corner that stays sharp.
     pub(in crate::board) reduced: Vec<(usize, Point, i64)>,
 }
 
@@ -102,11 +105,11 @@ pub(in crate::board) fn round_route(
         }
         planned.extend(plan);
     }
-    result.reduced.sort_by_key(|(vertex, _, _)| *vertex);
+    result.reduced.sort_unstable_by_key(|(vertex, _, _)| *vertex);
     if planned.is_empty() {
         return Ok((None, result));
     }
-    let (left, dropped) = shorten(&segments, &planned, Radius::Nm(radius_nm), super::Remainders::Preserve, |track| format!("track {}", track.id))?;
+    let (left, dropped) = shorten(&segments, &planned, Radius::Nm(radius_nm), Remainders::Preserve, |track| format!("track {}", track.id))?;
     result.removed = dropped.keys().map(|&index| segments[index].id).collect();
     result.arcs = planned.iter().map(|plan| (plan.arc.id, segments[plan.corner.incoming.0].id)).collect();
     let mut next = candidate.clone();
@@ -149,7 +152,7 @@ pub fn preview(segments: &[Track], radius_nm: i64, known: &[(usize, i64)]) -> Ro
             plan_arc(corner, centre, rounded(centre), (radius, 0.), crate::fresh_id().ok()?).ok()
         })
         .collect();
-    let Ok((left, dropped)) = shorten(segments, &planned, Radius::Nm(radius_nm), super::Remainders::Preserve, |_| String::new()) else {
+    let Ok((left, dropped)) = shorten(segments, &planned, Radius::Nm(radius_nm), Remainders::Preserve, |_| String::new()) else {
         return RoutePreview { segments: segments.iter().cloned().map(Some).collect(), arcs: Vec::new() };
     };
     let mut left = left.into_iter();
@@ -250,23 +253,39 @@ impl<'a> Surroundings<'a> {
         if let Some(plan) = plan(largest)? {
             return Ok(Some(plan));
         }
-        // A shorter chord cannot be exported. Start the search above that lower bound.
+        // Clearance does not shrink steadily with the radius: copper can block a middle radius
+        // while a larger arc passes beside it. So the radius steps down from the largest by a
+        // sixth at a time, and the first one that fits is then refined towards the step above it.
         let chord = super::super::fabrication::MIN_ARC_CHORD_NM as f64;
         let minimum = (chord / (2. * (corner.deflection() / 2.).sin())).ceil() as i64;
         let smallest = minimum.max((corner.width_nm + 1) / 2);
-        let (mut low, mut high, mut best) = (smallest, largest, None);
-        for _ in 0..SEARCH_STEPS {
-            if high - low < 2 {
-                break;
-            }
-            let middle = low + (high - low) / 2;
-            match plan(middle)? {
-                Some(found) => (low, best) = (middle, Some(found)),
-                None => high = middle,
-            }
+        // Obstacles can block disjoint ranges. Search from large to small so a blocked
+        // midpoint cannot rule out every larger arc. Always include the minimum legal radius.
+        if smallest >= largest {
+            return Ok(None);
         }
-        // The search stops above the smallest radius without trying it.
-        if best.is_none() && smallest < largest { plan(smallest) } else { Ok(best) }
+        let step = (largest - smallest - 1) / RADIUS_BANDS + 1;
+        let mut high = largest;
+        while high > smallest {
+            let mut low = (high - step).max(smallest);
+            if let Some(mut best) = plan(low)? {
+                for _ in 0..SEARCH_STEPS {
+                    if high - low < 2 {
+                        break;
+                    }
+                    let middle = low + (high - low) / 2;
+                    if let Some(found) = plan(middle)? {
+                        low = middle;
+                        best = found;
+                    } else {
+                        high = middle;
+                    }
+                }
+                return Ok(Some(best));
+            }
+            high = low;
+        }
+        Ok(None)
     }
 
     /// Whether an arc keeps what its sharp corner had: every joint and contact, and the distance

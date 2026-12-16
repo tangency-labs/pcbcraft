@@ -695,6 +695,8 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
 4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
    the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
    Clicked before the join, the centerline runs from the start pads' midpoint instead.
+   The pads the pair can end on are outlined while you route. On a pad of another net the pointer
+   says which net it is, and a click there is refused instead of fixing a vertex.
    **Enter** or **End** finishes at the fixed vertices without end pads; a double-click on a free
    point past the join's stub fixes that point first and finishes there. A double-click on the
    join or its stub, with nothing routed after it yet, finishes nothing.
@@ -706,7 +708,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    last vertex together with any via pair on it. The preview chooses the leg order that keeps
    the centerline straight through the vias, even with sharp corners. If neither order works,
    a free point ahead of the vias snaps onto the incoming line. For a destination pad that
-   requires an immediate turn, click straight ahead first, then route to the pad.
+   requires an immediate turn, click straight ahead first, then route to the pad. The line
+   arrives diagonally when its 45° leg comes last: press **/** before **V** to bend first and
+   reach the vias on the straight leg.
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
 the centerline and markers on the pads.
@@ -748,15 +752,16 @@ pass every board check, which includes the limit of 4,096 arcs on a board:
 - Two corners that share a segment too short for both give up the same part of their radii. The
   first and the last segment keep half a track width, so the track leaves a pad straight.
 - An arc lies inside its corner. Where it would come too near other copper or the board edge, or
-  enter an area that forbids tracks, the corner gets the largest radius that does not. A distance
-  that the sharp corner already fell short of does not count against the arc.
+  enter an area that forbids tracks, the router samples smaller radii from largest to smallest
+  and refines the first clear result. A narrow gap between obstacles can fall between samples.
+  A distance that the sharp corner already fell short of does not count against the arc.
 - An arc never cuts away a joint: a via, a pad centre or the end of another track on a leg stays
   on the track.
 - A corner stays sharp where the width changes, where the path doubles back, where other copper ends
   on it, and where no radius of at least half the track width fits. A vertex with a layer change has
   its via and is not a corner.
 
-The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner’s zero-based `vertex` and position `at` where the radius
+The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `vertex` (zero-based index into `points`) and position `at` where the radius
 is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
 radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
@@ -845,7 +850,8 @@ on the view's copper worker, and finishing is one undo step.
    corners, **O** steps sideways, and **.**, **,** or the wheel
    over the canvas with **Alt** held change the corner radius.
 3. Click another pad of one of the nets to finish there. Every other net ends on its pad nearest to the
-   clicked one, on the same footprint if it has one there. **Enter**, **End** or a double-click finishes
+   clicked one, on the same footprint if it has one there. The pads of these nets are outlined once the
+   route has left its start, and a click on a pad of another net is refused with the name of its net. **Enter**, **End** or a double-click finishes
    at the last vertex without end pads.
 
 **Backspace** takes back the last vertex, then the last pad. **Esc** drops the group, and a second

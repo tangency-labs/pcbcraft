@@ -883,6 +883,7 @@ pub(super) fn show(
         crate::board_tracks::prepare_preview(&response, camera, project, &mut state.tracks, state.active_layer.as_deref());
     }
     let net_colors = palette.zip(connectivity.as_deref()).map(|(palette, connectivity)| crate::board_appearance::NetColors { palette, connectivity });
+    state.tracks.find_end_pads(project);
     let focus =
         connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), out.net_probe.unwrap_or(highlighted_net)));
     let drag_ends = state.tracks.drag_active().then(|| drag_pad_contacts(project, &state.tracks, &state.hidden_layers));
@@ -936,7 +937,7 @@ pub(super) fn show(
         _ => None,
     };
     let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection.iter().chain(overlays.counterparts));
-    let mut collision_pads = Vec::new();
+    let mut pad_outlines = Vec::new();
     let inks = PadInk {
         copper: color,
         net_colors,
@@ -945,6 +946,7 @@ pub(super) fn show(
         focus,
         drag_ends: drag_ends.as_ref(),
         collisions: state.tracks.routing_collisions(),
+        end_pads: state.tracks.end_pads(),
         net_names: !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY),
     };
     if active_copper.is_some() {
@@ -964,7 +966,7 @@ pub(super) fn show(
             },
             &inks,
             dim_inactive,
-            &mut collision_pads,
+            &mut pad_outlines,
             &mut track_labels,
         );
         crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
@@ -1074,7 +1076,7 @@ pub(super) fn show(
         }
         // Lands lowered beneath the tracks are already painted; a previewed footprint is the
         // working object and keeps full strength on top, as dragged tracks do.
-        inks.apply(&footprint, &mut pads, false, &mut collision_pads);
+        inks.apply(&footprint, &mut pads, false, &mut pad_outlines);
         let reference_bounds = reference_bounds(&p, camera, rect, project, state, &footprint, bounds, appearance);
         let selected = selected_reference.as_ref() == Some(&footprint.id);
         let selected_footprint = state.selection.contains(&footprint.id) || pose.is_some() || selected;
@@ -1154,8 +1156,8 @@ pub(super) fn show(
         crate::board_tracks::paint_draft(&p, &response, camera, project, &mut state.tracks, state.active_layer.as_deref(), appearance);
     }
     crate::board_tracks::paint_collisions(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
-    if !collision_pads.is_empty() {
-        p.extend(collision_pads);
+    if !pad_outlines.is_empty() {
+        p.extend(pad_outlines);
     }
     // Dimensions follow a moved footprint's shown pose, as its airwires do.
     let moved = shown.and_then(|draft| Some((draft, footprints.iter().find(|footprint| footprint.id == draft.footprint)?)));
@@ -2162,6 +2164,8 @@ struct PadInk<'a> {
     focus: Option<CopperFocus<'a>>,
     drag_ends: Option<&'a BTreeMap<uuid::Uuid, Vec<Point>>>,
     collisions: Option<&'a BTreeSet<String>>,
+    /// The pads a pair or group route in progress can end on.
+    end_pads: Option<&'a crate::board_tracks::EndPads>,
     net_names: bool,
 }
 
@@ -2169,9 +2173,10 @@ impl PadInk<'_> {
     /// Apply personal net colors, the inactive-layer dim when `faded`, inspection, net-focus or
     /// track-drag emphasis, routing collisions and the net-name overlay to one footprint's drawn
     /// pads. `pads` may be any subsequence of the footprint's pads in physical order. The dim
-    /// comes before emphasis, so a net highlight multiplies with it. Collision outlines are
-    /// appended to `collision_pads` for painting above all copper.
-    fn apply(&self, footprint: &FootprintView<'_>, pads: &mut [board::PadDrawing], faded: bool, collision_pads: &mut Vec<egui::Shape>) {
+    /// comes before emphasis, so a net highlight multiplies with it. Outlines of collisions and
+    /// of the pads a route can end on are
+    /// appended to `pad_outlines` for painting above all copper.
+    fn apply(&self, footprint: &FootprintView<'_>, pads: &mut [board::PadDrawing], faded: bool, pad_outlines: &mut Vec<egui::Shape>) {
         if let Some(net_colors) = self.net_colors {
             for pad in pads.iter_mut() {
                 if pad.copper.is_some()
@@ -2205,12 +2210,20 @@ impl PadInk<'_> {
                 }
             }
         }
+        if let Some(end_pads) = self.end_pads {
+            for pad in pads.iter().filter(|pad| pad.copper.is_some()) {
+                if end_pads.contains(&footprint.id, &pad.number) {
+                    let accent = pcbcraft_chrome::canvas_scheme::active().selection;
+                    pad_outlines.push(board::pad_outline(pad, egui::Stroke::new(2., accent)));
+                }
+            }
+        }
         if let Some(collisions) = self.collisions {
             for pad in pads.iter_mut() {
                 if pad.copper.is_some() && collisions.contains(&format!("{}:{}", footprint.id, pad.number)) {
                     let color = pcbcraft_chrome::canvas_scheme::active().collision;
                     pad.color = Some(color);
-                    collision_pads.push(board::pad_outline(pad, egui::Stroke::new(1.5, color)));
+                    pad_outlines.push(board::pad_outline(pad, egui::Stroke::new(1.5, color)));
                 }
             }
         }
@@ -2247,7 +2260,7 @@ fn lower_inactive_lands(
     emphasized: impl Fn(&FootprintView<'_>) -> bool,
     ink: &PadInk<'_>,
     faded: bool,
-    collision_pads: &mut Vec<egui::Shape>,
+    pad_outlines: &mut Vec<egui::Shape>,
     labels: &mut board::TrackLabels,
 ) {
     // One buffer for the frame; it grows to the largest footprint's lowered lands.
@@ -2266,7 +2279,7 @@ fn lower_inactive_lands(
             continue;
         }
         *any = true;
-        ink.apply(footprint, &mut lowered, faded, collision_pads);
+        ink.apply(footprint, &mut lowered, faded, pad_outlines);
         for corners in lowered.iter().filter_map(|pad| pad.copper) {
             labels.cover_rect(Rect::from_points(&corners));
         }

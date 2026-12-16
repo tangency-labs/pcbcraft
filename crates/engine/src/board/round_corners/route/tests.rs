@@ -88,13 +88,42 @@ fn corners_share_a_short_segment() {
     assert_eq!(made.iter().map(radius).collect::<Vec<_>>(), [MM, MM]);
     assert_eq!(
         reply["reduced_corners"],
-        json!([{"vertex":1,"at": p(-50., -30.), "radius_nm": MM}, {"vertex":2,"at": p(-50., -28.), "radius_nm": MM}])
+        json!([{"vertex": 1, "at": p(-50., -30.), "radius_nm": MM}, {"vertex": 2, "at": p(-50., -28.), "radius_nm": MM}])
     );
     let tracks: Vec<Uuid> = serde_json::from_value(reply["track_ids"].clone()).unwrap();
     assert_eq!(tracks.len(), 2, "the arcs use up the segment between them");
     let copper = view(&s).copper().unwrap();
     let islands: Vec<_> = tracks.iter().chain(made.iter().map(|arc| &arc.id)).map(|id| copper.island_for(id)).collect();
     assert!(islands.iter().all(|island| island.is_some() && *island == islands[0]), "{islands:?}");
+}
+
+/// Both explicit and newly routed corners keep the short straight piece carrying a tangent branch.
+#[test]
+fn a_straight_remainder_preserves_a_tangent_branch_between_arcs() {
+    let path = [p(-60., -30.), p(-50., -30.), p(-50., -27.999996), p(-60., -27.999996)];
+    let branch = [p(-45., -28.999998), p(-49.75, -28.999998)];
+    for new_route in [true, false] {
+        let mut s = routed_fixture();
+        let layer = copper_layers(&s)[0];
+        let branch = run(&mut s, ADD_TRACKS, json!({"layer":layer,"points":branch,"width_nm":250_000})).unwrap();
+        let branch_id: Uuid = serde_json::from_value(branch["track_ids"][0].clone()).unwrap();
+        let mut route = json!({"layer":layer,"points":path,"width_nm":250_000});
+        if new_route {
+            route["corner_radius_nm"] = json!(MM);
+        }
+        let sharp_or_rounded = run(&mut s, ADD_TRACKS, route).unwrap();
+        if !new_route {
+            run(&mut s, ROUND_CORNERS, json!({"tracks":sharp_or_rounded["track_ids"],"radius_nm":MM})).unwrap();
+        }
+        let board = view(&s);
+        assert_eq!(board.arc_tracks().len(), 2);
+        let from = p(-50., -29.);
+        let to = p(-50., -28.999996);
+        let remainder = board.tracks().iter().find(|track| (track.start, track.end) == (from, to)).expect("four-nanometre remainder");
+        let copper = board.copper().unwrap();
+        let island = copper.island_for(&branch_id).unwrap();
+        assert_eq!(copper.island_for(&remainder.id), Some(island));
+    }
 }
 
 /// A via inside the bend makes that arc smaller, down to the clearance, and leaves the other
@@ -113,7 +142,30 @@ fn an_obstacle_inside_the_bend_takes_a_smaller_radius() {
     let gap = Contour::circular(&made[0]).unwrap().gap(&via);
     assert!(gap >= clearance as f64, "{gap} nm");
     assert!(gap < clearance as f64 + 5_000., "the largest radius that fits: {gap} nm");
-    assert_eq!(reply["reduced_corners"], json!([{"vertex":1,"at": p(-50., -30.), "radius_nm": radius(&made[0])}]));
+    assert_eq!(reply["reduced_corners"], json!([{"vertex": 1, "at": p(-50., -30.), "radius_nm": radius(&made[0])}]));
+}
+
+/// Review of #1523: copper that blocks a middle radius does not rule out a larger one. Here the
+/// requested 10 mm arc hits one via and a 5 mm arc another, while an 8 mm arc passes between them.
+#[test]
+fn a_larger_radius_past_copper_that_blocks_a_middle_one_is_found() {
+    let mut s = routed_fixture();
+    let corner = p(-50., -30.);
+    let vias = [p(-52.928932, -27.071068), p(-51.482929, -28.517071)];
+    for at in vias {
+        run(&mut s, ADD_VIA, json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
+    }
+    let layer = copper_layers(&s)[0];
+    let path = [p(-62., -30.), corner, p(-50., -18.)];
+    let reply = run(&mut s, ADD_TRACKS, json!({"layer": layer, "points": path, "width_nm": 250_000, "corner_radius_nm": 10 * MM})).unwrap();
+    let made = arcs(&s, &reply);
+    assert_eq!(made.len(), 1, "{reply}");
+    assert!(radius(&made[0]) > 6 * MM, "an arc beyond the blocked middle radius: {}", radius(&made[0]));
+    let clearance = s.project().unwrap().board.rules.as_ref().map_or_else(crate::board::rules::Values::default, |rules| rules.values).clearance_nm;
+    for at in vias {
+        let gap = Contour::circular(&made[0]).unwrap().gap(&Contour::capsule(at, at, 300_000.));
+        assert!(gap >= clearance as f64, "{gap} nm from the via at {at:?}");
+    }
 }
 
 /// A corner stays sharp where other copper ends on it, where the width changes and where there is
@@ -127,14 +179,14 @@ fn a_corner_that_cannot_round_stays_sharp() {
     let path = [p(-60., -30.), corner, p(-50., -20.)];
     let reply = rounded(&mut s, &path, MM);
     assert_eq!(reply["arc_ids"], json!([]));
-    assert_eq!(reply["reduced_corners"], json!([{"vertex":1,"at": corner, "radius_nm": 0}]));
+    assert_eq!(reply["reduced_corners"], json!([{"vertex": 1, "at": corner, "radius_nm": 0}]));
     assert_eq!(reply["track_ids"].as_array().unwrap().len(), 2);
 
     let mut s = routed_fixture();
     let layer = copper_layers(&s)[0];
     let widths = json!({"layer": layer, "points": path, "segment_widths_nm": [250_000, 400_000], "corner_radius_nm": MM});
     let reply = run(&mut s, ADD_TRACKS, widths).unwrap();
-    assert_eq!(reply["reduced_corners"], json!([{"vertex":1,"at": corner, "radius_nm": 0}]));
+    assert_eq!(reply["reduced_corners"], json!([{"vertex": 1, "at": corner, "radius_nm": 0}]));
 
     let mut s = routed_fixture();
     let reply = rounded(&mut s, &[p(-60., -30.), corner, p(-50., -29.8)], MM);
@@ -207,6 +259,26 @@ fn the_preview_draws_the_route_the_command_adds() {
     assert_eq!(known.arcs[0].0, 2, "a corner known to stay sharp has no arc");
 }
 
+/// Two visits to the same board point on different layers keep independent preview radii.
+#[test]
+fn a_reduced_vertex_on_one_layer_does_not_change_a_revisited_point() {
+    let path = [p(0., 0.), p(5., 0.), p(5., 5.), p(5., 0.), p(10., 0.)];
+    let segments: Vec<_> = path
+        .windows(2)
+        .enumerate()
+        .map(|(index, ends)| Track {
+            id: Uuid::nil(),
+            locked: false,
+            layer: Uuid::from_u128(if index < 2 { 1 } else { 2 }),
+            width_nm: 250_000,
+            start: ends[0],
+            end: ends[1],
+        })
+        .collect();
+    let drawn = preview(&segments, MM, &[(1, 0)]);
+    assert_eq!(drawn.arcs.iter().map(|(vertex, _)| *vertex).collect::<Vec<_>>(), [3]);
+}
+
 /// A dry run lists the corners that get less than the radius and changes nothing. Loop removal,
 /// which cannot follow arcs, is refused and names the two steps that work.
 #[test]
@@ -223,12 +295,28 @@ fn a_dry_run_lists_reduced_corners_and_loop_removal_is_refused() {
     let reply = run(&mut s, ADD_TRACKS, route(json!({"dry_run": true}))).unwrap();
     assert_eq!(
         reply["reduced_corners"],
-        json!([{"vertex":1,"at": p(-50., -30.), "radius_nm": MM}, {"vertex":2,"at": p(-50., -28.), "radius_nm": MM}])
+        json!([{"vertex": 1, "at": p(-50., -30.), "radius_nm": MM}, {"vertex": 2, "at": p(-50., -28.), "radius_nm": MM}])
     );
     assert!(reply.get("arc_ids").is_none() && reply.get("track_ids").is_none(), "nothing was created: {reply}");
     let refused = run(&mut s, ADD_TRACKS, route(json!({"remove_loops": true}))).unwrap_err().to_string();
     assert!(refused.contains("Omit remove_loops") && !refused.contains("pcb.round_track_corners"), "{refused}");
     assert_eq!(s.revision(), revision);
+}
+
+/// Two vias block the requested radius and the midpoint, leaving a larger clear interval between them.
+#[test]
+fn an_obstructed_midpoint_does_not_hide_a_larger_clear_arc() {
+    let mut s = routed_fixture();
+    for offset in [2.928932, 1.482929] {
+        let at = p(-50. - offset, -30. + offset);
+        run(&mut s, ADD_VIA, json!({"at": at, "via_diameter_nm": 600_000, "via_drill_nm": 300_000})).unwrap();
+    }
+    let layer = copper_layers(&s)[0];
+    let points = [p(-70., -30.), p(-50., -30.), p(-50., -10.)];
+    let reply = run(&mut s, ADD_TRACKS, json!({"layer": layer, "width_nm": 250_000, "points": points, "corner_radius_nm": 10 * MM})).unwrap();
+    let made = arcs(&s, &reply);
+    assert_eq!(made.len(), 1);
+    assert!((8 * MM..10 * MM).contains(&radius(&made[0])), "{}", radius(&made[0]));
 }
 
 #[test]

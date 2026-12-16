@@ -28,12 +28,16 @@ fn promote(h: &mut Harness<'_, PcbApp>, symbol: &str, terminal: &str) -> String 
     let revision = h.state().session.revision();
     h.state_mut().run(nets::PROMOTE, &json!({"anchor":{"symbol":symbol,"terminal":terminal},"expected_revision":revision}));
     assert_eq!(h.state().message, None, "promote terminal {terminal}");
-    let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let project = h.state().session.project().unwrap();
+    // Every part here has one symbol, so both are in the same order.
+    let index = project.symbols().iter().position(|candidate| candidate.id() == symbol).unwrap();
+    let component: u64 = project.components().nth(index).unwrap().id().strip_prefix("component-").unwrap().parse().unwrap();
+    let registry = project.inspect_net_registry().unwrap();
     let ids: Vec<_> = registry["nets"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|net| net["anchor"]["kind"] == "terminal" && net["anchor"]["terminal"] == terminal)
+        .filter(|net| net["anchor"]["kind"] == "terminal" && net["anchor"]["object"] == component && net["anchor"]["terminal"] == terminal)
         .map(|net| net["id"].as_str().expect("the promoted net has a persistent ID").to_owned())
         .collect();
     assert_eq!(ids.len(), 1, "one net for terminal {terminal}: {registry}");
@@ -51,6 +55,19 @@ pub(super) fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
 
 /// [`pair_board`] with both parts moved by `origin`, so the left part's pad midpoint is there.
 fn pair_board_at<'a>(pair: bool, origin: Point) -> Harness<'a, PcbApp> {
+    board_with(pair, origin, false)
+}
+
+/// Where [`crowded_board`] has its third part.
+pub(super) const BYSTANDER: Point = Point { x_nm: PITCH / 2, y_nm: 4 * MM };
+
+/// [`pair_board`] with a third part at [`BYSTANDER`], whose two pads share a net of their own.
+pub(super) fn crowded_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
+    board_with(pair, p(0, 0), true)
+}
+
+/// The boards above.
+fn board_with<'a>(pair: bool, origin: Point, bystander: bool) -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -74,6 +91,20 @@ fn pair_board_at<'a>(pair: bool, origin: Point) -> Harness<'a, PcbApp> {
             &json!({"from":{"symbol":symbols[0],"terminal":terminal},"to":{"symbol":symbols[1],"terminal":terminal},"expected_revision":revision}),
         );
         assert_eq!(h.state().message, None, "connect terminal {terminal}");
+    }
+    if bystander {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":20*MM,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":BYSTANDER.x_nm,"y_nm":BYSTANDER.y_nm,"expected_revision":revision + 1}),
+        );
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbol,"terminal":"1"},"to":{"symbol":symbol,"terminal":"2"},"expected_revision":revision + 2}),
+        );
+        assert_eq!(h.state().message, None, "add the third part");
     }
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
@@ -450,6 +481,68 @@ fn a_pad_outside_every_pair_reports_a_status_message() {
     let pair = &h.state().views.active.board.tracks.pair;
     assert!(pair.tool && !pair.routing());
     assert_eq!(h.state().session.revision(), revision);
+}
+
+/// While routing, only the far pads of the pair are marked as ends. A pad of another net names that
+/// net at the pointer, and a click on it says where to go instead of fixing a vertex on it. Just
+/// beside the pad the route goes on as usual.
+#[test]
+fn a_pad_of_another_net_explains_why_the_pair_cannot_end_there() {
+    let mut h = crowded_board(true);
+    h.key_press(Key::Num6);
+    h.run();
+    let [left, right, other] = [0, PITCH, BYSTANDER.x_nm].map(|x| footprint_at(&h, x));
+    assert!(h.state().views.active.board.tracks.end_pads().is_none(), "nothing is marked before the route starts");
+    let start = pad_center(&h, &left, "2");
+    click_board(&mut h, start);
+    let revision = h.state().session.revision();
+    assert_eq!(marked(&h), [(right.clone(), "1".to_owned()), (right, "2".to_owned())]);
+
+    let wrong = pad_center(&h, &other, "1");
+    let pos = at(&h, wrong);
+    h.hover_at(pos);
+    h.run();
+    let reason = h.state().views.active.board.tracks.pair.off_route().expect("the pad is not on the pair").to_owned();
+    assert!(reason.starts_with("Pad 1 is on ") && reason.ends_with(", not on this pair"), "{reason}");
+    click_board(&mut h, wrong);
+    assert_eq!(h.state().message, Some(format!("{reason}. Click an outlined pad to finish there.")));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.fixed_centerline().map(<[_]>::len), Some(1), "no vertex on the pad");
+    assert_eq!(h.state().session.revision(), revision);
+
+    // A join the command accepts: a click now waits for its dry run, and a join along the start
+    // pads' axis is refused because one track would pass the other pad.
+    let pos = at(&h, p(0, -2 * MM));
+    h.hover_at(pos);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.pair.off_route(), None);
+    click_board(&mut h, p(0, -2 * MM));
+    assert_eq!(h.state().message, None, "the next vertex takes the message away");
+
+    // On the other layer these pads have no copper to end on.
+    h.hover_at(pos);
+    h.run();
+    h.key_press(Key::V);
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(marked(&h), []);
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(marked(&h).len(), 2);
+}
+
+/// The pads marked as ends of the route in progress, by footprint and number.
+pub(super) fn marked(h: &Harness<'_, PcbApp>) -> Vec<(String, String)> {
+    let ends = h.state().views.active.board.tracks.end_pads().expect("a route is in progress");
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let pads = board.footprints().flat_map(|footprint| {
+        let id = footprint.id.clone();
+        footprint.pads.into_iter().map(move |pad| (id.clone(), pad.number))
+    });
+    let mut marked: Vec<_> = pads.filter(|(footprint, number)| ends.contains(footprint, number)).collect();
+    marked.sort();
+    marked
 }
 
 /// A validated preview belongs to its request: moving the pointer withdraws it until the new
