@@ -318,3 +318,35 @@ fn an_obstructed_midpoint_does_not_hide_a_larger_clear_arc() {
     assert_eq!(made.len(), 1);
     assert!((8 * MM..10 * MM).contains(&radius(&made[0])), "{}", radius(&made[0]));
 }
+
+#[test]
+fn a_held_corner_releases_its_share_to_the_next_bend() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let corner = p(-50., -30.);
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"points":[p(-45.,-35.),corner]})).unwrap();
+    let reply = rounded(&mut s, &[p(-60., -30.), corner, p(-50., -28.), p(-40., -28.)], 1_500_000);
+    assert_eq!(arcs(&s, &reply).iter().map(radius).collect::<Vec<_>>(), [1_500_000]);
+}
+
+#[test]
+fn checked_radii_distinguish_repeated_positions_on_different_layers() {
+    let s = routed_fixture();
+    let layers = copper_layers(&s);
+    let path = [p(-60., -30.), p(-50., -30.), p(-50., -20.), p(-40., -20.), p(-40., -30.), p(-50., -30.), p(-50., -40.)];
+    let segments: Vec<_> = path
+        .windows(2)
+        .enumerate()
+        .map(|(i, ends)| Track {
+            id: Uuid::nil(),
+            locked: false,
+            layer: layers[usize::from(i >= 3)],
+            width_nm: 250_000,
+            start: ends[0],
+            end: ends[1],
+        })
+        .collect();
+    let drawn = preview(&segments, MM, &[(1, 0)]);
+    assert!(!drawn.arcs.iter().any(|(i, _)| *i == 1));
+    assert!(drawn.arcs.iter().any(|(i, _)| *i == 5));
+}

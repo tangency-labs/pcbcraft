@@ -79,16 +79,26 @@ pub(in crate::board) fn round_route(
     let all = &candidate.board.tracks;
     let segments: Vec<Track> =
         route.iter().filter_map(|id| all.binary_search_by_key(id, |track| track.id).ok().map(|index| all[index].clone())).collect();
-    let corners = corners(&segments, &mut result.reduced);
-    let largest = fitting_radii(&segments, &corners, radius_nm);
+    let mut corners = corners(&segments, &mut result.reduced);
     if corners.is_empty() {
         return Ok((None, result));
     }
     let own: BTreeSet<String> = route.iter().map(Uuid::to_string).collect();
     let surroundings = Surroundings::new(source, candidate, &own)?;
+    // Held corners consume no tangent length. Release their share before fitting neighbors.
+    corners.retain(|corner| {
+        if surroundings.held(corner) {
+            result.reduced.push((corner.outgoing.0, corner.at, 0));
+            false
+        } else {
+            true
+        }
+    });
+    let largest = fitting_radii(&segments, &corners, radius_nm);
+    let capacity = crate::board::arc::MAX_ARCS.saturating_sub(candidate.board.arcs.len());
     let mut planned: Vec<Planned> = Vec::new();
     for (corner, largest) in corners.iter().zip(largest) {
-        let plan = surroundings.largest_arc(corner, &segments, largest)?;
+        let plan = if planned.len() < capacity { surroundings.largest_arc(corner, &segments, largest)? } else { None };
         let radius = plan.as_ref().map_or(0, |plan| plan.radius_nm as i64);
         if radius < radius_nm {
             result.reduced.push((corner.outgoing.0, corner.at, radius));
@@ -126,16 +136,17 @@ pub struct RoutePreview {
 
 /// Draw the corners of a path with `radius_nm`, or with the largest radius that its own segments
 /// have room for. Other copper is not looked at: `known` gives the corners that an answer of
-/// `pcb.add_tracks` for the same radius listed in `reduced_corners`, with the radius each got.
+/// `pcb.add_tracks` for the same radius listed in `reduced_corners`, as zero-based vertex indices with the radius each got, in any order.
 pub fn preview(segments: &[Track], radius_nm: i64, known: &[(usize, i64)]) -> RoutePreview {
-    let corners = corners(segments, &mut Vec::new());
+    let known_radius = |corner: &Corner| known.iter().find(|(vertex, _)| *vertex == corner.outgoing.0).map(|(_, r)| *r);
+    let mut corners = corners(segments, &mut Vec::new());
+    corners.retain(|corner| known_radius(corner) != Some(0));
     let largest = fitting_radii(segments, &corners, radius_nm);
     let planned: Vec<Planned> = corners
         .iter()
         .zip(largest)
         .filter_map(|(corner, largest)| {
-            let radius =
-                known.binary_search_by_key(&corner.outgoing.0, |(vertex, _)| *vertex).map_or(largest, |index| largest.min(known[index].1)) as f64;
+            let radius = known_radius(corner).map_or(largest, |known| largest.min(known)) as f64;
             check_radius(corner.width_nm, radius, Some(corner.at)).ok()?;
             let centre = corner.centre(radius);
             plan_arc(corner, centre, rounded(centre), (radius, 0.), crate::fresh_id().ok()?).ok()
@@ -210,14 +221,15 @@ impl<'a> Surroundings<'a> {
         Ok(Self { outline: view.outline_edges(), rules: source.effective.values, query, keepouts, own, joined, joints })
     }
 
-    /// The largest clear arc found up to `largest`, or `None` when it
-    /// has to stay sharp.
-    fn largest_arc(&self, corner: &Corner, segments: &[Track], largest: i64) -> Result<Option<Planned>, CommandError> {
+    fn held(&self, corner: &Corner) -> bool {
         // The corner's own two segments end here; anything else that does holds the corner.
         let held = |(at, layer): &&(Point, Option<Uuid>)| *at == corner.at && layer.is_none_or(|layer| layer == corner.layer);
-        if self.joints.iter().filter(held).count() > 2 {
-            return Ok(None);
-        }
+        self.joints.iter().filter(held).take(3).count() > 2
+    }
+
+    /// The arc of the largest radius up to `largest` that `corner` can take, or `None` when it
+    /// has to stay sharp.
+    fn largest_arc(&self, corner: &Corner, segments: &[Track], largest: i64) -> Result<Option<Planned>, CommandError> {
         let plan = |radius: i64| -> Result<Option<Planned>, CommandError> {
             let r = radius as f64;
             if radius < 1 || check_radius(corner.width_nm, r, Some(corner.at)).is_err() {

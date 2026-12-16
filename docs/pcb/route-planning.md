@@ -704,10 +704,10 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    single track), as in KiCad's pair router: the pointer's centerline point becomes a fixed
    vertex with a via pair on it, the view's active layer follows and the route continues on the
    other layer. **V** again at the same point takes the pair back. **Backspace** removes the
-   last vertex together with any via pair on it. Keep the centerline straight through the via
-   pair; turning right after it is refused with a status message, so click once straight ahead
-   first. The line arrives diagonally when its 45° leg comes last: press **/** before **V** to bend
-   first and reach the vias on the straight leg.
+   last vertex together with any via pair on it. The preview chooses the leg order that keeps
+   the centerline straight through the vias, even with sharp corners. If neither order works,
+   a free point ahead of the vias snaps onto the incoming line. For a destination pad that
+   requires an immediate turn, click straight ahead first, then route to the pad.
 
 The preview draws both tracks in their layers' colours, the via pairs, their clearance halo,
 the centerline and markers on the pads.
@@ -762,8 +762,7 @@ The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `
 is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
 radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
-refused with a radius, because loop removal does not follow arcs: add the route without one, then
-round it with [`pcb.round_track_corners`](round-corners.md). A board with teardrops refuses a corner radius, as it does every
+refused with a radius, because loop removal does not follow arcs. Omit `remove_loops` for a rounded route. A board with teardrops refuses a corner radius, as it does every
 arc edit, and the `prefix` of a circular guide takes none.
 
 In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the
