@@ -527,6 +527,10 @@ impl PcbApp {
                 (tracks.segment.is_some() || tracks.planning.validation_current() || tracks.pair.routing() || tracks.bundle.routing())
                     && !tracks.preparation.ready()
                     && tracks.preparation.refusal().is_none();
+            let pair_commit = tracks.pair.routing()
+                && tracks.preparation.wanted.as_ref().is_some_and(|wanted| {
+                    wanted.commit && wanted.key.command == pcbcraft_engine::board::track::ROUTE_PAIR && Some(wanted.key.source) == source
+                });
             let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes);
             if let Some(completion) = completion {
                 let mut route = None;
@@ -580,6 +584,9 @@ impl PcbApp {
                     Err(error) => {
                         if let Some(draft) = tracks.retry_route.take().filter(|d| Some(d.source) == source) {
                             tracks.draft = Some(draft);
+                        }
+                        if pair_commit {
+                            tracks.pair.notice = Some(error.clone());
                         }
                         // A Via tool click inside zones of several nets asks for the net at that point.
                         match (tracks.preparation.zone_choices.take(), source) {
