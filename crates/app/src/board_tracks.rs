@@ -1124,24 +1124,29 @@ fn route_target(
 }
 
 /// The KiCad-style two-leg posture from `a` to `b`: one straight run along the major axis and one
-/// 45° diagonal, in either order. Returns the new vertices after `a`, without duplicates.
-fn leg(a: Point, b: Point, diagonal_first: bool) -> Vec<Point> {
+/// 45° diagonal, or one horizontal and one vertical run, in either order. Returns the new vertices
+/// after `a`, without duplicates.
+fn leg(a: Point, b: Point, bend: planning::Bend) -> Vec<Point> {
     let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
     let (adx, ady) = (dx.abs(), dy.abs());
-    if adx == 0 || ady == 0 || adx == ady {
+    if bend.posture.allows(a, b) || a == b {
         return vec![b];
+    }
+    if bend.posture == Posture::Orthogonal {
+        let corner = if bend.flipped { Point { x_nm: a.x_nm, y_nm: b.y_nm } } else { Point { x_nm: b.x_nm, y_nm: a.y_nm } };
+        return vec![corner, b];
     }
     let diagonal = adx.min(ady);
     let diag = (dx.signum() * diagonal, dy.signum() * diagonal);
-    let corner = if diagonal_first { (a.x_nm + diag.0, a.y_nm + diag.1) } else { (b.x_nm - diag.0, b.y_nm - diag.1) };
+    let corner = if bend.flipped { (a.x_nm + diag.0, a.y_nm + diag.1) } else { (b.x_nm - diag.0, b.y_nm - diag.1) };
     vec![Point { x_nm: corner.0, y_nm: corner.1 }, b]
 }
 
 /// Extend fixed vertices with a leg, skipping repeated points.
-fn extended(points: &[Point], to: Point, diagonal_first: bool) -> Vec<Point> {
+fn extended(points: &[Point], to: Point, bend: planning::Bend) -> Vec<Point> {
     let mut path = points.to_vec();
     if let Some(&last) = points.last() {
-        for point in leg(last, to, diagonal_first) {
+        for point in leg(last, to, bend) {
             if path.last() != Some(&point) {
                 path.push(point);
             }
@@ -3040,14 +3045,19 @@ mod tests {
 
     /// Legs are straight when aligned or exactly diagonal, and otherwise turn once at 45°.
     #[test]
-    fn posture_legs_turn_once_at_45_degrees() {
+    fn posture_legs_turn_once() {
+        let [straight, diagonal] = [false, true].map(|flipped| planning::Bend { posture: Posture::Diagonal, flipped });
         let p = |x, y| Point { x_nm: x, y_nm: y };
-        assert_eq!(leg(p(0, 0), p(10, 0), false), vec![p(10, 0)]);
-        assert_eq!(leg(p(0, 0), p(10, 10), false), vec![p(10, 10)]);
-        assert_eq!(leg(p(0, 0), p(10, 4), false), vec![p(6, 0), p(10, 4)]);
-        assert_eq!(leg(p(0, 0), p(10, 4), true), vec![p(4, 4), p(10, 4)]);
-        assert_eq!(leg(p(0, 0), p(-3, -10), false), vec![p(0, -7), p(-3, -10)]);
-        assert_eq!(extended(&[p(0, 0)], p(0, 0), false), vec![p(0, 0)], "a repeated click adds nothing");
+        assert_eq!(leg(p(0, 0), p(10, 0), straight), vec![p(10, 0)]);
+        assert_eq!(leg(p(0, 0), p(10, 10), straight), vec![p(10, 10)]);
+        assert_eq!(leg(p(0, 0), p(10, 4), straight), vec![p(6, 0), p(10, 4)]);
+        assert_eq!(leg(p(0, 0), p(10, 4), diagonal), vec![p(4, 4), p(10, 4)]);
+        assert_eq!(leg(p(0, 0), p(-3, -10), straight), vec![p(0, -7), p(-3, -10)]);
+        assert_eq!(extended(&[p(0, 0)], p(0, 0), straight), vec![p(0, 0)], "a repeated click adds nothing");
+        let [across, down] = [false, true].map(|flipped| planning::Bend { posture: Posture::Orthogonal, flipped });
+        assert_eq!(leg(p(0, 0), p(10, 4), across), vec![p(10, 0), p(10, 4)]);
+        assert_eq!(leg(p(0, 0), p(-10, 10), down), vec![p(0, 10), p(-10, 10)]);
+        assert_eq!(leg(p(0, 0), p(0, 10), across), vec![p(0, 10)]);
     }
 
     /// A refused route start names the width and the copper in the way, so the user does not

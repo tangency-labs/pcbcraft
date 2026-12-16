@@ -678,7 +678,9 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    point and one pitch of the pair leading straight away from the pads, so the next leg can turn.
    With a corner radius the stub is longer by two radii, so the turns at both of its ends fit.
 3. From there the centerline follows the pointer in the single-track posture: a straight leg
-   and a 45° leg, swapped with **/**. Click to fix the vertices up to the pointer;
+   and a 45° leg, swapped with **/**. **Ctrl+/** switches to a horizontal and a vertical leg,
+   with 90° corners, and back, as for single tracks. A leg that would turn back on the route by
+   more than 90° takes the other order. Click to fix the vertices up to the pointer;
    **Backspace** removes the last one, the join last of all. Free points snap to the view's
    grid laid from the midpoint between the points where tracks meet the two pads, normally
    their centres, not from the board origin, so a pair leaves pads whose midpoint is off the
@@ -713,8 +715,8 @@ last accepted preview stays dimmed. A clicked vertex stays pending until its che
 pointer position or revision is not drawn as current, and an edit from another client drops the
 draft. The right-click menu offers **Finish pair**, **Remove last vertex**, **Switch layer**
 (the via pair at the menu's opening point), **Flip pair posture** (**Switch where the tracks
-converge** before the join), **Step sideways** or **Turn towards the pointer**, the two corner
-radius steps and **Cancel**.
+converge** before the join), **90° corners**, **Step sideways** or **Turn towards the pointer**,
+the two corner radius steps and **Cancel**.
 
 **Pair width** and **Pair gap** take the place of the track and via sizes in the ribbon while the
 tool is armed. At each start they
