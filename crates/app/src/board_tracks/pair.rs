@@ -124,6 +124,11 @@ impl Draft {
         self.changes.last().map_or(self.layer.as_str(), |(_, layer)| layer.as_str())
     }
 
+    /// Whether the last fixed vertex has a via pair, so the route must run straight on from it.
+    fn at_via(&self) -> bool {
+        self.changes.last().is_some_and(|(at, _)| *at + 1 == self.points.len())
+    }
+
     /// Remove the last fixed vertex and any via pair on it; removing the stub's end removes the
     /// join with it. Returns whether a via pair was removed, so the view can return to the layer
     /// before it.
@@ -549,7 +554,8 @@ impl PairTool {
     /// new sizes no longer fit.
     fn refit_stub(&mut self) {
         let length_nm = stub_nm(self.sizes());
-        if let Some(draft) = self.draft.as_mut() {
+        // A layer change fixes the via position even if it is on the stub.
+        if let Some(draft) = self.draft.as_mut().filter(|draft| draft.changes.is_empty()) {
             refit_stub(&mut draft.points, length_nm);
         }
     }
@@ -828,21 +834,54 @@ fn centerline(draft: &Draft, target: &Target, style: Style) -> (Vec<Point>, Vec<
     match (draft.points.split_first(), target) {
         (Some((middle, [])), Target::Free(join)) => (join_stub(*middle, *join, stub_nm(style.sizes)).unwrap_or_default(), Vec::new()),
         (Some((_, from_join)), Target::Free(at)) if on_stub(&draft.points, *at) => (from_join.to_vec(), shifted(&draft.steps, -1)),
-        (Some((_, from_join)), _) if !from_join.is_empty() => course_to(from_join, &shifted(&draft.steps, -1), target.point(), style, free),
+        (Some((_, from_join)), _) if !from_join.is_empty() => {
+            course_from(from_join, &shifted(&draft.steps, -1), target.point(), style, free, draft.at_via())
+        }
         _ => course_to(&draft.points, &draft.steps, target.point(), style, free),
     }
 }
 
-/// The draft's vertices and steps extended to `to` as [`course_to`] does, from the join on once
+/// The draft's vertices and steps extended to `to` as [`course_from`] does, from the join on once
 /// there is one, so the leg from the start pads' midpoint to the join is never a bend of the pair.
-fn course(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+/// `via` says that the last vertex has a via pair.
+fn course(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool, via: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
     match points.split_first() {
         Some((start, from_join)) if !from_join.is_empty() => {
-            let (course, steps) = course_to(from_join, &shifted(steps, -1), to, style, extend);
+            let (course, steps) = course_from(from_join, &shifted(steps, -1), to, style, extend, via);
             (std::iter::once(*start).chain(course).collect(), shifted(&steps, 1))
         }
         _ => course_to(points, steps, to, style, extend),
     }
+}
+
+/// As [`course_to`], or as [`from_via`] when `via` says that the last vertex has a via pair.
+fn course_from(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool, via: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    if via { from_via(points, steps, to, style, extend) } else { course_to(points, steps, to, style, extend) }
+}
+
+/// A via must be crossed straight even with sharp corners. Prefer a leg order that reaches
+/// the target. Only project free points ahead of the via when neither order works.
+fn from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, free: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
+    let chosen = course_to(points, steps, to, style, free);
+    let [.., previous, last] = points else { return chosen };
+    let at = points.len() - 1;
+    if chosen.0.len() == points.len() || straight_through(&chosen.0, at) {
+        return chosen;
+    }
+    let other = course_to(points, steps, to, Style { diagonal_first: !style.diagonal_first, ..style }, free);
+    if straight_through(&other.0, at) {
+        return other;
+    }
+    // The incoming leg is horizontal, vertical or 45 degrees.
+    let dx = (last.x_nm - previous.x_nm).signum();
+    let dy = (last.y_nm - previous.y_nm).signum();
+    let dot = (to.x_nm - last.x_nm) * dx + (to.y_nm - last.y_nm) * dy;
+    if !free || dot <= 0 {
+        return chosen;
+    }
+    let ahead = dot / (dx.abs() + dy.abs());
+    let on_line = Point { x_nm: last.x_nm + ahead * dx, y_nm: last.y_nm + ahead * dy };
+    (extended(points, on_line, style.diagonal_first), steps.to_vec())
 }
 
 /// `steps` with each vertex index moved by `by`; a step that would fall before the first vertex is
@@ -1197,7 +1236,7 @@ pub(super) fn interact(
         let (points, steps) = if on_stub(&draft.points, at) || near {
             (draft.points.clone(), draft.steps.clone())
         } else {
-            course(&draft.points, &draft.steps, at, style, true)
+            course(&draft.points, &draft.steps, at, style, true, draft.at_via())
         };
         if points.len() > MAX_CENTERLINE_POINTS + 1 {
             out.error =
@@ -1468,6 +1507,25 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn via_exit_keeps_direction_at_every_radius() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let fixed = [p(0, 0), p(4_000_000, 0)];
+        for radius in [0, 500_000] {
+            let sizes = (200_000, 200_000, radius);
+            let via = |to, diagonal_first, free| from_via(&fixed, &[], to, Style { diagonal_first, offset: false, sizes }, free).0;
+            let reachable = p(9_000_000, 2_000_000);
+            let beside = p(6_000_000, 4_000_000);
+            for flipped in [false, true] {
+                assert_eq!(via(reachable, flipped, true)[2..], [p(7_000_000, 0), reachable]);
+                assert_eq!(via(beside, flipped, true)[2..], [p(6_000_000, 0)]);
+                assert_eq!(via(beside, flipped, false).last(), Some(&beside));
+                let behind = p(1_000_000, 2_000_000);
+                assert_eq!(via(behind, flipped, true).last(), Some(&behind));
+            }
+        }
+    }
 
     /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
     /// nothing follows the stub; points past it or beside it extend the route.

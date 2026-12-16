@@ -3110,11 +3110,6 @@ impl PcbApp {
         self.select(selected);
     }
 
-    /// Route shortcuts only from the addressed view, outside text fields and dialogs. A different
-    /// view leaves the keys unconsumed. Assistant focus suppresses canvas tools.
-    /// On Home, Escape returns to the workspace and the canvas keys do nothing. In the workspace,
-    /// Escape closes the expanded catalog or releases compact search focus before cancelling
-    /// a canvas tool, after popups have priority.
     /// Read the armed pair tool's keys into its requests: the corner radius shortcuts, then Enter
     /// or End to finish, as KiCad's pair router does, Backspace, `/` and V for a via pair. Called
     /// before the board's tool shortcuts while a pair route is in progress, so none of them can
@@ -3133,6 +3128,11 @@ impl PcbApp {
         tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
     }
 
+    /// Route shortcuts only from the addressed view, outside text fields and dialogs. A different
+    /// view leaves the keys unconsumed. Assistant focus suppresses canvas tools.
+    /// On Home, Escape returns to the workspace and the canvas keys do nothing. In the workspace,
+    /// Escape closes the expanded catalog or releases compact search focus before cancelling
+    /// a canvas tool, after popups have priority.
     fn shortcuts(&mut self, ctx: &egui::Context, assistant_keys: bool, view: ViewId) {
         if view != self.views.active.id() || !ctx.input(|input| input.focused) || self.project_action_pending() {
             return;
