@@ -1343,8 +1343,9 @@ mod tests {
                 assert_eq!(via(reachable, flipped, true)[2..], [p(7_000_000, 0), reachable]);
                 assert_eq!(via(beside, flipped, true)[2..], [p(6_000_000, 0)]);
                 assert_eq!(via(beside, flipped, false).last(), Some(&beside));
+                // Behind the via pair the route turns back along the line, to run under itself.
                 let behind = p(1_000_000, 2_000_000);
-                assert_eq!(via(behind, flipped, true).last(), Some(&behind));
+                assert_eq!(via(behind, flipped, true).last(), Some(&p(1_000_000, 0)));
             }
         }
     }
