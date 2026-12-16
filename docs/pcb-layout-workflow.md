@@ -38,7 +38,7 @@ both PCB Layout and the 3D viewer for that layer.
 | --- | --- | --- |
 | Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
-| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment, whole-shape, corner chamfer and numeric dimension edits | Draw, Properties |
+| Draw | Active-layer lines and rectangles, Board Outline circles and arcs, corner chamfers, numeric dimensions and [silkscreen QR codes](pcb/qr-codes.md) | Draw, Properties |
 | Route | Tracks with an explicit width and clearance-aware 45° walkaround, **Shift+Left Click** or **Place next section** (with dimmed-tail preview while holding **Shift** or hovering the button, and **Ctrl+Shift+Click** for off-grid placement) to commit only the first previewed leg. Stable snapping to pads, track ends, circular arc ends and midpoints, and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete. [Circular arcs](pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout) are selected, moved, rotated, deleted and given a width or layer the same way | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
@@ -66,20 +66,43 @@ a selected corner is not between two straight edges, or the outline is not a
 closed chain. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
 describes the shared axis alignment and vertex controls.
 
-While one closed outline is selected, the canvas shows its overall width and
-height outside the shape and the length of each edge, numbered from 0, in the
-board's display units with the same exact text as the **Properties** fields.
-Width and height sit beyond the edge labels so neither hides the other. Edit them in **Properties**: **Width** keeps the left
-side (the right side in a flipped view) and moves everything past the middle on
-the other side, and **Height** keeps the top and moves everything past the
-middle below it, so corner chamfers near the moving side keep their size. **Edge _n_ length** moves only that edge's second
-corner along the edge, and **Corner _n_ X/Y** moves one corner to an exact
-position. Each entry is one undo step. A value that would cross the outline over
-itself, collapse an edge, or touch, cross or swallow another outline or cut-out
-is refused with the reason, and the outline stays as it was. Outlines with more
-than 64 corners show only width and height. The values are applied to the
-outline's corners; the dimensions are not stored as constraints, so a later drag
-does not keep them.
+With **Board Outline** active, choose a tool on **Draw**. For a single
+**Line**, click both endpoints and press **Enter**. For a **Circle**, click
+the center and a point on the rim. For an **Arc**, click the center, the
+start and then the end direction. The shorter sweep is used. Click the
+length, diameter or radius to edit it. A line keeps its first endpoint and
+direction. A circle keeps its center, and an arc keeps its center and sweep.
+Drag the rim of a circle or a standalone arc to resize it. To move the
+whole shape, select it and drag its center handle or press **M**.
+For an open chain, click a segment to edit its length. Its second point
+moves along the segment and the next segment shares that point. Separate
+drawings do not stay connected when you resize them.
+
+**Track / line width** sets the stroke for new drawings. To change an
+existing path, select it and edit **Properties → Line width**. This changes
+every segment's stroke without moving the board edge. A hairline has no
+physical stroke width. Use the button beside **Hairline** to apply the
+current width before editing it.
+
+Select a closed, straight-sided outline to see its overall width and height.
+Click an edge to show its length, or a corner to show X and Y. Click a value
+on the canvas and type a length or expression in the board's units. The preview
+shows what will move. Press **Enter** to apply it in one undo step or **Escape**
+to cancel. Double-click a corner to chamfer it. Width and height also remain
+available in **Properties**.
+
+Drag a dimension line or its value to reposition it in the current view.
+The arrows flip when space gets tight. Click the rim of a circular cutout
+made from two semicircles to see its diameter. Measurement
+positions are temporary and leave the saved board and undo history alone.
+
+Width keeps the left side (right in a flipped view) and moves vertices past
+the midpoint on the other side. Height keeps the top and moves vertices below
+the midpoint. Changing an edge length moves only its second corner along the
+edge, so the adjoining edge may change angle. An edit that crosses the outline,
+collapses an edge, or touches, crosses or swallows another outline or cutout
+leaves the board unchanged. The project saves the resulting geometry. These
+edits do not constrain later drags.
 
 Copper connectivity is derived from overlap on shared layers. Track edits and
 footprint transforms refuse new shorts in the copper they touch. DRC separately

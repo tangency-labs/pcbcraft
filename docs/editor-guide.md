@@ -1164,13 +1164,15 @@ Board drawings also support exact circular-arc edges (such as rounded corners or
 two-arc circular cut-outs), authored through MCP or command calls. DRC measures
 edge clearance against the circular arcs, not their chords. For containment it
 uses the same sweeps and closes quantized joins with a radial step of at most
-1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
-currently displays, hit-tests and fits curved drawings using their straight
-chords and moves them as whole shapes, preserving and translating their arc
-centers. Fabrication export refuses curved drawings on any layer. Exact and
-display 3D substrate generation refuse curved **Board Outline** drawings only;
-curved artwork elsewhere does not block a valid straight substrate, and 3D
-solder-mask and silkscreen surfaces render curved strokes along their circular arcs.
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas displays and picks standalone circular arcs
+and circles along their curves. Compound paths with arcs still use straight
+chords on the canvas. Moving a curved drawing translates its arc centers.
+The 3D viewer samples curved board outlines for the substrate and clips mask
+and silkscreen to the same profile. A circle inside a larger outline leaves
+a through cutout. Boards that combine footprint-owned outline paths and
+curved board outlines still require a straight profile. Exact STEP substrate
+generation refuses curved board outlines, and fabrication export refuses
+curved drawings on any layer.
 Copper zone fill is unavailable with a curved closed **Board Outline**, including
 curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,

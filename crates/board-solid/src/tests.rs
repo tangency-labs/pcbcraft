@@ -657,10 +657,11 @@ fn component_pose_composes_in_the_documented_order() {
     assert_eq!(quarter.translation_nm, [5_000_000, -2_000_000, 0]);
 }
 
-/// Proves that board-solid refuses curved board outlines explicitly instead of chording arcs.
+/// Display preserves the round void on both caps and in the artwork clipping region.
 #[test]
-fn curved_board_outline_is_refused_without_chording() {
+fn circular_cutout_is_displayed_but_not_exported_as_a_faceted_solid() {
     let mut session = board(Some(1_600_000));
+    add_rectangle(&mut session);
     let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     apply(
         &mut session,
@@ -677,11 +678,15 @@ fn curved_board_outline_is_refused_without_chording() {
     );
     let before = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
     let exact = BoardSolid::build(view(&session)).err().unwrap();
-    let display = display_board(view(&session), 50_000).err().unwrap();
-    let outline = display_outline(view(&session)).err().unwrap();
-    for error in [exact, display, outline] {
-        assert_eq!(error.code(), ErrorCode::InvalidParams);
-        assert!(error.message().contains("curved Board Outline"), "{error}");
+    assert_eq!(exact.code(), ErrorCode::InvalidParams);
+    assert!(exact.message().contains("curved Board Outline"));
+    let (mesh, _) = display_board(view(&session), 50_000).unwrap();
+    let stock = display_outline(view(&session)).unwrap();
+    for (point, inside) in
+        [([20_000_101, 15_000_203], false), ([20_000_101, 19_990_000], false), ([20_000_101, 20_010_000], true), ([23_800_000, 18_800_000], true)]
+    {
+        assert_eq!(vertical_hits(&mesh, point), [inside; 2]);
+        assert_eq!(stock.contains([point[0], -point[1]]).unwrap(), Some(inside));
     }
     assert_eq!(pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
@@ -706,5 +711,24 @@ fn curved_non_outline_artwork_does_not_block_substrate_display() {
     assert_eq!(after.triangles, before.triangles);
     if cfg!(not(all(target_arch = "wasm32", not(feature = "wasm-kernel")))) {
         assert_eq!(BoardSolid::build(view(&session)).unwrap().thickness, before_thickness);
+    }
+}
+
+/// Open straight and arc drawings meet at the exact authored endpoints. Changing the
+/// sweep must change the side on which the viewer shows board material.
+#[test]
+fn display_joins_arc_to_separate_line() {
+    for (direction, upper) in [("clockwise", true), ("counterclockwise", false)] {
+        let mut session = board(Some(1_600_000));
+        let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        draw(&mut session, &[[0, 0], [10_000_000, 0]], false);
+        apply(
+            &mut session,
+            ADD_DRAWING,
+            json!({"layer":layer,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0}],"closed":false,"arcs":[{"edge":0,"center":{"x_nm":5_000_000,"y_nm":0},"direction":direction}]}),
+        );
+        let (mesh, _) = display_board(view(&session), 500).unwrap();
+        assert_eq!(vertical_hits(&mesh, [5_000_121, -3_000_203]), [upper; 2]);
+        assert_eq!(vertical_hits(&mesh, [5_000_121, 3_000_203]), [!upper; 2]);
     }
 }

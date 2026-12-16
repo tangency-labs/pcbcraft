@@ -58,7 +58,7 @@ impl BoardSolid {
     /// An invalid outline, curved Board Outline drawing, or unavailable kernel is returned to
     /// the caller without changing board state or undo.
     pub fn build(board: BoardView<'_>) -> Result<Self> {
-        let (thickness, outline, drills) = board_profile(board)?;
+        let (thickness, outline, drills) = board_profile(board, Profile::Exact)?;
         // The substrate is built from Z = 0 up; lower it so the finished top lies at Z = 0.
         let body = substrate::build_with_recesses(&outline, &drills, &slot_drills(board), &recesses(board), thickness.nm())?
             .transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
@@ -68,7 +68,7 @@ impl BoardSolid {
 
 /// Build a disposable 3D display mesh and report the same thickness source as the solid.
 pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::BoardMesh, Thickness)> {
-    let (thickness, outline, drills) = board_profile(board)?;
+    let (thickness, outline, drills) = board_profile(board, Profile::Display)?;
     let recesses = recesses(board);
     let slots = slot_drills(board);
     let mesh = if recesses.is_empty() {
@@ -87,7 +87,7 @@ pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::
 /// Return planar board stock for surface artwork in the same frame as the display mesh.
 pub fn display_outline(board: BoardView<'_>) -> Result<pcbcraft_geometry::planar::Regions> {
     use pcbcraft_geometry::planar::{Operation, Regions};
-    let stock = substrate::planar_outline(&outline_paths(board)?)?;
+    let stock = substrate::planar_outline(&outline_paths(board, Profile::Display)?)?;
     let slots = slot_drills(board);
     if slots.is_empty() {
         return Ok(stock);
@@ -125,26 +125,49 @@ fn slot_drills(board: BoardView<'_>) -> Vec<SlotDrill> {
         .collect()
 }
 
-/// Collect the board/1 outline for both the substrate and surface artwork.
-fn outline_paths(board: BoardView<'_>) -> Result<Vec<OutlinePath>> {
+#[derive(Clone, Copy)]
+enum Profile {
+    Exact,
+    Display,
+}
+
+/// Sample only disposable display geometry. The substrate and surface artwork use the
+/// same 500 nm chord tolerance so that mask and silk meet the board at the same rim.
+fn outline_paths(board: BoardView<'_>, profile: Profile) -> Result<Vec<OutlinePath>> {
+    let invalid = |message: String| GeometryError::new(ErrorCode::InvalidParams, message);
+    let mut remaining = substrate::MAX_OUTLINE_POINTS;
     board
         .profile_drawings()
-        .map_err(|error| GeometryError::new(ErrorCode::InvalidParams, error))?
+        .map_err(invalid)?
         .into_iter()
         .map(|drawing| {
-            if !drawing.arcs.is_empty() {
-                return Err(GeometryError::new(ErrorCode::InvalidParams, "board substrate does not yet support curved Board Outline drawings"));
+            if !drawing.arcs.is_empty() && matches!(profile, Profile::Exact) {
+                return Err(invalid("Exact board solids do not yet support curved Board Outline drawings".into()));
             }
-            Ok(OutlinePath { points: drawing.points.into_iter().map(board1_point).collect(), closed: drawing.closed })
+            let mut points = Vec::new();
+            for (i, &point) in drawing.points.iter().enumerate() {
+                points.push(board1_point(point));
+                if let Ok(index) = drawing.arcs.binary_search_by_key(&i, |arc| arc.edge) {
+                    let arc = drawing.arc_geometry(&drawing.arcs[index]).map_err(invalid)?;
+                    let samples = arc.display_points(500.);
+                    // The adjacent edges already contribute both authored endpoints.
+                    points.extend(samples[1..samples.len() - 1].iter().copied().map(board1_point));
+                }
+                if points.len() > remaining {
+                    return Err(invalid("Board outline exceeds the substrate vertex limit.".into()));
+                }
+            }
+            remaining -= points.len();
+            Ok(OutlinePath { points, closed: drawing.closed })
         })
         .collect()
 }
 
 /// Collect precisely the same outline and round openings for both substrate geometry paths.
-fn board_profile(board: BoardView<'_>) -> Result<(Thickness, Vec<OutlinePath>, Vec<RoundDrill>)> {
+fn board_profile(board: BoardView<'_>, profile: Profile) -> Result<(Thickness, Vec<OutlinePath>, Vec<RoundDrill>)> {
     let thickness =
         board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).map_or(Thickness::NominalFallback, Thickness::SpecifiedFinishedNm);
-    let outline = outline_paths(board)?;
+    let outline = outline_paths(board, profile)?;
     let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
     let footprints = board.footprints().flat_map(|footprint| {
         let pads = footprint.pads.into_iter().filter_map(|pad| Some(RoundDrill { center: board1_point(pad.center), diameter_nm: pad.drill_nm? }));

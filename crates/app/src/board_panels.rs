@@ -298,15 +298,18 @@ impl PcbApp {
                                     property(ui, "Layer", &layer_name);
                                     property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
                                     property(ui, "Vertices", &drawing.points.len().to_string());
+                                    if !can_open {
+                                        ui.disable();
+                                    }
+                                    copper_edit = properties::line_width(ui, &drawing, unit, view_id, revision, state.tracks.width_nm);
                                     if drawing.closed && drawing.arcs.is_empty() {
-                                        // The dimension rows come last, so disabling here leaves the read-only rows above as they are.
-                                        if !can_open {
-                                            ui.disable();
-                                        }
-                                        copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision);
+                                        copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision).or(copper_edit.take());
                                     }
                                 });
                             });
+                        if !drawing.arcs.is_empty() || pcbcraft_engine::board::drawing::corners::eligible_corners(&drawing).is_empty() {
+                            return;
+                        }
                         ui.add_space(6.0);
                         let button =
                             pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));

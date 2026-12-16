@@ -4,7 +4,7 @@
 
 use pcbcraft_engine::{
     board::{
-        arc::{Direction, geometry::ArcGeometry},
+        arc::geometry::ArcGeometry,
         round_corners::route::{RoutePreview, preview},
         track::Track,
     },
@@ -16,19 +16,7 @@ use uuid::Uuid;
 /// Points along an arc from its start to its end, close enough to look round.
 pub(super) fn arc_points(arc: &ArcGeometry) -> Vec<Point> {
     // Cached paths have no camera. Use a conservative 100 nm sagitta for those.
-    sampled_arc(arc, 100.)
-}
-
-/// Limit the sagitta in board units and bound allocation at extreme zoom.
-fn sampled_arc(arc: &ArcGeometry, tolerance_nm: f64) -> Vec<Point> {
-    let step = (2. * (1. - tolerance_nm / arc.radius()).clamp(0., 1.).acos()).min(std::f64::consts::PI / 36.);
-    let turn = if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
-    let pieces = (arc.sweep() / step).ceil().clamp(1., 4096.) as usize;
-    let between = (1..pieces).map(|piece| {
-        let (x, y) = arc.point_at_angle(arc.start_angle() + turn * piece as f64 / pieces as f64);
-        Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
-    });
-    std::iter::once(arc.start_point()).chain(between).chain([arc.end_point()]).collect()
+    arc.display_points(100.)
 }
 
 /// A path with rounded corners, for drawing parts of it.
@@ -70,7 +58,7 @@ impl RoundedPath {
         let mut vertices: Vec<_> = points.iter().map(|point| vec![*point]).collect();
         for (vertex, arc) in arcs {
             if let Ok(arc) = ArcGeometry::from_track(&arc) {
-                vertices[vertex] = sampled_arc(&arc, tolerance_nm);
+                vertices[vertex] = arc.display_points(tolerance_nm);
             }
         }
         Self { vertices, segments }
