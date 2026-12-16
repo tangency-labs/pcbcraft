@@ -28,6 +28,7 @@ solidcraft-look = { git = "https://github.com/tangency-labs/solidcraft.git", rev
 # Kernel types stay private to pcbcraft-geometry (docs/design/geometry-kernel.md).
 pcbcraft-geometry = { path = "crates/geometry" }
 solidcraft-geom = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+cad-geom = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 cad-values = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 solidcraft-sketch = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09", default-features = false }
 solidcraft-gpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }

@@ -303,3 +303,29 @@ fn stale_source_suppresses_canvas_preview_after_live_edit() {
     assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
     assert!(h.query_by_label_contains("View or project changed").is_some());
 }
+
+/// A single round leaves the other sharp joins available for later edits.
+#[test]
+fn context_round_then_properties_round_remaining_corners() {
+    let (mut h, id) = board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
+    h.state_mut().preferences.units = Unit::Mm;
+    h.state_mut().views.active.board.drawing.select(Some(id.to_string()));
+    h.run();
+    let pos = h.state().views.active.camera.screen(Point { x_nm: 0, y_nm: 0 }, h.get_by_label("PCB canvas").rect());
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+    click(&mut h, "Round corner…");
+    click(&mut h, "Apply");
+    let arcs = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].arcs.clone();
+    let first = arcs(&h);
+    assert_eq!(first.len(), 1);
+    click(&mut h, "Round corners…");
+    click(&mut h, "Apply");
+    assert_eq!(arcs(&h).len(), 4);
+    assert_eq!(arcs(&h)[0], first[0]);
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(arcs(&h), first);
+}

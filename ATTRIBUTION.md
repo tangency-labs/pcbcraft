@@ -22,7 +22,9 @@ Board outline dimensions use the unmodified `solidcraft-sketch` (MIT OR Apache-2
 `cad-values` (Apache-2.0) libraries at the same revision. PCBcraft
 maps board geometry to sketch dimension frames and paints the resulting
 lines, arrows and labels with the board theme. The sketch dependency uses
-no default features.
+no default features. Corner rounds use the same revision’s unmodified
+`cad-geom` (Apache-2.0) sketch corner construction through the planar adapter.
+The sketch solver maintains tangent joins during radius edits.
 
 The release's Rust UI code, theme tokens and icon parser are MIT OR Apache-2.0;
 SolidCore retains its Apache-2.0 NVIDIA notices. `solidcraft-look` includes MIT/Apache
