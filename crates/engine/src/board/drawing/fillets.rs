@@ -87,10 +87,14 @@ fn check(view: BoardView<'_>, items: &[Drawing], old: &Drawing, new: &Drawing, s
             return Err(CommandError::CapExceeded("Board outline vertex limit exceeded.".into()));
         }
         let other = edges(d);
-        if changed.iter().any(|&a| other.iter().any(|&b| new_contact(a, b, &before)))
-            || inside(d.points[0], &before) != inside(d.points[0], &after)
-            || (d.closed && inside(old.points[0], &other) != inside(new.points[0], &other))
-        {
+        // A point can switch sides when a cut repairs an existing intersection.
+        // Only disjoint contours have a nesting relationship to preserve.
+        let nesting_changed = || {
+            (inside(d.points[0], &before) != inside(d.points[0], &after)
+                || (d.closed && inside(old.points[0], &other) != inside(new.points[0], &other)))
+                && !before.iter().any(|&a| other.iter().any(|&b| contour_edges_meet(a, b)))
+        };
+        if changed.iter().any(|&a| other.iter().any(|&b| new_contact(a, b, &before))) || nesting_changed() {
             return Err(CommandError::InvalidParams("This corner would cross, touch or pass another outline or cutout.".into()));
         }
     }

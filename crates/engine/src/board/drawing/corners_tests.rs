@@ -1072,3 +1072,20 @@ fn mixed_outline_preserves_old_contact_and_rejects_new_crossing() {
     chamfer(&mut s, id, 1_000_000, &[3], false).unwrap();
     assert_eq!(drawing_points(&s, id)[3..5], [pt(9, 8), pt(8, 9)]);
 }
+
+/// A remote arc must not prevent a straight chamfer from repairing an existing overlap.
+#[test]
+fn mixed_outline_chamfer_repairs_overlap() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let id = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 20), (0, 20)]), true, None);
+    s.execute(EDIT_OUTLINE_CORNERS, &json!({"drawing":id,"style":"round","size_nm":1_000_000,"corners":[0],"expected_revision":s.revision()}))
+        .unwrap();
+    add_drawing(&mut s, layer, &mm(&[(19, 1), (23, 1), (23, 3), (19, 3)]), true, None);
+    let rev = s.revision();
+    assert!(chamfer(&mut s, id, 3_000_000, &[2], false).is_err());
+    chamfer(&mut s, id, 5_000_000, &[2], true).unwrap();
+    assert_eq!(s.revision(), rev);
+    chamfer(&mut s, id, 5_000_000, &[2], false).unwrap();
+    assert_eq!(drawing_points(&s, id)[2..4], [pt(15, 0), pt(20, 5)]);
+}
