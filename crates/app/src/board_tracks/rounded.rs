@@ -104,7 +104,7 @@ mod tests {
         assert_eq!((rest[0].1[0], *rest[0].1.last().unwrap()), (p(8, 0), p(10, 10)));
         assert!(rest[0].1.contains(&p(10, 2)), "the arc ends on the next leg");
         assert_eq!(rest[1].1, [p(10, 10), p(20, 10)], "a via keeps the corner");
-        let sharp = RoundedPath::new(&points, &["top"; 3], |_| 250_000, 2 * MM, &[(p(10, 0), 0), (p(10, 10), 0)]);
+        let sharp = RoundedPath::new(&points, &["top"; 3], |_| 250_000, 2 * MM, &[(1, 0), (2, 0)]);
         assert_eq!(sharp.lines(0..3)[0].1.iter().filter(|at| **at == p(10, 0)).count(), 2);
     }
 }
