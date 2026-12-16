@@ -7,7 +7,7 @@
 
 use super::{clip, keep_away, region};
 use crate::board::{fabrication::check_pour_island, geometry::Contour, origin::Frame, zones::Hatch};
-use pcbcraft_geometry::planar::{Operation, Regions};
+use pcbcraft_geometry::planar::{Edge, Operation, Regions};
 use std::sync::atomic::AtomicBool;
 
 /// Most openings in one island. The planar kernel holds four times 8192 boundary segments in one
@@ -48,15 +48,19 @@ impl Grid {
         [(x * self.cos + y * self.sin) / self.pitch, (y * self.cos - x * self.sin) / self.pitch]
     }
 
-    /// The cells whose openings can reach the box `bounds`, as rows, each with an inclusive
-    /// column range. Each row keeps only the columns that cross the box itself, so a turned grid
-    /// over a long, thin box has about as many cells as an unturned one rather than the cells of
-    /// the box's turned envelope.
+    /// The cells whose openings can reach `core`, as rows, each with an inclusive column range.
+    /// Each row keeps only the columns that the core's outer outlines span inside that row, found
+    /// by cutting every outline piece at the row's grid lines, so a thin island at any angle to
+    /// the grid counts about the cells it crosses rather than those of its box. Arcs are replaced
+    /// by triangles that enclose them, which can only add cells. The work is at most one step per
+    /// outline piece and row it crosses.
     ///
     /// # Errors
-    /// Returns `too_fine` when the box spans more than `limit` rows or cells; nothing is listed
-    /// beyond that work limit.
-    fn cells(&self, bounds: [f64; 4], limit: usize, too_fine: impl Fn() -> String) -> Result<Vec<(i64, i64, i64)>, String> {
+    /// Returns `too_fine` when the core's box spans more than `limit` rows or the rows hold more
+    /// than `limit` cells, so nothing is listed beyond that work limit, and a kernel refusal when
+    /// the outline cannot be read.
+    fn cells(&self, core: &Regions, limit: usize, too_fine: impl Fn() -> String) -> Result<Vec<(i64, i64, i64)>, String> {
+        let Some(bounds) = core.bounds_nm() else { return Ok(Vec::new()) };
         let corners =
             [[bounds[0], bounds[1]], [bounds[2], bounds[1]], [bounds[2], bounds[3]], [bounds[0], bounds[3]]].map(|corner| self.local(corner));
         let (low, high) = corners.iter().fold((f64::MAX, f64::MIN), |(low, high), corner| (low.min(corner[1]), high.max(corner[1])));
@@ -64,13 +68,32 @@ impl Grid {
         if top.saturating_sub(bottom) >= limit as i64 {
             return Err(too_fine());
         }
+        // The lowest and highest column position the outline reaches in each row.
+        let mut spans = vec![(f64::MAX, f64::MIN); (top - bottom + 1) as usize];
+        let boundaries = core.boundaries().map_err(|error| format!("hatch: {error}"))?;
+        // Holes lie inside their outer outline, so they never widen a row.
+        for piece in boundaries.iter().flat_map(|boundary| outline_pieces(&boundary.outer)) {
+            let [a, b] = piece.map(|point| self.local(point));
+            let (from, to) = (a[1].min(b[1]).floor() as i64, a[1].max(b[1]).floor() as i64);
+            for row in from.max(bottom)..=to.min(top) {
+                // The part of the piece from the row's lower to its upper grid line.
+                let (start, end) = if a[1] == b[1] {
+                    (0., 1.)
+                } else {
+                    let at = |v: f64| ((v - a[1]) / (b[1] - a[1])).clamp(0., 1.);
+                    let (t0, t1) = (at(row as f64), at((row + 1) as f64));
+                    (t0.min(t1), t0.max(t1))
+                };
+                let Some(span) = spans.get_mut((row - bottom) as usize) else { continue };
+                for t in [start, end] {
+                    let u = a[0] + t * (b[0] - a[0]);
+                    *span = (span.0.min(u), span.1.max(u));
+                }
+            }
+        }
         let mut rows = Vec::new();
         let mut count = 0_i64;
-        for row in bottom..=top {
-            // The part of the box inside this row, from its lower to its upper grid line.
-            let above = half_plane(&corners, |corner| corner[1] - row as f64);
-            let band = half_plane(&above, |corner| (row + 1) as f64 - corner[1]);
-            let (left, right) = band.iter().fold((f64::MAX, f64::MIN), |(left, right), corner| (left.min(corner[0]), right.max(corner[0])));
+        for (row, (left, right)) in (bottom..=top).zip(spans) {
             if left > right {
                 continue;
             }
@@ -95,21 +118,34 @@ impl Grid {
     }
 }
 
-/// The part of the convex polygon `points` where `side` is not negative; `side` must be linear,
-/// so that a crossing edge is cut where it passes zero. Empty when the polygon lies outside.
-fn half_plane(points: &[[f64; 2]], side: impl Fn([f64; 2]) -> f64) -> Vec<[f64; 2]> {
-    let mut kept = Vec::new();
-    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
-        let (from, to) = (side(a), side(b));
-        if from >= 0. {
-            kept.push(a);
-        }
-        if (from >= 0.) != (to >= 0.) {
-            let t = from / (from - to);
-            kept.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+/// The straight pieces of one closed outline, in board nanometres. An arc becomes the sides of
+/// triangles that enclose it: it is split into parts of at most an eighth of a turn, and each
+/// part gives its chord and the two tangents that meet beyond it.
+fn outline_pieces(loop_edges: &[Edge]) -> Vec<[[f64; 2]; 2]> {
+    let mut pieces = Vec::new();
+    let starts = loop_edges.iter().map(|edge| match *edge {
+        Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+    });
+    for (edge, end) in loop_edges.iter().zip(starts.cycle().skip(1)) {
+        match *edge {
+            Edge::Line { start_nm } => pieces.push([start_nm, end]),
+            Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
+                let parts = (sweep_rad.abs() / std::f64::consts::FRAC_PI_4).ceil().clamp(1., 64.);
+                let step = sweep_rad / parts;
+                let first = (start_nm[1] - center_nm[1]).atan2(start_nm[0] - center_nm[0]);
+                let at = |angle: f64, radius: f64| [center_nm[0] + radius * angle.cos(), center_nm[1] + radius * angle.sin()];
+                let mut from = start_nm;
+                for part in 1..=parts as usize {
+                    let angle = first + step * part as f64;
+                    let to = if part == parts as usize { end } else { at(angle, radius_nm) };
+                    let apex = at(angle - step / 2., radius_nm / (step / 2.).cos());
+                    pieces.extend([[from, to], [from, apex], [apex, to]]);
+                    from = to;
+                }
+            }
         }
     }
-    kept
+    pieces
 }
 
 /// The smallest box around the corners.
@@ -155,12 +191,14 @@ pub(super) fn cut(island: &Regions, hatch: Hatch, contacts: &[&Contour], cancele
             core = clip(&core, &region(contact, hatch.line_width_nm)?, Operation::Difference)?;
         }
     }
-    let Some(bounds) = core.bounds_nm() else { return Ok(island.clone()) };
+    if core.bounds_nm().is_none() {
+        return Ok(island.clone());
+    }
     let grid = Grid::new(hatch);
     let too_fine = || format!("The hatch needs more than {MAX_OPENINGS} openings in one area. Use a larger gap or wider lines.");
-    // Cells of the island's box that lie outside the island are skipped below, but each costs a
-    // containment test, so the box may hold only a bounded multiple of the opening limit.
-    let rows = grid.cells(bounds, 16 * MAX_OPENINGS, too_fine)?;
+    // Cells across the outline that lie outside the island are skipped below, but each costs a
+    // containment test, so the rows may hold only a bounded multiple of the opening limit.
+    let rows = grid.cells(&core, 16 * MAX_OPENINGS, too_fine)?;
     let whole_nm2 = (hatch.gap_nm as f64).powi(2);
     let mut openings = Vec::new();
     for (row, left, right) in rows {
@@ -256,13 +294,29 @@ mod tests {
     fn a_thin_island_under_a_turned_grid_is_not_refused() {
         let strip = Regions::polygon(&[[0, 0], [100 * MM, 0], [100 * MM, MM], [0, MM]]).unwrap();
         let grid = Grid::new(hatch(150_000, 50_000, 45_000));
-        let rows = grid.cells(strip.bounds_nm().unwrap(), 16 * MAX_OPENINGS, String::new).unwrap();
+        let rows = grid.cells(&strip, 16 * MAX_OPENINGS, String::new).unwrap();
         let cells: i64 = rows.iter().map(|(_, left, right)| right - left + 1).sum();
         assert!(cells < 5_000, "{cells}");
         for angle in [0, 45_000] {
             let hatched = cut(&strip, hatch(150_000, 50_000, angle), &[], None).unwrap();
             assert!(holes(&hatched) > 0, "{angle}");
         }
+    }
+
+    /// A long, thin island turned to a diagonal under an unturned fine grid is counted by the
+    /// cells along it, not by its box, so it is hatched rather than refused.
+    #[test]
+    fn a_diagonal_thin_island_under_an_unturned_grid_is_not_refused() {
+        // 100 x 1 mm, turned 45 degrees about the origin.
+        let (c, s) = (std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2);
+        let turn = |x: f64, y: f64| [((x * c - y * s) * 1e6).round() as i64, ((x * s + y * c) * 1e6).round() as i64];
+        let strip = Regions::polygon(&[turn(0., 0.), turn(100., 0.), turn(100., 1.), turn(0., 1.)]).unwrap();
+        let grid = Grid::new(hatch(150_000, 50_000, 0));
+        let rows = grid.cells(&strip, 16 * MAX_OPENINGS, String::new).unwrap();
+        let cells: i64 = rows.iter().map(|(_, left, right)| right - left + 1).sum();
+        assert!(cells < 5_000, "{cells}");
+        let hatched = cut(&strip, hatch(150_000, 50_000, 0), &[], None).unwrap();
+        assert!(holes(&hatched) > 0);
     }
 
     /// Too many openings are refused with advice, before any copper is cut.
