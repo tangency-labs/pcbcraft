@@ -82,11 +82,15 @@ pub(super) fn approach(gap_nm: f64, what: &str) -> String {
 
 /// Refuse a member kind the tuner cannot reach a group target for. Net and path members are a
 /// single routed line, so one segment's meander changes the member length the report compares.
-/// The match is exhaustive on purpose: a member kind added later, such as a differential pair,
-/// fails to compile here until it gets its own refusal or support.
+/// A pair member is refused: meandering one side alone adds skew and only half its length to
+/// the pair's mean. The match is exhaustive on purpose: a member kind added later fails to
+/// compile here until it gets its own refusal or support.
 fn check_tunable(member: &matching_groups::Member) -> Result<(), CommandError> {
     match member {
         matching_groups::Member::Net { .. } | matching_groups::Member::Path { .. } => Ok(()),
+        matching_groups::Member::Pair { .. } => {
+            Err(CommandError::InvalidParams("the member is a differential pair; tuning one side would add skew between its tracks".into()))
+        }
     }
 }
 
@@ -174,6 +178,9 @@ fn group_baseline(project: &Project, board: BoardTarget, params: &Value, track: 
     }
     check_tunable(&member)?;
     let (report, lengths) = matching_groups::report::evaluate_group(project, view, group);
+    if report.get("membership_error").is_some() {
+        return Err(CommandError::InvalidParams("The matching group includes a pair and one of its own nets. Remove one before tuning.".into()));
+    }
     let measured = &lengths[&member];
     let Some(length_nm) = measured.length_nm.filter(|_| measured.status == "measured") else {
         return Err(CommandError::InvalidParams(format!("the member's length is {}: {}", measured.status, measured.reasons.join("; "))));

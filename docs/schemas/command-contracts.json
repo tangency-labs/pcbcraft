@@ -2008,6 +2008,18 @@
             "minimum": 0,
             "type": "integer"
           },
+          "max_pair_skew_nm": {
+            "oneOf": [
+              {
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "members": {
             "items": {
               "oneOf": [
@@ -2075,6 +2087,23 @@
                     "kind",
                     "from",
                     "to"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "pair"
+                    },
+                    "pair": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "pair"
                   ],
                   "type": "object"
                 }
@@ -2154,6 +2183,23 @@
                   "kind",
                   "from",
                   "to"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "pair"
+                  },
+                  "pair": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "pair"
                 ],
                 "type": "object"
               },
@@ -2275,6 +2321,18 @@
             "format": "uuid",
             "type": "string"
           },
+          "max_pair_skew_nm": {
+            "oneOf": [
+              {
+                "maximum": 1000000000,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "members": {
             "items": {
               "oneOf": [
@@ -2342,6 +2400,23 @@
                     "kind",
                     "from",
                     "to"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "pair"
+                    },
+                    "pair": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "pair"
                   ],
                   "type": "object"
                 }
@@ -2421,6 +2496,23 @@
                   "kind",
                   "from",
                   "to"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "pair"
+                  },
+                  "pair": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "pair"
                 ],
                 "type": "object"
               },
