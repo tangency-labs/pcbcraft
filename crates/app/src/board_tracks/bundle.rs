@@ -1052,7 +1052,7 @@ pub(super) fn paint(
                 }
             }
         }
-        let style = tool.style(state.corners);
+        let style = tool.pending.map_or_else(|| tool.style(state.corners), |(_, _, style)| style);
         let mut settled = None;
         if let Some(target) = tool.target.as_ref().filter(|_| draft.members.len() > 1 && tool.box_start.is_none())
             && let Some((points, steps)) = course(draft, target, style)

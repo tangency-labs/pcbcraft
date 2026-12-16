@@ -232,7 +232,8 @@ fn pair_preview_tracks_match_the_command_dry_run() {
     let request = pair.requested().unwrap().clone();
     let [positive, negative] = pair.preview_tracks().unwrap().map(<[Point]>::to_vec);
     assert_eq!(request["dry_run"], true);
-    let line = json!([p(0, -1_270_000), stub(&h), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, 0)]);
+    // Square to the end pads, centred on them, before the tracks split.
+    let line = json!([p(0, -1_270_000), stub(&h), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, -1_650_000), p(PITCH, -1_200_000)]);
     assert_eq!(request["centerline"], line, "the centerline starts where the pair joins");
     assert_eq!(request["end_positive"], json!({"footprint":right,"pad":"1"}), "the far partner pad is on the positive net");
     assert_eq!(request["end_negative"], json!({"footprint":right,"pad":"2"}));
@@ -378,7 +379,7 @@ fn pair_commit_equals_the_mcp_route_pair_result() {
     let params = json!({
         "pair": project.differential_pairs()[0].id,
         "layer": h.state().views.active.board.active_layer,
-        "centerline": [p(0, -1_270_000), stub(&h), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, 0)],
+        "centerline": [p(0, -1_270_000), stub(&h), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, -1_650_000), p(PITCH, -1_200_000)],
         "width_nm": width, "gap_nm": gap,
         "start_positive": {"footprint":left,"pad":"2"}, "start_negative": {"footprint":left,"pad":"1"},
         "end_positive": {"footprint":right,"pad":"1"}, "end_negative": {"footprint":right,"pad":"2"},

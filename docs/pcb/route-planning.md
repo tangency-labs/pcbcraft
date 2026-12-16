@@ -700,7 +700,11 @@ with `expected_revision`, so the canvas and MCP add the same tracks in one undo 
    snap the same way, so the pair can leave them straight. **Ctrl** turns this snapping off along
    with the grid.
 4. Click a pad of the pair, other than the start pads, to finish on it and its partner (found by
-   the same rule): the centerline ends at their midpoint and both tracks fan out to the pads.
+   the same rule): the centerline turns to come in centred on the pads, square to the line between
+   them, and splits before them, so each track leaves the coupled run with a 45° leg where the
+   pads lie wider than the pair and runs straight into its pad, as it leaves the start pads. Where
+   there is no room for that, or the pads lie at an odd angle, the centerline runs to their
+   midpoint and the tracks fan out from there.
    Clicked before the join, the centerline runs from the start pads' midpoint instead.
    The pads the pair can end on are outlined while you route. On a pad of another net the pointer
    says which net it is, and a click there is refused instead of fixing a vertex.

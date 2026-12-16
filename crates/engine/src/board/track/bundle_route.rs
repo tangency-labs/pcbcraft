@@ -184,6 +184,27 @@ pub struct Planned {
     pub fan_out: Vec<Point>,
 }
 
+/// How much of each collinear fan the first and last shared arcs replace.
+fn fan_consumed(run: &[Point], rounded: &RoundedLane) -> [f64; 2] {
+    // A shared arc belongs to the parallel part. If the first or last tangent runs
+    // into a collinear fan, move the consumed part of that fan into the run first.
+    let shared = rounded.arcs.len() - rounded.own_saved_nm.len();
+    let mut transfer = [0.; 2];
+    if shared > 0 {
+        for (side, index) in [(0, 0), (1, shared - 1)] {
+            let corner = rounded.corners[index];
+            let arc = &rounded.arcs[index];
+            let tangent = if side == 0 { arc.start } else { arc.end };
+            let position = if side == 0 { run.iter().position(|p| *p == corner) } else { run.iter().rposition(|p| *p == corner) };
+            if let Some(i) = position {
+                let leg = if side == 0 { &run[..=i] } else { &run[i..] };
+                transfer[side] = (geometry::distance(corner, tangent) - geometry::path_length(leg)).max(0.);
+            }
+        }
+    }
+    transfer
+}
+
 impl Planned {
     /// The whole track's vertices, without those where it runs straight on from one part into the
     /// next.
@@ -710,6 +731,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         let saved = |at_start: bool| -> f64 {
             rounded.own_saved_nm.iter().filter(|(arriving, _)| (*arriving < fanned_in) == at_start).map(|(_, nm)| nm).sum()
         };
+        let transfer = fan_consumed(&track.run, rounded);
         let length = |points: &[Point], saved_nm: f64| (geometry::path_length(points) - saved_nm).round() as i64;
         reports.push(json!({
             "lane": track.lane,
@@ -722,10 +744,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 "corner": corner, "layer": arc.layer, "center": arc.center, "start": arc.start, "end": arc.end, "direction": arc.direction,
             })).collect::<Vec<_>>(),
             "length_nm": length(points, rounded.shared_saved_nm + saved(true) + saved(false)),
-            "parallel_nm": length(&track.run, rounded.shared_saved_nm),
+            "parallel_nm": length(&track.run, rounded.shared_saved_nm - transfer[0] - transfer[1]),
             "fan_in_nm": {
-                "start": length(&track.fan_in, saved(true)),
-                "end": lane.end.as_ref().map(|_| length(&track.fan_out, saved(false))),
+                "start": length(&track.fan_in, saved(true) + transfer[0]),
+                "end": lane.end.as_ref().map(|_| length(&track.fan_out, saved(false) + transfer[1])),
             },
             "track_ids": if dry_run { Vec::new() } else { ids },
             "arc_ids": if dry_run { Vec::new() } else { arc_ids },
