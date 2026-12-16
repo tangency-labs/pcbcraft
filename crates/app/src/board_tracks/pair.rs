@@ -325,6 +325,8 @@ pub(crate) struct PairTool {
     draft: Option<Draft>,
     /// Free click and double-click intent held until this exact vertex passes its dry run.
     pending: Option<(Point, bool)>,
+    /// A proposed via step held until its exact dry run passes.
+    pending_via: Option<Draft>,
     /// Last refusal from this tool, so recovery never clears a different status message.
     pub(crate) notice: Option<String>,
     /// The latest pointer target, kept when the pointer leaves the canvas.
@@ -385,6 +387,7 @@ impl PairTool {
     /// Drop the draft and everything previewed for it, keeping the tool armed.
     fn drop_draft(&mut self) {
         self.pending = None;
+        self.pending_via = None;
         self.draft = None;
         self.target = None;
         self.requested = None;
@@ -544,7 +547,7 @@ impl PairTool {
     /// not above zero or beyond the board coordinate range, which `pcb.route_pair` refuses, or for a
     /// radius below zero or above the command's limit.
     pub(crate) fn select(&mut self, size: Size, value: i64) -> Result<(), String> {
-        if self.size(size) != value && self.draft.as_ref().is_some_and(|draft| draft.points.len() > 3) {
+        if !matches!(size, Size::Radius) && self.size(size) != value && self.draft.as_ref().is_some_and(|draft| draft.points.len() > 3) {
             return Err("Backspace to the pair join before changing the width or gap.".into());
         }
         match size {
@@ -1204,7 +1207,17 @@ pub(super) fn interact(
     if action.is_none() && (menu_open || response.secondary_clicked()) {
         return out;
     }
-    if state.pair.pending.is_some() {
+    if state.pair.pending_via.is_some() {
+        if keys.backspace || action == Some(PairAction::Back) {
+            state.pair.pending_via = None;
+            state.preparation.cancel();
+        } else {
+            settle_via(state, view.target.board, &mut out);
+        }
+        return out;
+    }
+    if let Some((_, finish)) = &mut state.pair.pending {
+        *finish |= keys.finish || action == Some(PairAction::Finish);
         if keys.backspace || action == Some(PairAction::Back) {
             state.pair.pending = None;
             state.preparation.cancel();
@@ -1271,13 +1284,11 @@ pub(super) fn interact(
                 Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
             return out;
         }
-        state.preparation.cancel();
-        if let Some(draft) = &mut state.pair.draft {
-            (draft.points, draft.steps) = (points, steps);
-            match draft.switch_layer(next) {
-                Ok(()) => out.switch_layer = Some(draft.current_layer().to_owned()),
-                Err(error) => out.error = Some(error),
-            }
+        let mut proposed = draft.clone();
+        (proposed.points, proposed.steps) = (points, steps);
+        match proposed.switch_layer(next) {
+            Ok(()) => state.pair.pending_via = Some(proposed),
+            Err(error) => out.error = Some(error),
         }
         return out;
     }
@@ -1301,7 +1312,9 @@ pub(super) fn interact(
             _ => None,
         })
     });
-    let Some(pointer) = released.map(|(pos, _)| pos).or_else(|| response.interact_pointer_pos()).filter(|point| rect.contains(*point)) else {
+    let Some(pointer) =
+        released.map(|(pos, _)| pos).or_else(|| response.interact_pointer_pos()).filter(|point| pointer_over_canvas(response, *point))
+    else {
         return out;
     };
     let snap_to_grid = !released.map_or_else(|| ui.input(|input| input.modifiers.ctrl), |(_, modifiers)| modifiers.ctrl);
@@ -1388,6 +1401,34 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     }
 }
 
+/// Use the proposed via frame's fixed endpoint for validation. The current draft and canvas
+/// layer remain active until that exact dry run is ready.
+fn via_preview(pair: &PairTool, draft: &Draft, corners: Posture, board: Uuid) -> Option<Value> {
+    let target = Target::Free(*draft.points.last()?);
+    params(draft, &target, (pair.style(corners), pair.converge), board, true)
+}
+
+/// Adopt a validated via step, or leave the current draft intact on refusal.
+fn settle_via(state: &mut State, board: Uuid, out: &mut Interaction) {
+    let corners = state.corners;
+    let pair = &mut state.pair;
+    let Some(proposed) = &pair.pending_via else { return };
+    let Some(request) = via_preview(pair, proposed, corners, board) else {
+        pair.pending_via = None;
+        return;
+    };
+    if pair.requested.as_ref() != Some(&request) {
+        return;
+    }
+    if let Some(reason) = state.preparation.refusal() {
+        pair.pending_via = None;
+        out.error = Some(reason.to_owned());
+    } else if state.preparation.ready_report().is_some() {
+        out.switch_layer = Some(proposed.current_layer().to_owned());
+        pair.draft = pair.pending_via.take();
+    }
+}
+
 /// Request the dry run for the pointer's current target on the view's copper worker, and adopt
 /// its validated tracks once they answer the latest request. A pointer outside the canvas keeps
 /// the last target. Nothing is requested while a commit is pending or before a second
@@ -1407,9 +1448,11 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         state.pair.target = refusal.is_none().then_some(target);
     }
     let pair = &state.pair;
-    let Some(params) =
-        pair.target.as_ref().and_then(|target| params(draft, target, (pair.style(state.corners), pair.converge), view.target.board, true))
-    else {
+    let request = match &pair.pending_via {
+        Some(proposed) => via_preview(pair, proposed, state.corners, view.target.board),
+        None => pair.target.as_ref().and_then(|target| params(draft, target, (pair.style(state.corners), pair.converge), view.target.board, true)),
+    };
+    let Some(params) = request else {
         state.preparation.cancel();
         state.pair.requested = None;
         return;
