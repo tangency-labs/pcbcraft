@@ -407,20 +407,40 @@ fn ratsnest_visibility_is_saved_per_view_and_exposed_to_live_control() {
     assert!(h.state_mut().run_window_command(&ctx, "view.set_ratsnest_visibility", &json!({"view":999,"visible":false})).is_err());
     h.set_size(egui::vec2(760., 560.));
     h.run();
+    h.get_by_label("Net names").scroll_to_me();
+    h.run();
     let checkbox = h.get_by_label("Ratsnest").rect();
     let visibility = h.get_by_label("Show all").rect();
     let net_names = h.get_by_label("Net names").rect();
     let net_colors = h.get_by_label("Net colors").rect();
     let right = h.get_by_label("Collapse Layers").rect().right();
-    assert!((checkbox.center().y - visibility.center().y).abs() < 2.);
+    let dim = h.get_by_label("Dim inactive layers").rect();
+    assert!(net_names.top() >= visibility.bottom());
+    assert!(dim.top() >= net_names.bottom());
+    assert!((checkbox.center().y - dim.center().y).abs() < 2.);
+    assert!(checkbox.left() >= dim.right());
     assert!((net_colors.center().y - net_names.center().y).abs() < 2.);
     assert!(net_colors.left() >= net_names.right());
     assert!(net_colors.right() <= right, "the Net colors control exceeds the compact Layers panel: {net_colors:?}, right edge {right}");
     assert!(checkbox.right() <= right);
-    assert!(checkbox.bottom() < 540.);
+    // Match the renderer’s scissor rounding at the harness’s 1× pixel scale.
+    for label in ["Net names", "Net colors", "Ratsnest", "Dim inactive layers"] {
+        h.get_by_label(label).scroll_to_me();
+        h.run();
+        assert!(
+            h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == label && !text.galley.elided && shape.clip_rect.round().contains_rect(text.visual_bounding_rect()))),
+            "{label} should paint in full in the Layers panel"
+        );
+    }
+    h.get_by_label("Ratsnest").scroll_to_me();
+    h.run();
+    assert!(h.get_by_label("Ratsnest").rect().bottom() < 540.);
     h.get_by_label("Ratsnest").click();
     h.run();
     assert!(airwires(&h).is_empty(), "the Ratsnest control stays clickable in the compact Layers panel");
+    h.get_by_label("Net colors").scroll_to_me();
+    h.run();
     h.get_by_label("Net colors").click();
     h.run();
     assert!(!h.state().views.active.board.net_colors_visible(), "the Net colors control stays clickable in the compact Layers panel");
@@ -533,7 +553,9 @@ fn net_names_visibility_is_local_restorable_and_survives_layer_actions() {
     h.set_size(egui::vec2(760., 560.));
     h.run();
     assert!(h.get_by_label("Net names").rect().bottom() < 540.);
-    assert!(h.get_by_label("Net names").rect().bottom() <= h.get_by_label("Show all").rect().top());
+    h.get_by_label("Net names").scroll_to_me();
+    h.run();
+    assert!(h.get_by_label("Net names").rect().top() >= h.get_by_label("Show all").rect().bottom());
     assert_eq!(h.state().session.inspect(), before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
