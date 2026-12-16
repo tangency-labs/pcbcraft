@@ -408,3 +408,11 @@ fn shallow_turn_fits_between_branch_and_minimum_chord() {
     .unwrap();
     assert_eq!(arcs(&s, &reply).len(), 1);
 }
+
+/// A corner limited by a tiny outside leg must not reserve any of the shared leg.
+#[test]
+fn a_sharp_corner_releases_its_neighbor_budget() {
+    let mut s = routed_fixture();
+    let reply = rounded(&mut s, &[p(-50.126, -30.), p(-50., -30.), p(-50., -28.), p(-46., -28.)], 1_500_000);
+    assert_eq!(arcs(&s, &reply).iter().map(radius).collect::<Vec<_>>(), [1_500_000]);
+}

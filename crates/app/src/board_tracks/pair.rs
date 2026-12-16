@@ -171,6 +171,10 @@ impl Draft {
                         {
                             let mut fixed = from_join.to_vec();
                             let last = from_join[from_join.len() - 1];
+                            if open.straight_from(last, (x, y)) {
+                                fixed.push(open.middle());
+                                return (fixed, steps);
+                            }
                             let lead = Point {
                                 x_nm: last.x_nm + (approach.lead_nm as f64 * x).round() as i64,
                                 y_nm: last.y_nm + (approach.lead_nm as f64 * y).round() as i64,
@@ -188,8 +192,15 @@ impl Draft {
         }
     }
 
-    fn matches_order(&self, open: &OpenPair) -> bool {
-        open.matches_order([self.start.positive.center, self.start.negative.center], self.points.get(1..).unwrap_or_default())
+    /// Compare lanes using the first fixed run or, before the join is fixed, the proposed
+    /// run to this row. Both snapping and endpoint markers use this decision.
+    fn matches_order(&self, open: &OpenPair, style: Style) -> bool {
+        let pads = [self.start.positive.center, self.start.negative.center];
+        if self.points.len() >= 3 {
+            return open.matches_order(pads, &self.points[1..]);
+        }
+        let (course, _) = self.course(&Target::Open(*open), style);
+        open.matches_order(pads, &course)
     }
 
     /// The layer the route is on after its last via pair; the starting layer without one.
@@ -411,6 +422,9 @@ impl PairTool {
     /// Switch the next leg between turning towards the pointer and stepping sideways. The choice shows
     /// at the pointer for a moment and stays for later pairs.
     pub(crate) fn toggle_offset(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() || self.via_pending() {
+            return;
+        }
         self.offset = !self.offset;
         let label = if self.offset { "Sideways offset" } else { "Angle" };
         self.note.show(label, ctx);
@@ -431,10 +445,10 @@ impl PairTool {
     /// wheel turned over the canvas with Alt held, which is taken from the input so it does not zoom
     /// too. The steps are round numbers in `unit` (see [`radius_step::stepped`]). The ribbon field
     /// follows, also while it is being edited, and the new value shows at the pointer for a moment.
-    /// Without an armed tool or with input disabled, queued steps are dropped.
+    /// Drop partial and queued input while disarmed, disabled or waiting for a click or via to validate.
     pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
-        if !self.tool || !enabled || self.pending_via.is_some() {
-            self.radius.steps = 0;
+        if !self.tool || !enabled || self.pending.is_some() || self.pending_via.is_some() {
+            self.radius.forget_steps();
             return;
         }
         self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
@@ -811,16 +825,15 @@ fn target_at(
     rect: Rect,
     view: BoardView<'_>,
     draft: &Draft,
-    (snap_to_grid, pitch_nm): (bool, i64),
+    (snap_to_grid, style): (bool, Style),
 ) -> (Target, Option<Refusal>) {
     let free = Target::Free(free_point(pointer, camera, rect, draft, snap_to_grid));
     let Ok(layer) = Uuid::parse_str(draft.current_layer()) else { return (free, None) };
     let hit = pad_at(pointer, camera, rect, view, layer);
     if !hit.as_ref().is_some_and(|hit| hit.over)
-        && let Some(open) = draft
-            .open
-            .iter()
-            .find(|open| open.layer == layer && open.fits(pitch_nm) && draft.matches_order(open) && open.under(pointer, camera, rect))
+        && let Some(open) = draft.open.iter().find(|open| {
+            open.layer == layer && open.fits(style.sizes.pitch_nm) && draft.matches_order(open, style) && open.under(pointer, camera, rect)
+        })
     {
         return (Target::Open(*open), None);
     }
@@ -1226,7 +1239,7 @@ pub(super) fn interact(
         }
         return out;
     };
-    let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.sizes().pitch_nm));
+    let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.style(state.corners)));
     if let Some(refusal) = refusal {
         out.error = Some(refusal.message());
         return out;
@@ -1334,7 +1347,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
     } else if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| rect.contains(*point)) {
         let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
         // A click on a pair pad whose partner cannot be found is refused, so nothing is previewed there.
-        let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.sizes().pitch_nm));
+        let (target, refusal) = target_at(pointer, camera, rect, view, draft, (snap_to_grid, state.pair.style(state.corners)));
         (state.pair.target, state.pair.off_route) = match refusal {
             None => (Some(target), None),
             Some(Refusal::OffRoute(reason) | Refusal::Blocked(reason)) => (Some(target), Some(reason)),
@@ -1424,7 +1437,11 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         for at in draft
             .open
             .iter()
-            .filter(|open| open.layer.to_string() == draft.current_layer() && open.fits(pair.sizes().pitch_nm) && draft.matches_order(open))
+            .filter(|open| {
+                open.layer.to_string() == draft.current_layer()
+                    && open.fits(pair.sizes().pitch_nm)
+                    && draft.matches_order(open, pair.style(state.corners))
+            })
             .flat_map(|open| open.ends)
         {
             pcbcraft_chrome::board::drawing_target(painter, camera.screen(at, rect));

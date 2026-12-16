@@ -79,10 +79,18 @@ pub(in crate::board::track) fn expand(points: &[Point], steps: &[SidewaysStep], 
             out.numbers.push(number);
         }
     };
+    let mut ordered = steps.iter().peekable();
+    let mut heading = None;
     for (at, &point) in points.iter().enumerate() {
         push(&mut out, point, at);
-        let Some(step) = steps.iter().find(|step| step.at == at) else { continue };
-        let (to, d) = (points[at + 1], run_direction(points, steps, at).ok_or("a sideways step needs two different points")?);
+        let Some(step) = ordered.next_if(|step| step.at == at) else {
+            heading = run_direction(points, &[], at);
+            continue;
+        };
+        if at == 0 {
+            heading = run_direction(points, steps, 0);
+        }
+        let (to, d) = (points[at + 1], heading.ok_or("a sideways step needs two different points")?);
         let (_, beside) = geometry::ahead_and_beside(point, to, d);
         // Between whole nanometres the least shift, beside a diagonal, is 0.7 nm.
         if beside < if radius_nm > 0. { 1. } else { 0.5 } {

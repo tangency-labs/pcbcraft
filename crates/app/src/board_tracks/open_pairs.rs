@@ -246,7 +246,12 @@ fn open_ends(view: BoardView<'_>, nets: &[usize]) -> Vec<Vec<End>> {
             return Vec::new();
         }
         for ends in &mut found {
-            ends.retain(|end| !lands.iter().any(|pad| pad.copper_land_on(end.layer).is_some_and(|land| land.contains_point(end.at))));
+            ends.retain(|end| {
+                !lands.iter().any(|pad| {
+                    pad.copper_land_on(end.layer).is_some_and(|land| land.contains_point(end.at))
+                        || (pad.through_hole && pad.contact_on(end.layer) == Some(end.at))
+                })
+            });
         }
     }
     found
@@ -411,7 +416,7 @@ impl OpenGroup {
                 && let Some(p) = octilinear((delta.0 as f64, delta.1 as f64), 0.)
             {
                 let cross = p.0 * d.1 - p.1 * d.0;
-                if cross != 0 {
+                if cross != 0 && beside % cross == 0 {
                     let t = beside / cross;
                     let at = Point { x_nm: last.x_nm + p.0 * t, y_nm: last.y_nm + p.1 * t };
                     if along_and_beside(*before, at, p).0 > 0 && along_and_beside(at, to, d).0 > 0 {
@@ -427,6 +432,12 @@ impl OpenGroup {
 }
 
 impl OpenPair {
+    /// A straight finish needs no lead segment if it continues the via arrival direction.
+    pub(super) fn straight_from(&self, from: Point, heading: (f64, f64)) -> bool {
+        let (ahead, beside) = along_and_beside(from, self.middle(), self.onward);
+        ahead > 0 && beside == 0 && octilinear(heading, 0.) == Some(self.onward)
+    }
+
     /// The positive member must remain on the same side of the run at both ends.
     pub(super) fn matches_order(&self, pads: [Point; 2], fixed: &[Point]) -> bool {
         let [a, b] = pads;
