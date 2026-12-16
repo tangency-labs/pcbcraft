@@ -35,6 +35,9 @@ published changes nothing. There is no PCB Layout tool for it yet.
     copper joining it only at its two ends, so that the whole segment is on the path. A path that
     is `ambiguous`, `not_connected` or `unsupported`, or a target at or below the current
     length, is refused. Via barrels are not counted.
+  - `group` with `member`: tune one member of a
+    [length-matching group](../formats/matching-groups.md) to the group's target. See
+    [Tuning to a matching group](#tuning-to-a-matching-group).
 - `amplitude_max_nm` (required) and `amplitude_min_nm` bound the bump height, from the
   segment's centerline to the bump top's centerline.
 - `layout` is `spread` (default) or `packed`; see [Geometry](#geometry).
@@ -60,6 +63,46 @@ published changes nothing. There is no PCB Layout tool for it yet.
   applies, so bumps use from the larger of `from_nm` and one pitch to the smaller of `to_nm`
   and the length less one pitch.
 - `dry_run` plans, checks and reports without editing.
+
+## Tuning to a matching group
+
+```json
+{"command": "pcb.tune_track_length", "params": {
+  "expected_revision": 42,
+  "track": "<track uuid>",
+  "group": "<matching group uuid>",
+  "member": {"kind": "path", "from": {"footprint": "footprint-2", "pad": "1"}, "to": {"footprint": "footprint-7", "pad": "3"}},
+  "amplitude_max_nm": 850000}}
+```
+
+`group` is the group's UUID, never its name. `member` is one of its stored members, written as
+`matching_groups.inspect` shows it: `{"kind": "net", "net": <uuid>}` or a `path` with its two
+pads. The group is evaluated exactly as
+[`pcb.matching_group_report`](../formats/matching-groups.md#evaluating-groups) evaluates it,
+so the target is the longest member for an `absolute` tolerance and the reference for
+`relative_to_reference`. The length added is the target less the member's current length:
+for a net, its routed path between its two pads; for a path, the whole path through its series
+parts. The track must lie on that measured path, on any of a path's segments. Afterwards the
+report measures the member at the target, within the tuner's error.
+
+It is refused, with the board unchanged, when one of these holds. After the command's
+parameter checks (so `amplitude_max_nm` is still required), they are checked in this order and
+before the meander is planned, so the first refusal names the most basic problem:
+
+- `add_length_nm`, `target_length_nm`, `target`, `from` or `to` is given as well, or `group`
+  without `member`;
+- the group UUID is unknown, or `member` is not one of its members;
+- the member is not `measured`; the refusal gives its status and reasons;
+- the track is not on the member's measured path, or other copper meets it partway along,
+  so that the path may use only part of it;
+- the group has no target: its reference is not measured, or an `absolute` group has an
+  unmeasured member, so its longest member is not known;
+- the member is already within the group's tolerance of the target: nothing needs to change;
+- the member is longer than the target by more than the tolerance. A meander only adds length,
+  so shorten that member or tune the others;
+- the track is also on a longer member that decides the target, as when a path runs through a net
+  of the same group. Both would grow by the same amount, so tune a track that only this member
+  uses.
 
 ## Geometry
 
@@ -102,6 +145,13 @@ Each refusal names the limit or object and leaves the board, revision and histor
   non-plated opening is named without a net, as `opening <name>`. It
   gives the real edge-to-edge gap and the required clearance or spacing in nanometres, or says
   the bump would overlap it;
+- a bump would reach into a pad or via the segment already joins, such as its end pad. The
+  route would join the bump there and bypass part of the meander, so the length would not
+  grow as planned. The refusal names the pad or via;
+- a bump would touch a track the segment already joins away from that joint, such as a spur
+  leaving the segment's end that a bump crosses farther along. The contact would add a
+  second route between the two junctions. A contact within one track width of the joint is
+  the same junction and is allowed. The refusal names the track;
 - a bump would leave the board or come within the edge clearance of the board outline. This
   refusal gives only the required edge clearance in nanometres;
 - any check of [`pcb.replace_track_path`](../automation/headless-mcp.md) fails.
@@ -125,8 +175,10 @@ The reply carries `revision` and `tune_track_length`:
 - `segment_length_nm`, `from_nm` and `to_nm` (the range used; defaults filled in),
   `requested_added_nm`, `added_nm` and `error_nm` (added minus
   requested);
-- `length`, for a `target_length_nm` request: `scope` (`net` or `path`), `before_nm`,
-  `target_nm`, `after_nm` and `error_nm` (after minus target); otherwise `null`;
+- `length`, for a `target_length_nm` or `group` request: `scope` (`net`, `path` or
+  `group_member`), `before_nm`, `target_nm`, `after_nm` and `error_nm` (after minus target);
+  for a group also `matching_group` with `group`, `member`, `basis` (`longest_member` or
+  `reference`) and `tolerance_nm`; otherwise `null`;
 - `replace_track_path`, the nested replacement report with the `removed` and `added` IDs.
 
 ## Not yet
