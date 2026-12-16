@@ -746,7 +746,8 @@ pub(super) fn round_pair(
         }
     }
     let mut result = RoundedPair { shared: planned[0].len(), ..Default::default() };
-    for bend in own {
+    let mut own_plans = Vec::new();
+    for (slot, bend) in own.iter().enumerate() {
         let Some(corner) = corner(bend.member, bend.arriving) else {
             result.own_saved_nm.push(0.);
             continue;
@@ -756,15 +757,24 @@ pub(super) fn round_pair(
         let centre = corner.centre(r);
         let plan = plan_arc(&corner, centre, rounded(centre), (r, 0.), crate::fresh_id()?)?;
         result.own_saved_nm.push(plan.replaced_nm - plan.arc.length_nm().unwrap_or_default() as f64);
+        own_plans.push((slot, bend.member, bend.arriving));
         planned[bend.member].push(plan);
     }
     for (member, plans) in planned.iter().enumerate() {
-        let (left, dropped) = shorten(&tracks[member], plans, radius, |track| name(member, track))?;
+        let (left, mut dropped) = shorten(&tracks[member], plans, radius, |track| name(member, track))?;
         result.tracks[member] = left;
         result.corners[member] = plans.iter().map(|plan| plan.corner.at).collect();
         result.arcs[member] = plans.iter().map(|plan| plan.arc.clone()).collect();
         let arcs: i64 = plans.iter().map(|plan| plan.arc.length_nm().unwrap_or_default()).sum();
         result.saved_nm[member] = plans.iter().map(|plan| plan.replaced_nm).sum::<f64>() + dropped.values().sum::<f64>() - arcs as f64;
+        // Charge a dropped remainder once, even when both adjacent fan corners were rounded.
+        for &(slot, owner, arriving) in &own_plans {
+            if member == owner {
+                for index in [arriving, arriving + 1] {
+                    result.own_saved_nm[slot] += dropped.remove(&index).unwrap_or_default();
+                }
+            }
+        }
     }
     Ok(result)
 }
