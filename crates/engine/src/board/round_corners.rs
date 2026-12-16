@@ -39,8 +39,17 @@ const ENDS_ROUNDING_NM: f64 = 2.0;
 /// A new arc may come this much closer than the replaced corner did: integer centres and
 /// tangent points each round by up to about a nanometre.
 const CLEARANCE_SLACK_NM: f64 = 2.0;
-/// A shortened segment this short or shorter is removed; the arcs at its ends then meet.
+/// Endpoint overlap tolerance after rounding a single tangent point to whole nanometres.
 const MIN_REMAINING_NM: f64 = 2.0;
+/// Base overlap tolerance when both ends of the segment were rounded.
+const MIN_BETWEEN_ARCS_NM: f64 = 4.0;
+
+/// How far from each other the tangent points of two arcs of `radii_nm` together, at the ends of one
+/// segment of `length_nm`, may lie and still count as one point. Rounding the segment's ends turns
+/// it a little, which moves the tangent points of a shallow bend by many nanometres.
+fn meeting_tolerance(length_nm: f64, radii_nm: f64) -> f64 {
+    MIN_BETWEEN_ARCS_NM + radii_nm * ENDS_ROUNDING_NM / (2. * length_nm.max(1.))
+}
 
 /// Most segment pairs at joints, and most parallel corner pairs across a differential pair's
 /// conductors, that one request may compare. Both grow with the square of the selection.
@@ -387,9 +396,11 @@ struct Bend {
 }
 
 /// Decide whether `b` bends in parallel with `a`: on the same layer, along parallel segments
-/// (in either travel direction), at one pitch on both legs within [`PITCH_TOLERANCE_NM`], with `b`
-/// wholly inside or wholly outside `a`'s turn. Returns `b` oriented like `a`, the pitch, and
-/// whether `b` is the inner conductor.
+/// (in either travel direction), at one pitch on both legs within [`PITCH_TOLERANCE_NM`] and what
+/// [`ENDS_ROUNDING_NM`] turns legs of their lengths, with `b` wholly inside or wholly outside `a`'s
+/// turn. Returns `b` oriented like `a`, the pitch, and whether `b` is the inner conductor. The
+/// pitch is the average of both legs' pitches when the legs' end rounding turns the offset by
+/// less than 1 nm, and otherwise the pitch on the longer leg, where rounding matters least.
 fn partner(a: &Corner, b: &Corner) -> Option<(Corner, f64, bool)> {
     if a.layer != b.layer {
         return None;
@@ -403,10 +414,19 @@ fn partner(a: &Corner, b: &Corner) -> Option<(Corner, f64, bool)> {
         let offset = vector(a.at, candidate.at);
         let (side_in, side_out) = (cross(a.d1, offset) * a.turn, cross(a.d2, offset) * a.turn);
         let (pitch_in, pitch_out) = (side_in.abs(), side_out.abs());
-        if pitch_in < 1. || (pitch_in - pitch_out).abs() > PITCH_TOLERANCE_NM || side_in.signum() != side_out.signum() {
+        let legs = [norm(vector(a.incoming.1, a.at)), norm(vector(a.at, a.outgoing.1))];
+        let turned = norm(offset) * ENDS_ROUNDING_NM / legs[0].min(legs[1]);
+        if pitch_in < 1. || (pitch_in - pitch_out).abs() > PITCH_TOLERANCE_NM + turned || side_in.signum() != side_out.signum() {
             continue;
         }
-        return Some((candidate, (pitch_in + pitch_out) / 2., side_in > 0.));
+        let pitch = if turned < 1. {
+            (pitch_in + pitch_out) / 2.
+        } else if legs[0] > legs[1] {
+            pitch_in
+        } else {
+            pitch_out
+        };
+        return Some((candidate, pitch, side_in > 0.));
     }
     None
 }
@@ -663,16 +683,30 @@ pub(super) struct RoundedPair {
     pub(super) tracks: [Vec<Track>; 2],
     /// Each conductor's arcs, in the order of the bends.
     pub(super) arcs: [Vec<ArcTrack>; 2],
+    /// How many of each conductor's arcs, from the first, are bends that both share.
+    pub(super) shared: usize,
     /// The sharp corner each arc replaces.
     pub(super) corners: [Vec<Point>; 2],
     /// How much shorter each conductor's centerline is than with sharp corners.
     pub(super) saved_nm: [f64; 2],
+    /// How much of that each of the [`OwnBend`]s saves, in their order.
+    pub(super) own_saved_nm: Vec<f64>,
+}
+
+/// A bend that one conductor of a planned pair makes by itself, with its own radius.
+pub(super) struct OwnBend {
+    /// The conductor, 0 or 1.
+    pub(super) member: usize,
+    /// The segment that arrives at the bend.
+    pub(super) arriving: usize,
+    pub(super) radius_nm: i64,
 }
 
 /// Round the bends that the two conductors of a planned pair route share, before either is on a
 /// board. `tracks` holds each conductor's segments in path order, and a bend names the segment
 /// that arrives at it in each; the next segment leaves it. The inner conductor gets `radius_nm`,
-/// and the outer one an arc about the same centre. A bend that runs straight on is left alone.
+/// and the outer one an arc about the same centre. `own` are the bends one conductor makes by
+/// itself; their arcs come after the shared ones. A bend that runs straight on is left alone.
 /// `name` words a conductor's segment for a refusal.
 ///
 /// # Errors
@@ -681,6 +715,7 @@ pub(super) struct RoundedPair {
 pub(super) fn round_pair(
     tracks: [Vec<Track>; 2],
     bends: &[[usize; 2]],
+    own: &[OwnBend],
     radius_nm: i64,
     name: impl Fn(usize, &Track) -> String,
 ) -> Result<RoundedPair, CommandError> {
@@ -709,14 +744,36 @@ pub(super) fn round_pair(
             plans.push(plan_arc(corner, centre, centre_nm, (r + offset, offset), crate::fresh_id()?)?);
         }
     }
-    let mut result = RoundedPair::default();
+    let mut result = RoundedPair { shared: planned[0].len(), ..Default::default() };
+    let mut own_plans = Vec::new();
+    for (slot, bend) in own.iter().enumerate() {
+        let Some(corner) = corner(bend.member, bend.arriving) else {
+            result.own_saved_nm.push(0.);
+            continue;
+        };
+        let r = bend.radius_nm as f64;
+        check_radius(corner.width_nm, r, Some(corner.at))?;
+        let centre = corner.centre(r);
+        let plan = plan_arc(&corner, centre, rounded(centre), (r, 0.), crate::fresh_id()?)?;
+        result.own_saved_nm.push(plan.replaced_nm - plan.arc.length_nm().unwrap_or_default() as f64);
+        own_plans.push((slot, bend.member, bend.arriving));
+        planned[bend.member].push(plan);
+    }
     for (member, plans) in planned.iter().enumerate() {
-        let (left, dropped) = shorten(&tracks[member], plans, radius, |track| name(member, track))?;
+        let (left, mut dropped) = shorten(&tracks[member], plans, radius, Remainders::JoinLaneArcs, |track| name(member, track))?;
         result.tracks[member] = left;
         result.corners[member] = plans.iter().map(|plan| plan.corner.at).collect();
         result.arcs[member] = plans.iter().map(|plan| plan.arc.clone()).collect();
         let arcs: i64 = plans.iter().map(|plan| plan.arc.length_nm().unwrap_or_default()).sum();
         result.saved_nm[member] = plans.iter().map(|plan| plan.replaced_nm).sum::<f64>() + dropped.values().sum::<f64>() - arcs as f64;
+        // Charge a dropped remainder once, even when both adjacent fan corners were rounded.
+        for &(slot, owner, arriving) in &own_plans {
+            if member == owner {
+                for index in [arriving, arriving + 1] {
+                    result.own_saved_nm[slot] += dropped.remove(&index).unwrap_or_default();
+                }
+            }
+        }
     }
     Ok(result)
 }
@@ -747,7 +804,7 @@ fn does_not_fit(length_nm: f64, cuts: &[Cut], requested: Radius, who: &str) -> C
     let limit = if share > 0. {
         format!("the largest radius that fits there is about {largest}")
     } else {
-        "no radius fits there, because the outer conductor's arc is larger by the pair's pitch".into()
+        "no radius fits there, because the arc of an outer track is larger by its distance from the innermost one".into()
     };
     let corner = cuts.first().map_or_else(String::new, |cut| at(cut.at));
     CommandError::InvalidValue {
@@ -780,7 +837,8 @@ fn check_room(tracks: &[Vec<Track>; 2], bends: &[[Corner; 2]], radius_nm: i64, n
         for (&segment, cuts) in cuts {
             let track = &tracks[member][segment];
             let length = norm(vector(track.start, track.end));
-            if cuts.iter().map(|cut| cut.length_nm).sum::<f64>() > length + 10. {
+            let radii = cuts.iter().map(|cut| cut.radius_nm).sum();
+            if cuts.iter().map(|cut| cut.length_nm).sum::<f64>() > length + 6. + meeting_tolerance(length, radii) {
                 return Err(does_not_fit(length, cuts, Radius::Nm(radius_nm), &name(member, track)));
             }
         }
@@ -788,8 +846,19 @@ fn check_room(tracks: &[Vec<Track>; 2], bends: &[[Corner; 2]], radius_nm: i64, n
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum Remainders {
+    /// An existing or independently drawn path can meet an outside contact anywhere.
+    Preserve,
+    /// A generated lane may collapse short joins between its neighbouring arcs.
+    JoinLaneArcs,
+}
+
 /// Shorten every segment that ends at a planned corner to the arc's tangent point, and drop a
-/// segment the arcs consume entirely. Refuses the edit at the first segment whose corners need
+/// segment the arcs consume entirely. `Preserve` keeps every forward remainder because even a
+/// short segment may carry an external contact. `JoinLaneArcs` can drop one within the meeting
+/// tolerance, capped at a quarter width subject to the minimum remainder floor.
+/// Refuses the edit at the first segment whose corners need
 /// more of it than it has, naming the corner and the largest request that would fit there; for a
 /// pair that is the inner radius, so the outer corner's pitch is already taken off. Returns the
 /// remaining tracks, and by board index how much was left of each dropped segment. `name` words a
@@ -798,6 +867,7 @@ fn shorten(
     tracks: &[Track],
     planned: &[Planned],
     requested: Radius,
+    remainders: Remainders,
     name: impl Fn(&Track) -> String,
 ) -> Result<(Vec<Track>, BTreeMap<usize, f64>), CommandError> {
     let mut ends: BTreeMap<usize, Vec<(Point, Point, f64, &Planned)>> = BTreeMap::new();
@@ -818,16 +888,23 @@ fn shorten(
             }
         }
         let along = dot(vector(track.start, track.end), vector(original.start, original.end));
-        if along < 0. {
+        let rest = norm(vector(track.start, track.end));
+        let meeting = match cuts.as_slice() {
+            [(.., first), (.., second)] => meeting_tolerance(norm(vector(original.start, original.end)), first.radius_nm + second.radius_nm),
+            _ => MIN_REMAINING_NM,
+        };
+        let meeting = meeting.min((original.width_nm as f64 / 4.).max(MIN_REMAINING_NM));
+        if along < 0. && rest > meeting {
             let cuts: Vec<Cut> = cuts
                 .iter()
                 .map(|(at, _, cut, plan)| Cut { at: *at, length_nm: *cut, radius_nm: plan.radius_nm, offset_nm: plan.offset_nm })
                 .collect();
             return Err(does_not_fit(norm(vector(original.start, original.end)), &cuts, requested, &name(original)));
         }
-        let rest = norm(vector(track.start, track.end));
-        if rest <= MIN_REMAINING_NM {
-            dropped.insert(index, rest);
+        // Even a short positive remainder can carry a tangent contact that misses both arcs.
+        let may_drop = along <= 0. || matches!(remainders, Remainders::JoinLaneArcs) && rest <= (original.width_nm as f64 / 4.).max(MIN_REMAINING_NM);
+        if may_drop && rest <= meeting {
+            dropped.insert(index, if along < 0. { -rest } else { rest });
         }
     }
     let mut index = 0..;
@@ -902,7 +979,7 @@ fn plan(project: &Project, view: BoardView<'_>, selected: &[Uuid], radius: Radiu
         }
     }
     let mut planned: Vec<Planned> = planned.into_iter().flatten().collect();
-    let (shortened, mut dropped) = shorten(tracks, &planned, radius, |track| format!("track {}", track.id))?;
+    let (shortened, mut dropped) = shorten(tracks, &planned, radius, Remainders::Preserve, |track| format!("track {}", track.id))?;
     let removed: BTreeSet<Uuid> = dropped.keys().map(|&index| tracks[index].id).collect();
     // Count what was left of a dropped segment once, at the first corner on it.
     for plan in &mut planned {
@@ -1209,5 +1286,7 @@ impl Session {
     }
 }
 
+pub(super) mod lanes;
+pub mod route;
 #[cfg(test)]
 mod tests;

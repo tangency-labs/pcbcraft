@@ -1915,6 +1915,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             board::track::ADD_TRACKS => {
                 assert!(props.remove("remove_loops").is_some());
+                // The optional corner radius of a new route (#910).
+                assert_eq!(props.remove("corner_radius_nm"), Some(json!({"type": "integer", "minimum": 1, "maximum": 100_000_000})));
                 assert!(props.remove("dry_run").is_some());
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
