@@ -284,7 +284,7 @@ fn a_contact_with_an_arc_is_measured_on_the_arc() {
     let quarter = [Direction::Clockwise, Direction::Counterclockwise]
         .map(|direction| ArcTrack {
             id: Uuid::from_u128(0xa2c),
-            layer: Uuid::nil(),
+            layer: Uuid::from_u128(1),
             width_nm: 250_000,
             center: Point { x_nm: 0, y_nm: 3_000_000 },
             start: Point { x_nm: 0, y_nm: 0 },
