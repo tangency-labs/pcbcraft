@@ -81,12 +81,13 @@ impl Candidates {
     pub(super) fn new(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
         let mut pads = Vec::new();
         for footprint in view.footprints() {
-            let mut counts = std::collections::HashMap::new();
+            // The command identifies a pad by footprint and number, even across layers.
+            let mut counts = std::collections::BTreeMap::new();
             for pad in &footprint.pads {
                 *counts.entry(pad.number.clone()).or_insert(0usize) += 1;
             }
             for pad in footprint.pads {
-                if counts[&pad.number] > 1 {
+                if counts[&pad.number] != 1 {
                     continue;
                 }
                 let (Some(center), Some(net)) = (pad.contact_on(layer), pad.net_membership) else { continue };
