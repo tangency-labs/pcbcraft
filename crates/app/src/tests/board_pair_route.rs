@@ -12,10 +12,10 @@ use pcbcraft_engine::{
 
 const MM: i64 = 1_000_000;
 /// Centre-to-centre distance of the two 0402 footprints.
-const PITCH: i64 = 10_160_000;
+pub(super) const PITCH: i64 = 10_160_000;
 
 /// A point in whole nanometres.
-fn p(x_nm: i64, y_nm: i64) -> Point {
+pub(super) fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
 
@@ -45,7 +45,7 @@ fn promote(h: &mut Harness<'_, PcbApp>, symbol: &str, terminal: &str) -> String 
 /// terminal 2 joins the two other pads. With `pair`, terminal 1's net is the positive and
 /// terminal 2's the negative member of the saved pair `USB_D`; otherwise both nets are
 /// promoted but in no pair.
-fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
+pub(super) fn pair_board<'a>(pair: bool) -> Harness<'a, PcbApp> {
     pair_board_at(pair, p(0, 0))
 }
 
@@ -99,21 +99,21 @@ fn pair_board_at<'a>(pair: bool, origin: Point) -> Harness<'a, PcbApp> {
 }
 
 /// The footprint ID of the part placed at `x_nm`.
-fn footprint_at(h: &Harness<'_, PcbApp>, x_nm: i64) -> String {
+pub(super) fn footprint_at(h: &Harness<'_, PcbApp>, x_nm: i64) -> String {
     let project = h.state().session.project().unwrap();
     let board = project.board_view(project.board_target().unwrap()).unwrap();
     board.footprints().find(|footprint| footprint.position.x_nm == x_nm).unwrap().id
 }
 
 /// The centre of `footprint`'s pad `number`.
-fn pad_center(h: &Harness<'_, PcbApp>, footprint: &str, number: &str) -> Point {
+pub(super) fn pad_center(h: &Harness<'_, PcbApp>, footprint: &str, number: &str) -> Point {
     let project = h.state().session.project().unwrap();
     let board = project.board_view(project.board_target().unwrap()).unwrap();
     board.footprints().find(|candidate| candidate.id == footprint).unwrap().pads.into_iter().find(|pad| pad.number == number).unwrap().center
 }
 
 /// Click at a board point, then let the double-click window lapse.
-fn click_board(h: &mut Harness<'_, PcbApp>, point: Point) {
+pub(super) fn click_board(h: &mut Harness<'_, PcbApp>, point: Point) {
     let pos = at(h, point);
     click_canvas_at(h, pos);
     h.run_steps(20);
@@ -134,10 +134,10 @@ fn hover_until_previewed(h: &mut Harness<'_, PcbApp>, point: Point) {
 }
 
 /// A track's layer, width, start and end.
-type Row = (String, i64, (i64, i64), (i64, i64));
+pub(super) type Row = (String, i64, (i64, i64), (i64, i64));
 
 /// The board's copper tracks without their IDs, sorted, for comparing two routes.
-fn geometry(tracks: &[Track]) -> Vec<Row> {
+pub(super) fn geometry(tracks: &[Track]) -> Vec<Row> {
     let mut rows: Vec<_> = tracks
         .iter()
         .map(|track| (track.layer.to_string(), track.width_nm, (track.start.x_nm, track.start.y_nm), (track.end.x_nm, track.end.y_nm)))

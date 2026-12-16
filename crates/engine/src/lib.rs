@@ -5099,7 +5099,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ROUTE_BUNDLE,
         title: "Route Nets Side by Side",
-        summary: "Route 2 to 32 nets side by side along one centerline in one undo step, such as a memory or display bus. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; every net gets one track beside it, mitred at bends so neighbouring tracks stay gap_nm apart, and joins its start (and optional end) in at most two 45-degree or straight segments. Tracks keep the order their starts lie in across the first segment. Refused with the board unchanged if two nets would have to cross, two starts share a net, an end is on another net than its start, gap_nm is below the clearance between two neighbours, a bend is too tight, or a track would come within clearance of another, of other copper or of the board edge (named). Reports each net's lane, points, lengths and tracks; dry_run changes nothing.",
+        summary: "Route 2 to 32 nets side by side along one centerline in one undo step, such as a memory or display bus. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; every net gets one track beside it, mitred at bends so neighbouring tracks stay gap_nm apart, and joins its start (and optional end) in at most two 45-degree or straight segments. Tracks keep the order their starts lie in across the first segment. corner_radius_nm rounds those bends into concentric arcs, so the gaps stay constant through them. Refused with the board unchanged if two nets would have to cross, two starts share a net, an end is on another net than its start, gap_nm is below the clearance between two neighbours, a bend is too tight or has no room for the corner radius, or a track would come within clearance of another, of other copper or of the board edge (named). Reports each net's lane, points, lengths and tracks; dry_run changes nothing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5133,6 +5133,18 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Width of every track in integer nanometers; omit to use each net's preferred width",
                 kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "corner_radius_nm",
+                required: false,
+                summary: "Round the bends: centerline radius of the innermost track's arc in integer nanometers; the other tracks turn about the same centre. The bends beside pads get at most this radius. Omit for sharp bends",
+                kind: ParamKind::CornerRadius,
+            },
+            Param {
+                name: "sideways_steps",
+                required: false,
+                summary: "Centerline segments that shift the bundle sideways and keep its direction, as for pcb.route_pair: the index of their first point, and early to take the step right after it instead of right before the second. The segment may have any angle. Refused, naming the distance ahead that is needed, when the second point is too near for the bends",
+                kind: ParamKind::SidewaysSteps,
             },
             Param {
                 name: "dry_run",

@@ -143,9 +143,10 @@ impl PropertiesTarget {
 #[derive(Default)]
 pub(super) struct Interaction {
     pub(super) error: Option<(ViewInput, String)>,
-    /// The view whose context-menu ratsnest filter change was applied, so the host clears a
-    /// stale status message (such as the retained-net cap) as the Net Inspector path does.
-    pub(super) ratsnest_applied: Option<ViewInput>,
+    /// The view where a context-menu ratsnest filter change was applied or a click was accepted
+    /// into an unfinished route, so the host clears a stale status message (such as the
+    /// retained-net cap) as the Net Inspector path does.
+    pub(super) clears_message: Option<ViewInput>,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
     pub(super) properties: Option<PropertiesTarget>,
     /// The placed footprint whose library item the context menu asked to edit.
@@ -328,6 +329,7 @@ pub(super) fn show(
     // A pending commit keeps the sizes it was made with, as the ribbon fields do.
     let radius_enabled = enabled && !state.tracks.committing();
     state.tracks.pair.step_radius(&response, radius_enabled, unit, keymap);
+    state.tracks.bundle.step_radius(&response, radius_enabled, unit, keymap);
     state.tracks.step_corner_radius(&response, radius_enabled, unit, keymap);
     camera.navigate_board(&response, rect, project, navigation_enabled && !egui::Popup::is_any_open(ui.ctx()), navigation);
     let placement_enabled = enabled;
@@ -620,6 +622,7 @@ pub(super) fn show(
         inspection: inspection_pick.map(|pad| (pad, modifiers)),
         extend_inspection: extend_selection,
         error: source.zip(route.error),
+        clears_message: source.filter(|_| route.advanced),
         drawing_edit: edge.command,
         zone_edit: zone.command,
         track_edit: route.command,
@@ -1296,7 +1299,7 @@ pub(super) fn show(
         // The same view-local handler as the Net Inspector and `view.set_ratsnest_net`.
         if let Some(change) = ratsnest_change {
             match state.ratsnest_nets.apply(change) {
-                Ok(_) => out.ratsnest_applied = Some(source),
+                Ok(_) => out.clears_message = Some(source),
                 Err(error) => out.error = Some((source, error)),
             }
         }

@@ -48,7 +48,9 @@ impl DragPolicy {
     }
 }
 
+mod course;
 use drag::{ClearanceStop, DragBoundary, DragDrop};
+pub(crate) mod bundle;
 pub(crate) mod pair;
 mod planning;
 mod preparation;
@@ -344,6 +346,8 @@ pub(super) struct State {
     committed: Option<Committed>,
     /// Route › Pair (6): the differential-pair tool, sharing this view's copper worker.
     pub(crate) pair: pair::PairTool,
+    /// The tool that routes several nets side by side.
+    pub(crate) bundle: bundle::BundleTool,
 }
 
 impl Default for State {
@@ -408,6 +412,7 @@ impl Default for State {
             draft: None,
             committed: None,
             pair: Default::default(),
+            bundle: Default::default(),
         }
     }
 }
@@ -420,6 +425,8 @@ pub(super) struct Interaction {
     pub(super) command: Option<Command>,
     pub(super) switch_layer: Option<String>,
     pub(super) error: Option<String>,
+    /// The click was accepted into an unfinished route, so an earlier notice no longer applies.
+    pub(super) advanced: bool,
 }
 
 /// Track commands queued by shortcuts for one canvas frame, even when input is disabled.
@@ -467,7 +474,7 @@ impl State {
     /// tool or with input disabled, queued steps are dropped.
     pub(super) fn step_corner_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
         let routing = self.tool && !self.radius.active || self.radius.temporary();
-        if !routing || self.pair.tool || !enabled {
+        if !routing || self.pair.tool || self.bundle.tool || !enabled {
             self.corner_radius.forget_steps();
             return;
         }
@@ -702,8 +709,10 @@ impl State {
             let values = board.effective_rules().values;
             if reset {
                 self.pair.reset_sizes();
+                self.bundle.reset_sizes();
             }
             self.pair.defaults(values.preferred_track_width_nm, values.clearance_nm);
+            self.bundle.defaults(values.preferred_track_width_nm, values.clearance_nm);
         }
         if reset {
             let values = board.effective_rules().values;
@@ -743,9 +752,15 @@ impl State {
         self.pair.start();
         self.selected.clear();
     }
-    /// Whether the single-track, circular or pair tool is armed, so its canvas menu owns the right click.
+    /// Arm Route › Track group with nothing picked and no authored changes.
+    pub(super) fn start_bundle(&mut self) {
+        self.cancel();
+        self.bundle.start();
+        self.selected.clear();
+    }
+    /// Whether the single-track, circular, pair or group tool is armed, so its canvas menu owns the right click.
     pub(super) fn route_tool_armed(&self) -> bool {
-        self.tool || self.radius.active || self.pair.tool
+        self.tool || self.radius.active || self.pair.tool || self.bundle.tool
     }
     /// Drop the tool, any unfinished route and pending key requests. Selection and sizes remain.
     pub(super) fn cancel(&mut self) {
@@ -766,6 +781,7 @@ impl State {
         self.tool = false;
         self.via_tool = false;
         self.pair.cancel();
+        self.bundle.cancel();
         self.via_target = None;
         self.via_choices = None;
         self.draft = None;
@@ -783,6 +799,11 @@ impl State {
             let committing = self.preparation.committing();
             self.preparation.cancel();
             return committing || self.pair.escape();
+        }
+        if self.bundle.tool {
+            let committing = self.preparation.committing();
+            self.preparation.cancel();
+            return committing || self.bundle.escape();
         }
         if self.radius.active {
             self.preparation.cancel();
@@ -888,6 +909,7 @@ impl State {
             || self.tool
             || self.via_tool
             || self.pair.tool
+            || self.bundle.tool
             || self.draft.is_some()
             || self.moving.is_some()
             || self.segment.is_some()
@@ -1501,6 +1523,10 @@ pub(super) fn interact(
             state.pair.notice = Some(error.clone());
         }
         return result;
+    }
+    if state.bundle.tool {
+        let keys = state.take_key_requests();
+        return bundle::interact(ui, response, camera, view, state, active, hidden, source, (enabled, popup_suspended), keys);
     }
     match state.auto_circle(ui, response, camera, radius::Input { view, active, hidden, source, enabled, popup_suspended }) {
         Ok(true) => {
@@ -2714,6 +2740,10 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
         pair::prepare_preview(response, camera, view, state, active);
         return;
     }
+    if state.bundle.tool {
+        bundle::prepare_preview(response, camera, view, state, active);
+        return;
+    }
     if state.radius.active && !state.radius.approaching() {
         return;
     }
@@ -2954,6 +2984,10 @@ pub(super) fn paint_draft(
 ) {
     if state.pair.tool {
         pair::paint(painter, response, camera, view, state, appearance);
+        return;
+    }
+    if state.bundle.tool {
+        bundle::paint(painter, response, camera, view, state, active, appearance);
         return;
     }
     if state.radius.active {

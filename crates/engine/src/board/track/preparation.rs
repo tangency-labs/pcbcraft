@@ -1200,6 +1200,7 @@ impl CopperEditJob {
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
                 | super::pair_route::ROUTE_PAIR
+                | super::bundle_route::ROUTE_BUNDLE
                 | fanout::FANOUT_PADS
                 | ALIGN_FOOTPRINTS
                 | crate::board::radius_route::ROUTE_RADIUS

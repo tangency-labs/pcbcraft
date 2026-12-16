@@ -578,8 +578,9 @@ impl PcbApp {
                             }
                         }
                         tracks.retry_route = None;
-                        // A published pair route ends its draft; a refused one keeps it below.
+                        // A published pair or group route ends its draft; a refused one keeps it below.
                         tracks.pair.published();
+                        tracks.bundle.published();
                         self.message = None;
                         changed = true;
                     }

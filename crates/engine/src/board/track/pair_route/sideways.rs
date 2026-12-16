@@ -37,7 +37,7 @@ pub(crate) fn validate(value: &Value) -> Result<(), &'static str> {
 }
 
 /// A centerline with the bends of its steps filled in.
-pub(super) struct Expanded {
+pub(in crate::board::track) struct Expanded {
     pub points: Vec<Point>,
     /// The index in the request of each point. A bend of a step has the index of the step's first point,
     /// unless it falls on the step's second point, which keeps its own.
@@ -65,7 +65,7 @@ pub fn run_direction(points: &[Point], steps: &[SidewaysStep], segment: usize) -
 /// step that moves nothing sideways is a straight run. Refused when a step has no segment, or when its
 /// second point is not far enough ahead for its bends, with the distance that it needs. The points
 /// are checked with [`geometry::check_segments`] first.
-pub(super) fn expand(points: &[Point], steps: &[SidewaysStep], radius_nm: f64) -> Result<Expanded, String> {
+pub(in crate::board::track) fn expand(points: &[Point], steps: &[SidewaysStep], radius_nm: f64) -> Result<Expanded, String> {
     if steps.windows(2).any(|pair| pair[0].at >= pair[1].at) {
         return Err("sideways steps must have strictly increasing segment indices".into());
     }
@@ -111,9 +111,10 @@ pub(super) fn expand(points: &[Point], steps: &[SidewaysStep], radius_nm: f64) -
 }
 
 /// The centerline that `pcb.route_pair` follows for these points and steps, with both bends of each
-/// step, for a pair of `pitch_nm` centre to centre and the command's `corner_radius_nm` (zero for
-/// sharp corners). Steps must be strictly ordered by segment. Each needs a segment and room for
-/// its bends. The command also refuses segments and turns that a pair cannot follow.
+/// step, for a pair of `pitch_nm` centre to centre, or `pcb.route_bundle` for a bundle with that
+/// distance between its outermost tracks (see `bundle_span_nm`), and the command's `corner_radius_nm`
+/// (zero for sharp corners). Steps must be strictly ordered, each with a segment and
+/// room for its bends. The commands also refuse segments and turns that the tracks cannot follow.
 pub fn pair_centerline(points: &[Point], steps: &[SidewaysStep], pitch_nm: i64, corner_radius_nm: i64) -> Result<Vec<Point>, String> {
     expand(points, steps, centre_radius(pitch_nm, corner_radius_nm)).map(|line| line.points)
 }
@@ -123,8 +124,9 @@ pub fn step_ahead(sideways_nm: i64, pitch_nm: i64, corner_radius_nm: i64) -> i64
     geometry::step_ahead(sideways_nm.abs() as f64, centre_radius(pitch_nm, corner_radius_nm))
 }
 
-/// The radius on the centerline of a bend whose inner track has `corner_radius_nm`; zero stays zero.
-pub(super) fn centre_radius(pitch_nm: i64, corner_radius_nm: i64) -> f64 {
+/// The radius on the centerline of a bend whose inner track has `corner_radius_nm`, with `pitch_nm`
+/// between the centres of the outermost tracks; zero stays zero.
+pub(in crate::board::track) fn centre_radius(pitch_nm: i64, corner_radius_nm: i64) -> f64 {
     if corner_radius_nm > 0 { corner_radius_nm as f64 + pitch_nm as f64 / 2. + super::ARC_ROUNDING_NM } else { 0. }
 }
 

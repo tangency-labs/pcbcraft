@@ -100,7 +100,7 @@ mod pair_route;
 pub use pair_route::{BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead};
 pub(crate) use pair_route::{sideways_steps_schema, validate_sideways_steps};
 pub mod bundle_route;
-pub use bundle_route::ROUTE_BUNDLE;
+pub use bundle_route::{ROUTE_BUNDLE, bundle_span_nm};
 pub mod replacements;
 pub(in crate::board) use profile_connectivity::profile_pad_connections;
 /// A directly dragged segment retains its source UUID, layer and width.

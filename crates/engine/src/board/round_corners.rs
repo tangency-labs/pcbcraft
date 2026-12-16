@@ -803,7 +803,7 @@ fn does_not_fit(length_nm: f64, cuts: &[Cut], requested: Radius, who: &str) -> C
     let limit = if share > 0. {
         format!("the largest radius that fits there is about {largest}")
     } else {
-        "no radius fits there, because the outer conductor's arc is larger by the pair's pitch".into()
+        "no radius fits there, because the arc of an outer track is larger by its distance from the innermost one".into()
     };
     let corner = cuts.first().map_or_else(String::new, |cut| at(cut.at));
     CommandError::InvalidValue {
@@ -1283,6 +1283,7 @@ impl Session {
     }
 }
 
+pub(super) mod lanes;
 pub mod route;
 #[cfg(test)]
 mod tests;

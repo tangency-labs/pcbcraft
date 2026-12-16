@@ -17,6 +17,7 @@ use crate::board::{arc::geometry::ArcGeometry, clearance, clearance::ClearanceQu
 use crate::nets::{ClassTarget, PairState};
 use geometry::{Offset, Side};
 use sideways::Expanded;
+pub(super) use sideways::{centre_radius, expand};
 
 pub(super) mod geometry;
 mod sideways;
