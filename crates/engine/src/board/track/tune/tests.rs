@@ -274,8 +274,8 @@ fn a_bump_crossing_a_joined_spur_away_from_its_joint_is_refused() {
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
 }
 
-/// The same refusal for a joined arc track: a quarter circle leaves the segment's start toward
-/// the bump side, and the first bump, 2 mm along, crosses it about 0.8 mm off the segment.
+/// The same refusal for a joined arc track: a quarter circle of 3 mm radius leaves the segment's
+/// start toward the bump side, and the first bump, 2 mm along and over 2 mm tall, crosses it.
 #[test]
 fn a_bump_crossing_a_joined_arc_away_from_its_joint_is_refused() {
     use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
@@ -300,7 +300,7 @@ fn a_bump_crossing_a_joined_arc_away_from_its_joint_is_refused() {
     s.execute(SET_ARCS, &json!({"board":view(&s).target.board,"expected_revision":s.revision(),"arcs":[arc]})).unwrap();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
-    let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
+    let request = json!({"track":middle,"add_length_nm":5_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
         "from_nm":2_000_000,"to_nm":6_000_000});
     let error = tune(&mut s, request).unwrap_err();
     assert!(error.contains("away from where the segment joins it"), "{error}");
