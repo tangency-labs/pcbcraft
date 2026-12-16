@@ -244,16 +244,19 @@ fn diagnostics_live_rename_and_save() {
         assert!(log.contains("file.save operation=2") && log.contains("outcome=failed"), "{log}");
         assert!(log.contains("ui_wait_us=") && log.contains("session.shutdown"), "{log}");
         assert!(log.contains("desktop.startup_failed") && !console.contains("sensitive"));
-        let timeout = log.lines().find(|line| line.contains("mcp.timeout outcome=unknown")).unwrap();
-        let request = timeout.split_whitespace().find(|field| field.starts_with("request=")).unwrap();
-        assert_eq!(log.matches(&format!("mcp.cancelled outcome=cancelled {request} ")).count(), 1, "{log}");
+        let timeouts: Vec<_> = log.lines().filter(|line| line.contains("mcp.timeout outcome=unknown")).collect();
+        assert_eq!(timeouts.len(), 2, "{log}");
+        for timeout in timeouts {
+            let request = timeout.split_whitespace().find(|field| field.starts_with("request=")).unwrap();
+            assert_eq!(log.matches(&format!("mcp.cancelled outcome=cancelled {request} ")).count(), 1, "{log}");
+        }
         let buffered: std::collections::HashSet<_> = log
             .lines()
             .filter(|line| line.contains("mcp.cancelled outcome=cancelled") && line.contains("command=unknown "))
             .map(|line| line.split_whitespace().find(|field| field.starts_with("request=")).unwrap())
             .collect();
         assert_eq!(buffered.len(), 2, "{log}");
-        assert_eq!(log.matches("mcp.cancelled outcome=cancelled").count(), 3, "{log}");
+        assert_eq!(log.matches("mcp.cancelled outcome=cancelled").count(), 4, "{log}");
         assert_eq!(log.matches("command=unknown code=cancelled").count(), 1, "{log}");
         for (operation, status) in [
             ("save operation=2", "failed"),

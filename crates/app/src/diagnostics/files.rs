@@ -1,6 +1,6 @@
 //! Two segments per session, plus the preceding session. Keep the writer lock across
 //! rotations so a second desktop cannot truncate a running editor's log.
-use super::{Ordering, Review};
+use super::Review;
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -149,15 +149,11 @@ impl Log {
         {
             text.push_str(&format!("session.interrupted previous={id} cause=unknown\n"));
         }
-        let Review::Clear { expected, epoch, current } = action else { return Ok(text) };
+        let Review::Clear { expected, permit } = action else { return Ok(text) };
         if expected.is_empty() || expected != text {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        // Commit under the writer lock after all reads. A connection attempt
-        // that won the race revokes this confirmation even if it already ended.
-        if current.compare_exchange(epoch, epoch.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+        let _deletion = permit.begin()?;
         for name in [PREVIOUS, OLDER, "previous.tmp"] {
             remove(&self.dir.join(name))?;
         }

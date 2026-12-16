@@ -64,7 +64,11 @@ fn rotation_interruption_review_and_clear() {
     }
     assert!(files::review_closed(path, Review::All, "test").unwrap().contains("event=11"));
     let reviewed = files::review_closed(path, Review::All, "test").unwrap();
-    assert!(files::review_closed(path, test_logger(path.into()).confirm_clear(reviewed), "test").unwrap().is_empty());
+    assert!(
+        files::review_closed(path, Review::Clear { expected: reviewed, permit: test_logger(path.into()).review_permit().unwrap() }, "test")
+            .unwrap()
+            .is_empty()
+    );
     assert!(files::review_closed(path, Review::All, "test").unwrap().is_empty());
     assert!(files::Log::open(path, "3-3").unwrap().1.is_none());
 }
@@ -181,7 +185,9 @@ fn delayed_clear_preserves_another_sessions_logs() {
     second.finish().unwrap();
     drop(second);
     assert_eq!(files::review_closed(path, Review::Session, "1-1").unwrap(), snapshot);
-    let stale = files::review_closed(path, test_logger(path.into()).confirm_clear(snapshot.clone()), "1-1").unwrap_err();
+    let stale =
+        files::review_closed(path, Review::Clear { expected: snapshot.clone(), permit: test_logger(path.into()).review_permit().unwrap() }, "1-1")
+            .unwrap_err();
     assert_eq!(stale.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(files::review_closed(path, Review::All, "1-1").unwrap(), format!("{snapshot}{line}"));
     assert_eq!(files::review_closed(path, Review::Session, "2-2").unwrap(), line);
@@ -194,11 +200,28 @@ fn connection_revokes_delayed_clear_even_when_history_is_unchanged() {
     let log = test_logger(path.into());
     let snapshot = "1 INFO session=1-1 retained\n";
     std::fs::write(path.join("desktop.log"), snapshot).unwrap();
-    let queued = log.confirm_clear(snapshot.into());
-    log.revoke_pending_clear();
+    let queued = Review::Clear { expected: snapshot.into(), permit: log.review_permit().unwrap() };
+    log.revoke_pending_clear().unwrap();
     let error = files::review_closed(path, queued, "1-1").unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(files::review_closed(path, Review::All, "1-1").unwrap(), snapshot);
-    files::review_closed(path, log.confirm_clear(snapshot.into()), "1-1").unwrap();
+    files::review_closed(path, Review::Clear { expected: snapshot.into(), permit: log.review_permit().unwrap() }, "1-1").unwrap();
     assert!(files::review_closed(path, Review::All, "1-1").unwrap().is_empty());
+}
+
+#[test]
+fn connection_cannot_open_during_deletion_or_reuse_an_old_preview() {
+    let log = test_logger(PathBuf::new());
+    let preview = log.review_permit().unwrap();
+    log.revoke_pending_clear().unwrap();
+    assert!(!preview.valid());
+    assert!(preview.begin().is_err());
+
+    let refreshed = log.review_permit().unwrap();
+    let deletion = refreshed.begin().unwrap();
+    assert_eq!(log.revoke_pending_clear().unwrap_err().kind(), std::io::ErrorKind::ResourceBusy);
+    assert!(log.review_permit().is_none());
+    drop(deletion);
+    log.revoke_pending_clear().unwrap();
+    assert!(!refreshed.valid());
 }

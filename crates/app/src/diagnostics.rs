@@ -8,7 +8,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -24,16 +24,35 @@ const TRACE: usize = 5;
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
-/// Invalidate queued offline confirmations before attempting to open a listener.
-/// This also covers Assistant connections that continue after a failed bind.
-pub(crate) fn revoke_pending_clear() {
-    if let Some(log) = LOGGER.get() {
-        log.revoke_pending_clear();
+/// Connection startup must never wait for disk I/O on the UI thread.
+pub(crate) fn revoke_pending_clear() -> std::io::Result<()> {
+    LOGGER.get().map_or(Ok(()), Logger::revoke_pending_clear)
+}
+
+#[derive(Debug)]
+struct ClearPermit {
+    epoch: u64,
+    scope: Arc<Mutex<u64>>,
+}
+
+impl ClearPermit {
+    fn valid(&self) -> bool {
+        self.scope.try_lock().is_ok_and(|current| *current == self.epoch)
+    }
+
+    /// Hold through every destructive operation, including interrupted-session cleanup.
+    fn begin(&self) -> std::io::Result<std::sync::MutexGuard<'_, u64>> {
+        let mut current = self.scope.lock().map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        if *current != self.epoch {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        *current = current.wrapping_add(1);
+        Ok(current)
     }
 }
 
 struct Logger {
-    clear_epoch: Arc<AtomicU64>,
+    clear_epoch: Arc<Mutex<u64>>,
     tx: SyncSender<Message>,
     path: Option<PathBuf>,
     stderr: AtomicUsize,
@@ -50,7 +69,7 @@ struct Logger {
 enum Review {
     Session,
     All,
-    Clear { expected: String, epoch: u64, current: Arc<AtomicU64> },
+    Clear { expected: String, permit: ClearPermit },
 }
 
 enum Message {
@@ -170,12 +189,18 @@ fn now() -> u128 {
 }
 
 impl Logger {
-    fn revoke_pending_clear(&self) {
-        self.clear_epoch.fetch_add(1, Ordering::SeqCst);
+    fn revoke_pending_clear(&self) -> std::io::Result<()> {
+        let mut current = self
+            .clear_epoch
+            .try_lock()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::ResourceBusy, "Local logs are being cleared. Try connecting again shortly."))?;
+        *current = current.wrapping_add(1);
+        Ok(())
     }
 
-    fn confirm_clear(&self, expected: String) -> Review {
-        Review::Clear { expected, epoch: self.clear_epoch.load(Ordering::SeqCst), current: Arc::clone(&self.clear_epoch) }
+    fn review_permit(&self) -> Option<ClearPermit> {
+        let epoch = *self.clear_epoch.try_lock().ok()?;
+        Some(ClearPermit { epoch, scope: Arc::clone(&self.clear_epoch) })
     }
 
     fn begin_pass(&self, focused: bool) -> UiPass<'_> {

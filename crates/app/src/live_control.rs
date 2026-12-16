@@ -570,7 +570,7 @@ impl LiveControl {
 
     /// Bind the endpoint with explicit waits and optional direct-request timing sink.
     fn start_with_waits_and_timing(ctx: &egui::Context, wait: Waits, timing_sink: Option<TimingSink>) -> io::Result<Self> {
-        crate::diagnostics::revoke_pending_clear();
+        crate::diagnostics::revoke_pending_clear()?;
         let listener = Listener::bind(0)?;
         listener.set_nonblocking(true)?;
         let port = listener.port()?;
@@ -2137,7 +2137,11 @@ fn serve_peer(
             // requests may already be running on the editor thread: close without a reply so the
             // client reports `no_reply` and inspects before retrying.
             if deferred {
-                let answer = response.try_recv().unwrap_or_else(|_| expired_reply(command.as_deref(), budget));
+                let answer = response.try_recv().unwrap_or_else(|_| {
+                    // A synthetic timeout answers the client without consuming the editor reply.
+                    authority.note_reply(ReplyEvent::SocketAbandoned);
+                    expired_reply(command.as_deref(), budget)
+                });
                 let editor_timing = request_timing
                     .as_ref()
                     .map_or_else(EditorTiming::default, |t| t.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot());
@@ -4470,6 +4474,10 @@ pub(crate) mod timing_tests {
         let mut client =
             Connection::connect(endpoint.port, &endpoint.token, json!({"method":"project.inspect","params":{}}), Duration::from_secs(5)).unwrap();
         assert!(client.receive(4096).map_or(true, |reply| reply.is_none()));
+        assert!(endpoint.poll().unwrap().is_none());
+        let check = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::CHECK_DESIGN,"params":{}}});
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, check, Duration::from_secs(5)).unwrap();
+        assert_eq!(client.receive(4096).unwrap().unwrap()["code"], "cancelled");
         assert!(endpoint.poll().unwrap().is_none());
         // Keep the receiver alive in both orders so try_send succeeds. The third
         // request follows the normal delivery path and must not log a late cancellation.

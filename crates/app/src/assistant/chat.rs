@@ -241,7 +241,14 @@ impl Chat {
                 return;
             }
         };
-        let control = LiveControl::start_with_wait(ctx, Duration::from_secs(acp::ENDPOINT_WAIT_S)).ok();
+        let control = match LiveControl::start_with_wait(ctx, Duration::from_secs(acp::ENDPOINT_WAIT_S)) {
+            // Even chat without project access must stay offline during deletion.
+            Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+                self.state = State::Failed(error.to_string());
+                return;
+            }
+            result => result.ok(),
+        };
         let token = control.as_ref().map(|control| (control.port(), write_token_file(control.port(), control.secret())));
         // A fresh random part per connection, so no other MCP server can share the bridge's name.
         let name = craft_control::loopback::Token::generate().ok().and_then(|nonce| nonce.secret().get(..12).map(acp::bridge_name));

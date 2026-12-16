@@ -731,7 +731,10 @@ when the Assistant can chat without project access.
 Disable live MCP and disconnect the Assistant to review earlier sessions.
 **Clear** asks for confirmation. If the logs change or a new connection
 attempt starts before the worker commits the deletion, review the logs
-again before confirming.
+again before confirming. Once deletion starts, wait for it to finish before
+connecting to live MCP or the Assistant. A connection attempt during deletion
+returns a busy error immediately.
+
 Recording continues until the worker applies **OFF** or you quit.
 If a file write or a redirected stderr stream stalls, the dialog shows that
 settings, review or deletion are pending. The editor can still accept edits.
