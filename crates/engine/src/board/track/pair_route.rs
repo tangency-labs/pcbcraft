@@ -123,7 +123,8 @@ struct Member {
 }
 
 /// Resolve one pad parameter to its contact on `layer`, its address and its copper. The address
-/// must name one land with copper on that layer and the expected net membership.
+/// must identify copper on that layer with the expected membership. A plated barrel without a
+/// layer land uses the contact contour from the clearance query.
 fn pad_on_net(
     view: BoardView<'_>,
     query: &ClearanceQuery,
@@ -518,6 +519,12 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// or any track or via would come within clearance of other copper or the board edge (the net
 /// class's edge clearance when one applies, as DRC resolves it), the obstacle named.
 pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit, CommandError> {
+    candidate_with_via_bends(source, params, true)
+}
+
+/// Retry a blocked rounded via approach once with sharp via transitions. All coupled bends,
+/// pad escapes and clearance checks still apply to the second candidate.
+fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool) -> Result<CandidateEdit, CommandError> {
     let project = source.snapshot.as_ref();
     let view = project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let pair_id: Uuid = param(params, "pair")?;
@@ -840,6 +847,9 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     };
     // The radius for the bend between a section's end and a via, whose leg is `fan`.
     let via_bend = |section: &Section, fan: &[Point], starting: bool| {
+        if !round_vias {
+            return None;
+        }
         let &[via, track_end] = fan else { return None };
         let line = &section.centerline;
         let last = line.len() - 1;
@@ -993,51 +1003,60 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     };
     let (positive_copper, negative_copper) = (copper(0)?, copper(1)?);
 
-    // The two members against each other, at the clearance between the pair's nets.
-    for (a, a_layer) in &positive_copper {
-        for (b, b_layer) in &negative_copper {
-            if a_layer.is_some() && b_layer.is_some() && a_layer != b_layer {
-                continue;
-            }
-            let gap = a.gap(b);
-            if gap + 1e-3 < between as f64 {
-                let at = a.gap_midpoint(b);
-                let how = if gap <= 0. { "touch".to_owned() } else { format!("come {gap:.0} nm apart") };
-                let what = if a_layer.is_none() || b_layer.is_none() { "copper (a via is involved)" } else { "tracks" };
-                return Err(CommandError::InvalidParams(format!(
-                    "the positive and negative {what} would {how} near ({}, {}), inside the {between} nm clearance between them; move the centerline's ends, the pads' approach or the via pair",
-                    at.x_nm, at.y_nm
-                )));
-            }
-        }
-    }
-
-    // Every track and via against all other copper and the board edge, as DRC checks them: the
-    // edge clearance is the net class's when one applies to the copper the item joins.
-    for (member, items) in members.iter().zip([&positive_copper, &negative_copper]) {
-        for (contour, item_layer) in items {
-            let layers = item_layer.map_or_else(|| stack.clone(), |layer| vec![layer]);
-            let probe = query.probe_membership(contour, &layers, &[member.membership], None)?;
-            let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
-            let kind = if item_layer.is_some() { "track" } else { "via" };
-            for decision in probe.decisions {
-                if decision.conflicting_nets || decision.clearance_violation {
-                    let object = &query.objects()[decision.second];
+    let check_clearance = || -> Result<(), CommandError> {
+        // The two members against each other, at the clearance between the pair's nets.
+        for (a, a_layer) in &positive_copper {
+            for (b, b_layer) in &negative_copper {
+                if a_layer.is_some() && b_layer.is_some() && a_layer != b_layer {
+                    continue;
+                }
+                let gap = a.gap(b);
+                if gap + 1e-3 < between as f64 {
+                    let at = a.gap_midpoint(b);
+                    let how = if gap <= 0. { "touch".to_owned() } else { format!("come {gap:.0} nm apart") };
+                    let what = if a_layer.is_none() || b_layer.is_none() { "copper (a via is involved)" } else { "tracks" };
                     return Err(CommandError::InvalidParams(format!(
-                        "the {} {kind} would {}, inside the {} nm clearance; route the centerline around it",
-                        member.role,
-                        super::tune::approach(decision.gap_nm, &super::tune::describe(view, object)),
-                        decision.clearance_nm
+                        "the positive and negative {what} would {how} near ({}, {}), inside the {between} nm clearance between them; move the centerline's ends, the pads' approach or the via pair",
+                        at.x_nm, at.y_nm
                     )));
                 }
             }
-            if !outline.allows_copper(contour, edge_clearance) {
-                return Err(CommandError::InvalidParams(format!(
-                    "the {} {kind} would leave the board or come within the {edge_clearance} nm edge clearance",
-                    member.role
-                )));
+        }
+
+        // Every track and via against all other copper and the board edge, as DRC checks them: the
+        // edge clearance is the net class's when one applies to the copper the item joins.
+        for (member, items) in members.iter().zip([&positive_copper, &negative_copper]) {
+            for (contour, item_layer) in items {
+                let layers = item_layer.map_or_else(|| stack.clone(), |layer| vec![layer]);
+                let probe = query.probe_membership(contour, &layers, &[member.membership], None)?;
+                let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
+                let kind = if item_layer.is_some() { "track" } else { "via" };
+                for decision in probe.decisions {
+                    if decision.conflicting_nets || decision.clearance_violation {
+                        let object = &query.objects()[decision.second];
+                        return Err(CommandError::InvalidParams(format!(
+                            "the {} {kind} would {}, inside the {} nm clearance; route the centerline around it",
+                            member.role,
+                            super::tune::approach(decision.gap_nm, &super::tune::describe(view, object)),
+                            decision.clearance_nm
+                        )));
+                    }
+                }
+                if !outline.allows_copper(contour, edge_clearance) {
+                    return Err(CommandError::InvalidParams(format!(
+                        "the {} {kind} would leave the board or come within the {edge_clearance} nm edge clearance",
+                        member.role
+                    )));
+                }
             }
         }
+        Ok(())
+    };
+    if let Err(error) = check_clearance() {
+        if round_vias && own_ends.contains(&None) && matches!(error, CommandError::InvalidParams(_)) {
+            return candidate_with_via_bends(source, params, false);
+        }
+        return Err(error);
     }
     // The barrel length in use of each via. Like `pcb.measure_routes`, it runs between the outermost
     // layers where the via has contact: the layers it joins, and those of any pad, via, track or arc

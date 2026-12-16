@@ -278,7 +278,8 @@ pub(super) fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, sty
 pub(super) fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
     let chosen = course_to(points, steps, to, style, extend);
     let at = points.len().saturating_sub(1);
-    let Some(d) = at.checked_sub(1).and_then(|segment| run_direction(points, steps, segment)) else { return chosen };
+    let drawn = pair_centerline(points, steps, style.sizes.span_nm, style.sizes.radius_nm).unwrap_or_else(|_| points.to_vec());
+    let Some(d) = drawn.len().checked_sub(2).and_then(|i| run_direction(&drawn, &[], i)) else { return chosen };
     let straight_on = |(line, steps): &(Vec<Point>, Vec<SidewaysStep>)| {
         // An early step with sharp corners bends at its own start, so the drawn line decides.
         let drawn = pair_centerline(line, steps, style.sizes.span_nm, style.sizes.radius_nm).unwrap_or_else(|_| line.clone());

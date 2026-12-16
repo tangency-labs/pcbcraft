@@ -185,17 +185,26 @@ fn corners(segments: &[Track], sharp: &mut Vec<(usize, Point, i64)>) -> Vec<Corn
 /// last segment keep half a track width, so the route leaves a pad in the direction it was drawn.
 fn fitting_radii(segments: &[Track], corners: &[Corner], radius_nm: i64) -> Vec<i64> {
     let cut = |corner: &Corner| radius_nm as f64 * (corner.deflection() / 2.).tan();
+    let available = |index: usize| {
+        let track = &segments[index];
+        let kept = if index == 0 || index + 1 == segments.len() { track.width_nm as f64 / 2. } else { 0. };
+        (norm(vector(track.start, track.end)) - kept).max(0.)
+    };
+    // A corner that cannot take even its minimum radius alone needs no share of either leg.
+    let fits = |corner: &Corner| {
+        let least = ((corner.width_nm + 1) / 2) as f64 * (corner.deflection() / 2.).tan();
+        available(corner.incoming.0).min(available(corner.outgoing.0)) >= least
+    };
     let mut wanted = vec![0.; segments.len()];
-    for corner in corners {
+    for corner in corners.iter().filter(|c| fits(c)) {
         wanted[corner.incoming.0] += cut(corner);
         wanted[corner.outgoing.0] += cut(corner);
     }
-    let share = |index: usize| {
-        let track = &segments[index];
-        let kept = if index == 0 || index + 1 == segments.len() { track.width_nm as f64 / 2. } else { 0. };
-        ((norm(vector(track.start, track.end)) - kept).max(0.) / wanted[index]).min(1.)
-    };
-    corners.iter().map(|corner| (radius_nm as f64 * share(corner.incoming.0).min(share(corner.outgoing.0))).floor() as i64).collect()
+    let share = |index: usize| (available(index) / wanted[index]).min(1.);
+    corners
+        .iter()
+        .map(|corner| if !fits(corner) { 0 } else { (radius_nm as f64 * share(corner.incoming.0).min(share(corner.outgoing.0))).floor() as i64 })
+        .collect()
 }
 
 impl<'a> Surroundings<'a> {
@@ -221,6 +230,7 @@ impl<'a> Surroundings<'a> {
         Ok(Self { outline: view.outline_edges(), rules: source.effective.values, query, keepouts, own, joined, joints })
     }
 
+    /// A third endpoint holds this corner on its own layer. Layerless vias count on every layer.
     fn held(&self, corner: &Corner) -> bool {
         // The corner's own two segments end here; anything else that does holds the corner.
         let held = |(at, layer): &&(Point, Option<Uuid>)| *at == corner.at && layer.is_none_or(|layer| layer == corner.layer);
@@ -246,7 +256,9 @@ impl<'a> Surroundings<'a> {
         // Clearance does not shrink steadily with the radius: copper can block a middle radius
         // while a larger arc passes beside it. So the radius steps down from the largest by a
         // sixth at a time, and the first one that fits is then refined towards the step above it.
-        let smallest = (corner.width_nm + 1) / 2;
+        let chord = super::super::fabrication::MIN_ARC_CHORD_NM as f64;
+        let minimum = (chord / (2. * (corner.deflection() / 2.).sin())).ceil() as i64;
+        let smallest = minimum.max((corner.width_nm + 1) / 2);
         // Obstacles can block disjoint ranges. Search from large to small so a blocked
         // midpoint cannot rule out every larger arc. Always include the minimum legal radius.
         if smallest >= largest {
