@@ -284,7 +284,11 @@ impl<'a> Surroundings<'a> {
         while high > smallest {
             // Shallow turns can fail the minimum export chord at the width limit but
             // touch a branch by the next uniform sample. Subdivide this last band.
-            let mut low = if high - smallest <= step && high - smallest > 1 { smallest + (high - smallest) / 2 } else { (high - step).max(smallest) };
+            let mut low = if high - smallest <= step && high - smallest > 1 && plan(smallest)?.is_none() {
+                smallest + (high - smallest) / 2
+            } else {
+                (high - step).max(smallest)
+            };
             if let Some(mut best) = plan(low)? {
                 for _ in 0..SEARCH_STEPS {
                     if high - low < 2 {
