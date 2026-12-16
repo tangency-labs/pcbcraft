@@ -31,6 +31,9 @@ struct Grid {
 }
 
 impl Grid {
+    /// The grid of `hatch`, whose line width plus gap must be positive, as the zone options
+    /// require. The angle is counterclockwise on screen; because the board's Y axis points down,
+    /// it turns the grid by the negative angle in board coordinates. A zero angle is exact.
     fn new(hatch: Hatch) -> Self {
         let (sin, cos) = match hatch.angle_mdeg {
             0 => (0., 1.),
@@ -40,16 +43,45 @@ impl Grid {
         Self { cos, sin, pitch: (hatch.line_width_nm + hatch.gap_nm) as f64, inset: hatch.line_width_nm as f64 / 2. }
     }
 
-    /// The cells whose openings can reach `bounds`, as inclusive column and row ranges.
-    fn cells(&self, bounds: [f64; 4]) -> [i64; 4] {
-        let corners = [[bounds[0], bounds[1]], [bounds[2], bounds[1]], [bounds[2], bounds[3]], [bounds[0], bounds[3]]]
-            .map(|[x, y]| [(x * self.cos + y * self.sin) / self.pitch, (y * self.cos - x * self.sin) / self.pitch]);
-        let range = |axis: usize| {
-            let (low, high) = corners.iter().fold((f64::MAX, f64::MIN), |(low, high), corner| (low.min(corner[axis]), high.max(corner[axis])));
-            (low.floor() as i64, high.floor() as i64)
-        };
-        let ((left, right), (bottom, top)) = (range(0), range(1));
-        [left, bottom, right, top]
+    /// A board point in grid units: column and row, one per pitch.
+    fn local(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        [(x * self.cos + y * self.sin) / self.pitch, (y * self.cos - x * self.sin) / self.pitch]
+    }
+
+    /// The cells whose openings can reach the box `bounds`, as rows, each with an inclusive
+    /// column range. Each row keeps only the columns that cross the box itself, so a turned grid
+    /// over a long, thin box has about as many cells as an unturned one rather than the cells of
+    /// the box's turned envelope.
+    ///
+    /// # Errors
+    /// Returns `too_fine` when the box spans more than `limit` rows or cells; nothing is listed
+    /// beyond that work limit.
+    fn cells(&self, bounds: [f64; 4], limit: usize, too_fine: impl Fn() -> String) -> Result<Vec<(i64, i64, i64)>, String> {
+        let corners =
+            [[bounds[0], bounds[1]], [bounds[2], bounds[1]], [bounds[2], bounds[3]], [bounds[0], bounds[3]]].map(|corner| self.local(corner));
+        let (low, high) = corners.iter().fold((f64::MAX, f64::MIN), |(low, high), corner| (low.min(corner[1]), high.max(corner[1])));
+        let (bottom, top) = (low.floor() as i64, high.floor() as i64);
+        if top.saturating_sub(bottom) >= limit as i64 {
+            return Err(too_fine());
+        }
+        let mut rows = Vec::new();
+        let mut count = 0_i64;
+        for row in bottom..=top {
+            // The part of the box inside this row, from its lower to its upper grid line.
+            let above = half_plane(&corners, |corner| corner[1] - row as f64);
+            let band = half_plane(&above, |corner| (row + 1) as f64 - corner[1]);
+            let (left, right) = band.iter().fold((f64::MAX, f64::MIN), |(left, right), corner| (left.min(corner[0]), right.max(corner[0])));
+            if left > right {
+                continue;
+            }
+            let (left, right) = (left.floor() as i64, right.floor() as i64);
+            count = count.saturating_add(right - left + 1);
+            if count > limit as i64 {
+                return Err(too_fine());
+            }
+            rows.push((row, left, right));
+        }
+        Ok(rows)
     }
 
     /// The whole opening of one cell, `trim_nm` smaller on each side, with corners on whole
@@ -61,6 +93,23 @@ impl Grid {
         [[x0, y0], [x0 + side, y0], [x0 + side, y0 + side], [x0, y0 + side]]
             .map(|[x, y]| [(x * self.cos - y * self.sin).round() as i64, (x * self.sin + y * self.cos).round() as i64])
     }
+}
+
+/// The part of the convex polygon `points` where `side` is not negative; `side` must be linear,
+/// so that a crossing edge is cut where it passes zero. Empty when the polygon lies outside.
+fn half_plane(points: &[[f64; 2]], side: impl Fn([f64; 2]) -> f64) -> Vec<[f64; 2]> {
+    let mut kept = Vec::new();
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let (from, to) = (side(a), side(b));
+        if from >= 0. {
+            kept.push(a);
+        }
+        if (from >= 0.) != (to >= 0.) {
+            let t = from / (from - to);
+            kept.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+        }
+    }
+    kept
 }
 
 /// The smallest box around the corners.
@@ -108,16 +157,13 @@ pub(super) fn cut(island: &Regions, hatch: Hatch, contacts: &[&Contour], cancele
     }
     let Some(bounds) = core.bounds_nm() else { return Ok(island.clone()) };
     let grid = Grid::new(hatch);
-    let [left, bottom, right, top] = grid.cells(bounds);
     let too_fine = || format!("The hatch needs more than {MAX_OPENINGS} openings in one area. Use a larger gap or wider lines.");
-    let cells = (right - left + 1).saturating_mul(top - bottom + 1);
-    // A turned grid covers at most twice the box's cells; the rest lie outside the island.
-    if cells > 16 * MAX_OPENINGS as i64 {
-        return Err(too_fine());
-    }
+    // Cells of the island's box that lie outside the island are skipped below, but each costs a
+    // containment test, so the box may hold only a bounded multiple of the opening limit.
+    let rows = grid.cells(bounds, 16 * MAX_OPENINGS, &too_fine)?;
     let whole_nm2 = (hatch.gap_nm as f64).powi(2);
     let mut openings = Vec::new();
-    for row in bottom..=top {
+    for (row, left, right) in rows {
         super::check_cancel(canceled)?;
         for column in left..=right {
             let corners = grid.opening(column, row, 0);
@@ -202,6 +248,21 @@ mod tests {
         assert!(clip(&collar, &hatched, Operation::Difference).unwrap().is_empty());
         let narrow = square(MM / 2);
         assert_eq!(cut(&narrow, setting, &[], None).unwrap().area().unwrap(), narrow.area().unwrap());
+    }
+
+    /// A long, thin island under a turned fine grid is counted by the cells that cross it, not by
+    /// its turned envelope, so it is hatched like the same grid at 0 degrees.
+    #[test]
+    fn a_thin_island_under_a_turned_grid_is_not_refused() {
+        let strip = Regions::polygon(&[[0, 0], [100 * MM, 0], [100 * MM, MM], [0, MM]]).unwrap();
+        let grid = Grid::new(hatch(150_000, 50_000, 45_000));
+        let rows = grid.cells(strip.bounds_nm().unwrap(), 16 * MAX_OPENINGS, String::new).unwrap();
+        let cells: i64 = rows.iter().map(|(_, left, right)| right - left + 1).sum();
+        assert!(cells < 5_000, "{cells}");
+        for angle in [0, 45_000] {
+            let hatched = cut(&strip, hatch(150_000, 50_000, angle), &[], None).unwrap();
+            assert!(holes(&hatched) > 0, "{angle}");
+        }
     }
 
     /// Too many openings are refused with advice, before any copper is cut.
