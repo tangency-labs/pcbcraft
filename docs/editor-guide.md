@@ -45,8 +45,10 @@ Any saved project can be a template. On desktop, choose **New from Template…**
 start as in the template; the other two start empty.
 
 The new project has the template's sheets, parts, board, rules, net classes and output recipes, and
-its own project ID. It is not linked to the template, whose files are only read. Like any new project
-it has no location until the first **Save**.
+its own project ID. It is not linked to the template, whose files are only read. Its references to
+its own nets and board use the new ID, while text such as a parameter value that records the
+template's project ID is copied as written. Like any new project it has no location until the first
+**Save**.
 
 The file picker starts in the folder the last template came from, so a team can keep its templates
 together in one folder, for example in Git.

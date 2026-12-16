@@ -81,29 +81,51 @@ fn name_and_parameters_are_checked_and_set_on_the_copy() {
     assert!(start_from_template(&template, "Copy", &given(&[("not a name", "x")])).is_err());
 }
 
-/// Text that contains the template's ID without being an identity reference is copied as written,
-/// while the project's own references to it follow the copy.
+/// Text that contains or equals the template's ID without being an identity reference is copied
+/// as written, even under a parameter called `project`, while the project's own references to
+/// it follow the copy.
 #[test]
 fn literal_text_naming_the_template_is_kept() {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     let id = session.project().unwrap().id();
-    let literal = format!("source:{id}");
-    session
-        .apply(crate::parameters::SET, &json!({"scope":"project","name":"SourceID","value":literal,"expected_revision":session.revision()}))
-        .unwrap();
+    let literal = id.to_string();
+    let prefixed = format!("source:{id}");
+    for (name, value) in [("SourceID", &literal), ("Source", &prefixed), ("project", &literal)] {
+        session.apply(crate::parameters::SET, &json!({"scope":"project","name":name,"value":value,"expected_revision":session.revision()})).unwrap();
+    }
     let template = session.snapshot().unwrap();
     let copy = start_from_template(&template, "Copy", &Parameters::new()).unwrap();
     assert_ne!(copy.id(), id);
     assert_eq!(copy.parameters().get("SourceID"), Some(&literal));
+    assert_eq!(copy.parameters().get("Source"), Some(&prefixed));
+    assert_eq!(copy.parameters().get("project"), Some(&literal));
 }
 
-/// Only JSON strings and keys that hold the ID alone change; an ID inside longer text, or after
-/// an escaped quote within a string, is text.
+/// Only identity positions change: the entry point's `id` and registered board IDs, `project`
+/// and `board` fields and net scope IDs. Other fields, object keys, longer text and user maps
+/// keep the old ID, and another document's own `id` is not the project's.
 #[test]
-fn only_whole_id_strings_are_replaced() {
-    let replaced = replace_id_strings(r#"{"a":"X","X":["X"],"b":"x:X","c":"q\"X","d":"e\\","f":"X"}"#, "X", "Y");
-    assert_eq!(replaced, r#"{"a":"Y","Y":["Y"],"b":"x:X","c":"q\"X","d":"e\\","f":"Y"}"#);
+fn only_identity_positions_are_replaced() {
+    let swaps: Swaps = [("P".to_owned(), "Q".to_owned()), ("B".to_owned(), "C".to_owned())];
+    let mut entry = json!({
+        "id": "P", "name": "P", "boards": [{"id": "B", "name": "B", "folder": "B"}], "layout_root": "P",
+        "parameters": {"project": "P", "SourceID": "P", "Note": "source:P"},
+        "P": {"project": "P", "board": "B", "net": "P", "scope": {"kind": "board", "id": "B"}},
+        "records": [{"primary": {"project": "P", "scope": {"kind": "schematic", "id": "P"}, "occurrence": "P"}}]
+    });
+    assert!(remap_identities(&mut entry, true, &swaps));
+    let expected = json!({
+        "id": "Q", "name": "P", "boards": [{"id": "C", "name": "B", "folder": "B"}], "layout_root": "P",
+        "parameters": {"project": "P", "SourceID": "P", "Note": "source:P"},
+        "P": {"project": "Q", "board": "C", "net": "P", "scope": {"kind": "board", "id": "C"}},
+        "records": [{"primary": {"project": "Q", "scope": {"kind": "schematic", "id": "Q"}, "occurrence": "P"}}]
+    });
+    assert_eq!(entry, expected);
+    let mut sheet = json!({"id": "P", "boards": [{"id": "B"}], "fields": {"board": "B"}});
+    let before = sheet.clone();
+    assert!(!remap_identities(&mut sheet, false, &swaps));
+    assert_eq!(sheet, before);
 }
 
 /// A layout root that spells the template's ID is a storage name: the copy keeps it, so the
