@@ -503,6 +503,7 @@ impl State {
         }
     }
 
+    /// Draw a path with the reductions validated for these points and this radius.
     fn rounded(&self, points: &[Point], layers: &[&str], widths: Option<&[i64]>, tolerance_nm: f64) -> rounded::RoundedPath {
         let width = |index: usize| widths.map_or(self.width_nm, |widths| widths[index]);
         rounded::RoundedPath::new(points, layers, width, self.corner_radius.nm, self.known_corners(points), tolerance_nm)
