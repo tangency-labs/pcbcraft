@@ -825,7 +825,7 @@ impl ParamKind {
                 let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
                 let mut schema = route.parameter_schema(Some("expected_revision"));
                 if let Some(properties) = schema["properties"].as_object_mut() {
-                    for name in ["board", "expected_revision", "dry_run", "remove_loops"] {
+                    for name in ["board", "expected_revision", "dry_run", "remove_loops", "corner_radius_nm"] {
                         properties.remove(name);
                     }
                 }
@@ -1899,7 +1899,7 @@ impl ParamKind {
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
             Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
             Self::CircularRoutePrefix => {
-                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops"].iter().any(|name| value.get(name).is_some()) {
+                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops", "corner_radius_nm"].iter().any(|name| value.get(name).is_some()) {
                     return Err("must be an ordinary route prefix scoped by the outer board and revision");
                 }
                 {
@@ -4687,7 +4687,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_TRACKS,
         title: "Route Track",
-        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, and the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`.",
+        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`, and with `corner_radius_nm` the new arcs as `arc_ids`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -4703,6 +4703,12 @@ const CATALOG: &[Command] = &[
                 required: true,
                 summary: "Ordered path vertices in integer nanometers; each neighbor pair becomes one segment",
                 kind: ParamKind::TrackPath,
+            },
+            Param {
+                name: "corner_radius_nm",
+                required: false,
+                summary: "Round the route's corners: centerline radius of each arc in integer nanometers. A corner without room or clearance for it gets the largest radius that fits, or stays sharp, and is listed in `reduced_corners`; omitted keeps sharp corners",
+                kind: ParamKind::CornerRadius,
             },
             Param {
                 name: "segment_widths_nm",

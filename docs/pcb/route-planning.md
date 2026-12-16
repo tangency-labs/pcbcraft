@@ -565,9 +565,9 @@ route, and the command turns it into two coupled tracks and checks them.
   bend gets an arc of that centreline radius and the outer track one about the same centre, a
   pitch larger, so the gap stays constant through the bend. Arc centres and ends are whole
   nanometres, so a rounded pair runs 6 nm further apart than asked and never inside its clearance.
-  The steps at the pads and at via pairs become arcs of the same radius, each track with its own
-  centre. Where there is less room they take the largest radius that fits, and where not even half
-  the track width fits they stay sharp. Without it every corner is sharp; to round tracks that are already routed, use
+  Pad and via steps can use smaller arcs or stay sharp when space or clearance is limited.
+  Pair-side convergence keeps the pad fan sharp. Without a radius every corner is sharp.
+  To round tracks that are already routed, use
   [Round Corners](round-corners.md).
 - **Sideways steps.** `sideways_steps` marks centerline segments that shift the route and keep its
   direction, as `{"at": 1}` for the segment from point 1 to point 2. That segment may have any
@@ -581,7 +581,8 @@ route, and the command turns it into two coupled tracks and checks them.
   `positive_side` reports it, looking along the centerline from its first point on screen.
 - **Fan-in and fan-out.** Each track leaves its start pad straight along the centerline until it
   is clear of the pad, steps onto its line at 45°, and the pair runs at its gap from there. With a
-  corner radius the step is two opposite arcs, as a sideways step has them.
+  corner radius the pad-side step can use two opposite arcs. Pair-side convergence and
+  pad escapes without room for those arcs use sharp bends.
   Where the centerline starts between the pads, the coupled run starts later to make room for
   that; on a short first segment the straight part shrinks, then the step is taken inside the
   pad. With
@@ -725,8 +726,8 @@ the board's preferred track width and clearance; a typed value is kept for this 
 board or its rules change. Once you place a vertex beyond the join, use **Backspace** to return
 to the join before changing either size. There is no pair width or gap rule yet (#302). **Corner radius** next
 to them is the command's `corner_radius_nm`; 0 keeps sharp corners. The preview draws the arcs.
-While routing, **.** and **,** make the radius larger and smaller, and so does the wheel with
-**Alt** held; the plain wheel still zooms. The steps are round numbers in the display unit, finer
+While routing, **.** and **,** make the radius larger and smaller, and so does the wheel over the
+canvas with **Alt** held; the plain wheel still zooms. The steps are round numbers in the display unit, finer
 for small radii. One step below half the track width gives sharp corners, and a step up from there
 a radius again. The radius applies to every corner of the route, also those already fixed.
 
@@ -736,6 +737,36 @@ via); there is no pair via-size field yet. The tool and its fields are live MCP 
 `routing_size:{view}:pair_gap`, `routing_size:{view}:pair_radius` and the `canvas_menu:{view}:route_pair:…` rows.
 `inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
 `track`, `via`, `pair`, `follow_circle`, `radius` or null.
+
+## Rounded corners
+
+`pcb.add_tracks` with `corner_radius_nm` adds an arc at each corner of the path, tangent to both
+segments, in the same undo step. The radius is that of the centerline. A corner gets less when there
+is no room for it, so a lack of room never refuses the route. The rounded route must still
+pass every board check, which includes the limit of 4,096 arcs on a board:
+
+- Two corners that share a segment too short for both give up the same part of their radii. The
+  first and the last segment keep half a track width, so the track leaves a pad straight.
+- An arc lies inside its corner. Where it would come too near other copper or the board edge, or
+  enter an area that forbids tracks, the corner gets the largest radius that does not. A distance
+  that the sharp corner already fell short of does not count against the arc.
+- An arc never cuts away a joint: a via, a pad centre or the end of another track on a leg stays
+  on the track.
+- A corner stays sharp where the width changes, where the path doubles back, where other copper ends
+  on it, and where no radius of at least half the track width fits. A vertex with a layer change has
+  its via and is not a corner.
+
+The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner’s zero-based `vertex` and position `at` where the radius
+is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
+segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
+radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
+refused with a radius, because loop removal does not follow arcs. Omit `remove_loops` for a rounded route. A board with teardrops refuses a corner radius, as it does every
+arc edit, and the `prefix` of a circular guide takes none.
+
+In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the
+arcs at once; a corner that other copper leaves less room settles when the candidate has been
+checked. To round corners of tracks already on the board, use
+[`pcb.round_track_corners`](round-corners.md).
 
 ## Several nets side by side
 

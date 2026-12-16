@@ -169,7 +169,8 @@ opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
 `discard`, with chooser rows keyed by pair or persistent net UUID.
 
 Routing sizes use `routing_size:VIEW_ID:width` and
-`routing_size:VIEW_ID:via` in the Layout ribbon. Open them to discover
+`routing_size:VIEW_ID:via` in the Layout ribbon, and while the route tool is armed
+the text field `routing_size:VIEW_ID:corner_radius`. Open the two sizes to discover
 `preset:WIDTH_NM` or `preset:PAD_NM:DRILL_NM` choices and the `custom` action.
 The custom form exposes `value` for width, or `pad` and `drill` for a via.
 It also exposes `save_preset`, `use`, and `cancel` under the same prefix.

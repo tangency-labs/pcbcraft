@@ -4,7 +4,7 @@ use crate::board::transform::{ALIGN_FOOTPRINTS, alignment_candidate};
 use crate::board::{
     class_rules::{Context, NetRules},
     clearance::BoardGeometry,
-    teardrop,
+    round_corners, teardrop,
     view::BoardTarget,
     work::{Progress, Source},
 };
@@ -146,9 +146,15 @@ impl PreparedCopperEdit {
     /// Reply fields naming the tracks and vias `pcb.add_tracks` or `pcb.add_via` adds once this
     /// edit is published: `track_ids` in path order, `via_ids` and `replacement_track_ids` for a
     /// route, or `via_id`.
-    /// `None` for other commands and for edits that publish nothing.
+    /// A dry run names no identities, only the `reduced_corners` of a route with a corner radius.
+    /// `None` for other commands and for other edits that publish nothing.
     pub fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
-        self.is_effectful().then(|| self.created.as_ref().map(CreatedCopper::report)).flatten()
+        let created = self.created.as_ref()?;
+        if self.is_effectful() {
+            return Some(created.report());
+        }
+        let reduced = created.reduced_corners().filter(|_| self.dry_run)?;
+        Some(serde_json::Map::from_iter([("reduced_corners".to_owned(), reduced)]))
     }
 
     /// Move the created identities out before publication consumes the edit.
@@ -1300,6 +1306,32 @@ impl CopperEditJob {
         Ok(true)
     }
 
+    /// Round the corners of a new route that asks for a corner radius, before the candidate is
+    /// checked. The arcs join the added copper, and a segment that they use up leaves it.
+    /// Refused on a board with teardrops, as every arc edit is.
+    fn round_route(&mut self, candidate: Option<Project>) -> Result<Option<Project>, CommandError> {
+        let radius_nm = if self.command == ADD_TRACKS { self.params.get("corner_radius_nm").and_then(Value::as_i64) } else { None };
+        let (Some(radius_nm), Some(created), Some(sharp)) = (radius_nm, self.created.as_mut(), candidate.as_ref()) else { return Ok(candidate) };
+        if !sharp.board.teardrops.is_empty() {
+            return Err(CommandError::Unavailable(teardrop::UNSUPPORTED.into()));
+        }
+        let (rounded, corners) = round_corners::route::round_route(&self.context.source, sharp, &created.tracks, radius_nm)?;
+        created.tracks.retain(|id| !corners.removed.contains(id));
+        for (arc, arriving) in &corners.arcs {
+            self.added.insert(*arc);
+            // A refusal names the arc by the route vertex that it replaces.
+            if let Some(&(_, segment)) = self.route.get(arriving) {
+                self.route.insert(*arc, ("vertex", segment + 1));
+            }
+        }
+        for id in &corners.removed {
+            self.added.remove(id);
+            self.route.remove(id);
+        }
+        created.corners = Some(corners);
+        Ok(rounded.or(candidate))
+    }
+
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     /// A contact-preserving `pcb.move_items` builds and checks its candidate in one phase-0 step
@@ -1452,6 +1484,7 @@ impl CopperEditJob {
                 self.created = created;
                 self.added = added;
                 self.route = route;
+                let candidate = self.round_route(candidate)?;
                 self.report = report;
                 self.contact_check = contact_check;
                 self.replacement_origins = replacements;
@@ -2044,12 +2077,18 @@ impl CopperEditJob {
 
 /// Loop removal treats every copper item the route did not add as old copper, so it would
 /// remove or report the tracks and vias this same command displaces. Refuse the combination
-/// until loop removal can tell displaced copper apart.
+/// until loop removal can tell displaced copper apart. Its planner does not follow arcs either, so
+/// it would keep the old path beside a route with rounded corners without saying so.
 fn refuse_loop_flags_with_displacements(command: &'static str, params: &Value) -> Result<(), CommandError> {
     let (remove_loops, dry_run) = add_tracks_loop_flags(command, params);
     if (remove_loops || dry_run) && (params.get("replacements").is_some() || params.get("via_moves").is_some()) {
         return Err(CommandError::InvalidParams(
             "remove_loops and dry_run cannot be combined with replacements or via_moves; the displaced copper would be treated as old copper.".into(),
+        ));
+    }
+    if remove_loops && params.get("corner_radius_nm").is_some() {
+        return Err(CommandError::InvalidParams(
+            "remove_loops cannot be combined with corner_radius_nm, because loop removal does not follow arcs. Omit remove_loops to add the rounded route.".into(),
         ));
     }
     Ok(())

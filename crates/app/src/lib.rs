@@ -1801,11 +1801,11 @@ impl PcbApp {
 
     /// How many fields [`Self::board_ribbon_controls`] draws in the PCB ribbon's controls area,
     /// so the ribbon reserves room for each: the layer, then the track width and via size, plus the
-    /// via net while the via tool is armed. While Route › Pair is armed it is the layer and the
+    /// corner radius while the track tool is armed and the via net while the via tool is. While Route › Pair is armed it is the layer and the
     /// pair's width, gap and corner radius.
     fn pinned_board_fields(&self) -> usize {
         let tracks = &self.views.active.board.tracks;
-        if tracks.pair.tool { 4 } else { 3 + usize::from(tracks.via_tool) }
+        if tracks.pair.tool { 4 } else { 3 + usize::from(tracks.tool) + usize::from(tracks.via_tool) }
     }
 
     /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
@@ -3123,7 +3123,7 @@ impl PcbApp {
         let corners = self.keymap.consume(ctx, keymap::BOARD_ROUTE_CORNERS);
         let tracks = &mut self.views.active.board.tracks;
         tracks.corners_requested = corners;
-        tracks.pair.radius_steps += i32::from(larger) - i32::from(smaller);
+        tracks.pair.radius.steps += i32::from(larger) - i32::from(smaller);
         tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
         tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
         tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
@@ -3357,8 +3357,11 @@ impl PcbApp {
             self.views.active.board.tracks.drag_segment_requested = self.keymap.consume(ctx, keymap::BOARD_DRAG_TRACK);
             if self.views.active.board.tracks.tool {
                 let corners = self.keymap.consume(ctx, keymap::BOARD_ROUTE_CORNERS);
+                let larger = self.keymap.consume(ctx, keymap::BOARD_RADIUS_UP);
+                let smaller = self.keymap.consume(ctx, keymap::BOARD_RADIUS_DOWN);
                 let tracks = &mut self.views.active.board.tracks;
                 tracks.corners_requested = corners;
+                tracks.corner_radius.steps += i32::from(larger) - i32::from(smaller);
                 tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter));
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));

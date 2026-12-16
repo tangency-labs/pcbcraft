@@ -255,6 +255,45 @@ impl PcbApp {
                 None => {}
             }
         }
+        if self.views.active.board.tracks.tool {
+            self.track_radius_control(ui, enabled, compact);
+        }
+    }
+
+    /// The corner radius of new tracks, shown while the track tool is armed. Text confirmed with
+    /// Enter or by leaving the changed field applies to the current draft at once and to later
+    /// tracks; a refused value is reported in the status bar with the field restored. The live
+    /// target is `routing_size:{view}:corner_radius`.
+    fn track_radius_control(&mut self, ui: &mut egui::Ui, enabled: bool, compact: bool) {
+        const TITLE: &str = "Corner radius";
+        let unit = self.preferences.units;
+        let view = self.views.active.id();
+        let tracks = &mut self.views.active.board.tracks;
+        let enabled = enabled && !tracks.committing();
+        let shown = units::edit_label(tracks.corner_radius.requested().unwrap_or(0), unit);
+        if !tracks.corner_radius_editing {
+            tracks.corner_radius_text.clone_from(&shown);
+        }
+        let response = workspace::ribbon_field(ui, TITLE, compact, |ui| {
+            pcbcraft_chrome::rule_form::length_field(ui, &mut tracks.corner_radius_text, enabled, "Track corner radius")
+        });
+        automation::publish(ui, &response, format!("routing_size:{}:corner_radius", view.0));
+        if response.gained_focus() {
+            tracks.corner_radius_editing = true;
+        }
+        if response.lost_focus() {
+            tracks.corner_radius_editing = false;
+            if enabled
+                && tracks.corner_radius_text != shown
+                && let Err(error) = units::parse_length(&tracks.corner_radius_text, unit)
+                    .map_err(|error| error.to_string())
+                    .and_then(|value| tracks.corner_radius.select(value))
+            {
+                self.message = Some(format!("{TITLE}: {error}"));
+            } else if enabled && self.message.as_deref().is_some_and(|text| text.starts_with("Corner radius: ")) {
+                self.message = None;
+            }
+        }
     }
 
     /// Validate custom dimensions and optional local storage before changing the originating view.

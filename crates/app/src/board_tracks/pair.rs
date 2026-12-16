@@ -45,16 +45,13 @@
 //! without it: such a sliver cannot carry two offset tracks, and at the end pads their fans
 //! take up the small offset instead.
 use super::planning::Bend;
+use super::radius_step::{CornerRadius, Note};
 use super::*;
-use pcbcraft_engine::board::round_corners::MAX_RADIUS_NM;
 use pcbcraft_engine::board::track::{
     BoardPair, MAX_WIDTH_NM, MIN_WIDTH_NM, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead,
 };
 use pcbcraft_engine::schematic::MAX_CENTER_NM;
 use serde_json::Value;
-
-/// How long a change made with a key or the wheel stays at the pointer, in seconds.
-const NOTE_S: f64 = 1.2;
 
 /// A pointer this near the route's line goes straight on instead of stepping sideways: one micrometre.
 const SMALLEST_STEP_NM: f64 = 1_000.;
@@ -280,21 +277,13 @@ fn corner_arc(value: &Value) -> Option<CornerArc> {
 /// `points`, which are on `layer`, with each corner that an arc on the same layer rounds replaced by
 /// short lines along the arc.
 fn with_arcs(points: &[Point], layer: &str, arcs: &[CornerArc]) -> Vec<Point> {
-    const STEP: f64 = std::f64::consts::PI / 36.;
     let mut path = Vec::with_capacity(points.len());
     for point in points {
         let Some(CornerArc { arc, .. }) = arcs.iter().find(|arc| arc.corner == *point && arc.layer == layer) else {
             path.push(*point);
             continue;
         };
-        let turn = if arc.direction() == Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
-        let pieces = (arc.sweep() / STEP).ceil().max(1.) as usize;
-        path.push(arc.start_point());
-        path.extend((1..pieces).map(|piece| {
-            let (x, y) = arc.point_at_angle(arc.start_angle() + turn * piece as f64 / pieces as f64);
-            Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
-        }));
-        path.push(arc.end_point());
+        path.extend(rounded::arc_points(arc));
     }
     path
 }
@@ -351,17 +340,11 @@ pub(crate) struct PairTool {
     gap_nm: i64,
     width_override: Option<i64>,
     gap_override: Option<i64>,
-    /// Corner radius of the inner track; zero keeps sharp corners. It follows no rule, so a board
-    /// or rule change keeps it.
-    radius_nm: i64,
-    /// Steps of the corner radius queued by the shortcuts or the menu, up as positive.
-    pub(crate) radius_steps: i32,
-    /// The part of a step that a touchpad has scrolled so far with Alt held.
-    radius_scroll: f32,
+    /// Corner radius of the inner track.
+    pub(crate) radius: CornerRadius,
     /// Whether the next leg steps sideways and keeps its direction, instead of turning.
     offset: bool,
-    /// What a key or the wheel just changed, shown at the pointer, and the time it goes away.
-    note: Option<(String, f64)>,
+    note: Note,
     /// The keys of the larger and the smaller radius and of the sideways step, as the menu shows them.
     keys: [String; 3],
     /// Ribbon field text, whether the field is being edited and whether its text was changed
@@ -397,9 +380,8 @@ impl PairTool {
         self.target = None;
         self.requested = None;
         self.shown = None;
-        self.radius_steps = 0;
-        self.radius_scroll = 0.;
-        self.note = None;
+        self.radius.forget_steps();
+        self.note = Note::default();
         self.converge = None;
     }
 
@@ -423,9 +405,12 @@ impl PairTool {
     /// Switch the next leg between turning towards the pointer and stepping sideways. The choice shows
     /// at the pointer for a moment and stays for later pairs.
     pub(crate) fn toggle_offset(&mut self, ctx: &egui::Context) {
+        if self.pending.is_some() || self.via_pending() {
+            return;
+        }
         self.offset = !self.offset;
         let label = if self.offset { "Sideways offset" } else { "Angle" };
-        self.note = Some((label.into(), ctx.input(|input| input.time) + NOTE_S));
+        self.note.show(label, ctx);
     }
 
     /// How the next leg is drawn, with 45° or 90° `corners`.
@@ -436,35 +421,26 @@ impl PairTool {
     /// Show the corners just chosen at the pointer for a moment.
     pub(crate) fn note_corners(&mut self, corners: Posture, ctx: &egui::Context) {
         let label = if corners == Posture::Orthogonal { "90° corners" } else { "45° corners" };
-        self.note = Some((label.into(), ctx.input(|input| input.time) + NOTE_S));
+        self.note.show(label, ctx);
     }
 
     /// Apply this frame's corner radius steps: those queued by the shortcuts and the menu, and the
     /// wheel turned over the canvas with Alt held, which is taken from the input so it does not zoom
     /// too. The steps are round numbers in `unit` (see [`radius_step::stepped`]). The ribbon field
     /// follows, also while it is being edited, and the new value shows at the pointer for a moment.
-    /// Without an armed tool or with input disabled, queued steps are dropped.
+    /// Drop partial and queued input while disarmed, disabled or waiting for a click or via to validate.
     pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
-        let queued = std::mem::take(&mut self.radius_steps);
-        if !self.tool || !enabled || self.pending_via.is_some() {
+        if !self.tool || !enabled || self.pending.is_some() || self.pending_via.is_some() {
+            self.radius.forget_steps();
             return;
         }
         self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
             .map(|id| keymap.display_or_empty(id));
-        let wheel = if response.contains_pointer() {
-            response.ctx.input_mut(|input| radius_step::take_wheel(&mut input.events, &mut self.radius_scroll))
-        } else {
-            0
-        };
-        let steps = queued.saturating_add(wheel);
-        if steps == 0 {
-            return;
+        if let Some(label) = self.radius.step(response, self.width_nm, unit) {
+            self.refit_stub();
+            self.text[2] = units::edit_label(self.radius.nm, unit);
+            self.note.show(label, &response.ctx);
         }
-        self.radius_nm = radius_step::stepped(self.radius_nm, steps, self.width_nm, unit);
-        self.refit_stub();
-        self.text[2] = units::edit_label(self.radius_nm, unit);
-        let label = if self.radius_nm == 0 { "Sharp corners".into() } else { format!("Radius {}", units::label(self.radius_nm, unit)) };
-        self.note = Some((label, response.ctx.input(|input| input.time) + NOTE_S));
     }
 
     /// What the status bar says while the tool is armed: its next clicks and keys, with the shortcuts
@@ -532,13 +508,13 @@ impl PairTool {
         match size {
             Size::Width => self.width_nm,
             Size::Gap => self.gap_nm,
-            Size::Radius => self.radius_nm,
+            Size::Radius => self.radius.nm,
         }
     }
 
     /// The dimensions the next request uses.
     fn sizes(&self) -> Sizes {
-        (self.width_nm, self.gap_nm, self.radius_nm)
+        (self.width_nm, self.gap_nm, self.radius.nm)
     }
 
     /// The explicit width, gap or radius choice, if one was made.
@@ -547,7 +523,7 @@ impl PairTool {
         match size {
             Size::Width => self.width_override,
             Size::Gap => self.gap_override,
-            Size::Radius => Some(self.radius_nm).filter(|radius| *radius > 0),
+            Size::Radius => Some(self.radius.nm).filter(|radius| *radius > 0),
         }
     }
 
@@ -566,9 +542,8 @@ impl PairTool {
             }
             Size::Gap if value <= 0 => Err("Pair gap must be above zero.".into()),
             Size::Gap if value > MAX_CENTER_NM => Err(format!("Pair gap must be at most {MAX_CENTER_NM} nm.")),
-            Size::Radius if !(0..=MAX_RADIUS_NM).contains(&value) => Err(format!("Corner radius must be between 0 and {MAX_RADIUS_NM} nm.")),
             Size::Radius => {
-                self.radius_nm = value;
+                self.radius.select(value)?;
                 self.refit_stub();
                 Ok(())
             }
@@ -744,7 +719,8 @@ fn course_to(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, 
 fn course_from_via(points: &[Point], steps: &[SidewaysStep], to: Point, style: Style, extend: bool) -> (Vec<Point>, Vec<SidewaysStep>) {
     let chosen = course_to(points, steps, to, style, extend);
     let at = points.len().saturating_sub(1);
-    let Some(d) = at.checked_sub(1).and_then(|segment| run_direction(points, steps, segment)) else { return chosen };
+    let incoming = pair_centerline(points, steps, style.sizes.0 + style.sizes.1, style.sizes.2).unwrap_or_else(|_| points.to_vec());
+    let Some(d) = incoming.len().checked_sub(2).and_then(|segment| run_direction(&incoming, &[], segment)) else { return chosen };
     let straight_on = |(line, steps): &(Vec<Point>, Vec<SidewaysStep>)| {
         // An early step with sharp corners bends at its own start, so the drawn line decides.
         let drawn = pair_centerline(line, steps, style.sizes.0 + style.sizes.1, style.sizes.2).unwrap_or_else(|_| line.clone());
@@ -951,9 +927,10 @@ fn pad_at(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, layer
     for footprint in view.footprints() {
         let id = footprint.id.clone();
         for pad in footprint.pads {
-            let Some(land) = pad.copper_land_on(layer) else { continue };
-            let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
-            let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
+            let over = pad.copper_land_on(layer).is_some_and(|land| {
+                let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
+                egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free)
+            });
             let Some(center) = pad.contact_on(layer) else { continue };
             let distance = camera.screen(center, rect).distance(pointer);
             let rank = if over { 0. } else { distance };
@@ -1111,6 +1088,7 @@ fn pair_menu(
     ui: &mut Ui,
     routing: bool,
     (switch, joined): (bool, bool),
+    pending: bool,
     offset: bool,
     keys: &[String; 3],
     (corners, corners_key): (Posture, &str),
@@ -1132,15 +1110,15 @@ fn pair_menu(
     if MenuItem::new(flip).tool_icon(ToolIcon::Pair).shortcut("/").show(ui) {
         return Some(PairAction::Posture);
     }
-    if MenuItem::new("90° corners").toggle(corners == Posture::Orthogonal).shortcut(corners_key).show(ui) {
+    if MenuItem::new("90° corners").toggle(corners == Posture::Orthogonal).shortcut(corners_key).enabled(!pending).show(ui) {
         return Some(PairAction::Corners);
     }
-    if MenuItem::new(if offset { "Turn towards the pointer" } else { "Step sideways" }).shortcut(&keys[2]).show(ui) {
+    if MenuItem::new(if offset { "Turn towards the pointer" } else { "Step sideways" }).shortcut(&keys[2]).enabled(!pending).show(ui) {
         return Some(PairAction::Offset);
     }
     menu::separator(ui);
     for (label, shortcut, steps) in [("Larger corner radius", &keys[0], 1), ("Smaller corner radius", &keys[1], -1)] {
-        if MenuItem::new(label).shortcut(shortcut).show(ui) {
+        if MenuItem::new(label).shortcut(shortcut).enabled(!pending).show(ui) {
             return Some(PairAction::Radius(steps));
         }
     }
@@ -1207,7 +1185,15 @@ pub(super) fn interact(
     let switch = state.pair.draft.as_ref().is_some_and(|draft| paired_layer(view, draft.current_layer(), hidden).is_some());
     let joined = state.pair.draft.as_ref().is_some_and(|draft| draft.points.len() > 1);
     let action = menu::named_context(response, format!("canvas_menu:{}:route_pair", source.view().0), |ui| {
-        pair_menu(ui, routing, (switch, joined), state.pair.offset, &state.pair.keys, (state.corners, &state.corners_key))
+        pair_menu(
+            ui,
+            routing,
+            (switch, joined),
+            state.pair.pending.is_some() || state.pair.via_pending(),
+            state.pair.offset,
+            &state.pair.keys,
+            (state.corners, &state.corners_key),
+        )
     })
     .and_then(|menu| menu.inner);
     if action == Some(PairAction::Cancel) {
@@ -1252,7 +1238,7 @@ pub(super) fn interact(
         return out;
     }
     if let Some(PairAction::Radius(steps)) = action {
-        state.pair.radius_steps += steps;
+        state.pair.radius.steps += steps;
         ui.ctx().request_repaint();
         return out;
     }
@@ -1548,7 +1534,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         }
         let target = pair.target.as_ref().map_or_else(|| Target::Free(*draft.points.last().unwrap_or(&draft.start.midpoint())), Clone::clone);
         let (points, steps) = centerline(draft, &target, pair.style(state.corners));
-        let guide = pair_centerline(&points, &steps, pair.width_nm + pair.gap_nm, pair.radius_nm).unwrap_or(points);
+        let guide = pair_centerline(&points, &steps, pair.width_nm + pair.gap_nm, pair.radius.nm).unwrap_or(points);
         for segment in guide.windows(2) {
             pcbcraft_chrome::board::airwire(painter, camera.screen(segment[0], rect), camera.screen(segment[1], rect));
         }
@@ -1578,13 +1564,8 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
         painter.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::track(painter, pointer, camera.screen(grid_target(pointer, camera, rect, snap_to_grid), rect), false);
     }
-    if let (Some(pointer), Some((label, until))) = (pointer, &pair.note) {
-        let left = until - painter.ctx().input(|input| input.time);
-        if left > 0. {
-            let size = pcbcraft_chrome::board::dimension_label_size(painter, label);
-            pcbcraft_chrome::board::dimension_label(painter, pointer + egui::vec2(16. + size.x / 2., 16. + size.y / 2.), label);
-            painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left));
-        }
+    if let Some(pointer) = pointer {
+        pair.note.paint(painter, pointer);
     }
 }
 
