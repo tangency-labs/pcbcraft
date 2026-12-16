@@ -61,6 +61,8 @@ mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod diagnostics;
 mod dialog_report;
 mod editor_layout;
 mod editor_view;
@@ -259,7 +261,7 @@ fn display_version() -> String {
 fn utilities(
     ui: &mut Ui,
     width: f32,
-    assistant: Option<(bool, bool)>,
+    assistant: Option<(bool, pcbcraft_chrome::assistant::Status)>,
     update: Option<&str>,
     preferences_shortcut: &str,
     assistant_shortcut: &str,
@@ -294,8 +296,8 @@ fn utilities(
     let _ = update;
     picked.preferences = menu::quick_action(ui, MenuIcon::Settings, "Preferences", preferences_shortcut, true).clicked();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((open, ready)) = assistant {
-        picked.assistant = pcbcraft_chrome::assistant::toolbar(ui, open, ready, assistant_shortcut);
+    if let Some((open, status)) = assistant {
+        picked.assistant = pcbcraft_chrome::assistant::toolbar(ui, open, status, assistant_shortcut);
     }
     #[cfg(target_arch = "wasm32")]
     let _ = (assistant, assistant_shortcut);
@@ -432,6 +434,8 @@ enum Dialog {
     EditFields(Box<properties::Edit>),
     /// Closing a definition or quitting protects authoring documents separately from the project.
     LibraryClose(Option<u64>),
+    /// Ask before another placed part's library item replaces a changed one in the editor pane.
+    LibraryReplace(library_editors::placed::Replacement),
     LibraryProperties(u64, ViewId),
     LibraryArray(Box<library_editors::editing::ArrayDraft>),
     LibraryCourtyard(Box<library_editors::courtyard::CourtyardDraft>),
@@ -923,6 +927,10 @@ impl PcbApp {
         } else {
             self.session.apply(id, &params)
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "project.rename" {
+            diagnostics::rename(0, self.session.revision(), result.is_ok());
+        }
         let error = result.err();
         self.message = error.as_ref().map(ToString::to_string);
         let lost: Vec<_> = self.session.take_net_names_lost().iter().map(pcbcraft_engine::net_labels::name_loss::NetNameLoss::message).collect();
@@ -1105,7 +1113,7 @@ impl PcbApp {
     /// the file poll; the path is spent whether or not the worker starts. Mirrors a
     /// recent-project reopen: no picker or disk access runs on the editor thread, the
     /// ordinary completion path adopts or reports the result, and a worker that cannot start
-    /// reports in the status bar and prints the same line once to the launching terminal.
+    /// reports in the status bar and records one startup failure.
     /// A started worker marks the job so its failure also reaches the launching terminal.
     /// Only the native launcher sets a startup path.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1131,9 +1139,13 @@ impl PcbApp {
         std::path::absolute(&path).unwrap_or(path)
     }
 
-    /// Print one startup open failure line to the launching terminal, and keep it for tests.
+    /// The desktop logger records only the failure event. Hosts without diagnostics keep
+    /// the original terminal error, which can include the supplied path.
     #[cfg(not(target_arch = "wasm32"))]
     fn print_startup_failure(&mut self, error: &str) {
+        if diagnostics::startup_failure() {
+            return;
+        }
         eprintln!("{error}");
         #[cfg(test)]
         self.startup_reports.push(error.to_owned());
@@ -1646,11 +1658,11 @@ impl PcbApp {
 
     /// The Assistant's app-bar state where this host supports it and the toolbar preference
     /// shows it: whether its view is open in the workspace, and whether an agent is answering.
-    fn assistant_toolbar(&self) -> Option<(bool, bool)> {
+    fn assistant_toolbar(&self) -> Option<(bool, pcbcraft_chrome::assistant::Status)> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.assistant.toolbar_visible() {
-            let (open, ready) = self.assistant.toolbar_state();
-            return Some((open && !self.home, ready));
+            let (open, status) = self.assistant.toolbar_state();
+            return Some((open && !self.home, status));
         }
         None
     }
@@ -1683,6 +1695,7 @@ impl PcbApp {
     /// it asks for. Every workspace calls this, so the toolbar toggle works wherever it shows.
     #[cfg(not(target_arch = "wasm32"))]
     fn host_assistant(&mut self, ctx: &egui::Context, workspace: Option<egui::Rect>, can_edit: bool, has_document: bool) {
+        let workspace = workspace.map(|bounds| assistant::Workspace { bounds, integrated_titlebar: self.integrated_titlebar });
         self.assistant.show(ctx, workspace, &self.session, can_edit, has_document, &self.keymap);
         self.serve_chat(ctx);
         if let Some(request) = self.assistant.take_settings_request() {
@@ -1762,7 +1775,7 @@ impl PcbApp {
             workspace::RibbonLayout {
                 workspaces: workspace::Workspaces { entries: &entries, search: Some(&search), ..WORKSPACES },
                 quick: &quick,
-                pinned_fields: if board { if self.views.active.board.tracks.via_tool { 4 } else { 3 } } else { 0 },
+                pinned_fields: if board { self.pinned_board_fields() } else { 0 },
                 controls_label: "Layer & sizes",
             },
             |ui, section| match section {
@@ -1795,6 +1808,16 @@ impl PcbApp {
             self.pick_workspace(ui.ctx(), pick);
         }
         response.background
+    }
+
+    /// How many fields [`Self::board_ribbon_controls`] draws in the PCB ribbon's controls area,
+    /// so the ribbon reserves room for each: the layer, then the track width and via size, plus the
+    /// corner radius while the track tool is armed and the via net while the via tool is. While
+    /// Route › Pair or Track group is armed it is the layer and that tool's width, gap and corner
+    /// radius.
+    fn pinned_board_fields(&self) -> usize {
+        let tracks = &self.views.active.board.tracks;
+        if tracks.pair.tool || tracks.bundle.tool { 4 } else { 3 + usize::from(tracks.tool) + usize::from(tracks.via_tool) }
     }
 
     /// The View tab: control the workspace grid, PCB dimension and relation display, contextual
@@ -2209,6 +2232,8 @@ impl PcbApp {
                         let tool = match self.views.active.board.drawing.tool {
                             Some(board_drawing::Tool::Lines) => "Line · ",
                             Some(board_drawing::Tool::Rectangle) => "Rectangle · ",
+                            Some(board_drawing::Tool::Circle) => "Circle · ",
+                            Some(board_drawing::Tool::Arc) => "Arc · ",
                             Some(board_drawing::Tool::Code) => "QR code · ",
                             None => "",
                         };
@@ -2322,6 +2347,12 @@ impl PcbApp {
                         } else {
                             "Route · Click a start point · Esc cancel"
                         }));
+                    }
+                    if self.views.active.board.tracks.pair.tool {
+                        ui.label(dim(self.views.active.board.tracks.pair.prompt(&self.keymap)));
+                    }
+                    if self.views.active.board.tracks.bundle.tool {
+                        ui.label(dim(self.views.active.board.tracks.bundle.prompt(&self.keymap)));
                     }
                     if let Some(status) = self.views.active.board.tracks.preparation_status() {
                         ui.label(dim(status));
@@ -2719,6 +2750,7 @@ impl PcbApp {
                             &label,
                             edited.as_ref(),
                             &self.keymap,
+                            Some(crate::library_editors::placed::Access::new(self.session.libraries(), &self.library_sources.registered)),
                         );
                         #[cfg(not(target_arch = "wasm32"))]
                         if let Some(flow) = &self.views.active.simulation {
@@ -3015,6 +3047,10 @@ impl PcbApp {
 
             (None, Click::WireEdit(action, leg)) => self.edit_wire(action, &leg),
             (None, Click::JoinWires(join)) => self.join_wires(&join),
+            (None, Click::EditLibrarySymbol(symbol, ctx)) => {
+                self.select(Selection::one_symbol(symbol.clone()));
+                self.message = self.request_placed_library_item(&ctx, source.view(), library_editors::placed::Placed::Symbol(symbol)).err();
+            }
             (None, Click::Edit(action, symbol)) => {
                 self.select(Selection::one_symbol(symbol));
                 self.edit_selected(action);
@@ -3091,6 +3127,29 @@ impl PcbApp {
         self.select(selected);
     }
 
+    /// Read the armed pair or bundle tool's keys into its requests: the sideways step, corner
+    /// radius and corner shortcuts, then Enter or End to finish, as KiCad's pair router does,
+    /// Backspace and `/`. V requests a via pair or explains the single-layer limit for a group.
+    /// A pair in progress or a group with a picked pad gets these keys before board shortcuts.
+    fn pair_tool_keys(&mut self, ctx: &egui::Context, route_keys: Modifiers) {
+        let group = self.views.active.board.tracks.bundle.tool;
+        if ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_ROUTE_OFFSET, true)) {
+            let tracks = &mut self.views.active.board.tracks;
+            if group { tracks.bundle.toggle_offset(ctx) } else { tracks.pair.toggle_offset(ctx) }
+        }
+        let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_UP, true));
+        let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_DOWN, true));
+        let corners = self.keymap.consume(ctx, keymap::BOARD_ROUTE_CORNERS);
+        let tracks = &mut self.views.active.board.tracks;
+        tracks.corners_requested = corners;
+        let radius = if group { &mut tracks.bundle.radius } else { &mut tracks.pair.radius };
+        radius.steps += i32::from(larger) - i32::from(smaller);
+        tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter) || i.consume_key(route_keys, Key::End));
+        tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
+        tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
+        tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
+    }
+
     /// Route shortcuts only from the addressed view, outside text fields and dialogs. A different
     /// view leaves the keys unconsumed. Assistant focus suppresses canvas tools.
     /// On Home, Escape returns to the workspace and the canvas keys do nothing. In the workspace,
@@ -3130,7 +3189,11 @@ impl PcbApp {
             && !egui::Popup::is_any_open(ctx)
             && !ctx.text_edit_focused()
         {
-            let routing = self.views.active.board.tracks.routing();
+            // A route in progress turns the front/back layer keys into a via; a group refuses one.
+            let routing = {
+                let tracks = &self.views.active.board.tracks;
+                tracks.routing() || tracks.pair.routing() || tracks.bundle.progress().1
+            };
             let layer_direction = ctx.input_mut(|input| {
                 if self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_FRONT_LAYER, routing) {
                     Some("front")
@@ -3241,7 +3304,11 @@ impl PcbApp {
                 return;
             }
             // Ctrl temporarily bypasses the routing grid while these tool controls stay available.
-            let route_keys = Modifiers { ctrl: self.views.active.board.tracks.tool && ctx.input(|i| i.modifiers.ctrl), ..Modifiers::NONE };
+            let routing = {
+                let tracks = &self.views.active.board.tracks;
+                tracks.tool || tracks.pair.tool || tracks.bundle.tool
+            };
+            let route_keys = Modifiers { ctrl: routing && ctx.input(|i| i.modifiers.ctrl), ..Modifiers::NONE };
             if ctx.input_mut(|i| i.consume_key(route_keys, Key::Escape))
                 && (!board_clipboard::busy(&self.views.active.board)
                     || (!self.views.active.board.movement.escape()
@@ -3261,8 +3328,9 @@ impl PcbApp {
             // Backspace deletes like Delete (it is the delete key on Mac keyboards), except while a
             // route or line tool owns it for removing the last vertex below.
             let board = &self.views.active.board;
-            let backspace_deletes =
-                !board.tracks.tool && board.zones.tool != Some(board_drawing::Tool::Lines) && board.drawing.tool != Some(board_drawing::Tool::Lines);
+            let backspace_deletes = !board.tracks.route_tool_armed()
+                && board.zones.tool != Some(board_drawing::Tool::Lines)
+                && board.drawing.tool != Some(board_drawing::Tool::Lines);
             // A Delete/Backspace chord bound to an action that runs here (Shift+Delete, say) stays for
             // that action's own dispatch below.
             let board_actions = keymap::active_in(keymap::Scope::Board);
@@ -3286,8 +3354,21 @@ impl PcbApp {
             if !board_clipboard::busy(&self.views.active.board) && self.keymap.consume(ctx, keymap::EDIT_SELECT_ALL) {
                 self.select_all_board();
             }
+            // A pair route in progress has first access to its keys, before a shortcut saved for
+            // one of them could replace the tool and drop the route.
+            if (self.views.active.board.tracks.pair.routing() || self.views.active.board.tracks.bundle.progress().0 > 0)
+                && !self.views.active.board.tracks.tool
+            {
+                self.pair_tool_keys(ctx, route_keys);
+            }
+            if self.keymap.consume(ctx, keymap::BOARD_ROUTE_GROUP) {
+                self.start_route_group();
+            }
             if self.keymap.consume(ctx, keymap::BOARD_ROUTE) {
                 self.start_route();
+            }
+            if self.keymap.consume(ctx, keymap::BOARD_ROUTE_PAIR) {
+                self.start_route_pair();
             }
             if !self.views.active.board.editing_footprint() {
                 if self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS) {
@@ -3306,11 +3387,20 @@ impl PcbApp {
             self.views.active.board.tracks.connected_requested = self.keymap.consume(ctx, keymap::BOARD_SELECT_CONNECTED);
             self.views.active.board.tracks.drag_segment_requested = self.keymap.consume(ctx, keymap::BOARD_DRAG_TRACK);
             if self.views.active.board.tracks.tool {
+                let corners = self.keymap.consume(ctx, keymap::BOARD_ROUTE_CORNERS);
+                let larger = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_UP, true));
+                let smaller = ctx.input_mut(|input| self.keymap.consume_in_input_allowing_ctrl_bypass(input, keymap::BOARD_RADIUS_DOWN, true));
                 let tracks = &mut self.views.active.board.tracks;
+                tracks.corners_requested = corners;
+                tracks.corner_radius.steps += i32::from(larger) - i32::from(smaller);
                 tracks.finish_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Enter));
                 tracks.backspace_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Backspace));
                 tracks.posture_requested = ctx.input_mut(|i| i.consume_key(route_keys, Key::Slash));
                 tracks.via_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V));
+            } else if (self.views.active.board.tracks.pair.tool && !self.views.active.board.tracks.pair.routing())
+                || (self.views.active.board.tracks.bundle.tool && self.views.active.board.tracks.bundle.progress().0 == 0)
+            {
+                self.pair_tool_keys(ctx, route_keys);
             }
             if self.views.active.board.zones.tool == Some(board_drawing::Tool::Lines) {
                 self.views.active.board.zones.finish_requested = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -3590,7 +3680,12 @@ impl PcbApp {
                 });
                 if submit {
                     // A bad name stays in the dialog to fix, so the person sees why.
-                    match self.session.apply(id, &json!({"name": text})) {
+                    let result = self.session.apply(id, &json!({"name":text}));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if id == "project.rename" {
+                        diagnostics::rename(0, self.session.revision(), result.is_ok());
+                    }
+                    match result {
                         Ok(_) => {
                             self.file_notice = None;
                             self.message = None;
@@ -3606,6 +3701,7 @@ impl PcbApp {
             }
             Dialog::EditFields(edit) => self.symbol_properties_dialog(ctx, *edit),
             Dialog::LibraryClose(id) => self.library_close_dialog(ctx, id),
+            Dialog::LibraryReplace(request) => self.library_replace_dialog(ctx, request),
             Dialog::LibraryProperties(id, view) => self.library_properties_dialog(ctx, id, view),
             Dialog::LibraryPublish(draft) => self.library_publish_dialog(ctx, draft),
             Dialog::PartReference(state) => self.part_reference_dialog(ctx, *state),
@@ -4436,6 +4532,7 @@ impl eframe::App for PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn logic(&mut self, ctx: &egui::Context, frame: &mut Frame) {
         if frame.is_logic_only() {
+            let _pass = diagnostics::ui_pass(ctx);
             let now = self.autosave.now();
             self.native_project_tick(ctx, now);
         }
@@ -4444,6 +4541,8 @@ impl eframe::App for PcbApp {
     /// Draw visible hosts, then release a dismissed native root and
     /// flush changed presentation settings and desktop history without an electrical edit or save.
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _pass = diagnostics::ui_pass(ui.ctx());
         self.frame_cpu_ms = frame.info().cpu_usage.map_or(0.0, |seconds| f64::from(seconds) * 1000.0);
         let before = self.preferences.clone();
         let previous_keymap = self.keymap.clone();
@@ -4522,6 +4621,7 @@ impl eframe::App for PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn on_exit(&mut self) {
         let approved = self.close_discard_approved();
+        self.files.record_pending_exit();
         self.autosave.finish(&mut self.session, approved);
         self.recovery.finish_cleanup();
     }

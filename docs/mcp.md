@@ -69,9 +69,13 @@ destination creates a ZIP; other destinations create a new working folder. See
 Open **Assistant** from the chat icon next to Preferences or press
 **Ctrl+Shift+A** (**Cmd+Shift+A** on Mac). Drag the title to switch sides,
 drag the inside edge to resize, or use **Pop out Assistant** to move the chat
-into its own window. **Dock Assistant** returns it to the workspace.
+into its own window. **Dock Assistant** returns it to the workspace. The minimized strip shows
+when the agent is working or waiting for your approval.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
+
+Right-click the draft to cut or copy selected text, or paste at the cursor.
+Right-click a message or reply to copy its full text, including Markdown formatting.
 
 [![The native Assistant panel with the agent chooser and Connect button.](book/images/assistant.png)](book/images/assistant.png)
 
@@ -88,7 +92,8 @@ dropdown when it lists them, and the chosen model is remembered for that agent.
 The agent works on the open project through its own live MCP connection, which PCBCraft starts
 for the chat and revokes when it disconnects. It runs the same commands as the menus and any MCP
 client (see [Live MCP](#live-mcp-in-the-desktop-editor)), so every edit shows at once and is one
-**Undo**; the conversation notes each edit. Its own shell and file tools are turned off where
+**Undo** step. Expand a group of completed actions to inspect each tool call and edit. Failed calls
+show a short reason when the agent supplies one. The agent’s shell and file tools are turned off where
 the agent allows it. `pcbcraft-cli` must be beside the PCBCraft program (as in `target/debug`)
 for the agent to reach the project. The agent starts it as
 `pcbcraft-cli mcp --connect PORT --token-file FILE --wait 300`: the endpoint's credential stays in a
@@ -289,7 +294,12 @@ single-sheet projects; ambiguous and unknown targets are refused. `sheet.create`
 `sheet.rename` and `sheet.delete` use the same project-wide undo history as edits.
 `sheet.set_page` sets a sheet's `paper` (`a4` to `a0`) and `orientation`
 (`landscape` or `portrait`), keeping the paper's top-left corner unless `at` moves
-it; each inspected sheet reports its `page`.
+it; each inspected sheet reports its `page`. Sheet coordinates have no top-left
+origin: `page.at_nm` is the paper's top-left corner. When `schematic.place_symbol`,
+`schematic.place_part`, `schematic.place_unit` or `schematic.place_resistor` puts a
+symbol's centre outside the paper (with `units`, only the anchor `x_nm`/`y_nm` is
+checked), the placement is kept and the reply carries `off_sheet` with that point and
+the paper's `top_left_nm` and `bottom_right_nm`.
 `sheet.set_template` gives a sheet a frame template (`template`
 `{library, name, revision}` from `template.list`) or a plain border (`template:
 null`); the paper stays put. `template.list` needs no open project.
@@ -452,7 +462,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
 | `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
-| `app.library_new`, `app.library_fork_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
+| `app.library_new`, `app.library_fork_selected`, `app.library_edit_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, editing the library item of a selected placed part, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
 | `pcb.align_footprints` | Align by bounds (`left`, `right`, `top`, `bottom`, `center_x`, `center_y`) or distribute along X or Y (`distribute_x`, `distribute_y`). Omit `pitch_nm` for equal gaps by bounds with the physical outermost footprints and span fixed; supply it for exact origin spacing. See [set-pitch distribution](pcb/set-pitch-distribution.md#set-pitch-distribution) and [fixed reference alignment](pcb/align-to-reference-footprint.md). Track ends follow moving pads in the same undo step; without `pitch_nm` the result lists them in `dragged_tracks` and lists courtyard overlaps with neighbours as warnings in `courtyard_overlaps`. `dry_run: true` returns those reports, also with `pitch_nm`, without changing anything |
 | `pcb.arrange_on_circle` | Place 2 to 512 `footprints` at even angles around `center` at `radius_nm`, over the full circle or `step_mdeg` apart from `start_mdeg`, and with `facing` turn them to the center or outward. See [arrange footprints on a circle](pcb/arrange-on-circle.md#through-mcp). One undo step; `dry_run: true` returns the places, dragged tracks and courtyard overlaps without changing anything |
@@ -473,7 +483,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
-| `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node` or `dual-led`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
+| `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node`, `dual-led` or `stm32-led-controller`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
 | `file.import_kicad` | Import an absolute `path` to a `.kicad_pro` with its companions, or to a root `.kicad_sch` and its child sheets, as a new unsaved project. An optional absolute `board` path selects the matching `.kicad_pcb`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the conversion report when the import succeeds |
 | `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open or KiCad import, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned opens or imports may still be running before abandoning is refused |
 | `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no import report is open; a loading import is stopped with `file.abandon` instead |
@@ -592,8 +602,10 @@ see [Round track corners](pcb/round-corners.md).
 `pcb.matching_group_report` evaluates a board's
 [length-matching groups](formats/matching-groups.md#evaluating-groups), or one
 `group`, against routed lengths: each member net's routed length between its
-two pads, or a path member's length through its series parts, the target (the longest member, or the reference), each member's
-deviation and whether it is within tolerance, and the group's `pass`, `fail` or
+two pads, a path member's length through its series parts, or a differential
+pair member's mean side length with its intra-pair skew, the target (the longest member, or the reference), each member's
+deviation and whether it is within tolerance, each pair's skew against the
+group's optional `max_pair_skew_nm`, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
 The read-only report is identical headless and live for the same board and
 zone fill state, and kept with `inspect: false`. Zone contacts come from the
@@ -622,11 +634,13 @@ kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 
 `pcb.tune_track_length` replaces one straight track segment with a meander of
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
-to `target_length_nm`, in one undo step through `pcb.replace_track_path`.
+to `target_length_nm`, or a matching-group `member` to its `group`'s target as
+`pcb.matching_group_report` computes it, in one undo step through `pcb.replace_track_path`.
 `side` is seen looking from the segment's start point to its end point on
 screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
 that would break clearance, the spacing to same-net copper the segment does not
-already touch, or the board edge clearance are
+already touch, or the board edge clearance, or that would reach into a pad or via
+the segment already joins, are
 refused, naming what the bump would reach; [Length tuning](pcb/length-tuning.md)
 lists each refusal and what it reports. A segment or range too short and a length outside the amplitude
 limits are refused with a reason too. The reply reports the bumps, the
@@ -655,11 +669,24 @@ using or changing the board's rules; see
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to
 `end_positive`/`end_negative`, in one undo step. Bends are mitred so the gap
-stays constant. Pads off the pair's nets, a gap below the clearance between the
-nets, a bend too tight for the pitch and copper or board edge within clearance
-are refused, naming the cause. The reply reports both paths, coupled and fan-in
-lengths and each net's routed length; see
+stays constant, or with `corner_radius_nm` become arcs about one centre,
+and pad and via steps can use smaller arcs or stay sharp when space is tight.
+Pair-side convergence keeps the pad fan sharp. A segment listed
+in `sideways_steps` may have any angle: its second point says how far ahead and to the side
+the route goes, and the bends are worked out. Optional `layer_changes` (as for `pcb.add_tracks`) put a through
+via pair on a centerline vertex and continue on another copper layer. Pads off
+the pair's nets, a gap below the clearance between the nets, a bend too tight
+for the pitch, a via pair without room for its pitch or on a layer no via spans,
+and copper or board edge within clearance are refused, naming the cause. The
+reply reports both paths, coupled and fan-in lengths, the via pairs, lengths
+with via barrels and each net's routed length; see
 [Differential pairs](pcb/route-planning.md#differential-pairs).
+
+`pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`
+apart, in one undo step. `starts` lists a pad, via or track end for each net and
+`ends` optionally the matching far ends. Tracks keep the order of their starts; an
+order that would make two nets cross is refused and names them. See
+[Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).
 
 ## Board regions
 
@@ -696,6 +723,63 @@ optional `footprints` list limits it to airwires touching those parts, and
 `limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
+
+## Desktop diagnostic logs
+
+Open **Report a bug → Local diagnostics** and set **Log file** to **INFO**
+before reproducing a problem. Choose **Review / refresh** to read the latest
+events, then **Copy log** or **Export log** to share that snapshot. Logs stay
+separate from the GitHub draft. **Clear** removes the retained logs after
+confirmation. Recording continues until the worker applies **OFF** or you quit.
+If a file write or a redirected stderr stream stalls, the dialog shows that
+settings, review or deletion are pending. The editor can still accept edits.
+
+For startup problems, launch the desktop with `pcbcraft --log-level warn --log-file info`.
+The first option sets stderr verbosity. The second sets the level for the rotating
+file in the desktop data directory. Each option overrides its corresponding
+environment variable for this launch. When an agent launches PCBcraft, you can
+also set the environment on the desktop process. For example, on Linux or macOS run
+
+```sh
+PCBCRAFT_LOG_FILE=info PCBCRAFT_LOG_STDERR=warn pcbcraft
+```
+
+Both settings accept `off`, `error`, `warn`, `info`, `debug` or `trace`.
+The file defaults to off and stderr to warn. Each level includes more severe events.
+WARN covers interrupted sessions, missed heartbeats and recovery, failed commands,
+timeouts, disconnects, dropped events and failed saves. INFO adds session and
+display details, live MCP requests, editor wait times, replies, project renames
+and save progress. DEBUG adds successful MCP answers and TRACE adds the end
+of synchronous editor dispatch. Diagnostic events never go to
+stdout. The dialog shows the path under the desktop data directory. Two
+128 KiB segments hold recent events and up to 256 KiB from the preceding
+logged session is retained. Only one desktop at a time can write there.
+If file logging fails, check stderr or the dialog. A full queue drops events
+so a slow filesystem cannot block editing.
+
+Timestamps are Unix milliseconds. Match `session` and `request` across MCP
+and editor events, then follow `operation` from the save request to the
+file worker result. A reply acknowledges starting a save. If the editor exits
+before it observes completion, it records `outcome=unknown`. A timeout alone
+also leaves the outcome unknown. A later `mcp.cancelled` for the same request
+can confirm cancellation. For folder archives, `file.save` records publication
+and `file.archive_cleanup` records the separate attempt to move the source to Trash.
+Check the saved project before retrying. A missing shutdown marker leaves
+the cause unknown. A late heartbeat means a paint or background logic callback
+has run for at least five seconds. The focus flag records the window state
+when that work began. A suspended desktop can also delay a callback. Idle
+windows do not schedule redraws for diagnostics.
+
+With the report dialog open, use `ui.handles` with the prefix
+`dialog:report_issue:diagnostics`. Click that handle to expand the section.
+The `:stderr` and `:file` menus expose choices such as `:stderr:warn` while
+open. The `:review` action loads a snapshot for `:copy` or `:export`.
+Export opens the native file picker. The `:clear` action requires a second
+click on `:confirm_clear` or `:cancel_clear` before the dialog proceeds.
+
+The event log uses catalog names, stable error codes and numeric IDs. It
+omits prompts, credentials, project contents, paths and raw arguments.
+Review the snapshot before sharing it.
 
 ## Per-phase call timing
 

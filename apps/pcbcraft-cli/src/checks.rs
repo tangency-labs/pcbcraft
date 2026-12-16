@@ -60,6 +60,8 @@ impl FailOn {
 pub struct Options<'a> {
     erc: bool,
     drc: bool,
+    /// Whether `--erc` or `--drc` chose the checks, rather than the default of both.
+    chosen: bool,
     fail_on: FailOn,
     /// A new file, or `-` for stdout.
     json: Option<&'a Path>,
@@ -92,7 +94,7 @@ impl<'a> Options<'a> {
             };
         }
         let both = !erc && !drc;
-        Some(Self { erc: erc || both, drc: drc || both, fail_on: fail_on.unwrap_or(FailOn::Error), json })
+        Some(Self { erc: erc || both, drc: drc || both, chosen: !both, fail_on: fail_on.unwrap_or(FailOn::Error), json })
     }
 }
 
@@ -134,8 +136,8 @@ fn counted(count: usize, noun: &str) -> String {
 
 /// Run the chosen checks on `project`, print a summary and write the report if asked. `Err` means
 /// that a check could not run or the report could not be written, and is never a finding. A
-/// project without a board fails `--drc`; when both checks were left to the default, its ERC
-/// alone decides and the summary says that there was no board to check.
+/// project without a board fails `--drc`, alone or with `--erc`; when both checks were left to
+/// the default, its ERC alone decides and the summary says that there was no board to check.
 pub fn check(project: &Path, options: &Options) -> Result<Verdict, String> {
     let (mut session, folder) = open(project)?;
     let to_stdout = options.json == Some(Path::new("-"));
@@ -143,7 +145,7 @@ pub fn check(project: &Path, options: &Options) -> Result<Verdict, String> {
     let has_board = session.project().is_some_and(|project| project.board_target().is_some());
 
     let erc = options.erc.then(|| electrical(&mut session)).transpose()?;
-    let drc = (options.drc && (has_board || !options.erc)).then(|| design(&mut session, options.json.is_some())).transpose()?;
+    let drc = (options.drc && (has_board || options.chosen)).then(|| design(&mut session, options.json.is_some())).transpose()?;
 
     let mut summary = String::new();
     for (title, checked) in [("ERC", &erc), ("DRC", &drc)] {
@@ -344,10 +346,14 @@ mod tests {
     #[test]
     fn options_read_in_any_order_and_refuse_the_rest() {
         let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
-        let parsed = |erc, drc, fail_on, json| Some(Options { erc, drc, fail_on, json });
-        assert_eq!(Options::parse(&[]), parsed(true, true, FailOn::Error, None));
-        assert_eq!(Options::parse(&words(&["--erc"])), parsed(true, false, FailOn::Error, None));
-        assert_eq!(Options::parse(&words(&["--json", "-", "--drc", "--fail-on", "none"])), parsed(false, true, FailOn::Never, Some(Path::new("-"))));
+        let parsed = |erc, drc, chosen, fail_on, json| Some(Options { erc, drc, chosen, fail_on, json });
+        assert_eq!(Options::parse(&[]), parsed(true, true, false, FailOn::Error, None));
+        assert_eq!(Options::parse(&words(&["--erc"])), parsed(true, false, true, FailOn::Error, None));
+        assert_eq!(Options::parse(&words(&["--drc", "--erc"])), parsed(true, true, true, FailOn::Error, None));
+        assert_eq!(
+            Options::parse(&words(&["--json", "-", "--drc", "--fail-on", "none"])),
+            parsed(false, true, true, FailOn::Never, Some(Path::new("-")))
+        );
         for bad in [&["--erc", "--erc"][..], &["--fail-on"], &["--fail-on", "info"], &["--json"], &["report.json"]] {
             assert_eq!(Options::parse(&words(bad)), None, "{bad:?}");
         }

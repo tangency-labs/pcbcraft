@@ -86,6 +86,7 @@ enum Tab {
 #[derive(Clone, Copy)]
 enum LibraryAction {
     EditCopy,
+    EditLibrary,
     Sources,
 }
 
@@ -579,6 +580,8 @@ impl PcbApp {
         let footprint = self.package_label(&edit.component);
         let project = self.views.active.snapshot(&self.session);
         let scope = edit.scope();
+        let placed = crate::library_editors::placed::Placed::Symbol(edit.symbol.clone());
+        let library_refusal = (edit.tab == Tab::Library).then(|| self.placed_library_item(edit.source.view(), &placed).err()).flatten();
         let action = pcbcraft_chrome::catalog::property_form(ctx, "edit_fields", &title, 760.0, "OK", |ui| {
             ui.label(shell::dim(&edit.definition.name));
             chrome::named_tabs(
@@ -648,6 +651,10 @@ impl PcbApp {
                     });
                     chrome::group(ui, "Library actions", |ui| {
                         let pending = "Apply or cancel pending property changes before opening library actions.";
+                        let refusal = if can_choose { library_refusal.as_deref() } else { Some(pending) };
+                        if crate::library_editors::placed::properties_button(ui, pcbcraft_engine::authoring::Kind::Symbol, &scope, refusal) {
+                            library_action = Some(LibraryAction::EditLibrary);
+                        }
                         if pcbcraft_chrome::controls::named_button(ui, can_choose, "Edit symbol copy…", format!("{scope}:edit_copy"))
                             .on_disabled_hover_text(pending)
                             .clicked()
@@ -661,7 +668,7 @@ impl PcbApp {
                             library_action = Some(LibraryAction::Sources);
                         }
                         ui.label(shell::dim(
-                            "Definition edits open as an independent copy. Updating or replacing the placed symbol is not implemented yet.",
+                            "Edit symbol copy starts an independent item. Placed parts take a newer library revision only through Libraries → Updates.",
                         ));
                     });
                 }
@@ -713,6 +720,12 @@ impl PcbApp {
                     LibraryAction::EditCopy => {
                         self.select(pcbcraft_engine::selection::Selection::one_symbol(edit.symbol.clone()));
                         if let Err(error) = self.fork_library_selection(pcbcraft_engine::authoring::Kind::Symbol) {
+                            edit.refuse(error);
+                            self.dialog = Dialog::EditFields(Box::new(edit));
+                        }
+                    }
+                    LibraryAction::EditLibrary => {
+                        if let Err(error) = self.request_placed_library_item(ctx, edit.source.view(), placed) {
                             edit.refuse(error);
                             self.dialog = Dialog::EditFields(Box::new(edit));
                         }

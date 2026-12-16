@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 use crate::{ErrorCode, GeometryError, Result, guard::guard};
 
 mod arrangement;
+mod boundary_distance;
 mod bounds;
 mod bulge;
 mod clearance;
@@ -23,6 +24,8 @@ mod material_offset;
 mod overlay;
 mod separation;
 mod stroke;
+
+pub use boundary_distance::{SegmentBoundaryDistance, SegmentBoundaryWitness};
 
 /// Kernel loop/offset tolerance in nanometres. This is not a clearance allowance: consumers
 /// must account for approximation and rounding at their own output/contact boundary.
@@ -779,7 +782,7 @@ fn checked_assembled(regions: Vec<Region2>) -> Result<Regions> {
         return checked(regions);
     }
     if count > MAX_ASSEMBLED_SEGMENTS {
-        return Err(GeometryError::new(
+        return Err(GeometryError::size_limit(
             ErrorCode::OperationFailed,
             format!("planar result has {count} boundary segments, more than the {MAX_ASSEMBLED_SEGMENTS} one assembled face may hold"),
         ));
@@ -800,7 +803,10 @@ fn refused(profiles: &[profile::Region2], refusal: profile::ProfileRefusal) -> G
             let loops: Vec<_> = profiles.iter().flat_map(profile::Region2::loops).collect();
             let count = loops.iter().map(|lp| lp.segs.len()).sum::<usize>();
             if count > profile::MAX_SEGMENTS {
-                format!("planar result has {count} boundary segments, more than the {} one profile may hold", profile::MAX_SEGMENTS)
+                return GeometryError::size_limit(
+                    ErrorCode::OperationFailed,
+                    format!("planar result has {count} boundary segments, more than the {} one profile may hold", profile::MAX_SEGMENTS),
+                );
             } else if loops.iter().any(|lp| lp.segs.is_empty()) {
                 "planar result has a boundary loop without edges".to_owned()
             } else {

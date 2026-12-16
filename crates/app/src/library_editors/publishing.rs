@@ -6,7 +6,7 @@ use pcbcraft_engine::{
     library::sources,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
+pub(super) mod tests;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
     Arc,
@@ -296,20 +296,7 @@ impl PcbApp {
     }
     /// Only available, registered native folders with nonreserved identities advertise publication.
     pub(crate) fn writable_libraries(&self) -> Vec<(String, String)> {
-        let loaded = self.session.libraries().inspect();
-        self.library_sources
-            .registered
-            .iter()
-            .filter_map(|registration| {
-                let source = loaded
-                    .as_array()?
-                    .iter()
-                    .find(|source| source["source"] == registration.source && source["available"] == true && source["builtin"] == false)?;
-                let library = source["library"].as_str()?;
-                (registration.writable && !registration.path.is_empty() && !engine::reserved_destination(library))
-                    .then(|| (registration.source.clone(), source["name"].as_str().unwrap_or(library).to_owned()))
-            })
-            .collect()
+        self.library_access().writable()
     }
 
     /// New items inherit the explicitly selected writable collection; this is a suggestion,
@@ -383,6 +370,7 @@ impl PcbApp {
         let needs_confirmation = !copy && latest > 0 && base.is_none_or(|base| latest > base);
         let changed = doc.is_some_and(|doc| doc.session.publication_dirty());
         let verifying = self.library_editors.publisher.unconfirmed() == Some(draft.document);
+        let origin = self.library_editors.origin(draft.document);
         let title = format!("Publish {}", item.as_ref().map(|item| item.name.as_str()).unwrap_or("library item"));
         let scope = format!("library_publish:{}", draft.document);
         let mut create = false;
@@ -437,6 +425,13 @@ impl PcbApp {
                             ctx.request_repaint();
                         }
                     }
+                }
+                // A part opened from a placed part names who sees the revision and what the part keeps.
+                if !copy
+                    && let Some((origin, _)) = origin
+                    && let Some((_, name)) = destinations.iter().find(|(id, _)| *id == draft.source)
+                {
+                    ui.add(egui::Label::new(origin.publish_effect(name)).wrap());
                 }
                 if needs_confirmation {
                     properties::section(ui, "Newer revision available");
@@ -1135,12 +1130,30 @@ impl PcbApp {
             }
             _ => return Err("This editor supports symbols and footprints.".into()),
         };
-        let id = self.library_editors.open(item, !copy)?;
-        self.library_editors.suggest_destination(id, preferred);
-        if !copy {
-            self.library_editors.documents.get_mut(&id).ok_or("Missing library document.")?.session.bind_published(published_symbol);
-        }
+        let id = if copy {
+            let id = self.library_editors.open(item, false)?;
+            self.library_editors.suggest_destination(id, preferred);
+            id
+        } else {
+            self.open_published_definition(item, published_symbol, preferred, None)?
+        };
         self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
+    }
+
+    /// Open a published revision under its own identity, without placing it in a pane. `symbol`
+    /// is the exact native body of a symbol revision, and `destination` the suggested source.
+    /// The caller closes the document `replacing` on success, which frees its place in the limit.
+    pub(super) fn open_published_definition(
+        &mut self,
+        item: Item,
+        symbol: Option<std::sync::Arc<pcbcraft_engine::schematic::SymbolDefinition>>,
+        destination: Option<String>,
+        replacing: Option<u64>,
+    ) -> Result<u64, String> {
+        let id = self.library_editors.open_replacing(item, true, replacing)?;
+        self.library_editors.suggest_destination(id, destination);
+        self.library_editors.documents.get_mut(&id).ok_or("Missing library document.")?.session.bind_published(symbol);
+        Ok(id)
     }
 
     /// Show the already open definition for a Parts Library Edit instead of refusing it. The
@@ -1149,21 +1162,27 @@ impl PcbApp {
     /// export or publication result, the notice replaces a shown failed-open error (see
     /// `adopt_opened_library`); the live command path does not clear the shell message itself.
     fn switch_to_open_definition(&mut self, ctx: &Context, id: u64, selected_revision: u32) -> Result<(), String> {
+        let notice = self.open_definition_notice(id, selected_revision)?;
+        self.library_editors.focus(Some(id))?;
+        self.library_editors.notice_written = true;
+        self.library_editors.notice = Some(notice);
+        self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
+    }
+
+    /// Say that an open definition was shown instead of opened again, naming the revision it
+    /// was opened from when that differs from `selected_revision`.
+    pub(super) fn open_definition_notice(&self, id: u64, selected_revision: u32) -> Result<String, String> {
         let doc = self.library_editors.documents.get(&id).ok_or("Missing library document.")?;
         let snapshot = doc.session.snapshot();
         let noun = if snapshot.kind == Kind::Symbol { "symbol" } else { "footprint" };
         // An edit draft carries the next revision number; the revision it was opened from is its
         // published base, which is what the selected catalog revision is compared with.
         let open_revision = doc.session.published().map_or(snapshot.revision, |address| address.revision);
-        let notice = if open_revision == selected_revision {
+        Ok(if open_revision == selected_revision {
             format!("Switched to the open {noun}; its edits were kept.")
         } else {
             format!("Switched to the open {noun}, open at revision {}; its edits were kept.", open_revision)
-        };
-        self.library_editors.focus(Some(id))?;
-        self.library_editors.notice_written = true;
-        self.library_editors.notice = Some(notice);
-        self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
+        })
     }
 
     /// Explicit editor forks retain unfinished geometry but receive a fresh native item identity.
