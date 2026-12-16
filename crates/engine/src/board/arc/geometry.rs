@@ -51,10 +51,20 @@ pub struct ArcGeometry {
 
 impl ArcGeometry {
     /// Limit the sagitta in board units and bound allocation at extreme zoom.
-    pub fn display_points(&self, tolerance_nm: f64) -> Vec<Point> {
+    pub fn display_segments(&self, tolerance_nm: f64) -> usize {
         let step = (2. * (1. - tolerance_nm / self.radius()).clamp(0., 1.).acos()).min(std::f64::consts::PI / 36.);
+        (self.sweep() / step).ceil().clamp(1., 4096.) as usize
+    }
+
+    /// Include both authored endpoints and bound subdivision at extreme zoom.
+    pub fn display_points(&self, tolerance_nm: f64) -> Vec<Point> {
+        self.sample_segments(self.display_segments(tolerance_nm))
+    }
+
+    /// Space the requested segments evenly around the arc, clamping to 1–4096 segments.
+    pub fn sample_segments(&self, pieces: usize) -> Vec<Point> {
+        let pieces = pieces.clamp(1, 4096);
         let turn = if self.direction() == Direction::Clockwise { self.sweep() } else { -self.sweep() };
-        let pieces = (self.sweep() / step).ceil().clamp(1., 4096.) as usize;
         let between = (1..pieces).map(|piece| {
             let (x, y) = self.point_at_angle(self.start_angle() + turn * piece as f64 / pieces as f64);
             Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }

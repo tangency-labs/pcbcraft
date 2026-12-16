@@ -851,10 +851,11 @@ pub(super) fn paint(
         }
         let selected = state.selected.as_ref() == Some(&drawing.id.to_string()) || state.selected_many.contains(&drawing.id);
         if !state.zone
-            && (drawing.arcs.is_empty()
-                || drawing.single_arc().is_some()
-                || pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing).is_some())
-            && layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline)
+            && ((drawing.closed && drawing.arcs.is_empty())
+                || (layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline)
+                    && (drawing.arcs.is_empty()
+                        || drawing.single_arc().is_some()
+                        || pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing).is_some())))
             && !drawing.is_anchored()
             && state.selected.as_ref() == Some(&drawing.id.to_string())
         {

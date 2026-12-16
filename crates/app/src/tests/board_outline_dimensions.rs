@@ -537,3 +537,42 @@ fn drag_notch_keeps_local_measurements() {
     let _ = drag_preview(&mut h, (18, 14), (17, 15));
     assert!(painted_text(&h).iter().any(|s| s == "X  17 mm"), "{:?}", painted_text(&h));
 }
+
+/// Closed artwork keeps precise edge and corner edits without changing the board perimeter.
+#[test]
+fn edit_closed_silkscreen_on_canvas() {
+    let (mut h, outer) = selected_outline(&[(0, 0), (40, 0), (40, 30), (0, 30)]);
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
+    let layer = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen)
+        .unwrap()
+        .id;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({"layer":layer,"stroke_nm":150_000,"points":mm(&[(8,8),(32,8),(32,22),(8,22)]),"closed":true,"expected_revision":revision}),
+    );
+    h.run();
+    let id = h.state().session.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.layer == layer).unwrap().id;
+    pick(&mut h, 32, 15);
+    type_on_canvas(&mut h, "Outline edge 1 length", "12 mm");
+    h.key_press(Key::Enter);
+    h.run();
+    pick(&mut h, 8, 22);
+    type_on_canvas(&mut h, "Outline corner 3 X", "10 mm");
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(outline(&h, id), mm(&[(8, 8), (32, 8), (32, 20), (10, 22)]));
+    assert_eq!(outline(&h, outer), mm(&[(0, 0), (40, 0), (40, 30), (0, 30)]));
+}

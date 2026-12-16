@@ -131,33 +131,56 @@ enum Profile {
     Display,
 }
 
-/// Sample only disposable display geometry. The substrate and surface artwork use the
-/// same 500 nm chord tolerance so that mask and silk meet the board at the same rim.
+/// Reserve all authored endpoints first. Give short arcs their full sample count and
+/// share the remaining space among longer arcs without exceeding the substrate limit.
+fn sample_cap(mut requests: Vec<usize>, mut available: usize) -> Result<usize> {
+    requests.sort_unstable();
+    for (i, &count) in requests.iter().enumerate() {
+        let share = available / (requests.len() - i);
+        if count > share {
+            if share == 0 {
+                return Err(GeometryError::new(ErrorCode::InvalidParams, "Insufficient display vertices for curved board edges."));
+            }
+            return Ok(share);
+        }
+        available -= count;
+    }
+    Ok(usize::MAX)
+}
+
+/// Substrate and artwork use the same 500 nm chord tolerance when the profile fits.
+/// Only the display may relax it. Exact solids still refuse curved profiles.
 fn outline_paths(board: BoardView<'_>, profile: Profile) -> Result<Vec<OutlinePath>> {
     let invalid = |message: String| GeometryError::new(ErrorCode::InvalidParams, message);
-    let mut remaining = substrate::MAX_OUTLINE_POINTS;
-    board
-        .profile_drawings()
-        .map_err(invalid)?
+    let drawings = board.profile_drawings().map_err(invalid)?;
+    let authored = drawings.iter().map(|d| d.points.len()).sum::<usize>();
+    let available =
+        substrate::MAX_OUTLINE_POINTS.checked_sub(authored).ok_or_else(|| invalid("Board outline exceeds the substrate vertex limit.".into()))?;
+    let mut requests = Vec::new();
+    for d in &drawings {
+        if !d.arcs.is_empty() && matches!(profile, Profile::Exact) {
+            return Err(invalid("Exact board solids do not yet support curved Board Outline drawings".into()));
+        }
+        for edge in &d.arcs {
+            requests.push(d.arc_geometry(edge).map_err(invalid)?.display_segments(500.) - 1);
+        }
+    }
+    let cap = sample_cap(requests, available)?;
+    drawings
         .into_iter()
         .map(|drawing| {
-            if !drawing.arcs.is_empty() && matches!(profile, Profile::Exact) {
-                return Err(invalid("Exact board solids do not yet support curved Board Outline drawings".into()));
-            }
             let mut points = Vec::new();
             for (i, &point) in drawing.points.iter().enumerate() {
                 points.push(board1_point(point));
                 if let Ok(index) = drawing.arcs.binary_search_by_key(&i, |arc| arc.edge) {
                     let arc = drawing.arc_geometry(&drawing.arcs[index]).map_err(invalid)?;
-                    let samples = arc.display_points(500.);
-                    // The adjacent edges already contribute both authored endpoints.
+                    let mut samples = arc.sample_segments(arc.display_segments(500.).min(cap.saturating_add(1)));
+                    // Deduplicate with both endpoints present so a rounded sample cannot
+                    // repeat the following join, including the last edge back to the start.
+                    samples.dedup();
                     points.extend(samples[1..samples.len() - 1].iter().copied().map(board1_point));
                 }
-                if points.len() > remaining {
-                    return Err(invalid("Board outline exceeds the substrate vertex limit.".into()));
-                }
             }
-            remaining -= points.len();
             Ok(OutlinePath { points, closed: drawing.closed })
         })
         .collect()

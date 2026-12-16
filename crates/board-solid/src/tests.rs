@@ -732,3 +732,41 @@ fn display_joins_arc_to_separate_line() {
         assert_eq!(vertical_hits(&mesh, [5_000_121, 3_000_203]), [!upper; 2]);
     }
 }
+
+/// Many small holes share the display budget without losing authored joins.
+#[test]
+fn display_keeps_all_cutouts_within_the_substrate_limit() {
+    let mut session = board(None);
+    add_rectangle(&mut session);
+    let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    for i in 0..42 {
+        let x = 10_000_000 + (i % 7) * 6_000_000;
+        let y = (i / 7) * 4_000_000;
+        let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":x,"y_nm":y},"direction":"clockwise"}));
+        apply(
+            &mut session,
+            ADD_DRAWING,
+            json!({"layer":layer,"points":[{"x_nm":x-1_000_000,"y_nm":y},{"x_nm":x+1_000_000,"y_nm":y}],"arcs":arcs,"closed":true}),
+        );
+    }
+    let paths = outline_paths(view(&session), Profile::Display).unwrap();
+    assert_eq!(paths.len(), 43);
+    assert!(paths.iter().map(|p| p.points.len()).sum::<usize>() <= substrate::MAX_OUTLINE_POINTS);
+    let stock = display_outline(view(&session)).unwrap();
+    assert_eq!(stock.contains([10_000_000, 0]).unwrap(), Some(false));
+    assert_eq!(stock.contains([46_000_000, -20_000_000]).unwrap(), Some(false));
+}
+
+/// Quantization at a one-nanometer radius must not introduce zero-length edges.
+#[test]
+fn tiny_circle_has_distinct_neighbors_including_closure() {
+    let mut session = board(None);
+    let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":0,"y_nm":0},"direction":"clockwise"}));
+    apply(&mut session, ADD_DRAWING, json!({"layer":layer,"points":[{"x_nm":-1,"y_nm":0},{"x_nm":1,"y_nm":0}],"arcs":arcs,"closed":true}));
+    let paths = outline_paths(view(&session), Profile::Display).unwrap();
+    let points = &paths[0].points;
+    assert!(points.len() >= 3);
+    assert!(points.windows(2).all(|w| w[0] != w[1]));
+    assert_ne!(points.first(), points.last());
+}
