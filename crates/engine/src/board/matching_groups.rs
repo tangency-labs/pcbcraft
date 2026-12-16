@@ -593,7 +593,9 @@ pub(crate) fn validate_members_param(value: &Value) -> Result<(), &'static str> 
 pub(crate) fn validate_member_param(value: &Value) -> Result<(), &'static str> {
     match named::<_, Member>(value.clone()) {
         Ok(Member::Net { .. } | Member::Path { .. }) => Ok(()),
-        Ok(Member::Pair { .. }) => Err("cannot tune one side of a differential pair because it would add skew; tune both tracks with pcb.tune_pair_length"),
+        Ok(Member::Pair { .. }) => {
+            Err("cannot tune one side of a differential pair because it would add skew; tune both tracks with pcb.tune_pair_length")
+        }
         Err(_) => Err("must be a net or path member object"),
     }
 }
