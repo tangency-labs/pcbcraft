@@ -77,17 +77,26 @@ pub(super) enum NoEnd {
 }
 
 impl Candidates {
-    /// The pads on `layer` that `allowed` takes, by board net and pad.
+    /// Pair commands address a unique number across the footprint.
     pub(super) fn new(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
+        Self::collect(view, layer, false, allowed)
+    }
+
+    /// Bundle commands can disambiguate equal numbers by the active layer.
+    pub(super) fn group(view: BoardView<'_>, layer: Uuid, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
+        Self::collect(view, layer, true, allowed)
+    }
+
+    /// Count addresses before filtering by net so the picker agrees with command resolution.
+    fn collect(view: BoardView<'_>, layer: Uuid, by_layer: bool, allowed: impl Fn(usize, &Pad) -> bool) -> Self {
         let mut pads = Vec::new();
         for footprint in view.footprints() {
-            // The command identifies a pad by footprint and number, even across layers.
             let mut counts = std::collections::BTreeMap::new();
-            for pad in &footprint.pads {
+            for pad in footprint.pads.iter().filter(|pad| !by_layer || pad.contact_on(layer).is_some()) {
                 *counts.entry(pad.number.clone()).or_insert(0usize) += 1;
             }
             for pad in footprint.pads {
-                if counts[&pad.number] != 1 {
+                if counts.get(&pad.number) != Some(&1) {
                     continue;
                 }
                 let (Some(center), Some(net)) = (pad.contact_on(layer), pad.net_membership) else { continue };

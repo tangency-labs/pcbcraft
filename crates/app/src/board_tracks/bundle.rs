@@ -483,7 +483,7 @@ fn pads_in(window: Rect, camera: &Camera, rect: Rect, view: BoardView<'_>, layer
 
 /// The pads on the nets of the group with copper on `layer`, without those it starts from.
 fn other_pads(view: BoardView<'_>, layer: Uuid, draft: &Draft) -> Candidates {
-    Candidates::new(view, layer, |net, pad| draft.member(net).is_some_and(|index| draft.members[index].pad != *pad))
+    Candidates::group(view, layer, |net, pad| draft.member(net).is_some_and(|index| draft.members[index].pad != *pad))
 }
 
 /// The pads that the tracks end on when `hit` is clicked, in the order of the members. Refused when
