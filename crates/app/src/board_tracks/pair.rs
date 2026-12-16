@@ -1598,9 +1598,6 @@ mod tests {
         let fixed = [p(0, 0), p(4_000_000, 0)];
         for radius in [0, 500_000] {
             let sizes = (200_000, 200_000, radius);
-            let via = |to, flipped, free| {
-                course_from_via(&fixed, &[], to, Style { bend: Bend { flipped, ..Bend::default() }, offset: false, sizes }, free).0
-            };
             let reachable = p(9_000_000, 2_000_000);
             let beside = p(6_000_000, 4_000_000);
             for flipped in [false, true] {
