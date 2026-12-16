@@ -7,6 +7,8 @@
 pub mod assembly;
 
 use pcbcraft_engine::board::{
+    arc::Direction,
+    drawing::Drawing,
     post_machining::Operation,
     view::{BoardTarget, BoardView},
 };
@@ -153,19 +155,43 @@ fn sample_cap(mut requests: Vec<usize>, mut available: usize) -> Result<usize> {
 fn outline_paths(board: BoardView<'_>, profile: Profile) -> Result<Vec<OutlinePath>> {
     let invalid = |message: String| GeometryError::new(ErrorCode::InvalidParams, message);
     let drawings = board.profile_drawings().map_err(invalid)?;
-    let paths = sample_paths(&drawings, profile, 500.)?;
-    // A chord can cut across a nearby opening even when the authored arc clears it.
-    // Retry once for both display consumers, keeping the same global vertex ceiling.
-    if drawings.len() > 1 && drawings.iter().any(|d| !d.arcs.is_empty()) && substrate::validate_outline_cutouts(&paths, &[]).is_err() {
-        let refined = sample_paths(&drawings, profile, 10.)?;
+    let (paths, displaced) = sample_paths(&drawings, profile, 500.)?;
+    // A chord can cross another contour or pass it entirely. Retry once at higher
+    // precision without letting either display consumer change the nesting.
+    if displaced || (drawings.len() > 1 && drawings.iter().any(|d| !d.arcs.is_empty()) && substrate::validate_outline_cutouts(&paths, &[]).is_err()) {
+        let (refined, displaced) = sample_paths(&drawings, profile, 10.)?;
+        if displaced {
+            return Err(invalid("The display mesh cannot preserve the separation between outline contours.".into()));
+        }
         substrate::validate_outline_cutouts(&refined, &[])?;
         return Ok(refined);
     }
     Ok(paths)
 }
 
+/// A contour can jump across an arc without intersecting the replacement chords.
+/// Within each chord's angular sector, compare an authored point's side of the
+/// chord with its side of the circle. Only a change of side requires refinement.
+fn displaced_by_chords(center: Point, direction: Direction, samples: &[Point], probe: Point) -> bool {
+    let relative = |p: Point| (i128::from(p.x_nm - center.x_nm), i128::from(p.y_nm - center.y_nm));
+    let squared = |(x, y): (i128, i128)| x * x + y * y;
+    let cross = |(x, y): (i128, i128), (u, v): (i128, i128)| x * v - y * u;
+    let q = relative(probe);
+    let radius2 = squared(relative(samples[0]));
+    let inside = squared(q) < radius2;
+    samples.windows(2).any(|pair| {
+        let (a, b) = if direction == Direction::Clockwise { (relative(pair[0]), relative(pair[1])) } else { (relative(pair[1]), relative(pair[0])) };
+        let span = cross(a, b);
+        if span <= 0 || cross(a, q) < 0 || cross(q, b) < 0 {
+            return false;
+        }
+        let side = span - cross(a, q) - cross(q, b);
+        side == 0 || (side > 0) != inside
+    })
+}
+
 /// Preserve each authored endpoint and distribute the spare vertices at this tolerance.
-fn sample_paths(drawings: &[pcbcraft_engine::board::drawing::Drawing], profile: Profile, tolerance_nm: f64) -> Result<Vec<OutlinePath>> {
+fn sample_paths(drawings: &[Drawing], profile: Profile, tolerance_nm: f64) -> Result<(Vec<OutlinePath>, bool)> {
     let invalid = |message: String| GeometryError::new(ErrorCode::InvalidParams, message);
     let authored = drawings.iter().map(|d| d.points.len()).sum::<usize>();
     let available =
@@ -180,7 +206,8 @@ fn sample_paths(drawings: &[pcbcraft_engine::board::drawing::Drawing], profile: 
         }
     }
     let cap = sample_cap(requests, available)?;
-    drawings
+    let mut displaced = false;
+    let paths = drawings
         .iter()
         .map(|drawing| {
             let mut points = Vec::new();
@@ -192,12 +219,19 @@ fn sample_paths(drawings: &[pcbcraft_engine::board::drawing::Drawing], profile: 
                     // Deduplicate with both endpoints present so a rounded sample cannot
                     // repeat the following join, including the last edge back to the start.
                     samples.dedup();
+                    // A disjoint closed contour has a single nesting relationship, so one
+                    // witness per path suffices once the substrate checks for intersections.
+                    let edge = &drawing.arcs[index];
+                    displaced |= drawings.iter().filter(|d| d.id != drawing.id).filter_map(|d| d.points.first()).any(|&probe| {
+                        probe != arc.start_point() && probe != arc.end_point() && displaced_by_chords(edge.center, edge.direction, &samples, probe)
+                    });
                     points.extend(samples[1..samples.len() - 1].iter().copied().map(board1_point));
                 }
             }
             Ok(OutlinePath { points, closed: drawing.closed })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((paths, displaced))
 }
 
 /// Collect precisely the same outline and round openings for both substrate geometry paths.

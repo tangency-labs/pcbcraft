@@ -785,7 +785,7 @@ fn refine_chords_that_cross_a_valid_cutout() {
     );
     draw(&mut session, &[[-10_000, -4_399_800], [10_000, -4_399_800], [10_000, -4_000_000], [-10_000, -4_000_000]], true);
     let board = view(&session);
-    let coarse = sample_paths(&board.profile_drawings().unwrap(), Profile::Display, 500.).unwrap();
+    let (coarse, _) = sample_paths(&board.profile_drawings().unwrap(), Profile::Display, 500.).unwrap();
     assert!(substrate::validate_outline_cutouts(&coarse, &[]).is_err());
     let stock = display_outline(board).unwrap();
     let (mesh, _) = display_board(board, 50_000).unwrap();
@@ -794,4 +794,32 @@ fn refine_chords_that_cross_a_valid_cutout() {
         assert_eq!(frame_hits(&mesh, [101, y]), [inside; 2]);
     }
     assert!(BoardSolid::build(board).is_err());
+}
+
+/// The coarse polygon is valid but puts an entire opening outside the circular board.
+/// Keep that opening empty and preserve a separate island on the other side of the rim.
+#[test]
+fn refine_chords_that_skip_a_cutout_without_crossing_it() {
+    for direction in ["clockwise", "counterclockwise"] {
+        let mut session = board(None);
+        let layer = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":0,"y_nm":0},"direction":direction}));
+        apply(
+            &mut session,
+            ADD_DRAWING,
+            json!({"layer":layer,"points":[{"x_nm":-4_400_000,"y_nm":0},{"x_nm":4_400_000,"y_nm":0}],"arcs":arcs,"closed":true}),
+        );
+        draw(&mut session, &[[-10, -4_399_980], [10, -4_399_980], [10, -4_399_970], [-10, -4_399_970]], true);
+        draw(&mut session, &[[-100, -4_401_000], [100, -4_401_000], [100, -4_400_100], [-100, -4_400_100]], true);
+        let board = view(&session);
+        let (coarse, displaced) = sample_paths(&board.profile_drawings().unwrap(), Profile::Display, 500.).unwrap();
+        assert!(displaced);
+        substrate::validate_outline_cutouts(&coarse, &[]).unwrap();
+        let stock = display_outline(board).unwrap();
+        let (mesh, _) = display_board(board, 50_000).unwrap();
+        for (y, inside) in [(4_399_975, false), (4_399_950, true), (4_400_500, true)] {
+            assert_eq!(stock.contains([1, y]).unwrap(), Some(inside));
+            assert_eq!(frame_hits(&mesh, [1, y]), [inside; 2]);
+        }
+    }
 }
