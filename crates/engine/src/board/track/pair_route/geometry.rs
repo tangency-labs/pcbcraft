@@ -181,6 +181,14 @@ pub(crate) fn runs_straight(a: Point, b: Point, c: Point) -> bool {
     dot(direction(a, b), direction(b, c)) > 1. - 1e-9
 }
 
+/// The indices of the points of a checked centerline (see [`check_centerline`]) where it turns, with
+/// its first and last point. A point the line runs straight through is no bend and is left out, so
+/// the whole straight run around it has room for the bends at its ends.
+pub(crate) fn turning_points(points: &[Point]) -> Vec<usize> {
+    let last = points.len().saturating_sub(1);
+    (0..points.len()).filter(|&at| at == 0 || at == last || !runs_straight(points[at - 1], points[at], points[at + 1])).collect()
+}
+
 /// `point` moved along the octilinear unit direction `d` by at least `length_nm`, staying on
 /// the 45° grid: an axis step moves `length_nm`, a diagonal step moves the same whole number of
 /// nanometres on both axes, rounded up. `point` itself for a length of zero or less.
@@ -306,6 +314,64 @@ const MAX_WIDENING_NM: usize = 64;
 fn separation(left: &[Point], right: &[Point]) -> f64 {
     let contour = |pair: &[Point]| Contour::capsule(pair[0], pair[1], 0.);
     left.windows(2).zip(right.windows(2)).map(|(left, right)| contour(left).gap(&contour(right))).fold(f64::INFINITY, f64::min)
+}
+
+/// How far past `pad` along the unit direction `d` the point `join` lies, and how far beside that
+/// line.
+pub(crate) fn ahead_and_beside(pad: Point, join: Point, d: Vector) -> (f64, f64) {
+    let step = ((join.x_nm - pad.x_nm) as f64, (join.y_nm - pad.y_nm) as f64);
+    (dot(step, d), dot(step, left_normal(d)).abs())
+}
+
+/// The length of centerline a bend from `a`→`b` into `b`→`c` takes up before `b`, when the outer
+/// of two tracks `half_pitch_nm` either side turns about the same centre as an inner one of
+/// `radius_nm`. Zero where the centerline runs straight on.
+pub(crate) fn bend_room(a: Point, b: Point, c: Point, half_pitch_nm: f64, radius_nm: f64) -> f64 {
+    let (from, to) = (direction(a, b), direction(b, c));
+    (from.0 * to.1 - from.1 * to.0).abs() / (1. + dot(from, to)) * (half_pitch_nm + radius_nm)
+}
+
+/// How far to move the two ends of a coupled run inwards: what each asks for while both fit into
+/// `room_nm`, else an even share, with what one end leaves over going to the other.
+pub(crate) fn share(room_nm: f64, wanted: [f64; 2]) -> [f64; 2] {
+    let room = room_nm.max(0.);
+    let first = wanted[0].min((room - wanted[1]).max(room / 2.));
+    [first, wanted[1].min(room - first)]
+}
+
+/// A rest that rounding leaves between a 45° step and the coupled run, and no track of its own.
+const SMALLEST_REST_NM: i64 = 10;
+
+/// The way out of a pad: from `pad` straight along `onward`, the octilinear unit direction of the
+/// coupled track, for `reach_nm`, then at 45° onto the track's line, then along it to `join`. The
+/// straight part is shorter where `join` is too near for all of it, and takes up a rest of up to
+/// [`SMALLEST_REST_NM`] before `join`. `None` when `join` is too near
+/// even for the 45° step alone.
+pub(crate) fn escape(pad: Point, reach_nm: f64, join: Point, onward: Vector) -> Option<Vec<Point>> {
+    let sign = |component: f64| if component.abs() < 1e-9 { 0 } else { component.signum() as i64 };
+    let (ux, uy) = (sign(onward.0), sign(onward.1));
+    let (dx, dy) = (join.x_nm - pad.x_nm, join.y_nm - pad.y_nm);
+    // The 45° step that brings the pad's line onto the track's, in whole nanometres.
+    let (sx, sy) = if ux != 0 && uy != 0 {
+        // Along a diagonal `ux·x - uy·y` stays the same; one axis step changes it.
+        let beside = ux * dx - uy * dy;
+        if beside > 0 { (ux * beside, 0) } else { (0, -uy * beside) }
+    } else if ux != 0 {
+        (ux * dy.abs(), dy)
+    } else {
+        (dx, uy * dx.abs())
+    };
+    let remaining = if ux != 0 { (dx - sx) * ux } else { (dy - sy) * uy };
+    if remaining < 0 {
+        return None;
+    }
+    let unit = ((ux * ux + uy * uy) as f64).sqrt();
+    let straight = (reach_nm / unit).ceil().max(0.) as i64;
+    let straight = if remaining - straight <= SMALLEST_REST_NM { remaining } else { straight };
+    let edge = Point { x_nm: pad.x_nm + ux * straight, y_nm: pad.y_nm + uy * straight };
+    let mut points = vec![pad, edge, Point { x_nm: edge.x_nm + sx, y_nm: edge.y_nm + sy }, join];
+    points.dedup();
+    Some(points)
 }
 
 /// The points from `pad` to `join` in at most two segments at multiples of 45°, ending in the

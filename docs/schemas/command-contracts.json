@@ -23954,6 +23954,11 @@
             "minItems": 2,
             "type": "array"
           },
+          "corner_radius_nm": {
+            "maximum": 100000000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "dry_run": {
             "type": "boolean"
           },
