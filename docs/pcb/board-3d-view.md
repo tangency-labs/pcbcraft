@@ -16,6 +16,12 @@ uses the pinned package's [alignment and mounting side](../design/3d-model-recor
 Linked files come from installed libraries. Embedded models travel with the
 project and work offline. The renderer never opens the source locator.
 
+This two-sided board uses one embedded STEP model for eight resistors.
+Press `0` for the isometric view and `2` to inspect the two parts underneath.
+
+[![Six resistors on the top face of a routed board](../book/images/board-3d-components.png)](../book/images/board-3d-components.png)
+[![R7 and R8 on the underside of the same board](../book/images/board-3d-components-bottom.png)](../book/images/board-3d-components-bottom.png)
+
 Unbound parts and packages marked as having no body leave the board visible.
 Use `pcb.inspect_model_states` to check missing records, unavailable files,
 hash mismatches or STEP reader failures. To bound memory, the viewer limits
