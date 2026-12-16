@@ -393,3 +393,18 @@ fn checked_radii_distinguish_repeated_positions_on_different_layers() {
     assert!(!drawn.arcs.iter().any(|(i, _)| *i == 1));
     assert!(drawn.arcs.iter().any(|(i, _)| *i == 5));
 }
+
+/// A shallow turn can clear the export chord before its tangent reaches a nearby joint.
+#[test]
+fn shallow_turn_fits_between_branch_and_minimum_chord() {
+    let mut s = routed_fixture();
+    let layer = copper_layers(&s)[0];
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"points":[p(-50.00225,-35.),p(-50.00225,-30.)]})).unwrap();
+    let reply = run(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer":layer,"width_nm":250_000,"points":[p(-60.,-30.),p(-50.,-30.),p(-40.,-29.9)],"corner_radius_nm":10*MM}),
+    )
+    .unwrap();
+    assert_eq!(arcs(&s, &reply).len(), 1);
+}

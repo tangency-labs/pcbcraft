@@ -262,7 +262,7 @@ fn fan_for(
 ) -> Result<Vec<Point>, CommandError> {
     let mut ways = geometry::fans(pad, join, onward);
     if let Some(converge) = converge
-        && let Some(index) = ways.iter().position(|way| geometry::converges_at_pad(way) == (converge == "pads"))
+        && let Some(index) = ways.iter().position(|way| geometry::converges_at_pad(way, onward) == (converge == "pads"))
     {
         return Ok(ways.swap_remove(index));
     }
@@ -275,7 +275,7 @@ fn fan_for(
         )));
     }
     let mut order: Vec<usize> = (0..ways.len()).collect();
-    order.sort_by_key(|index| !geometry::converges_at_pad(&ways[*index]));
+    order.sort_by_key(|index| !geometry::converges_at_pad(&ways[*index], onward));
     for index in order {
         if ways.len() == 1 || clear(&ways[index])? {
             return Ok(ways.swap_remove(index));
