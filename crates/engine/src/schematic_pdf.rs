@@ -20,6 +20,8 @@ use crate::{
 const PT_PER_NM: f64 = 72. / 25_400_000.;
 const STROKE_NM: i64 = 180_000;
 const LABEL_NM: i64 = GRID_NM;
+/// Page references read smaller than the label they follow.
+const REFERENCE_NM: i64 = LABEL_NM * 3 / 4;
 /// Vertical clearance between a turned body's centre line and its automatic Reference or Value.
 const FIELD_GAP_NM: i64 = GRID_NM / 10;
 const WIRE_INK: [u8; 3] = [17, 87, 54];
@@ -472,8 +474,18 @@ fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, knock
 /// Draw saved net names and hierarchy interfaces on this sheet only, including turned name
 /// offsets and directional child-side markers at their wire contacts. In project exports,
 /// attach only resolved destinations; hidden global label text does not remove the drawn
-/// linkable symbol.
+/// linkable symbol. Page references follow the labels and pins when the project shows them,
+/// with the export's own page numbers in a project export.
 fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Navigation, usize)>) -> Result<(), PdfError> {
+    let browser = sheet.page_reference_settings().filter(|_| nav.is_none()).map(|_| sheet.page_references());
+    let references = nav.and_then(|(nav, _)| nav.references.as_ref()).or(browser.as_deref());
+    let references = references.zip(sheet.page_reference_settings().map(|settings| settings.limit));
+    let refer = |page: &mut Drawing, end: WireEndpoint, at: Point, (degrees, align): (u16, TextAlign)| match references {
+        Some((references, limit)) => {
+            references.at(end, limit).map_or(Ok(()), |shown| draw_references(page, &shown, at, degrees, align, nav.map(|(nav, _)| nav)))
+        }
+        None => Ok(()),
+    };
     for label in sheet.net_labels() {
         let global = label.style.global();
         let default = Layout {
@@ -514,6 +526,7 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
             if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::NetLabel(label.id))) {
                 page.link(pose(0, -h), pose(width, h), destination);
             }
+            refer(page, WireEndpoint::NetLabel(label.id), pose(width + h / 2, 0), upright(i32::from(label.rotation), TextAlign::Start))?;
             pose(tag.middle, 0)
         } else {
             pose(LABEL_NM / 3, -layout.height_nm)
@@ -534,12 +547,13 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         let wing = GRID_NM / 4;
         page.path([add(label.at, dx, -wing), label.at, add(label.at, dx, wing)], STROKE_NM, false, Fill::None);
         page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &sheet.resolved_net_name(&label.name))?;
+        // Cover the marker and the name on whichever side the direction puts it.
+        let width = page.text_width(LABEL_NM, &sheet.resolved_net_name(&label.name))?;
+        let end = dx + dx / 2 + dx.signum() * width;
         if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::Label(label.id))) {
-            // Cover the marker and the name on whichever side the direction puts it.
-            let width = page.text_width(LABEL_NM, &sheet.resolved_net_name(&label.name))?;
-            let end = dx + dx / 2 + dx.signum() * width;
             page.link(add(label.at, 0, -LABEL_NM), add(label.at, end, LABEL_NM), destination);
         }
+        refer(page, WireEndpoint::Label(label.id), add(label.at, end + dx.signum() * LABEL_NM / 2, 0), (0, align))?;
     }
     for block in sheet.sheet_symbols() {
         let size = sheet.sheet_symbol_size(block);
@@ -562,6 +576,40 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
             };
             page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
             page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.resolved_sheet_pin_name(block, &pin.label.name))?;
+            let (offset, degrees, align) = crate::page_references::beside_pin(pin.edge);
+            refer(page, WireEndpoint::SheetPin(pin.label.id), add(pin.at, offset.x_nm, offset.y_nm), (degrees, align))?;
+        }
+    }
+    Ok(())
+}
+
+/// Print page references from `at`, reading to the right or, at 90 degrees, upward. In a project
+/// export each place links to its page.
+fn draw_references(
+    page: &mut Drawing,
+    shown: &crate::page_references::Shown<'_>,
+    at: Point,
+    degrees: u16,
+    align: TextAlign,
+    nav: Option<&navigation::Navigation>,
+) -> Result<(), PdfError> {
+    let text = shown.text();
+    page.text(at, REFERENCE_NM, degrees, align, &text)?;
+    let Some(nav) = nav else { return Ok(()) };
+    let width = page.text_width(REFERENCE_NM, &text)?;
+    let start = match align {
+        TextAlign::Start => 0,
+        TextAlign::Middle => -width / 2,
+        TextAlign::End => -width,
+    };
+    let along = |distance: i64, aside: i64| if degrees == 90 { add(at, aside, -distance) } else { add(at, distance, aside) };
+    let mut read = String::new();
+    for (piece, place) in shown.pieces() {
+        let left = page.text_width(REFERENCE_NM, &read)?;
+        read.push_str(&piece);
+        if let Some(destination) = place.and_then(|index| nav.sheet(shown.places[index].sheet)) {
+            let right = page.text_width(REFERENCE_NM, &read)?;
+            page.link(along(start + left, -REFERENCE_NM / 2), along(start + right, REFERENCE_NM / 2), destination);
         }
     }
     Ok(())

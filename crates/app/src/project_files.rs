@@ -614,6 +614,8 @@ impl ProjectFiles {
             });
             web::Download::new(snapshot, unchanged, original, send)?
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::diagnostics::save(self.completed + 1, session.revision(), if destination.is_some() { "save" } else { "save_as" }, "pending");
         self.job = Some(Job {
             receiver: receive,
             revision: session.revision(),
@@ -653,8 +655,26 @@ impl ProjectFiles {
                 ctx.request_repaint();
             })
             .map_err(|error| format!("Could not start saving the project: {error}"))?;
+        crate::diagnostics::save(self.completed + 1, session.revision(), "save_as", "pending");
         self.job = Some(Job { receiver, revision: session.revision(), operation: "save", destination });
         Ok(())
+    }
+
+    /// Same ID that live inspection publishes for the single running save.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn pending_save(&self) -> Option<u64> {
+        self.job.as_ref().filter(|job| job.operation == "save").map(|_| self.completed + 1)
+    }
+
+    /// Exit can precede delivery of the worker result. Do not wait, infer failure,
+    /// or report a newer revision than the snapshot submitted to the worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn record_pending_exit(&self) {
+        if let Some(job) = &self.job
+            && job.operation == "save"
+        {
+            crate::diagnostics::save(self.completed + 1, job.revision, "save", "unknown");
+        }
     }
 
     /// Describe migration or manifest generation where it affects the next save.
@@ -687,7 +707,10 @@ impl ProjectFiles {
             download.advance();
         }
         let revision = job.revision;
-        let result = match job.receiver.try_recv() {
+        let received = job.receiver.try_recv();
+        #[cfg(not(target_arch = "wasm32"))]
+        let disconnected = matches!(received, Err(TryRecvError::Disconnected));
+        let result = match received {
             Ok(result) => result,
             Err(TryRecvError::Empty) => {
                 ctx.request_repaint_after(Duration::from_millis(16));
@@ -700,6 +723,8 @@ impl ProjectFiles {
         if operation == "import_kicad" {
             self.import_cancel = None;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut archive_cleanup = None;
         let mut finished = Finished { operation, status: "succeeded", path: destination, error: None };
         let update = match result {
             Ok(Outcome::Cancelled) => {
@@ -760,6 +785,7 @@ impl ProjectFiles {
                 self.example_baseline = None;
                 self.saved = Some(saved);
                 let text = if let Some(cleanup) = cleanup {
+                    archive_cleanup = Some(if cleanup.is_ok() { "succeeded" } else { "failed" });
                     let notice = match cleanup {
                         Ok(source) => {
                             self.recent.remove(&source);
@@ -799,6 +825,17 @@ impl ProjectFiles {
             finished.error = Some(error.clone());
         }
         self.completed += 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        if operation == "save" {
+            // The MCP operation includes Trash, but publication is already complete
+            // whenever cleanup was attempted. Report the two outcomes independently.
+            if let Some(status) = archive_cleanup {
+                crate::diagnostics::save(self.completed, revision, "save", "succeeded");
+                crate::diagnostics::save(self.completed, revision, "archive_cleanup", status);
+            } else {
+                crate::diagnostics::save(self.completed, revision, "save", if disconnected { "unknown" } else { finished.status });
+            }
+        }
         self.last = Some(finished);
         update
     }

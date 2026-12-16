@@ -783,7 +783,7 @@ fn convert(
                 }
                 placed_reference_offset = (placed != board::DEFAULT_REFERENCE_OFFSET).then_some(placed);
             }
-            definition.format = definition::write_format(&definition.artwork).into();
+            definition.format = definition::write_format(&definition.artwork, &definition.rule_areas).into();
             definition.validate().map_err(error)?;
             let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
             if let Some((_, part)) = owner {
@@ -1207,6 +1207,7 @@ fn convert_footprint_keepouts(
             .into_iter()
             .flatten()
             .collect(),
+            allow_pad_nets: Vec::new(),
         };
         let area_points = footprint_rule_area::point_count(&area);
         if points + area_points > MAX_TOTAL_POINTS {
@@ -4386,6 +4387,7 @@ mod tests {
                         holes: Vec::new(),
                         layers: vec![CopperSelector::Mounting],
                         disallow: vec![restriction],
+                        allow_pad_nets: Vec::new(),
                     })
                     .collect();
             }

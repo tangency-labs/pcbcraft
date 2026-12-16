@@ -17,6 +17,19 @@ pub(super) struct Mesh {
 /// tessellate at 10 µm chord error. Refused solids, excessive output and empty geometry are errors.
 /// The caller verifies the bytes' size/hash before entering this CPU-only boundary.
 pub(super) fn build(bytes: &[u8], record: &ModelRecord) -> Result<Mesh, String> {
+    let mut scene = GpuScene::with_palette(Palette::with_stable(vec![[180, 187, 197, 255]]));
+    let mut bounds = Bounds::EMPTY;
+    let triangles = visit(bytes, record, |points, normal| {
+        for point in points {
+            bounds.add(point);
+            scene.tri(array(point), array(normal), PaletteIndex(0));
+        }
+    })?;
+    Ok(Mesh { bounds, scene, triangles })
+}
+
+/// Deliver model-frame triangles to either viewport. Discard emitted geometry on error.
+pub(crate) fn visit(bytes: &[u8], record: &ModelRecord, emit: impl FnMut([Vec3; 3], Vec3)) -> Result<usize, String> {
     let read = pcbcraft_geometry::read_step(bytes).map_err(|error| error.to_string())?;
     if !read.refused.is_empty() {
         return Err(format!("STEP preview refused {} solid item(s): {}", read.refused.len(), read.refused[0].message));
@@ -28,14 +41,18 @@ pub(super) fn build(bytes: &[u8], record: &ModelRecord) -> Result<Mesh, String> 
             .transformed(&placement.transform)
             .map_err(|error| error.to_string())
     });
-    pack(bodies, record, MAX_TRIANGLES)
+    pack(bodies, record, MAX_TRIANGLES, emit)
 }
 
 /// Consume lazily transformed bodies: each occurrence is meshed and released before the
 /// next is requested. Exceeding the cumulative budget discards the entire in-progress scene.
-fn pack(bodies: impl IntoIterator<Item = Result<pcbcraft_geometry::Body, String>>, record: &ModelRecord, budget: usize) -> Result<Mesh, String> {
-    let mut scene = GpuScene::with_palette(Palette::with_stable(vec![[180, 187, 197, 255]]));
-    let mut bounds = Bounds::EMPTY;
+fn pack(
+    bodies: impl IntoIterator<Item = Result<pcbcraft_geometry::Body, String>>,
+    record: &ModelRecord,
+    budget: usize,
+    mut emit: impl FnMut([Vec3; 3], Vec3),
+) -> Result<usize, String> {
+    let mut rendered = false;
     let mut count = 0usize;
     for body in bodies {
         let body = body?;
@@ -49,17 +66,15 @@ fn pack(bodies: impl IntoIterator<Item = Result<pcbcraft_geometry::Body, String>
             let points = triangle.map(|index| point(mesh.positions_nm[index as usize], record));
             let [a, b, c] = points;
             if let Some(normal) = (b - a).cross(c - a).normalized() {
-                for point in points {
-                    bounds.add(point);
-                    scene.tri(array(point), array(normal), PaletteIndex(0));
-                }
+                rendered = true;
+                emit(points, normal);
             }
         }
     }
-    if bounds.is_empty() || scene.tris.is_empty() {
+    if !rendered {
         return Err("The STEP file has no renderable solid geometry.".into());
     }
-    Ok(Mesh { bounds, scene, triangles: count })
+    Ok(count)
 }
 
 /// Apply F = T(offset) · Rx(+90°) for Y-up records, then convert nm to renderer millimetres.
@@ -93,7 +108,7 @@ mod tests {
             transformed.set(transformed.get() + 1);
             read.bodies[placement.body].transformed(&placement.transform).map_err(|error| error.to_string())
         });
-        let error = pack(bodies, &inputs[0].record, 12).err().unwrap();
+        let error = pack(bodies, &inputs[0].record, 12, |_, _| {}).err().unwrap();
         assert!(error.contains("exceeds 12 triangles"), "{error}");
         assert_eq!(transformed.get(), 2, "one box fits; the second exceeds the budget; no later copy is requested");
     }

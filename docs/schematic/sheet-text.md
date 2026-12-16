@@ -59,7 +59,8 @@ label; notes alone are refused with that reason.
 
 The **Text** row of the Selection filters card controls whether notes can be
 selected. Turning it off clears a note selection; the notes stay visible.
-**Fit** brings every note's lettering into view, also a note beyond the paper.
+**Fit** brings every note's lettering into view, also a note beyond the paper. It
+does the same for a net label's name or a symbol's field moved to a place of its own.
 
 ## Copy, paste and export
 

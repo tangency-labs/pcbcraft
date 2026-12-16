@@ -265,6 +265,12 @@ pub fn dialog_width(ctx: &egui::Context, id: &str, title: &str, width: f32, add:
     modal_width(ctx, id, title, width, &mut (), |ui, _| add(ui), None::<fn(&mut Ui, &mut ())>)
 }
 
+/// Where the open dialog `id` was drawn in the latest pass, so its owner can keep what the dialog
+/// is about in view beside it. A closed dialog keeps the rectangle it had.
+pub fn dialog_rect(ctx: &egui::Context, id: &str) -> Option<egui::Rect> {
+    crate::movable_modal::card_rect(ctx, egui::Id::unique(id))
+}
+
 /// Show a responsive form with a fixed action footer and a scrolling body. A backdrop click
 /// leaves the draft open, so it can only be dismissed with an explicit action or Escape.
 pub fn form_dialog_width<T>(

@@ -28,6 +28,10 @@ impl Regions {
     /// Contact and overlap return zero, and either empty set returns `None`.
     /// Every outer and hole boundary participates. Supports lines and circular arcs,
     /// with zero rounded only within floating-point error at the coordinate scale.
+    ///
+    /// Exceeding the boundary pair-comparison budget returns
+    /// [`ErrorCode::OperationFailed`] with [`GeometryError::is_size_limit`] set to `true`,
+    /// distinguishing a bounded refusal from an ordinary geometry error.
     pub fn material_gap_nm(&self, other: &Self) -> Result<Option<f64>> {
         if self.is_empty() || other.is_empty() {
             return Ok(None);
@@ -36,7 +40,7 @@ impl Regions {
             let a = self.boundary_edges()?;
             let b = other.boundary_edges()?;
             if a.len().saturating_mul(b.len()) > MAX_PAIR_COMPARISONS {
-                return Err(GeometryError::new(ErrorCode::OperationFailed, "planar material gap exceeds its boundary comparison budget"));
+                return Err(GeometryError::size_limit(ErrorCode::OperationFailed, "planar material gap exceeds its boundary comparison budget"));
             }
             let tolerance = roundoff(a, b);
             let mut gap = f64::INFINITY;

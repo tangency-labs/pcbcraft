@@ -719,6 +719,11 @@ impl<'a> super::view::BoardView<'a> {
     pub fn net_class_name(self, id: Uuid) -> Option<&'a str> {
         self.project().net_classes().get(id).map(|class| class.name.as_str())
     }
+
+    /// Every net class of the project with its name, in ID order.
+    pub fn net_class_names(self) -> impl Iterator<Item = (Uuid, &'a str)> {
+        self.project().net_classes().definitions.iter().map(|class| (class.id, class.name.as_str()))
+    }
 }
 /// Authored ordinary zone inputs with the owner already resolved, before UUID allocation.
 pub(super) struct ZoneDraft {

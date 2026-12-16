@@ -49,7 +49,9 @@ std::thread_local! {
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 pub mod matching_groups;
+pub mod matching_objects;
 pub mod materials;
+pub mod model_states;
 pub mod movement;
 pub mod near;
 pub mod orientation;

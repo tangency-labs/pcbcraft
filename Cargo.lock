@@ -3925,6 +3925,7 @@ name = "pcbcraft-app"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "cad-values",
  "craft-agents",
  "craft-control",
  "eframe",
@@ -3954,6 +3955,7 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-gpu",
  "solidcraft-render",
+ "solidcraft-sketch",
  "solidcraft-viewport",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
@@ -5628,6 +5630,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-kernel"
+version = "0.62.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=dd93d97dabb9425838c3523bcd2a2a827ea37c09#dd93d97dabb9425838c3523bcd2a2a827ea37c09"
+dependencies = [
+ "cad-geom",
+ "log",
+ "serde",
+ "solidcraft-kernel-api",
+]
+
+[[package]]
 name = "solidcraft-kernel-api"
 version = "0.62.0"
 source = "git+https://github.com/tangency-labs/solidcraft.git?rev=dd93d97dabb9425838c3523bcd2a2a827ea37c09#dd93d97dabb9425838c3523bcd2a2a827ea37c09"
@@ -5719,6 +5732,24 @@ dependencies = [
  "sysinfo",
  "web-time",
  "weezl",
+]
+
+[[package]]
+name = "solidcraft-sketch"
+version = "0.62.0"
+source = "git+https://github.com/tangency-labs/solidcraft.git?rev=dd93d97dabb9425838c3523bcd2a2a827ea37c09#dd93d97dabb9425838c3523bcd2a2a827ea37c09"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "harfrust",
+ "serde",
+ "sha2",
+ "solidcraft-geom",
+ "solidcraft-kernel",
+ "thiserror 2.0.21",
+ "ttf-parser",
+ "unicode-bidi",
+ "winreg",
 ]
 
 [[package]]
@@ -7634,6 +7665,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winreg"
+version = "0.56.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
+dependencies = [
+ "cfg-if",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

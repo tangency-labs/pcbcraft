@@ -346,19 +346,27 @@ fn check_library_ribbon_displays_duplicate_pad_without_edits() {
     assert_eq!(fs::read_to_string(root.path().join(path)).unwrap(), native);
 }
 
-/// Install a source with a renamed second revision (or only the first) and place its first
+/// Install a source with a renamed and redrawn second revision (or only the first) and place its first
 /// revision; returns the placed instance's checkbox label and its original name.
 #[allow(clippy::unwrap_used)]
 fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
-    use pcbcraft_engine::authoring::{
-        Item as Draft, Kind as DraftKind,
-        publishing::{new_library, prepare},
+    use pcbcraft_engine::{
+        authoring::{
+            Action, Item as Draft, Kind as DraftKind, Primitive, Session as Editor,
+            publishing::{new_library, prepare},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Point,
     };
     let manifest = new_library("review-demo", "Review demo", "MIT OR Apache-2.0").unwrap();
     let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
     let mut documents = first.documents().clone();
     if renamed {
-        let mut next = first.item().as_ref().clone();
+        let mut editor = Editor::new(first.item().as_ref().clone(), false).unwrap();
+        let body = Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 1_000_000 };
+        let primitive = Primitive::Graphic { graphic: Graphic { geometry: body, stroke_nm: 120_000, fill: Fill::None } };
+        editor.execute(0, Action::Insert { primitive }).unwrap();
+        let mut next = editor.snapshot().as_ref().clone();
         next.name = "GUI renamed symbol".into();
         let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
         documents.extend(later.documents().clone());
@@ -437,6 +445,7 @@ fn adoption_preview_shows_the_exact_changes_before_apply() {
     click(&mut h, "Preview selected updates");
     h.get_by_label("Review selected updates");
     h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
+    h.get_by_label("Drawing changed; pins and connection points stay the same.");
     assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }

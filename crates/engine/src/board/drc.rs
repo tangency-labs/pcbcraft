@@ -262,6 +262,10 @@ pub enum Kind {
     /// The optional solder mask sliver rule could not resolve or measure an opening, so the
     /// check is incomplete.
     MaskSliverUnavailable,
+    /// Two nets run side by side, closer than a saved limit's gap, for longer than it allows.
+    ParallelRun,
+    /// A saved parallel run limit names a net class that no longer exists, so it was not checked.
+    ParallelRunUnavailable,
     RuleArea,
 }
 
@@ -290,8 +294,8 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, or the one membership of an unconnected
-    /// finding when it resolves; absent from other kinds. Copper item references above and
+    /// Conflicting memberships for short findings, the one membership of an unconnected finding
+    /// when it resolves, or the two nets of a parallel run; absent from other kinds. Copper item references above and
     /// logical terminals here belong to the checked board snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
@@ -308,6 +312,9 @@ pub struct Report {
     /// Solder-mask minimums used by this check; omitted when none is set.
     #[serde(skip_serializing_if = "super::rules::SolderMask::is_empty")]
     pub solder_mask: super::rules::SolderMask,
+    /// Saved limits on how long nets may run side by side; omitted when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parallel_runs: Vec<super::rules::ParallelRun>,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -410,6 +417,7 @@ impl Findings {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
+            parallel_runs: effective.parallel_runs,
             sources: effective.sources,
             class_rules,
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),
@@ -733,7 +741,7 @@ impl BoardView<'_> {
 
     /// Check this board against `rules`, counting every finding and listing the first
     /// [`MAX_LISTED`] in canonical order (kind, position, items).
-    /// The board's saved hole-spacing and solder-mask rules, if any, still apply.
+    /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
@@ -811,26 +819,30 @@ impl BoardView<'_> {
         for footprint in self.footprints() {
             silk.footprint(self, &footprint);
         }
-        let mut silk = silk.finish(self, &mut found);
+        let mut silk = silk.finish(self, self.silkscreen().pad_clearance_nm, &mut found);
         while !silk.step(4096, &mut found) {}
         let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);
         while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
+        let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
+        while !parallel.step(self, &geometry, 4096, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }
 
+    /// Report each copper item in a footprint rule area that forbids its kind, unless the item is
+    /// on exactly one net and the area lets that net through.
     fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
         for item in items {
             let Some(restriction) = Restriction::for_copper(item.kind) else { continue };
-            for hit in keepouts.matches(&item.contour, &item.layers, restriction, None) {
+            for hit in keepouts.matches(&item.contour, &item.layers, restriction, &item.intended_nets, None) {
                 match hit {
-                    Ok((owner, name)) => found.push(Violation {
+                    Ok(hit) => found.push(Violation {
                         kind: Kind::RuleArea,
-                        message: format!("Restricted copper overlaps {name}."),
+                        message: format!("Restricted copper overlaps {}.", hit.text()),
                         at: item.at,
-                        items: vec![owner.into(), item.name.clone()],
+                        items: vec![hit.owner.into(), item.name.clone()],
                         nets: Vec::new(),
                     }),
                     Err(message) => Self::rule_area_error(message, found),
@@ -888,7 +900,8 @@ impl BoardView<'_> {
         }
     }
 
-    /// Report slot and layer-specific pad ring minima on the resolved copper geometry.
+    /// Report the ring minima of plated slots and pads on the resolved copper geometry. A pad with
+    /// its own land on some layers is measured on each of them.
     fn check_plated_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
         if let Ok(mouths) = self.plated_recess_mouths() {
             for mouth in mouths {
@@ -1776,10 +1789,14 @@ mod hole_tests;
 
 #[cfg(test)]
 mod mask_tests;
+#[cfg(test)]
+mod parallel_tests;
 
 mod courtyard;
 mod holes;
+pub(in crate::board) use holes::drilled_holes;
 mod mask;
+mod parallel;
 pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
@@ -1800,8 +1817,13 @@ pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_O
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
+pub mod capability;
+
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};
 
 mod incremental_copper;
 pub use incremental_copper::CopperCheck;
+
+mod incremental_placement;
+pub use incremental_placement::{PlacementCheck, PlacementReuse};

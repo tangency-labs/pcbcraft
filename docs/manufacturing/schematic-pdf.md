@@ -24,6 +24,10 @@ the resolved connectivity of the exported snapshot, not the printed label text.
 A net with no other page has no link. Link regions are clipped to the paper.
 Single-sheet export has no navigation annotations.
 
+When the project shows [page references](../schematic/page-references.md), they
+print beside the labels and sheet pins, in both exports. In a project PDF each
+listed place links to its own page.
+
 The exporter associates pages with occurrences, not unique sheet definitions.
 PCBcraft's [current project model](../formats/sheet-occurrence-storage.md) still rejects
 repeated definitions; exporting a natively authored repeated sheet is a

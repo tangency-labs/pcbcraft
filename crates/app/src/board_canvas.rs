@@ -17,10 +17,9 @@ use pcbcraft_engine::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Footprint transforms carry attached straight track ends, which the engine cannot yet do on a
-/// board with circular tracks; the canvas refuses the gesture before it starts a preview.
-pub(super) const ARC_FOOTPRINT_NOTICE: &str =
-    "Footprints can't be moved, rotated or flipped on a board with circular tracks yet. Arcs, tracks and vias can still be moved.";
+#[cfg(not(target_arch = "wasm32"))]
+pub mod snapshot;
+
 /// Contact-preserving moves cover straight copper only, so on an arc board a via leaves what is attached.
 pub(super) const ARC_VIA_NOTICE: &str = "On a board with circular tracks, a moved via can't carry the track or arc attached to it. Select the attached copper as well, or select the connected copper with U.";
 /// Drag Track reshapes straight tracks; a circular arc moves as a whole instead.
@@ -109,6 +108,12 @@ impl ReferenceDrag {
     }
 }
 
+/// The selected track, arc, via or footprint when it is the only one.
+fn sole_selected(state: &BoardState) -> Option<String> {
+    let mut selected = state.selection.iter().cloned().chain(state.tracks.selected.iter().map(ToString::to_string));
+    selected.next().filter(|_| selected.next().is_none())
+}
+
 /// The exact board object whose contextual Properties card should open.
 #[derive(Clone, Debug)]
 pub(super) enum PropertiesTarget {
@@ -124,17 +129,30 @@ impl PropertiesTarget {
             Self::Pad(_) => "Pad Properties…",
         }
     }
+
+    /// ID of the targeted footprint, or of the one that owns the targeted pad.
+    fn footprint(&self) -> Option<String> {
+        match self {
+            Self::Footprint(id) => Some(id.clone()),
+            Self::Pad(pad) => pad.inspect()["footprint"].as_str().map(str::to_owned),
+        }
+    }
 }
 
 /// Selection and authored intent are handled after the renderer releases its view/session borrows.
 #[derive(Default)]
 pub(super) struct Interaction {
     pub(super) error: Option<(ViewInput, String)>,
-    /// The view whose context-menu ratsnest filter change was applied, so the host clears a
+    /// The view where a context-menu ratsnest filter change was applied, so the host clears a
     /// stale status message (such as the retained-net cap) as the Net Inspector path does.
-    pub(super) ratsnest_applied: Option<ViewInput>,
+    pub(super) clears_message: Option<ViewInput>,
+    /// The view and the routing tool's own earlier refusal that a click accepted into an
+    /// unfinished route made stale; the host clears the status message only while it shows it.
+    pub(super) clears_notice: Option<(ViewInput, String)>,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
     pub(super) properties: Option<PropertiesTarget>,
+    /// The placed footprint whose library item the context menu asked to edit.
+    pub(super) library_footprint: Option<String>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
     pub(super) zone_edit: Option<crate::board_drawing::Command>,
     pub(super) outline_corners: Option<crate::board_outline_corners::OpenRequest>,
@@ -185,6 +203,11 @@ pub(super) struct Overlays<'a> {
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
+    /// Changes since an earlier version of the board.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) compare: Option<crate::board_compare::Overlay>,
+    /// The canvas only draws this board, so saved teardrops do not stop it.
+    pub(super) read_only: bool,
 }
 
 /// Project the engine's outward-rounded AABB through the shared camera. Sorting the projected
@@ -245,12 +268,16 @@ fn paint_reference_location(
 /// Circular arcs are picked, box-selected, moved, rotated and deleted like other copper, beside
 /// ordinary straight-track and via edits. On a board with arcs, footprint transforms are refused
 /// with a notice, because the engine carries only straight copper there; saved teardrops refuse
-/// all editing. Track placement publishes only through the checked copper job.
+/// all editing, and the canvas with it unless the overlays mark it read-only. Track placement publishes only through the checked copper job.
 /// Pad presses cannot start footprint/track drags; captured reference moves retain their
 /// ordinary source, enabled-input and focus checks while crossing pad copper.
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
 /// through the visible selectable items at the pointer.
 /// `navigation_enabled` grants pan and zoom alone, so an unfocused pane follows the pointer.
+/// The wheel with Alt held steps the corner radius of an armed route tool before navigation reads the
+/// wheel, so it does not zoom as well.
+/// `library` decides whether a footprint's menu can open its library item; without it the row
+/// is left out.
 /// Inspection overlays are paint-only; they cannot select an object or take canvas input.
 /// A footprint drag also takes every part that placement dimensions tie to the dragged parts,
 /// selects them and hands the group to the group move; when a tied part is not visible it stays
@@ -277,9 +304,12 @@ pub(super) fn show(
     overlays: Overlays<'_>,
     unit: pcbcraft_chrome::units::Unit,
     keymap: &crate::keymap::Keymap,
+    library: Option<crate::library_editors::placed::Access<'_>>,
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
 ) -> Interaction {
-    if let Err(error) = project.require_no_teardrops() {
+    if !overlays.read_only
+        && let Err(error) = project.require_no_teardrops()
+    {
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
         state.tracks.take_key_requests();
@@ -292,12 +322,17 @@ pub(super) fn show(
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     let enabled = owner_enabled && !popup_open;
-    let route_menu_open = (state.tracks.tool || state.tracks.radius.active) && response.context_menu_opened();
+    let route_menu_open = state.tracks.route_tool_armed() && response.context_menu_opened();
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, label));
+    // A pending commit keeps the sizes it was made with, as the ribbon fields do.
+    let radius_enabled = enabled && !state.tracks.committing();
+    state.tracks.pair.step_radius(&response, radius_enabled, unit, keymap);
+    state.tracks.bundle.step_radius(&response, radius_enabled, unit, keymap);
+    state.tracks.step_corner_radius(&response, radius_enabled, unit, keymap);
     camera.navigate_board(&response, rect, project, navigation_enabled && !egui::Popup::is_any_open(ui.ctx()), navigation);
     let placement_enabled = enabled;
     let enabled = enabled && state.placement.is_none();
@@ -515,6 +550,7 @@ pub(super) fn show(
         && state.zones.source().is_none()
         && state.drawing.tool.is_none()
         && state.drawing.source().is_none();
+    state.tracks.corners_key = keymap.display_or_empty(crate::keymap::BOARD_ROUTE_CORNERS);
     let route = crate::board_tracks::interact(
         ui,
         &response,
@@ -550,6 +586,8 @@ pub(super) fn show(
         state.move_requested,
         filters.zones,
     );
+    let drawing_enabled =
+        enabled && state.draft.is_none() && state.box_drag.is_none() && !footprint_drag && !route.consumed && !zone.consumed && !state.tracks.busy();
     let edge = crate::board_drawing::interact(
         ui,
         &response,
@@ -560,11 +598,20 @@ pub(super) fn show(
         state.active_layer.as_deref(),
         &state.hidden_layers,
         source,
-        enabled && state.draft.is_none() && state.box_drag.is_none() && !footprint_drag && !route.consumed && !zone.consumed && !state.tracks.busy(),
+        drawing_enabled,
         state.move_requested,
         filters.graphics,
     );
     let enabled = enabled && !edge.consumed && !route.consumed && !zone.consumed;
+    if secondary_click {
+        // Exposed copper is above a footprint's body, and a footprint's own pads above copper.
+        let on_pad = matches!(properties_hit, Some(PropertiesTarget::Pad(_)));
+        let copper = properties_pointer.filter(|_| context_click && !on_pad).and_then(|pointer| {
+            crate::board_tracks::copper_at(pointer, camera, rect, project, &state.hidden_layers, copper_kinds, state.active_layer.as_deref())
+        });
+        let footprint = || properties_pointer.filter(|_| context_click).and_then(&hit).map(|footprint| footprint.id.clone());
+        state.matching_menu = source.zip(copper.map(|id| id.to_string()).or_else(footprint).or_else(|| sole_selected(state)));
+    }
     let properties = if secondary_click {
         state.properties_menu = source.zip(properties_hit);
         None
@@ -578,7 +625,8 @@ pub(super) fn show(
         properties,
         inspection: inspection_pick.map(|pad| (pad, modifiers)),
         extend_inspection: extend_selection,
-        error: source.zip(route.error),
+        error: source.zip(route.error.or(edge.error)),
+        clears_notice: source.zip(route.clears_notice),
         drawing_edit: edge.command,
         zone_edit: zone.command,
         track_edit: route.command,
@@ -708,10 +756,13 @@ pub(super) fn show(
             } else if let Some((press, items)) = group {
                 state.movement.request_drag(source, camera.snap(press, rect), items);
                 ui.ctx().request_repaint();
-            } else if let Some(footprint) = picked.filter(|_| !project.arc_tracks().is_empty()) {
-                // Footprint transforms carry straight track ends, which the engine refuses on arc boards.
+            } else if let Some((footprint, message)) = picked.and_then(|footprint| {
+                let moved = BTreeSet::from([footprint.id.clone()]);
+                Some((footprint, project.require_no_attached_arcs(&moved).err()?))
+            }) {
+                // Refuse before a preview starts: the engine would refuse the finished move.
                 out.selection = Some(BTreeSet::from([footprint.id.clone()]));
-                out.error = Some((source, ARC_FOOTPRINT_NOTICE.to_owned()));
+                out.error = Some((source, message));
             } else if let Some(footprint) = picked {
                 state.drawing.select(None);
                 out.selection = Some(BTreeSet::from([footprint.id.clone()]));
@@ -832,6 +883,7 @@ pub(super) fn show(
             net_under(pointer, camera, rect, project, footprints, (&state.hidden_layers, &colors), state.active_layer.as_deref(), connectivity)
         }));
     }
+    state.tracks.find_end_pads(project);
     if route.consumed {
         crate::board_tracks::prepare_preview(&response, camera, project, &mut state.tracks, state.active_layer.as_deref());
     }
@@ -889,7 +941,7 @@ pub(super) fn show(
         _ => None,
     };
     let inspected_pads = crate::inspection_selection::pad_numbers(project.target, inspection.iter().chain(overlays.counterparts));
-    let mut collision_pads = Vec::new();
+    let mut pad_outlines = Vec::new();
     let inks = PadInk {
         copper: color,
         net_colors,
@@ -898,6 +950,7 @@ pub(super) fn show(
         focus,
         drag_ends: drag_ends.as_ref(),
         collisions: state.tracks.routing_collisions(),
+        end_pads: state.tracks.end_pads(),
         net_names: !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY),
     };
     if active_copper.is_some() {
@@ -917,24 +970,13 @@ pub(super) fn show(
             },
             &inks,
             dim_inactive,
-            &mut collision_pads,
+            &mut pad_outlines,
             &mut track_labels,
         );
         crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
     }
-    crate::board_drawing::paint(
-        &context,
-        rect,
-        camera,
-        project,
-        &mut state.zones,
-        state.tracks.width_nm,
-        &state.hidden_layers,
-        appearance,
-        palette,
-        None,
-    );
-    crate::board_drawing::paint(
+    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
+    let dimensioned = crate::board_drawing::paint(
         &context,
         rect,
         camera,
@@ -944,7 +986,6 @@ pub(super) fn show(
         &state.hidden_layers,
         appearance,
         None,
-        Some(unit),
     );
     if let Some(preview) = outline_preview {
         crate::board_outline_corners::paint_canvas_preview(&p, rect, camera, preview);
@@ -1027,7 +1068,7 @@ pub(super) fn show(
         }
         // Lands lowered beneath the tracks are already painted; a previewed footprint is the
         // working object and keeps full strength on top, as dragged tracks do.
-        inks.apply(&footprint, &mut pads, false, &mut collision_pads);
+        inks.apply(&footprint, &mut pads, false, &mut pad_outlines);
         let reference_bounds = reference_bounds(&p, camera, rect, project, state, &footprint, bounds, appearance);
         let selected = selected_reference.as_ref() == Some(&footprint.id);
         let selected_footprint = state.selection.contains(&footprint.id) || pose.is_some() || selected;
@@ -1080,6 +1121,10 @@ pub(super) fn show(
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(compare) = &overlays.compare {
+        compare.paint(&p, camera, rect, &state.hidden_layers);
+    }
     if let Some((window, crossing, hits, released)) = marquee
         && let Some(drag) = &state.box_drag
     {
@@ -1103,8 +1148,8 @@ pub(super) fn show(
         crate::board_tracks::paint_draft(&p, &response, camera, project, &mut state.tracks, state.active_layer.as_deref(), appearance);
     }
     crate::board_tracks::paint_collisions(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
-    if !collision_pads.is_empty() {
-        p.extend(collision_pads);
+    if !pad_outlines.is_empty() {
+        p.extend(pad_outlines);
     }
     // Dimensions follow a moved footprint's shown pose, as its airwires do.
     let moved = shown.and_then(|draft| Some((draft, footprints.iter().find(|footprint| footprint.id == draft.footprint)?)));
@@ -1195,6 +1240,19 @@ pub(super) fn show(
                     out.properties = Some(target.clone());
                     return;
                 }
+                if let Some(library) = library
+                    && let Some(id) = target.footprint()
+                {
+                    let refusal = if state.selection.contains(&id) && crate::board_clipboard::single_footprint(state).is_none() {
+                        Some("Select one footprint first.".to_owned())
+                    } else {
+                        library.footprint(project, &id).err()
+                    };
+                    if crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Footprint, refusal.as_deref()) {
+                        out.library_footprint = Some(id);
+                        return;
+                    }
+                }
                 pcbcraft_chrome::menu::separator(ui);
             }
             if let Some((owner, target)) = &state.ratsnest_menu
@@ -1206,6 +1264,7 @@ pub(super) fn show(
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }
+            let matching = state.matching_menu.as_ref().is_some_and(|(owner, _)| *owner == source);
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());
             let copy_key = keymap.display_or_empty(crate::keymap::EDIT_COPY);
@@ -1223,6 +1282,7 @@ pub(super) fn show(
                 ("Duplicate", ToolIcon::Sheet, duplicate_key.as_str(), Action::Duplicate, portable),
                 ("Delete", ToolIcon::Delete, "Del", Action::Delete, portable || zones),
                 ("Select all", ToolIcon::Select, select_all_key.as_str(), Action::SelectAll, true),
+                ("Select matching…", ToolIcon::Select, "", Action::SelectMatching, matching),
             ]
             .into_iter()
             .find_map(|(label, icon, key, action, available)| {
@@ -1233,10 +1293,22 @@ pub(super) fn show(
         // The same view-local handler as the Net Inspector and `view.set_ratsnest_net`.
         if let Some(change) = ratsnest_change {
             match state.ratsnest_nets.apply(change) {
-                Ok(_) => out.ratsnest_applied = Some(source),
+                Ok(_) => out.clears_message = Some(source),
                 Err(error) => out.error = Some((source, error)),
             }
         }
+    }
+    if let Some(drawing) = dimensioned {
+        let editable = drawing_enabled
+            && filters.graphics
+            && !overlays.read_only
+            && state.drawing.source().is_none()
+            && out.drawing_edit.is_none()
+            && state.drawing.tool.is_none()
+            && outline_preview.is_none();
+        state.drawing.dimensions.show(ui, &response, camera, project, &drawing, unit, source.filter(|_| editable), edge.handle, &mut out);
+    } else {
+        state.drawing.dimensions = Default::default();
     }
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {
         response.on_hover_cursor(egui::CursorIcon::Grabbing);
@@ -2096,6 +2168,8 @@ struct PadInk<'a> {
     focus: Option<CopperFocus<'a>>,
     drag_ends: Option<&'a BTreeMap<uuid::Uuid, Vec<Point>>>,
     collisions: Option<&'a BTreeSet<String>>,
+    /// The pads a pair or group route in progress can end on.
+    end_pads: Option<&'a crate::board_tracks::EndPads>,
     net_names: bool,
 }
 
@@ -2103,9 +2177,10 @@ impl PadInk<'_> {
     /// Apply personal net colors, the inactive-layer dim when `faded`, inspection, net-focus or
     /// track-drag emphasis, routing collisions and the net-name overlay to one footprint's drawn
     /// pads. `pads` may be any subsequence of the footprint's pads in physical order. The dim
-    /// comes before emphasis, so a net highlight multiplies with it. Collision outlines are
-    /// appended to `collision_pads` for painting above all copper.
-    fn apply(&self, footprint: &FootprintView<'_>, pads: &mut [board::PadDrawing], faded: bool, collision_pads: &mut Vec<egui::Shape>) {
+    /// comes before emphasis, so a net highlight multiplies with it. Outlines of collisions and
+    /// of the pads a route can end on are
+    /// appended to `pad_outlines` for painting above all copper.
+    fn apply(&self, footprint: &FootprintView<'_>, pads: &mut [board::PadDrawing], faded: bool, pad_outlines: &mut Vec<egui::Shape>) {
         if let Some(net_colors) = self.net_colors {
             for pad in pads.iter_mut() {
                 if pad.copper.is_some()
@@ -2139,12 +2214,27 @@ impl PadInk<'_> {
                 }
             }
         }
+        if let Some(end_pads) = self.end_pads {
+            for pad in pads.iter() {
+                if end_pads.contains(&footprint.id, &pad.number) {
+                    let accent = pcbcraft_chrome::canvas_scheme::active().selection;
+                    let stroke = egui::Stroke::new(2., accent);
+                    if pad.copper.is_some() {
+                        pad_outlines.push(board::pad_outline(pad, stroke));
+                    } else if pad.through_hole
+                        && let Some(radius) = pad.drill_radius
+                    {
+                        pad_outlines.push(egui::Shape::circle_stroke(pad.center, radius.max(2.), stroke));
+                    }
+                }
+            }
+        }
         if let Some(collisions) = self.collisions {
             for pad in pads.iter_mut() {
                 if pad.copper.is_some() && collisions.contains(&format!("{}:{}", footprint.id, pad.number)) {
                     let color = pcbcraft_chrome::canvas_scheme::active().collision;
                     pad.color = Some(color);
-                    collision_pads.push(board::pad_outline(pad, egui::Stroke::new(1.5, color)));
+                    pad_outlines.push(board::pad_outline(pad, egui::Stroke::new(1.5, color)));
                 }
             }
         }
@@ -2181,7 +2271,7 @@ fn lower_inactive_lands(
     emphasized: impl Fn(&FootprintView<'_>) -> bool,
     ink: &PadInk<'_>,
     faded: bool,
-    collision_pads: &mut Vec<egui::Shape>,
+    pad_outlines: &mut Vec<egui::Shape>,
     labels: &mut board::TrackLabels,
 ) {
     // One buffer for the frame; it grows to the largest footprint's lowered lands.
@@ -2200,7 +2290,7 @@ fn lower_inactive_lands(
             continue;
         }
         *any = true;
-        ink.apply(footprint, &mut lowered, faded, collision_pads);
+        ink.apply(footprint, &mut lowered, faded, pad_outlines);
         for corners in lowered.iter().filter_map(|pad| pad.copper) {
             labels.cover_rect(Rect::from_points(&corners));
         }
@@ -2878,6 +2968,7 @@ mod tests {
                     pcbcraft_chrome::units::Unit::Mm,
                     &crate::keymap::Keymap::default(),
                     None,
+                    None,
                 );
                 projected = hole_circle(&opening, &camera, rect);
             });
@@ -2964,6 +3055,7 @@ mod tests {
                     Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
                     &crate::keymap::Keymap::default(),
+                    None,
                     None,
                 );
                 center = camera.screen(opening, rect);
@@ -3104,6 +3196,7 @@ mod tests {
                 Overlays::default(),
                 pcbcraft_chrome::units::Unit::Mm,
                 &crate::keymap::Keymap::default(),
+                None,
                 None,
             );
             let moved = |point: Point| {

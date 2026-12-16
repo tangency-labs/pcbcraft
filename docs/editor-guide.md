@@ -141,6 +141,11 @@ keeps it; **Close** or Escape discards it. A project open that finishes while th
 draft and updates the generated details, and a held project action such as a delayed close waits until the
 form is closed. Neither action changes the open project.
 
+On desktop, expand **Local diagnostics** in the report form and set **Log file** to **INFO** before
+reproducing an issue. **Review / refresh** loads recent events, including the previous logged session.
+You can copy, export or clear the local logs. They stay separate from the report draft.
+See [desktop diagnostic logs](mcp.md#desktop-diagnostic-logs) for launch settings and retention.
+
 The **Search commands** control at the right end of the ribbon, **File → Search
 Commands…** or, on the desktop, **Ctrl+K** (also in the Parts Library and the definition editors)
 expands the control in place into a field that finds any command by its name, ID, summary or EDA synonyms
@@ -722,8 +727,10 @@ exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
 its component. **Exclude from bill of materials** leaves the part out of both
 [BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
-the placement file only; the
-simulation flag is retained intent for a future consumer.
+the placement file only. **Exclude from simulation** leaves the part's model out of
+[Simulation](schematic/simulation.md) while its wires still define their nets. Power symbols
+such as GND and VCC still join their nets with this setting enabled, and GND can still set the
+reference net.
 
 **Reset changes** discards the compact draft, and **Cancel** discards the
 expanded draft. Attached wires follow coordinate changes through the same contact
@@ -985,7 +992,8 @@ The PCB ribbon separates **Layout**, **Draw**, **Analyze**, **Manufacture**,
 **Libraries** and **View**. Layout contains footprint placement, Route, clipboard,
 Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
-Analyze contains checks, measurement, cross-probing and the BOM report; Manufacture contains
+Analyze contains checks, measurement, cross-probing, the BOM report and
+[Compare](pcb/board-object-diff.md), which shows changes since an earlier copy; Manufacture contains
 fabrication outputs; Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
@@ -1012,8 +1020,12 @@ bounds (pads, courtyard and fabrication outlines, not silkscreen): **Align to Le
 (the middle of the selection). With three or more, **Distribute Horizontally** or
 **Vertically** keeps the physical outermost parts fixed and makes the gaps between
 them equal to nanometer precision. Overlapping selections are refused if distribution
-would move an outermost part or change the selection's span. Each is one
-undo step. With one footprint selected, Properties edits its **X**, **Y** and
+would move an outermost part or change the selection's span. **Arrange on Circle…** puts
+them at even angles around a point ([details](pcb/arrange-on-circle.md)). Each is one
+undo step. With exactly two selected, **Swap Parts** exchanges their positions, rotations
+and sides in one undo step: each part's origin lands where the other's was. Attached track
+ends follow their pads as in a move, so a swap that would join two nets is refused, and so
+is one with a locked part. With one footprint selected, Properties edits its **X**, **Y** and
 **Rotation** exactly (in the display units and whole degrees) and switches its **Side**
 between Top and Bottom; each change is one undo step through the same transform command
 as M, R and F, keeping the other values. **F** (or **Layout → Modify → Flip**) moves the hovered or selected
@@ -1097,6 +1109,10 @@ board placements. **Layout → Modify menu → Delete** provides the same action
 package assignments are retained for re-placement, and undo restores the original
 placements. Active drawing tools and movement previews keep keyboard ownership.
 
+The **Layers** panel groups board setup and layer actions above the visibility
+checkboxes. In narrow panes the controls stack in one column. If the panel is
+short, scroll up in the layer list to reach the checkboxes.
+
 **Layers → Net names** shows readable pad, via and track names when they fit the
 copper. Each view keeps its own overlay choice; document history is unchanged.
 Accepted PCB names wait for reviewed Update PCB when the schematic has changed.
@@ -1117,7 +1133,9 @@ other layers, so a pad on the far side cannot cover a track you are routing.
 **Dim inactive layers** fades fills, tracks and single-layer pads that are not on the
 active layer. They stay visible and selectable, and vias and through-hole pads, which
 reach the active layer, keep full strength. Each view keeps its own choice; silkscreen,
-mask and other technical layers are not dimmed. Click a layer color swatch to open the
+mask and other technical layers are not dimmed. **View presets** switches to a built-in or
+saved set of layers, overlays, selection filters and active layer in one click; see
+[View presets](pcb/view-presets.md). Click a layer color swatch to open the
 themed color form. Choose a color or enter **#RRGGBB**,
 then **Apply color**; **Cancel** discards the draft, and **Reset to default** removes
 that layer's override. Colors are local settings shared by every view of this
@@ -1155,13 +1173,15 @@ Board drawings also support exact circular-arc edges (such as rounded corners or
 two-arc circular cut-outs), authored through MCP or command calls. DRC measures
 edge clearance against the circular arcs, not their chords. For containment it
 uses the same sweeps and closes quantized joins with a radial step of at most
-1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
-currently displays, hit-tests and fits curved drawings using their straight
-chords and moves them as whole shapes, preserving and translating their arc
-centers. Fabrication export refuses curved drawings on any layer. Exact and
-display 3D substrate generation refuse curved **Board Outline** drawings only;
-curved artwork elsewhere does not block a valid straight substrate, and 3D
-solder-mask and silkscreen surfaces render curved strokes along their circular arcs.
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas displays and picks standalone circular arcs
+and circles along their curves. Compound paths with arcs still use straight
+chords on the canvas. Moving a curved drawing translates its arc centers.
+The 3D viewer samples curved board outlines for the substrate and clips mask
+and silkscreen to the same profile. A circle inside a larger outline leaves
+a through cutout. Boards that combine footprint-owned outline paths and
+curved board outlines still require a straight profile. Exact STEP substrate
+generation refuses curved board outlines, and fabrication export refuses
+curved drawings on any layer.
 Copper zone fill is unavailable with a curved closed **Board Outline**, including
 curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
@@ -1210,8 +1230,18 @@ left-click without **Shift** still places all previewed sections. Because route
 previews stay on the active copper layer and vias are added only on **V** / **PgUp** /
 **PgDn**, **Place next section** never places a via or layer change after the first
 section. Use **/**
-to flip whether the diagonal comes first. Click a copper connection, double-click
+to flip whether the diagonal comes first. **Ctrl+/** switches between 45° and 90° corners for the
+sections that follow, also within a route; at 90°, **/** flips whether the vertical leg comes
+first. The routing menu has the same switch as **90° corners**, and **Router Settings** as **Track
+corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
+
+**Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
+**.** and **,** make it larger and smaller, and so does the wheel over the canvas with
+**Alt** held. Every corner of
+the route gets the radius, also those already placed. A corner without room or clearance for it gets
+the largest radius that fits, or stays sharp. On boards with teardrops, set the radius to zero before routing bends
+([how it is chosen](pcb/route-planning.md#rounded-corners)).
 
 The route preview uses a lighter shade of each segment's copper layer color. A
 halo shows the default copper clearance (0.2 mm) around the draft tracks and vias.
@@ -1224,7 +1254,7 @@ width field sets the pad diameter and drill (0.6 mm and 0.3 mm by default).
 **Backspace** removes the last via, returning to the previous layer, or else the
 last vertex. Right-click a point on the board and choose **Finish track** to
 validate and finish the route at that target. The menu also offers Place next
-section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, and Cancel. **Esc** or **Cancel**
+section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, 90° corners, the two corner radius steps, and Cancel. **Esc** or **Cancel**
 drops the unfinished route, and a second **Esc** exits the tool. The whole route
 is one Undo step. When copper
 joins two terminals of a net, their airwire disappears. A route that would connect
@@ -1241,7 +1271,8 @@ edge, and overlapping footprint courtyards. When Board defaults set the optional
 to each other or to copper of another net. With the optional
 [minimum solder mask sliver](pcb/board-rules.md#solder-mask-sliver) set, it reports
 neighbouring mask openings on one side that leave too narrow a strip of mask between
-them. Courtyards on the same side are
+them. With [parallel run limits](pcb/board-rules.md#parallel-runs), it reports nets that run side
+by side, closer than a gap, for too long. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are
@@ -1433,6 +1464,16 @@ empty canvas to clear the probe. An edit, Undo or Redo also clears it so a probe
 Starting a route temporarily emphasizes its contact's net or copper island. The net
 probe returns when the route draft ends.
 
+To route both tracks of a saved differential pair together, choose **Layout → Route → Pair**
+or press **6**. Click a pad of the pair, click centerline vertices, and click a pad of the pair
+at the far end to finish there, or press **Enter**, **End** or double-click to finish at the last
+vertex. **Pair width**, **Pair gap** and **Corner radius** sit in the ribbon while the tool is
+armed. A radius of at least half the track width bends both tracks about one centre if it fits. If a bend is too tight, reduce the radius or lengthen the legs. A radius of 0
+keeps the corners sharp. **.** and **,**, or the wheel over the canvas with **Alt** held, change the radius while
+you route. **O** shifts the route sideways without changing its direction, and back. The preview is
+the command's dry run, and a refusal is explained in the status bar; see
+[Interactive pair routing](pcb/route-planning.md#interactive-pair-routing).
+
 **Analyze → Measure** (**Ctrl+Shift+M**) is a ruler that never edits the board.
 Click a start point, then an end point; both snap to a nearby pad center, track end or
 via, otherwise to the grid. The ruler shows the length and its horizontal and vertical
@@ -1485,6 +1526,9 @@ including changes carried by a footprint move or alignment. Unlock it first.
 Copy/duplicate/paste retain locks on the new objects; Cut refuses protected
 objects. Undo/redo and native saves preserve lock state.
 
+To change every via of one size or every track of one width, right-click one and choose
+**Select matching…**; see [Select objects that match](pcb/select-matching.md).
+
 Repeated edits can leave a straight run split into several segments, or one
 segment stacked on another. Select the segments and choose **Layout → Modify →
 Merge Tracks**, or use the `pcb.merge_tracks` command through live commands or
@@ -1494,7 +1538,7 @@ end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments (and any now-redundant
+`remove_loops: true` deletes the redundant old segments, arcs included (and any now-redundant
 internal vias, reporting any removed authored teardrops in `removed_teardrops`)
 of the cycle closed by the new route in the same undo step, leaving pad
 connectivity and copper outside the cycle unchanged; a ring that already had two
@@ -1534,6 +1578,10 @@ selection. Closing a pane retains the definition and any unapplied fields.
 Definition placements currently last for the session, with the last saved project
 arrangement retained while definition panes are open.
 
+On the desktop, the picker also offers **Simulation** for a schematic view: DC, AC and
+transient analyses with current flow, probes and waveforms on the open sheet. See
+[Simulate a schematic](schematic/simulation.md).
+
 In either library canvas, select a polyline or polygon to show its vertices.
 Right-click an edge to add a vertex or right-click a corner to remove one.
 Drag a corner to reshape it or a closed edge to resize that side. Drag inside
@@ -1547,10 +1595,12 @@ Use the Footprint Editor's **Courtyard** controls for courtyard outlines.
 Open `project.json`, its project folder, or a `.pc` archive from **File → Open…**.
 On desktop, `pcbcraft <path>` opens one such target as the app starts, including
 through a symlink to a project folder or archive; a failed
-open reports in the status bar and leaves Home usable. `pcbcraft` takes no
-options and at most one path, and a usage error exits before the window opens.
+open reports in the status bar and leaves Home usable. Use `pcbcraft --help` to see the launch
+options. For example, `pcbcraft --log-level debug --log-file info board.pc` opens one project
+with [desktop diagnostics](mcp.md#desktop-diagnostic-logs). Invalid options or multiple
+project paths cause the launcher to exit before opening a window.
 Quote paths containing spaces, for example `pcbcraft "C:\boards\my board\project.json"`
-on Windows. Startup errors also go to stderr when a handle is available. Windows
+on Windows. The desktop logs startup failures to stderr by default and keeps the full error in the app. Windows
 release builds use the GUI subsystem and do not attach to the launching console;
 redirect stderr with `2>startup-error.txt` to capture diagnostics. A failed open
 still appears in the status bar.

@@ -12,7 +12,7 @@ pub const INSPECT_FIELDS: &str = "part.inspect_fields";
 pub(crate) const COMMAND: Command = Command {
     id: INSPECT_FIELDS,
     title: "Inspect Component Fields",
-    summary: "List each physical component in project order with reference, value, placed unit count, fields and footprint assignment. Rows also carry tolerance when stated. A multi-unit part is one row. Reading changes nothing; edit the rows with part.set_fields.",
+    summary: "List each physical component in project order with reference, value, placed unit count, fields and footprint assignment. Rows also carry tolerance when stated and ranked alternate parts when listed. A multi-unit part is one row. Reading changes nothing; edit the rows with part.set_fields.",
     params: &[],
 };
 
@@ -32,6 +32,9 @@ pub struct ComponentRow {
     pub units: usize,
     /// Component fields by stable ID, in the shape `part.set_fields` writes.
     pub fields: BTreeMap<String, Field>,
+    /// Ranked alternate manufacturer parts, in the shape `part.set_fields` writes; omitted when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alternates: Vec<super::alternates::Alternate>,
     /// The package choice, or a physical legacy placement's package; None when unassigned.
     pub footprint: Option<FootprintRow>,
 }
@@ -64,6 +67,7 @@ impl Project {
                 tolerance: part.part.as_ref().and_then(super::Selection::tolerance),
                 units: units.get(&part.ordinal).copied().unwrap_or_default(),
                 fields: part.metadata.fields.clone(),
+                alternates: part.alternates.clone(),
                 footprint: assignments.get(&part.ordinal).map(|assignment| FootprintRow {
                     name: self.assignment_definition(&assignment.key()).map_or_else(|| assignment.definition.clone(), |d| d.name.clone()),
                     library: assignment.library.clone(),

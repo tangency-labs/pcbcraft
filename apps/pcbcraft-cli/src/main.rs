@@ -13,14 +13,18 @@ use std::{
 use pcbcraft_app::board_snapshot::{
     self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, Pours, StandardView, Thickness, check_size, parse_view, render_board, view_name,
 };
+use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_layout};
+use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, render_sheet};
 use pcbcraft_engine::{
     Project, SessionScope,
+    board::view::BoardTarget,
     command_api::{self, COMMAND_API_VERSION},
     error_codes::ErrorCode,
     persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, prepare_opened},
+    schematic::Point,
 };
 use pcbcraft_mcp::{
-    Backend, Failure, Headless, Save, SaveAs, SavedProject, Server,
+    Backend, Failure, Headless, ReadCopy, Save, SaveAs, SavedProject, Server,
     live::{Remote, TOKEN_ENV, check_reply_size},
     timing::{TimingSink, format_summary, summarize_file},
 };
@@ -28,6 +32,8 @@ use pcbcraft_storage::in_place::Baseline;
 use serde_json::{Value, json};
 
 const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
+const RENDER_SHEET_COMMAND: &str = "schematic.render_sheet";
+const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
 
 mod checks;
 mod new_output;
@@ -41,7 +47,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli mcp --connection-file FILE [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
                         An editable headless session can write a new project copy with file.save_as,
-                        and save back to its --project with file.save.
+                        save back to its --project with file.save, and compare its board with
+                        another saved copy of the project with file.compare_board.
                         --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
@@ -171,8 +178,107 @@ fn usage_error() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// Headless MCP backend that augments `Headless` with the read-only software 3D snapshot command
-/// (`pcb.render_snapshot`), keeping live `ui.screenshot` semantics untouched.
+/// The `region` parameter, a sheet or board area by its `min` and `max` corners, if given.
+fn picture_region(params: &serde_json::Map<String, Value>) -> Result<Option<[Point; 2]>, Failure> {
+    let Some(value) = params.get("region").filter(|value| !value.is_null()) else { return Ok(None) };
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    if !value.as_object().is_some_and(|region| region.len() == 2) {
+        return Err(invalid("`region` must hold `min` and `max`".into()));
+    }
+    let corner = |key: &str| serde_json::from_value(value[key].clone()).map_err(|error| invalid(format!("`region.{key}`: {error}")));
+    Ok(Some([corner("min")?, corner("max")?]))
+}
+
+/// Whether the `theme` parameter asks for the dark theme; light when omitted.
+fn picture_dark(params: &serde_json::Map<String, Value>) -> Result<bool, Failure> {
+    match params.get("theme").filter(|value| !value.is_null()).map(Value::as_str) {
+        None | Some(Some("light")) => Ok(false),
+        Some(Some("dark")) => Ok(true),
+        Some(_) => Err(Failure::new(ErrorCode::InvalidParams, "`theme` must be light or dark")),
+    }
+}
+
+/// The board named by the `board` parameter, or the project's only board.
+fn picture_board(project: &Project, params: &serde_json::Map<String, Value>) -> Result<BoardTarget, Failure> {
+    let id = match params.get("board").filter(|value| !value.is_null()) {
+        None => None,
+        Some(value) => Some(value.as_str().ok_or_else(|| Failure::new(ErrorCode::InvalidParams, "`board` must be a board UUID string"))?),
+    };
+    project.resolve_board(id).map_err(Failure::from)
+}
+
+/// Schema of the `region`, `theme`, `width` and `height` parameters that the 2D picture commands
+/// share. `area` names what a region is cut from.
+fn picture_properties(area: &str, default: [u32; 2]) -> serde_json::Map<String, Value> {
+    let corner = |description: String| {
+        json!({
+            "type": "object", "additionalProperties": false, "required": ["x_nm", "y_nm"], "description": description,
+            "properties": {"x_nm": {"type": "integer"}, "y_nm": {"type": "integer"}}
+        })
+    };
+    let side = |axis: &str, default: u32| json!({"type": "integer", "minimum": 1, "maximum": MAX_SIDE, "default": default, "description": format!("Image {axis} in pixels")});
+    [
+        (
+            "region",
+            json!({
+                "type": "object", "additionalProperties": false, "required": ["min", "max"],
+                "description": format!("Area to fit into the image; defaults to the whole {area}. The image shows more on one axis when the proportions differ; the result's `region` is the area shown"),
+                "properties": {"min": corner(format!("Smallest x and y in {area} coordinates")), "max": corner("Largest x and y; y grows downward".into())}
+            }),
+        ),
+        ("theme", json!({"type": "string", "enum": ["light", "dark"], "default": "light", "description": "Editor theme to draw with"})),
+        ("width", side("width", default[0])),
+        ("height", side("height", default[1])),
+    ]
+    .into_iter()
+    .map(|(key, schema)| (key.to_owned(), schema))
+    .collect()
+}
+
+/// The parameter object of a picture command, after checking the request's API version and that
+/// every key is one of `known`. Omitted parameters are an empty object.
+fn picture_params(command: &str, request: &Value, known: &[&str]) -> Result<serde_json::Map<String, Value>, Failure> {
+    if let Some(version) = request.get("version").filter(|version| !version.is_null()) {
+        command_api::check_version(command, version, COMMAND_API_VERSION).map_err(Failure::from)?;
+    }
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    let params = match request.get("params") {
+        None | Some(Value::Null) => return Ok(serde_json::Map::new()),
+        Some(Value::Object(params)) => params,
+        Some(_) => return Err(invalid(format!("`{command}` requires a parameter object"))),
+    };
+    match params.keys().find(|key| !known.contains(&key.as_str())) {
+        Some(key) => Err(invalid(format!("unknown parameter `{key}` for `{command}`"))),
+        None => Ok(params.clone()),
+    }
+}
+
+/// The `width` and `height` parameters within the accepted range, or `default` where omitted.
+fn picture_size(params: &serde_json::Map<String, Value>, default: [u32; 2]) -> Result<[u32; 2], Failure> {
+    let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+    let side = |key: &str, default: u32| match params.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .and_then(|side| u32::try_from(side).ok())
+            .ok_or_else(|| invalid(format!("`{key}` must be an integer between 1 and {MAX_SIDE}"))),
+    };
+    let size = [side("width", default[0])?, side("height", default[1])?];
+    check_size(size).map_err(invalid)?;
+    Ok(size)
+}
+
+/// Return the reply unless its image makes it larger than one MCP message may be.
+fn picture_reply(reply: Value, size: [u32; 2]) -> Result<Value, Failure> {
+    check_reply_size(&reply).map_err(|_| {
+        Failure::new(ErrorCode::CapExceeded, format!("The {}×{} snapshot exceeds the MCP reply limit; ask for a smaller size", size[0], size[1]))
+    })?;
+    Ok(reply)
+}
+
+/// Headless MCP backend that augments `Headless` with the read-only picture commands
+/// (`pcb.render_snapshot`, `pcb.render_layout` and `schematic.render_sheet`), keeping live
+/// `ui.screenshot` semantics untouched.
 struct CliHeadless {
     inner: Headless,
 }
@@ -220,43 +326,18 @@ impl CliHeadless {
         })
     }
 
+    /// Render one 3D view of the open project's board. Parameters are checked before anything is
+    /// drawn.
     fn execute_render_snapshot(&self, request: &Value) -> Result<Value, Failure> {
-        if let Some(version) = request.get("version").filter(|version| !version.is_null()) {
-            command_api::check_version(RENDER_SNAPSHOT_COMMAND, version, COMMAND_API_VERSION).map_err(Failure::from)?;
-        }
         let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
-        let params = match request.get("params") {
-            Some(Value::Object(map)) => map,
-            _ => return Err(invalid("`pcb.render_snapshot` requires a parameter object with `view`".into())),
-        };
-        for key in params.keys() {
-            if !matches!(key.as_str(), "view" | "board" | "width" | "height") {
-                return Err(invalid(format!("unknown parameter `{key}` for `{RENDER_SNAPSHOT_COMMAND}`")));
-            }
-        }
+        let params = picture_params(RENDER_SNAPSHOT_COMMAND, request, &["view", "board", "width", "height"])?;
         let view_str = params.get("view").and_then(Value::as_str).ok_or_else(|| invalid("missing or invalid `view`".into()))?;
         let view = parse_view(view_str)
             .ok_or_else(|| invalid(format!("unknown view `{view_str}`; expected top, bottom, front, back, left, right, iso or isometric")))?;
-        let parse_side = |key: &str, default: u32| -> Result<u32, Failure> {
-            match params.get(key) {
-                None | Some(Value::Null) => Ok(default),
-                Some(value) => value
-                    .as_u64()
-                    .and_then(|side| u32::try_from(side).ok())
-                    .ok_or_else(|| invalid(format!("`{key}` must be an integer between 1 and {MAX_SIDE}"))),
-            }
-        };
-        let size = [parse_side("width", SNAPSHOT_SIZE[0])?, parse_side("height", SNAPSHOT_SIZE[1])?];
-        check_size(size).map_err(invalid)?;
+        let size = picture_size(&params, SNAPSHOT_SIZE)?;
 
         let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
-        let target = match params.get("board") {
-            None | Some(Value::Null) => project.resolve_board(None).map_err(Failure::from)?,
-            Some(value) => {
-                let id = value.as_str().ok_or_else(|| invalid("`board` must be a board UUID string".into()))?;
-                project.resolve_board(Some(id)).map_err(Failure::from)?
-            }
-        };
+        let target = picture_board(&project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
         let snapshot = render_board(board, view, size).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
@@ -274,25 +355,140 @@ impl CliHeadless {
         if let Pours::Unavailable(message) = &snapshot.pours {
             reply["copper_pours_message"] = json!(message);
         }
-        check_reply_size(&reply).map_err(|_| {
-            Failure::new(ErrorCode::CapExceeded, format!("The {}×{} snapshot exceeds the MCP reply limit; ask for a smaller size", size[0], size[1]))
-        })?;
-        Ok(reply)
+        picture_reply(reply, size)
     }
 
-    fn append_descriptor(mut commands: Value) -> Value {
+    fn render_sheet_descriptor() -> Value {
+        let mut properties = picture_properties("sheet", SHEET_SIZE);
+        properties.insert("sheet".into(), json!({"type": "string", "description": "Sheet UUID; required when the project has multiple sheets"}));
+        json!({
+            "id": RENDER_SHEET_COMMAND,
+            "title": "Render Schematic Sheet",
+            "summary": "Render a schematic sheet to PNG as the editor draws it, without grid or selection: the whole sheet, or a region of it. Component text is left out when the scale is too small for the editor to draw it (`component_text` in the result); use a region or a larger image. Read-only; never changes the project.",
+            "params": {"type": "object", "additionalProperties": false, "properties": properties}
+        })
+    }
+
+    fn render_layout_descriptor() -> Value {
+        let mut properties = picture_properties("board", LAYOUT_SIZE);
+        properties.extend([
+            ("board".to_owned(), json!({"type": "string", "description": "Board UUID; required when the project has multiple boards"})),
+            (
+                "layers".to_owned(),
+                json!({"type": "array", "items": {"type": "string"}, "description": "UUIDs of the layers to show; defaults to every layer except fabrication and courtyard, as in a new board view"}),
+            ),
+            (
+                "side".to_owned(),
+                json!({"type": "string", "enum": ["top", "bottom"], "default": "top", "description": "Side the board is seen from; from the bottom x runs from right to left. The copper layer nearest to the viewer is drawn in front"}),
+            ),
+        ]);
+        json!({
+            "id": RENDER_LAYOUT_COMMAND,
+            "title": "Render PCB Layout",
+            "summary": "Render the 2D PCB layout to PNG as the board editor draws it, without grid or selection: copper, zone fills, silkscreen, drawings, net names and airwires of the whole board or a region of it. Read-only; never changes the project.",
+            "params": {"type": "object", "additionalProperties": false, "properties": properties}
+        })
+    }
+
+    /// Render one board of the open project in 2D. Parameters are checked before anything is drawn.
+    fn execute_render_layout(&self, request: &Value) -> Result<Value, Failure> {
+        let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+        let params = picture_params(RENDER_LAYOUT_COMMAND, request, &["board", "region", "layers", "side", "theme", "width", "height"])?;
+        let size = picture_size(&params, LAYOUT_SIZE)?;
+        let layers = params
+            .get("layers")
+            .filter(|value| !value.is_null())
+            .map(|value| serde_json::from_value(value.clone()).map_err(|error| invalid(format!("`layers` must be an array of layer UUIDs: {error}"))))
+            .transpose()?;
+        let bottom = match params.get("side").filter(|value| !value.is_null()).map(Value::as_str) {
+            None | Some(Some("top")) => false,
+            Some(Some("bottom")) => true,
+            Some(_) => return Err(invalid("`side` must be top or bottom".into())),
+        };
+        let view = LayoutView { region: picture_region(&params)?, layers, bottom, dark: picture_dark(&params)? };
+        let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
+        let target = picture_board(&project, &params)?;
+        let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
+        let snapshot = render_layout(board, &view, size).map_err(invalid)?;
+        let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let [min, max] = snapshot.region;
+        let mut reply = json!({
+            "board": target.board,
+            "width": size[0],
+            "height": size[1],
+            "theme": if view.dark { "dark" } else { "light" },
+            "side": if bottom { "bottom" } else { "top" },
+            "region": {"min": min, "max": max},
+            "layers": snapshot.layers.iter().map(|layer| json!({"id": layer.id, "name": layer.name})).collect::<Vec<_>>(),
+            "active_layer": snapshot.active,
+            "copper_pours": snapshot.pours.name(),
+            "mime_type": "image/png",
+            "png_base64": png_base64,
+        });
+        if let Pours::Unavailable(message) = &snapshot.pours {
+            reply["copper_pours_message"] = json!(message);
+        }
+        picture_reply(reply, size)
+    }
+
+    /// Render one sheet of the open project. Parameters are checked before anything is drawn.
+    fn execute_render_sheet(&self, request: &Value) -> Result<Value, Failure> {
+        let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+        let params = picture_params(RENDER_SHEET_COMMAND, request, &["sheet", "region", "theme", "width", "height"])?;
+        let size = picture_size(&params, SHEET_SIZE)?;
+        let region = picture_region(&params)?;
+        let dark = picture_dark(&params)?;
+        let sheet = match params.get("sheet") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_str().ok_or_else(|| invalid("`sheet` must be a sheet UUID string".into()))?),
+        };
+        let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
+        let target = project.resolve_sheet(sheet).map_err(Failure::from)?;
+        let project = project.for_sheet(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed sheet is unavailable"))?;
+        let snapshot = render_sheet(&project, region, size, dark).map_err(invalid)?;
+        let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let [min, max] = snapshot.region;
+        picture_reply(
+            json!({
+                "sheet": target.id(),
+                "width": size[0],
+                "height": size[1],
+                "theme": if dark { "dark" } else { "light" },
+                "region": {"min": min, "max": max},
+                "component_text": snapshot.component_text,
+                "mime_type": "image/png",
+                "png_base64": png_base64,
+            }),
+            size,
+        )
+    }
+
+    /// Run `command` if it is one of the picture commands, or return `None`.
+    fn picture(&self, command: &Value, request: &Value) -> Option<Result<Value, Failure>> {
+        match command.as_str()? {
+            RENDER_SNAPSHOT_COMMAND => Some(self.execute_render_snapshot(request)),
+            RENDER_SHEET_COMMAND => Some(self.execute_render_sheet(request)),
+            RENDER_LAYOUT_COMMAND => Some(self.execute_render_layout(request)),
+            _ => None,
+        }
+    }
+
+    /// Add the picture commands to a command list. Anything but a list is returned as it is.
+    fn append_descriptors(mut commands: Value) -> Value {
         if let Some(list) = commands.as_array_mut() {
-            list.push(Self::render_snapshot_descriptor());
+            list.extend([Self::render_snapshot_descriptor(), Self::render_sheet_descriptor(), Self::render_layout_descriptor()]);
         }
         commands
     }
 }
 
 impl Backend for CliHeadless {
+    /// Answer picture commands here and list them with the engine's; everything else goes to the
+    /// headless engine.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         match method {
-            "engine.commands" => self.inner.call(method, params).map(Self::append_descriptor),
-            "engine.execute" if params["command"] == RENDER_SNAPSHOT_COMMAND => self.execute_render_snapshot(&params),
+            "engine.commands" => self.inner.call(method, params).map(Self::append_descriptors),
+            "engine.execute" => self.picture(&params["command"], &params).unwrap_or_else(|| self.inner.call(method, params)),
             _ => self.inner.call(method, params),
         }
     }
@@ -306,7 +502,7 @@ impl Backend for CliHeadless {
     }
 
     fn admits_command(&self, id: &str) -> bool {
-        id == RENDER_SNAPSHOT_COMMAND || self.inner.admits_command(id)
+        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND) || self.inner.admits_command(id)
     }
 
     fn describe(&self) -> String {
@@ -315,12 +511,13 @@ impl Backend for CliHeadless {
 
     fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
         let (commands, metadata) = self.inner.command_catalog()?;
-        Ok((Self::append_descriptor(commands), metadata))
+        Ok((Self::append_descriptors(commands), metadata))
     }
 
+    /// Answer a picture command without notifications, or run the request on the headless engine.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
-        if request["command"] == RENDER_SNAPSHOT_COMMAND {
-            return self.execute_render_snapshot(&request).map(|reply| (reply, Vec::new()));
+        if let Some(reply) = self.picture(&request["command"], &request) {
+            return reply.map(|reply| (reply, Vec::new()));
         }
         self.inner.execute(request)
     }
@@ -438,17 +635,27 @@ fn open_for_edit(path: &Path) -> Result<Opened, String> {
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
-/// whose `file.save` writes back to the opened project through [`save_in_place`]. Read-only
-/// sessions keep both writers only so that they refuse the commands as out of scope.
+/// whose `file.save` writes back to the opened project through [`save_in_place`].
+/// `file.compare_board` reads other copies through [`read_copy`]. Read-only sessions keep all
+/// three only so that they refuse the commands as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved) = match opened {
         Some(Opened { project, saved }) => (Some(project), saved),
         None => (None, None),
     };
-    Headless::with_scope(scope, project).with_save(Save::new(move |project| save_in_place(&mut saved, project))).with_save_as(SaveAs::new(
-        move |project, destination, encoding| save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder)),
-    ))
+    Headless::with_scope(scope, project)
+        .with_save(Save::new(move |project| save_in_place(&mut saved, project)))
+        .with_save_as(SaveAs::new(move |project, destination, encoding| {
+            save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
+        }))
+        .with_read_copy(ReadCopy::new(read_copy))
+}
+
+/// Read another saved copy of a project for `file.compare_board`, without taking its writer lock,
+/// recovering an interrupted save or writing anything.
+fn read_copy(path: &Path) -> Result<Arc<Project>, Failure> {
+    pcbcraft_storage::preview(path).map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not open {}: {error}", path.display())))
 }
 
 /// A `file.save_as` writer for recovery edit sessions (`mcp --recovery` and `recovery accept`).
@@ -674,7 +881,7 @@ fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &P
     let nominal = if snapshot.thickness == Thickness::NominalFallback { " (thickness nominal)" } else { "" };
     println!("{} view written to {}{nominal}", board_snapshot::view_slug(view), output.display());
     match &snapshot.pours {
-        Pours::None | Pours::Filled => {}
+        Pours::None | Pours::Filled | Pours::Hidden => {}
         Pours::Removed => println!("Copper pours are removed on this board; use Pour copper to show them."),
         Pours::Unavailable(message) => println!("Copper pours are not shown: {message}"),
     }
@@ -879,6 +1086,73 @@ mod tests {
         std::fs::create_dir(&legacy).unwrap();
         std::fs::write(legacy.join("project.pc"), "{}").unwrap();
         assert_eq!(project_folder(&legacy.join("project.pc")), Some(legacy));
+    }
+
+    /// Run `file.compare_board` through the MCP `execute` tool.
+    fn compare_board(session: &mut Headless, params: serde_json::Value) -> serde_json::Value {
+        pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.compare_board", "params": params}), None)
+    }
+
+    /// The board is compared with an earlier copy on disk, including edits that are not saved yet.
+    /// Neither copy is written, and a copy of itself has no changes.
+    #[test]
+    fn compare_board_reports_unsaved_edits_against_a_saved_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(load_project(&entry, SessionScope::Edit).unwrap()));
+        let earlier = root.join("earlier");
+        assert_ne!(save_as(&mut session, &earlier, "folder")["isError"], true);
+        let before = files(&root);
+
+        let read =
+            |result: &serde_json::Value| -> serde_json::Value { serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap() };
+        let same = read(&compare_board(&mut session, serde_json::json!({"path": earlier})));
+        assert_eq!(same["comparison"]["counts"], serde_json::json!({"added": 0, "removed": 0, "changed": 0}), "{same}");
+        assert_eq!((&same["comparison"]["changes"], &same["comparison"]["also_changed"]), (&serde_json::json!([]), &serde_json::json!([])));
+
+        let place = serde_json::json!({"command": "pcb.place_footprint", "params": {"symbol": "symbol-2", "definition": "resistor-0402",
+            "mapping": {"1": "1", "2": "2"}, "x_nm": 50_000_000, "y_nm": 40_000_000, "expected_revision": same["revision"]}});
+        let placed = pcbcraft_mcp::call_tool(&mut session, "execute", &place, None);
+        assert_ne!(placed["isError"], true, "{placed}");
+        let report = read(&compare_board(&mut session, serde_json::json!({"path": earlier, "limit": 8})));
+        assert_eq!(report["comparison"]["counts"], serde_json::json!({"added": 1, "removed": 0, "changed": 0}), "{report}");
+        let row = &report["comparison"]["changes"][0];
+        assert_eq!((&row["kind"], &row["change"]), (&serde_json::json!("placement"), &serde_json::json!("added")));
+        assert_eq!((&row["after"]["x_nm"], &row["after"]["reference"]), (&serde_json::json!(50_000_000), &serde_json::json!("R1")), "{row}");
+        assert_eq!(files(&root), before);
+    }
+
+    /// Bad parameters, a missing project and an unrelated project are refused with their codes.
+    /// A read-only session refuses the command before it opens anything.
+    #[test]
+    fn compare_board_refusals_are_coded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(load_project(&entry, SessionScope::Edit).unwrap()));
+        for params in [
+            serde_json::json!({}),
+            serde_json::json!({"path": "relative"}),
+            serde_json::json!({"path": entry, "limit": 257}),
+            serde_json::json!({"path": entry, "board": 1}),
+            serde_json::json!({"path": entry, "x": 1}),
+        ] {
+            assert_eq!(error_code(&compare_board(&mut session, params.clone())), "invalid_params", "{params}");
+        }
+        assert_eq!(error_code(&compare_board(&mut session, serde_json::json!({"path": root.join("missing")}))), "unavailable");
+
+        let mut other = pcbcraft_engine::Session::default();
+        other.apply("project.new", &serde_json::json!({"create_board": true})).unwrap();
+        let unrelated = root.join("unrelated.pc");
+        pcbcraft_storage::conversion::create(other.snapshot().unwrap(), &unrelated, Encoding::Zip).unwrap();
+        let refused = compare_board(&mut session, serde_json::json!({"path": unrelated}));
+        assert_eq!(error_code(&refused), "invalid_params");
+        assert!(refused.to_string().contains("does not have this board"), "{refused}");
+
+        let opened = load_project(&entry, SessionScope::ReadOnly).unwrap();
+        let mut session = headless(SessionScope::ReadOnly, Some(entry.as_path()), Some(opened));
+        assert_eq!(error_code(&compare_board(&mut session, serde_json::json!({"path": root.join("missing")}))), "out_of_scope");
     }
 
     /// A read-only session lists `file.save_as` and `file.save` but refuses both as out of scope

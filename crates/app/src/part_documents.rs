@@ -426,27 +426,28 @@ impl PcbApp {
         self.place_part_document(ctx, id)
     }
     /// A compact ordinary disclosure keeps the update offer present until reviewed or dismissed.
+    /// It sits on the panel surface (see [`panel_row`]) in the editors and Parts Library alike,
+    /// and its title names a single part in the singular.
     pub(crate) fn part_update_actions(&mut self, ui: &mut egui::Ui) {
         if self.part_updates.is_empty() {
             return;
         }
         let mut selected = None;
         let mut dismiss = false;
-        controls::collapsing(
-            ui,
-            "part_updates",
-            &format!("{} part definitions reference earlier drawings", self.part_updates.len()),
-            true,
-            None,
-            |ui| {
+        let title = match self.part_updates.len() {
+            1 => "1 part definition references an earlier drawing".to_owned(),
+            count => format!("{count} part definitions reference earlier drawings"),
+        };
+        panel_row(ui, |ui| {
+            controls::collapsing(ui, "part_updates", &title, true, None, |ui| {
                 for (index, update) in self.part_updates.iter().enumerate() {
                     if controls::button(ui, format!("Review {} · r{} → r{}", update.name, update.old.revision, update.new.revision)).clicked() {
                         selected = Some(index);
                     }
                 }
                 dismiss = controls::button(ui, "Dismiss updates").clicked();
-            },
-        );
+            });
+        });
         if dismiss {
             self.part_updates.clear();
         } else if let Some(index) = selected {
@@ -456,8 +457,19 @@ impl PcbApp {
             }
         }
     }
-    /// Geometry editors expose computed users and the same part document creation path.
+    /// Geometry editors expose computed users and the same part document creation path, then
+    /// the offer to update parts that still use an earlier revision ([`Self::part_update_actions`]).
+    /// A document opened from a placed part first names where Publish writes, even when it is a
+    /// reused draft without a published revision; users, part creation and the update offer need one.
     pub(crate) fn part_drawing_actions(&mut self, ui: &mut egui::Ui, document: u64) {
+        // The strip paints its own surface, so it needs no panel frame behind it.
+        if let Some((origin, source)) = self.library_editors.origin(document) {
+            use pcbcraft_chrome::workspace::ToolIcon;
+            let registered = source.and_then(|source| self.library_sources.registered.iter().find(|entry| entry.source == source));
+            let line = origin.editor_line(registered.map_or(origin.key.library.as_str(), |entry| entry.name.as_str()));
+            let icon = if origin.key.kind == Kind::Symbol { ToolIcon::Symbol } else { ToolIcon::Footprint };
+            pcbcraft_chrome::workspace::info_strip(ui, icon, &line);
+        }
         let Some((kind, address)) = self.library_editors.published_drawing(document) else { return };
         let used: Vec<_> = self
             .session
@@ -472,11 +484,7 @@ impl PcbApp {
             })
             .map(|part| part.name.clone())
             .collect();
-        // The pane paints nothing behind this row, so it brings the panel surface itself;
-        // otherwise the window's clear colour shows through as a black band.
-        let t = pcbcraft_chrome::Tokens::get();
-        egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        panel_row(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Used by: {}", if used.is_empty() { "No loaded parts".into() } else { used.join(", ") }));
                 if kind == Kind::Symbol && controls::button(ui, "Create part from this symbol").clicked() {
@@ -486,4 +494,15 @@ impl PcbApp {
         });
         self.part_update_actions(ui);
     }
+}
+
+/// A full-width row on the panel surface. Library panes paint nothing behind the rows above
+/// their content, such as "Used by" and the part update notice, so each brings the surface
+/// itself; otherwise the window's clear colour shows through as a black band.
+fn panel_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let t = pcbcraft_chrome::Tokens::get();
+    egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
 }

@@ -1223,7 +1223,7 @@ impl Session {
             board.outline = None;
             board.drawings = Some(data);
             // `plan` checked the outline against existing arcs; copper arcs are untouched.
-            self.change_with_checked_arcs(next)?;
+            self.change(next)?;
             report["drawing_ids"] = json!(created);
         }
         report["dry_run"] = json!(options.dry_run);
