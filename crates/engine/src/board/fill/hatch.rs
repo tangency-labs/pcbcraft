@@ -160,7 +160,7 @@ pub(super) fn cut(island: &Regions, hatch: Hatch, contacts: &[&Contour], cancele
     let too_fine = || format!("The hatch needs more than {MAX_OPENINGS} openings in one area. Use a larger gap or wider lines.");
     // Cells of the island's box that lie outside the island are skipped below, but each costs a
     // containment test, so the box may hold only a bounded multiple of the opening limit.
-    let rows = grid.cells(bounds, 16 * MAX_OPENINGS, &too_fine)?;
+    let rows = grid.cells(bounds, 16 * MAX_OPENINGS, too_fine)?;
     let whole_nm2 = (hatch.gap_nm as f64).powi(2);
     let mut openings = Vec::new();
     for (row, left, right) in rows {
