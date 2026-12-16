@@ -109,6 +109,8 @@ struct Draft {
     /// Via pairs so far: the fixed vertex each sits at and the layer the route continues on,
     /// in increasing vertex order.
     changes: Vec<(usize, String)>,
+    /// Grid target before a sideways step extended the last via beyond the pointer.
+    via_target: Option<Point>,
     pair: BoardPair,
     start: Ends,
     /// The midpoint of the start pads, then where the pair joins, the end of the coupled stub that
@@ -162,6 +164,9 @@ impl Draft {
         let count = self.points.len();
         let before = self.changes.len();
         self.changes.retain(|(at, _)| *at < count);
+        if self.changes.len() != before {
+            self.via_target = None;
+        }
         self.steps.retain(|step| step.at + 1 < count);
         self.changes.len() != before
     }
@@ -410,6 +415,11 @@ impl PairTool {
         self.converge = Some(if at_pads { "pair" } else { "pads" });
     }
 
+    /// The proposed layer change must finish with the sizes it was prepared for.
+    pub(crate) fn via_pending(&self) -> bool {
+        self.pending_via.is_some()
+    }
+
     /// Switch the next leg between turning towards the pointer and stepping sideways. The choice shows
     /// at the pointer for a moment and stays for later pairs.
     pub(crate) fn toggle_offset(&mut self, ctx: &egui::Context) {
@@ -436,7 +446,7 @@ impl PairTool {
     /// Without an armed tool or with input disabled, queued steps are dropped.
     pub(crate) fn step_radius(&mut self, response: &Response, enabled: bool, unit: units::Unit, keymap: &crate::keymap::Keymap) {
         let queued = std::mem::take(&mut self.radius_steps);
-        if !self.tool || !enabled {
+        if !self.tool || !enabled || self.pending_via.is_some() {
             return;
         }
         self.keys = [crate::keymap::BOARD_RADIUS_UP, crate::keymap::BOARD_RADIUS_DOWN, crate::keymap::BOARD_ROUTE_OFFSET]
@@ -582,7 +592,6 @@ impl PairTool {
     /// new sizes no longer fit.
     fn refit_stub(&mut self) {
         let length_nm = stub_nm(self.sizes());
-        // A layer change fixes the via position even if it is on the stub.
         if let Some(draft) = self.draft.as_mut().filter(|draft| draft.changes.is_empty()) {
             refit_stub(&mut draft.points, length_nm);
         }
@@ -1278,8 +1287,14 @@ pub(super) fn interact(
         // on that vertex: a leg that short leaves the tracks no room to step out to the vias. The
         // centerline keeps to the limit that clicks keep to.
         let near = draft.points.last().is_some_and(|last| distance2(*last, at) < i128::from(style.sizes.0 + style.sizes.1).pow(2));
-        let (points, steps) =
-            if on_stub(&draft.points, at) || near { (draft.points.clone(), draft.steps.clone()) } else { draft.course_to(at, style, true) };
+        let (points, steps) = if on_stub(&draft.points, at)
+            || near
+            || (draft.via_target == Some(at) && draft.changes.last().is_some_and(|(i, _)| i + 1 == draft.points.len()))
+        {
+            (draft.points.clone(), draft.steps.clone())
+        } else {
+            draft.course_to(at, style, true)
+        };
         if points.len() > MAX_CENTERLINE_POINTS + 1 {
             out.error =
                 Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
@@ -1287,6 +1302,7 @@ pub(super) fn interact(
         }
         let mut proposed = draft.clone();
         (proposed.points, proposed.steps) = (points, steps);
+        proposed.via_target = Some(at);
         match proposed.switch_layer(next) {
             Ok(()) => state.pair.pending_via = Some(proposed),
             Err(error) => out.error = Some(error),
@@ -1330,8 +1346,17 @@ pub(super) fn interact(
             Ok((pair, start, clearance_nm)) => {
                 let points = vec![start.midpoint()];
                 state.pair.drop_draft();
-                state.pair.draft =
-                    Some(Draft { source, layer: layer.to_owned(), changes: Vec::new(), pair, start, points, steps: Vec::new(), clearance_nm });
+                state.pair.draft = Some(Draft {
+                    source,
+                    layer: layer.to_owned(),
+                    changes: Vec::new(),
+                    via_target: None,
+                    pair,
+                    start,
+                    points,
+                    steps: Vec::new(),
+                    clearance_nm,
+                });
             }
             Err(error) => out.error = Some(error),
         }
@@ -1579,13 +1604,32 @@ mod tests {
             let reachable = p(9_000_000, 2_000_000);
             let beside = p(6_000_000, 4_000_000);
             for flipped in [false, true] {
-                assert_eq!(via(reachable, flipped, true)[2..], [p(7_000_000, 0), reachable]);
-                assert_eq!(via(beside, flipped, true)[2..], [p(6_000_000, 0)]);
-                assert_eq!(via(beside, flipped, false).last(), Some(&beside));
+                assert_eq!(
+                    course_from_via(&fixed, &[], reachable, Style { bend: Bend { flipped, ..Bend::default() }, sizes, offset: false }, true).0[2..],
+                    [p(7_000_000, 0), reachable]
+                );
+                assert_eq!(
+                    course_from_via(&fixed, &[], beside, Style { bend: Bend { flipped, ..Bend::default() }, sizes, offset: false }, true).0[2..],
+                    [p(6_000_000, 0)]
+                );
+                assert_eq!(
+                    course_from_via(&fixed, &[], beside, Style { bend: Bend { flipped, ..Bend::default() }, sizes, offset: false }, false).0.last(),
+                    Some(&beside)
+                );
                 let behind = p(1_000_000, 2_000_000);
-                assert_eq!(via(behind, flipped, true).last(), Some(&behind));
+                assert_eq!(
+                    course_from_via(&fixed, &[], behind, Style { bend: Bend { flipped, ..Bend::default() }, sizes, offset: false }, true).0.last(),
+                    Some(&behind)
+                );
             }
         }
+    }
+
+    #[test]
+    fn finish_ignores_only_the_dry_run_flag() {
+        let fixed = json!({"points":[1,2]});
+        assert!(same_route(&json!({"points":[1,2],"dry_run":true}), &fixed));
+        assert!(!same_route(&json!({"points":[1,2,3],"dry_run":true}), &fixed));
     }
 
     /// A pointer or click on the stub fixed with the join, the join included, adds nothing while
