@@ -78,7 +78,7 @@ pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
-    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -296,6 +296,7 @@ enum ParamKind {
     PinRemaps,
     RemapBaseRevision,
     PartDraft,
+    ProjectLibraryDraft,
     /// The lifecycle stage whose library check rules run.
     CheckStage,
     /// Library check severities keyed by rule ID.
@@ -385,6 +386,8 @@ enum ParamKind {
     PageLimit,
     /// Places listed at one label by page references.
     PageReferenceLimit,
+    /// How `schematic.export_pdf` colours the page.
+    PrintStyle,
     /// Serialized byte budget of one page's records.
     PageBytes,
     /// A board box `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` that selects fill islands.
@@ -394,11 +397,13 @@ enum ParamKind {
     /// The most findings and net rows one route-quality report lists.
     RouteQualityLimit,
     DrawingPoints,
+    /// The 2 to [`board::zones::reshape::MAX_LINE_POINTS`] vertices of a zone's dividing line.
+    SplitLine,
     DrawingArcs,
     BoardDrawingText,
     BoardDrawingCode,
     DrawingId,
-    /// Corner treatment style for closed outline editing (`chamfer`; extensible to future styles).
+    /// Corner treatment style for closed outline editing (`chamfer` or `round`).
     OutlineCornerStyle,
     /// Positive corner distance/size in integer nanometres.
     OutlineCornerSize,
@@ -439,6 +444,8 @@ enum ParamKind {
     MatchingReference,
     /// One matching-group member object, net or path.
     MatchingMember,
+    /// One matching-group pair member object.
+    MatchingPairMember,
     /// A matching-group length tolerance; its sign and bound are checked by the command.
     MatchingTolerance,
     /// An optional matching-group intra-pair skew limit, or null; its sign and bound are checked by the command.
@@ -732,6 +739,7 @@ impl ParamKind {
                 }]},
                 "additionalProperties":{"type":"string","maxLength":library::sources::MAX_FILE_BYTES}
             }),
+            Self::ProjectLibraryDraft => json!({"type":"object"}),
             Self::PartDraft => {
                 json!({"type":"object","description":"Bounded native reusable or manufacturer part draft record"})
             }
@@ -790,6 +798,7 @@ impl ParamKind {
             }
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
+            Self::PrintStyle => json!({"type":"string","enum":schematic_pdf::PrintStyle::ALL.map(|(_, name)| name)}),
             Self::PageReferenceLimit => json!({"type":"integer","minimum":page_references::LIMITS.start(),"maximum":page_references::LIMITS.end()}),
             Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
@@ -809,6 +818,7 @@ impl ParamKind {
                 schema["minItems"] = json!(1);
                 schema
             }
+            Self::SplitLine => board::drawing::geometry_schema(board::zones::reshape::MAX_LINE_POINTS),
             Self::DrawingArcs => board::drawing::arcs_schema(),
             Self::BoardDrawingText => {
                 json!({"type":"object","additionalProperties":false,"required":["content","height_nm","width_nm","rotation_mdeg","horizontal","vertical","mirrored"],"properties":{
@@ -823,7 +833,7 @@ impl ParamKind {
             }
             Self::BoardDrawingCode => board::drawing::code::schema(),
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
-            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer"]}),
+            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer","round"]}),
             Self::CircularGuide => board::circular_guide::address_schema(),
             Self::CircularRoutePrefix => {
                 let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
@@ -860,6 +870,7 @@ impl ParamKind {
             Self::MatchingMembers => board::matching_groups::members_schema(),
             Self::MatchingReference => board::matching_groups::reference_schema(),
             Self::MatchingMember => board::matching_groups::member_schema(),
+            Self::MatchingPairMember => board::matching_groups::pair_member_schema(),
             Self::MatchingTolerance => board::matching_groups::tolerance_schema(),
             Self::MatchingPairSkew => board::matching_groups::pair_skew_schema(),
             Self::PreviousRoute => {
@@ -1326,6 +1337,8 @@ impl ParamKind {
             Self::LifecyclePolicy if library::sources::lifecycle::Policy::from_value(value.clone()).is_ok() => Ok(()),
             Self::LifecyclePolicy => Err("must contain a valid exact lifecycle scheme and state mapping"),
             Self::LibraryDocuments | Self::CheckDocuments if library::sources::valid_documents_value(value) => Ok(()),
+            Self::ProjectLibraryDraft if value.is_object() && serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= library::sources::MAX_FILE_BYTES) => Ok(()),
+            Self::ProjectLibraryDraft => Err("must contain a bounded project library draft"),
             Self::PartDraft
                 if serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= library::sources::MAX_FILE_BYTES)
                     && serde_json::from_value::<part_authoring::Record>(value.clone()).is_ok() =>
@@ -1413,6 +1426,13 @@ impl ParamKind {
             Self::DrawingPoints
                 if value.as_array().is_some_and(|v| {
                     (1..=board::drawing::MAX_FILLED_POINTS).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())
+                }) =>
+            {
+                Ok(())
+            }
+            Self::SplitLine
+                if value.as_array().is_some_and(|v| {
+                    (2..=board::zones::reshape::MAX_LINE_POINTS).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())
                 }) =>
             {
                 Ok(())
@@ -1615,6 +1635,8 @@ impl ParamKind {
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
             Self::PageReferenceLimit if value.as_u64().and_then(|n| u8::try_from(n).ok()).is_some_and(|n| page_references::LIMITS.contains(&n)) => Ok(()),
             Self::PageReferenceLimit => Err("must be a whole number from 1 to 20"),
+            Self::PrintStyle if value.as_str().and_then(schematic_pdf::PrintStyle::parse).is_some() => Ok(()),
+            Self::PrintStyle => Err("must be monochrome or color"),
             Self::RouteQualityLimit if value.as_u64().is_some_and(|n| (1..=board::route_quality::MAX_LIMIT as u64).contains(&n)) => Ok(()),
             Self::RouteQualityLimit => Err("must be a whole number from 1 to 500"),
             Self::ArcTracks => {
@@ -1632,6 +1654,7 @@ impl ParamKind {
             Self::MatchingMembers => board::matching_groups::validate_members_param(value),
             Self::MatchingReference => board::matching_groups::validate_reference_param(value),
             Self::MatchingMember => board::matching_groups::validate_member_param(value),
+            Self::MatchingPairMember => board::matching_groups::validate_pair_member_param(value),
             Self::MatchingTolerance => board::matching_groups::validate_tolerance_param(value),
             Self::MatchingPairSkew => board::matching_groups::validate_pair_skew_param(value),
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
@@ -1899,6 +1922,7 @@ impl ParamKind {
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
+            Self::SplitLine => Err("must contain 2–64 bounded vertices"),
             Self::BoardDrawingText => {
                 serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
             }
@@ -1907,7 +1931,7 @@ impl ParamKind {
                 .map_err(|_| "must contain a code's symbology, content and module_nm, with supported settings"),
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
-            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
+            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer or round)"),
             Self::CircularRoutePrefix => {
                 if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops"].iter().any(|name| value.get(name).is_some()) {
                     return Err("must be an ordinary route prefix scoped by the outer board and revision");
@@ -2225,7 +2249,8 @@ impl Command {
     /// Zone commands add their whole-object layer selector: exactly one of `layer` or `layers`
     /// when adding, at most one when editing.
     /// `pcb.tune_track_length` takes `add_length_nm` alone, `target_length_nm` with `target`
-    /// (and optional `from`/`to`), or `group` with `member`.
+    /// (and optional `from`/`to`), or `group` with `member`. `pcb.tune_pair_length` takes
+    /// `add_length_nm` alone, `target_length_nm` alone, or `group` with `member`.
     /// `pcb.route_pair` takes both end pads or neither.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
@@ -2269,6 +2294,9 @@ impl Command {
         }
         if self.id == board::zones::ADD_ZONE {
             schema["oneOf"] = board::zones::add_layer_selector();
+        }
+        if self.id == board::zones::reshape::SPLIT_ZONE {
+            schema["oneOf"] = board::zones::reshape::split_selector();
         }
         if self.id == board::zones::SET_ZONE {
             schema["not"] = board::zones::set_layer_selector();
@@ -2330,6 +2358,17 @@ impl Command {
             ]);
             // A measured span names both pads or neither.
             schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
+        }
+        if self.id == TUNE_PAIR_LENGTH {
+            // An added length, a target for the pair's mean length, or a matching group with the
+            // pair's member tuned to its target.
+            let (add, target) = (json!({"required": ["add_length_nm"]}), json!({"required": ["target_length_nm"]}));
+            let group = ["group", "member"].map(|key| json!({"required": [key]}));
+            schema["oneOf"] = json!([
+                {"required": ["add_length_nm"], "not": {"anyOf": [&target, &group[0], &group[1]]}},
+                {"required": ["target_length_nm"], "not": {"anyOf": [&group[0], &group[1], &add]}},
+                {"required": ["group", "member"], "not": {"anyOf": [&target, &add]}}
+            ]);
         }
         schema
     }
@@ -3663,7 +3702,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: PLACE_FOOTPRINT,
         title: "Place Footprint",
-        summary: "Place a built-in footprint for a schematic component with validated terminal-to-pad mapping. Undoable.",
+        summary: "Place a built-in footprint for a schematic component with validated terminal-to-pad mapping. Refused if its pads would join two nets. Undoable.",
         params: &[
             BOARD,
             Param { required: true, name: "symbol", summary: "Placed symbol ID from project inspection", kind: ParamKind::SymbolId },
@@ -3708,19 +3747,31 @@ const CATALOG: &[Command] = &[
     Command {
         id: PLACE_ASSIGNED_FOOTPRINT,
         title: "Place Assigned Footprint",
-        summary: "Place an assigned component using only its project-pinned package and mapping. Undoable.",
+        summary: "Place an assigned component using only its project-pinned package and mapping, optionally in its final orientation and side. Refused if its pads would join two nets, the same rule as moving or rotating it. Undoable.",
         params: &[
             BOARD,
             Param { required: true, name: "component", summary: "Assigned component ID", kind: ParamKind::Text },
             Param { required: true, name: "x_nm", summary: "Footprint origin X in nanometers", kind: ParamKind::Coordinate },
             Param { required: true, name: "y_nm", summary: "Footprint origin Y in nanometers", kind: ParamKind::Coordinate },
+            Param {
+                required: false,
+                name: "rotation",
+                summary: "Counterclockwise whole degrees from 0 through 359 around the footprint center, default zero",
+                kind: ParamKind::BoardRotation,
+            },
+            Param {
+                required: false,
+                name: "side",
+                summary: "front or back; a back footprint is mirrored and uses the back copper and technical layers. Default front",
+                kind: ParamKind::BoardSide,
+            },
             EXPECTED_REVISION,
         ],
     },
     Command {
         id: PLACE_ASSIGNED_FOOTPRINTS,
         title: "Place Assigned Footprints",
-        summary: "Place a group of accepted assigned packages in a spaced grid at the given anchor. One atomic undo step; existing placements stay fixed.",
+        summary: "Place a group of accepted assigned packages in a spaced grid at the given anchor. One atomic undo step; existing placements stay fixed. Refused if the placed pads would join two nets.",
         params: &[
             BOARD,
             Param { required: true, name: "components", summary: "Unique assigned component IDs, in placement order", kind: ParamKind::PartIds },
@@ -4208,6 +4259,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[19],
     library::sources::COMMANDS[20],
     library::sources::COMMANDS[21],
+    library::sources::COMMANDS[22],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -4272,6 +4324,71 @@ const CATALOG: &[Command] = &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "zones", required: true, summary: "Nonempty list of existing zone UUIDs", kind: ParamKind::ZoneIds },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::SPLIT_ZONE,
+        title: "Split Zone",
+        summary: "Divide one zone along a drawn line, or with `by_layer` into one zone for each of its copper layers. Every piece keeps the net and settings, and the largest piece, or the first layer, keeps the zone's ID. The reply's `zones` lists the changed and created IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
+            Param {
+                name: "line",
+                required: false,
+                summary: "2–64 points of the dividing line, from outside the zone or on its edge to outside or on its edge; give line or by_layer",
+                kind: ParamKind::SplitLine,
+            },
+            Param {
+                name: "by_layer",
+                required: false,
+                summary: "true makes one zone for each copper layer; give line or by_layer",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::MERGE_ZONES,
+        title: "Merge Zones",
+        summary: "Join touching or overlapping zones on the same net and copper layers into one outline. Zones with different settings are refused with the names of those settings unless `keep` chooses one. The reply's `zones` lists the changed and removed IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zones", required: true, summary: "Two or more zone UUIDs", kind: ParamKind::ZoneIds },
+            Param {
+                name: "keep",
+                required: false,
+                summary: "The merged zone whose ID and settings the result keeps; the first by default when the settings are equal",
+                kind: ParamKind::DrawingId,
+            },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::SUBTRACT_FROM_ZONE,
+        title: "Subtract from Zone",
+        summary: "Remove a shape from a zone's outline. A shape inside the zone becomes a cutout; one that divides the zone leaves several zones with the same net and settings, and the largest keeps the ID. The reply's `zones` lists the changed and created IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
+            Param {
+                name: "points",
+                required: true,
+                summary: "3–256 vertices of the shape to remove; closure is implicit",
+                kind: ParamKind::ZonePoints,
+            },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::COPY_ZONE,
+        title: "Copy Zone to Layers",
+        summary: "Add a zone with the same outline, net and settings on each of the given copper layers. The copies are separate zones; use pcb.set_zone with `layers` to keep one outline for several layers. The reply's `zones` lists the created IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
+            Param { name: "layers", required: true, summary: "Copper layer UUIDs that the zone is not on", kind: ParamKind::ZoneLayers },
         ],
     },
     Command {
@@ -4356,16 +4473,16 @@ const CATALOG: &[Command] = &[
     Command {
         id: EDIT_OUTLINE_CORNERS,
         title: "Edit Outline Corners",
-        summary: "Edit corners of one closed outline drawing. Applies a corner treatment (currently chamfer) to selected or all straight corners, producing ordinary straight segments in one undo step; dry_run previews vertices without changing history.",
+        summary: "Chamfer or round selected or all straight corners on a closed drawing in one undo step. Round uses tangent arcs on Board Outline. dry_run previews points and arcs.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "drawing", required: true, summary: "Drawing UUID of a closed outline chain from inspection", kind: ParamKind::DrawingId },
-            Param { name: "style", required: true, summary: "Corner treatment style (chamfer)", kind: ParamKind::OutlineCornerStyle },
+            Param { name: "style", required: true, summary: "Corner treatment style (chamfer or round)", kind: ParamKind::OutlineCornerStyle },
             Param {
                 name: "size_nm",
                 required: true,
-                summary: "Positive cut distance in integer nanometers along each adjoining edge",
+                summary: "Positive chamfer distance or round radius in nanometers",
                 kind: ParamKind::OutlineCornerSize,
             },
             Param {
@@ -4959,7 +5076,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "member",
                 required: false,
-                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path",
+                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path. A pair member is refused; tune it with pcb.tune_pair_length",
                 kind: ParamKind::MatchingMember,
             },
             Param {
@@ -5014,6 +5131,94 @@ const CATALOG: &[Command] = &[
                 name: "dry_run",
                 required: false,
                 summary: "Plan, check and report the meander without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: TUNE_PAIR_LENGTH,
+        title: "Tune Differential Pair Length",
+        summary: "Meander both tracks of one straight differential-pair run together, keeping the pair's gap through every corner, to add a set length, bring the pair's mean length (as matching groups measure a pair member) to a target, or bring the pair's matching-group member to its group's target, in one undo step through pcb.replace_track_path. The two tracks must be parallel segments of the pair's positive and negative nets on one layer at one width, side by side; the meander is planned on their centerline and adds no skew beyond grid rounding. Refused with the board unchanged if the tracks do not form one coupled run, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge (the object named). Reports the bumps, each track's added length, the added skew and, for a target, both sides' lengths and skew before and after; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "pair", required: true, summary: "UUID of a saved differential pair from net inspection", kind: ParamKind::PairId },
+            Param {
+                name: "positive_track",
+                required: true,
+                summary: "UUID of the straight track segment of the pair's positive net to tune",
+                kind: ParamKind::TrackId,
+            },
+            Param {
+                name: "negative_track",
+                required: true,
+                summary: "UUID of the straight track segment of the pair's negative net beside it, parallel, on the same layer and at the same width",
+                kind: ParamKind::TrackId,
+            },
+            Param {
+                name: "add_length_nm",
+                required: false,
+                summary: "Length to add to each track in integer nanometers; give exactly one of this, target_length_nm and group",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "target_length_nm",
+                required: false,
+                summary: "Mean routed length of the pair's two sides to reach in integer nanometers, each side measured between its two pads; give exactly one of this, add_length_nm and group",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "group",
+                required: false,
+                summary: "Matching group UUID whose target, as pcb.matching_group_report computes it, the pair is tuned to; give with member instead of add_length_nm or target_length_nm",
+                kind: ParamKind::ClassId,
+            },
+            Param {
+                name: "member",
+                required: false,
+                summary: "The pair's member of the group, as stored: {\"kind\":\"pair\",\"pair\":<uuid>} for the same pair",
+                kind: ParamKind::MatchingPairMember,
+            },
+            Param {
+                name: "amplitude_max_nm",
+                required: true,
+                summary: "Largest bump height, pair centerline to bump centerline, in integer nanometers; a cap for the spread layout",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "amplitude_min_nm",
+                required: false,
+                summary: "Smallest bump height; omitted, and never less than, the pair's copper width (two widths plus the gap) plus spacing plus one corner cut",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "spacing_nm",
+                required: false,
+                summary: "Edge-to-edge gap between neighbouring legs of the meander, outer track to outer track; omitted uses the larger, over the pair's two nets, of the clearance rule between the net and itself and three track widths",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "chamfer_nm",
+                required: false,
+                summary: "Length of each 45-degree corner cut along the centerline's legs, 1 nm to half of the pair's copper width plus spacing; omitted uses half",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "side",
+                required: false,
+                summary: "Side bumps rise on, looking along the positive track from its start point to its end point on screen (y down): left (default), right or both alternating, starting left",
+                kind: ParamKind::MeanderSide,
+            },
+            Param {
+                name: "layout",
+                required: false,
+                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the run; packed: the fewest bumps up to amplitude_max_nm, packed in the middle",
+                kind: ParamKind::MeanderLayout,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, check and report both meandered tracks without changing revision or history",
                 kind: ParamKind::Flag,
             },
         ],
@@ -6166,6 +6371,7 @@ const CATALOG: &[Command] = &[
     board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
+    schematic_pdf::command::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -6957,6 +7163,8 @@ pub struct Project {
     named_graph: Arc<OnceLock<Connectivity>>,
     /// Exact binary payloads addressed by their project asset paths.
     asset_payloads: Arc<persistence::assets::Payloads>,
+    /// Session-only verified STEP bytes. Never serialized or published with the project.
+    linked_steps: Arc<BTreeMap<String, Arc<[u8]>>>,
     /// Link or Embed for pinned 3D model records: the project default and per-model choices.
     model_storage: Arc<part_instances::model_storage::ModelStorage>,
     /// Embedded model asset paths the open found but did not adopt, because their bytes differ
@@ -6986,6 +7194,7 @@ pub struct Project {
     /// Immutable profile payloads are shared across project snapshots and history.
     assembly_profiles: Arc<board::assembly_profile::Catalog>,
     /// Offline lifecycle assessments are authored independently of immutable definitions.
+    local_library: Arc<library::sources::inventory::LocalLibrary>,
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
     /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
@@ -7773,6 +7982,7 @@ impl Session {
             | library::sources::AVAILABLE_REVISIONS
             | library::sources::PREVIEW_ADOPTION
             | library::sources::APPLY_ADOPTION
+            | library::sources::SAVE_PROJECT_ITEM
             | library::sources::WHERE_USED
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT
@@ -7799,6 +8009,7 @@ impl Session {
             | nets::SHEET_OVERVIEW
             | page_references::SET
             | page_references::LIST
+            | schematic_pdf::EXPORT_PDF
             | net_labels::bus::INSPECT
             | nets::SET_APPEARANCE
             | nets::SET_PROPERTIES
@@ -7878,6 +8089,10 @@ impl Session {
             | board::zones::ADD_ZONE
             | board::zones::SET_ZONE
             | board::zones::DELETE_ZONES
+            | board::zones::reshape::SPLIT_ZONE
+            | board::zones::reshape::MERGE_ZONES
+            | board::zones::reshape::SUBTRACT_FROM_ZONE
+            | board::zones::reshape::COPY_ZONE
             | ADD_DRAWING
             | SET_DRAWING
             | DELETE_DRAWING
@@ -7923,6 +8138,7 @@ impl Session {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | TUNE_TRACK_LENGTH
+            | TUNE_PAIR_LENGTH
             | ROUTE_PAIR
             | ROUTE_BUNDLE
             | board::radius_route::ROUTE_RADIUS
@@ -8386,6 +8602,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.page_references_query(params);
         }
+        if id == schematic_pdf::EXPORT_PDF {
+            self.validate_project_command(id, params)?;
+            return self.schematic_pdf_report(params);
+        }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
             return self.sheet_overview_query(params);
@@ -8557,6 +8777,10 @@ impl Session {
         if id == TUNE_TRACK_LENGTH {
             self.validate_project_command(id, params)?;
             return self.tune_track_length(params);
+        }
+        if id == TUNE_PAIR_LENGTH {
+            self.validate_project_command(id, params)?;
+            return self.tune_pair_length(params);
         }
         if id == ROUTE_PAIR {
             self.validate_project_command(id, params)?;
@@ -8856,7 +9080,8 @@ impl Session {
     /// A command that advances the revision is reported to the edit observer once it has
     /// been adopted; failures, no-ops and queries are not reported. Copper commands report
     /// from their prepared publication path, which also serves direct prepared commits;
-    /// `pcb.tune_track_length` is reported once, as the `pcb.replace_track_path` it commits.
+    /// `pcb.tune_track_length` and `pcb.tune_pair_length` are reported once, as the
+    /// `pcb.replace_track_path` they commit.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
     /// A label, power symbol or selection edit that leaves a named net connected but unnamed
     /// records it for [`Self::take_net_names_lost`]; every call first clears the earlier record.
@@ -8950,7 +9175,8 @@ impl Session {
     /// and parameter checks as [`Self::apply`], and return reply fields naming what it created:
     /// `track_ids` (in path order), `via_ids` (in vertex order) and `replacement_track_ids` (new
     /// legs of replaced tracks, in replacement then leg order) for a route, `via_id` for a
-    /// standalone via, `zone_id` for a zone and `drawing_id` for a board drawing. A published
+    /// standalone via, `zone_id` for a zone, `drawing_id` for a board drawing and `zones` with the
+    /// `changed`, `created` and `removed` IDs of a reshaped zone. A published
     /// zone or drawing is reported to the edit observer; copper edits report from their commit.
     /// A refused edit changes nothing and returns its error.
     fn create_with_ids(&mut self, id: &str, params: &Value) -> Result<serde_json::Map<String, Value>, CommandError> {
@@ -8958,6 +9184,11 @@ impl Session {
         self.refuse_stale(id, params)?;
         self.validate_project_command(id, params)?;
         let (field, created) = match id {
+            _ if board::zones::reshape::handles(id) => {
+                let changes = self.reshape_zones(id, params)?;
+                self.report_committed(id, params);
+                return Ok([("zones".to_owned(), changes.report())].into_iter().collect());
+            }
             board::zones::ADD_ZONE => ("zone_id", self.edit_zone(id, params)?),
             ADD_DRAWING => ("drawing_id", self.edit_board_drawing(id, params)?),
             _ => return Ok(self.edit_tracks(id, params)?.map(|created| created.report()).unwrap_or_default()),
@@ -9174,6 +9405,10 @@ impl Session {
                 | board::zones::ADD_ZONE
                 | board::zones::SET_ZONE
                 | board::zones::DELETE_ZONES
+                | board::zones::reshape::SPLIT_ZONE
+                | board::zones::reshape::MERGE_ZONES
+                | board::zones::reshape::SUBTRACT_FROM_ZONE
+                | board::zones::reshape::COPY_ZONE
                 | ADD_DRAWING
                 | SET_DRAWING
                 | DELETE_DRAWING
@@ -9219,6 +9454,7 @@ impl Session {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | TUNE_TRACK_LENGTH
+                | TUNE_PAIR_LENGTH
                 | ROUTE_PAIR
                 | ROUTE_BUNDLE
                 | board::radius_route::ROUTE_RADIUS
@@ -9299,6 +9535,7 @@ impl Session {
                 | nets::SHEET_OVERVIEW
                 | page_references::SET
                 | page_references::LIST
+                | schematic_pdf::EXPORT_PDF
                 | net_labels::bus::INSPECT
                 | buses::DRAW
                 | buses::SET
@@ -9427,6 +9664,7 @@ impl Session {
                     board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
                     named_graph: Arc::default(),
                     asset_payloads: Arc::default(),
+                    linked_steps: Arc::default(),
                     model_storage: Arc::default(),
                     rejected_model_assets: Arc::default(),
                     board_graphics: Arc::default(),
@@ -9440,6 +9678,7 @@ impl Session {
                     net_classes: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
+                    local_library: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
                     simulation_setups: Arc::default(),
@@ -9490,6 +9729,9 @@ impl Session {
             page_references::SET => self.set_page_references(params)?,
             page_references::LIST => {
                 self.page_references_query(params)?;
+            }
+            schematic_pdf::EXPORT_PDF => {
+                self.schematic_pdf_report(params)?;
             }
             nets::SHEET_OVERVIEW => {
                 self.sheet_overview_query(params)?;
@@ -9660,10 +9902,7 @@ impl Session {
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
             PLACE_ASSIGNED_FOOTPRINT => self.place_assigned_footprint(params)?,
-            PLACE_ASSIGNED_FOOTPRINTS => {
-                let candidate = self.preview_footprint_placement(params)?;
-                self.change((*candidate).clone())?;
-            }
+            PLACE_ASSIGNED_FOOTPRINTS => self.place_assigned_footprints(params)?,
             PLACE_FOOTPRINT => self.place_footprint(params)?,
             board::padstack::SET_PAD_PROPERTIES => self.set_pad_properties(params)?,
             SET_FOOTPRINT_TRANSFORM => {
@@ -9713,6 +9952,9 @@ impl Session {
             SET_SILKSCREEN => self.set_silkscreen(params)?,
             board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => {
                 self.edit_zone(id, params)?;
+            }
+            _ if board::zones::reshape::handles(id) => {
+                self.reshape_zones(id, params)?;
             }
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => {
                 self.edit_board_drawing(id, params)?;
@@ -9851,6 +10093,10 @@ impl Session {
             TUNE_TRACK_LENGTH => {
                 self.validate_project_command(id, params)?;
                 self.tune_track_length(params)?;
+            }
+            TUNE_PAIR_LENGTH => {
+                self.validate_project_command(id, params)?;
+                self.tune_pair_length(params)?;
             }
             ROUTE_PAIR => {
                 self.validate_project_command(id, params)?;
@@ -10247,7 +10493,8 @@ impl Session {
     /// Place one footprint per component, pinning its exact physical definition and validating
     /// the terminal-to-pad bijection before changing state. Legacy two-pad callers retain their
     /// original encoding. Supplying both mapping forms, an incomplete mapping, or a placement
-    /// that disagrees with an existing independent assignment is refused.
+    /// that disagrees with an existing independent assignment is refused, as is a placement
+    /// whose pads would join two nets (the rule footprint moves apply).
     fn place_footprint(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -10303,7 +10550,9 @@ impl Session {
         {
             return Err(CommandError::InvalidParams("placement conflicts with the pinned assignment; use pcb.place_assigned_footprint".into()));
         }
+        let placed = std::collections::BTreeSet::from([format!("footprint-{}", footprint.id)]);
         Arc::make_mut(&mut project.board).append(footprint).map_err(|error| CommandError::InvalidParams(error.into()))?;
+        board::assignment::refuse_placement_short(&project, &placed)?;
         self.change(project)?;
         Ok(())
     }
@@ -10995,9 +11244,9 @@ pub fn is_document_preview(id: &str, params: &Value) -> bool {
 }
 
 /// Whether a command's reply names the objects it created: `pcb.add_tracks`, `pcb.add_via`,
-/// `pcb.add_zone` and `pcb.add_drawing`.
+/// `pcb.add_zone`, `pcb.add_drawing` and the commands that split, merge, cut and copy zones.
 fn returns_created_ids(id: &str) -> bool {
-    matches!(id, ADD_TRACKS | ADD_VIA | board::zones::ADD_ZONE | ADD_DRAWING)
+    matches!(id, ADD_TRACKS | ADD_VIA | board::zones::ADD_ZONE | ADD_DRAWING) || board::zones::reshape::handles(id)
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:

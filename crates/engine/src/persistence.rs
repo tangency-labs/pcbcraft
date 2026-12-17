@@ -46,8 +46,10 @@ pub use packed::{
 };
 pub use power_migration::migrate_power_markers;
 mod retention;
+mod template;
 pub(crate) use power_migration::reject_duplicate_json_keys;
 pub use retention::retain_unchanged_documents;
+pub use template::start_from_template;
 
 /// Prepare an opened native project for current bundled addresses without touching source bytes.
 /// Raw codecs remain byte-preserving for journal validation and other migrations. Hosts retain
@@ -1195,6 +1197,7 @@ fn validate_with_hierarchy(
         board: Arc::new(layout),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        linked_steps: Arc::default(),
         model_storage: Arc::default(),
         rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
@@ -1208,6 +1211,7 @@ fn validate_with_hierarchy(
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),

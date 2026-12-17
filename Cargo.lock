@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "craft-agents"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "log",
  "nix 0.31.3",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "craft-control"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.4.3",
  "serde_json",
@@ -1406,9 +1406,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dune-core"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "752bc05578eea6b553ef6dbc37a2c76bdddf6f5f0a7597bb1153a06f9b0600ed"
+checksum = "732895170d2470d2b2a16b4befcf41de1c76589c5eedab3fa388e9224112cf91"
 dependencies = [
  "dune-netlist",
  "dune-raw",
@@ -1420,9 +1420,9 @@ dependencies = [
 
 [[package]]
 name = "dune-netlist"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0007e934ef28e203f86f92b86ca99b91e5687b1ee1214e3fa03f470cdb18927"
+checksum = "ad319f7a822859c6e3745f6a965cb857ea144ce6ff2322048ab94145ce1d841b"
 dependencies = [
  "libm",
  "thiserror 2.0.21",
@@ -1430,9 +1430,9 @@ dependencies = [
 
 [[package]]
 name = "dune-raw"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7715473919a65d06cdaca7cc73baea814733987e368c7bd873a33617b4eee098"
+checksum = "05a55714a99b5df2948e1f193d52241ca26078b7687410d6eb1fdd9184f3efcf"
 dependencies = [
  "num-complex",
  "thiserror 2.0.21",
@@ -3904,16 +3904,17 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pcbcraft"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "pcbcraft-app",
+ "pcbcraft-cli",
  "winit",
 ]
 
 [[package]]
 name = "pcbcraft-altium-ascii"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pcbcraft-units",
  "serde",
@@ -3922,7 +3923,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "cad-values",
@@ -3971,7 +3972,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-appimage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backhand",
  "tempfile",
@@ -3979,7 +3980,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-board-solid"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pcbcraft-engine",
  "pcbcraft-geometry",
@@ -3991,7 +3992,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-chrome"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "egui",
  "egui_extras",
@@ -4010,7 +4011,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pcbcraft-app",
  "pcbcraft-engine",
@@ -4021,8 +4022,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcbcraft-cli-bundle"
+version = "0.3.0"
+dependencies = [
+ "win32job",
+]
+
+[[package]]
 name = "pcbcraft-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "craft-plugin",
@@ -4035,6 +4043,7 @@ dependencies = [
  "pcbcraft-units",
  "png 0.18.1",
  "qrcodegen",
+ "rayon",
  "roxmltree",
  "rstar",
  "rust_xlsxwriter",
@@ -4048,8 +4057,10 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-geometry"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "cad-geom",
+ "cad-values",
  "cavalier_contours",
  "log",
  "pcbcraft-units",
@@ -4066,11 +4077,11 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-kicad"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "pcbcraft-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "craft-control",
@@ -4081,7 +4092,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-simulation"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dune-core",
  "dune-netlist",
@@ -4094,7 +4105,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dunce",
  "pcbcraft-engine",
@@ -4108,18 +4119,18 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-text"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "pcbcraft-units"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "pcbcraft-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "js-sys",
@@ -7274,6 +7285,16 @@ dependencies = [
  "raw-window-handle",
  "static_assertions",
  "web-sys",
+]
+
+[[package]]
+name = "win32job"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "21b25acac91041257d64f5625690b626133e0ca9e4e17814552b5803b1a82f7c"
+dependencies = [
+ "thiserror 1.0.69",
+ "windows",
 ]
 
 [[package]]

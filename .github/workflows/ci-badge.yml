@@ -1,0 +1,35 @@
+name: Update main CI badge
+
+on:
+  workflow_run:
+    workflows: [CI]
+    branches: [main]
+    types: [requested, in_progress, completed]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    concurrency:
+      group: main-ci-badge
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - name: Refresh the badge from the latest main push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/publish-badge.sh

@@ -1164,3 +1164,16 @@ Repeat placement is in the expanded catalog's bottom action bar beside Cancel
 and Place. Browser folder and bundle preflight receive their bounds from the
 same engine constants as native loading, including the 64 MiB escaped bundle
 transport bound.
+
+## Saving an imported project item
+
+The desktop editor and MCP use `library.save_project_item` with the current
+`expected_revision` and a `draft` object. The draft contains the owning project
+UUID in `owner`, the item `kind`, its native definition in `body`, and the exact
+`base` key for an existing item. Omit `base` for a new item. A successful save
+returns the new `key` and project `revision` and records one undoable edit.
+Placed instances keep their pinned revisions until adoption.
+
+When opening a project, PCBcraft waits up to 500 ms for optional linked STEP
+files. If a share is slow or unavailable, the electrical project opens with
+the verified models that arrived in time. Reopen it to retry missing links.

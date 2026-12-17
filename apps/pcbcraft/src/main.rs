@@ -77,12 +77,22 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
+/// Dispatch the bundled CLI before diagnostics, window setup or project parsing.
+fn main() -> std::process::ExitCode {
+    use std::process::Termination;
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--cli")) {
+        return pcbcraft_cli::run(args.collect());
+    }
+    desktop().report()
+}
+
 /// With only `--help` or `-h`, print usage to stdout and return success before logging or opening a window.
 /// Otherwise read the command line and open the desktop window. A usage error prints to stderr and exits
 /// with status 2 before any window opens. Otherwise the app starts with the integrated title bar
 /// and the animated launch splash, then opens a project named on the command line. A launch with
 /// a live MCP connection file skips the splash and starts that connection.
-fn main() -> eframe::Result {
+fn desktop() -> eframe::Result {
     // Usage errors exit before the window is created, so a mistyped command line never opens one.
     let args = std::env::args_os().collect::<Vec<_>>();
     if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {

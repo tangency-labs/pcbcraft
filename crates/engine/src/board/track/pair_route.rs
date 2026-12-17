@@ -1323,4 +1323,4 @@ fn check_new_drills(
 type Way = (Vec<Point>, Vec<(Point, i64)>);
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
