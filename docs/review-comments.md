@@ -16,7 +16,7 @@ and is one undo step.
 | `comment.reply` | Add a reply to `comment` |
 | `comment.set_resolved` | Set `resolved` to true, or to false to reopen |
 | `comment.delete` | Delete a comment with its replies |
-| `comment.list` | List comments, oldest first, all or by `resolved`. Also runs in read-only sessions |
+| `comment.list` | List comments, oldest first, all or by `resolved`. Comments written in the same second follow in ID order. Also runs in read-only sessions |
 
 ```json
 {"command": "comment.add", "params": {
@@ -27,10 +27,11 @@ and is one undo step.
   "author": "Ada"}}
 ```
 
-`board` or `sheet` says where the comment is. Both can be left out when the project has one
+`board` or `sheet` says where the comment is; giving both is refused. Both can be left out when the project has one
 sheet and the comment is on it. `text` is 1 to 4000 characters and cannot be blank. Line breaks and
 tabs are kept; other control characters are refused. `author` is a name of 1 to 100 characters on one
-line, without spaces around it or control characters. It is not checked against any account.
+line, without spaces around it, control characters or Unicode line and paragraph separators.
+It is not checked against any account.
 
 `object` names one object:
 
@@ -43,7 +44,10 @@ line, without spaces around it or control characters. It is not checked against 
 
 Leave `object` out to comment on a spot. A spot or a net needs `at`, a point in sheet or
 board coordinates. A net must have a pin, label or sheet
-pin on the named sheet, or a pad or a via assignment on the named board. For other objects `at` is optional.
+pin on the named sheet, or a pad or a via assignment on the named board. A net is named by its
+persistent UUID, the `net_id` that inspection gives. A board-local net without one, such as a
+local net of a standalone imported KiCad board (`net_id` is null), cannot take a net comment:
+comment on one of its tracks or pads, or on a spot, instead. For other objects `at` is optional.
 
 `comment.list` gives each comment's `text`, `author`, `created`, `resolved` state, `replies`
 and `object`, and:
@@ -68,7 +72,10 @@ and add two different files, so Git merges them. Two branches that reply to the 
 can still conflict in that comment's file. Deleting the last comment keeps the format, so a
 comment that another branch adds is still there after a merge.
 
-Builds that do not know the format report a newer project instead of dropping the comments.
+Builds that do not know the format refuse the project instead of dropping the comments. A
+project folder is reported as a newer project. A packed `.pc` export is refused with an
+unexpected project path, the first `comments/` entry, because those builds check paths before
+they read the project format.
 In a project that never had comments, a `comments` folder belongs to you: its files are left alone,
 and the first comment is not saved while a file there has a comment's name.
 

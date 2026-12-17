@@ -479,6 +479,8 @@ fn bad_requests_change_nothing() {
         (json!({"at":at,"text":"  "}), ErrorCode::InvalidParams),
         (json!({"at":at,"text":"x".repeat(MAX_TEXT + 1)}), ErrorCode::InvalidParams),
         (json!({"at":at,"author":"two\nlines"}), ErrorCode::InvalidParams),
+        (json!({"at":at,"author":"Ada\u{2028}Lovelace"}), ErrorCode::InvalidParams),
+        (json!({"at":at,"author":"Ada\u{2029}Lovelace"}), ErrorCode::InvalidParams),
     ] {
         let mut request = json!({"text":"Check","author":"Ada"});
         request.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
