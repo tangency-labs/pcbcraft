@@ -5,12 +5,14 @@ the Gerber and drill files.
 
 Open **Output Setup** from PCB Layout's **Manufacture → Fabrication** group or from
 **Manufacturing → Review → Package**, then click **Generate fabrication drawing**. The save
-dialog starts in the project folder; the browser build downloads the file.
+dialog starts in the project folder; the browser build downloads the file. Command search lists
+the command too but does not save its file yet, so save the drawing from Output Setup.
 
 ## What it shows
 
 - **Board:** the closed Board Outline with its cutouts, seen from the top, and its overall width
-  and height. The scale is printed under the title, such as 2:1 or 1:2 on A4 paper.
+  and height. Arc edges are drawn as curves, and the size includes their furthest points. The
+  scale is printed under the title, such as 2:1 or 1:2 on A4 paper.
 - **Holes:** a symbol at every hole, the same as in the drill table. Slots, and holes larger than
   their symbol, are also drawn to size.
 - **Board facts:** size, copper layers, finished thickness with its tolerance, the declared minimum
@@ -23,7 +25,8 @@ dialog starts in the project folder; the browser build downloads the file.
   minimum.
 
 All sizes are in millimeters. A value the board does not state reads **Not specified**. Tables that
-do not fit beside the board continue on more pages.
+do not fit beside the board continue on more pages; a row taller than a whole column, such as a
+long prepreg construction, continues in the next column.
 
 Ink is black on white. The editor theme, layer visibility and selection do not change the drawing,
 and the same board gives the same bytes.

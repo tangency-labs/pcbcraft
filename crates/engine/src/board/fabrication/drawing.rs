@@ -62,6 +62,8 @@ const RULE_WIDTH: f64 = 0.4;
 const SYMBOL_RADII: [f64; 2] = [2.2, 6.];
 /// Page points in one nanometre at 1:1.
 const POINTS_PER_NM: f64 = 72. / 25_400_000.;
+/// Largest distance between an arc edge of the Board Outline and the straight pieces that draw it.
+const ARC_TOLERANCE_NM: f64 = 1_000.;
 
 /// One generated fabrication drawing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -509,7 +511,14 @@ impl Flow {
 
     /// Print one row with a line below it.
     fn row(&mut self, table: &Table, cells: &[Cell]) -> Result<(), PdfError> {
-        let (texts, height) = self.measure(table, cells)?;
+        let (texts, _) = self.measure(table, cells)?;
+        self.print(table, cells, texts, true)
+    }
+
+    /// Print the wrapped lines of one row, or of a part of it, with a line below. Symbols are
+    /// drawn only when `symbols` is set, so a row continued in another column shows them once.
+    fn print(&mut self, table: &Table, cells: &[Cell], texts: Vec<Vec<String>>, symbols: bool) -> Result<(), PdfError> {
+        let height = texts.iter().map(Vec::len).max().unwrap_or(1).max(1) as f64 * LINE + 2. * PADDING[1];
         let first = self.top - PADDING[1] - LINE / 2.;
         let mut left = self.left;
         for ((cell, lines), (_, share, align)) in cells.iter().zip(texts).zip(&table.columns) {
@@ -521,7 +530,8 @@ impl Flow {
             };
             let page = &mut self.page;
             match cell {
-                Cell::Symbol(symbol) => symbol.draw(page, [x, first], LINE * 0.42)?,
+                Cell::Symbol(symbol) if symbols => symbol.draw(page, [x, first], LINE * 0.42)?,
+                Cell::Symbol(_) => {}
                 Cell::Text(_) => {
                     for (line, text) in lines.iter().enumerate() {
                         page.text([x, first - line as f64 * LINE], TEXT, 0., *align, text)?;
@@ -546,17 +556,64 @@ impl Flow {
             self.column()?;
         }
         self.heading(table, false)?;
+        // No row has been printed under the headings of this column yet.
+        let mut fresh = true;
         for row in &table.rows {
-            let height = self.measure(table, row)?.1;
-            // A row taller than a whole column starts at its top and is cut by the page.
-            if !self.fits(height) && self.top < Self::TOP - head {
+            let (mut texts, mut height) = self.measure(table, row)?;
+            let mut symbols = true;
+            while !self.fits(height) {
+                // A row taller than a whole column prints the lines that fit and goes on in the
+                // next column, so nothing runs off the page.
+                let room = ((self.top - MARGIN - 2. * PADDING[1]) / LINE).floor();
+                if fresh && room >= 1. {
+                    let rest: Vec<_> = texts.iter_mut().map(|lines| lines.split_off((room as usize).min(lines.len()))).collect();
+                    self.print(table, row, std::mem::replace(&mut texts, rest), symbols)?;
+                    symbols = false;
+                    height = texts.iter().map(Vec::len).max().unwrap_or(1).max(1) as f64 * LINE + 2. * PADDING[1];
+                }
                 self.column()?;
                 self.heading(table, true)?;
+                fresh = true;
             }
-            self.row(table, row)?;
+            self.print(table, row, texts, symbols)?;
+            fresh = false;
         }
         self.top -= GAP * 0.75;
         Ok(())
+    }
+}
+
+/// One closed contour of the Board Outline as it is drawn and measured.
+struct Contour {
+    /// The vertices in order, with every arc edge followed to [`ARC_TOLERANCE_NM`].
+    path: Vec<Point>,
+    /// The vertices and the points where an arc edge reaches furthest along X or Y, so the
+    /// bounds are those of the curves and not of their chords.
+    extremes: Vec<Point>,
+}
+
+impl Contour {
+    /// Follow the edges of a closed outline drawing. Refuses an arc edge whose geometry is not
+    /// valid, rather than drawing its chord.
+    fn new(drawing: &Drawing) -> Result<Self, String> {
+        let mut path = Vec::with_capacity(drawing.points.len());
+        let mut extremes = drawing.points.clone();
+        for (index, point) in drawing.points.iter().enumerate() {
+            path.push(*point);
+            let Some(arc) = drawing.arcs.iter().find(|arc| arc.edge == index) else { continue };
+            let geometry = drawing.arc_geometry(arc)?;
+            let samples = geometry.display_points(ARC_TOLERANCE_NM);
+            // The first sample is this vertex and the last is the next one.
+            path.extend(samples.iter().skip(1).take(samples.len().saturating_sub(2)));
+            let quarter = std::f64::consts::FRAC_PI_2;
+            for angle in [0., quarter, std::f64::consts::PI, -quarter] {
+                if geometry.contains_angle(angle) {
+                    let (x, y) = geometry.point_at_angle(angle);
+                    extremes.push(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 });
+                }
+            }
+        }
+        Ok(Self { path, extremes })
     }
 }
 
@@ -586,9 +643,9 @@ fn usual_scale(fit: f64) -> (f64, String) {
 }
 
 impl Plan {
-    /// Fit the outline's bounds into the room beside the tables.
-    fn new(outline: &[Drawing]) -> Self {
-        let points = outline.iter().flat_map(|drawing| &drawing.points);
+    /// Fit the outline's bounds, arcs included, into the room beside the tables.
+    fn new(outline: &[Contour]) -> Self {
+        let points = outline.iter().flat_map(|contour| &contour.extremes);
         let (min, max) = points.fold(([i64::MAX; 2], [i64::MIN; 2]), |(min, max), p| {
             ([min[0].min(p.x_nm), min[1].min(p.y_nm)], [max[0].max(p.x_nm), max[1].max(p.y_nm)])
         });
@@ -670,7 +727,9 @@ impl BoardView<'_> {
     /// describes. Refuses a board without a closed Board Outline and one whose holes the drill
     /// files cannot hold.
     pub fn fabrication_drawing(self) -> Result<FabricationDrawing, CommandError> {
-        let outline: Vec<_> = self.profile_drawings().map_err(CommandError::Unavailable)?.into_iter().filter(|drawing| drawing.closed).collect();
+        let drawings = self.profile_drawings().map_err(CommandError::Unavailable)?;
+        let outline: Vec<_> =
+            drawings.iter().filter(|drawing| drawing.closed).map(Contour::new).collect::<Result<_, _>>().map_err(CommandError::Unavailable)?;
         if outline.is_empty() {
             return Err(CommandError::Unavailable("Draw a closed Board Outline before generating a fabrication drawing.".into()));
         }
@@ -683,14 +742,14 @@ impl BoardView<'_> {
     }
 
     /// Lay out the board and the tables, and encode the document with its page count.
-    fn draw_fabrication(self, name: &str, outline: &[Drawing], tools: &[Tool]) -> Result<(usize, Vec<u8>), PdfError> {
+    fn draw_fabrication(self, name: &str, outline: &[Contour], tools: &[Tool]) -> Result<(usize, Vec<u8>), PdfError> {
         let plan = Plan::new(outline);
         let mut flow = Flow::new(["Fabrication drawing".to_owned(), name.replace(['\r', '\n'], " ")])?;
         let page = &mut flow.page;
         let note = format!("Viewed from the top. Scale {} on A4. All sizes in millimeters.", plan.ratio);
         page.text([MARGIN, PAPER[1] - MARGIN - 2. * TITLE_LINE + 2.], TEXT, 0., TextAlign::Start, &note)?;
-        for drawing in outline {
-            page.path(drawing.points.iter().map(|&point| plan.map(point)), OUTLINE_WIDTH, true, Fill::None);
+        for contour in outline {
+            page.path(contour.path.iter().map(|&point| plan.map(point)), OUTLINE_WIDTH, true, Fill::None);
         }
         for tool in tools {
             plan.tool(page, tool)?;

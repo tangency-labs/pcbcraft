@@ -25,6 +25,11 @@ fn line(bytes: &[u8], label: &str) -> Vec<String> {
     line.into_iter().map(|(text, _)| text).collect()
 }
 
+/// The closed contours of the board's outline.
+fn contours(s: &Session) -> Vec<Contour> {
+    view(s).profile_drawings().unwrap().iter().filter(|drawing| drawing.closed).map(|drawing| Contour::new(drawing).unwrap()).collect()
+}
+
 /// The routed two-layer fixture with an outline and two sizes of vias.
 fn fixture() -> Session {
     let mut s = routed_fixture();
@@ -152,8 +157,7 @@ fn long_tables_continue_on_more_pages() {
     };
     let tools: Vec<_> = (0..120).map(row).collect();
     let s = fixture();
-    let outline: Vec<_> = view(&s).profile_drawings().unwrap().into_iter().filter(|drawing| drawing.closed).collect();
-    let (pages, bytes) = view(&s).draw_fabrication("Long", &outline, &tools).unwrap();
+    let (pages, bytes) = view(&s).draw_fabrication("Long", &contours(&s), &tools).unwrap();
     assert!(pages > 1);
     let printed: Vec<_> = (0..pages).flat_map(|page| texts(&bytes, page)).collect();
     for index in 0..120 {
@@ -196,5 +200,51 @@ fn table_words_are_not_broken() {
                 assert_eq!(wrap(&mut page, text, width).unwrap(), [text], "{heading}");
             }
         }
+    }
+}
+
+/// An arc edge of the Board Outline is drawn as the curve and the overall size reaches its
+/// furthest point, not the chord between its ends.
+#[test]
+fn arc_edges_of_the_outline_are_followed_and_measured() {
+    let mut s = routed_fixture();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    // The right edge bulges 20 mm outward around (25, 15) mm.
+    let points = [p(-5_000_000, -5_000_000), p(25_000_000, -5_000_000), p(25_000_000, 35_000_000), p(-5_000_000, 35_000_000)];
+    let arcs = [json!({"edge":1,"center":p(25_000_000, 15_000_000),"direction":"clockwise"})];
+    let revision = s.revision();
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"arcs":arcs,"closed":true,"expected_revision":revision})).unwrap();
+    let outline = contours(&s);
+    assert_eq!(outline.len(), 1);
+    assert!(outline[0].path.len() > 4 + 10, "the arc is followed");
+    assert!(outline[0].path.iter().all(|point| point.x_nm <= 45_000_000));
+    assert!(outline[0].extremes.contains(&Point { x_nm: 45_000_000, y_nm: 15_000_000 }));
+    let drawing = view(&s).fabrication_drawing().unwrap();
+    assert_eq!(line(&drawing.bytes, "Size"), ["Size", "50 × 40"]);
+}
+
+/// A stackup row taller than a whole column continues in the next one instead of running off
+/// the page, and every ply is printed.
+#[test]
+fn a_row_taller_than_a_column_continues() {
+    let mut s = fixture();
+    let mut setup = serde_json::to_value(view(&s).setup().unwrap()).unwrap();
+    let ply = |index: usize| PrepregPly {
+        glass_style: Some(format!("Style {index:02} with a long descriptive label for the ply")),
+        ..PrepregPly::new().unwrap()
+    };
+    let plies = Construction::Prepreg { plies: (0..32).map(ply).collect() };
+    setup["stackup"]["strata"][1]["construction"] = serde_json::to_value(plies).unwrap();
+    let revision = s.revision();
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":revision})).unwrap();
+    let drawing = view(&s).fabrication_drawing().unwrap();
+    assert!(drawing.pages > 1);
+    let printed: Vec<_> = (0..drawing.pages).flat_map(|page| texts(&drawing.bytes, page)).collect();
+    assert!(printed.iter().all(|(_, at)| at[5] >= MARGIN - TEXT), "inside the page");
+    assert!(printed.iter().any(|(text, _)| text == "Stackup, top to bottom (continued)"));
+    let words: BTreeSet<_> = printed.iter().flat_map(|(text, _)| text.split_whitespace()).collect();
+    for index in 0..32 {
+        assert!(words.contains(format!("{index:02}").as_str()), "ply {index} is printed");
     }
 }
