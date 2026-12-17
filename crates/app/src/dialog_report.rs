@@ -224,6 +224,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::SelectMatching(edit) => ("select_matching", Some("Select Matching"), owned(edit.dismiss_target())),
         Dialog::ArtworkImport(edit) => ("artwork_import", Some("Import Artwork"), owned(edit.dismiss_target())),
         Dialog::BoardSetup(_) => ("board_setup", Some("Board setup"), fixed(dialog_target!("board_setup", "cancel"))),
+        Dialog::SchematicPdf(_) => ("schematic_pdf", Some("Export Schematic PDF"), fixed(dialog_target!("schematic_pdf", "cancel"))),
         Dialog::OutputSetup(draft) => ("output_setup", Some("Output Setup"), owned(draft.dismiss_target())),
         Dialog::BoardProperties(edit) => ("board_properties", None, owned(edit.dismiss_target())),
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), fixed(dialog_target!("board_rules", "cancel"))),
@@ -428,6 +429,7 @@ mod tests {
             | Dialog::ArtworkImport(_)
             | Dialog::ArrangeCircle(_)
             | Dialog::OutputSetup(_)
+            | Dialog::SchematicPdf(_)
             | Dialog::BoardProperties(_)
             | Dialog::EditFields(_)
             | Dialog::LibraryArray(_)

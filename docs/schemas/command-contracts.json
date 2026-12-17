@@ -31248,6 +31248,26 @@
         "type": "object"
       }
     },
+    "schematic.export_pdf": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "style": {
+            "enum": [
+              "monochrome",
+              "color"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "schematic.heal_wires": {
       "params": {
         "additionalProperties": false,

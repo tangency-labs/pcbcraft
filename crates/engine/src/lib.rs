@@ -385,6 +385,8 @@ enum ParamKind {
     PageLimit,
     /// Places listed at one label by page references.
     PageReferenceLimit,
+    /// How `schematic.export_pdf` colours the page.
+    PrintStyle,
     /// Serialized byte budget of one page's records.
     PageBytes,
     /// A board box `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` that selects fill islands.
@@ -790,6 +792,7 @@ impl ParamKind {
             }
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
+            Self::PrintStyle => json!({"type":"string","enum":schematic_pdf::PrintStyle::ALL.map(|(_, name)| name)}),
             Self::PageReferenceLimit => json!({"type":"integer","minimum":page_references::LIMITS.start(),"maximum":page_references::LIMITS.end()}),
             Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
@@ -1615,6 +1618,8 @@ impl ParamKind {
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
             Self::PageReferenceLimit if value.as_u64().and_then(|n| u8::try_from(n).ok()).is_some_and(|n| page_references::LIMITS.contains(&n)) => Ok(()),
             Self::PageReferenceLimit => Err("must be a whole number from 1 to 20"),
+            Self::PrintStyle if value.as_str().and_then(schematic_pdf::PrintStyle::parse).is_some() => Ok(()),
+            Self::PrintStyle => Err("must be monochrome or color"),
             Self::RouteQualityLimit if value.as_u64().is_some_and(|n| (1..=board::route_quality::MAX_LIMIT as u64).contains(&n)) => Ok(()),
             Self::RouteQualityLimit => Err("must be a whole number from 1 to 500"),
             Self::ArcTracks => {
@@ -6264,6 +6269,7 @@ const CATALOG: &[Command] = &[
     board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
+    schematic_pdf::command::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -7885,6 +7891,7 @@ impl Session {
             | nets::SHEET_OVERVIEW
             | page_references::SET
             | page_references::LIST
+            | schematic_pdf::EXPORT_PDF
             | net_labels::bus::INSPECT
             | nets::SET_APPEARANCE
             | nets::SET_PROPERTIES
@@ -8472,6 +8479,10 @@ impl Session {
         if id == page_references::LIST {
             self.validate_project_command(id, params)?;
             return self.page_references_query(params);
+        }
+        if id == schematic_pdf::EXPORT_PDF {
+            self.validate_project_command(id, params)?;
+            return self.schematic_pdf_report(params);
         }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
@@ -9392,6 +9403,7 @@ impl Session {
                 | nets::SHEET_OVERVIEW
                 | page_references::SET
                 | page_references::LIST
+                | schematic_pdf::EXPORT_PDF
                 | net_labels::bus::INSPECT
                 | buses::DRAW
                 | buses::SET
@@ -9583,6 +9595,9 @@ impl Session {
             page_references::SET => self.set_page_references(params)?,
             page_references::LIST => {
                 self.page_references_query(params)?;
+            }
+            schematic_pdf::EXPORT_PDF => {
+                self.schematic_pdf_report(params)?;
             }
             nets::SHEET_OVERVIEW => {
                 self.sheet_overview_query(params)?;
