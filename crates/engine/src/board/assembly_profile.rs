@@ -556,23 +556,22 @@ impl<'a> BoardView<'a> {
     /// One placement row using the board's exact adopted revision, or the generic convention.
     /// Refuses unknown profiles or footprints and unresolved placement origins; it never edits.
     pub fn placement_row(self, footprint: &str, profile: Option<Uuid>) -> Result<Placed, String> {
-        let record = match profile {
-            Some(id) => {
-                let adoption = self
-                    .assembly_profiles()
-                    .iter()
-                    .find(|a| a.profile == id)
-                    .ok_or_else(|| format!("No adopted assembly profile {id} on this board."))?;
-                Some(self.project().assembly_profiles.get(adoption).ok_or("The adopted assembly profile revision is missing.")?)
-            }
-            None => None,
-        };
+        let record = profile.map(|id| self.adopted_profile(id)).transpose()?;
         let placement = self.placement(footprint).ok_or_else(|| format!("No footprint {footprint} on this board."))?;
         Ok(Self::profile_row(placement, record, self.placement_origin()?.frame()))
     }
+    /// The exact revision of profile `id` that this board adopts. Refuses a profile the board
+    /// has not adopted, even when the project pins it, and never substitutes another revision.
+    pub(crate) fn adopted_profile(self, id: Uuid) -> Result<&'a AssemblyProfile, String> {
+        let adoption =
+            self.assembly_profiles().iter().find(|a| a.profile == id).ok_or_else(|| format!("No adopted assembly profile {id} on this board."))?;
+        self.project().assembly_profiles.get(adoption).ok_or_else(|| "The adopted assembly profile revision is missing.".into())
+    }
     /// Apply validated profile data to an existing placement with the caller's resolved output frame.
-    /// A preview shares this frame across old and proposed values and across all placements.
-    fn profile_row(placement: &Footprint, profile: Option<&AssemblyProfile>, frame: Frame) -> Placed {
+    /// A preview shares this frame across old and proposed values and across all placements, and
+    /// the placement file uses it for every row, so both report the same corrected values.
+    /// Without a profile the row is the generic `viewed_from_top` row.
+    pub(crate) fn profile_row(placement: &Footprint, profile: Option<&AssemblyProfile>, frame: Frame) -> Placed {
         let convention = profile.map_or_else(BottomSide::default, |p| p.content.bottom_side);
         let row = frame.place(placement.reference_point(), placement.rotation, placement.bottom, convention);
         match profile.and_then(|p| p.correction_for(placement)) {

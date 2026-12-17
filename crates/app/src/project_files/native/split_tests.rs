@@ -567,6 +567,41 @@ fn failed_folder_opens_and_stale_saves_preserve_the_session() {
     assert_eq!(fs::read(root.join(&board)).unwrap(), b"broken");
 }
 
+/// A Save that fails after publishing its journal reports the error and keeps the edits dirty.
+/// The next Save recovers that journal, accepts the session's own recovered write and publishes
+/// newer edits, instead of refusing the folder as changed on disk (#1046). The first save also
+/// migrates the folder layout, so the retry must plan against the committed layout.
+#[test]
+fn save_after_a_failure_past_the_journal_writes_newer_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    let d = encode_documents(session().snapshot().unwrap()).unwrap();
+    folder::save(&root, None, &d, &mut |_| Ok(())).unwrap();
+    let mut s = Session::default();
+    let mut files = ProjectFiles::default();
+    complete(&mut files, &mut s, load(&root).map(Outcome::Opened));
+    apply(&mut s, MOVE_SYMBOL, json!({"symbol":"symbol-2","x_nm":1270000,"y_nm":0}));
+    let saved = files.saved.as_ref().unwrap();
+    let failed = save_target(s.snapshot().unwrap(), Some(&saved.snapshot), saved.target.clone(), &mut |phase| {
+        if phase == "journal" { Err("crash".to_owned()) } else { Ok(()) }
+    });
+    assert!(matches!(&failed, Ok(Outcome::SaveFailed { error, .. }) if error == "crash"));
+    let revision = s.revision();
+    assert!(matches!(complete(&mut files, &mut s, failed), Some(Update::Error(error)) if error == "crash"));
+    assert_eq!(s.revision(), revision);
+    assert!(files.dirty(&s));
+    assert!(root.join(".pcbcraft-save").is_dir());
+
+    apply(&mut s, MOVE_SYMBOL, json!({"symbol":"symbol-3","x_nm":1270000,"y_nm":0}));
+    let saved = files.saved.as_ref().unwrap();
+    let result = save_target(s.snapshot().unwrap(), Some(&saved.snapshot), saved.target.clone(), &mut |_| Ok(()));
+    assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
+    assert!(!files.dirty(&s));
+    assert!(!root.join(".pcbcraft-save").exists());
+    let positions = |project: &Project| project.symbols().iter().map(|symbol| symbol.position).collect::<Vec<_>>();
+    assert_eq!(positions(load(&root).unwrap().snapshot.as_ref()), positions(s.project().unwrap()));
+}
+
 /// Overlapping writers use a nonblocking lock and only one publishes from the same baseline.
 #[test]
 fn concurrent_folder_writers_have_one_winner() {
@@ -1067,10 +1102,10 @@ fn legacy_board_save_migrates_once_and_groups_keep_the_current_format() {
 #[test]
 fn saved_board_formats_keep_current_raw_bytes_on_desktop() {
     let dir = tempfile::tempdir().unwrap();
-    for version in ["42", "43", "59", "76"] {
+    for version in ["42", "43", "59", "85"] {
         let legacy = matches!(version, "42" | "43");
         let mut s = session();
-        if version == "76" {
+        if version == "85" {
             use pcbcraft_engine::{ADD_DRAWING, board::setup::LayerPurpose};
             let layer =
                 s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap();
@@ -1088,7 +1123,7 @@ fn saved_board_formats_keep_current_raw_bytes_on_desktop() {
         let canonical = encode_documents(snapshot).unwrap();
         let mut source = canonical.clone();
         let board = std::str::from_utf8(&source[&path]).unwrap();
-        assert!(board.contains(if version == "76" { "pcbcraft-board/76" } else { CURRENT_BOARD_FORMAT }));
+        assert!(board.contains(if version == "85" { "pcbcraft-board/85" } else { CURRENT_BOARD_FORMAT }));
         let board = if legacy { board.replacen(CURRENT_BOARD_FORMAT, &format!("pcbcraft-board/{version}"), 1) } else { board.to_owned() };
         source.insert(path.clone(), format!("{board}\n \t").into_bytes());
         let expected = if legacy { &canonical[&path] } else { &source[&path] };

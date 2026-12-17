@@ -75,6 +75,7 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
 
     let read = read_gerber(&outputs, OUTLINE_FILE);
     assert_eq!(read.strokes.len(), 4);
+    assert!(read.objects.iter().all(|(function, _)| *function == Some("Profile")));
     assert_eq!(
         read.arcs,
         vec![
@@ -84,7 +85,6 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
                 center: pt(37_000_000, -3_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
             ReadArc {
                 start: pt(40_000_000, -17_000_000),
@@ -92,7 +92,6 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
                 center: pt(37_000_000, -17_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
             ReadArc {
                 start: pt(3_000_000, -20_000_000),
@@ -100,7 +99,6 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
                 center: pt(3_000_000, -17_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
             ReadArc {
                 start: pt(0, -3_000_000),
@@ -108,7 +106,6 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
                 center: pt(3_000_000, -3_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
         ]
     );
@@ -174,7 +171,6 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
         center: shift(pt(20_000_000, -10_000_000)),
         clockwise: false,
         width: OUTLINE_NM,
-        function: Some("Profile"),
     };
     assert_eq!(cutout, [cutout_arc(16_000_000, 24_000_000), cutout_arc(24_000_000, 16_000_000)]);
 
@@ -270,7 +266,6 @@ fn near_full_outline_arc_splits_at_antipode_and_short_chord_fails_closed() {
                 center: pt(10_000_000, -10_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
             ReadArc {
                 start: pt(5_000_000, -10_000_000),
@@ -278,7 +273,6 @@ fn near_full_outline_arc_splits_at_antipode_and_short_chord_fails_closed() {
                 center: pt(10_000_000, -10_000_000),
                 clockwise: true,
                 width: OUTLINE_NM,
-                function: Some("Profile"),
             },
         ]
     );
@@ -362,9 +356,9 @@ fn curved_open_outline_and_technical_layer_drawings_use_own_layer_and_function()
             center: pt(10_000_000, -8_000_000),
             clockwise: true,
             width: 150_000,
-            function: Some("Material"),
         }]
     );
+    assert_eq!(silk.objects[0].0, Some("Material"));
 
     // Open curved outline artwork is not a physical edge and must not affect any output.
     s.apply(

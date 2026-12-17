@@ -1,8 +1,8 @@
 //! Shared exact circular arc geometry for copper contact, connectivity and short detection.
 //!
 //! All coordinates use board nanometers (`Point`, X right, Y down, bounded to ±1 m) and the
-//! validation conventions in [`super::ArcTrack`]. No chord substitution or tessellation is used:
-//! every contact predicate evaluates closed-form distances to the circular sweep, including
+//! validation conventions in [`super::ArcTrack`]. Tessellation is restricted to display.
+//! Every contact predicate evaluates closed-form distances to the circular sweep, including
 //! its projected end, and the authored round endpoints.
 //!
 //! ## Contact tolerance
@@ -50,6 +50,28 @@ pub struct ArcGeometry {
 }
 
 impl ArcGeometry {
+    /// Limit the sagitta in board units and bound allocation at extreme zoom.
+    pub fn display_segments(&self, tolerance_nm: f64) -> usize {
+        let step = (2. * (1. - tolerance_nm / self.radius()).clamp(0., 1.).acos()).min(std::f64::consts::PI / 36.);
+        (self.sweep() / step).ceil().clamp(1., 4096.) as usize
+    }
+
+    /// Include both authored endpoints and bound subdivision at extreme zoom.
+    pub fn display_points(&self, tolerance_nm: f64) -> Vec<Point> {
+        self.sample_segments(self.display_segments(tolerance_nm))
+    }
+
+    /// Space the requested segments evenly around the arc, clamping to 1–4096 segments.
+    pub fn sample_segments(&self, pieces: usize) -> Vec<Point> {
+        let pieces = pieces.clamp(1, 4096);
+        let turn = if self.direction() == Direction::Clockwise { self.sweep() } else { -self.sweep() };
+        let between = (1..pieces).map(|piece| {
+            let (x, y) = self.point_at_angle(self.start_angle() + turn * piece as f64 / pieces as f64);
+            Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
+        });
+        std::iter::once(self.start_point()).chain(between).chain([self.end_point()]).collect()
+    }
+
     /// Derive exact circular geometry from a validated [`ArcTrack`].
     /// Refuses degenerate radii, full circles (equal ends), zero angular sweeps, out-of-range
     /// coordinates/widths, and endpoints more than 1 nm off the start circle.
@@ -153,6 +175,12 @@ impl ArcGeometry {
         self.end
     }
 
+    /// Point on the start-radius circle along the ray to the authored end, where the sweep
+    /// ends and the radial join to the authored end begins.
+    pub fn circular_end(&self) -> (f64, f64) {
+        self.circular_end
+    }
+
     /// Exact integer start point.
     pub fn start_point(&self) -> Point {
         self.start_point
@@ -161,6 +189,17 @@ impl ArcGeometry {
     /// Exact integer end point.
     pub fn end_point(&self) -> Point {
         self.end_point
+    }
+
+    /// Whether the exact authored end lies off the circle through the authored start.
+    /// Use integer squared distances so rounding the projection cannot hide a separate cap.
+    pub(crate) fn has_off_circle_end(&self) -> bool {
+        let squared = |point: Point| {
+            let x = i128::from(point.x_nm) - self.center.0 as i128;
+            let y = i128::from(point.y_nm) - self.center.1 as i128;
+            x * x + y * y
+        };
+        squared(self.start_point) != squared(self.end_point)
     }
 
     /// Start angle in radians (`atan2(y - cy, x - cx)` in X-right, Y-down coordinates).
@@ -208,6 +247,24 @@ impl ArcGeometry {
     /// Point on the circular centerline at `angle` radians.
     pub fn point_at_angle(&self, angle: f64) -> (f64, f64) {
         (self.center.0 + self.radius * angle.cos(), self.center.1 + self.radius * angle.sin())
+    }
+
+    /// The planar stroke of the projected circular sweep with optional radial expansion.
+    /// It includes the cap on the projected endpoint and omits any separate off-circle
+    /// authored end cap.
+    pub fn stroke_regions(&self, expansion: f64) -> pcbcraft_geometry::Result<pcbcraft_geometry::planar::Regions> {
+        let (x, y) = self.center();
+        let direction = match self.direction() {
+            Direction::Clockwise => 1.0,
+            Direction::Counterclockwise => -1.0,
+        };
+        pcbcraft_geometry::planar::Regions::circular_stroke(
+            [x as i64, y as i64],
+            self.radius(),
+            self.start_angle(),
+            direction * self.sweep(),
+            self.half_width() + expansion,
+        )
     }
 
     /// Representative midpoint along the circular centerline, rounded to the nearest nanometer.
@@ -263,6 +320,29 @@ impl ArcGeometry {
         let diag = self.half_width * SQRT_2 + 1.0;
         let pad = [xy, xy, diag, diag];
         (std::array::from_fn(|a| min[a] - pad[a]), std::array::from_fn(|a| max[a] + pad[a]))
+    }
+
+    /// Whole-nanometre core points for the router's 45° obstacle hulls. The points are the
+    /// authored start and end, the end projected onto the start circle, and the circle's
+    /// extreme point in each of the eight 45° routing directions that lies inside the sweep.
+    /// Floating points are rounded away from the centre, so in each routing direction the
+    /// largest projection of these points is at least that of the swept centerline. Hulls
+    /// grown from this core by the copper half-width therefore contain the arc's copper.
+    /// The core only guides a search; exact clearance probes still certify every route leg.
+    pub(in crate::board) fn routing_core(&self) -> Vec<Point> {
+        let outward = |(x, y): (f64, f64)| {
+            let x = if x >= self.center.0 { x.ceil() } else { x.floor() };
+            let y = if y >= self.center.1 { y.ceil() } else { y.floor() };
+            Point { x_nm: x as i64, y_nm: y as i64 }
+        };
+        let mut core = vec![self.start_point, self.end_point, outward(self.circular_end)];
+        for step in 0..8 {
+            let angle = step as f64 * FRAC_PI_4;
+            if self.contains_angle(angle) {
+                core.push(outward(self.point_at_angle(angle)));
+            }
+        }
+        core
     }
 
     /// Shortest Euclidean distance to the closed sweep or the authored end.

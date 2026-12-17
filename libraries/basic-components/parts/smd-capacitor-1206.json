@@ -1,0 +1,52 @@
+{
+  "format": "pcbcraft-part/7",
+  "library": "basic-components",
+  "id": "smd-capacitor-1206",
+  "revision": 1,
+  "name": "Capacitor 1206 (3216 metric)",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft",
+    "locator": "Basic components"
+  },
+  "symbol": {
+    "library": "basic-components",
+    "id": "capacitor",
+    "revision": 3
+  },
+  "category": {
+    "definition": {
+      "library": "basic-components",
+      "id": "chip-capacitor",
+      "revision": 1
+    },
+    "primary_value": "pcbcraft:capacitance"
+  },
+  "packages": {
+    "1206": {
+      "name": "1206",
+      "footprint": {
+        "library": "basic-components",
+        "id": "capacitor-1206",
+        "revision": 1
+      },
+      "mapping": {
+        "1": [
+          "1"
+        ],
+        "2": [
+          "2"
+        ]
+      },
+      "model": {
+        "kind": "library",
+        "definition": {
+          "library": "basic-components",
+          "id": "chip-capacitor-1206",
+          "revision": 1
+        }
+      }
+    }
+  }
+}

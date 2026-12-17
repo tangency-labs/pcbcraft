@@ -26,6 +26,12 @@ fn count(report: &Report, kind: Kind) -> usize {
     report.counts.get(&kind).copied().unwrap_or(0)
 }
 
+/// The findings that name at least one board item, leaving out board-wide findings that name
+/// none (such as connections that could not be checked on a board without accepted connectivity).
+fn item_findings(report: &Report) -> Vec<&Violation> {
+    report.violations.iter().filter(|violation| !violation.items.is_empty()).collect()
+}
+
 /// The two pad centers of a footprint whose pads are on two different accepted nets.
 fn two_net_pads(s: &Session) -> (Point, Point) {
     let f = view(s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
@@ -182,6 +188,40 @@ fn outline_edge_and_annular_ring_findings() {
     assert_eq!(count(&report, Kind::AnnularRing), 1, "{report:#?}");
     let ring = report.violations.iter().find(|v| v.kind == Kind::AnnularRing).unwrap();
     assert_eq!(ring.at, Point { x_nm: 10_000_000, y_nm: 25_000_000 });
+}
+
+/// The ring of an ordinary plated pad, with one land for all layers, is measured like a via's:
+/// the header's 1.7 mm lands around 1 mm holes leave 0.35 mm. The background check agrees.
+#[test]
+fn ordinary_plated_pads_need_the_minimum_ring() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let component = s.project().unwrap().components().next().unwrap().id();
+    let definition = crate::board::definition::basic_components("header-1x02-254").unwrap();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":definition.library,"definition":definition.id,
+        "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let footprint = view(&s).footprints().next().unwrap().id;
+    let rings = |least: i64| {
+        let report = s.check_design(&json!({"min_annular_ring_nm":least})).unwrap();
+        let mut job = s.design_check_job(&json!({"min_annular_ring_nm":least})).unwrap();
+        while !job.step(1) {}
+        assert_eq!(json!(job.take_report().unwrap()), report);
+        let found: Vec<_> = report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "annular_ring").cloned().collect();
+        found
+    };
+    assert_eq!(rings(350_000), Vec::<Value>::new());
+    let found = rings(400_000);
+    let mut items: Vec<_> = found.iter().map(|v| v["items"][0].as_str().unwrap().to_owned()).collect();
+    items.sort();
+    assert_eq!(items, ["1", "2"].map(|pad| format!("{footprint}:{pad}")));
+    assert_eq!(found[0]["message"], "Plated pad annular ring is 0.350 mm, below the 0.400 mm minimum");
 }
 
 /// Moving one footprint onto another overlaps their courtyards.
@@ -980,8 +1020,10 @@ fn rounded_rectangle_arc_pad_edge_clearance_and_round_trip() {
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
-        assert_eq!(report.total, 1, "{report:#?}");
-        let finding = &report.violations[0];
+        let found = item_findings(&report);
+        assert_eq!(found.len(), 1, "{report:#?}");
+        let finding = found[0];
+        assert_eq!(finding.kind, Kind::EdgeClearance);
         assert_eq!(finding.items, vec![pad_item.clone()]);
         assert_eq!(finding.message, "Copper is 0.290 mm from the board edge, below the 0.300 mm rule");
         assert_eq!(finding.at, Point { x_nm: 38_713_000, y_nm: 716_000 });
@@ -1002,7 +1044,7 @@ fn rounded_rectangle_arc_pad_edge_clearance_and_round_trip() {
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::EdgeClearance), 0, "{report:#?}");
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
-        assert_eq!(report.total, 0, "{report:#?}");
+        assert!(item_findings(&report).is_empty(), "{report:#?}");
     }
 }
 
@@ -1036,7 +1078,10 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
         assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
-        let finding = &report.violations[0];
+        let found = item_findings(&report);
+        assert_eq!(found.len(), 1, "{report:#?}");
+        let finding = found[0];
+        assert_eq!(finding.kind, Kind::EdgeClearance);
         assert_eq!(finding.items, vec![pad_item.clone()]);
         assert_eq!(finding.message, "Copper is 0.000 mm from the board edge, below the 0.300 mm rule");
         assert_eq!(finding.at, Point { x_nm: 25_000_000, y_nm: 15_000_000 });
@@ -1056,7 +1101,10 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
         assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
-        let finding = &report.violations[0];
+        let found = item_findings(&report);
+        assert_eq!(found.len(), 1, "{report:#?}");
+        let finding = found[0];
+        assert_eq!(finding.kind, Kind::EdgeClearance);
         assert_eq!(finding.items, vec![pad_item.clone()]);
         assert_eq!(finding.message, "Copper crosses the Board Outline");
         assert_eq!(finding.at.x_nm, 24_900_000);
@@ -1065,7 +1113,9 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
     let zero_crossing = view(&s).check_design(Rules { edge_clearance_nm: 0, ..Rules::default() });
     assert_eq!(count(&zero_crossing, Kind::OutsideBoard), 0, "{zero_crossing:#?}");
     assert_eq!(count(&zero_crossing, Kind::EdgeClearance), 1, "{zero_crossing:#?}");
-    assert_eq!(zero_crossing.violations[0].message, "Copper crosses the Board Outline");
+    let found = item_findings(&zero_crossing);
+    assert_eq!(found.len(), 1, "{zero_crossing:#?}");
+    assert_eq!((found[0].kind, found[0].message.as_str()), (Kind::EdgeClearance, "Copper crosses the Board Outline"));
 }
 
 /// Circular copper arcs are checked analytically against curved Board Outline edges (both sync
@@ -1124,12 +1174,12 @@ fn circular_copper_arc_checked_against_curved_board_outline() {
     }
     assert_eq!(s.execute(CHECK_DESIGN, &json!({"board":board})).unwrap()["design_check"], json!(job_report(&s)));
 
-    // Native round-trip preserves both circular copper arcs and curved drawings on pcbcraft-board/76.
-    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/76");
+    // Native round-trip preserves both circular copper arcs and curved drawings on pcbcraft-board/85.
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/85");
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let board_path = crate::persistence::test_board_path(&saved);
     let board_doc: serde_json::Value = serde_json::from_slice(&saved[&board_path]).unwrap();
-    assert_eq!(board_doc["format"], "pcbcraft-board/76");
+    assert_eq!(board_doc["format"], "pcbcraft-board/85");
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 
@@ -1186,5 +1236,162 @@ fn circular_copper_arc_checked_against_curved_board_outline() {
         assert_eq!(report.violations[0].message, "Copper lies inside a board cut-out");
         assert!(report.violations[0].items.contains(&arc_name), "{report:#?}");
         assert!(report.violations[0].items.contains(&cutout_id), "{report:#?}");
+    }
+}
+
+/// Pages of the shared command partition the canonical order: walking `next_offset` or the
+/// `next` cursor with limits 1 and 2 lists every finding of the default report once, in order, with the full
+/// total on each page. The resumable job lists the same page, and an offset past the end
+/// lists nothing while still counting every finding.
+#[test]
+fn paged_reports_list_every_counted_finding_once_in_canonical_order() {
+    let mut s = routed_fixture();
+    let full = s.check_design(&json!({})).unwrap();
+    let total = full["total"].as_u64().unwrap() as usize;
+    assert!(total >= 3, "the fixture needs several findings to page: {full:#}");
+    assert_eq!(full["violations"].as_array().unwrap().len(), total);
+    assert_eq!((full["offset"].clone(), full["limit"].clone(), full["next_offset"].clone()), (json!(0), json!(MAX_LISTED), Value::Null));
+    for limit in [1usize, 2] {
+        let mut listed = Vec::new();
+        let mut offset = Some(0usize);
+        while let Some(at) = offset {
+            let reply = s.execute(CHECK_DESIGN, &json!({"offset":at,"limit":limit})).unwrap();
+            let page = &reply["design_check"];
+            assert_eq!(page["total"], full["total"]);
+            assert_eq!(page["counts"], full["counts"]);
+            assert_eq!((page["offset"].clone(), page["limit"].clone()), (json!(at), json!(limit)));
+            let violations = page["violations"].as_array().unwrap();
+            assert_eq!(violations.len(), limit.min(total - at), "offset={at} limit={limit}");
+            listed.extend(violations.iter().cloned());
+            offset = page["next_offset"].as_u64().map(|next| next as usize);
+            assert_eq!(offset, (at + limit < total).then_some(at + limit));
+        }
+        assert_eq!(&listed, full["violations"].as_array().unwrap(), "limit={limit}");
+
+        let mut listed = Vec::new();
+        let mut params = json!({"limit":limit});
+        loop {
+            let page = s.check_design(&params).unwrap();
+            assert_eq!((page["total"].clone(), page["offset"].clone()), (full["total"].clone(), json!(listed.len())));
+            listed.extend(page["violations"].as_array().unwrap().iter().cloned());
+            let Some(next) = page["next"].as_str() else { break };
+            params = json!({"limit":limit,"after":next});
+        }
+        assert_eq!(&listed, full["violations"].as_array().unwrap(), "cursor limit={limit}");
+    }
+
+    let params = json!({"offset":1,"limit":2});
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), s.check_design(&params).unwrap());
+
+    for offset in [total, total + 5, MAX_PAGE_OFFSET as usize] {
+        let page = s.check_design(&json!({"offset":offset,"limit":3})).unwrap();
+        assert_eq!(page["violations"], json!([]), "offset={offset}");
+        assert_eq!(page["total"], full["total"]);
+        assert_eq!(page["next_offset"], Value::Null);
+    }
+}
+
+/// Removing the pours between page requests keeps the revision but changes the findings. The
+/// report's fingerprint changes with them, so a later page that names the first page's
+/// fingerprint is marked stale, through `execute` and the resumable job alike; refilling
+/// restores the fingerprint and the page continues the first one again.
+#[test]
+fn a_page_read_after_the_fill_changed_is_marked_stale() {
+    use crate::board::{
+        fill::{REFILL_ZONES, UNFILL_ZONES, tests::fixture},
+        zones::Connection,
+    };
+    let mut s = fixture(Connection::Solid, 0);
+    let board = view(&s).target.board;
+    let first = s.execute(CHECK_DESIGN, &json!({"board":board,"limit":1})).unwrap()["design_check"].clone();
+    let fingerprint = first["fingerprint"].as_str().unwrap().to_owned();
+    assert_eq!(fingerprint.len(), 32);
+    assert!(first.get("stale").is_none(), "a request without a fingerprint has no stale flag");
+    let next = json!({"board":board,"offset":1,"limit":1,"fingerprint":fingerprint});
+    let page = |s: &Session| s.check_design(&next).unwrap();
+    let job = |s: &Session| {
+        let mut job = s.design_check_job(&next).unwrap();
+        while !job.step(7) {}
+        json!(job.take_report().unwrap())
+    };
+    for report in [page(&s), job(&s)] {
+        assert_eq!((report["fingerprint"].as_str(), report["stale"].clone()), (Some(fingerprint.as_str()), json!(false)), "{report}");
+    }
+
+    let revision = s.revision();
+    s.execute(UNFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(s.revision(), revision, "removing pours keeps the revision");
+    for report in [page(&s), job(&s)] {
+        assert_ne!(report["fingerprint"].as_str(), Some(fingerprint.as_str()), "{report}");
+        assert_eq!(report["stale"], true, "{report}");
+    }
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(page(&s)["stale"], false, "the refilled pours give the first page's findings again");
+    assert!(matches!(s.check_design(&json!({"fingerprint":"XYZ"})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(CHECK_DESIGN, &json!({"fingerprint":7})), Err(CommandError::InvalidParams(_))));
+}
+
+/// Page fields outside their integer ranges, malformed cursors and an offset given with a
+/// cursor are refused by the shared command path and by a
+/// direct check, before any checking work; rule overrides still combine with a valid page.
+#[test]
+fn invalid_report_pages_are_refused_as_invalid_params() {
+    let mut s = routed_fixture();
+    let next = s.check_design(&json!({"limit":1})).unwrap()["next"].clone();
+    assert!(next.is_string(), "the fixture needs a second page");
+    for params in [
+        json!({"limit":0}),
+        json!({"limit":MAX_LISTED + 1}),
+        json!({"limit":1.5}),
+        json!({"limit":"2"}),
+        json!({"limit":null}),
+        json!({"offset":-1}),
+        json!({"offset":0.5}),
+        json!({"offset":MAX_PAGE_OFFSET + 1}),
+        json!({"offset":"1"}),
+        json!({"after":"!!"}),
+        json!({"after":""}),
+        json!({"after":7}),
+        json!({"after":"W10"}),
+        json!({"offset":0,"after":next}),
+    ] {
+        assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))), "{params}");
+        assert!(matches!(s.check_design(&params), Err(CommandError::InvalidParams(_))), "{params}");
+        assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))), "{params}");
+    }
+    let page = s.check_design(&json!({"clearance_nm":300_000,"offset":0,"limit":1})).unwrap();
+    assert_eq!(page["rules"]["clearance_nm"], 300_000);
+    assert_eq!(page["violations"].as_array().unwrap().len(), 1);
+}
+
+/// A placed board whose connectivity was never accepted cannot list its unrouted connections.
+/// The check and the resumable job both say so with one `unconnected_unavailable` finding
+/// instead of reporting a board with nothing unrouted. Accepting the connectivity replaces
+/// that finding with one `unconnected` finding per airwire.
+#[test]
+fn unaccepted_connectivity_is_reported_as_not_checked() {
+    let mut s = crate::board::ratsnest::tests::fixture();
+    outline(&mut s);
+    assert_eq!(view(&s).ratsnest().unwrap_err(), "board has no accepted connectivity");
+    let board = view(&s).target;
+    let job = |s: &Session| {
+        let mut job = s.design_check_job(&json!({"board":board.board})).unwrap();
+        while !job.step(7) {}
+        json!(job.take_report().unwrap())
+    };
+    for report in [s.check_design(&json!({})).unwrap(), job(&s)] {
+        assert_eq!(report["counts"]["unconnected_unavailable"], 1, "{}", report["counts"]);
+        assert_eq!(report["counts"]["unconnected"], serde_json::Value::Null);
+        let finding = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "unconnected_unavailable").unwrap();
+        assert_eq!(finding["message"], "Unrouted connections were not checked: board has no accepted connectivity");
+    }
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    let airwires = view(&s).ratsnest().unwrap().lines.len();
+    assert!(airwires > 0);
+    for report in [s.check_design(&json!({})).unwrap(), job(&s)] {
+        assert_eq!(report["counts"]["unconnected"], airwires, "{}", report["counts"]);
+        assert_eq!(report["counts"]["unconnected_unavailable"], serde_json::Value::Null);
     }
 }
