@@ -2001,7 +2001,13 @@ fn via_moves_hatch_the_follower_but_not_stationary_copper() {
         h.run_steps(3);
         let hatched = |a, b| {
             let mid = at(&h, a).lerp(at(&h, b), 0.5);
-            h.output().shapes.iter().any(|s| matches!(&s.shape,egui::Shape::LineSegment{points,stroke} if (stroke.width-pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs()<0.01 && points[0].lerp(points[1],0.5).distance(mid)<6.))
+            h.output().shapes.iter().any(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01
+                        && points[0].lerp(points[1], 0.5).distance(mid) < 6.
+                }
+                _ => false,
+            })
         };
         assert!(hatched(far, target));
         assert!(!hatched(control[0], control[1]));

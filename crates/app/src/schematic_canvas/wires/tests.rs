@@ -1218,11 +1218,25 @@ fn hatched_routes_keep_contrast_on_uniform_canvas_and_custom_paper() {
     for (color, paper) in [(dark, None), (custom, Some(custom))] {
         let surface = Appearance { canvas: dark, surround: egui::Color32::WHITE, paper };
         for width in [1.5, 4.5] {
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 super::hatched_route(ui.painter(), &[egui::pos2(40., 40.), egui::pos2(220., 40.)], egui::Stroke::new(width, color), surface);
             });
-            assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Path(path) if path.stroke.width > width && matches!(path.stroke.color,egui::epaint::ColorMode::Solid(c) if c != color))));
-            assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{stroke,..} if stroke.color==color && (stroke.width-pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs()<0.01)));
+            output.textures_delta.clear();
+            let contrast = output.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Path(path) => path.stroke.width > width && matches!(path.stroke.color, egui::epaint::ColorMode::Solid(c) if c != color),
+                _ => false,
+            });
+            let hatches = output
+                .shapes
+                .iter()
+                .filter(|s| match &s.shape {
+                    egui::Shape::LineSegment { stroke, .. } => {
+                        stroke.color == color && (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01
+                    }
+                    _ => false,
+                })
+                .count();
+            assert!(contrast && hatches > 1, "{color:?} width {width}: contrast={contrast}, hatches={hatches}");
         }
     }
 }

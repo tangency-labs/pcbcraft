@@ -118,7 +118,12 @@ fn only_the_dragged_field_has_a_preview_frame() {
     let mut h = fixture();
     let hatched = |h: &Harness<'_, PcbApp>, text| {
         let bounds = field_ink(h, text).visual_bounding_rect().expand(5.);
-        h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment {points,stroke} if (stroke.width-pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs()<0.01 && bounds.contains(points[0].lerp(points[1],0.5))))
+        h.output().shapes.iter().any(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke } => {
+                (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01 && bounds.contains(points[0].lerp(points[1], 0.5))
+            }
+            _ => false,
+        })
     };
     let start = text_center(&h, "R1");
     let end = start + egui::vec2(101.6, 50.8);
