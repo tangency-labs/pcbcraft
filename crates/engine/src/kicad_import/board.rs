@@ -2744,6 +2744,67 @@ mod tests {
         }
     }
 
+    /// A project revision stays live in both legends after a save. Each line is an editable drawing.
+    #[test]
+    fn multiline_silk_keeps_faces_alignment_and_revision() {
+        use crate::board::setup::Side;
+        let source = r#"(kicad_pcb (version 20221018)
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (36 "B.SilkS" user) (37 "F.SilkS" user) (44 "Edge.Cuts" user))
+            (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts") (width 0.05))
+            (gr_text "Board\n${REVISION}" (at 10 20) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.1)) (justify bottom)))
+            (gr_text "Board\n${REVISION}" (at 10 20) (layer "B.SilkS") (effects (font (size 1 1) (thickness 0.1)) (justify bottom mirror)))
+            (gr_text "A\n\nB" (at 5 10 90) (layer "F.SilkS") (effects (font (size 1 1)) (justify top left)))
+            (gr_text "C\nD" (at 15 15 270) (layer "B.SilkS") (effects (font (size 1 1)) (justify mirror))))"#;
+        let settings = json!({"text_variables":{"REVISION":"v0.2"}});
+        let schematic = super::super::import_with_settings(SCHEMATIC, "Board", Some(&settings)).unwrap();
+        let imported = import(schematic, source).unwrap();
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let drawings = view.drawings();
+        assert_eq!(drawings.iter().filter(|drawing| drawing.text.is_some()).count(), 8);
+        let layers = view.layers();
+        let line = |name: &str, side| {
+            let drawing = drawings
+                .iter()
+                .find(|d| d.text.as_ref().is_some_and(|t| t.content == name) && layers.iter().any(|l| l.id == d.layer && l.side == Some(side)))
+                .unwrap();
+            assert_eq!(drawing.text.as_ref().unwrap().mirrored, side == Side::Back);
+            drawing
+        };
+        let fabricated = view.fabrication().unwrap();
+        let frame = fabricated.origin.frame();
+        for (side, suffix) in [(Side::Front, "Silkscreen_Top.gbr"), (Side::Back, "Silkscreen_Bottom.gbr")] {
+            assert_eq!(line("Board", side).points[0].y_nm, 18_390_056);
+            let revision = line("${REVISION}", side);
+            assert_eq!(revision.points[0].y_nm, 20_000_000);
+            let shown = revision.resolved(&project);
+            assert_eq!(shown.text.as_ref().unwrap().content, "v0.2");
+            let gerber = &fabricated.files.iter().find(|f| f.name.ends_with(suffix)).unwrap().contents;
+            let first = frame.to_output(shown.text_paths()[0][0]);
+            assert!(gerber.contains(&format!("X{}Y{}D02*", first.x_nm, first.y_nm)), "{suffix}");
+        }
+        assert_eq!(line("A", Side::Front).points[0].x_nm, 5_000_000);
+        assert_eq!(line("B", Side::Front).points[0].x_nm, 8_219_888);
+        assert_eq!(line("C", Side::Back).points[0].x_nm, 15_804_972);
+        assert_eq!(line("D", Side::Back).points[0].x_nm, 14_195_028);
+    }
+
+    /// A final line outside native bounds must not leave a misleading partial label.
+    #[test]
+    fn multiline_silk_is_imported_atomically() {
+        let source = r#"(kicad_pcb (version 20221018)
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user) (44 "Edge.Cuts" user))
+            (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts") (width 0.05))
+            (gr_text "OK" (at 10 10) (layer "F.SilkS") (effects (font (size 1 1))))
+            (gr_text "Partial\nLost" (at 10 986) (layer "F.SilkS") (effects (font (size 1 1)) (justify top))))"#;
+        let imported = import(super::super::import(SCHEMATIC, "Board").unwrap(), source).unwrap();
+        let drawings = imported.project.boards().next().unwrap().drawings();
+        let labels: Vec<_> = drawings.iter().filter_map(|drawing| drawing.text.as_ref().map(|t| t.content.as_str())).collect();
+        assert_eq!(labels, ["OK"]);
+        assert!(imported.report.notes().any(|(note, _)| note.contains("Partial") && note.contains("left out")));
+    }
+
     #[test]
     fn board_text_keeps_its_style_across_edit_reopen_and_gerber() {
         use crate::{
