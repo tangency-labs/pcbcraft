@@ -2431,7 +2431,15 @@ there; recovery can read the previous recorded state, or the new snapshot
 already holds the state supplied for publication. The writer tries another
 snapshot at the next edit.
 
-The journal has a size limit. When it grows past twice the size of its snapshot,
+A single edit can exceed the 64 MiB frame payload limit, for example when
+embedding 3D models. In that case the writer publishes the edited project as a
+new recovery snapshot and starts an empty journal. If publication fails before
+the snapshot rename, recovery still holds the previous state. The writer reports
+the failure and can still append a later edit if its changes from that state
+fit in a frame. After the rename, the old journal no longer matches the snapshot,
+so a failed publication requires a fresh snapshot on the next edit.
+
+The total journal size has a separate limit. When it grows past twice the size of its snapshot,
 or past 1 MiB if that is larger, the state after the edit that crossed the limit
 becomes a new snapshot and the journal starts again empty. Recovery then reads
 the snapshot, records up to the larger of twice its size and 1 MiB, and the one
