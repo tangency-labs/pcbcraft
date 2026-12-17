@@ -1,9 +1,9 @@
 //! Live-versus-full DRC equivalence harness.
 //!
 //! Runs `CopperCheck` and `PlacementCheck` together across scripted and randomized board edit
-//! sequences, comparing their findings, counts, totals, fingerprints, provenance, pagination
-//! and authority against full synchronous (`check_design_resolved`) and resumable (`CheckJob`)
-//! design checks after every step.
+//! sequences. At initialization and after accepted edits or query changes, compare supported
+//! live reports with synchronous `check_design_resolved` subsets and check authority freshness.
+//! At selected steps, also compare `CheckJob` fingerprints and live-kind findings with synchronous DRC.
 
 use super::{
     CopperCheck, Findings, Kind, MAX_LISTED, Page, PlacementCheck, PlacementReuse, Report, Violation,
@@ -226,6 +226,9 @@ fn compare_reports(label: &str, live: &Report, expected: &Report) -> Result<(), 
             live.offset, live.limit, live.next_offset, expected.offset, expected.limit, expected.next_offset
         ));
     }
+    if live.stale != expected.stale {
+        return Err(format!("{label}: stale differs (live={:?}, expected={:?})", live.stale, expected.stale));
+    }
     if live.next.is_some() != expected.next.is_some() {
         return Err(format!("{label}: next cursor presence differs (live={}, expected={})", live.next.is_some(), expected.next.is_some()));
     }
@@ -246,14 +249,25 @@ struct LiveHarness {
     prev_authorities: Option<(Option<Authority>, Authority)>,
 }
 
+// Derive support from board contents, not the checker's refusal or authority status.
+fn supports_live_copper(session: &Session) -> bool {
+    let board = view(session);
+    board.zones().is_empty() && board.arc_tracks().is_empty() && board.teardrops().is_empty()
+}
+
+fn start_copper(session: &Session, rules: &Value, label: &str) -> Option<CopperCheck> {
+    let supported = supports_live_copper(session);
+    match CopperCheck::new(capture(session, rules)) {
+        Ok(check) if supported => Some(check),
+        Ok(_) => panic!("{label}: CopperCheck::new accepted unsupported copper"),
+        Err(CommandError::Unavailable(_)) if !supported => None,
+        Err(error) => panic!("{label}: unexpected CopperCheck::new error: {error:?}"),
+    }
+}
+
 impl LiveHarness {
     fn new(session: Session, rules: Value) -> Self {
-        let copper_query = capture(&session, &rules);
-        let copper = match CopperCheck::new(copper_query) {
-            Ok(check) => Some(check),
-            Err(CommandError::Unavailable(_)) => None,
-            Err(error) => panic!("unexpected CopperCheck::new error: {error:?}"),
-        };
+        let copper = start_copper(&session, &rules, "initial");
         let placement = PlacementCheck::new(capture(&session, &rules)).unwrap();
         let mut harness = Self {
             session,
@@ -319,19 +333,21 @@ impl LiveHarness {
         }
 
         // Update copper checker (or verify refusal preserves prior report on zones/arcs).
-        let copper_query = capture(&self.session, &self.rules);
         match &mut self.copper {
             Some(copper) => {
+                let supported = supports_live_copper(&self.session);
+                let copper_query = capture(&self.session, &self.rules);
                 let will_reuse = copper.can_recheck(&copper_query);
                 let prior_report = copper.report().clone();
                 let prior_auth = copper.authority().clone();
                 match copper.update(copper_query) {
                     Ok(()) => {
+                        assert!(supported, "step {} ({label}): copper update accepted unsupported copper", self.steps);
                         if will_reuse {
                             self.copper_reused_steps += 1;
                         }
                     }
-                    Err(CommandError::Unavailable(_)) => {
+                    Err(CommandError::Unavailable(_)) if !supported => {
                         assert_eq!(copper.report(), &prior_report, "step {} ({label}): refused copper update must keep prior report", self.steps);
                         assert_eq!(copper.authority().revision(), prior_auth.revision());
                         assert!(!copper.authority().is_current(&self.session));
@@ -339,11 +355,7 @@ impl LiveHarness {
                     Err(error) => panic!("step {} ({label}): unexpected CopperCheck::update error: {error:?}", self.steps),
                 }
             }
-            None => match CopperCheck::new(copper_query) {
-                Ok(check) => self.copper = Some(check),
-                Err(CommandError::Unavailable(_)) => {}
-                Err(error) => panic!("step {} ({label}): unexpected CopperCheck::new error: {error:?}", self.steps),
-            },
+            None => self.copper = start_copper(&self.session, &self.rules, label),
         }
 
         // Update placement checker.
@@ -378,8 +390,9 @@ impl LiveHarness {
         let placement_all = placement_all_findings(&self.placement);
         compare_violations(&format!("{step_tag} placement all pages"), &placement_all, &expected_placement_all).unwrap();
 
-        // 2. Copper live check vs full DRC when current (boards without zones or circular arcs).
+        // 2. A supported board must have a current copper report to compare with full DRC.
         let copper_current = self.copper.as_ref().filter(|copper| copper.authority().is_current(&self.session));
+        assert_eq!(copper_current.is_some(), supports_live_copper(&self.session), "{step_tag}: unexpected copper availability");
         if let Some(copper) = copper_current {
             assert_eq!(copper.authority().revision(), rev_before, "{step_tag}: copper revision mismatch");
             let (expected_copper_page, _) = expected_subset(&self.session, &effective, &full_first, &full_all, &COPPER_KINDS);
@@ -537,7 +550,7 @@ fn comparator_fails_on_every_kind_of_difference() {
     assert!(compare_reports("identical", &base, &base).is_ok());
 
     type Case = (&'static str, fn(&mut Report));
-    let cases: [Case; 15] = [
+    let cases: [Case; 16] = [
         ("missing violation", |r| r.violations.clear()),
         ("extra violation", |r| {
             r.violations.push(Violation {
@@ -563,6 +576,7 @@ fn comparator_fails_on_every_kind_of_difference() {
         ("changed rules", |r| r.rules.clearance_nm += 1),
         ("changed hole_spacing", |r| r.hole_spacing.hole_to_hole_nm = Some(2 * MM)),
         ("changed sources", |r| r.sources.clear()),
+        ("changed stale", |r| r.stale = Some(true)),
         ("changed offset", |r| r.offset = 1),
         ("changed next_offset", |r| r.next_offset = Some(1)),
     ];
