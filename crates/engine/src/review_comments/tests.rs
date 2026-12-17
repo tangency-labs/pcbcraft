@@ -370,9 +370,11 @@ fn a_net_with_only_a_label_is_not_on_the_board() {
     let mut session = fixture();
     run(&mut session, crate::net_labels::ADD, json!({"name":"GND","style":"global","x_nm":-50_000_000,"y_nm":0})).unwrap();
     let project = session.snapshot().unwrap();
-    let net = project.net_registry.records.iter().find(|record| matches!(record.state, crate::nets::State::Active {})).unwrap().id;
     let rows = project.inspect_net_registry().unwrap();
     let ground = rows["nets"].as_array().unwrap().iter().find(|row| row["name"] == "GND").unwrap();
+    // The label's own net is registered too; take another one, whatever the IDs' order.
+    let active = |record: &&crate::nets::Record| matches!(record.state, crate::nets::State::Active {});
+    let net = project.net_registry.records.iter().filter(active).find(|record| json!(record.id) != ground["id"]).unwrap().id;
     let ground = json!({"kind":"derived","anchor":ground["anchor"]});
     let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
     run(&mut session, crate::ADD_VIA, json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"target":target})).unwrap();
