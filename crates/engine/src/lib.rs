@@ -9347,6 +9347,9 @@ impl Session {
                     | board::impedance::ESTIMATE_IMPEDANCE
                     // Adds board drawings only, and refuses outlines on teardrop boards itself.
                     | board::artwork_import::IMPORT_ARTWORK
+                    // Edit only the waiver list, which never changes copper, so teardrops never block them.
+                    | board::drc::waivers::WAIVE_FINDING
+                    | board::drc::waivers::REMOVE_WAIVER
             );
         if board::arc::lacks_support(id)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
@@ -10964,7 +10967,7 @@ impl Session {
     }
 
     /// The teardrop guard rejects all other board changes, because it cannot revalidate
-    /// existing teardrop geometry. Reference intent, the dimension follow setting and
+    /// existing teardrop geometry. Reference intent, the dimension follow setting, DRC waivers and
     /// parallel run limits do not affect physical copper, so compare the complete candidate with
     /// only those fields temporarily restored to their old values. Saving a first limit also
     /// writes board defaults; they count as unchanged while they equal the built-in ones.
@@ -10973,12 +10976,17 @@ impl Session {
         if Arc::ptr_eq(before, after) {
             return false;
         }
-        if before.reference_intent == after.reference_intent && before.dimension_follow == after.dimension_follow && before.rules == after.rules {
+        if before.reference_intent == after.reference_intent
+            && before.dimension_follow == after.dimension_follow
+            && before.rules == after.rules
+            && before.waivers == after.waivers
+        {
             return before != after;
         }
         let mut candidate = (**after).clone();
         candidate.reference_intent = before.reference_intent.clone();
         candidate.dimension_follow = before.dimension_follow;
+        candidate.waivers = Arc::clone(&before.waivers);
         let copper = |rules: &Option<board::rules::Settings>| {
             let rules = rules.as_ref();
             (

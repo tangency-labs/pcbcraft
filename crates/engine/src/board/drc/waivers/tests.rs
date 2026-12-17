@@ -287,3 +287,34 @@ fn a_thermal_waiver_keeps_to_its_layer() {
     assert!(applied.take(finding(outer)).is_some(), "another layer's finding counts");
     assert!(applied.take(finding(inner)).is_none());
 }
+
+/// A board with a teardrop still takes and drops waivers: they change no copper, so the teardrop
+/// guard lets them through.
+#[test]
+fn waivers_can_be_edited_on_a_board_with_a_teardrop() {
+    use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+    let (mut s, [a, ..]) = board();
+    let board = view(&s).target.board;
+    let layer = view(&s).setup().unwrap().copper_stack().next().unwrap().layer;
+    let center = Point { x_nm: 20 * MM, y_nm: 20 * MM };
+    let end = Point { x_nm: 20 * MM + 600_000, y_nm: 20 * MM };
+    s.apply(ADD_VIA, &json!({"at":center,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":[center,end],"expected_revision":s.revision()})).unwrap();
+    let track = view(&s).tracks().iter().find(|track| track.start == center).unwrap().id;
+    let via = view(&s).vias().iter().find(|via| via.at == center).unwrap().id;
+    let record = Record {
+        id: Uuid::from_u128(0x1369),
+        via,
+        track,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    s.apply(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
+    assert_eq!(view(&s).teardrops(), &[record]);
+
+    let ring = finding(&report(&s), "annular_ring", &a);
+    let id = waive(&mut s, &ring, "Agreed with the fabricator").unwrap();
+    assert_eq!(report(&s)["waived"][0]["waiver"], json!(id));
+    s.apply(REMOVE_WAIVER, &json!({"board":board,"waiver":id,"expected_revision":s.revision()})).unwrap();
+    assert!(s.project().unwrap().board.waivers.is_empty());
+    assert_eq!(view(&s).teardrops(), &[record]);
+}
