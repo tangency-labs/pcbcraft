@@ -994,7 +994,7 @@ fn silkscreen_unavailable_and_setup_transition_match_full_drc() {
 #[test]
 fn four_layer_inner_copper_and_net_classes_match_full_drc() {
     let session = rich_board_fixture(4);
-    let layers = copper_layers(&session);
+    let layers: Vec<_> = view(&session).setup().unwrap().copper_stack().map(|facts| facts.layer).collect();
     assert_eq!(layers.len(), 4);
     let inner = layers[1];
     let rules = json!({"clearance_nm": 200_000, "hole_to_hole_nm": MM, "hole_to_copper_nm": MM});
