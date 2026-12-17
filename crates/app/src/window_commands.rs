@@ -948,9 +948,9 @@ mod live {
                 },
                 Param {
                     name: "type",
-                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts",
+                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts, 5 3D models",
                     required: false,
-                    kind: Kind::Integer { min: 0, max: 4, step: 1 },
+                    kind: Kind::Integer { min: 0, max: 5, step: 1 },
                 },
                 Param { name: "item", summary: "Item ID within selected source and Type", required: false, kind: Kind::Name },
                 Param {

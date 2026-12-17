@@ -182,6 +182,8 @@ stays open and says why. The window fills in what its own controls would: the cu
 revision, the focused view and sheet, and the wire auto-heal preference. A match marked
 **{ }** needs other values, typed as JSON after its ID: **Enter** on **Rename Project** fills
 in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames the project.
+For example, enter `schematic.export_pdf {}` to save the schematic. PDF and BOM files,
+fabrication ZIPs and assembly ZIPs open a save dialog on desktop or download in the browser.
 
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 

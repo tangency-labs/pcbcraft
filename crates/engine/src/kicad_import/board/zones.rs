@@ -3,7 +3,10 @@
 use super::{SourceNet, local, source_net, terminal_anchor};
 use crate::{
     CommandError, Project,
-    board::zones::{self, Connection, Options, Zone},
+    board::{
+        track::{MAX_WIDTH_NM, MIN_WIDTH_NM},
+        zones::{self, Connection, Options, Zone},
+    },
     kicad_import::Report,
     netlist::TerminalRef,
 };
@@ -80,6 +83,7 @@ pub(super) fn import(
             hatch: record.hatch.map(|hatch| zones::Hatch { line_width_nm: hatch.line_width_nm, gap_nm: hatch.gap_nm, angle_mdeg: hatch.angle_mdeg }),
             remove_unconnected_islands: record.remove_unconnected_islands,
             min_unconnected_island_area_nm2: record.min_unconnected_island_area_nm2,
+            min_width_nm: min_width(record).unwrap_or(0),
             ..defaults
         };
         let outline = if holes.is_empty() { zones::validate_outline(&points) } else { zones::material(&points, &holes).map(|_| ()) };
@@ -136,6 +140,9 @@ pub(super) fn import(
         }
         for note in &record.omissions {
             report.note(&format!("{}: {note}", record.label));
+        }
+        if min_width(record).is_none() {
+            report.note(&format!("{}: minimum fill thickness outside 0.01–10 mm left out", record.label));
         }
         if !matches!(record.cached_fill, CachedFill::Missing) {
             report.note(&format!("{}: cached KiCad fill left out of the saved native project", record.label));
@@ -300,6 +307,13 @@ fn cached_region(zone: &SourceZone, layer: &str) -> Result<(Regions, bool), Stri
         _ => Regions::union_all(&pieces).map_err(|err| err.to_string())?,
     };
     Ok((material, normalized.into_iter().any(|collapsed| collapsed)))
+}
+
+/// The zone's minimum fill width: 0 when the source sets none, or `None` when the native zone
+/// cannot hold the source value.
+fn min_width(record: &SourceZone) -> Option<i64> {
+    let width = record.min_width_nm.unwrap_or(0);
+    (width == 0 || (MIN_WIDTH_NM..=MAX_WIDTH_NM).contains(&width)).then_some(width)
 }
 
 /// Note a skipped record with its original name or net.
