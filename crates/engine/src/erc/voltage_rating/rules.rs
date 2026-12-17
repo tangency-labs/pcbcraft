@@ -147,7 +147,7 @@ impl Session {
         let invalid = |message: String| CommandError::InvalidParams(message);
         let before = self.open_project()?;
         if !before.supports_pin_function_storage() {
-            return Err(invalid("Voltage rating rules require current project storage. Save the project to adopt it, then try again.".into()));
+            return Err(invalid("Voltage rating rules require current project storage. Save the project to adopt it, then try again. A browser download does not change the open project, so open the downloaded copy before trying again.".into()));
         }
         let mut rules = Vec::<Rule>::deserialize(&params["rules"]).map_err(|error| invalid(format!("rules: {error}")))?;
         let used = before.rated_categories();
