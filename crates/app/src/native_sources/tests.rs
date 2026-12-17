@@ -1,5 +1,7 @@
 use super::*;
 use crate::Dialog;
+#[cfg(not(target_arch = "wasm32"))]
+mod git;
 use crate::tests::click;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
