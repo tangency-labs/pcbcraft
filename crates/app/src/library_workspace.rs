@@ -1503,7 +1503,7 @@ impl PcbApp {
                 ui.label(egui::RichText::new("Quarantined: conflicting content at this revision").color(pcbcraft_chrome::Tokens::get().error));
             }
             let imported = inventory.as_ref().and_then(|inv| inv.imported_part(&item.key));
-            if imported.is_none() && !inventory.as_ref().is_some_and(|inv| inv.grouped_symbol(&item.key)) {
+            if imported.is_none() && !inventory.as_ref().is_some_and(|inv| inv.grouped_definition(&item.key)) {
                 self.where_used_preview(ui, state, &item.key);
             }
             if let Some(symbol) = item.symbol() {
@@ -1534,29 +1534,6 @@ impl PcbApp {
             let mut references = Vec::new();
             if let Some(part) = item.part() {
                 self.generic_preview(ui, &part, None, &mut references, state);
-                if let (Some(details), Some(inv)) = (imported, inventory.as_ref()) {
-                    if !details.models.is_empty() {
-                        chrome::section(ui, "3D models");
-                        for key in &details.models {
-                            if let Some(model) = inv.item(key)
-                                && controls::small_button(ui, &model.name).clicked()
-                            {
-                                state.project_library = Some(inv.project_collection(&key.library).into());
-                                state.kind = kind_index(Kind::Model);
-                                state.query.clear();
-                                state.selected = Some(key.clone());
-                            }
-                        }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if details.models.len() == 1 && state.selected.as_ref() == Some(&item.key) && state.preview_binding.is_none() {
-                            self.library_model_preview(ui, _view, state);
-                        }
-                    }
-                    for (name, value) in &details.fields {
-                        chrome::detail(ui, name, value);
-                    }
-                    return;
-                }
             }
             if let Some(record) = item.manufacturer_part() {
                 chrome::detail(ui, "Manufacturer", &record.manufacturer);
@@ -1593,6 +1570,29 @@ impl PcbApp {
                 ui.label(format!("{}/{} r{}", model.library, model.id, model.revision));
                 #[cfg(not(target_arch = "wasm32"))]
                 self.library_model_preview(ui, _view, state);
+            }
+            if let (Some(details), Some(inv)) = (imported, inventory.as_ref()) {
+                if !details.models.is_empty() {
+                    chrome::section(ui, "3D models");
+                    for key in &details.models {
+                        if let Some(model) = inv.item(key)
+                            && controls::small_button(ui, &model.name).clicked()
+                        {
+                            state.project_library = Some(inv.project_collection(&key.library).into());
+                            state.kind = kind_index(Kind::Model);
+                            state.query.clear();
+                            state.selected = Some(key.clone());
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if details.models.len() == 1 && state.selected.as_ref() == Some(&item.key) && state.preview_binding.is_none() {
+                        self.library_model_preview(ui, _view, state);
+                    }
+                }
+                for (name, value) in &details.fields {
+                    chrome::detail(ui, name, value);
+                }
+                return;
             }
             #[cfg(not(target_arch = "wasm32"))]
             if matches!(item.key.kind, Kind::Footprint | Kind::Part) {

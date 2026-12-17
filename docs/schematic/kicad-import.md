@@ -206,16 +206,17 @@ copper layer order is refused. Missing physical dimensions stay unspecified.
 
 ### Project library
 
-For schematic components with assigned footprints, **Project → Parts** brings
-the symbol, footprint, pin map, imported fields and embedded STEP links
-together. These read-only rows reflect the current project. They group uses
-with matching values, fields, symbol definitions, package geometry and pin
-maps. Board-only footprints remain under **Board footprints**.
+**Project → KiCad import** groups symbols, footprints, generic parts,
+orderable parts and embedded 3D models by type. For each assigned component,
+the generic part links the symbol, package and pin map. When the imported
+fields identify both a manufacturer and a part number, an orderable part
+links that purchasing information to the generic part and package. An
+incomplete or conflicting identity stays in the imported fields.
 
-**Schematic symbols** combines identical definitions from different sheets
-and lists all their references under **Used by**. Differences in pins or
-drawings keep symbols separate even when they have the same name. Browsing
-these groups leaves the saved definitions and their original IDs intact.
+The library rebuilds these read-only relationships from the saved project.
+Identical symbols and footprints share a row listing their references under
+**Used by**. Standalone footprint previews turn value and reference labels
+upright while the board retains its original lettering and placement IDs.
 
 ### STEP models
 

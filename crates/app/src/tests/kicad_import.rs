@@ -376,7 +376,7 @@ fn desktop_embeds_step_only_for_the_selected_import() {
     let entry = inventory.entries().find(|entry| entry.item.model().is_some()).unwrap();
     assert_eq!(entry.item.name, "body.step");
     assert!(entry.used_by.contains("H1"));
-    assert_eq!(inventory.project_collection(&entry.item.key.library), "3D models");
+    assert_eq!(inventory.project_collection(&entry.item.key.library), "KiCad import");
     let model = entry.item.model().unwrap();
     assert!(h.state().session.project().unwrap().embedded_model_bytes(&model).is_some());
     h.state_mut().pick_kicad_source();

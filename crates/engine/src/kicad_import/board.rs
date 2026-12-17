@@ -2527,7 +2527,7 @@ mod tests {
             let parts: Vec<_> = inventory.entries().filter(|e| e.item.part().is_some()).collect();
             assert_eq!(parts.len(), 1);
             let part = parts[0];
-            assert_eq!(inventory.project_collection(&part.item.key.library), "Parts");
+            assert_eq!(inventory.project_collection(&part.item.key.library), "KiCad import");
             assert_eq!(part.used_by.len(), if x == 0 { 1 } else { 2 });
             let details = inventory.imported_part(&part.item.key).unwrap();
             assert_eq!(details.models.len(), 1);

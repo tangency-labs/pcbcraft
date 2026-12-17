@@ -266,14 +266,22 @@ fn imported_part_previews_its_project_assets() {
     let mut h = fixture(1800.);
     h.state_mut().session.open_snapshot(project.clone());
     h.run();
-    click(&mut h, "Project library Parts");
+    click(&mut h, "Project library KiCad import");
     let inv = h.state().project_library_inventory().unwrap();
-    let entry = inv.entries().find(|e| e.item.part().is_some()).unwrap();
+    assert!(inv.entries().all(|e| inv.project_collection(&e.item.key.library) == "KiCad import"));
+    let entry = inv.entries().find(|e| e.item.manufacturer_part().is_some()).unwrap();
+    let record = entry.item.manufacturer_part().unwrap();
+    record.validate_part(inv.resolve_part(&record.part).unwrap()).unwrap();
+    assert_eq!(record.manufacturer, "Example");
+    assert_eq!(record.mpn, "R-1000");
     let key = &entry.item.key;
-    assert_eq!(entry.item.name, "1k · R-1000");
-    click(&mut h, &format!("Project Generic part {}/{} r1", key.library, key.id));
+    click(&mut h, &format!("Project Orderable part {}/{} r1", key.library, key.id));
     h.get_by_label("Pin map");
-    click(&mut h, "body.step");
+    let button = egui::accesskit::Role::Button;
+    h.get_by_role_and_label(button, "body.step").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(button, "body.step").click();
+    h.run();
     assert_eq!(h.state().views.active.library.as_ref().unwrap().selected_key().unwrap().kind, Kind::Model);
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
 }

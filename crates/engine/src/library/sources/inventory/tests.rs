@@ -87,3 +87,31 @@ fn kicad_sheet_libraries_group_only_identical_symbols() {
         assert!(inventory.item(key).is_some());
     }
 }
+
+#[test]
+fn purchasing_identity_requires_both_fields_and_rejects_conflicts() {
+    let mut fields = BTreeMap::from([("Manuf. Part #".to_owned(), " C-100 ".to_owned())]);
+    assert_eq!(imported::purchasing_identity(&fields), None);
+    fields.insert("MANUFACTURER".into(), "Example".into());
+    assert_eq!(imported::purchasing_identity(&fields), Some(("Example", "C-100")));
+    fields.insert("MPN".into(), "C-200".into());
+    assert_eq!(imported::purchasing_identity(&fields), None);
+}
+
+#[test]
+fn standalone_value_turns_upright_without_rotating_literal_art() {
+    use crate::board::user_artwork::{Artwork, Field};
+    let style =
+        serde_json::json!({"height_nm":1000000,"width_nm":1000000,"stroke_nm":150000,"rotation_mdeg":180000,"horizontal":"start","vertical":"top"});
+    let mut fields: Vec<Field> =
+        serde_json::from_value(serde_json::json!([{"id":"field-2","name":"Value","value":"0.1u","visible":true,"role":"value","style":style}]))
+            .unwrap();
+    let mut artwork:Vec<Artwork>=serde_json::from_value(serde_json::json!([{"kind":"text","layer":{"kind":"technical","purpose":"fabrication","side":"mounting"},"text":{"at":{"x_nm":0,"y_nm":0},"style":style,"content":{"kind":"literal","value":"A"}}}])).unwrap();
+    let original = artwork.clone();
+    upright_import_labels(&mut artwork, &mut fields);
+    let label = fields[0].style.unwrap();
+    assert_eq!(label.rotation_mdeg, 0);
+    assert_eq!(label.horizontal, Some(crate::schematic::TextAlign::End));
+    assert_eq!(label.vertical, Some(crate::board::drawing::VerticalAlign::Bottom));
+    assert_eq!(artwork, original);
+}

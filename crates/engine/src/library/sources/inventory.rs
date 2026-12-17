@@ -8,7 +8,7 @@ use std::{
 mod imported;
 #[cfg(test)]
 mod tests;
-pub use imported::ImportedPart;
+pub use imported::{ImportedPart, upright_import_labels};
 
 /// One row per immutable address, with logical references deduplicated across units and uses.
 #[derive(Clone, Debug)]
@@ -119,11 +119,11 @@ impl Inventory {
     /// Returns the inventory error if saved definitions conflict.
     pub fn for_browser(project: &Project) -> Result<Self, String> {
         let mut inventory = Self::from_project(project)?;
-        let mut library = "packaged-step".to_owned();
+        let mut library = "kicad-import".to_owned();
         let mut suffix = 0;
         while inventory.entries.keys().any(|key| key.library == library) {
             suffix += 1;
-            library = format!("packaged-step-{suffix}");
+            library = format!("kicad-import-{suffix}");
         }
         let mut records = BTreeMap::new();
         for entry in inventory.entries() {
@@ -152,8 +152,7 @@ impl Inventory {
             }
         }
         if !records.is_empty() {
-            inventory.imported_collections.insert(library.clone(), "3D models");
-            inventory.packaged_library = Some(library);
+            inventory.packaged_library = Some(library.clone());
             for (record, refs) in records.into_values() {
                 for reference in refs {
                     inventory.insert(Definition::Model(record.clone()), &reference)?;
@@ -161,7 +160,14 @@ impl Inventory {
             }
         }
         inventory.group_symbols();
-        inventory.imported_components(project)?;
+        inventory.group_footprints()?;
+        inventory.imported_components(project, &library)?;
+        // Preserve every pinned address for exact lookups and project edits. Only the
+        // browser combines imported dependencies into one library with kind subfolders.
+        if inventory.packaged_library.is_some() || !inventory.imported_parts.is_empty() {
+            inventory.imported_collections.insert(library, "KiCad import");
+        }
+        inventory.imported_collections.values_mut().for_each(|name| *name = "KiCad import");
         Ok(inventory)
     }
 
