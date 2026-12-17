@@ -579,6 +579,8 @@ pub struct PcbApp {
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    home_open_path: Option<String>,
     /// Project previews for Home's bundled example cards, prepared when Home is first drawn.
     example_previews: example_projects::ExamplePreviews,
     /// The project path the desktop command line asked to open, spent on the first drawn
@@ -777,6 +779,8 @@ impl PcbApp {
         Self {
             library_sources: native_sources::Sources::restore(cc.storage.and_then(|s| s.get_string(native_sources::STORAGE_KEY))),
             home: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            home_open_path: None,
             properties_open: true,
             arrangements: arrangements::Arrangements::from_storage(cc.storage.and_then(|storage| storage.get_string(arrangements::STORAGE_KEY))),
             preferences,
@@ -4169,6 +4173,10 @@ impl PcbApp {
                         view.fit_opened_project();
                     }
                     self.home = false;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.home_open_path = None;
+                    }
                     // A report draft is discarded only by its own Close or Escape; its generated
                     // details now describe the opened project.
                     let details = self.report_details();

@@ -427,6 +427,24 @@ impl ProjectFiles {
         self.job.is_some()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Offer direct path entry only after abandoning a project open.
+    pub(super) fn opening_project(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.operation == "open")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Describe the current desktop file job while Home disables competing operations.
+    pub(super) fn home_activity(&self) -> Option<&'static str> {
+        Some(match self.job.as_ref()?.operation {
+            "open" | "open_example" => "Opening project…",
+            "pick_template" | "new_from_template" => "Opening template…",
+            "import_kicad" => "Importing project…",
+            "save" => "Saving project…",
+            _ => "File operation in progress…",
+        })
+    }
+
     /// Release the closed project's save baseline and location, retaining recent files and job IDs.
     pub(super) fn release_project(&mut self) {
         self.saved = None;
