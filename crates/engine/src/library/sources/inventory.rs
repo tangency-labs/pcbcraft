@@ -65,6 +65,7 @@ impl Inventory {
                     documents: Default::default(),
                     reference_images: Default::default(),
                     model_reader: None,
+                    git: None,
                 }),
             );
         }

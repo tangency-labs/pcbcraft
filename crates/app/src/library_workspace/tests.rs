@@ -1117,7 +1117,7 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     assert!(folder.width() > 200. && (folder.width() - bundle.width()).abs() < 1., "folder={folder:?}, bundle={bundle:?}");
     assert!(folder.top() >= trigger.bottom() - 1.);
     assert!((folder.left() - bundle.left()).abs() < 1.);
-    assert!(h.get_by_label("Connect Git…").accesskit_node().is_disabled());
+    assert_eq!(h.get_by_label("Connect Git…").accesskit_node().is_disabled(), crate::IN_BROWSER);
     assert!(h.get_by_label("Connect remote catalog…").accesskit_node().is_disabled());
     h.key_press(egui::Key::Escape);
     h.run();

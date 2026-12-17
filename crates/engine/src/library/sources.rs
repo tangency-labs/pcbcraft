@@ -707,8 +707,39 @@ pub struct NativeSource {
     reference_images: BTreeMap<String, Arc<[u8]>>,
     /// Where Embed reads this library's model bytes; none for sources loaded from documents.
     model_reader: Option<model_assets::ModelReader>,
+    git: Option<GitOrigin>,
 }
+/// Portable repository coordinates. Transport state stays in the personal registration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitOrigin {
+    /// Credential-free repository address.
+    pub origin: String,
+    /// Exact peeled commit.
+    pub commit: String,
+    /// Library root within that commit.
+    pub folder: String,
+    /// SHA-256 over the ordered native document map.
+    pub snapshot_sha256: String,
+}
+
 impl NativeSource {
+    /// Attach verified acquisition coordinates without changing definition equality.
+    pub fn set_git_origin(&mut self, git: GitOrigin) {
+        self.git = Some(git);
+    }
+
+    /// A refresh must neither switch libraries nor rewrite a previously published revision.
+    pub fn check_git_refresh(&self, previous: &Self) -> Result<(), String> {
+        if self.library != previous.library {
+            return Err("Git library identity changed".into());
+        }
+        let old: BTreeMap<_, _> = previous.items.iter().map(|item| (&item.key, item.digest)).collect();
+        if self.items.iter().any(|item| old.get(&item.key).is_some_and(|digest| *digest != item.digest)) {
+            return Err("Conflicting Git revision; publish a new revision".into());
+        }
+        Ok(())
+    }
+
     /// Stable manifest identity, including for sources with no valid item documents.
     pub fn library(&self) -> &str {
         &self.library
@@ -754,6 +785,7 @@ impl NativeSource {
             documents: documents.clone(),
             reference_images: BTreeMap::new(),
             model_reader: None,
+            git: None,
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
             if path.starts_with("lifecycle-assertions/") {
@@ -1333,6 +1365,7 @@ impl Catalog {
                 documents: Documents::new(),
                 reference_images: BTreeMap::new(),
                 model_reader: None,
+                git: None,
             });
             let source = if super::bundled_files::MODELS.iter().any(|(library, _, _)| *library == id) {
                 source.with_model_reader(move |record| {
@@ -1416,6 +1449,30 @@ impl Catalog {
     /// quarantines it even after an intervening snapshot omitted it. Exceeding the per-registration
     /// history limit leaves the current snapshot intact. Bundled registrations are read-only.
     pub fn install(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
+        if source.git.is_some() {
+            let mut candidate = self.clone();
+            candidate.install_inner(id, source.clone())?;
+            for item in &source.items {
+                if candidate.conflicting(&item.key) {
+                    return Err(CommandError::InvalidParams("Conflicting Git revision".into()));
+                }
+                if let Some(part) = item.part() {
+                    candidate.resolve_part(&part.reference()).map_err(CommandError::InvalidParams)?;
+                }
+                if let Some(record) = item.manufacturer_part() {
+                    candidate.manufacturer_part(&record.reference()).map_err(CommandError::InvalidParams)?;
+                }
+            }
+            if source.assertions.iter().any(|(_, a)| candidate.assertion_conflicts.contains(&a.address)) {
+                return Err(CommandError::InvalidParams("Conflicting Git lifecycle assertion".into()));
+            }
+            *self = candidate;
+            return Ok(());
+        }
+        self.install_inner(id, source)
+    }
+
+    fn install_inner(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         self.check_writable(id).map_err(CommandError::InvalidParams)?;
         if !crate::board::definition::valid_id(id) {
             return Err(CommandError::InvalidParams("Invalid or reserved source ID".into()));
@@ -1719,10 +1776,12 @@ impl Catalog {
                     problems.push(format!("{}: {error}",item.file));
                 }
             }
-            json!({"source":id,"builtin":self.builtin.contains(id),"library":source.library,"name":source.name,"license":source.license,"available":self.source_available(id),"enabled":!self.disabled_builtin.contains(id),"problems":problems,
+            let mut row = json!({"source":id,"builtin":self.builtin.contains(id),"library":source.library,"name":source.name,"license":source.license,"available":self.source_available(id),"enabled":!self.disabled_builtin.contains(id),"problems":problems,
                 "symbols":source.items.iter().filter(|i|i.key.kind==Kind::Symbol).count(),"footprints":source.items.iter().filter(|i|i.key.kind==Kind::Footprint).count(),
                 "manufacturer_parts":source.items.iter().filter(|i|i.key.kind==Kind::ManufacturerPart).count(),"models":source.items.iter().filter(|i|i.key.kind==Kind::Model).count(),
-                "parts":source.items.iter().filter(|i|i.key.kind==Kind::Part).count(),"categories":source.items.iter().filter(|i|i.key.kind==Kind::Category).count()})
+                "parts":source.items.iter().filter(|i|i.key.kind==Kind::Part).count(),"categories":source.items.iter().filter(|i|i.key.kind==Kind::Category).count()});
+            if let Some(git) = &source.git {row["git"] = json!(git);}
+            row
         }));
         json!(sources)
     }

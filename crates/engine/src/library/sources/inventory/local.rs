@@ -16,12 +16,66 @@ struct Revision {
 pub(crate) struct LocalLibrary {
     format: String,
     items: Vec<Revision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    git_pins: Vec<GitPin>,
     /// Byte counts keyed by digest for external footprint assets. Locators stay on the bodies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     linked_sizes: BTreeMap<String, u64>,
     /// Preserve the exact identity required by a local part if optional STEP bytes are lost.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     packaged_sizes: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitPin {
+    key: Key,
+    repository: super::super::GitOrigin,
+    path: String,
+    definition_sha256: String,
+}
+
+impl Catalog {
+    /// Capture the new dependency closure inside the same undoable project publication.
+    /// A refresh or an unrelated edit must not relabel an existing project definition.
+    pub(crate) fn pin_git(&self, before: Option<&Project>, next: &mut Arc<Project>) {
+        if !self.sources.values().any(|s| s.git.is_some()) && next.local_library.git_pins.is_empty() {
+            return;
+        }
+        let Ok(inventory) = Inventory::from_project(next) else {
+            return;
+        };
+        let mut pins: BTreeMap<_, _> =
+            next.local_library.git_pins.iter().filter(|p| inventory.item(&p.key).is_some()).map(|p| (p.key.clone(), p.clone())).collect();
+        let prior = before.and_then(|p| Inventory::from_project(p).ok());
+        for entry in inventory.entries() {
+            let key = &entry.item.key;
+            if pins.contains_key(key) || prior.as_ref().is_some_and(|p| p.item(key).is_some()) {
+                continue;
+            }
+            let Some((id, index)) = self.index.get(key) else {
+                continue;
+            };
+            let source = &self.sources[id];
+            let Some(repository) = &source.git else {
+                continue;
+            };
+            if !self.source_available(id) || inventory.status(&entry.item, self) == "Conflict" {
+                continue;
+            }
+            let item = &source.items[*index];
+            pins.insert(
+                key.clone(),
+                GitPin { key: key.clone(), repository: repository.clone(), path: item.file.clone(), definition_sha256: format!("{:x}", item.digest) },
+            );
+        }
+        let pins: Vec<_> = pins.into_values().collect();
+        if next.local_library.git_pins != pins {
+            let local = Arc::make_mut(&mut Arc::make_mut(next).local_library);
+            local.format = LocalLibrary::FORMAT.into();
+            local.git_pins = pins;
+        }
+    }
 }
 
 impl LocalLibrary {
@@ -34,7 +88,7 @@ impl LocalLibrary {
         self.packaged_sizes.get(digest).copied()
     }
     pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.linked_sizes.is_empty() && self.packaged_sizes.is_empty()
+        self.items.is_empty() && self.git_pins.is_empty() && self.linked_sizes.is_empty() && self.packaged_sizes.is_empty()
     }
     /// Retain packaged geometry even when no placed component uses the edited revision.
     pub(crate) fn footprints(&self) -> impl Iterator<Item = Result<Arc<FootprintDefinition>, String>> + '_ {

@@ -1,0 +1,140 @@
+//! Desktop Git acquisition shares the folder worker slot and catalog generation guard.
+use super::*;
+use pcbcraft_storage::library::git::{Selection, Snapshot, fetch};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub(crate) const PREFIX: &str = "git-snapshot:";
+
+#[derive(Default, Debug)]
+pub(crate) struct State {
+    form: Option<Selection>,
+    pub(super) active: Option<Arc<Progress>>,
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Progress {
+    pub(super) cancelled: AtomicBool,
+    stage: Mutex<String>,
+}
+
+fn cache() -> Result<std::path::PathBuf, String> {
+    crate::native_cache::directory().map(|p| p.join("git-libraries")).ok_or_else(|| "No personal cache directory".into())
+}
+
+pub(super) fn reopen(text: &str) -> LoadResult {
+    let snapshot: Snapshot = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    Ok(Some((Arc::new(snapshot.reopen(&cache()?)?), Some(format!("{PREFIX}{text}")), false)))
+}
+
+impl Sources {
+    pub(crate) fn git_status(&self) -> serde_json::Value {
+        json!({"progress":self.git.active.as_ref().and_then(|p|p.stage.lock().ok().map(|s|s.clone())), "sources":self.statuses})
+    }
+
+    pub(crate) fn cancel_git(&self) -> Result<(), String> {
+        let progress = self.git.active.as_ref().ok_or("No Git operation is running")?;
+        progress.cancelled.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn start_git(
+        &mut self,
+        ctx: &egui::Context,
+        generation: u64,
+        source: String,
+        selection: Selection,
+        previous: Option<Snapshot>,
+    ) -> Result<(), String> {
+        if !self.can_add() {
+            return Err("A library operation is running".into());
+        }
+        selection.validate()?;
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.clone();
+        let state = Arc::new(Progress::default());
+        let worker = state.clone();
+        std::thread::Builder::new()
+            .name("pcbcraft-git-library".into())
+            .spawn(move || {
+                let result = cache()
+                    .and_then(|root| {
+                        fetch(&root, selection, previous.as_ref(), &worker.cancelled, |stage| {
+                            if let Ok(mut value) = worker.stage.lock() {
+                                *value = stage.to_owned();
+                            }
+                            ctx.request_repaint();
+                        })
+                    })
+                    .and_then(|(parsed, snapshot)| {
+                        let locator = format!("{PREFIX}{}", serde_json::to_string(&snapshot).map_err(|e| e.to_string())?);
+                        if locator.len() > MAX_PATH_BYTES {
+                            return Err(PATH_LIMIT_MESSAGE.into());
+                        }
+                        Ok(Some((Arc::new(parsed), Some(locator), false)))
+                    });
+                let _ = send.send(result);
+                ctx.request_repaint();
+            })
+            .map_err(|e| e.to_string())?;
+        self.git.active = Some(state);
+        let previous_status = self.statuses.insert(source.clone(), "Fetching Git library…".into());
+        self.job = Some(Job { generation, installing: false, source, previous_status, receive, picked: None, empty: None });
+        Ok(())
+    }
+
+    pub(crate) fn refresh_git(&mut self, ctx: &egui::Context, generation: u64, source: String, text: &str) -> Result<(), String> {
+        let snapshot: Snapshot = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        self.start_git(ctx, generation, source, snapshot.selection.clone(), Some(snapshot))
+    }
+}
+
+impl PcbApp {
+    pub(crate) fn connect_git(&mut self, ctx: &egui::Context, selection: Selection) -> Result<(), String> {
+        if self.library_mutation_busy() {
+            return Err("Finish the library operation first".into());
+        }
+        selection.validate()?;
+        let id = self.library_sources.next_source(&self.session);
+        self.library_sources.start_git(ctx, self.session.libraries().generation(), id, selection, None)
+    }
+
+    pub(crate) fn show_git_form(&mut self) {
+        self.library_sources.git.form = Some(Selection { origin: String::new(), reference: "refs/heads/main".into(), folder: String::new() });
+    }
+
+    pub(crate) fn git_panel(&mut self, ui: &mut egui::Ui) {
+        if let Some(active) = &self.library_sources.git.active {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                if let Ok(stage) = active.stage.lock() {
+                    ui.label(stage.as_str());
+                }
+                if ui.button("Cancel fetch").clicked() {
+                    let _ = self.library_sources.cancel_git();
+                }
+            });
+        }
+        let Some(mut form) = self.library_sources.git.form.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut connect = false;
+        egui::Window::new("Connect Git library").open(&mut open).show(ui.ctx(), |ui| {
+            ui.label("HTTPS URL or absolute repository path (no credentials)");
+            ui.text_edit_singleline(&mut form.origin);
+            ui.label("Branch (refs/heads/…) or tag (refs/tags/…)");
+            ui.text_edit_singleline(&mut form.reference);
+            ui.label("Library subfolder (optional)");
+            ui.text_edit_singleline(&mut form.folder);
+            connect = ui.button("Fetch library").clicked();
+        });
+        if connect {
+            self.message = self.connect_git(ui.ctx(), form).err();
+        } else if open {
+            self.library_sources.git.form = Some(form);
+        }
+    }
+}

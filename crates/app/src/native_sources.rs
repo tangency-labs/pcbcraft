@@ -1,5 +1,7 @@
 //! Source registration and background loading are application services, separate from project files.
 use crate::PcbApp;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod git;
 pub(crate) mod items;
 pub(super) mod lifecycle;
 use pcbcraft_engine::library::sources::{self, NativeSource};
@@ -72,6 +74,8 @@ pub(super) struct Sources {
     pub(super) registered: Vec<Registration>,
     pending: Vec<Registration>,
     job: Option<Job>,
+    #[cfg(not(target_arch = "wasm32"))]
+    git: git::State,
     pub(super) statuses: std::collections::BTreeMap<String, String>,
     /// Display names for sources whose first read failed before they were registered.
     pub(super) failed_names: std::collections::BTreeMap<String, String>,
@@ -179,6 +183,11 @@ impl Sources {
         std::thread::Builder::new()
             .name("pcbcraft-native-library".into())
             .spawn(move || {
+                if let Some(text) = path.strip_prefix(git::PREFIX) {
+                    let _ = send.send(git::reopen(text));
+                    ctx.request_repaint();
+                    return;
+                }
                 let root = std::path::Path::new(&path);
                 let writable = pcbcraft_storage::library::writable(root);
                 let result = pcbcraft_storage::library::load(root).map(|source| Some((Arc::new(source), Some(path), writable)));
@@ -380,6 +389,14 @@ impl Sources {
     fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
         let result = self.job.as_ref().map(|job| job.receive.try_recv());
         if let Some(result) = result {
+            #[cfg(not(target_arch = "wasm32"))]
+            let active = if matches!(&result, Err(TryRecvError::Empty)) { None } else { self.git.active.take() };
+            #[cfg(not(target_arch = "wasm32"))]
+            let result = if active.as_ref().is_some_and(|p| p.cancelled.load(std::sync::atomic::Ordering::Relaxed)) { Ok(Ok(None)) } else { result };
+            #[cfg(not(target_arch = "wasm32"))]
+            let preserve = active.is_some();
+            #[cfg(target_arch = "wasm32")]
+            let preserve = false;
             match result {
                 Ok(result) => {
                     if let Some(job) = self.job.take()
@@ -416,7 +433,7 @@ impl Sources {
                                             }
                                         }
                                         Err(error) => {
-                                            if !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
+                                            if !preserve && !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
                                                 session.mark_library_unavailable(&job.source);
                                             }
                                             if let Some(name) = picked {
@@ -439,7 +456,9 @@ impl Sources {
                                 }
                             }
                             Err(error) => {
-                                session.mark_library_unavailable(&job.source);
+                                if !preserve {
+                                    session.mark_library_unavailable(&job.source);
+                                }
                                 if let Some(name) = picked {
                                     self.failed_names.insert(job.source.clone(), name);
                                 }
@@ -458,7 +477,9 @@ impl Sources {
                             ctx.request_repaint();
                             return;
                         }
-                        session.mark_library_unavailable(&job.source);
+                        if !preserve {
+                            session.mark_library_unavailable(&job.source);
+                        }
                         self.statuses.insert(job.source, "Library reader disconnected".into());
                     }
                 }

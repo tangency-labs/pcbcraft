@@ -419,6 +419,7 @@ impl PcbApp {
         ];
         let mut action = None;
         let mut acquisition = None;
+        let mut connect_git = false;
         let mut authoring_action = None;
         let selected = self.views.active.library.as_ref().and_then(|state| state.selected.as_ref()).is_some_and(|key| {
             matches!(key.kind, Kind::Symbol | Kind::Footprint | Kind::Part | Kind::ManufacturerPart)
@@ -470,7 +471,8 @@ impl PcbApp {
                         if shown == 0 && index == 0 {
                             add_triggered = trigger.clicked();
                             egui::Popup::menu(trigger).frame(menu::frame()).show(|ui| {
-                                let (folder, bundle) = chrome::add_choices(ui);
+                                let (folder, bundle, git) = chrome::add_choices(ui);
+                                connect_git = git;
                                 if folder || bundle {
                                     acquisition = Some(folder);
                                 }
@@ -574,6 +576,10 @@ impl PcbApp {
         // looks current; the action sets its own notice or message when it has something to say.
         if acquisition.is_some() || authoring_action.is_some() || action.is_some() {
             self.library_editors.notice = None;
+        }
+        if connect_git {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.show_git_form();
         }
         if let Some(folder) = acquisition {
             self.message = self.acquire_library(ui.ctx(), None, folder, None).err();
@@ -838,6 +844,13 @@ impl PcbApp {
                 if let Some(source) = source {
                     let registration = self.library_sources.registered.iter().find(|r| r.source == source).cloned();
                     #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(text) = registration.as_ref().and_then(|r| r.path.strip_prefix(crate::native_sources::git::PREFIX)) {
+                        if matches!(action, Action::Relocate) {
+                            return Err("Remove the Git registration and connect the new repository instead".into());
+                        }
+                        return self.library_sources.refresh_git(ctx, self.session.libraries().generation(), source, text);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     if matches!(action, Action::Refresh)
                         && let Some(registration) = registration
                     {
@@ -913,6 +926,19 @@ impl PcbApp {
             return self.begin_library_item_delete(ctx, &source, &key);
         }
         if id == "app.library_source" {
+            if params["action"] == "cancel_git" {
+                return self.library_sources.cancel_git();
+            }
+            if params["action"] == "git" {
+                return self.connect_git(
+                    ctx,
+                    pcbcraft_storage::library::git::Selection {
+                        origin: params["origin"].as_str().ok_or("Specify the repository origin")?.into(),
+                        reference: params["reference"].as_str().ok_or("Specify a branch or tag")?.into(),
+                        folder: params["folder"].as_str().unwrap_or_default().into(),
+                    },
+                );
+            }
             let action = match params["action"].as_str() {
                 Some("new") => Action::NewLibrary,
                 Some("add") => Action::Add,
@@ -1039,6 +1065,8 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.library_checks.panel(ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.git_panel(ui);
         self.part_update_actions(ui);
         self.part_document_tabs(ui, &mut state);
         // Move the runtime panel out temporarily: Clone intentionally drops live drags.

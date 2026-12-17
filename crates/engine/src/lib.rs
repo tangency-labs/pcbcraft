@@ -11120,6 +11120,8 @@ impl Session {
         let setup_preview = self.setup_preview.take();
         let redo = std::mem::take(&mut self.redo);
         let revision = self.revision;
+        let mut project = project;
+        self.libraries.pin_git(self.project.as_deref(), &mut project);
         let previous = self.project.replace(project);
         self.undo.push(HistoryEntry::Project(previous));
         self.revision = (revision + 1).max(highest);
