@@ -51,6 +51,9 @@ pub fn preference(options: &[OsString]) -> Option<Option<Side>> {
 /// and the package stays at `output`, so a second run refuses it until it is removed.
 pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Side>) -> Result<Outcome, String> {
     let replaced = replaced_package(ours, output)?;
+    if replaced.is_none() {
+        outside_inputs(output, [base, ours, theirs])?;
+    }
     let our_documents = match &replaced {
         Some(package) => documents(ours, decode_packed(&package.bytes)?.project)?,
         None => read(ours)?,
@@ -85,6 +88,29 @@ fn read(path: &Path) -> Result<Documents, String> {
 /// `project`, read from `path`, in the current document formats.
 fn documents(path: &Path, project: Arc<Project>) -> Result<Documents, String> {
     prepare_opened(project).and_then(encode_documents).map_err(|error| format!("could not read {}: {error}", path.display()))
+}
+
+/// Refuse a new `output` inside any input project folder, where the next open of that project
+/// would find an unexpected file or a second entry point. The nearest existing folder above
+/// `output` is resolved, following symbolic links, and compared with each resolved folder input;
+/// package inputs have no folder to protect. An unresolvable path is an error.
+fn outside_inputs(output: &Path, inputs: [&Path; 3]) -> Result<(), String> {
+    let resolve = |path: &Path| fs::canonicalize(path).map_err(|error| format!("could not open {}: {error}", path.display()));
+    let mut above = output.parent();
+    let parent = loop {
+        match above {
+            Some(folder) if folder.as_os_str().is_empty() => break resolve(Path::new("."))?,
+            Some(folder) if fs::metadata(folder).is_ok() => break resolve(folder)?,
+            Some(folder) => above = folder.parent(),
+            None => break resolve(Path::new("."))?,
+        }
+    };
+    for input in inputs.into_iter().filter(|input| input.is_dir()) {
+        if parent.starts_with(resolve(input)?) {
+            return Err(format!("{} is inside the input project {}; choose an output outside it", output.display(), input.display()));
+        }
+    }
+    Ok(())
 }
 
 /// The package a merge writes back to, with the bytes it was read as.

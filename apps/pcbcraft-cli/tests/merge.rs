@@ -255,3 +255,37 @@ fn an_unchanged_package_is_still_checked_under_its_writer_lock() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(fs::read(path("ours.pc")).unwrap(), ours);
 }
+
+/// A new output inside an input project folder is refused before anything is written, directly,
+/// below a folder that does not exist yet, and through a symbolic link, because that project
+/// would no longer open. A sibling output is still written.
+#[test]
+fn an_output_inside_an_input_folder_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let base = base();
+    for (name, session) in [("base", open(&base)), ("ours", with_part(&base, 1, "R10")), ("theirs", with_part(&base, 2, "R20"))] {
+        pcbcraft_storage::conversion::create(session.snapshot().unwrap(), &path(name), pcbcraft_engine::persistence::Encoding::Json).unwrap();
+    }
+    let listing = |name: &str| {
+        let mut names: Vec<_> = fs::read_dir(path(name)).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before: Vec<_> = ["base", "ours", "theirs"].map(listing).into();
+    #[allow(unused_mut)]
+    let mut outputs = vec!["ours/merged.pc", "theirs/new/merged", "base/merged"];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(path("ours"), path("link")).unwrap();
+        outputs.push("link/merged.pc");
+    }
+    for output in outputs {
+        let result = run(dir.path(), &["merge", "base", "ours", "theirs", output]);
+        assert_eq!(result.status.code(), Some(1), "{output}: {}", text(&result.stderr));
+        assert!(text(&result.stderr).contains("is inside the input project"), "{output}: {}", text(&result.stderr));
+    }
+    assert_eq!(before, Vec::from(["base", "ours", "theirs"].map(listing)));
+    let output = run(dir.path(), &["merge", "base", "ours", "theirs", "merged.pc"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+}
