@@ -36215,8 +36215,15 @@
               "relocate",
               "remove",
               "delete",
-              "export"
+              "export",
+              "git",
+              "cancel_git"
             ],
+            "type": "string"
+          },
+          "folder": {
+            "maxLength": 512,
+            "minLength": 1,
             "type": "string"
           },
           "library_id": {
@@ -36234,8 +36241,18 @@
             "minLength": 1,
             "type": "string"
           },
+          "origin": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
           "path": {
             "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reference": {
+            "maxLength": 256,
             "minLength": 1,
             "type": "string"
           },
