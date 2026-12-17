@@ -5588,7 +5588,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: design_rules::CREATE,
         title: "Create Design Rule",
-        summary: "Add a scoped project design rule in one undo step, with a fresh stable UUID.",
+        summary: "Add a scoped project design rule. Assigns a fresh stable UUID in one undo step.",
         params: &[
             EXPECTED_REVISION,
             Param {
@@ -5602,7 +5602,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: design_rules::UPDATE,
         title: "Update Design Rule",
-        summary: "Replace a rule's authored fields in one undo step, keeping its UUID and increasing its revision only on change.",
+        summary: "Replace a design rule's authored fields. Keeps its UUID and increases its revision only on change.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
@@ -5612,7 +5612,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: design_rules::REMOVE,
         title: "Remove Design Rule",
-        summary: "Remove one project design rule in one undo step.",
+        summary: "Remove a project design rule. Undo restores it in one step.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "rule", kind: ParamKind::DesignRuleId, required: true, summary: "Stable rule UUID from inspection" },
@@ -5621,7 +5621,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: design_rules::INSPECT,
         title: "Inspect Design Rules",
-        summary: "Read the project's design rules without changing history.",
+        summary: "List the project's design rules. Returns the revision without changing history.",
         params: &[],
     },
     Command {
