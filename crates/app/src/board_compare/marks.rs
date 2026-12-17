@@ -167,7 +167,7 @@ fn chords(center: Point, start: Point, end: Point, direction: Direction) -> Vec<
     std::iter::once(start).chain(between).chain([end]).collect()
 }
 
-/// Draw one mark over the board. Objects that are gone and earlier places are dashed, so the
+/// Draw one mark over the board. Old places are dashed (hollow for subpixel paths), so the
 /// colour is not the only difference. `chosen` marks are drawn at full strength.
 pub(crate) fn paint(painter: &Painter, camera: &Camera, canvas: Rect, hidden: &BTreeSet<String>, mark: &Mark, tone: Tone, chosen: bool) {
     if mark.hidden(hidden) {
@@ -182,9 +182,13 @@ pub(crate) fn paint(painter: &Painter, camera: &Camera, canvas: Rect, hidden: &B
         if !canvas.intersects(bounds.expand(stroke.width)) {
             return;
         }
-        // A short segment or a whole ring can collapse to one screen point.
+        // A collapsed path has no room for dashes. Keep old places hollow and new ones solid.
         if bounds.width().max(bounds.height()) < 1. {
-            painter.circle_filled(bounds.center(), stroke.width, color);
+            if tone.dashed() {
+                painter.circle_stroke(bounds.center(), 2. * stroke.width, stroke);
+            } else {
+                painter.circle_filled(bounds.center(), stroke.width, color);
+            }
             return;
         }
         if tone.dashed() {

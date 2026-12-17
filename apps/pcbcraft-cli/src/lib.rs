@@ -1161,22 +1161,40 @@ mod tests {
         let min = Point { x_nm: -500_000_000, y_nm: -500_000_000 };
         let max = Point { x_nm: 500_000_000, y_nm: 500_000_000 };
         let view = LayoutView { region: Some([min, max]), ..Default::default() };
-        let reference = render_comparison(&read_copy(&earlier).unwrap(), &project, target, &view, [160, 160]).unwrap();
+        let original = read_copy(&earlier).unwrap();
+        let added = render_comparison(&original, &project, target, &view, [160, 160]).unwrap();
         let plain = render_layout(project.board_view(target).unwrap(), &view, [160, 160]).unwrap();
         // Sample the mark and its surroundings against a fixed reference mask.
         let samples = [74, 80, 86];
-        let mask = samples.map(|y| samples.map(|x| if reference.image.pixel(x, y) == plain.image.pixel(x, y) { b'.' } else { b'+' }));
+        let mask = samples.map(|y| samples.map(|x| if added.image.pixel(x, y) == plain.image.pixel(x, y) { b'.' } else { b'+' }));
         assert_eq!(mask, [*b"...", *b".+.", *b"..."]);
-        let [red, green, blue, _] = reference.image.pixel(80, 80).unwrap();
-        assert!(green > red && green > blue);
+        // Reverse the comparison: the old location has a visible rim and an empty centre.
+        let removed = render_comparison(&project, &original, target, &view, [160, 160]).unwrap();
+        let empty = render_layout(original.board_view(target).unwrap(), &view, [160, 160]).unwrap();
+        assert_eq!(removed.image.pixel(80, 80), empty.image.pixel(80, 80));
+        assert_ne!(removed.image.pixel(82, 80), empty.image.pixel(82, 80));
         let mut cli = CliHeadless::new(session);
         let request = json!({"command": RENDER_LAYOUT_COMMAND, "params": {"compare_to": earlier, "width": 160, "height": 160,
             "region": {"min": min, "max": max}}});
         let reply = pcbcraft_mcp::call_tool(&mut cli, "execute", &request, None);
         assert_eq!(
             reply["content"].as_array().and_then(|items| items.first()).and_then(|item| item.get("data")),
-            Some(&json!(reference.image.to_png_base64().unwrap()))
+            Some(&json!(added.image.to_png_base64().unwrap()))
         );
+        // The reply above encodes these exact pixels. Check against a hand-authored light
+        // canvas and green dot, allowing antialiasing only around the dot's solid core.
+        let reference = board_snapshot::Image::from_png(include_bytes!("../tests/snapshots/added-0402.png")).unwrap();
+        for y in 0..160 {
+            for x in 0..160 {
+                let core = (79..=80).contains(&x) && (79..=80).contains(&y);
+                if !core && (78..=81).contains(&x) && (78..=81).contains(&y) {
+                    continue;
+                }
+                let actual = added.image.pixel(x, y).unwrap();
+                let expected = reference.pixel(x, y).unwrap();
+                assert!(actual.into_iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 12), "at {x},{y}: {actual:?} vs {expected:?}");
+            }
+        }
         let mut reader =
             CliHeadless::new(headless(SessionScope::ReadOnly, Some(&entry), Some(load_project(&entry, SessionScope::ReadOnly).unwrap())));
         assert_eq!(error_code(&pcbcraft_mcp::call_tool(&mut reader, "execute", &request, None)), "out_of_scope");
