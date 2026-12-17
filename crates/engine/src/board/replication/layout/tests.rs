@@ -538,6 +538,23 @@ fn a_kept_via_without_its_net_is_refused() {
     assert!(error.contains("cannot be assigned"), "{error}");
 }
 
+/// A via that one target added without needing contact, and that a later target kept needing it,
+/// is refused when nothing gives it the net.
+#[test]
+fn an_added_via_kept_by_a_stricter_target_is_refused() {
+    let (mut session, _, items) = channels(1);
+    run(&mut session, crate::ADD_VIA, json!({"at":p(70 * MM, 70 * MM)})).unwrap();
+    let view = view(&session);
+    let alone = view.vias().iter().find(|via| !items["vias"].as_array().unwrap().contains(&json!(via.id))).unwrap().id;
+    let source = view.vias().iter().find(|via| via.id != alone).unwrap().id;
+    let mut copied = Copied::default();
+    copied.added.insert(alone, Copy { source, target: 0, net: 0, needs_contact: false });
+    assert!(check_copied_nets(view, &copied).is_ok());
+    copied.keep_via(alone, Copy { source, target: 1, net: 0, needs_contact: true });
+    let error = check_copied_nets(view, &copied).unwrap_err().to_string();
+    assert!(error.contains("cannot be assigned") && error.contains("target 2"), "{error}");
+}
+
 /// Copies that share a kept via need its contacts as soon as one of them does, in either order.
 #[test]
 fn a_shared_via_keeps_the_stricter_need() {
