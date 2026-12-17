@@ -1,4 +1,4 @@
-//! Prepare one all-or-nothing edit for a selection of non-geometric library updates.
+//! Prepare one all-or-nothing edit for a selection of library updates that keep every connection.
 use super::{Catalog, Inventory, Key, Kind, inspect_revision, latest_key};
 use crate::{CommandError, Project, Session, board::assignment::component_ids, part_instances::Selection, schematic::SymbolDefinition};
 use serde_json::{Value, json};
@@ -95,14 +95,18 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
         } else {
             let next = loaded.symbol().ok_or("The candidate is not a symbol.")?;
             let old = &instance.definition;
-            if !same_symbol_structure(old, &next) {
-                return Err(invalid("The update changes symbol structure or electrical semantics; only name and default value are supported."));
+            if let Some(reason) = old.connection_change(&next) {
+                return Err(invalid(&format!("The update changes connections: {reason}.")));
+            }
+            if let Some(part) = metadata_change(old, &next) {
+                return Err(invalid(&format!("The update changes {part}; only the drawing, name and default value may change.")));
             }
             let fields = changed_text([("name", &old.name, &next.name), ("default_value", &old.value, &next.value)]);
             (Replacement::Symbol(next), fields)
         };
+        let drawing_changed = matches!(&replacement, Replacement::Symbol(next) if drawing_changed(&instance.definition, next));
         changes.push(json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,
-            "digest":discovery["latest_digest"],"fields":fields}));
+            "digest":discovery["latest_digest"],"fields":fields,"drawing_changed":drawing_changed}));
         replacements.insert(id, replacement);
     }
 
@@ -134,20 +138,29 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
     Ok((candidate, changes))
 }
 
-/// Require structural and semantic equality aside from the revision, name and default value.
-/// Attribution, including the symbol's own `source`, must also match.
-/// Even a default change leaves the instance's already-authored value alone.
-fn same_symbol_structure(old: &SymbolDefinition, next: &SymbolDefinition) -> bool {
-    old.format_version == next.format_version
-        && old.provenance == next.provenance
-        && old.source == next.source
-        && old.behavior == next.behavior
-        && old.simulation == next.simulation
-        && old.defaults == next.defaults
-        && old.category == next.category
-        && old.reference_prefix == next.reference_prefix
-        && old.pins == next.pins
-        && old.units == next.units
+/// Which part of the definition outside its connections and drawing differs, or `None` when only
+/// the revision, format, name or default value does. Attribution includes the symbol's own
+/// `source`. Expects definitions that passed [`SymbolDefinition::connection_change`], so their
+/// pins pair up. Even a default change leaves the instance's already-authored value alone.
+fn metadata_change(old: &SymbolDefinition, next: &SymbolDefinition) -> Option<&'static str> {
+    let same_pin_names = old.pins.iter().map(|pin| &pin.name).eq(next.pins.iter().map(|pin| &pin.name));
+    let parts = [
+        (same_pin_names, "pin names"),
+        (old.reference_prefix == next.reference_prefix, "the reference prefix"),
+        (old.defaults == next.defaults, "the default fields"),
+        (old.category == next.category, "the category"),
+        (old.simulation == next.simulation, "the simulation model"),
+        (old.provenance == next.provenance && old.source == next.source, "the attribution"),
+    ];
+    parts.into_iter().find_map(|(same, part)| (!same).then_some(part))
+}
+
+/// Whether the symbol looks different on the sheet: its strokes, or a pin's lead and labels.
+fn drawing_changed(old: &SymbolDefinition, next: &SymbolDefinition) -> bool {
+    old.units
+        .iter()
+        .zip(&next.units)
+        .any(|(old, next)| old.drawing != next.drawing || !old.pins.iter().map(|pin| &pin.appearance).eq(next.pins.iter().map(|pin| &pin.appearance)))
 }
 
 /// Include only text that actually changes; exact from/to pins describe a revision-only update.
