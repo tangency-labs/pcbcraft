@@ -4487,6 +4487,7 @@ fn fabrication_variant_changes_only_x3_and_manifest() {
     let _r2_symbol = add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 0);
     let r2_component = s.project().unwrap().components().last().unwrap().id();
     let _r3_symbol = add_assembly_resistor(&mut s, 20_000_000, p(15_000_000, 14_000_000), 90);
+    let r3_component = s.project().unwrap().components().last().unwrap().id();
     // Add routed copper, a via, and board-level top silkscreen so every bare-board layer has content.
     let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
     route_with_vias(&mut s, front, &[p(2_000_000, 2_000_000), p(5_000_000, 2_000_000), p(5_000_000, 5_000_000)], &[(1, back)]).unwrap();
@@ -4521,6 +4522,12 @@ fn fabrication_variant_changes_only_x3_and_manifest() {
     s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant": variant_b, "population": {&r2_component: false}, "expected_revision": s.revision()}))
         .unwrap();
 
+    s.apply(
+        crate::SET_VARIANT_OVERRIDES,
+        &json!({"variant": variant_b, "overrides": {&r3_component: {"value": "4k7"}}, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
     let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
     let base = s.export_fabrication(&json!({})).unwrap();
     let base_null = s.export_fabrication(&json!({"variant": null})).unwrap();
@@ -4548,7 +4555,11 @@ fn fabrication_variant_changes_only_x3_and_manifest() {
     let asm_top_b = &by_name(&cfg_b, "-Assembly_Top.gbr").contents;
     assert!(asm_top_base.contains("%TO.C,R2*%\n") && asm_top_base.contains("%TO.C,R3*%\n"));
     assert!(!asm_top_b.contains("R2"), "Variant B omits R2 from X3 top assembly");
-    assert!(asm_top_b.contains("%TO.C,R3*%\n"), "Variant B keeps R3 in X3 top assembly");
+    let assembly = s.export_assembly(&json!({"variant": variant_b})).unwrap();
+    let placement = &by_name(&assembly, "-Placement.csv").contents;
+    let value = placement.lines().find_map(|line| line.strip_prefix("R3,")).unwrap().split(',').next().unwrap();
+    assert_eq!(value, "4k7");
+    assert!(asm_top_b.contains(&format!("%TO.C,R3*%\n%TO.CVal,{value}*%\n")), "R3 agrees with the variant placement file");
     assert_eq!(by_name(&cfg_b, "-Assembly_Bottom.gbr"), by_name(&cfg_base, "-Assembly_Bottom.gbr"));
     let unchanged = |files: &[Output]| files.iter().filter(|file| !file.name.ends_with("-Assembly_Top.gbr")).cloned().collect::<Vec<_>>();
     assert_eq!(unchanged(&cfg_b), unchanged(&cfg_base));

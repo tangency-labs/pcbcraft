@@ -11,7 +11,7 @@ use crate::{
     },
     library::parts::{ManufacturerPart, Package},
     library_graphics::Geometry,
-    schematic::Point,
+    schematic::{PartInstance, Point},
 };
 use std::{collections::BTreeMap, fmt::Write as _};
 
@@ -67,14 +67,7 @@ impl BoardView<'_> {
                 continue;
             }
             let part = project.components.get(&placement.component);
-            let historical = project.board.baseline.as_ref().and_then(|board| board.components.get(&placement.component));
-            let (reference, value) = if let Some(part) = part {
-                (part.reference(), part.display_value())
-            } else if let Some(historical) = historical {
-                (historical.reference.as_str(), historical.display_value())
-            } else {
-                return Err(format!("Placement {} has no part reference.", placement.id));
-            };
+            let reference = placement.reference_on(project).ok_or_else(|| format!("Placement {} has no part reference.", placement.id))?;
             if let Some(first) = references.insert(reference, placement.id) {
                 return Err(format!("Duplicate Gerber reference {reference:?} on placements footprint-{first} and footprint-{}.", placement.id));
             }
@@ -87,7 +80,11 @@ impl BoardView<'_> {
                     "Component {reference} is placed without a footprint definition, so its Gerber X3 assembly layer cannot be generated."
                 ));
             }
-            let (package, manufacturer) = package_metadata(placement, part.and_then(|part| part.part.as_ref()));
+            // Keep the placement and reference, but list the same part as the BOM and placement CSV.
+            let effective = part.zip(variant).map(|(part, build)| build.effective(part)).transpose()?;
+            let listed = effective.as_deref().or(part);
+            let value = listed.map_or_else(|| placement.display_value(project), PartInstance::display_value);
+            let (package, manufacturer) = package_metadata(placement, listed.and_then(|part| part.part.as_ref()));
             let at = frame.to_output(self.assembly_centroid(placement));
             // Ucamco rev. 2026.05 §5.6.16 defines an IPC-7351B zero, not the library zero.
             // The pinned footprint has no such datum, so don't emit .CRot.
@@ -96,8 +93,11 @@ impl BoardView<'_> {
             let body = &mut writer.body;
             attribute(body, ".C", reference);
             if let Some(manufacturer) = manufacturer {
-                attribute(body, ".CMfr", &manufacturer.manufacturer);
-                attribute(body, ".CMPN", &manufacturer.mpn);
+                // Explicit ordering overrides take precedence even over a substitute's record.
+                let fields = variant.and_then(|build| build.overrides.get(&placement.component));
+                let overridden = |key: &str| fields.and_then(|fields| fields.get(key));
+                attribute(body, ".CMfr", overridden("manufacturer").unwrap_or(&manufacturer.manufacturer));
+                attribute(body, ".CMPN", overridden("manufacturer_part_number").unwrap_or(&manufacturer.mpn));
             }
             attribute(body, ".CVal", &value);
             if let Some(definition) = definition {
