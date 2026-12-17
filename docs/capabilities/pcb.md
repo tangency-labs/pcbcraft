@@ -100,6 +100,20 @@
   or footprints that [share chosen properties](../pcb/select-matching.md) with one object.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- Reviewable routing proposals (engine API `board::routing_proposal::RoutingProposal`) project added tracks
+  and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
+  against the captured snapshot without editing, and commit all added copper in a single undo
+  step. The overlay report follows declared and contacted nets through both new and existing
+  routes and checks class spacing even for the first assigned via on an unplaced net. A via
+  inside an authored zone on any layer needs an explicit net unless the completed route already
+  gives it one. A source hint alone cannot supply that connection. Recapture after removing or refilling pours
+  before previewing a candidate. Apply checks the final copper against source net intent (not
+  display labels). It rejects new net connections to unassigned pads and bridges between separate
+  unassigned pad islands, including through existing stubs. It requires current authority, matching
+  board limits, free via centers and a closed outline with resolved footprint cutouts. Shorts, new
+  violations and incomplete DRC comparisons prevent publication.
+  Diagnostic rule overrides can be previewed but cannot change the limits used for apply.
+  Removing pours after apply keeps them off through undo and redo until an explicit refill.
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
   same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
   of `pcb.add_tracks`. It has no canvas tool yet.
@@ -116,20 +130,6 @@
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
-- Reviewable routing proposals (board::routing_proposal::RoutingProposal) project added tracks
-  and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
-  against the captured snapshot without editing, and commit all added copper in a single undo
-  step. The overlay report follows declared and contacted nets through both new and existing
-  routes and checks class spacing even for the first assigned via on an unplaced net. A via
-  inside an authored zone on any layer needs an explicit net unless the completed route already
-  gives it one. A source hint alone cannot supply that connection. Recapture after removing or refilling pours
-  before previewing a candidate. Apply checks the final copper against source net intent (not
-  display labels). It rejects new net connections to unassigned pads and bridges between separate
-  unassigned pad islands, including through existing stubs. It requires current authority, matching
-  board limits, free via centers and a closed outline with resolved footprint cutouts. Shorts, new
-  violations and incomplete DRC comparisons prevent publication.
-  Diagnostic rule overrides can be previewed but cannot change the limits used for apply.
-  Removing pours after apply keeps them off through undo and redo until an explicit refill.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
   per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
