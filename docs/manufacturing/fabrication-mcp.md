@@ -38,7 +38,8 @@ validates board and file generation, not ZIP construction; `execute` also return
 `fabrication.manifest` for the same captured files and `fabrication.drill_chart`.
 Its `rows` list every tool of each returned drill file, plated file first, in
 declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
-`diameter_nm`, `size_mm` as the tool declaration writes it and the hole `count`.
+`diameter_nm` and `size_mm`, the tool's diameter as the declaration writes it (holes that round
+to the same 0.001 mm size share one tool) and the hole `count`.
 The rows are built from the same holes as the drill files, so their counts always
 match the files' hits. `fabrication.outline` describes the board edge the outline
 file draws, in the same output frame: `contours` lists every closed Board Outline

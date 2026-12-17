@@ -172,6 +172,8 @@ pub(crate) enum Click {
     InvalidNoConnect,
     CancelNoConnect,
     ToolAction(ToolAction, egui::Context),
+    /// Open the library symbol pinned by this placed symbol beside the schematic.
+    EditLibrarySymbol(String, egui::Context),
     GrabField(fields::Drag),
     RotateField(fields::Drag),
     EditField(fields::Drag),
@@ -261,7 +263,7 @@ pub(crate) struct PartDrag {
 /// is drawn unrotated and without labels. A shared minimum preview extent keeps small symbols
 /// from growing disproportionately large across the catalog.
 pub(crate) fn paint_preview(painter: &Painter, definition: &SymbolDefinition, rect: Rect, color: egui::Color32) {
-    paint_preview_transformed(painter, definition, rect, color, 1.0, egui::Vec2::ZERO);
+    paint_preview_transformed(painter, definition, rect, color, 1.0, egui::Vec2::ZERO, None);
 }
 
 /// The same fitted native symbol can be inspected through a view-only zoom and pan.
@@ -273,11 +275,21 @@ pub(crate) fn paint_preview_transformed(
     color: egui::Color32,
     zoom: f32,
     pan: egui::Vec2,
+    reference: Option<&str>,
 ) {
     let bounds = grid_bounds(definition.default_unit(), 0, false);
-    let extent = bounds.size().max(theme::SCHEMATIC_PREVIEW_EXTENT);
+    // Include the example label in Fit so it follows the symbol through pan and zoom.
+    let mut fitted = bounds;
+    if reference.is_some() {
+        fitted.min.y -= 2.0;
+    }
+    let extent = fitted.size().max(theme::SCHEMATIC_PREVIEW_EXTENT);
     let step = (rect.width() / extent.x).min(rect.height() / extent.y).min(theme::SCHEMATIC_PREVIEW_MAX_STEP) * zoom;
-    let center = rect.center() + pan - bounds.center().to_vec2() * step;
+    let center = rect.center() + pan - fitted.center().to_vec2() * step;
+    if let Some(reference) = reference {
+        let at = center + egui::vec2(bounds.center().x, bounds.min.y - 1.0) * step;
+        painter.text(at, egui::Align2::CENTER_CENTER, reference, egui::FontId::proportional(step * 1.25), color);
+    }
     paint_symbol(
         painter,
         definition.default_unit().graphics(),
@@ -372,6 +384,7 @@ pub(crate) enum SymbolAction {
 /// `filters` restricts item picking, boxes and context menus without disabling explicit drawing tools.
 /// Navigation authority is separate from authoring input, allowing a read-only clipboard ghost
 /// to pan/zoom without enabling picking, tools or model edits.
+/// `library` decides whether a symbol's menu can open its library item; without it the row is left out.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show(
     ui: &mut Ui,
@@ -404,6 +417,7 @@ pub(crate) fn show(
     label: &str,
     editing: Option<&crate::inline_text::Target>,
     keymap: &crate::keymap::Keymap,
+    library: Option<crate::library_editors::placed::Access<'_>>,
 ) -> Option<Click> {
     let rect = ui.available_rect_before_wrap();
     // Remember the committed snapshot before previews can shadow `project`, so a transient
@@ -1153,6 +1167,9 @@ pub(crate) fn show(
                 {
                     return Some(click);
                 }
+                if library.is_some() && !selected.symbols.is_empty() {
+                    crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Symbol, Some("Select one symbol first."));
+                }
                 return MenuItem::new("Delete selected items")
                     .tool_icon(ToolIcon::Delete)
                     .shortcut("Del")
@@ -1194,6 +1211,14 @@ pub(crate) fn show(
                 ("Delete", ToolIcon::Delete, "Del", SymbolAction::Delete),
             ];
             rows.into_iter().find_map(|(label, icon, key, action)| {
+                if action == SymbolAction::Delete
+                    && let Some(library) = library
+                {
+                    let refusal = library.symbol(project, &id).err();
+                    if crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Symbol, refusal.as_deref()) {
+                        return Some(Click::EditLibrarySymbol(id.clone(), ui.ctx().clone()));
+                    }
+                }
                 let row = MenuItem::new(label)
                     .tool_icon(icon)
                     .shortcut(key)

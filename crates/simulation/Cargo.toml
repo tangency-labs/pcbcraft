@@ -12,8 +12,8 @@ workspace = true
 
 [dependencies]
 pcbcraft-engine = { workspace = true }
-dune-core = { version = "=0.8.2", default-features = false, features = ["solver-faer"] }
-dune-netlist = "=0.8.2"
+dune-core = { version = "=0.8.3", default-features = false, features = ["solver-faer"] }
+dune-netlist = "=0.8.3"
 num-complex = "0.4.6"
 serde = { workspace = true }
 serde_json = { workspace = true }
