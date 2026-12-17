@@ -497,7 +497,7 @@ impl Gerber {
         for i in 0..self.copies.len() {
             let copy = self.copies[i];
             // Macro offsets are already in Y-up Gerber axes.
-            let rotate = |(x, y)| {
+            let rotate = |(x, y): MacroPoint| {
                 let (dx, dy) = copy.vector(x, -y);
                 (dx, -dy)
             };

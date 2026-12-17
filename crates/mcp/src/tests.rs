@@ -3843,7 +3843,8 @@ fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
         "units": "mm",
         "file_stem": "proto",
         "gerber_layers": [top, outline],
-        "drill": true
+        "drill": true,
+        "panel":{"rows":2,"columns":2,"spacing_nm":2_000_000}
     });
     let saved = call(
         &mut server,
@@ -3871,6 +3872,10 @@ fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
     assert_eq!(run["recipe"], recipe);
     assert_eq!(result["fabrication"]["manifest"]["selected_outputs"], true);
     assert!(!result["fabrication"]["outline"].is_null());
+    assert_eq!(result["fabrication"]["outline"]["width_nm"], 22_000_000);
+    assert_eq!(result["fabrication"]["panel_findings"], json!(["Minimum copy gap: 2000000 nm."]));
+    let direct = setup.execute(pcbcraft_engine::EXPORT_FABRICATION, &json!({"configuration":content})).unwrap();
+    assert_eq!(direct["fabrication"]["outline"], result["fabrication"]["outline"]);
     let captured_at = run["captured_at_utc"].as_str().unwrap();
     let source_revision = run["source_revision"].as_str().unwrap();
     let files = result["fabrication"]["files"].as_array().unwrap();

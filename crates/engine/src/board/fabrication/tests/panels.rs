@@ -1,0 +1,78 @@
+use super::*;
+
+fn at(x: i64, y: i64) -> Point {
+    Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 }
+}
+
+fn fixture() -> (Session, Value) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap();
+    let layers = s.project().unwrap().board_view(board).unwrap().layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let silk = layers.iter().find(|l| l.purpose == LayerPurpose::Silkscreen && l.side == Some(Side::Front)).unwrap().id;
+    let selected: Vec<_> = layers.iter().filter(|l| supports_gerber_layer(l)).map(|l| l.id).collect();
+    for (layer, closed, points) in [(outline, true, vec![at(0, 0), at(10, 0), at(10, 5), at(0, 5)]), (silk, false, vec![at(2, 1), at(3, 1)])] {
+        s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"closed":closed,"points":points,"expected_revision":s.revision()})).unwrap();
+    }
+    add_via(&mut s, at(2, 1));
+    let config = json!({"board":board.board,"name":"Panel","file_stem":"panel","units":"mm","drill":true,"gerber_layers":selected,
+        "origin":{"kind":"board_zero"},"panel":{"rows":2,"columns":3,"spacing_nm":1_000_000,"rotations":[0,90]}});
+    (s, config)
+}
+
+fn add_via(s: &mut Session, point: Point) {
+    s.apply(crate::ADD_VIA, &json!({"at":point,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+}
+
+#[test]
+fn repeated_recipe_rebuilds_profile_drills_and_copper_after_an_edit() {
+    let (mut s, config) = fixture();
+    let recipe = "11111111-1111-4111-8111-111111111111";
+    s.apply(crate::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"expected_revision":s.revision(),"content":config})).unwrap();
+    let params = json!({"recipe":recipe});
+    let report = s.execute(EXPORT_FABRICATION, &params).unwrap();
+    let fab = &report["fabrication"];
+    assert_eq!(fab["panel_findings"], json!(["Minimum copy gap: 1000000 nm."]));
+    assert_eq!(fab["outline"]["width_nm"], 32_000_000);
+    assert_eq!(fab["outline"]["height_nm"], 16_000_000);
+    assert_eq!(fab["outline"]["contours"].as_array().unwrap().len(), 6);
+    let first = [at(2, -1), at(15, -2), at(24, -1), at(2, -12), at(13, -12), at(24, -12)];
+    let second = [at(3, -2), at(14, -3), at(25, -2), at(3, -13), at(14, -13), at(25, -13)];
+    for edited in [false, true] {
+        if edited {
+            add_via(&mut s, at(3, 2));
+        }
+        let outputs = s.export_fabrication(&params).unwrap();
+        let hits: Vec<_> = file(&outputs, "-PTH.drl").lines().filter(|l| l.starts_with('X')).map(xnc_nm).collect();
+        let single = s.export_fabrication(&json!({})).unwrap();
+        assert_eq!(hits.len(), 6 * file(&single, "-PTH.drl").lines().filter(|l| l.starts_with('X')).count());
+        for point in first.into_iter().chain(second.into_iter().filter(|_| edited)) {
+            assert!(hits.contains(&point), "{hits:?} missing {point:?}");
+            assert!(file(&outputs, "-Top.gbr").contains(&format!("X{}Y{}D03*", point.x_nm, point.y_nm)));
+        }
+        assert!(file(&outputs, "-Silkscreen_Top.gbr").contains("X15000000Y-2000000D02*\nX15000000Y-3000000D01*"));
+        assert_eq!(file(&outputs, "-Outline.gbr").matches("D02*").count(), 6);
+    }
+}
+
+#[test]
+fn registration_features_are_not_repeated_and_overlaps_are_pairwise() {
+    let (s, mut config) = fixture();
+    config["panel"] = json!({"rows":1,"columns":3,"spacing_nm":1_000_000,"rails_nm":[4_000_000,1_000_000,1_000_000,1_000_000],
+        "fiducials":[[2_000_000,2_000_000,1_000_000]],"tooling_holes":[[6_000_000,2_000_000,2_000_000]]});
+    let outputs = s.export_fabrication(&json!({"configuration":config})).unwrap();
+    for suffix in ["-Top.gbr", "-Mask_Top.gbr"] {
+        assert_eq!(file(&outputs, suffix).matches("X2000000Y-2000000D03*").count(), 1);
+    }
+    assert_eq!(file(&outputs, "-Outline.gbr").matches("D02*").count(), 7);
+    assert_eq!(file(&outputs, "-NPTH.drl").lines().filter(|l| l.starts_with('X')).map(xnc_nm).collect::<Vec<_>>(), [at(6, -2)]);
+    config["panel"]["spacing_nm"] = json!(-8_000_000);
+    let error = s.export_fabrication(&json!({"configuration":config})).unwrap_err().to_string();
+    for pair in ["1 and 2", "1 and 3", "2 and 3"] {
+        assert_eq!(error.matches(pair).count(), 1, "{error}");
+    }
+    config["panel"]["spacing_nm"] = json!(-11_000_000);
+    assert!(s.export_fabrication(&json!({"configuration":config})).unwrap_err().to_string().contains("overlaps a rail"));
+}

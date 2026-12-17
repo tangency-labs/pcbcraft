@@ -283,7 +283,9 @@ mod tests {
             .apply(
                 SET_OUTPUT_RECIPE,
                 &json!({"recipe":id,"expected_revision":session.revision(),"content":{
-                    "name":"Drill","board":board,"units":"mm","file_stem":"drill","gerber_layers":[],"drill":true
+                    "name":"Drill","board":board,"units":"mm","file_stem":"drill","gerber_layers":[],"drill":true,
+                    "panel":{"rows":2,"columns":3,"spacing_nm":1000000,"rotations":[0,90],"rails_nm":[4000000,0,0,0],
+                        "fiducials":[[2000000,2000000,1000000]],"tooling_holes":[[6000000,2000000,2000000]]}
                 }}),
             )
             .unwrap();
@@ -291,6 +293,7 @@ mod tests {
         save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
         let reopened = open(&root.join(ENTRY_POINT)).unwrap();
         assert_eq!(reopened.output_recipes(), session.project().unwrap().output_recipes());
+        assert_eq!(reopened.output_recipes()[0].content.panel.as_ref().unwrap().rotations, [0, 90]);
         assert_eq!(encode_documents(reopened).unwrap(), authored);
 
         session.apply("edit.undo", &Value::Null).unwrap();
