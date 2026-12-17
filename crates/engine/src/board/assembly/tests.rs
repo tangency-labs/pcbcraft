@@ -468,8 +468,8 @@ fn archive_holds_the_reported_files() {
         assert_eq!(text, file["contents"].as_str().unwrap());
     }
     assert!(zip.by_name("manifest.json").is_ok());
-    assert_eq!(super::archive_name("My board", None), "My_board-assembly.zip");
-    assert_eq!(super::archive_name("My board", Some("Lite build")), "My_board-Lite_build-assembly.zip");
+    let project = f.s.project().unwrap();
+    assert_eq!(super::archive_name(project, None), format!("{}-assembly.zip", crate::board::fabrication::file_part(&project.name)));
 }
 
 /// Pin a profile that turns every 0402 resistor 90 degrees and moves its centroid +1 mm in X,

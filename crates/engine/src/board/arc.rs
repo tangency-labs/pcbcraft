@@ -1,5 +1,5 @@
-//! Exact authored circular copper arcs. Conductive consumers refuse these records until they
-//! support the same circular contour; storing an arc never substitutes its endpoint chord.
+//! Exact authored circular copper arcs. Geometry that reads copper uses the same circular
+//! contour, or refuses the board; an arc is never replaced by its endpoint chord.
 use super::{setup::LayerPurpose, view::BoardView};
 use crate::{CommandError, Project, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,27 @@ pub const TRANSFORM_ARCS: &str = "pcb.transform_arc_tracks";
 /// Storage bound independent of the straight-segment budget.
 pub const MAX_ARCS: usize = 4096;
 /// Shared refusal text for consumers without a circular copper contour.
-pub const UNSUPPORTED: &str = "circular copper arcs are stored but unsupported by this geometry operation";
+pub const UNSUPPORTED: &str = "this operation does not support boards with circular tracks yet; \
+     remove the circular tracks or replace them with straight ones first";
+
+/// Whether `command` must be refused on a board that holds circular tracks.
+///
+/// This list is an exception list: a command that is not named here runs on arc boards. So when
+/// you add a command, or give one a new check, judge it. It may stay off the list when it
+/// neither reads nor changes copper, or when every copper check it relies on sees
+/// [`BoardView::arc_tracks`]. Add it here when a check would pass over the arcs in silence,
+/// because then it could accept a short or a lost connection. A command that supports arcs
+/// except for one option refuses that option in its own handler instead, as `pcb.move_items`
+/// does for `preserve_contacts`.
+///
+/// Why each entry is here:
+/// - merging tracks looks for other copper at a joint among vias and pads only;
+/// - unrouting and the voltage-drop context walk pads, straight tracks and vias only;
+/// - a board cannot hold teardrops and circular tracks together.
+pub(crate) fn lacks_support(command: &str) -> bool {
+    use super::{power, teardrop, track};
+    matches!(command, track::MERGE_TRACKS | track::UNROUTE_CONNECTION | power::VOLTAGE_DROP_CONTEXT | teardrop::EDIT_TEARDROPS)
+}
 
 /// Direction from start to end in board coordinates (X right, Y down).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

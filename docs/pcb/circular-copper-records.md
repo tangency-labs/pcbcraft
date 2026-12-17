@@ -71,8 +71,9 @@ history; apply publishes the validated change in one undo step.
 
 `pcb.move_items`, `pcb.copy`, `pcb.cut` and `pcb.delete_items` select arcs via
 `items.arcs` (unique non-nil arc UUIDs in lowercase hyphenated form). Move translates the selection without rotating it. It refuses
-footprint selections when the board contains arcs, because moving a footprint
-cannot carry an attached arc endpoint. It also refuses `preserve_contacts: true`
+a footprint when an arc ends on one of its pads, and names the part, because an
+arc cannot stretch to follow a pad. This also applies when the arc itself is
+selected. It also refuses `preserve_contacts: true`
 on arc boards: that mode only checks contacts between pads, straight tracks and
 vias. `pcb.paste` takes the clipboard `text` and a destination, with optional quarter-turn
 `rotation`; it has no `items` argument. Board clipboard fragments with circular
@@ -185,18 +186,27 @@ arcs are selected and edited on the canvas through the same commands as MCP:
   `{scope}:arc_layer` and `{scope}:arc_layer:{layer id}` under
   `copper_properties:{view}:`.
 
-Straight tracks and vias keep their ordinary edits beside arcs: Drag Track,
-width, via size, via net and Place › Via. The engine still refuses these edits
-on a board with arcs:
+Other board edits work beside arcs: footprints, graphics, zones, rules, board
+setup, locks, via protection, reference text, board relations and Update PCB.
+Straight tracks and vias keep their ordinary edits too.
 
-- moving, rotating or flipping footprints, alone or in a group, and the
-  footprint transform fields in Properties;
+When a footprint moves, its attached straight tracks follow and arcs that are
+not selected with it stay.
+The move is refused, with the name of the part, when an arc ends on one of its
+pads. Replace that arc with straight tracks or delete it, then move the part. A
+move that would bring a pad or a carried track onto an arc of another net is
+refused as a short. Update PCB accepts the schematic's parts and nets without
+checking them against routed copper, straight or curved, so run DRC after it.
+
+These edits are still refused on a board with arcs:
+
+- merging tracks (`pcb.merge_tracks`) and unrouting a connection
+  (`pcb.unroute_connection`);
+- the voltage-drop context (`pcb.voltage_drop_context`), which is a query;
+- teardrops, because a board cannot hold arcs and teardrops together;
+- `pcb.move_items` with `preserve_contacts: true`;
 - Flip of arcs, and Rotate of a selection that mixes arcs with anything
-  else;
-- copper lock and via protection in Properties, which are disabled;
-- merging tracks, moving footprint reference text, and drawing
-  or editing graphics and zones, which the engine refuses with its
-  circular-copper message.
+  else.
 
 ## Gerber export
 
@@ -212,8 +222,8 @@ Sweeps greater than 270° split at the exact antipode of the start point so
 each plotted arc stays away from the near-full ambiguity described in Ucamco
 Gerber 2026.05 §4.7.2. If any plotted segment's endpoints are less than 2 µm
 apart, export refuses the whole package naming the arc UUID rather than
-flattening the curve. Board setup edits are refused while circular tracks
-exist, and arc edits and project open check each arc's copper layer; as a
+flattening the curve. Arc edits, board setup edits and project open check each
+arc's copper layer, so a setup edit cannot remove a layer that holds an arc; as a
 further safeguard, copper export refuses, naming the arc UUID, any circular
 track whose layer is not a copper layer of the board setup rather than
 omitting that copper.

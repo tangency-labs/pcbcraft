@@ -740,6 +740,20 @@ mod live {
             params: &[VIEW],
         },
         WindowCommand {
+            id: "app.compare_board",
+            title: "Compare Board",
+            summary: "Compare the board in the addressed PCB Layout pane with an earlier copy of the project, which is only read. Opens the Compare boards card; inspect_editor reports the changes as `board.compare` once `busy` is false.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "path",
+                    summary: "Absolute path of the earlier project folder, entry file or archive",
+                    required: true,
+                    kind: Kind::Path,
+                },
+            ],
+        },
+        WindowCommand {
             id: "app.open_fabrication_package",
             title: "Open Fabrication Package",
             summary: "Start reading a PCBcraft fabrication ZIP in the addressed Manufacturing pane. Inspect the pane for the verified package or a read error.",
@@ -934,9 +948,9 @@ mod live {
                 },
                 Param {
                     name: "type",
-                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts",
+                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts, 5 3D models",
                     required: false,
-                    kind: Kind::Integer { min: 0, max: 4, step: 1 },
+                    kind: Kind::Integer { min: 0, max: 5, step: 1 },
                 },
                 Param { name: "item", summary: "Item ID within selected source and Type", required: false, kind: Kind::Name },
                 Param {
@@ -1086,6 +1100,12 @@ mod live {
             id: "app.library_fork_selected",
             title: "Edit Definition Copy",
             summary: "Fork the focused symbol or footprint selection under a new identity, leaving its source and project instances unchanged.",
+            params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
+        },
+        WindowCommand {
+            id: "app.library_edit_selected",
+            title: "Edit Library Item of Selection",
+            summary: "Open the library item pinned by the view's single selected symbol or footprint beside that view, at the pinned revision. An already open item is shown with its edits kept, and a changed document it replaces stays open. Refuses read-only, missing and conflicting items; the project does not change.",
             params: &[VIEW, Param { name: "kind", summary: "Definition kind", required: true, kind: Kind::Choice(&["symbol", "footprint"]) }],
         },
         WindowCommand {
@@ -1321,7 +1341,17 @@ mod live {
                     name: "filter",
                     summary: "Render pane visibility filter",
                     required: true,
-                    kind: Kind::Choice(&["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating", "layout_copper_colors"]),
+                    kind: Kind::Choice(&[
+                        "substrate",
+                        "tracks",
+                        "pours",
+                        "smd",
+                        "through_hole",
+                        "vias",
+                        "components",
+                        "plating",
+                        "layout_copper_colors",
+                    ]),
                 },
                 Param { name: "visible", summary: "Whether to show the category or use layout colors", required: true, kind: Kind::Bool },
             ],
@@ -1872,10 +1902,24 @@ mod live {
             summary: "Open an unsaved copy of a bundled example project in place of the current one, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
             params: &[Param {
                 name: "example",
-                summary: "The example's stable ID: sensor-node or dual-led",
+                summary: "The example's stable ID: sensor-node, dual-led or stm32-led-controller",
                 required: true,
                 kind: Kind::Choice(crate::example_projects::IDS),
             }],
+        },
+        WindowCommand {
+            id: "file.new_from_template",
+            title: "New from Template",
+            summary: "Start a new unsaved project from any saved project in place of the current one, as File › New from Template does. The copy has its own project ID, the given name and empty Revision and Date parameters; everything else is as in the template, whose files are only read. Set parameters with parameter.set and save with file.save_as. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
+            params: &[
+                Param {
+                    name: "path",
+                    summary: "Absolute path of the template's project folder, entry point or archive",
+                    required: true,
+                    kind: Kind::Path,
+                },
+                Param { name: "name", summary: "The new project's name", required: true, kind: Kind::Text(200) },
+            ],
         },
         WindowCommand {
             id: "file.import_kicad",
@@ -2282,7 +2326,7 @@ mod live {
                             .map(|board|board.layers().iter().filter(|layer|layer.purpose==pcbcraft_engine::board::setup::LayerPurpose::Copper)
                                 .map(|layer|json!({"layer":layer.id,"color":crate::board_appearance::hex(app.board_appearance.color(board,layer)),"overridden":app.board_appearance.overridden(board.target,&layer.id.to_string())})).collect::<Vec<_>>()),
                         "drawing_selection": view.board.drawing.selected,
-                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle",crate::board_drawing::Tool::Code=>"code"}),
+                        "drawing_tool": view.board.drawing.tool.map(|tool| match tool {crate::board_drawing::Tool::Lines=>"lines",crate::board_drawing::Tool::Rectangle=>"rectangle",crate::board_drawing::Tool::Circle=>"circle",crate::board_drawing::Tool::Arc=>"arc",crate::board_drawing::Tool::Code=>"code"}),
                     })),
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
@@ -2291,11 +2335,26 @@ mod live {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
                     board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
                     board.insert("relations_visible".into(), json!(view.board.relations_visible()));
+                    board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
                 entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    // The armed routing tool, as `drawing_tool` names the drawing one: `track`
+                    // (Route › Track), `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+                    let tracks = &view.board.tracks;
+                    entry["board"]["route_tool"] = json!(if tracks.pair.tool {
+                        Some("pair")
+                    } else if tracks.bundle.tool {
+                        Some("track_group")
+                    } else if tracks.radius.active {
+                        Some(if tracks.radius.guided { "follow_circle" } else { "radius" })
+                    } else if tracks.via_tool {
+                        Some("via")
+                    } else {
+                        tracks.tool.then_some("track")
+                    });
                     // `only` lists the nets still drawn; otherwise `nets` lists the hidden ones.
                     entry["board"]["ratsnest_nets"] =
                         json!({"only": view.board.ratsnest_nets.only(), "nets": view.board.ratsnest_nets.nets()});
@@ -2418,6 +2477,12 @@ mod live {
         pub(crate) fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
             let command = CATALOG.iter().find(|command| command.id == id).ok_or_else(|| format!("unknown command `{id}`"))?;
             command.check(params)?;
+            if id == "app.compare_board" {
+                let view = ViewId(params["view"].as_u64().ok_or("Choose a PCB Layout pane.")?);
+                self.view_window(view)?;
+                let path = std::path::PathBuf::from(params["path"].as_str().ok_or("Choose a project path.")?);
+                return self.compare_board(ctx, view, Some(path));
+            }
             if id == "app.open_fabrication_package" || id == "app.set_fabrication_layer" {
                 let id_view = ViewId(params["view"].as_u64().ok_or("Choose a Manufacturing pane.")?);
                 self.view_window(id_view)?;
@@ -3018,6 +3083,20 @@ mod live {
                     let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
                     let board = params["board"].as_str().map(std::path::PathBuf::from);
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
+                }
+                ("file.new_from_template", _, _) => {
+                    // As with file.open, a live client saves first instead of answering the GUI's question.
+                    if self.files.dirty(&self.session) {
+                        return Err(
+                            "The open project has unsaved changes. Save them first, or discard them in the editor, before starting a new project."
+                                .to_owned(),
+                        );
+                    }
+                    let template = crate::project_files::Template::Path(params["path"].as_str().unwrap_or_default().into());
+                    let name = params["name"].as_str().unwrap_or_default().to_owned();
+                    self.files.start_from_template(template, name, None, self.session.revision(), ctx)?;
+                    self.message = None;
+                    self.file_notice = None;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 (crate::kicad_import_ui::CLOSE_REPORT, _, _) => self.close_kicad_import_report()?,

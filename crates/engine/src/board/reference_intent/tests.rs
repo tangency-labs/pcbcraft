@@ -147,7 +147,9 @@ fn reference_format_preserves_a_board_local_windowed_paste_override() {
     combined_doc["format"] = stock_doc["format"].clone();
     let mut ambiguous = combined.clone();
     ambiguous.insert(path, serde_json::to_vec(&combined_doc).unwrap());
-    assert!(decode_documents(&ambiguous).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91 or 92"));
+    assert!(
+        decode_documents(&ambiguous).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93")
+    );
     combined_doc.as_object_mut().unwrap().remove("reference_intent");
     assert_eq!(combined_doc, stock_doc);
     edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{}}));
@@ -156,7 +158,8 @@ fn reference_format_preserves_a_board_local_windowed_paste_override() {
 
 /// Install one arc or one teardrop through its public command. The latter needs a closed
 /// outline and an isolated track attached to a via to pass the real clearance evaluator.
-fn add_retained_geometry(s: &mut Session, board: Uuid, layer: Uuid, arc: bool) -> &'static str {
+/// Returns the refusal a physical setup edit then gives: none beside an arc.
+fn add_retained_geometry(s: &mut Session, board: Uuid, layer: Uuid, arc: bool) -> Option<&'static str> {
     use crate::{
         ADD_DRAWING, ADD_TRACKS, ADD_VIA,
         board::{arc, teardrop},
@@ -173,7 +176,7 @@ fn add_retained_geometry(s: &mut Session, board: Uuid, layer: Uuid, arc: bool) -
             direction: arc::Direction::Clockwise,
         };
         edit(s, arc::SET_ARCS, json!({"board":board,"arcs":[arc]}));
-        return arc::UNSUPPORTED;
+        return None;
     }
     let outline = s.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.purpose == setup::LayerPurpose::Outline).unwrap().id;
     let corners =
@@ -192,11 +195,11 @@ fn add_retained_geometry(s: &mut Session, board: Uuid, layer: Uuid, arc: bool) -
     };
     edit(s, teardrop::EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[record],"remove":[]}}));
     assert_eq!(s.project().unwrap().boards().next().unwrap().teardrops(), &[record]);
-    teardrop::UNSUPPORTED
+    Some(teardrop::UNSUPPORTED)
 }
 
-/// Reference metadata has no copper effect. Preserve the old refusal for a combined physical
-/// change, then accept reference-only Preview/Apply and retain exact geometry through history.
+/// Reference metadata has no copper effect. Beside a teardrop a combined physical change is
+/// refused, and beside an arc its preview lists the arc and can apply. Then accept reference-only Preview/Apply and retain exact geometry through history.
 #[test]
 fn reference_only_setup_keeps_arcs_and_teardrops() {
     for arc in [true, false] {
@@ -212,10 +215,14 @@ fn reference_only_setup_keeps_arcs_and_teardrops() {
 
         params["setup"]["stackup"]["strata"][0]["role"] = json!("signal");
         let preview = s.execute(PREVIEW_BOARD_SETUP, &params).unwrap();
-        assert_eq!(preview["board_setup_preview"]["can_apply"], false);
-        params["plan_token"] = preview["board_setup_preview"]["plan_token"].clone();
-        let error = s.apply(SET_BOARD_SETUP, &params).unwrap_err();
-        assert!(matches!(&error, crate::CommandError::Unavailable(message) if message == refusal), "{error}");
+        assert_eq!(preview["board_setup_preview"]["can_apply"], refusal.is_none(), "{preview}");
+        let listed = s.board_setup_preview().unwrap().changes.affected_objects.iter().any(|object| object.kind == "arc");
+        assert_eq!(listed, arc, "{preview}");
+        if let Some(refusal) = refusal {
+            params["plan_token"] = preview["board_setup_preview"]["plan_token"].clone();
+            let error = s.apply(SET_BOARD_SETUP, &params).unwrap_err();
+            assert!(matches!(&error, crate::CommandError::Unavailable(message) if message == refusal), "{error}");
+        }
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 
         params.as_object_mut().unwrap().remove("plan_token");
@@ -294,11 +301,8 @@ fn split_reference_reaffirmation_keeps_the_unrelated_arc() {
     let mut params = json!({"board":board,"setup":setup,"review_reference_bindings":[default],"expected_revision":s.revision()});
     let mut combined = params.clone();
     combined["setup"]["stackup"]["strata"][0]["role"] = json!("signal");
-    let rejected = s.execute(PREVIEW_BOARD_SETUP, &combined).unwrap();
-    assert_eq!(rejected["board_setup_preview"]["can_apply"], false);
-    combined["plan_token"] = rejected["board_setup_preview"]["plan_token"].clone();
-    let error = s.apply(SET_BOARD_SETUP, &combined).unwrap_err();
-    assert!(matches!(&error, crate::CommandError::Unavailable(message) if message == crate::board::arc::UNSUPPORTED), "{error}");
+    let physical = s.execute(PREVIEW_BOARD_SETUP, &combined).unwrap();
+    assert_eq!(physical["board_setup_preview"]["can_apply"], true, "the arc does not block a physical change: {physical}");
     assert!(Arc::ptr_eq(&split, &s.snapshot().unwrap()));
 
     let preview = s.execute(PREVIEW_BOARD_SETUP, &params).unwrap();
