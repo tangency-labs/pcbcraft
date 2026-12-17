@@ -525,11 +525,11 @@ fn text_readability_flips_view_and_gerber_without_changing_part_rotation() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), baseline_docs);
 }
 
-/// Non-default `text_readability` advances `board.json` to format 93, round-trips through folder
+/// Non-default `text_readability` advances `board.json` to format 94, round-trips through folder
 /// and packed `.pc` storage (including alongside format 88 solder mask rules), refuses earlier
 /// headers and explicit `"off"`, and round-trips through `SetupProfile` (`pcbcraft-setup-profile/6`).
 #[test]
-fn text_readability_persistence_uses_format_93_and_round_trips() {
+fn text_readability_persistence_uses_format_94_and_round_trips() {
     use crate::board::setup::{BoardSetup, profile::SetupProfile};
 
     let mut s = session();
@@ -551,7 +551,7 @@ fn text_readability_persistence_uses_format_93_and_round_trips() {
     let packed = encode_packed(s.snapshot().unwrap()).unwrap();
     assert_eq!(encode_documents(decode_packed(&packed).unwrap().project).unwrap(), saved);
 
-    // Format refusals: earlier headers with text_readability, explicit "off" in 93, and 93 without non-default readability.
+    // Format refusals: earlier headers with text_readability, explicit "off" in 94, and 94 without non-default readability.
     let mutate = |edit: &dyn Fn(&mut serde_json::Value)| -> String {
         let mut doc = saved.clone();
         let mut value: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
@@ -559,8 +559,8 @@ fn text_readability_persistence_uses_format_93_and_round_trips() {
         doc.insert(path.clone(), serde_json::to_vec(&value).unwrap());
         decode_documents(&doc).err().unwrap()
     };
-    assert!(mutate(&|v| v["format"] = json!("pcbcraft-board/87")).contains("pcbcraft-board/93"));
-    assert!(mutate(&|v| v["format"] = json!("pcbcraft-board/88")).contains("pcbcraft-board/93"));
+    assert!(mutate(&|v| v["format"] = json!("pcbcraft-board/87")).contains("pcbcraft-board/94"));
+    assert!(mutate(&|v| v["format"] = json!("pcbcraft-board/88")).contains("pcbcraft-board/94"));
     assert!(mutate(&|v| v["silkscreen"]["text_readability"] = json!("off")).contains("omitted when off"));
     assert!(
         mutate(&|v| {
@@ -569,7 +569,7 @@ fn text_readability_persistence_uses_format_93_and_round_trips() {
         .contains("requires a non-default silkscreen text_readability")
     );
 
-    // Coexistence with format 88 solder mask rules: format 93 carries both and turning
+    // Coexistence with format 88 solder mask rules: format 94 carries both and turning
     // readability back off steps down to format 88 with the mask rule intact.
     let board = s.project().unwrap().board_target().unwrap().board;
     let mask_params = json!({
@@ -590,7 +590,7 @@ fn text_readability_persistence_uses_format_93_and_round_trips() {
     let mut combined_val = combined_json.clone();
     combined_val["format"] = json!("pcbcraft-board/88");
     combined_as_88.insert(path.clone(), serde_json::to_vec(&combined_val).unwrap());
-    assert!(decode_documents(&combined_as_88).unwrap_err().contains("silkscreen text_readability requires board format pcbcraft-board/93"));
+    assert!(decode_documents(&combined_as_88).unwrap_err().contains("silkscreen text_readability requires board format pcbcraft-board/94"));
     s.apply(SET_SILKSCREEN, &json!({"settings": Settings::default(), "expected_revision": s.revision()})).unwrap();
     let mask_only = encode_documents(s.snapshot().unwrap()).unwrap();
     let mask_only_json: serde_json::Value = serde_json::from_slice(&mask_only[&path]).unwrap();
@@ -626,7 +626,7 @@ fn text_readability_persistence_uses_format_93_and_round_trips() {
 }
 
 /// A board whose pad overrides were all reset keeps format 60. Enabling text_readability
-/// advances to format 93 while recording pad_override_format, so turning readability back off
+/// advances to format 94 while recording pad_override_format, so turning readability back off
 /// after a reopen restores the exact format-60 bytes.
 #[test]
 fn text_readability_keeps_the_pad_override_marker_across_a_reopen() {

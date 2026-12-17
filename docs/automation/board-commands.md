@@ -128,9 +128,8 @@ to clear that purpose. A pad or via can carry both purposes. The face is relativ
 to the board, not the footprint's orientation.
 
 Each change is one undo step, and repeating the same mark does not advance the
-revision. A marked pad must be a real land, not a legacy placeholder. Like other
-`pcb.*` edits, `pcb.set_test_point` is currently refused on boards with stored
-circular copper (`arcs`) or stored straight via teardrops (`teardrops`). Inspection
+revision. A marked pad must be a real land, not a legacy placeholder. `pcb.set_test_point`
+is currently refused on boards with stored straight via teardrops (`teardrops`). Inspection
 includes `test_point` on marked pads and vias, and native save/reopen preserves
 it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
 or generate a fixture report. On a board with relations, changing test-point marks
@@ -144,8 +143,7 @@ Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
 `protection` of `open`, `tented_top`, `tented_bottom`, `tented`, `plugged`,
 `filled`, `filled_capped` or `null`, and either `vias` or `board_default: true`.
 It is one undo step, a repeat does not advance the revision, and locked vias
-accept it. Like other `pcb.*` edits it is refused on boards with stored `arcs` or
-`teardrops`. See [via protection](../pcb/via-protection.md) for the mask openings,
+accept it. It is refused on boards with stored `teardrops`. See [via protection](../pcb/via-protection.md) for the mask openings,
 the `-Via-Protection.csv` fabrication schedule and storage.
 
 ## Saved board defaults
@@ -295,7 +293,9 @@ one Undo step, and none alters
 connectivity or copper. See the
 [native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
 To route both tracks of a saved pair, pass its UUID to `pcb.route_pair`; see
-[Differential pairs](../pcb/route-planning.md#differential-pairs).
+[Differential pairs](../pcb/route-planning.md#differential-pairs). To route up to 32 nets next
+to each other along one centerline, use `pcb.route_bundle`; see
+[Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 
 ## Explicit net-class rules
 
@@ -645,25 +645,19 @@ The project netlist and `effective_fields` stay in project inspection.
 
 ## Outline corners
 
-`pcb.edit_outline_corners` modifies corners of a closed board outline drawing
-(outer contour, inner cut-out, or other closed non-text polyline drawing) using
-ordinary straight segments with no file-format change. It takes `drawing` (UUID),
-`style` (`"chamfer"`), `size_nm` (positive integer nanometres), and
-`expected_revision`, plus optional `board` (UUID), `corners` (array of 0-based
-vertex indices; omit to target every straight corner of the closed outline), and
-`dry_run` (`true` previews the edit without changing project data, revision, or
-undo history).
+`pcb.edit_outline_corners` takes a closed `drawing` UUID, `expected_revision`,
+`style` and a positive integer `size_nm`. For `"chamfer"` the size is the
+distance along each line. For `"round"` it is the tangent arc radius on
+Board Outline. Supply an optional `board` UUID and zero-based `corners` array
+or omit the array to edit every join between straight edges.
 
-Both `dry_run: true` and applied edits return `revision` and `outline_corners`
-(`drawing`, `style`, `size_nm`, `corners`, `dry_run`, `changed`, `before`,
-`after`), including when `inspect: false` is set. Applied edits commit as one
-undo step and are immediately visible to DRC closure, cut-outs, edge clearance,
-3D board substrate, and Gerber profile export. The command refuses atomically
-and identifies the offending corner when the outline is not a closed chain, a
-selected corner is not between two straight edges, the distance does not fit an
-adjoining edge, two chamfers on the same edge would overlap, the edit would
-self-intersect or collide with another outline contour, or `expected_revision` is
-stale.
+With `dry_run: true` the command previews the edit without changing history.
+Both preview and commit return `revision` and `outline_corners` with `drawing`,
+`style`, `size_nm`, `corners`, `dry_run`, `changed`, `before`, `after` and
+`arcs`, even with `inspect: false`. Arc indices address the `after` vertices.
+All corners commit in one Undo step. Overlapping trims, invalid joins and
+stale revisions leave the drawing unchanged. Rounded outlines use the existing
+arc format and currently block fabrication export and whole-board pours.
 
 ## Artwork import
 

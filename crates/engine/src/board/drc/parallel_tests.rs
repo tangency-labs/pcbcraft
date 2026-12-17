@@ -417,7 +417,7 @@ fn facing_stretches_agree_with_stepping_along_the_path() {
 }
 
 /// A board with an arc keeps its limits editable, and rebinding a class changes the limit that
-/// names it. Other board rules stay refused there as before.
+/// names it. Copper rules can change there too.
 #[test]
 fn limits_can_change_on_a_board_with_arcs() {
     let mut s = side_by_side();
@@ -440,7 +440,8 @@ fn limits_can_change_on_a_board_with_arcs() {
     assert_eq!(class(&s, "Noisy"), None);
     assert_eq!(view(&s).arc_tracks().len(), 1);
     let wider = json!({"board":board,"rules":Values { clearance_nm: 180_000, ..Values::default() },"expected_revision":s.revision()});
-    assert!(s.apply(SET_RULES, &wider).is_err(), "copper rules are still refused beside arcs");
+    s.apply(SET_RULES, &wider).unwrap();
+    assert_eq!(view(&s).effective_rules().values.clearance_nm, 180_000);
 }
 
 /// Limits are saved under their own board format, kept by commands that do not mention them, and
@@ -464,7 +465,7 @@ fn limits_round_trip_and_clear() {
         Some(crate::board::silkscreen::Settings { text_readability: crate::board::silkscreen::TextReadability::BottomOrLeft, ..Default::default() });
     let combined = encode_documents(std::sync::Arc::new(readable)).unwrap();
     let combined_board: Value = serde_json::from_slice(&combined[&path]).unwrap();
-    assert_eq!(combined_board["format"], "pcbcraft-board/93");
+    assert_eq!(combined_board["format"], "pcbcraft-board/94");
     assert_eq!(combined_board["rules"]["parallel_runs"].as_array().unwrap().len(), 1);
     assert_eq!(encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
 
