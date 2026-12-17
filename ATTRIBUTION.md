@@ -1805,7 +1805,8 @@ PCBcraft's original `indicator_demo` implementation from `557f333` and are reuse
 by both generators. No alternate project writer, production router or dependency
 was introduced.
 
-The ATtiny402/TMP102 sensor-node circuit, symbol/footprint records, placement and
+For the current Sensor node, see the [component drawings and pin assignments](examples/README.md#sources-and-native-library).
+The earlier ATtiny402/TMP102 sensor-node circuit, symbol/footprint records, placement and
 routing plan are original PCBcraft work under MIT OR Apache-2.0. Factual pinouts
 and package dimensions follow Microchip DS40002318A (2021), pp. 13, 17 and
 496–498, including C04-2057-SN Rev F lands:
@@ -2299,14 +2300,16 @@ under `MIT OR Apache-2.0`, used unmodified. They are wired behind the opt-in
 `plugins` Cargo feature on `pcbcraft-engine` (`craft-plugin-wasm` on x86-64 and
 AArch64 only), with no vendoring.
 
-## STM32 LED Controller component models
+## Example project component models
 
-[STM32 LED Controller](examples/stm32-led-controller.pc) embeds six unmodified STEP files from
+[Sensor node](examples/sensor-node.pc), [Dual LED flasher](examples/dual-led.pc)
+and [STM32 LED Controller](examples/stm32-led-controller.pc) embed unmodified STEP files from
 KiCad's 3D package library. Each file retains its original notice and is
 licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
 with the [KiCad library exception](#kicad-libraries-license).
-The schematic, board and native part definitions are PCBCraft work. The
-table identifies the upstream release and SHA-256 of each embedded file.
+The schematics, boards, native part definitions and simplified package bodies
+for Sensor node J1, J4, U2 and U4 are original PCBCraft work under MIT OR Apache-2.0.
+The table lists each external model once, including models shared by several projects.
 
 | Model and release | Copyright | SHA-256 |
 | --- | --- | --- |
@@ -2315,7 +2318,11 @@ table identifies the upstream release and SHA-256 of each embedded file.
 | [LQFP-32_7x7mm_P0.8mm](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_QFP.3dshapes/LQFP-32_7x7mm_P0.8mm.step)  10.0.0 | Copyright (C) 2025, KiCAD | `be0e412f1c66fee70039b0e109e0cc7c823161dda97593718afa97569bc61ce3` |
 | [PinHeader_1x05_P2.54mm_Vertical](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x05_P2.54mm_Vertical.step)  9.0.0 | Copyright (C) 2017, kicad StepUp | `f03b716e453f6d4f2a111a227c671d96f92708e72a5a663cd4889296d021f4c3` |
 | [R_0603_1608Metric](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Resistor_SMD.3dshapes/R_0603_1608Metric.step)  9.0.0 | Copyright (C) 2018, kicad StepUp | `1875571c326d0d9e96f36b4efeb8094068ef7619f0a449c781caf0b49c2e5861` |
+| [SOT-23-5](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_TO_SOT_SMD.3dshapes/SOT-23-5.step)  10.0.0 | Copyright (C) 2025, KiCAD | `720a6eab0024069bbee68e7cb4c3ff1149468a34611225cdc852662c5d0ec2b7` |
 | [SOT-23](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_TO_SOT_SMD.3dshapes/SOT-23.step)  10.0.0 | Copyright (C) 2025, KiCAD | `dd5d1711204e1d8d26cd11490923bd84340820baa69538c385a4300ec2539bc0` |
+| [LED_0402_1005Metric](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/LED_SMD.3dshapes/LED_0402_1005Metric.step)  9.0.0 | Copyright (C) 2018, kicad StepUp | `401a17c0a337a26edbde24f58dabfc1560d6cb1bfb8c8fc5c31b8692e321eb12` |
+| [PinHeader_1x02_P2.54mm_Vertical](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x02_P2.54mm_Vertical.step)  9.0.0 | Copyright (C) 2017, kicad StepUp | `ea4d0799007ebdd3945072bf255d673d2fe87eb05fda85fd8d7993ad9397da41` |
+| [JST SH SM04B-SRSS-TB](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Connector_JST.3dshapes/JST_SH_SM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal.step)  10.0.0 | Copyright (C) 2025, KiCAD | `4b0f89a75d3758add0041ca9e5ded3a780c23ef4e3e99bcc398b41177dff5d0f` |
 
 ### KiCad Libraries License
 
