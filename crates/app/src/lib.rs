@@ -3379,9 +3379,13 @@ impl PcbApp {
                 self.start_route_pair();
             }
             if !self.views.active.board.editing_footprint() {
-                if self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS) {
+                let remove = self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS);
+                let pour = !remove && self.keymap.consume(ctx, keymap::BOARD_POUR_COPPER);
+                // Pours change the current board, which the earlier one would hide.
+                let hidden = board_clipboard::shows_earlier(&self.views.active.board);
+                if remove && !hidden {
                     self.unfill_zones(ctx);
-                } else if self.keymap.consume(ctx, keymap::BOARD_POUR_COPPER) {
+                } else if pour && !hidden {
                     self.refill_zones(ctx);
                 }
             }
