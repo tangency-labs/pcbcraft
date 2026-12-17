@@ -537,6 +537,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.check_no_connects", Read, json!({})),
             ("schematic.copy", Payload("clipboard"), json!({"items":symbols,"expected_revision":null})),
             ("schematic.cut", Cut, json!({"items":symbols,"expected_revision":null})),
+            ("schematic.export_pdf", Payload("file"), json!({})),
             ("schematic.delete_bus", Edit, json!({"id":bus,"expected_revision":null})),
             ("schematic.delete_bus_entry", Edit, json!({"id":entry,"expected_revision":null})),
             ("schematic.delete_items", CaptureEdit, json!({"items":symbols,"expected_revision":null})),
@@ -1161,8 +1162,15 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("no synthetic ambiguous net lineage prepared", &["nets.resolve_ambiguity"]),
-    ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
+    (
+        "no authored zone in the board fixture",
+        &["pcb.copy_zone", "pcb.delete_zones", "pcb.merge_zones", "pcb.set_zone", "pcb.split_zone", "pcb.subtract_from_zone"],
+    ),
     ("no authored differential pair in the board fixture; crates/mcp/src/tests.rs compares a pair route over both dispatchers", &["pcb.route_pair"]),
+    (
+        "no authored differential pair in the board fixture; crates/app/src/live_control.rs deferred_tune_pair_length_previews_and_applies_like_the_direct_command checks live preview and apply parity on a routed pair",
+        &["pcb.tune_pair_length"],
+    ),
     (
         "no board fixture with two routable nets on separate pads; crates/app/src/live_control.rs checks that bundle routes run on the copper worker",
         &["pcb.route_bundle"],
