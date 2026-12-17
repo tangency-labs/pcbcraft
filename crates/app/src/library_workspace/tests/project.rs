@@ -330,6 +330,7 @@ fn check_imported_preview(embed: bool) {
 #[allow(clippy::unwrap_used)]
 fn assert_step_geometry(h: &mut Harness<'_, PcbApp>) {
     use std::time::{Duration, Instant};
+    assert!(h.get_by_label("Orderable parts").rect().bottom() <= h.get_by_label("body.step").rect().top());
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let preview = h.state().views.active.library.as_ref().unwrap().model_preview.inspect();
