@@ -227,7 +227,7 @@ references and avoids adding model bytes. The CLI and live import command
 also keep references only.
 
 The importer looks for relative paths and `${KIPRJMOD}` under the board's
-folder. Leave **Stock KiCad 3D model folder** blank to discover the paths
+folder. Leave **KiCad 3D model folder path (optional)** blank to discover the paths
 saved in KiCad’s versioned `kicad_common.json` preferences. PCBcraft reads
 absolute paths in `environment.vars` whose names end in `_3DMODEL_DIR`,
 including custom names such as `TEAM_3DMODEL_DIR`. For each name, the newest

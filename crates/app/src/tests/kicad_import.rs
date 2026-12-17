@@ -335,7 +335,23 @@ fn desktop_embeds_step_only_for_the_selected_import() {
     h.state_mut().files.kicad_import_source = Some(board);
     h.state_mut().pick_kicad_source();
     h.run();
-    click_handle(&mut h, "file:import:kicad:embed");
+    let rect = shell::dialog_rect(&h.ctx, "kicad_import").unwrap();
+    let ctx = h.ctx.clone();
+    let position = |h: &mut Harness<'_, PcbApp>| {
+        ["file:import:kicad:embed", "file:import:kicad:choose", "file:import:kicad:cancel"].map(|handle| {
+            let point = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":handle})).unwrap();
+            (point["x"].as_f64().unwrap(), point["y"].as_f64().unwrap())
+        })
+    };
+    let before = position(&mut h);
+    assert!(rect.height() < 360., "Import options should fit their contents: {rect:?}");
+    assert!((f64::from(rect.bottom()) - before[1].1).abs() < 50., "Choose file belongs at the bottom");
+    for _ in 0..3 {
+        click_handle(&mut h, "file:import:kicad:embed");
+        h.run();
+        assert_eq!(shell::dialog_rect(&h.ctx, "kicad_import"), Some(rect));
+        assert_eq!(position(&mut h), before);
+    }
     click_handle(&mut h, "file:import:kicad:choose");
     finish_file(&mut h);
     assert_eq!(h.state().session.project().unwrap().placed_models().len(), 1);

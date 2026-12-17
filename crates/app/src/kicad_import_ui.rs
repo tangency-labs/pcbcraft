@@ -32,23 +32,35 @@ impl PcbApp {
     fn kicad_options(&mut self, ctx: &egui::Context, mut embed: bool, mut directory: String, mut remember: bool) {
         let mut choose = false;
         let mut cancel = false;
-        let dismissed = shell::dialog_width(ctx, "kicad_import", "Import KiCad", 400., |ui| {
+        let dismissed = shell::dialog_width(ctx, "kicad_import", "Import KiCad", 460., |ui| {
+            let t = pcbcraft_chrome::Tokens::get();
             controls::named_checkbox(ui, &mut embed, "Embed STEP models", "file:import:kicad:embed");
-            let mut valid = true;
-            if embed {
-                ui.label("PCBcraft can read configured model folders, including network shares. Only include models you have permission to copy.");
-                let label = ui.label("Stock KiCad 3D model folder");
-                controls::text_with_hint(ui, &mut directory, "Use KiCad settings or environment variables").labelled_by(label.id);
-                valid = directory.trim().is_empty() || std::path::Path::new(directory.trim()).is_absolute();
-                if !valid {
-                    ui.label(shell::error("Enter an absolute folder path."));
-                }
-                controls::named_checkbox(ui, &mut remember, "Use this folder by default", "file:import:kicad:remember");
-            }
+            ui.label(
+                egui::RichText::new("Embedding reads configured folders, including network shares. Only include models you have permission to copy.")
+                    .color(t.text_dim),
+            );
+            ui.add_space(t.space_8);
+            let valid = ui
+                .add_enabled_ui(embed, |ui| {
+                    let label = ui.label("KiCad 3D model folder path (optional)");
+                    controls::text_with_hint(ui, &mut directory, "Leave blank to find models automatically").labelled_by(label.id);
+                    let valid = directory.trim().is_empty() || std::path::Path::new(directory.trim()).is_absolute();
+                    if !valid {
+                        ui.label(shell::error("Enter a full folder path or leave it blank."));
+                    }
+                    controls::named_checkbox(ui, &mut remember, "Use this folder by default", "file:import:kicad:remember");
+                    valid
+                })
+                .inner;
+            ui.add_space(t.space_8);
             ui.separator();
-            ui.horizontal(|ui| {
-                cancel = controls::named_button(ui, true, "Cancel", "file:import:kicad:cancel").clicked();
-                choose = controls::named_button(ui, valid, "Choose file…", "file:import:kicad:choose").clicked();
+            ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), t.control_height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let pick = ui.add_enabled(!embed || valid, controls::action("Choose file…", true));
+                let dismiss = ui.add(controls::action("Cancel", false));
+                pcbcraft_chrome::automation::publish(ui, &pick, "file:import:kicad:choose");
+                pcbcraft_chrome::automation::publish(ui, &dismiss, "file:import:kicad:cancel");
+                choose = pick.clicked();
+                cancel = dismiss.clicked();
             });
         });
         if cancel || dismissed {
