@@ -22,7 +22,9 @@ Board outline dimensions use the unmodified `solidcraft-sketch` (MIT OR Apache-2
 `cad-values` (Apache-2.0) libraries at the same revision. PCBcraft
 maps board geometry to sketch dimension frames and paints the resulting
 lines, arrows and labels with the board theme. The sketch dependency uses
-no default features.
+no default features. Corner rounds use the same revision’s unmodified
+`cad-geom` (Apache-2.0) sketch corner construction through the planar adapter.
+The sketch solver maintains tangent joins during radius edits.
 
 The release's Rust UI code, theme tokens and icon parser are MIT OR Apache-2.0;
 SolidCore retains its Apache-2.0 NVIDIA notices. `solidcraft-look` includes MIT/Apache
@@ -689,7 +691,7 @@ same pinned GitHub artifact upload/download actions used by that reference.
 
 `Cargo.lock` lists them, and `deny.toml` is the list of licenses allowed. `epaint_default_fonts`, which egui bundles as its fallback, is `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`. The desktop preview packager generates `THIRD-PARTY-LICENSES.txt` from the platform-specific Cargo metadata and dependency license files. `webpki-root-certs`, the Mozilla root-certificate list that the desktop Assistant's HTTPS uses, is CDLA-Permissive-2.0 data. It allows use, changes and redistribution, places no conditions on PCBCraft's own code, and asks only that its license text ship with the data, so the packager includes its license text when the platform dependency graph contains that crate.
 
-The circuit simulation library uses Dune v0.8.2, derived from Berkeley
+The circuit simulation library uses Dune v0.8.3, derived from Berkeley
 SPICE3f5 and portions of ngspice. The Dune package's LICENSE and NOTICE record
 its upstream attributions. This build uses the BSD engine without the optional
 BSIM3 and BSIM4 models. The pinned `dune-core` package declares ECL-2.0 alongside

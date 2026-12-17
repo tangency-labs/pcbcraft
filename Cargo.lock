@@ -1406,9 +1406,9 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dune-core"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "752bc05578eea6b553ef6dbc37a2c76bdddf6f5f0a7597bb1153a06f9b0600ed"
+checksum = "732895170d2470d2b2a16b4befcf41de1c76589c5eedab3fa388e9224112cf91"
 dependencies = [
  "dune-netlist",
  "dune-raw",
@@ -1420,9 +1420,9 @@ dependencies = [
 
 [[package]]
 name = "dune-netlist"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0007e934ef28e203f86f92b86ca99b91e5687b1ee1214e3fa03f470cdb18927"
+checksum = "ad319f7a822859c6e3745f6a965cb857ea144ce6ff2322048ab94145ce1d841b"
 dependencies = [
  "libm",
  "thiserror 2.0.21",
@@ -1430,9 +1430,9 @@ dependencies = [
 
 [[package]]
 name = "dune-raw"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7715473919a65d06cdaca7cc73baea814733987e368c7bd873a33617b4eee098"
+checksum = "05a55714a99b5df2948e1f193d52241ca26078b7687410d6eb1fdd9184f3efcf"
 dependencies = [
  "num-complex",
  "thiserror 2.0.21",
@@ -4050,6 +4050,8 @@ dependencies = [
 name = "pcbcraft-geometry"
 version = "0.2.0"
 dependencies = [
+ "cad-geom",
+ "cad-values",
  "cavalier_contours",
  "log",
  "pcbcraft-units",

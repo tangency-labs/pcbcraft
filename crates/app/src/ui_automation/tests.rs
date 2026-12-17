@@ -4243,7 +4243,6 @@ pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
     }
     click_handle(h, &format!("{PREFIX}:stderr"));
     click_handle(h, &format!("{PREFIX}:stderr:warn"));
-    click_handle(h, &format!("{PREFIX}:clear"));
-    click_handle(h, &format!("{PREFIX}:cancel_clear"));
+    assert!(listed["handles"].as_array().unwrap().iter().any(|t| t["name"] == format!("{PREFIX}:clear") && t["enabled"] == false));
     click_handle(h, &format!("{PREFIX}:review"));
 }

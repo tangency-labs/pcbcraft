@@ -6,6 +6,8 @@
 
 - Compact Home cards start a New Schematic or New PCB in the chosen workspace.
 - New Project opens Untitled at once and a desktop first save names it after its folder/archive.
+- [New from Template…](../editor-guide.md#new-project-from-a-template) starts an independent project from any
+  saved one on desktop.
 - rename, open, save/save-as folders or `.pc`.
 - Desktop `pcbcraft <path>` opens a project folder, `project.json` or `.pc` at startup and a failed
   open keeps Home usable.
