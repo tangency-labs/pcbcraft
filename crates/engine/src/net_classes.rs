@@ -339,7 +339,7 @@ impl Catalog {
     /// Class-to-class entries must name another existing class with a supported clearance.
     pub fn validate(&self) -> Result<(), String> {
         if self.format == FORMAT && self.has_thermal() {
-            return Err(format!("Class thermal settings require {THERMAL_FORMAT}."));
+            return Err(format!("Class thermal settings require {}.", self.content_format()));
         }
         if self.format == THERMAL_FORMAT && !self.has_thermal() {
             return Err(format!("Unsupported net-class format: {THERMAL_FORMAT} requires class thermal settings."));
