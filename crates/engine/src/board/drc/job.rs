@@ -71,6 +71,10 @@ pub struct CheckJob {
     parallel_check: Option<super::parallel::ParallelCheck>,
     /// The solder mask sliver pass over the silkscreen check's openings.
     mask_check: Option<super::mask::SliverCheck>,
+    /// Captured ratsnest completeness state for the per-net via count pass.
+    ratsnest_summary: Option<super::via_count::RatsnestSummary>,
+    /// Per-net maximum via count pass.
+    via_count_check: Option<super::via_count::ViaCountCheck>,
     report: Option<Report>,
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
@@ -132,6 +136,8 @@ impl Session {
             hole_check: None,
             parallel_check: None,
             mask_check: None,
+            ratsnest_summary: None,
+            via_count_check: None,
             report: None,
             zone_worker: fill.worker,
             zone_problems: None,
@@ -165,7 +171,7 @@ impl CheckJob {
     /// its report, without keeping the job or its scratch geometry. Returns `None` until
     /// every checker phase has finished.
     pub fn completed_source(&self) -> Option<CompletedCheck> {
-        (self.phase == 14)
+        (self.phase == 15)
             .then_some(self.completed_violations)
             .flatten()
             .map(|violation_count| CompletedCheck { source: self.source.clone(), violation_count })
@@ -186,6 +192,7 @@ impl CheckJob {
             "Solder mask",
             "Hole spacing",
             "Parallel runs",
+            "Via count",
             "Finishing report",
             "Complete",
         ];
@@ -208,12 +215,14 @@ impl CheckJob {
             10 => self.mask_check.as_ref().map_or(1, super::mask::SliverCheck::len),
             11 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
             12 => self.parallel_check.as_ref().map_or(1, super::parallel::ParallelCheck::len),
+            13 => self.via_count_check.as_ref().map_or(1, super::via_count::ViaCountCheck::len),
             _ => 1,
         };
         let completed = match self.phase {
             10 => self.mask_check.as_ref().map_or(0, super::mask::SliverCheck::done),
             11 => self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done),
             12 => self.parallel_check.as_ref().map_or(0, super::parallel::ParallelCheck::done),
+            13 => self.via_count_check.as_ref().map_or(0, super::via_count::ViaCountCheck::done),
             _ => self.work,
         };
         CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
@@ -224,7 +233,7 @@ impl CheckJob {
     /// Zone diagnostics consume material from this check's captured slot, or the isolated
     /// worker on web. A zero budget does no work; take only a complete report, once.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == 14 {
+        if self.phase == 15 {
             return true;
         }
         if budget == 0 {
@@ -261,7 +270,7 @@ impl CheckJob {
                         let report = view.unsupported_geometry(&self.source.effective, self.found.page.clone(), message);
                         self.completed_violations = Some(report.total);
                         self.report = Some(report);
-                        self.phase = 14;
+                        self.phase = 15;
                         return true;
                     }
                 }
@@ -379,7 +388,11 @@ impl CheckJob {
             }
             6 => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
-                super::push_unrouted(view, view.ratsnest_with_copper(copper), &mut self.found);
+                let ratsnest = view.ratsnest_with_copper(copper);
+                super::push_unrouted(view, &ratsnest, &mut self.found);
+                if view.project().net_classes().has_max_via_count() {
+                    self.ratsnest_summary = Some(super::via_count::RatsnestSummary::from_ratsnest(view, &ratsnest));
+                }
             }
             7 => {
                 if let Some(g) = &self.geometry {
@@ -469,6 +482,22 @@ impl CheckJob {
                 self.parallel_check = None;
             }
             13 => {
+                if let Some(g) = &self.geometry
+                    && view.project().net_classes().has_max_via_count()
+                {
+                    let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
+                    let summary = self.ratsnest_summary.take();
+                    let check = self.via_count_check.get_or_insert_with(|| {
+                        let summary = summary.unwrap_or_else(|| super::via_count::RatsnestSummary::Ready(Default::default()));
+                        super::via_count::ViaCountCheck::new(view, g, members, summary)
+                    });
+                    if !check.step(view, g, self.zone_fill.as_ref(), budget, &mut self.found) {
+                        return false;
+                    }
+                }
+                self.via_count_check = None;
+            }
+            14 => {
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = Some(report.total);
                 self.report = Some(report);
@@ -477,7 +506,7 @@ impl CheckJob {
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 14
+        self.phase == 15
     }
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {

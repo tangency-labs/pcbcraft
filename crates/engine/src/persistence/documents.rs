@@ -81,6 +81,11 @@ pub(crate) const ALTERNATES_PROJECT_FORMAT: &str = "pcbcraft-project/76";
 /// Project/76 with every one of its records optional, alternate parts included, plus the required
 /// `page_references` setting. Written only while page references are shown, so other projects keep their header.
 pub const PAGE_REFERENCE_PROJECT_FORMAT: &str = "pcbcraft-project/78";
+/// Project/78 with every one of its records optional, page references included, plus net
+/// classes with a maximum via count, which it requires. Written only while a class sets one, so
+/// earlier readers report a newer file instead of an unknown class field, and other projects
+/// keep their header.
+pub(crate) const CLASS_VIA_COUNT_PROJECT_FORMAT: &str = "pcbcraft-project/80";
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
 const SIMULATION_SETUP_FORMAT: &str = "pcbcraft-project-simulation/1";
@@ -422,12 +427,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | CLASS_THERMAL_PROJECT_FORMAT
                     | ALTERNATES_PROJECT_FORMAT
                     | PAGE_REFERENCE_PROJECT_FORMAT
+                    | CLASS_VIA_COUNT_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` do when their `simulation_setup`
+/// `pcbcraft-project/74` always does, and `/75`, `/76`, `/78` and `/80` do when their `simulation_setup`
 /// field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -438,8 +444,10 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
         header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT)
-                && header.simulation_setup == Some(true))
+            || (matches!(
+                header.format.as_str(),
+                CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | CLASS_VIA_COUNT_PROJECT_FORMAT
+            ) && header.simulation_setup == Some(true))
     })
 }
 
@@ -465,11 +473,14 @@ struct EnvelopeNeeds {
     class_thermal: bool,
     alternates: bool,
     page_references: bool,
+    class_via_count: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.page_references {
+    if needs.class_via_count {
+        CLASS_VIA_COUNT_PROJECT_FORMAT
+    } else if needs.page_references {
         PAGE_REFERENCE_PROJECT_FORMAT
     } else if needs.alternates {
         ALTERNATES_PROJECT_FORMAT
@@ -514,6 +525,7 @@ fn project_write_format(project: &Project) -> &'static str {
         class_thermal: project.net_classes.has_thermal(),
         alternates: project.components.values().any(|part| !part.alternates.is_empty()),
         page_references: project.page_reference_settings.is_some(),
+        class_via_count: project.net_classes.has_max_via_count(),
     })
 }
 
@@ -608,7 +620,7 @@ struct ProjectDocument {
     assembly_variants: Option<Vec<Uuid>>,
     #[serde(default, deserialize_with = "present")]
     model_storage: Option<crate::part_instances::model_storage::Stored>,
-    /// Project/78 only, which requires it: how page references are shown.
+    /// Project/78, which requires it, and /80: how page references are shown.
     #[serde(default, deserialize_with = "present")]
     page_references: Option<crate::page_references::Settings>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
@@ -714,7 +726,8 @@ impl ProjectDocument {
             | SIMULATION_SETUP_PROJECT_FORMAT
             | CLASS_THERMAL_PROJECT_FORMAT
             | ALTERNATES_PROJECT_FORMAT
-            | PAGE_REFERENCE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | PAGE_REFERENCE_PROJECT_FORMAT
+            | CLASS_VIA_COUNT_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1044,20 +1057,26 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // with thermal settings; its `simulation_setup` field says whether the setup document exists.
     // Project/76 accepts every project/75 record, class thermal settings optional too, and requires
     // a component with alternate parts. Project/78 makes those optional as well and requires
-    // `page_references`.
+    // `page_references`. Project/80 accepts every project/78 record, page references optional
+    // too, and requires a class with a maximum via count.
+    let class_via_count_format = project.format == CLASS_VIA_COUNT_PROJECT_FORMAT;
     let page_reference_format = project.format == PAGE_REFERENCE_PROJECT_FORMAT;
     let page_references = match (page_reference_format, project.page_references.take()) {
         (true, Some(settings)) => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
+        (false, Some(settings)) if class_via_count_format => Some(settings.validate().map_err(|error| format!("{ENTRY_POINT}: {error}."))?),
         (false, None) => None,
         (required, _) => check_project_field(&project.format, "page_references", required, !required).map(|()| None)?,
     };
     let class_thermal_format = project.format == CLASS_THERMAL_PROJECT_FORMAT;
     let alternates_format = project.format == ALTERNATES_PROJECT_FORMAT;
-    let variable_format = page_reference_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
+    let variable_format =
+        class_via_count_format || page_reference_format || alternates_format || class_thermal_format || project.format == VARIABLE_NET_PROJECT_FORMAT;
     let setup_format = match (project.format.as_str(), project.simulation_setup) {
         (SIMULATION_SETUP_PROJECT_FORMAT, None)
-        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(true)) => true,
-        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT, Some(false)) => {
+        | (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | CLASS_VIA_COUNT_PROJECT_FORMAT, Some(true)) => {
+            true
+        }
+        (CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT | CLASS_VIA_COUNT_PROJECT_FORMAT, Some(false)) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
         }
         (format, Some(_)) => return Err(format!("{ENTRY_POINT}: simulation_setup not allowed in {format}.")),
@@ -1065,7 +1084,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     // Checked first, so an earlier header names the alternates rather than a later rule.
     match (alternates_format, project.components.iter().any(|part| part.alternates.is_some())) {
-        (false, true) if !page_reference_format => return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}.")),
+        (false, true) if !page_reference_format && !class_via_count_format => {
+            return Err(format!("{ENTRY_POINT}: Alternate parts require {ALTERNATES_PROJECT_FORMAT}."));
+        }
         (true, false) => return Err(format!("{ENTRY_POINT}: {ALTERNATES_PROJECT_FORMAT} holds alternate parts, and that format requires them.")),
         _ => {}
     }
@@ -1513,8 +1534,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if !current_format && (net_intent || class_intent) {
         return Err(format!("Authored electrical intent requires {CURRENT_PROJECT_FORMAT}."));
     }
+    let has_via_count = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_max_via_count);
+    if class_via_count_format != has_via_count {
+        return Err(format!("Class maximum via count requires {CLASS_VIA_COUNT_PROJECT_FORMAT}, and that format requires it."));
+    }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
-    if has_thermal && !class_thermal_format && !alternates_format && !page_reference_format {
+    if has_thermal && !class_thermal_format && !alternates_format && !page_reference_format && !class_via_count_format {
         return Err(format!(
             "Class thermal settings require {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT} or {PAGE_REFERENCE_PROJECT_FORMAT}."
         ));
@@ -3171,7 +3196,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = PAGE_REFERENCE_PROJECT_FORMAT;
+    const NEWEST: &'static str = CLASS_VIA_COUNT_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3744,6 +3769,7 @@ impl DocumentsEncoder {
                         class_thermal: p.net_classes.has_thermal(),
                         alternates: self.header.has_alternates,
                         page_references: p.page_reference_settings.is_some(),
+                        class_via_count: p.net_classes.has_max_via_count(),
                     });
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
@@ -3817,8 +3843,11 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /75, /76 and /78 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some())
+                    // /75, /76, /78 and /80 own the setup document only through this flag; /74 owns it implicitly.
+                    if (p.net_classes.has_thermal()
+                        || self.header.has_alternates
+                        || p.page_reference_settings.is_some()
+                        || p.net_classes.has_max_via_count())
                         && !p.simulation_setups.is_empty()
                     {
                         self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");

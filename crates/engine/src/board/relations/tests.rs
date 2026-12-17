@@ -2039,6 +2039,8 @@ fn a_eco_compat_exact_base_command_contracts() {
                     },
                 });
                 assert_eq!(props.remove("thermal"), Some(thermal), "{name}");
+                let max_via_count = json!({"type": ["integer", "null"], "minimum": 0, "maximum": 1000});
+                assert_eq!(props.remove("max_via_count"), Some(max_via_count), "{name}");
             }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {

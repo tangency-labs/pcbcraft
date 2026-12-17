@@ -93,6 +93,17 @@ PCB step. The edit replaces only the project catalog or net registry: zone recor
 and the board document are unchanged, and any completed fill becomes pending until
 the next refill, as for other class edits.
 
+## Maximum via count
+
+A class definition may also set an optional `max_via_count` (integer `0` to `1000`,
+where `0` forbids vias on the net). Omission means no class limit.
+
+When a net belongs to several classes, hard maximums intersect by taking the
+smallest applicable `max_via_count`, matching `max_via_diameter_nm` and
+`max_via_drill_nm`. Design rule checks (`pcb.check_design`) evaluate each net's
+own classes without leaking limits across shorted islands; see
+[Maximum via count](../pcb/board-rules.md#maximum-via-count).
+
 ## Resolution contract
 
 `Project::resolve_net_classes(classes, board)` accepts an explicit set of class
@@ -117,7 +128,10 @@ all applicable `contributions`, and structured `conflicts`. When a class in the
 set has thermal settings, `thermal` adds the agreed `values`, each authoring
 class's `contributions` (`rule`, `revision` and its `thermal` object) and the
 `conflicts` list of contested settings (`connection`, `thermal_gap_nm`,
-`spoke_width_nm`); it is omitted otherwise. Contributions retain
+`spoke_width_nm`); it is omitted otherwise. When a class in the set has a
+`max_via_count`, `max_via_count` adds the effective minimum `max_via_count` and
+each authoring class's `contributions` (`rule`, `revision` and `max_via_count`);
+it is omitted otherwise. Contributions retain
 the baseline plus each relevant class, including overridden preferences and
 weaker limits, so the decision can be explained. Each class source names its
 rule UUID and definition revision; board sources name the saved board-rule UUID,
@@ -151,8 +165,8 @@ only, not pair-specific exceptions or request-local weakening overrides.
 
 | Command | Parameters and result |
 | --- | --- |
-| `net_classes.create` | `expected_revision`, `name`, sparse `rules`, optional `thermal`; allocates one stable ID at definition revision 1 |
-| `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`, optional complete replacement `thermal`; omitting `thermal` keeps the class's settings and `{}` clears them; retains ID, increments definition revision on actual changes |
+| `net_classes.create` | `expected_revision`, `name`, sparse `rules`, optional `thermal`, optional `max_via_count` (`0`–`1000` or `null`); allocates one stable ID at definition revision 1 |
+| `net_classes.update` | `expected_revision`, `class`, `name`, complete replacement sparse `rules`, optional complete replacement `thermal` (omitting keeps, `{}` clears), optional `max_via_count` (omitting keeps, `null` clears); retains ID, increments definition revision on actual changes |
 | `net_classes.remove` | `expected_revision`, `class`, optional `rebind`; refuses referenced definitions unless all references are atomically rebound to a different existing class |
 | `net_classes.inspect` | No parameters; returns `net_classes` and unchanged session `revision` without preparing connectivity |
 | `net_classes.resolve` | Required `classes` UUID array, optional `board` UUID and optional `other_classes`; returns `resolution` and unchanged session `revision` |
@@ -190,13 +204,16 @@ Older project headers reject class records; formats 20/21 reject missing, null,
 empty or invalid catalogs. The historical single-document encoder refuses to
 discard classes.
 
-Thermal settings are versioned by the project header and the catalog's own. While at
-least one class has them, the project is written as `pcbcraft-project/75` and its
-catalog as `pcbcraft-net-classes/2`; otherwise the project keeps its earlier header and
-`pcbcraft-net-classes/1`, so projects without them keep their bytes. Format 2 requires a class with thermal settings and format 1 refuses them,
-so each catalog has one encoding. Project/75 likewise requires the settings and other
-project formats refuse them. An older build reports that the project was saved by a
-newer version.
+Thermal settings and maximum via counts are versioned by the project header and
+the catalog's own. While at least one class sets `max_via_count`, the project is
+written as `pcbcraft-project/80` and its catalog as `pcbcraft-net-classes/3`
+(with class thermal settings and page references still optional); otherwise, while at least one class
+has thermal settings, the project is written as `pcbcraft-project/75` and its
+catalog as `pcbcraft-net-classes/2`; otherwise the project keeps its earlier
+header and `pcbcraft-net-classes/1`, so projects without them keep their bytes.
+Each format requires its feature and earlier formats refuse it, so each catalog
+has one encoding. An older build reports that the project was saved by a newer
+version.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores
