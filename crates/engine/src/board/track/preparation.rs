@@ -4,7 +4,7 @@ use crate::board::transform::{ALIGN_FOOTPRINTS, alignment_candidate};
 use crate::board::{
     class_rules::{Context, NetRules},
     clearance::BoardGeometry,
-    teardrop,
+    round_corners, teardrop,
     view::BoardTarget,
     work::{Progress, Source},
 };
@@ -31,6 +31,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | super::tune::TUNE_TRACK_LENGTH
+            | super::tune_pair::TUNE_PAIR_LENGTH
             | super::pair_route::ROUTE_PAIR
             | super::bundle_route::ROUTE_BUNDLE
             | crate::board::radius_route::ROUTE_RADIUS
@@ -146,9 +147,15 @@ impl PreparedCopperEdit {
     /// Reply fields naming the tracks and vias `pcb.add_tracks` or `pcb.add_via` adds once this
     /// edit is published: `track_ids` in path order, `via_ids` and `replacement_track_ids` for a
     /// route, or `via_id`.
-    /// `None` for other commands and for edits that publish nothing.
+    /// A dry run names no identities, only the `reduced_corners` of a route with a corner radius.
+    /// `None` for other commands and for other edits that publish nothing.
     pub fn created_report(&self) -> Option<serde_json::Map<String, Value>> {
-        self.is_effectful().then(|| self.created.as_ref().map(CreatedCopper::report)).flatten()
+        let created = self.created.as_ref()?;
+        if self.is_effectful() {
+            return Some(created.report());
+        }
+        let reduced = created.reduced_corners().filter(|_| self.dry_run)?;
+        Some(serde_json::Map::from_iter([("reduced_corners".to_owned(), reduced)]))
     }
 
     /// Move the created identities out before publication consumes the edit.
@@ -279,6 +286,8 @@ pub struct CopperEditJob {
     merge_report_budget: usize,
     report: Option<Value>,
     created: Option<CreatedCopper>,
+    /// Keep the sharp edit while the browser projects its contacts in bounded batches.
+    rounding: Option<Box<(CandidateEdit, crate::board::clearance::preparation::Preparation)>>,
     work: usize,
     result: Option<Result<PreparedCopperEdit, CommandError>>,
     class_islands: Option<(Copper, Vec<Vec<usize>>)>,
@@ -313,9 +322,10 @@ pub struct CopperEditJob {
     inspect_vias: bool,
     inspection_copper: Option<Copper>,
     via_inspection: Option<crate::board::via_nets::RoutedInspection>,
-    /// A length tuning's report, set once [`super::tune::plan`] has turned the job into its
-    /// path replacement; the replacement's report is wrapped in it when the job finishes.
-    tune: Option<Value>,
+    /// A length tuning's reply key and report, set once [`super::tune::plan`] or
+    /// [`super::tune_pair::plan`] has turned the job into its path replacement; the
+    /// replacement's report is wrapped in it when the job finishes.
+    tune: Option<(&'static str, Value)>,
 }
 
 /// A cooperative browser job runs on the editor thread. Refuse active intents before
@@ -486,6 +496,7 @@ impl Session {
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
             report: None,
             created: None,
+            rounding: None,
             work: 0,
             result: None,
             class_islands: None,
@@ -618,7 +629,7 @@ impl CopperEditJob {
     fn take_report(&mut self) -> Option<Value> {
         let report = self.report.take();
         match self.tune.take() {
-            Some(tune) => Some(super::tune::wrap_report(tune, report)),
+            Some((key, tune)) => Some(super::tune::wrap_report(key, tune, report)),
             None => report,
         }
     }
@@ -1181,7 +1192,7 @@ impl CopperEditJob {
 
     /// Validate a route candidate on a board with circular copper arcs, in place of the
     /// straight-only incremental contact phases. Supported ordinary track/via edits, pad fan-out,
-    /// footprint pitch moves and radius/guide routes share this path, including compound
+    /// footprint pitch moves, and pair, bundle, radius and guide routes share this path, including compound
     /// displacements. Unsupported commands fail with the shared arc refusal before contact
     /// building. A pitch move checks its moved pads for shorts too and, as on a board without
     /// arcs, is not judged by class dimensions or via-hole spacing.
@@ -1210,6 +1221,8 @@ impl CopperEditJob {
                 | SET_VIA_SIZE
                 | super::super::via_nets::SET_VIA_NET
                 | DELETE_TRACKS
+                | super::pair_route::ROUTE_PAIR
+                | super::bundle_route::ROUTE_BUNDLE
                 | fanout::FANOUT_PADS
                 | ALIGN_FOOTPRINTS
                 | crate::board::radius_route::ROUTE_RADIUS
@@ -1316,6 +1329,47 @@ impl CopperEditJob {
         Ok(true)
     }
 
+    /// Round the corners of a new route that asks for a corner radius, before the candidate is
+    /// checked. The arcs join the added copper, and a segment that they use up leaves it.
+    /// A route with a corner to round is refused on a board with teardrops, as every arc edit is;
+    /// a route without one, such as a single straight segment, is added as drawn.
+    fn round_route(
+        &mut self,
+        candidate: Option<Project>,
+        query: Option<Arc<crate::board::clearance::ClearanceQuery>>,
+    ) -> Result<Option<Project>, CommandError> {
+        let radius_nm = match self.command {
+            ADD_TRACKS => self.params.get("corner_radius_nm"),
+            crate::board::circular_guide::ROUTE_GUIDE => self.params.get("prefix").and_then(|p| p.get("corner_radius_nm")),
+            _ => None,
+        }
+        .and_then(Value::as_i64);
+        let (Some(radius_nm), Some(created), Some(sharp)) = (radius_nm, self.created.as_mut(), candidate.as_ref()) else { return Ok(candidate) };
+        // The shared classifier reports sharp width transitions even when no arc is needed.
+        let (rounded, corners) = round_corners::route::round_route(
+            &self.context.source,
+            sharp,
+            &created.tracks,
+            radius_nm,
+            self.command == crate::board::circular_guide::ROUTE_GUIDE,
+            query,
+        )?;
+        created.tracks.retain(|id| !corners.removed.contains(id));
+        for (arc, arriving) in &corners.arcs {
+            self.added.insert(*arc);
+            // A refusal names the arc by the route vertex that it replaces.
+            if let Some(&(_, segment)) = self.route.get(arriving) {
+                self.route.insert(*arc, ("vertex", segment + 1));
+            }
+        }
+        for id in &corners.removed {
+            self.added.remove(id);
+            self.route.remove(id);
+        }
+        created.corners = Some(corners);
+        Ok(rounded.or(candidate))
+    }
+
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
     /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     /// A contact-preserving `pcb.move_items` builds and checks its candidate in one phase-0 step
@@ -1345,15 +1399,40 @@ impl CopperEditJob {
                 }
                 self.displacements =
                     replacements::Changes::from_params(prefix)?.or(Some(replacements::Changes { tracks: Vec::new(), vias: Vec::new() }));
-                let edit = edit_candidate(&self.context.source.snapshot, ADD_TRACKS, prefix, self.displacements.as_ref())?;
-                let candidate = edit.candidate.ok_or_else(|| CommandError::InvalidParams("The route prefix adds no copper.".into()))?;
+                let (edit, contacts) = if let Some(mut pending) = self.rounding.take() {
+                    let Some(contacts) = pending.1.step(budget)? else {
+                        self.rounding = Some(pending);
+                        return Ok(false);
+                    };
+                    (pending.0, Some(contacts))
+                } else {
+                    let edit = edit_candidate(&self.context.source.snapshot, ADD_TRACKS, prefix, self.displacements.as_ref())?;
+                    if prefix.get("corner_radius_nm").and_then(Value::as_i64).is_some()
+                        && let (Some(sharp), Some(created)) = (&edit.candidate, &edit.created)
+                        && sharp.board.teardrops.is_empty()
+                        && round_corners::route::has_corner(sharp, &created.tracks)
+                    {
+                        let mut source = self.context.source.clone();
+                        source.snapshot = Arc::new(sharp.clone());
+                        self.rounding = Some(Box::new((edit, crate::board::clearance::preparation::Preparation::new(source))));
+                        return Ok(false);
+                    }
+                    (edit, None)
+                };
+                let prefix = prefix.clone();
                 self.added = edit.added;
                 self.route = edit.route;
+                self.created = edit.created;
+                let candidate = self
+                    .round_route(edit.candidate, contacts)?
+                    .ok_or_else(|| CommandError::InvalidParams("The route prefix adds no copper.".into()))?;
+                // The guide report owns all prefix IDs, including any newly rounded corners.
+                self.created = None;
                 self.first_segment_width_nm = edit.first_segment_width_nm;
                 self.replacement_origins = Some(edit.replacements.unwrap_or_default());
                 prefix_ids = Some(self.added.iter().copied().collect::<Vec<_>>());
                 working.snapshot = Arc::new(candidate);
-                self.circular_prefix = Some(prefix.clone());
+                self.circular_prefix = Some(prefix);
             }
             let (candidate, arc, mut report) = crate::board::radius_route::candidate(&working, &query, &self.params)?;
             if let Some(ids) = prefix_ids {
@@ -1376,12 +1455,20 @@ impl CopperEditJob {
             self.phase = 1;
             return Ok(false);
         }
-        // A length tuning plans on this worker, then continues as its path replacement.
+        // A length tuning plans on this worker, then continues as its path replacement: one
+        // run for a single track, both runs of a pair in the same replacement.
         if self.command == super::tune::TUNE_TRACK_LENGTH {
             let plan = super::tune::plan(&self.context.source, &self.params)?;
             self.command = REPLACE_TRACK_PATH;
             self.params = Arc::new(plan.replace);
-            self.tune = Some(plan.report);
+            self.tune = Some(("tune_track_length", plan.report));
+            return Ok(false);
+        }
+        if self.command == super::tune_pair::TUNE_PAIR_LENGTH {
+            let plan = super::tune_pair::plan(&self.context.source, &self.params)?;
+            self.command = REPLACE_TRACK_PATH;
+            self.params = Arc::new(plan.replace);
+            self.tune = Some(("tune_pair_length", plan.report));
             return Ok(false);
         }
         if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {
@@ -1452,22 +1539,48 @@ impl CopperEditJob {
                 self.relation_only_contacts = true;
             }
             0 => {
-                if self.command == ADD_TRACKS {
-                    self.displacements = replacements::Changes::from_params(&self.params)?;
-                }
-                // A pair or bundle route plans and builds its candidate here, on the worker, from the snapshot.
-                let CandidateEdit { candidate, added, displaced, route, replacements, report, first_segment_width_nm, contact_check, created } =
-                    if self.command == super::pair_route::ROUTE_PAIR {
+                let (edit, query) = if let Some(mut pending) = self.rounding.take() {
+                    let Some(query) = pending.1.step(budget)? else {
+                        self.rounding = Some(pending);
+                        return Ok(false);
+                    };
+                    (pending.0, Some(query))
+                } else {
+                    if self.command == ADD_TRACKS {
+                        if loop_flags(self.command, &self.params).0 && self.params.get("corner_radius_nm").is_some() {
+                            return Err(CommandError::InvalidParams(
+                                "remove_loops cannot be combined with corner_radius_nm. Omit remove_loops to add the rounded route.".into(),
+                            ));
+                        }
+                        self.displacements = replacements::Changes::from_params(&self.params)?;
+                    }
+                    // A pair or bundle route plans and builds its candidate here, on the worker, from the snapshot.
+                    let edit = if self.command == super::pair_route::ROUTE_PAIR {
                         super::pair_route::candidate(&self.context.source, &self.params)?
                     } else if self.command == super::bundle_route::ROUTE_BUNDLE {
                         super::bundle_route::candidate(&self.context.source, &self.params)?
                     } else {
                         edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?
                     };
+                    if self.command == ADD_TRACKS
+                        && self.params.get("corner_radius_nm").and_then(Value::as_i64).is_some()
+                        && let (Some(sharp), Some(created)) = (&edit.candidate, &edit.created)
+                        && sharp.board.teardrops.is_empty()
+                        && round_corners::route::has_corner(sharp, &created.tracks)
+                    {
+                        let mut source = self.context.source.clone();
+                        source.snapshot = Arc::new(sharp.clone());
+                        self.rounding = Some(Box::new((edit, crate::board::clearance::preparation::Preparation::new(source))));
+                        return Ok(false);
+                    }
+                    (edit, None)
+                };
+                let CandidateEdit { candidate, added, displaced, route, replacements, report, first_segment_width_nm, contact_check, created } = edit;
                 self.created = created;
                 self.added = added;
                 self.displaced = displaced;
                 self.route = route;
+                let candidate = self.round_route(candidate, query)?;
                 self.report = report;
                 self.contact_check = contact_check;
                 self.replacement_origins = replacements;

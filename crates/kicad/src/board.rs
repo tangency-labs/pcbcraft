@@ -23,7 +23,8 @@ pub use routing::{Route, RouteGeometry};
 pub use stackup::{StackLayer, Stackup};
 pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection};
 
-const MAX_BYTES: usize = 32 << 20;
+/// Maximum UTF-8 board source size, also used to bound file reads before parsing.
+pub const MAX_BYTES: usize = 96 << 20;
 const MAX_FOOTPRINTS: usize = 4096;
 const MAX_PADS_PER_FOOTPRINT: usize = 4096;
 const MAX_PADS: usize = 65_536;
@@ -380,7 +381,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
             }
             Some("gr_text") => {
                 if let Some(bottom) = silkscreen::face(&item) {
-                    match silkscreen::text(&item, bottom) {
+                    match silkscreen::board_text(&item, bottom) {
                         Ok(text) if silk_text.len() < 512 => silk_text.push(text),
                         Ok(_) => return Err(Error::TooLarge("the board has more than 512 silkscreen labels".into())),
                         Err(reason) => notes.add(&format!("board silkscreen text left out: {reason}")),
