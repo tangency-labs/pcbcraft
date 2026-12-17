@@ -4572,7 +4572,10 @@ fn fabrication_variant_changes_only_x3_and_manifest() {
     s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": recipe, "content": cfg, "expected_revision": s.revision()})).unwrap();
     let params = json!({"recipe": recipe, "variant": variant_b});
     let report = s.fabrication_report(&params).unwrap();
-    assert_eq!(report["run"]["manifest"], report["manifest"]);
+    // RunRecord flattens its manifest alongside the capture provenance.
+    for (field, value) in report["manifest"].as_object().unwrap() {
+        assert_eq!(&report["run"][field], value);
+    }
     assert_eq!(report["manifest"]["variant"], json!(variant_b));
     assert_eq!(embedded_manifest(&s.export_fabrication_archive(&params).unwrap())["variant"], json!(variant_b));
     let saved = s.export_fabrication(&params).unwrap();
