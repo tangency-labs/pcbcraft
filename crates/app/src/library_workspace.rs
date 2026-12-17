@@ -663,6 +663,12 @@ impl PcbApp {
         let loaded = self.session.libraries().inspect();
         let data = loaded.as_array().into_iter().flatten().find(|s| s["source"] == id);
         let registration = self.library_sources.registered.iter().find(|r| r.source == id && !r.path.is_empty());
+        #[cfg(not(target_arch = "wasm32"))]
+        if registration.is_some_and(|r| r.path.starts_with(crate::native_sources::git::PREFIX))
+            && matches!(action, Action::Relocate | Action::Delete | Action::Check)
+        {
+            return Some(format!("{name}: Git snapshots are read-only; use Refresh or Remove"));
+        }
         // Checked after the busy test: an idle source missing from the catalog failed to load.
         let failed = !data.is_some_and(|s| s["available"] == true);
         #[cfg(not(target_arch = "wasm32"))]
@@ -888,7 +894,7 @@ impl PcbApp {
             .library_sources
             .registered
             .iter()
-            .find(|row| source == Some(row.source.as_str()) && !row.path.is_empty())
+            .find(|row| source == Some(row.source.as_str()) && !row.path.is_empty() && !row.path.starts_with(crate::native_sources::git::PREFIX))
             .map(|row| std::path::PathBuf::from(&row.path))
             .ok_or("Select a registered native library folder first")?;
         let catalog = self.session.libraries().cache_identity();
@@ -1067,6 +1073,13 @@ impl PcbApp {
         self.library_checks.panel(ui);
         #[cfg(not(target_arch = "wasm32"))]
         self.git_panel(ui);
+        if state.project.is_none()
+            && let Some(id) = state.source.as_deref()
+            && let Some(row) = loaded.as_array().into_iter().flatten().find(|row| row["source"] == id)
+            && let (Some(origin), Some(commit)) = (row["git"]["origin"].as_str(), row["git"]["commit"].as_str())
+        {
+            ui.label(format!("Git · {origin} · {commit} · cached offline"));
+        }
         self.part_update_actions(ui);
         self.part_document_tabs(ui, &mut state);
         // Move the runtime panel out temporarily: Clone intentionally drops live drags.

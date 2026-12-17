@@ -38,7 +38,31 @@ Library supports the normal split, open-beside, detach, dock and window paths,
 including beside a Symbol Editor. Like definition editor panes, Library panes
 are runtime workspaces excluded from saved project arrangements.
 
-**Add library** offers a library folder or a `pcbcraft-library-bundle/1` bundle.
+**Add library** offers a library folder, a `pcbcraft-library-bundle/1` bundle or, on desktop, **Connect Git…**.
+
+For Git, enter a credential-free HTTPS repository URL or absolute repository path,
+`refs/heads/main` or `refs/tags/release` (substitute your branch or tag), and the
+optional subfolder containing `library.json`. Private repositories need no release
+or index. Install Git and configure authentication in your environment first;
+terminal prompts are disabled. The origin, including a local path if you choose one,
+will be visible in shared project provenance. Never put secrets in the address.
+
+The Library workspace and Parts Catalog read the same verified native records.
+On placement, the project records each definition's origin, exact commit, folder,
+file and fingerprints. **Refresh** fetches a new offer, not a project edit. Review
+project updates separately. The last snapshot reopens from the personal OS cache
+without contacting the remote. A moved tag, unverifiable branch advance, changed
+revision, local cache edit or failed fetch does not replace a working library.
+**Remove** unregisters it without modifying a checkout. Only native JSON records
+are fetched into the snapshot, not external model or image payloads.
+
+Use **Cancel fetch** during acquisition. Live MCP clients use `app.library_source`
+with `action: git`, `origin`, `reference` and optional `folder`; use `refresh` with
+the source ID or `cancel_git` to stop the active fetch. Follow `inspect_editor.library_git`
+and `library.list_sources`. One worker reads at most 128 levels of Git history,
+with a 120-second Git deadline and 256 MiB pack budget. Branch updates beyond
+that history window are refused rather than guessed.
+
 A folder contains `library.json` and optional flat `symbols/`, `footprints/`,
 `categories/`, `parts/`, `manufacturer-parts/`, `models/`, and `lifecycle-assertions/` directories. A
 `models/assets/` folder beside the [model records](../design/3d-model-records.md)
@@ -633,7 +657,7 @@ Select a symbol or footprint in a writable library and choose **Edit** to open
 that exact revision in its existing editor. **Edit copy** creates a derivative
 under a fresh item identity and is also available for read-only libraries.
 **New → Symbol / Footprint** starts an independent draft. Generic-part authoring,
-comparison, export and Git/remote connections remain separate work.
+comparison, export and remote catalog connections remain separate work.
 Both definition editors use the shared editor zoom range up to 102400%, with the
 same pointer anchoring and pan controls as PCB layout. Fit uses the available
 canvas around panels without magnifying its screen margin with tiny artwork.
@@ -727,7 +751,7 @@ reader. Project commands and editing remain independent of the reader.
 
 Native part/category definitions and exact dependency resolution are described
 in [part-schema.md](part-schema.md). Native part selection pins its complete dependency closure into project
-instances. Reviewed project updates, additional library authoring tools, Git/providers and
+instances. Reviewed project updates, additional library authoring tools, remote providers and
 external-format imports remain separate work. The native source, assignment and
 offline handoff behavior is the bounded library MVP in #92.
 

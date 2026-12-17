@@ -138,3 +138,47 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
     assert!(Selection { origin: "https://user@example.invalid/repo".into(), ..selection.clone() }.validate().is_err());
     assert!(Selection { reference: "HEAD".into(), ..selection }.validate().is_err());
 }
+
+/// The last good catalog survives a transport error and cancellation after the
+/// worker has sent a replacement but before the UI has polled the result.
+#[test]
+fn git_worker_preserves_registration_on_auth_error_and_late_cancel() {
+    let mut app = PcbApp::default();
+    let ctx = egui::Context::default();
+    let original = Arc::new(NativeSource::load(&documents()).unwrap());
+    app.session.install_library_source("git-demo", original.clone()).unwrap();
+    app.library_sources.registered.push(Registration {
+        source: "git-demo".into(),
+        path: "git-snapshot:old".into(),
+        name: "Workshop".into(),
+        writable: false,
+    });
+    let before = app.library_sources.storage_text();
+    let generation = app.session.libraries().generation();
+    for late_cancel in [false, true] {
+        let (send, receive) = mpsc::channel();
+        let manager = &mut app.library_sources;
+        manager.git.active = Some(Arc::default());
+        manager.statuses.insert("git-demo".into(), "Fetching".into());
+        manager.job = Some(Job {
+            generation,
+            installing: false,
+            source: "git-demo".into(),
+            previous_status: Some("Available".into()),
+            receive,
+            picked: None,
+            empty: None,
+        });
+        if late_cancel {
+            send.send(Ok(Some((original.clone(), Some("git-snapshot:new".into()), false)))).unwrap();
+            manager.cancel_git().unwrap();
+        } else {
+            send.send(Err("Git authentication failed".into())).unwrap();
+        }
+        manager.poll(&mut app.session, &ctx);
+        assert_eq!(manager.storage_text(), before);
+        assert_eq!(app.session.libraries().generation(), generation);
+        assert_eq!(app.session.libraries().search("Workshop", Some(Kind::Symbol)).len(), 1);
+        assert!(manager.can_add());
+    }
+}

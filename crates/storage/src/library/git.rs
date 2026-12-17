@@ -119,18 +119,43 @@ impl Fetch<'_> {
         Ok(())
     }
 
+    // Keep fetched objects packed (fetch.unpackLimit=1). Stop oversized transfers even
+    // when the selected library is a tiny subfolder of a much larger repository.
+    fn check_pack(&self) -> Result<(), String> {
+        let mut bytes = 0u64;
+        for (index, file) in fs::read_dir(self.root.join("objects/pack")).map_err(|e| e.to_string())?.enumerate() {
+            if index >= 32 {
+                return Err("Too many Git pack files".into());
+            }
+            let file = file.map_err(|e| e.to_string())?;
+            match file.metadata() {
+                Ok(meta) => bytes = bytes.saturating_add(meta.len()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // Git renamed the incoming pack.
+                Err(e) => return Err(e.to_string()),
+            }
+            if bytes > 256 << 20 {
+                return Err("Git transfer exceeds the 256 MiB pack budget".into());
+            }
+        }
+        Ok(())
+    }
+
     fn run(&self, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
         self.checkpoint()?;
         let mut output = tempfile::tempfile_in(self.root).map_err(|e| e.to_string())?;
         let mut child = Command::new("git")
             .current_dir(self.root)
             .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_SHALLOW_FILE")
+            .env_remove("GIT_NAMESPACE")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_INDEX_FILE")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ALLOW_PROTOCOL", "https:file")
-            .args(["-c", "core.hooksPath=disabled-hooks", "-c", "gc.auto=0", "-c", "fetch.fsckObjects=true"])
+            .args(["-c", "core.hooksPath=disabled-hooks", "-c", "gc.auto=0", "-c", "fetch.fsckObjects=true", "-c", "fetch.unpackLimit=1"])
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -140,6 +165,7 @@ impl Fetch<'_> {
         loop {
             if let Err(error) = self
                 .checkpoint()
+                .and_then(|()| if args.first() == Some(&"fetch") { self.check_pack() } else { Ok(()) })
                 .and_then(|()| if output.metadata().is_ok_and(|m| m.len() <= limit as u64) { Ok(()) } else { Err("Git output exceeds limit".into()) })
             {
                 let _ = child.kill();
@@ -196,6 +222,7 @@ pub fn fetch(
             "fetch",
             "--quiet",
             "--no-tags",
+            "--no-write-fetch-head",
             "--no-recurse-submodules",
             "--depth=128",
             "--",
@@ -204,6 +231,7 @@ pub fn fetch(
         ],
         1024,
     )?;
+    git.check_pack()?;
     let object = git.resolve("refs/pcbcraft/selected")?;
     let commit = git.resolve("refs/pcbcraft/selected^{commit}")?;
     if let Some(last) = previous {
@@ -230,6 +258,11 @@ pub fn fetch(
         let blob = meta.split_whitespace().last().ok_or("Missing Git object")?;
         if !meta.starts_with("100") || !oid(blob) || docs.len() >= MAX_FILES {
             return Err("Invalid or excessive Git records".into());
+        }
+        let size = git.run(&["cat-file", "-s", blob], 32)?;
+        let size = String::from_utf8_lossy(&size).trim().parse::<usize>().map_err(|_| "Invalid Git blob size")?;
+        if size > MAX_FILE_BYTES || size > MAX_SOURCE_BYTES - total {
+            return Err("Git record exceeds byte limit".into());
         }
         let bytes = git.run(&["cat-file", "blob", blob], MAX_FILE_BYTES)?;
         total += bytes.len();
