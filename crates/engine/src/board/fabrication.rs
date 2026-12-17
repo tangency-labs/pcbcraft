@@ -1380,17 +1380,11 @@ impl BoardView<'_> {
         }
         if selection.drill() {
             for (plated, suffix) in [(false, NPTH_MACHINING_SUFFIX), (true, PTH_MACHINING_SUFFIX)] {
-                if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated))) {
-                    if panel.is_some() {
-                        return Err("Panel export does not support post-machining schedules.".into());
-                    }
+                if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated)), &layout.copies) {
                     files.push(Output { name: format!("{base}{suffix}"), contents });
                 }
             }
-            if let Some(contents) = via_schedule::schedule(self, frame)? {
-                if panel.is_some() {
-                    return Err("Panel export does not support specialty via schedules.".into());
-                }
+            if let Some(contents) = via_schedule::schedule(self, frame, &layout.copies)? {
                 files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
             }
         }
@@ -1511,7 +1505,11 @@ const MACHINING_HEADER: &str =
     "pilot_x_mm,pilot_y_mm,board_face,operation,pilot_diameter_mm,opening_diameter_mm,depth_from_face_mm,included_angle_deg";
 
 /// Supplement through-drill output with stock-removal operations for the fabricator.
-fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_machining::ResolvedRecess>) -> Option<String> {
+fn machining_schedule(
+    frame: Frame,
+    recesses: impl Iterator<Item = super::post_machining::ResolvedRecess>,
+    copies: &[super::panel::Placement],
+) -> Option<String> {
     use super::post_machining::Operation;
     let mut recesses: Vec<_> = recesses.collect();
     if recesses.is_empty() {
@@ -1520,22 +1518,24 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
     recesses.sort_by_key(|r| (r.center.x_nm, r.center.y_nm, r.from_bottom, r.pilot_nm));
     let mut csv = format!("{MACHINING_HEADER}\n");
     for r in recesses {
-        let at = frame.to_output(r.center);
-        let face = if r.from_bottom { "bottom" } else { "top" };
-        let (operation, diameter, depth, angle) = match r.operation {
-            Operation::Counterbore { diameter_nm, depth_nm, .. } => ("counterbore", diameter_nm, mm(depth_nm, 6), String::new()),
-            Operation::Countersink { diameter_nm, angle_mdeg, .. } => {
-                ("countersink", diameter_nm, String::new(), mm(i64::from(angle_mdeg) * 1000, 3))
-            }
-        };
-        let _ = writeln!(
-            csv,
-            "{},{},{face},{operation},{},{},{depth},{angle}",
-            mm(at.x_nm, DRILL_COORDINATE_DECIMALS),
-            mm(at.y_nm, DRILL_COORDINATE_DECIMALS),
-            mm(r.pilot_nm, DRILL_DECIMALS),
-            mm(diameter, 6)
-        );
+        for copy in copies {
+            let at = frame.to_output(copy.point(r.center));
+            let face = if r.from_bottom { "bottom" } else { "top" };
+            let (operation, diameter, depth, angle) = match r.operation {
+                Operation::Counterbore { diameter_nm, depth_nm, .. } => ("counterbore", diameter_nm, mm(depth_nm, 6), String::new()),
+                Operation::Countersink { diameter_nm, angle_mdeg, .. } => {
+                    ("countersink", diameter_nm, String::new(), mm(i64::from(angle_mdeg) * 1000, 3))
+                }
+            };
+            let _ = writeln!(
+                csv,
+                "{},{},{face},{operation},{},{},{depth},{angle}",
+                mm(at.x_nm, DRILL_COORDINATE_DECIMALS),
+                mm(at.y_nm, DRILL_COORDINATE_DECIMALS),
+                mm(r.pilot_nm, DRILL_DECIMALS),
+                mm(diameter, 6)
+            );
+        }
     }
     Some(csv)
 }

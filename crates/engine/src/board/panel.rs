@@ -160,8 +160,8 @@ impl Panel {
             }
             top += height + self.spacing_nm;
         }
-        let end_x = boxes.iter().map(|v| v.2).max().unwrap() + r;
-        let end_y = boxes.iter().map(|v| v.3).max().unwrap() + b;
+        let end_x = boxes.iter().map(|v| v.2).max().ok_or("Panel needs at least one copy.")? + r;
+        let end_y = boxes.iter().map(|v| v.3).max().ok_or("Panel needs at least one copy.")? + b;
         let at = |dx, dy| Point { x_nm: x + dx, y_nm: y + dy };
         let rails = [Rect(0, 0, end_x, t), Rect(end_x - r, t, end_x, end_y - b), Rect(0, end_y - b, end_x, end_y), Rect(0, t, l, end_y - b)];
         for rail in rails {

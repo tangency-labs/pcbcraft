@@ -58,6 +58,17 @@ fn repeated_recipe_rebuilds_profile_drills_and_copper_after_an_edit() {
 }
 
 #[test]
+fn opposite_quarter_turns_preserve_drill_registration() {
+    let (s, mut config) = fixture();
+    config["panel"] = json!({"rows":1,"columns":2,"spacing_nm":1_000_000,"rotations":[180,270]});
+    let outputs = s.export_fabrication(&json!({"configuration":config})).unwrap();
+    let hits: Vec<_> = file(&outputs, "-PTH.drl").lines().filter(|l| l.starts_with('X')).map(xnc_nm).collect();
+    assert_eq!(hits, [at(8, -4), at(12, -8)]);
+    config["panel"]["rotations"] = json!([45]);
+    assert!(s.export_fabrication(&json!({"configuration":config})).is_err());
+}
+
+#[test]
 fn registration_features_are_not_repeated_and_overlaps_are_pairwise() {
     let (s, mut config) = fixture();
     config["panel"] = json!({"rows":1,"columns":3,"spacing_nm":1_000_000,"rails_nm":[4_000_000,1_000_000,1_000_000,1_000_000],

@@ -61,6 +61,31 @@ Board Outline requires a closed loop, and selecting copper uses the board's
 current zone fill. Only requested files are returned, with an empty drill chart
 or a null outline when those outputs were left out.
 
+For a panel, add this `panel` object to `configuration` or to the `content` of
+`pcb.set_output_recipe`, then export with the saved recipe ID:
+
+```json
+{
+  "rows": 2, "columns": 3, "spacing_nm": 2000000,
+  "rotations": [0, 90], "rails_nm": [4000000, 0, 0, 0],
+  "fiducials": [[2000000, 2000000, 1000000]],
+  "tooling_holes": [[6000000, 2000000, 2000000]]
+}
+```
+
+Only rows, columns and spacing are required. At most 256 copies of the recipe's
+board fit in a grid up to 1 m across. Rotations are clockwise degrees (0, 90,
+180 or 270), left to right then top to bottom; omitted rotations are zero. Each
+column and row fits its widest and tallest rotated profile respectively. Copies
+align at cell top left; the panel starts at the original profile's top left.
+Rails are top, right, bottom, left. Each feature is `[x, y, diameter]` in nm from
+that corner, X right and Y down, and must fit on one rail. Fiducials appear in
+top copper and mask, tooling holes in NPTH. Export keeps the selected output
+origin and requires a closed outline even for drill only. `fabrication.panel_findings`
+reports the minimum gap between profile bounding boxes for multiple copies.
+Overlaps refuse export with one message per overlapping pair. Omit X3 assembly
+layers for panel recipes.
+
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and
 `<stem>-Assembly_Bottom.gbr`, after the drill files and in the same integrity
