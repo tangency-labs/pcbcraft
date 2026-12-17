@@ -39,9 +39,9 @@
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/mcp-live-edits-still.webp" /><img src="docs/media/readme/mcp-live-edits.webp" width="100%" alt="An MCP client edits the dual LED example in a schematic and PCB split: it highlights the COL_B net, changes the C2 value and moves J2 and J1 while their tracks follow." /></picture>
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/mcp-live-edits-still.webp" /><img src="docs/media/readme/mcp-live-edits.webp" width="100%" alt="A live MCP client works on the Sensor node example in a PCB layout and 3D render split: it highlights the +3V3 net, orbits the populated board with its USB-C connector, flips both views to the underside, adds a QR code and a line of text on the back silkscreen, runs DRC with no findings and switches the render to ray tracing." /></picture>
   <br />
-  <sub>An MCP client edits the bundled dual LED example in the open editor. Each command shows on the canvas at once.</sub>
+  <sub>An MCP client works on the bundled Sensor node example in the open editor. Each command shows in the layout and the 3D render at once.</sub>
 </p>
 
 ## Download
@@ -148,8 +148,10 @@ take turns.
 ### An agent edits through MCP
 
 The header animation shows a live MCP client driving the open editor: `view.highlight_net`,
-`schematic.set_symbol_fields` and `pcb.set_footprint_transform`. Its edits run through the
-editor's commands and share the undo history with your own. See [AI assistants and MCP](#ai-assistants-and-mcp) to connect one.
+`ui.drag` to orbit the 3D render, `view.set_board_flipped` and `view.set_render_orientation`,
+`pcb.add_drawing` for a silkscreen QR code and text, `pcb.check_design`, and `app.board_image`
+for GPU ray tracing. Its edits run through the editor's commands and share the undo history
+with your own. See [AI assistants and MCP](#ai-assistants-and-mcp) to connect one.
 
 ## How it fits together
 
