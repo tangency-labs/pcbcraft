@@ -31,7 +31,9 @@ part JSON in `body`. Keys must be unique and agree with the definitions.
 A placed revision can share an address only with identical content.
 Footprints reuse the project's existing content-addressed STEP assets.
 Older readers that do not recognize this managed library document refuse
-the project. Reference-only imports also use this document to retain
+the project, even if the manifest version is unchanged. This also applies
+when saving a reference-only import with resolved model sizes, since the
+project stores those sizes in the same document under
 `linked_sizes`, an optional map from lowercase SHA-256 to byte count
 (1 through 64 MiB in bytes, up to 65,536 entries). At least one revision
 or link is required. Stock files use a content address in the project

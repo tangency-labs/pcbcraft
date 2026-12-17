@@ -67,7 +67,7 @@ impl ModelFiles {
             let root = directory
                 .filter(|_| stock)
                 .map(Path::to_owned)
-                .or_else(|| self.directories.get_or_insert_with(super::model_dirs::discover).get(name).cloned())
+                .or_else(|| self.directories.get_or_insert_with(|| super::model_dirs::discover(deadline)).get(name).cloned())
                 .or_else(|| if stock { std::env::var_os(name).map(PathBuf::from) } else { None })?;
             if !root.is_absolute() || expired(deadline) {
                 return None;
@@ -224,7 +224,7 @@ pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, d
 // A filesystem operation can outlive the open request. Recheck the deadline
 // before starting another operation, including each chunk of a large file.
 fn expired(deadline: Option<Instant>) -> bool {
-    deadline.is_some_and(|limit| Instant::now() >= limit)
+    crate::bound::check_deadline(deadline).is_err()
 }
 
 /// Charge actual bytes, including failed or changing inputs.
@@ -258,19 +258,19 @@ fn open_model(folder: &Path, relative: &str, budget: u64, deadline: Option<Insta
     if expired(deadline) {
         return None;
     }
-    let mut directory = crate::bound::Directory::open(folder).ok()?;
+    let mut directory = crate::bound::Directory::open_until(folder, deadline).ok()?;
     let mut parts = relative.split('/');
     let name = parts.next_back()?;
     for part in parts {
         if expired(deadline) {
             return None;
         }
-        directory = directory.child(part, false).ok()??;
+        directory = directory.child_until(part, deadline).ok()??;
     }
     if expired(deadline) {
         return None;
     }
-    let file = directory.open_file(name).ok()??;
+    let file = directory.open_file_until(name, deadline).ok()??;
     if expired(deadline) {
         return None;
     }
@@ -294,6 +294,11 @@ mod tests {
         std::fs::write(&path, b"abc").unwrap();
         let (file, size) = open_model(root.path(), "body.step", 10, None).unwrap();
         let deadline = Some(Instant::now());
+        let directory = crate::bound::Directory::open(root.path()).unwrap();
+        let timed_out = std::io::ErrorKind::TimedOut;
+        assert_eq!(crate::bound::Directory::open_until(root.path(), deadline).err().unwrap().kind(), timed_out);
+        assert_eq!(directory.child_until("missing", deadline).err().unwrap().kind(), timed_out);
+        assert_eq!(directory.open_file_until("body.step", deadline).unwrap_err().kind(), timed_out);
         assert!(open_model(root.path(), "body.step", 10, deadline).is_none());
         let mut budget = 10;
         assert!(read_model(file, size, &mut budget, deadline).is_none());
@@ -339,7 +344,8 @@ mod tests {
         let mut files = ModelFiles::new(&board);
         let stock = "${KICAD9_3DMODEL_DIR}/part.step";
 
-        let dirs = super::super::model_dirs::read(root);
+        assert!(super::super::model_dirs::read(root, Some(Instant::now())).is_empty());
+        let dirs = super::super::model_dirs::read(root, None);
         assert_eq!(dirs.len(), 2);
         files.directories = Some(dirs);
         assert!(
