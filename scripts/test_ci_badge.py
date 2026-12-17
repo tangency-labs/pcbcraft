@@ -1,6 +1,7 @@
 """Exercise badge publication against a disposable local remote."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ import xml.etree.ElementTree as ET
 SCRIPT = Path(__file__).parent.resolve() / "ci/publish-badge.sh"
 
 
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("git"), "requires POSIX, Bash and Git")
 class BadgeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
