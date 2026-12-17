@@ -84,7 +84,7 @@ echo "==> PCBCraft $VERSION for macOS ($ARCH), identity: $IDENTITY, notarize: $N
 if [ "$SKIP_BUILD" = 0 ]; then
   args=()
   for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
-  (cd "$ROOT" && cargo build --release --locked -p pcbcraft -p pcbcraft-cli "${args[@]}")
+  (cd "$ROOT" && cargo build --release --locked -p pcbcraft -p pcbcraft-cli-bundle "${args[@]}")
 fi
 
 if [ "$BUILD_ONLY" = 1 ]; then
@@ -94,40 +94,19 @@ fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
-for bin in pcbcraft pcbcraft-cli; do
+for bin in pcbcraft pcbcraft-cli-bundle; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
   lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  strip -x "$WORK/bin/$bin"
   lipo -info "$WORK/bin/$bin"
   for arch in "${WANT[@]}"; do lipo "$WORK/bin/$bin" -verify_arch "$arch"; done
 done
 
 
 # ---- signing helpers ---------------------------------------------------------------------------
-sign() {
-  local ts=(--timestamp)
-  [ "$IDENTITY" = "-" ] && ts=(--timestamp=none)
-  local kc=()
-  [ -n "${MACOS_KEYCHAIN:-}" ] && kc=(--keychain "$MACOS_KEYCHAIN")
-  codesign --force --sign "$IDENTITY" ${kc[@]+"${kc[@]}"} "${ts[@]}" "$@"
-}
-
-notarize() {
-  local file="$1" out id status
-  echo "==> notarizing $(basename "$file") (this can take a few minutes)"
-  out="$(xcrun notarytool submit "$file" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-    --team-id "$APPLE_TEAM_ID" --wait --timeout 1h --output-format json)" || true
-  echo "$out"
-  id="$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null || true)"
-  status="$(printf '%s' "$out" | plutil -extract status raw -o - - 2>/dev/null || true)"
-  if [ "$status" != "Accepted" ]; then
-    if [ -n "$id" ]; then
-      xcrun notarytool log "$id" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
-    fi
-    echo "error: notarization of $(basename "$file") failed (status: ${status:-unknown})" >&2
-    exit 1
-  fi
-}
+# shellcheck source=packaging/macos/signing.sh
+. "$HERE/signing.sh"
 
 # hdiutil attaches a device while working, which can briefly fail with "Resource busy" in CI.
 hdiutil_retry() {
@@ -144,7 +123,7 @@ hdiutil_retry() {
 echo "==> assembling $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
 cp "$WORK/bin/pcbcraft" "$APP/Contents/MacOS/PCBCraft"
-cp "$WORK/bin/pcbcraft-cli" "$APP/Contents/MacOS/pcbcraft-cli"
+cp "$WORK/bin/pcbcraft-cli-bundle" "$APP/Contents/MacOS/pcbcraft-cli"
 copy_docs "$APP/Contents/Resources/Licenses"
 
 sed -e "s/@APP_ID@/$APP_ID/g" -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \

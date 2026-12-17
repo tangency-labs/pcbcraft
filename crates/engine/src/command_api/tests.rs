@@ -1280,6 +1280,32 @@ fn tagged_one_of_alternatives_compare_as_ordinary_schemas() {
     }
 }
 
+/// A tagged list beside one `null` arm, as an optional member reference, compares as a tagged
+/// list: an arm appended before the null arm is compatible. Dropping the null arm, removing or
+/// retagging an arm, or an untagged arm keeps the conservative rule.
+#[test]
+fn a_nullable_tagged_one_of_compares_as_a_tagged_list() {
+    let arm = |tag: &str| {
+        json!({"type": "object", "additionalProperties": false, "required": ["kind", "id"],
+            "properties": {"kind": {"const": tag}, "id": {"type": "string"}}})
+    };
+    let none = json!({"type": "null"});
+    let wrap = |arms: Value| json!({"type": "object", "additionalProperties": false, "properties": {"reference": {"oneOf": arms}}});
+    let old = wrap(json!([arm("net"), arm("path"), none.clone()]));
+    let changes = differences(old.clone(), wrap(json!([arm("net"), arm("path"), arm("pair"), none.clone()])));
+    assert!(!changes.is_empty() && changes.iter().all(|change| change.starts_with("compatible:")), "{changes:?}");
+    for (case, new) in [
+        ("null dropped", json!([arm("net"), arm("path"), arm("pair")])),
+        ("arm removed", json!([arm("net"), none.clone()])),
+        ("arm retagged", json!([arm("net"), arm("pad"), none.clone()])),
+        ("untagged arm", json!([arm("net"), arm("path"), {"type": "string"}, none.clone()])),
+        ("second null", json!([arm("net"), arm("path"), none.clone(), none.clone()])),
+    ] {
+        let changes = differences(old.clone(), wrap(new));
+        assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");
+    }
+}
+
 /// An optional field added to the schema of a nullable parameter is compatible. Without the
 /// `null` arm, or beside an arm of no type, the conservative rule stays.
 #[test]

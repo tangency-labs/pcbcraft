@@ -114,6 +114,15 @@ impl Image {
         Ok(Self { width: size[0], height: size[1], rgba: rgba.repeat(pixels) })
     }
 
+    /// Take row-major RGBA pixels that fill `size` exactly.
+    pub(crate) fn from_rgba(size: [u32; 2], rgba: Vec<u8>) -> Result<Self, String> {
+        check_size(size)?;
+        if rgba.len() != size[0] as usize * size[1] as usize * 4 {
+            return Err("the pixels do not match the image size".to_owned());
+        }
+        Ok(Self { width: size[0], height: size[1], rgba })
+    }
+
     /// Image width in pixels.
     pub fn width(&self) -> u32 {
         self.width
@@ -197,6 +206,8 @@ pub enum Pours {
     None,
     /// The zones' current fill is drawn on its copper layers.
     Filled,
+    /// The zones are filled, but no layer with a filled zone is shown.
+    Hidden,
     /// Pours were removed with Remove pours; zone outlines stay unfilled until Pour copper.
     Removed,
     /// The fill could not be calculated, so the image has no pours; the message says why.
@@ -209,6 +220,7 @@ impl Pours {
         match self {
             Self::None => "none",
             Self::Filled => "filled",
+            Self::Hidden => "hidden",
             Self::Removed => "removed",
             Self::Unavailable(_) => "unavailable",
         }
