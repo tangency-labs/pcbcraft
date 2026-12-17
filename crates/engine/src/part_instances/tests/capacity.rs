@@ -572,6 +572,17 @@ fn escape_pads_unused_pick_does_not_reserve_the_channel() {
 }
 
 #[test]
+fn escape_pads_distinguishes_a_marked_terminal_from_an_unassigned_pad() {
+    let (mut session, mut params) = escape_fixture(None, 1_150_000);
+    let component = session.project().unwrap().components().next().unwrap().id();
+    apply(&mut session, crate::no_connect::SET, json!({"target":{"part":component,"terminal":"A1"},"marked":true}));
+    params["expected_revision"] = json!(session.revision());
+    let preview = session.execute(crate::ESCAPE_PADS, &params).unwrap();
+    assert_eq!(preview["escape"]["refused"][0]["reason"], "unconnected", "{preview}");
+    assert_eq!(preview["escape"]["escaped"][0]["pad"], params["pads"][1]);
+}
+
+#[test]
 fn escape_pads_observes_independent_drill_spacing_in_preview_and_apply() {
     for enabled in [false, true] {
         let (mut session, mut params) = escape_fixture(Some("A"), 3_000_000);
@@ -674,6 +685,7 @@ fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
     let applied = session.execute(ESCAPE_PADS, &params).unwrap();
     let board = session.project().unwrap().board_view(target).unwrap();
     assert_eq!((board.tracks().len(), board.vias().len()), (3, 1));
+    let query = session.clearance_query(target, 200_000).unwrap();
     for i in 0..2 {
         let row = &applied["escape"]["escaped"][i];
         assert_eq!(row["pad"], pads[i]);
@@ -681,6 +693,12 @@ fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
         assert_eq!(row["tracks"], rows[i]["tracks"]);
         let last = row["track_ids"].as_array().unwrap().last().unwrap();
         let track = board.tracks().iter().find(|track| json!(track.id) == *last).unwrap();
+        let pad_name = format!("{fp}:{}", pads[i]["pad"].as_str().unwrap());
+        let pad = query.objects().iter().find(|item| item.name == pad_name).unwrap();
+        let exit = query.objects().iter().find(|item| item.name == track.id.to_string()).unwrap();
+        assert_eq!(exit.island, pad.island);
+        assert_eq!(exit.intended_nets, pad.intended_nets);
+        assert_eq!(exit.intended_nets.len(), 1);
         assert_eq!(json!(track.end), rows[i]["endpoint"]);
         assert_eq!(json!(track.layer), rows[i]["exit_layer"]);
     }

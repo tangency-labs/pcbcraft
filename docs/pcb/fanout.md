@@ -130,6 +130,12 @@ using your board UUID and current revision:
 }
 ```
 
+Each pick needs its own signal assignment, which can be a board-local net.
+A no-connect marker or unused package land without a local assignment is
+reported as `unconnected`; other picks without a net are `unassigned`.
+Neither reserves space. Enabled hole-to-copper and hole-to-hole rules apply
+to existing drills and earlier escapes as well as to the new route.
+
 The planner first tries to get beyond the pad array on the pad layer. If
 blocked, it tries a stub and through via with a short exit track on another
 copper layer. Neither exit uses a layer marked `plane`. Each accepted route
