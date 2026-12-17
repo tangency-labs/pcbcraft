@@ -236,14 +236,17 @@ fn decode_pruned(documents: &mut Documents, restored: &BTreeSet<String>) -> Resu
     }
 }
 
-/// The documents that the two copies saved in different formats of one kind, such as
-/// `pcbcraft-board/69` and `pcbcraft-board/71`.
+/// The documents whose merged format may need to change: both copies hold them with a format of
+/// one kind and differ, in that format, such as `pcbcraft-board/69` and `pcbcraft-board/71`, or in
+/// their records under one format. Two copies that each deleted a different drawing both save
+/// `pcbcraft-sheet/18`, which needs a drawing, while the merged sheet has none.
 fn mixed_formats(ours: &Parsed, theirs: &Parsed) -> Vec<String> {
     let family = |format: &str| format.rsplit_once('/').map(|(family, _)| family.to_owned());
     ours.iter()
         .filter_map(|(path, document)| {
-            let (left, right) = (document["format"].as_str()?, theirs.get(path)?["format"].as_str()?);
-            (left != right && family(left).is_some() && family(left) == family(right)).then(|| path.clone())
+            let other = theirs.get(path)?;
+            let (left, right) = (document["format"].as_str()?, other["format"].as_str()?);
+            (document != other && family(left).is_some() && family(left) == family(right)).then(|| path.clone())
         })
         .collect()
 }
@@ -253,7 +256,8 @@ fn mixed_formats(ours: &Parsed, theirs: &Parsed) -> Vec<String> {
 /// layers (format 70) are both held only by format 75, while a sheet whose drawing one copy
 /// deleted and whose wire lock the other removed needs the plain sheet format, older than either.
 ///
-/// When the first attempt fails with an error that names a document in `mixed`, by its file name
+/// When the first attempt fails with an error that names a document in `mixed` (see
+/// [`mixed_formats`]), by its file name
 /// or its kind of format, that document is tried under the other formats of its kind that this
 /// version writes: later ones first, then earlier ones. The first format under which the error
 /// no longer names the document is kept, and the next error is handled the same way with every

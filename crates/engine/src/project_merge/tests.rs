@@ -488,6 +488,29 @@ fn removals_that_need_an_earlier_format_together_are_merged() {
     assert!(project.for_sheet(sheet).unwrap().inspect_schematic()["graphics"].as_array().is_none_or(Vec::is_empty));
 }
 
+/// The base sheet holds two drawings and each copy deletes a different one. Both copies save
+/// the drawing sheet format, which the merged sheet without drawings no longer fits, so the merge
+/// opens it under the plain sheet format.
+#[test]
+fn deleting_every_drawing_between_copies_with_one_format_is_merged() {
+    let plain = base();
+    let mut graphics = Vec::new();
+    let base = edited(&plain, |session| graphics = vec![drawing(session), drawing(session)]);
+    let delete = |graphic: &str| {
+        edited(&base, |session| {
+            let sheet = session.project().unwrap().sheet_target();
+            apply(session, crate::sheet_graphics::DELETE, json!({"sheet":sheet.id(),"id":graphic}));
+        })
+    };
+    let (ours, theirs) = (delete(&graphics[0]), delete(&graphics[1]));
+    assert_eq!(sheet_format(&ours), sheet_format(&theirs));
+    assert_ne!(sheet_format(&ours), sheet_format(&plain));
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(sheet_format(&merged.documents), sheet_format(&plain));
+    let project = decode_documents(&merged.documents).unwrap();
+    assert!(project.for_sheet(project.sheet_target()).unwrap().inspect_schematic()["graphics"].as_array().is_none_or(Vec::is_empty));
+}
+
 /// Each copy edits the board and a sheet: one adds a zone minimum width and a sheet drawing
 /// (board format 69, sheet format 18), the other a zone on both copper layers and a wire lock
 /// (board format 70, sheet format 12). The merged records need board format 75 and sheet

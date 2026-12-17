@@ -39,8 +39,8 @@ text conflict. This command matches objects by their saved numbers, gives collid
 
 The merged project is opened and checked before it is written. A combination that does not fit
 together, such as a wire to a part that the other copy deleted, is refused as a whole. When the
-copies were saved in different formats, the merged project is saved in the lowest format that
-holds the merged records. That can be later than either copy's, when both added something, or
+copies were saved in different formats, or the merged records no longer fit the format both used,
+the merged project is saved in the lowest format that holds the merged records. That can be later than either copy's, when both added something, or
 earlier, when one copy removed what the other's format needs. A library part that one copy stopped
 using and the other started to use keeps every pinned file it needs.
 
