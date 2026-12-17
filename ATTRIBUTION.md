@@ -2344,3 +2344,9 @@ However, if you wish to redistribute the KiCad libraries, or parts thereof (incl
 The KiCad libraries are provided in the hope that they will be useful, but are provided without warranty of any kind, express or implied.
 
 The KiCad libraries are compiled by the KiCad community - if you find an error in the library data, please help the community and contribute a fix!
+
+## Windows bundled CLI lifetime
+
+The Windows launcher uses [win32job 2.1.0](https://crates.io/crates/win32job/2.1.0)
+(MIT OR Apache-2.0) to create a Windows job that terminates the headless editor
+when the launcher exits. The crate is used unmodified and only on Windows.

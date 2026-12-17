@@ -205,6 +205,18 @@ if [ "$NOTARIZE" = 1 ]; then
   spctl --assess --type open --context context:primary-signature -vvv "$DMG"
 fi
 
+# The standalone CLI is outside the signed app. Only export the exact ZIP Apple accepted.
+if [ -n "${PCBCRAFT_STANDALONE_CLI:-}" ] && [ "$NOTARIZE" = 1 ]; then
+  cli="$PCBCRAFT_STANDALONE_CLI/pcbcraft-cli"
+  archive="$(basename "$PCBCRAFT_STANDALONE_CLI").zip"
+  sign --options runtime --identifier "$APP_ID.cli" "$cli"
+  codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$cli"
+  ditto -c -k --keepParent "$PCBCRAFT_STANDALONE_CLI" "$WORK/$archive"
+  notarize "$WORK/$archive"
+  spctl --assess --type execute --verbose "$cli"
+  mv "$WORK/$archive" "$DIST/$archive"
+fi
+
 if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "signing=$SIGNING" >>"$GITHUB_OUTPUT"; fi
 echo "==> done (signing: $SIGNING)"
 ls -lh "$DMG"

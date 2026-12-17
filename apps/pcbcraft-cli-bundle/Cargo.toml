@@ -9,3 +9,6 @@ publish = false
 
 [lints]
 workspace = true
+
+[target.'cfg(windows)'.dependencies]
+win32job = "=2.1.0"

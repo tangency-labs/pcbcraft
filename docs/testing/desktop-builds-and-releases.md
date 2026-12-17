@@ -15,8 +15,10 @@ The desktop package shares one engine between the editor and CLI. Keep
 `pcbcraft-cli` beside the editor when moving a portable installation. It runs
 the adjacent editor with `--cli` before window initialization. For a headless
 installation without the editor, download the separate archive ending in
-`-cli.tar.gz` on Linux or macOS, or `-cli.zip` on Windows. Extract it to its own
-directory so the two commands with the same name stay separate.
+`-cli.tar.gz` on Linux or `-cli.zip` on Windows. A standalone macOS `-cli.zip`
+is available only when Developer ID signing and notarization succeed for the
+CLI itself. For ad-hoc builds, use the CLI inside the app bundle. Extract
+standalone archives to their own directory to keep the two commands separate.
 
 Linux packaging strips the staged binaries and keeps the original Cargo outputs
 intact. The desktop workflow retains matching Linux symbols in a separate

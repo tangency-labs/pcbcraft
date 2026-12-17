@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,7 +52,7 @@ def native_dependencies(target, programs=PROGRAMS):
     return sorted((packages[key] for key in seen - workspace), key=lambda p: (p["name"], p["version"], p["id"]))
 
 
-def dependency_notices(target, programs=PROGRAMS):
+def dependency_notices(target, programs=(*PROGRAMS, "pcbcraft-cli-bundle")):
     """Collect license texts and notices as shipped by the resolved dependency packages."""
     inventory = []
     notices = {}
@@ -120,14 +121,46 @@ def smoke_cli(cli, version, work):
         raise ValueError(f"Unexpected MCP reply from {cli}: {reply}")
 
 
-def package_macos(work, artifacts, resources, desktop, launcher):
+def smoke_cancellation(cli, work):
+    """Kill only the launcher while MCP is active. An orphan would keep stdout open."""
+    with subprocess.Popen([cli, "mcp"], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        ready = threading.Event()
+        closed = threading.Event()
+
+        def read_session():
+            line = process.stdout.readline()
+            if b'"serverInfo"' in line:
+                ready.set()
+            if not process.stdout.read():
+                closed.set()
+
+        reader = threading.Thread(target=read_session, daemon=True)
+        reader.start()
+        try:
+            process.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n')
+            process.stdin.flush()
+            if not ready.wait(30) or process.poll() is not None:
+                raise ValueError(f"Could not start an interactive MCP session through {cli}")
+            process.kill()
+            process.wait(timeout=10)
+            if not closed.wait(10):
+                raise ValueError("MCP output stayed open after terminating the launcher")
+        finally:
+            # Keep stdin open through the assertion. EOF would otherwise stop an orphan too.
+            process.kill()
+            process.stdin.close()
+            reader.join(timeout=10)
+
+
+def package_macos(work, artifacts, resources, desktop, launcher, standalone):
     """Use the existing signed bundle and DMG pipeline with the generated preview resources."""
     target_dir = work / "macos"
     binaries = target_dir / TARGETS["macos-aarch64"] / "release"
     binaries.mkdir(parents=True)
     for binary in (desktop, launcher):
         (binaries / binary.name).symlink_to(binary)
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), DIST=str(artifacts), PCBCRAFT_PACKAGE_RESOURCES=str(resources))
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), DIST=str(artifacts), PCBCRAFT_PACKAGE_RESOURCES=str(resources),
+               PCBCRAFT_STANDALONE_CLI=str(standalone))
     command("bash", "packaging/macos/package.sh", "--arch", "aarch64", "--skip-build", env=env)
     return target_dir / "macos-package/dmg/PCBCraft.app/Contents/MacOS/pcbcraft-cli"
 
@@ -218,12 +251,13 @@ def package(platform, bin_dir, output):
         if platform.startswith("linux-"):
             command("strip", "--strip-all", standalone / cli.name)
         smoke_cli(standalone / cli.name, version, work)
-        shutil.make_archive(str(artifacts / standalone.name), archive_format, work, standalone.name)
 
         if platform.startswith("macos-"):
-            signed_cli = package_macos(work, artifacts, resources, desktop, launcher)
+            # Only the macOS signing pipeline may publish a standalone executable.
+            signed_cli = package_macos(work, artifacts, resources, desktop, launcher, standalone)
             smoke_cli(signed_cli, version, work)
         else:
+            shutil.make_archive(str(artifacts / standalone.name), archive_format, work, standalone.name)
             portable = work / stem
             shutil.copytree(resources, portable)
             shutil.copy2(desktop, portable / desktop.name)
@@ -231,6 +265,7 @@ def package(platform, bin_dir, output):
             if platform.startswith("linux-"):
                 command("strip", "--strip-all", portable / desktop.name, portable / cli.name)
             smoke_cli(portable / cli.name, version, work)
+            smoke_cancellation(portable / cli.name, work)
             shutil.make_archive(str(artifacts / stem), archive_format, work, stem)
             if platform == "linux-x86_64":
                 package_linux(artifacts, resources, portable, version)
