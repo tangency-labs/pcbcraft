@@ -47,8 +47,8 @@ pub fn preference(options: &[OsString]) -> Option<Option<Side>> {
 /// failed write, which leaves `output` as it was: a new folder is written under a hidden name
 /// beside it and renamed into place when complete, and a replaced package is published as the
 /// editor saves it, under its writer lock and with its permissions. The exception is a new
-/// package whose parent folder cannot be synced after it is published: the error is returned
-/// and the package stays at `output`, so a second run refuses it until it is removed.
+/// package or folder whose parent folder cannot be synced after it is published: the error is
+/// returned and the output stays at `output`, so a second run refuses it until it is removed.
 pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Side>) -> Result<Outcome, String> {
     let replaced = replaced_package(ours, output)?;
     if replaced.is_none() {
@@ -174,6 +174,33 @@ impl Package {
     }
 }
 
+/// Sync the folder holding `output`, so a rename into it survives a crash. Only Unix systems can
+/// open a folder to sync it; elsewhere this does nothing.
+fn sync_parent(output: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(output.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))).and_then(|parent| parent.sync_all())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = output;
+        Ok(())
+    }
+}
+
+/// The result of a folder renamed into place at `output`, given whether its parent folder was
+/// then `synced`. A failed sync is an error: the folder stays at `output` but may not survive a
+/// crash, so the caller must not take it as durably written. As with a new package, a second run
+/// refuses the existing `output` until it is checked or removed.
+fn installed(output: &Path, synced: std::io::Result<()>) -> Result<(), String> {
+    synced.map_err(|error| {
+        format!(
+            "{} was written, but its parent folder could not be synced, so it may not survive a crash: {error}. Check or delete it before merging again.",
+            output.display()
+        )
+    })
+}
+
 /// Write `project` as a new project folder at the unused `output`. It is written into a hidden
 /// folder beside `output` and renamed into place only when complete, so a failure leaves no
 /// `output`; the hidden folder is removed in either case. Refused when `output` appeared
@@ -196,13 +223,24 @@ fn create_folder(project: Arc<Project>, output: &Path) -> Result<(), String> {
                 failed(error)
             }
         })?;
-        // Make the rename durable where a folder can be synced; a failure here loses nothing.
-        #[cfg(unix)]
-        let _ = fs::File::open(output.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new(".")))
-            .and_then(|parent| parent.sync_all());
-        Ok(())
+        installed(output, sync_parent(output))
     });
     // The first error says what went wrong; a leftover hidden folder is harmless.
     let _ = fs::remove_dir_all(&stage);
     written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder renamed into place whose parent folder cannot be synced is reported as an error
+    /// naming the output, not as a durable write; a synced one is written.
+    #[test]
+    fn an_unsynced_folder_is_reported_as_a_failure() {
+        let output = Path::new("merged");
+        assert_eq!(installed(output, Ok(())), Ok(()));
+        let error = installed(output, Err(std::io::Error::other("disk full"))).unwrap_err();
+        assert!(error.starts_with("merged was written") && error.contains("could not be synced") && error.contains("disk full"), "{error}");
+    }
 }

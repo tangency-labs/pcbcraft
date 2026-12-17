@@ -614,6 +614,34 @@ fn a_simulation_setup_and_class_thermal_settings_are_merged() {
     assert!(project.net_classes().has_thermal());
 }
 
+/// The base has Simulation setups on two sheets, and each copy resets a different one. No setup
+/// survives, so the merged project has no setup document and a header that does not claim one,
+/// instead of an empty document that would refuse the merge.
+#[test]
+fn a_merge_that_resets_every_simulation_setup_drops_the_document() {
+    use crate::simulation_setup::{Configuration, SET_SETUP};
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Inputs"}));
+    let sheets: Vec<uuid::Uuid> = session.project().unwrap().sheets().map(|sheet| sheet.target.id()).collect();
+    assert_eq!(sheets.len(), 2);
+    let configuration = |speed: f64| Configuration { playback_speed: speed, ..Configuration::default() };
+    for sheet in &sheets {
+        apply(&mut session, SET_SETUP, json!({"sheet":sheet,"configuration":configuration(2.0)}));
+    }
+    let base = save(&session);
+    let reset = |sheet: &uuid::Uuid| edited(&base, |session| apply(session, SET_SETUP, json!({"sheet":sheet,"configuration":configuration(1.0)})));
+    let (ours, theirs) = (reset(&sheets[0]), reset(&sheets[1]));
+    assert!([&base, &ours, &theirs].iter().all(|documents| documents.contains_key(SIMULATION_SETUP_PATH)));
+
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert!(!merged.documents.contains_key(SIMULATION_SETUP_PATH));
+    assert!(parse(&merged.documents).unwrap()[ENTRY_POINT].get("simulation_setup").is_none());
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.sheets().count(), 2);
+    assert!(project.simulation_setup().is_none());
+}
+
 /// One copy accepts another package for R1; the other changes R1's value and accepts an
 /// unrelated part. Only the first copy changed the accepted package, so the merge takes it with
 /// the new value, and the board has accepted the merged schematic. Two different package choices

@@ -648,3 +648,31 @@ fn a_merge_keeps_embedded_bytes_for_a_surviving_part() {
     let merged = crate::project_merge::merge(&base, &ours, &unrelated, None).unwrap();
     assert!(!merged.documents.keys().any(|path| path.starts_with("assets/")), "{:?}", merged.documents.keys().collect::<Vec<_>>());
 }
+
+/// One copy switches every model to Link, which drops the embedded bytes, and the other edits only
+/// a project parameter. The merged project links every model and carries no model bytes, which its
+/// format would refuse, instead of restoring them from the other copy.
+#[test]
+fn a_merge_after_a_switch_to_link_carries_no_model_bytes() {
+    let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed")];
+    let mut session = fixture(models, library(&[BODY]));
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    let start = session.snapshot().unwrap();
+    let base = encode_documents(start.clone()).unwrap();
+    let mut edit = |change: &dyn Fn(&mut Session)| {
+        session.open_snapshot(start.clone());
+        change(&mut session);
+        encode_documents(session.snapshot().unwrap()).unwrap()
+    };
+    let ours = edit(&|session| try_set(session, json!({"default":"link"})).unwrap());
+    let theirs = edit(&|session| apply(session, crate::parameters::SET, json!({"scope":"project","name":"Revision","value":"B"})));
+    assert!(base.contains_key(&asset(BODY)) && !ours.contains_key(&asset(BODY)) && theirs.contains_key(&asset(BODY)));
+
+    for (ours, theirs) in [(&ours, &theirs), (&theirs, &ours)] {
+        let merged = crate::project_merge::merge(&base, ours, theirs, None).unwrap();
+        assert!(!merged.documents.keys().any(|path| path.starts_with("assets/")), "{:?}", merged.documents.keys().collect::<Vec<_>>());
+        let project = decode_documents(&merged.documents).unwrap();
+        assert!(project.model_storage().is_default());
+        assert_eq!(project.resolve_text(None, "${REVISION}").text, "B");
+    }
+}

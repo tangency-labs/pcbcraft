@@ -157,11 +157,13 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
             documents.extend(bytes.or_else(|| embedded_model(path, [ours, theirs])).map(|bytes| (path.clone(), bytes.clone())));
         }
     }
+    drop_linked_models(&merged, &mut documents);
     let restored = restore_definitions(&mut merged, [&our_json, &their_json]);
     if let Some(entry) = merged.get_mut(ENTRY_POINT) {
         entry["numeric_id_high_water"] = json!(our_last + (their_last - from));
         designators(entry, &our_json, prefer, &mut merger);
     }
+    let setup_dropped = drop_exhausted_setup(&mut merged);
     let has_setup = merged.contains_key(SIMULATION_SETUP_PATH);
     if let Some(entry) = merged.get_mut(ENTRY_POINT) {
         setup_marker(entry, has_setup);
@@ -180,7 +182,12 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
         documents.insert(path.clone(), serde_json::to_vec(document).map_err(|error| format!("{path}: {error}"))?);
     }
     let fits = |error| format!("The merged project does not fit together: {error}");
-    let mut project = open_merged(&mut documents, &restored, &mixed_formats(&our_json, &their_json)).map_err(fits)?;
+    let mut mixed = mixed_formats(&our_json, &their_json);
+    // A header whose format claims the dropped setup document must move to one that does not.
+    if setup_dropped && !mixed.iter().any(|path| path == ENTRY_POINT) {
+        mixed.push(ENTRY_POINT.to_owned());
+    }
+    let mut project = open_merged(&mut documents, &restored, &mixed).map_err(fits)?;
     if let Some(packages) = accepted {
         project = accept(project, &packages).map_err(fits)?;
     }
@@ -240,6 +247,19 @@ fn embedded_model<'d>(path: &str, sides: [&'d Documents; 2]) -> Option<&'d Vec<u
         return None;
     }
     sides.into_iter().find_map(|side| side.get(path))
+}
+
+/// Remove every embedded 3D model's bytes from `documents` when the merged entry point stores no
+/// `model_storage`, so every model is linked: one copy switched to Link and the other left the
+/// setting alone, say. A project that links every model holds no model bytes, and its format
+/// refuses them, so bytes kept by [`embedded_model`] or added by the other copy would otherwise
+/// refuse the merge. With any Embed choice left nothing is removed here; opening the project keeps
+/// only the bytes a surviving Embed record uses.
+fn drop_linked_models(merged: &Parsed, documents: &mut Documents) {
+    let linked = merged.get(ENTRY_POINT).is_some_and(|entry| entry.get("model_storage").is_none_or(Value::is_null));
+    if linked {
+        documents.retain(|path, _| !crate::persistence::assets::is_model_asset_path(path));
+    }
 }
 
 /// Decode the merged documents, dropping each `restored` library file that the project turns out
@@ -323,6 +343,23 @@ fn open_merged(documents: &mut Documents, restored: &BTreeSet<String>, mixed: &[
         documents.insert(path, original);
     }
     Err(first)
+}
+
+/// Remove the merged Simulation setup document when no sheet's setup survives, as when each copy
+/// reset a different sheet's setup, and say whether it was removed. A project keeps the document
+/// only while it holds a setup, so an empty one would refuse the merge. Any surviving setup keeps
+/// the document as merged.
+fn drop_exhausted_setup(merged: &mut Parsed) -> bool {
+    let exhausted = merged.get(SIMULATION_SETUP_PATH).is_some_and(|document| match document.get("sheets") {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(sheets)) => sheets.is_empty(),
+        Some(Value::Array(sheets)) => sheets.is_empty(),
+        Some(_) => false,
+    });
+    if exhausted {
+        merged.remove(SIMULATION_SETUP_PATH);
+    }
+    exhausted
 }
 
 /// Make the project header's `simulation_setup` field fit its format: true in a format that
