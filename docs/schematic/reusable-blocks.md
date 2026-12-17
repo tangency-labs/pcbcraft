@@ -136,7 +136,10 @@ allocating IDs or modifying project state:
   uses the addressed page, but its connections are checked against its
   **pre-capture** page number and count together. For example, two locals `P${#}` and
   `P${##}` can move together from page 1 of 1 to page 2 of 2. A local `P${#}`
-  cannot leave a copied `P1` anchor to join `P2` instead.
+  cannot leave a copied `P1` anchor to join `P2` instead. The check compares
+  the two actual sheet contexts. For example, a global `${TITLE}` with title
+  `P${#}` on page 1 can join `P1` on page 2 when the destination title is
+  literally `P1`. It does not evaluate the old title on the new page.
 - An automatic rename must not connect a copied global or power terminal to
   an unrelated existing net. If a child `Filter` uses `${TITLE}` as a global,
   renaming it `Filter copy 1` is refused when that would join a host global

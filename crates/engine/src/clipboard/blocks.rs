@@ -213,6 +213,12 @@ fn reuse_pinned_footprints(fragment: &mut Fragment, destination: &Project) -> Re
 /// source layout state stay with the source project, and a captured footprint that needs a
 /// packaged asset is refused. Remove local model paths from assignments and part variants.
 fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
+    if fragment
+        .retained_footprints()
+        .any(|definition| definition.assets.iter().any(|asset| asset.storage == crate::board::footprint_assets::Storage::Packaged))
+    {
+        return Err(invalid("Reusable blocks cannot carry packaged footprint assets. Keep them in the project archive."));
+    }
     let project = Arc::make_mut(&mut fragment.project);
     project.net_classes = Arc::default();
     project.parameters = Arc::default();
@@ -226,11 +232,6 @@ fn block_scope(fragment: &mut Fragment) -> Result<(), CommandError> {
     project.asset_payloads = Arc::default();
     project.layout = None;
     project.upgraded_from = None;
-    if super::fragment_footprints(project)
-        .any(|definition| definition.assets.iter().any(|asset| asset.storage == crate::board::footprint_assets::Storage::Packaged))
-    {
-        return Err(invalid("Reusable blocks cannot carry packaged footprint assets. Keep them in the project archive."));
-    }
     block_footprints_mut(project).for_each(strip_model_paths);
     Ok(())
 }
@@ -330,19 +331,22 @@ impl BlockDocument {
             || !root.lifecycle.is_empty()
             || !root.net_registry.records.is_empty()
             || !root.asset_payloads.is_empty()
+            || !root.local_library.is_empty()
+            || !root.linked_steps.is_empty()
             || !root.model_storage.is_default()
             || !root.simulation_setups.is_empty()
             || root.layout_root().is_some_and(|root| root != ".")
         {
             return Err(invalid("reusable block cannot carry board, project metadata, project assets, net registry or lifecycle state"));
         }
-        if super::fragment_footprints(&root)
-            .chain(root.board.definitions.values().map(Arc::as_ref))
+        let fragment = Fragment { project: Arc::new(root), anchor: block.anchor, cut_sheets: false };
+        if fragment
+            .retained_footprints()
+            .chain(fragment.project.board.definitions.values())
             .any(|definition| definition.imported_body_models.iter().any(|model| model.source_path.is_some()))
         {
             return Err(invalid("reusable block cannot carry footprint body model source paths"));
         }
-        let fragment = Fragment { project: Arc::new(root), anchor: block.anchor, cut_sheets: false };
         fragment.validate_scope(fragment.has_hierarchy())?;
         block.source_pages.validate(&fragment.project)?;
         Ok((block.id, block.revision, block.name, CapturedBlock { fragment, source_pages: block.source_pages }))

@@ -91,14 +91,6 @@ pub struct PasteOptions {
     pub reuse_sheets: bool,
 }
 
-/// Assigned footprints and the exact closure of selected native parts retained by a fragment.
-fn fragment_footprints(project: &Project) -> impl Iterator<Item = &crate::board::definition::FootprintDefinition> {
-    let assigned = project.schematic_packages.definitions.values().map(Arc::as_ref);
-    let variants =
-        project.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.footprints.values().map(Arc::as_ref));
-    assigned.chain(variants)
-}
-
 /// Convert errors from portable codecs into a rejected command with no state change.
 fn invalid(message: impl ToString) -> CommandError {
     CommandError::InvalidParams(message.to_string())
