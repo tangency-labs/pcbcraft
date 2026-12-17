@@ -1079,7 +1079,7 @@ pub(super) fn show(
         } else {
             (projected_pads, projected_graphics, projected_bounds)
         };
-        let editor_label = editor_reference(&footprint, camera, rect);
+        let editor_label = editor_reference(&footprint, camera, rect, project.silkscreen().text_readability);
         let label_visible = rect.intersects(bounds)
             || if footprint.physical_reference {
                 graphics.iter().any(|graphic| graphic.reference && rect.intersects(graphic.bounds()))
@@ -1499,7 +1499,7 @@ fn place_group(
                 ui.painter(),
                 &pads,
                 &graphics,
-                editor_reference(&footprint, camera, response.rect),
+                editor_reference(&footprint, camera, response.rect, board.silkscreen().text_readability),
                 camera.screen(footprint.position, response.rect),
                 color,
                 true,
@@ -1878,7 +1878,7 @@ fn reference_bounds(
 ) -> Rect {
     if !footprint.physical_reference {
         return if bounds.is_finite() {
-            board::footprint_reference_bounds(painter, bounds, editor_reference(footprint, camera, rect))
+            board::footprint_reference_bounds(painter, bounds, editor_reference(footprint, camera, rect, project.silkscreen().text_readability))
         } else {
             Rect::NOTHING
         };
@@ -1928,12 +1928,24 @@ fn reference_shift(footprint: &FootprintView<'_>, camera: &Camera, rect: Rect) -
 /// Its painter, hit bounds and visibility cull all take this value, so they agree at every zoom.
 /// Footprints with generated silkscreen lettering get empty text: their physical lettering is
 /// the visible reference and the editor label is not painted.
-fn editor_reference<'a>(footprint: &'a FootprintView<'_>, camera: &Camera, rect: Rect) -> board::EditorReference<'a> {
+fn editor_reference<'a>(
+    footprint: &'a FootprintView<'_>,
+    camera: &Camera,
+    rect: Rect,
+    readability: pcbcraft_engine::board::silkscreen::TextReadability,
+) -> board::EditorReference<'a> {
     let px_per_mm = camera.unit_step() * 1_000_000.0 / pcbcraft_engine::schematic::GRID_NM as f32;
     board::EditorReference {
         text: if footprint.physical_reference { "" } else { &footprint.reference },
         shift: reference_shift(footprint, camera, rect),
         size: board::editor_reference_size(px_per_mm),
+        // Editor labels are never mirrored ink: read them as on the part's assembly page,
+        // even when the camera is looking through the board from the opposite face.
+        angle: if readability.is_default() || footprint.physical_reference {
+            0.
+        } else {
+            overview_reference_angle(footprint.rotation, footprint.bottom, 0, footprint.bottom, readability)
+        },
     }
 }
 
