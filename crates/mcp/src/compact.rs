@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 
 use pcbcraft_engine::{SessionScope, error_codes::ErrorCode};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     Catalog, Failure,
@@ -60,15 +61,27 @@ pub(crate) fn compact_list_admitted(
     let listed = budgeted(&commands, admits, budget.saturating_sub(metadata));
     // Only tier 1 has delivered summaries. Title-only previews must still be expanded.
     let next = listed.iter().take_while(|entry| entry.get("id").is_some() && entry.get("summary").is_some()).count();
-    page(listed, catalog, scope, allowed_only, (next < commands.len()).then_some(next))
+    page(listed, catalog, scope, allowed_only, (next < commands.len()).then(|| (next, order_digest(&commands))))
+}
+
+/// The catalog revision sorts by ID, but rank ties follow discovery order. Bind the
+/// offset to the eligible IDs in walk order, with lengths to delimit adjacent IDs.
+fn order_digest(commands: &[&Value]) -> String {
+    let mut hash = Sha256::new();
+    for command in commands {
+        let id = command["id"].as_str().unwrap_or_default();
+        hash.update((id.len() as u64).to_be_bytes());
+        hash.update(id.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
 }
 
 /// Keep the ranked overview's two text parts byte-for-byte intact. The continuation
 /// token is transport metadata, not part of either budgeted text block.
-fn page(entries: Vec<Value>, catalog: &Catalog, scope: Option<SessionScope>, allowed_only: bool, next: Option<usize>) -> Value {
+fn page(entries: Vec<Value>, catalog: &Catalog, scope: Option<SessionScope>, allowed_only: bool, next: Option<(usize, String)>) -> Value {
     let mut reply = listing(Value::Array(entries), catalog, scope);
-    if let Some(offset) = next {
-        let cursor = json!([catalog.revision(), scope.map(SessionScope::as_str), allowed_only, offset]);
+    if let Some((offset, order)) = next {
+        let cursor = json!([catalog.revision(), scope.map(SessionScope::as_str), allowed_only, offset, order]);
         reply["structuredContent"]["next_cursor"] = Value::String(cursor.to_string());
     }
     reply
@@ -76,14 +89,16 @@ fn page(entries: Vec<Value>, catalog: &Catalog, scope: Option<SessionScope>, all
 
 pub(crate) fn continuation(catalog: &Catalog, scope: Option<SessionScope>, admits: &dyn Fn(&str) -> bool, args: &Value) -> Value {
     let invalid = || failure(&Failure::new(ErrorCode::InvalidParams, "Invalid compact list cursor or incompatible arguments"));
-    let Some(token) = args["cursor"].as_str().filter(|token| token.len() <= 128) else {
+    let Some(token) = args["cursor"].as_str().filter(|token| token.len() <= 192) else {
         return invalid();
     };
-    let Ok((revision, saved_scope, allowed_only, offset)) = serde_json::from_str::<(String, Option<String>, bool, usize)>(token) else {
+    type Cursor = (String, Option<String>, bool, usize, String);
+    let Ok((revision, saved_scope, allowed_only, offset, order)) = serde_json::from_str::<Cursor>(token) else {
         return invalid();
     };
-    if revision.len() != 64
-        || !revision.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    let valid_digest = |s: &str| s.len() == 64 && s.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase());
+    if !valid_digest(&revision)
+        || !valid_digest(&order)
         || !matches!(saved_scope.as_deref(), None | Some("read_only" | "edit"))
         || args["detail"] == true
         || args["filter"].as_str().is_some_and(|filter| !filter.trim().is_empty())
@@ -91,11 +106,11 @@ pub(crate) fn continuation(catalog: &Catalog, scope: Option<SessionScope>, admit
     {
         return invalid();
     }
-    if revision != catalog.revision() || saved_scope.as_deref() != scope.map(SessionScope::as_str) {
-        let changed = json!({"catalog_changed": true, "catalog_revision": catalog.revision(), "message": "Catalog or scope changed; restart from the first page without a cursor."});
+    let commands = ranked(catalog, admits, allowed_only);
+    if revision != catalog.revision() || saved_scope.as_deref() != scope.map(SessionScope::as_str) || order != order_digest(&commands) {
+        let changed = json!({"catalog_changed": true, "catalog_revision": catalog.revision(), "message": "Catalog, command order or scope changed; restart from the first page without a cursor."});
         return json!({"content": [{"type": "text", "text": changed.to_string()}], "structuredContent": changed});
     }
-    let commands = ranked(catalog, admits, allowed_only);
     if offset >= commands.len() {
         return invalid();
     }
@@ -116,7 +131,7 @@ pub(crate) fn continuation(catalog: &Catalog, scope: Option<SessionScope>, admit
         return failure(&Failure::new(ErrorCode::Unavailable, "Command summary exceeds the compact list budget"));
     }
     let next = offset + entries.len();
-    page(entries, catalog, scope, allowed_only, (next < commands.len()).then_some(next))
+    page(entries, catalog, scope, allowed_only, (next < commands.len()).then_some((next, order)))
 }
 
 /// Characters of `value` as compact JSON text.

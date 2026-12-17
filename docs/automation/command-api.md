@@ -27,7 +27,9 @@ uses the same 40,000-character text budget and contains only tier-1-style
 entries, starting with the title-only previews, then the folded commands.
 The last page omits `next_cursor`. The cursor remembers `allowed_only`;
 omit it or repeat the same value. A cursor takes precedence over
-`if_none_match`. A changed catalog revision or session scope returns
+`if_none_match`. A change to the catalog revision, session scope or ordered
+list of eligible command IDs (even a change in discovery order that breaks
+a rank tie without changing the revision) returns
 `{"catalog_changed":true,"catalog_revision":"...","message":"..."}`
 instead of commands: discard the walk and restart without a cursor or
 cache validator. Malformed cursors and incompatible arguments return

@@ -42,8 +42,8 @@ For all summaries, collect entries with both `id` and `summary`. While
 `structuredContent.next_cursor` is present, pass it back as
 `{"detail":false,"cursor":"..."}`. Each page stays within the same text
 budget. Continuations expand title-only previews before folded commands.
-On `catalog_changed` (revision or scope changed), start again without a
-cursor. A malformed cursor gives `invalid_params`.
+On `catalog_changed` (revision, scope or eligible command order changed),
+start again without a cursor. A malformed cursor gives `invalid_params`.
 
 A client that already holds the catalog passes its `catalog_revision` to
 `list_commands` as `if_none_match`; while the catalog is unchanged the reply

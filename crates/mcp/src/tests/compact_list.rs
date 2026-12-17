@@ -288,6 +288,30 @@ fn compact_pages_deliver_each_ranked_summary_once() {
 }
 
 #[test]
+fn compact_cursor_rejects_a_rank_tie_reordered_across_the_page_boundary() {
+    let mut commands = synthetic(5_000, 40);
+    let catalog = Fixed(commands.clone()).catalog().unwrap();
+    let mut server = Server::new(Box::new(Fixed(commands.clone())));
+    let first = call(&mut server, "list_commands", json!({"detail": false}));
+    let cutoff = check(&catalog, &first, None, false, COMPACT_LIST_BUDGET).first.len();
+    let last = catalog.by_rank()[cutoff - 1];
+    let pending = catalog.by_rank()[cutoff];
+    assert_eq!(catalog.rank(last), None);
+    assert_eq!(catalog.rank(pending), None);
+    commands.swap(last, pending);
+
+    let mut reordered = Server::new(Box::new(Fixed(commands)));
+    let cursor = &first["structuredContent"]["next_cursor"];
+    let reply = call(&mut reordered, "list_commands", json!({"cursor": cursor}));
+    let result = &reply["structuredContent"];
+    assert_eq!(result["catalog_revision"], catalog.revision());
+    assert_eq!(result["catalog_changed"], true);
+    assert!(result["message"].as_str().unwrap().contains("first page"));
+    assert!(result.get("commands").is_none());
+    assert!(size(&reply) <= COMPACT_LIST_BUDGET);
+}
+
+#[test]
 fn compact_cursor_rejects_catalog_and_scope_changes_and_invalid_input() {
     let commands = synthetic(600, 4);
     let mut server = Server::new(Box::new(Fixed(commands.clone())));
@@ -303,8 +327,13 @@ fn compact_cursor_rejects_catalog_and_scope_changes_and_invalid_input() {
         assert!(reply["structuredContent"]["message"].as_str().unwrap().contains("first page"));
         assert!(size(&reply) <= COMPACT_LIST_BUDGET);
     }
-    let out_of_range = json!([catalog.revision(), null, false, 9999]).to_string();
-    for bad in ["", "broken", "[]", &out_of_range] {
+    let mut fields: Value = serde_json::from_str(cursor).unwrap();
+    fields[3] = json!(9999);
+    let out_of_range = fields.to_string();
+    fields[3] = json!(1);
+    fields[4] = json!("broken");
+    let bad_order = fields.to_string();
+    for bad in ["", "broken", "[]", &out_of_range, &bad_order] {
         let reply = call(&mut server, "list_commands", json!({"cursor": bad}));
         assert_eq!(reply["structuredContent"]["error"]["code"], "invalid_params");
         assert!(size(&reply) <= COMPACT_LIST_BUDGET);
