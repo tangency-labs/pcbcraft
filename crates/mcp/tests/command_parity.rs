@@ -309,6 +309,17 @@ impl Coverage {
             let inspect = matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | CaptureEdit | PreparedClipboard { .. });
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
+                Payload("draft") if id == "library.generate_symbol_from_pin_table" => {
+                    let (mut headless, mut live) = pair.replies("engine.execute", &request);
+                    // Each new symbol gets a fresh authoring ID. Compare everything else.
+                    for reply in [&mut headless, &mut live] {
+                        let item = engine::authoring::Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+                        assert!(item.id.starts_with("item-"));
+                        reply["item"]["id"] = json!("<new-symbol>");
+                    }
+                    assert_eq!(headless, live, "{id} reply");
+                    (headless, None)
+                }
                 Payload(payload @ ("radius_route" | "guide_route")) => {
                     let (mut headless, mut live) = pair.replies("engine.execute", &request);
                     // A dry run allocates a disposable arc UUID. Compare every geometric and

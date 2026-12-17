@@ -317,9 +317,13 @@ fn headless_command_drafts_the_same_4_units_of_64_pins_as_generate_symbol() {
     assert_eq!(draft["units"], serde_json::to_value(layout_units(&pins).unwrap()).unwrap());
 
     // The units the editor's Generate symbol action creates: same pins, positions, leads and bodies.
-    let mut editor = Editor::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    let returned = Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+    let mut original = Item::new(Kind::Symbol).unwrap();
+    original.id.clone_from(&returned.id);
+    let mut editor = Editor::new(original, false).unwrap();
     editor.execute(editor.revision(), Action::GenerateFromPinTable { pins: pins.clone() }).unwrap();
     let item = editor.snapshot();
+    assert_eq!(returned.native().unwrap(), item.native().unwrap());
     assert_eq!(serde_json::json!(item.unit_order), draft["unit_order"]);
     let by_number: BTreeMap<_, _> = pins.iter().map(|pin| (pin.number.as_str(), pin.side)).collect();
     let drawings: Vec<_> = std::iter::once((&item.unit, &item.objects)).chain(item.other_units.iter()).collect();
@@ -375,6 +379,7 @@ fn headless_command_returns_findings_and_no_draft() {
     let reply = session.execute(sources::GENERATE_SYMBOL_FROM_PIN_TABLE, &params).unwrap();
     let previewed = session.execute(sources::PREVIEW_PIN_TABLE, &params).unwrap();
     assert_eq!(reply["draft"], serde_json::Value::Null);
+    assert_eq!(reply["item"], serde_json::Value::Null);
     assert!(reply["findings"].as_array().is_some_and(|findings| findings.len() >= 2), "{reply}");
     assert_eq!(reply["findings"], previewed["findings"]);
     assert_eq!((reply["pin_count"].as_u64(), reply["unit_count"].as_u64()), (Some(0), Some(0)));
@@ -383,6 +388,7 @@ fn headless_command_returns_findings_and_no_draft() {
     // An empty table carries the preview's empty-table finding, so it has no draft either.
     let empty = session.execute(sources::GENERATE_SYMBOL_FROM_PIN_TABLE, &serde_json::json!({"text": ""})).unwrap();
     assert_eq!(empty["draft"], serde_json::Value::Null);
+    assert_eq!(empty["item"], serde_json::Value::Null);
     assert_eq!(empty["findings"].as_array().map(Vec::len), Some(1), "{empty}");
     assert_eq!(session.inspect(), before);
 }
@@ -457,11 +463,14 @@ fn composed_pin_numbers_round_trip_across_units_in_table_order() {
     let pins = preview(tsv, Delimiter::Auto, true, Some(mapping)).into_import_plan(0).unwrap().pins;
     assert_eq!(reply["draft"]["units"], serde_json::to_value(layout_units(&pins).unwrap()).unwrap());
 
-    let original = Item::new(Kind::Symbol).unwrap();
+    let returned = Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+    let mut original = Item::new(Kind::Symbol).unwrap();
+    original.id.clone_from(&returned.id);
     let mut editor = Editor::new(original.clone(), false).unwrap();
     let revision = editor.execute(editor.revision(), Action::GenerateFromPinTable { pins }).unwrap();
     let item = editor.snapshot();
-    let reopened = Item::decode(&item.encode().unwrap()).unwrap();
+    assert_eq!(returned.native().unwrap(), item.native().unwrap());
+    let reopened = Item::decode(&returned.encode().unwrap()).unwrap();
     assert_eq!(reopened.native().unwrap(), item.native().unwrap());
     let symbol = reopened.symbol().unwrap();
     assert_eq!(symbol.units.len(), 2);
