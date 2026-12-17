@@ -414,6 +414,7 @@ mod live {
                                     "set_footprint_rule_areas",
                                     "set_mechanical_slots",
                                     "generate_courtyard",
+                                    "generate_from_pin_table",
                                     "undo",
                                     "redo"
                                 ]
