@@ -1341,7 +1341,7 @@ impl Edit {
             }
         }
         for _ in 0..64 {
-            if self.remove_redundant_loop()? {
+            if self.remove_redundant_loop(&keep)? {
                 continue;
             }
             if self.straighten_return()? {
