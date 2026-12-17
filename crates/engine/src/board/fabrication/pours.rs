@@ -178,7 +178,11 @@ impl PourRefusal {
 /// Advice to follow a pour refusal, with a leading space: names the zone setting that removes
 /// narrow strips and sharp corners while the zone does not use it, and is empty once it does.
 pub(crate) fn min_width_advice(min_width_nm: i64) -> &'static str {
-    if min_width_nm == 0 { " Setting Minimum width in the zone's Properties can remove narrow strips and sharp corners like this." } else { "" }
+    if min_width_nm == 0 {
+        " Setting Minimum copper width in the zone's Properties can remove narrow strips and sharp corners like this."
+    } else {
+        ""
+    }
 }
 
 /// The board point nearest an analytic board point, saturating at the coordinate range.

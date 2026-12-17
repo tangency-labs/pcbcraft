@@ -4110,7 +4110,7 @@ fn named_model_binding_is_chosen_aligned_and_cleared_through_ui_handles() {
 
     click_handle(&mut h, &format!("{model}:browse"));
     let choice = "part_reference_picker:choice:bodies/header-body/r1";
-    assert_eq!(names(&mut h, "part_reference_picker:choice:"), [choice]);
+    assert_eq!(names(&mut h, "part_reference_picker:choice:bodies/"), [choice]);
     click_handle(&mut h, choice);
     click_handle(&mut h, "part_reference_picker:primary");
     let body: Reference = serde_json::from_value(json!({"library":"bodies","id":"header-body","revision":1})).unwrap();
