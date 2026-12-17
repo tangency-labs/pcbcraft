@@ -3142,7 +3142,7 @@ pub(crate) const UNUSED_DOCUMENT: &str = "unexpected or unused project document"
 pub(crate) fn newest_format(format: &str) -> Option<&'static str> {
     let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
     let newest = [ProjectDocument::NEWEST, InstancesDocument::NEWEST, SheetDocument::NEWEST, BoardDocument::NEWEST];
-    family(format).and_then(|wanted| newest.into_iter().find(|tag| family(*tag).as_deref() == Some(wanted.as_str())))
+    family(format).and_then(|wanted| newest.into_iter().find(|tag| family(tag).as_deref() == Some(wanted.as_str())))
 }
 
 /// A project document whose format tag names the release that wrote it.

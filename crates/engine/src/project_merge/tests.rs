@@ -390,7 +390,9 @@ fn additions_that_need_a_later_format_together_are_merged() {
         let options = crate::board::zones::Options { min_width_nm: 150_000, ..zone.options.clone() };
         apply(session, crate::board::zones::SET_ZONE, json!({"zone":id,"options":options}));
     });
-    let theirs = edited(&base, |session| drop(add_zone(session, true, 10_000_000)));
+    let theirs = edited(&base, |session| {
+        add_zone(session, true, 10_000_000);
+    });
     let format = |documents: &Documents| board(&parse(documents).unwrap()).unwrap()["format"].clone();
     assert_eq!((format(&ours), format(&theirs)), (json!(ZONE_MIN_WIDTH_BOARD_FORMAT), json!(MULTI_LAYER_ZONE_BOARD_FORMAT)));
     let merged = merge(&base, &ours, &theirs, None).unwrap();
