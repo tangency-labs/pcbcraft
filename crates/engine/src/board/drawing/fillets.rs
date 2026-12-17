@@ -165,12 +165,15 @@ pub(super) fn plan(
     next.points.clear();
     next.arcs.clear();
     let mut starts = Vec::with_capacity(n);
+    let mut joins = Vec::new();
     for (i, &p) in old.points.iter().enumerate() {
         starts.push(next.points.len());
         if corners.binary_search(&i).is_ok() {
             let Trim { endpoints, arc } = trim(old.points[(i + n - 1) % n], p, old.points[(i + 1) % n], size_nm, style, i)?;
             if let Some((center, direction)) = arc {
-                next.arcs.push(DrawingArc { edge: next.points.len(), center, direction });
+                let arc = DrawingArc { edge: next.points.len(), center, direction };
+                joins.push((i, arc));
+                next.arcs.push(arc);
             }
             next.points.extend(endpoints);
         } else {
@@ -195,12 +198,8 @@ pub(super) fn plan(
         }
     }
     next.validate().map_err(CommandError::InvalidParams)?;
-    if style == CornerStyle::Round {
-        for &corner in &corners {
-            let edge = starts[corner];
-            let arc = next.arcs[next.arcs.binary_search_by_key(&edge, |a| a.edge).unwrap()];
-            validate_joins(&next.points, arc, size_nm, corner)?;
-        }
+    for (corner, arc) in joins {
+        validate_joins(&next.points, arc, size_nm, corner)?;
     }
     check(view, &data.items, old, &next, style)?;
     let plan = OutlineCornerPlan {
