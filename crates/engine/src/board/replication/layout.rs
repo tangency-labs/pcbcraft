@@ -122,7 +122,7 @@ fn invalid(message: impl ToString) -> CommandError {
 
 /// The accepted nets of the board's pads and copper, all by the same membership index.
 struct Nets {
-    /// Each placement's pads in footprint order.
+    /// Each placement's physical pads in footprint order, one entry per pad.
     pads: BTreeMap<u64, Vec<Option<usize>>>,
     /// Tracks, arcs and vias that join exactly one net.
     copper: BTreeMap<Uuid, usize>,
@@ -132,13 +132,26 @@ struct Nets {
 
 impl Nets {
     /// Pads count by the net assigned to them, so copper that crosses an open pad does not give
-    /// it one. Copper counts by the net of everything it joins.
+    /// it one. Copper counts by the net of everything it joins. A pad counts once, also when a
+    /// board-local copper shape on some layers splits it into several lands; a pad without any
+    /// copper land is left out.
     fn new(view: BoardView<'_>, geometry: &BoardGeometry) -> Self {
         let mut nets = Self { pads: BTreeMap::new(), copper: BTreeMap::new(), pad_count: BTreeMap::new() };
-        let lands = super::super::track::lands(view);
+        let (mut lands, mut pads) = (Vec::new(), Vec::new());
+        for footprint in view.footprints() {
+            let id = footprint.id.clone();
+            for pad in footprint.pads {
+                let start = lands.len();
+                lands.extend(super::super::track::split_lands(&id, pad));
+                if lands.len() > start {
+                    pads.push((parse_id(&id, "footprint-"), start..lands.len()));
+                }
+            }
+        }
         let assigned = super::super::via_nets::node_membership(view.project(), &lands, &[], &[], &view.project().board_intent_memberships());
-        for (land, net) in lands.iter().zip(assigned) {
-            let Some(footprint) = parse_id(&land.key.0, "footprint-") else { continue };
+        for (footprint, range) in pads {
+            let Some(footprint) = footprint else { continue };
+            let net = assigned.get(range).and_then(|nets| nets.iter().flatten().next().copied());
             nets.pads.entry(footprint).or_default().push(net);
             if let Some(net) = net {
                 *nets.pad_count.entry(net).or_default() += 1;

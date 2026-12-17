@@ -579,6 +579,44 @@ fn an_added_via_kept_by_a_stricter_target_is_refused() {
     assert!(error.contains("cannot be assigned") && error.contains("target 2"), "{error}");
 }
 
+/// A through-hole pad with its own copper on one layer has two lands but is one pad, so two
+/// otherwise equal parts still have as many pads as each other.
+#[test]
+fn a_pad_split_by_layer_copper_counts_once() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+    };
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    run(&mut session, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})).unwrap();
+    let definition = crate::board::definition::basic_components("header-1x02-254").unwrap();
+    for index in 0..2 {
+        let before: BTreeSet<_> = session.project().unwrap().components().map(|component| component.id()).collect();
+        run(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":index * 10 * MM,"y_nm":0})).unwrap();
+        let component = session.project().unwrap().components().map(|component| component.id()).find(|id| !before.contains(id)).unwrap();
+        let assign = json!({"component":component,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"}});
+        run(&mut session, crate::ASSIGN_FOOTPRINT, assign).unwrap();
+        run(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":index * 10 * MM,"y_nm":0})).unwrap();
+    }
+    let parts: Vec<String> = view(&session).footprints().map(|footprint| footprint.id).collect();
+    let mut pad = view(&session).pad_properties(&parts[0], "1").unwrap().effective.clone();
+    let geometry = LandGeometry { width_nm: 2 * MM, height_nm: 2 * MM, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 };
+    let land = OffsetLand { geometry, offset: p(0, 0) };
+    pad.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
+        ..PadStack::default()
+    }));
+    run(&mut session, SET_PAD_PROPERTIES, json!({"footprint":parts[0],"pad":"1","properties":pad})).unwrap();
+    let view = view(&session);
+    let split = view.footprint(&parts[0]).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap();
+    assert_eq!(crate::board::track::split_lands(&parts[0], split).count(), 2, "the pad has a land per layer group");
+    let nets = Nets::new(view, &BoardGeometry::try_with_arcs(view).unwrap());
+    let [a, b] = [&parts[0], &parts[1]].map(|id| nets.of(parse_id(id, "footprint-").unwrap()).len());
+    assert_eq!((a, b), (2, 2));
+}
+
 /// Copies that share a kept via need its contacts as soon as one of them does, in either order.
 #[test]
 fn a_shared_via_keeps_the_stricter_need() {
