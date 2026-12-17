@@ -658,6 +658,31 @@ fn command_requires_named_impedance_objects() {
     }
 }
 
+/// These requests have valid field shapes but violate relationships between field values.
+#[test]
+fn command_checks_impedance_layer_and_span_relationships() {
+    let mut session = complete_stack(2);
+    let signal = copper_layers(session.project().unwrap().board_setup().unwrap())[0];
+    let same_layer = json!({
+        "signal_layer": signal, "reference_layers": [signal], "topology": "surface_microstrip",
+        "mode": "forward", "width_nm": 100_000,
+    });
+    let unequal_spans = json!({
+        "mode": "forward", "width_nm": 100_000,
+        "cross_section": {
+            "topology": "symmetric_stripline", "signal_copper_thickness_nm": 35_000, "dk_millionths": 4_000_000,
+            "reference_spans": [
+                {"side": "front", "dielectric_thickness_nm": 100_000},
+                {"side": "back", "dielectric_thickness_nm": 120_000}
+            ]
+        }
+    });
+    for (params, reason) in [(same_layer, "signal_layer cannot also be a reference"), (unequal_spans, "requires equal span heights")] {
+        let result = session.execute(CALCULATE_IMPEDANCE, &params);
+        assert!(matches!(&result, Err(CommandError::InvalidParams(message)) if message.contains(reason)), "{result:?}");
+    }
+}
+
 /// Execute the same requests as the Draft 2020-12 discovery test. Without a stackup, a valid
 /// layer request reports missing input; a confirmed section needs no stackup, but has no model.
 /// Invalid requests must instead fail with the offending field, even without a stackup.
