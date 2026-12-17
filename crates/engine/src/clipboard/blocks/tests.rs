@@ -1291,6 +1291,55 @@ fn direct_reinsertion_matches_the_actual_source_page_and_total() {
     }
 }
 
+/// The source title is P1, as is the destination title on page two. Evaluating
+/// the source title on page two instead would invent a P2 join or split.
+#[test]
+fn flat_title_uses_real_bindings_for_singletons_and_pairs() {
+    for second in [None, Some("P1"), Some("P2")] {
+        let mut source = bus_context("");
+        let root = source.project().unwrap().sheet_target();
+        apply(&mut source, crate::parameters::SET, json!({"scope":"sheet","sheet":root.id(),"name":"Title","value":"P${#}"}));
+        wired_marker(&mut source, root, 0, "${TITLE}", "global");
+        if let Some(name) = second {
+            wired_marker(&mut source, root, 24 * GRID_NM, name, "local");
+        }
+        let text = capture_wired_selection(&mut source, root);
+        let mut target = bus_context("");
+        let parent = target.project().unwrap().sheet_target();
+        apply(&mut target, hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"Panel","x_nm":0,"y_nm":0}));
+        let panel = target.project().unwrap().sheets().find(|s| s.name == "Panel").unwrap().target;
+        for (i, name) in ["P1", "P2"].into_iter().enumerate() {
+            wired_marker(&mut target, panel, i as i64 * 24 * GRID_NM, name, "global");
+        }
+        apply(&mut target, crate::parameters::SET, json!({"scope":"sheet","sheet":panel.id(),"name":"Title","value":"P1"}));
+        let before = target.snapshot().unwrap();
+        let mut args = json!({"sheet":panel.id(),"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true});
+        let preview = target.execute(INSERT, &args).unwrap();
+        assert_eq!(preview["block_preview"]["labels"][0]["name"], "${TITLE}");
+        assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+        args["dry_run"] = json!(false);
+        target.execute(INSERT, &args).unwrap();
+        let after = target.snapshot().unwrap();
+        let docs = crate::persistence::encode_documents(after.clone()).unwrap();
+        let reopened = crate::persistence::decode_documents(&docs).unwrap();
+        for project in [after.as_ref(), &reopened] {
+            let view = project.for_sheet(panel).unwrap();
+            let graph = project.electrical_connectivity();
+            let net = |i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
+            assert_eq!(net(0), net(2));
+            assert_ne!(net(1), net(2));
+            if let Some(name) = second {
+                assert_eq!(net(2) == net(3), name == "P1");
+                assert_ne!(net(1), net(3));
+            }
+        }
+        target.apply("edit.undo", &Value::Null).unwrap();
+        crate::assert_same_content(&before, &target.snapshot().unwrap());
+        apply(&mut target, crate::parameters::SET, json!({"scope":"sheet","sheet":panel.id(),"name":"Title","value":"P2"}));
+        assert_name_refusal_on(&mut target, panel, &text, 0, "copied electrical group");
+    }
+}
+
 /// The automatic child changes the count from one to two. A host global
 /// contacts the power terminal across sheets, but a host local alone cannot.
 #[test]

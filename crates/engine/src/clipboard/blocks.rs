@@ -890,7 +890,6 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
     let order = next.page_order();
     let page = |target| order.iter().position(|&t| t == target).map(|i| i + 1).ok_or_else(mismatch);
     let mut globals = CopiedGroups::default();
-    let mut global_origins = CopiedGroups::default();
     let mut host = None;
     for (offset, index) in sources.enumerate() {
         let mut before = template.clone();
@@ -912,36 +911,18 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
         }
         let original = (original_number, source_pages.total);
         let number = page(after.sheet_target())?;
-        let flat_number = if offset == 0 { page(destination.sheet_target())? } else { number - usize::from(wrapped) };
-        let flat = (flat_number, order.len() - usize::from(wrapped));
+        // Source parameters evaluated on the destination page describe neither
+        // real circuit. Compare only the original and final bindings, including
+        // for single globals that can make contact with an existing host net.
         let mut local = CopiedGroups::default();
-        let mut local_origins = CopiedGroups::default();
-        let mut bound_root = None;
         let mut marker = |old: &str, new: &str, global: bool| -> Result<(), CommandError> {
             let origin = before.resolved_net_name_on_page(old, Some(original));
-            let intended = before.resolved_net_name_on_page(old, Some(flat));
             let placed = after.resolved_net_name_on_page(new, Some((number, order.len())));
-            local_origins.record(&origin, &placed)?;
-            local.record(&intended, &placed)?;
+            local.record(&origin, &placed)?;
             // Like build_net_topology, include the selection root in the same
             // global map as every child, even when the root lands on the host.
             // Page rebinding must neither split nor merge captured global nets.
             if global {
-                // Even a lone global or power terminal can switch host nets.
-                // Hold final pages and designators constant and compare just
-                // the selected root's sheet context, once per variable marker.
-                if offset == 0 && old.contains("${") {
-                    let bound = bound_root.get_or_insert_with(|| {
-                        let mut bound = after.clone();
-                        let sheet = bound.sheet_mut();
-                        sheet.sheet_name.clone_from(&source.sheets[root].sheet_name);
-                        sheet.parameters = source.sheets[root].parameters.clone();
-                        bound
-                    });
-                    if bound.resolved_net_name_on_page(old, Some((number, order.len()))) != placed {
-                        return Err(invalid("destination sheet parameters would change a copied electrical group; use literal net names"));
-                    }
-                }
                 // A whole group can move together, but a fresh child name or
                 // page must not bind it to a different existing net.
                 if origin != placed {
@@ -950,8 +931,7 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
                         return Err(invalid("renaming a copied electrical group would join an existing net; use literal net names"));
                     }
                 }
-                global_origins.record(&origin, &placed)?;
-                globals.record(&intended, &placed)?;
+                globals.record(&origin, &placed)?;
             }
             Ok(())
         };
@@ -973,8 +953,7 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
             let from = crate::net_labels::bus::members(&old.name).map_err(|_| mismatch())?;
             let to = crate::net_labels::bus::members(&new.name).map_err(|_| mismatch())?;
             for (member, copy) in from.iter().zip(to) {
-                if local_origins.forward.contains_key(member) || local.forward.contains_key(member) || local.reverse.contains_key(&copy) {
-                    local_origins.record(member, &copy)?;
+                if local.forward.contains_key(member) || local.reverse.contains_key(&copy) {
                     local.record(member, &copy)?;
                 }
             }
