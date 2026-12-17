@@ -36,8 +36,10 @@ impl PcbApp {
         let mut setup_open = false;
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
+        let mut search = None;
         let (browser, collapse) = if self.browser.open {
             workspace::floating_card_with_id(ui, host.with("browser"), "Browser", browser_area, state.browser_collapsed, |ui| {
+                search = crate::precision::search(ui, view_id);
                 pick = self.browser.tree(
                     ui,
                     project.clone(),
@@ -209,6 +211,10 @@ impl PcbApp {
                             property(ui, "Nets", &nets.into_iter().collect::<Vec<_>>().join(", "));
                         }
                         copper_edit = footprint_transform(ui, footprint, unit, view_id, revision);
+                        if settings_enabled && !state.editing_footprint() && input.is_some() && copper_edit.is_none() {
+                            let stamp = (self.session.history_root_revision(), revision);
+                            copper_edit = crate::precision::polar(ui, target, footprint, unit, view_id, stamp);
+                        }
                         property(
                             ui,
                             if footprint.pads.iter().any(|pad| pad.copper.is_some()) { "Pads" } else { "Pad centers" },
@@ -295,6 +301,12 @@ impl PcbApp {
         );
         if collapse {
             state.properties_collapsed = !state.properties_collapsed;
+        }
+        if let Some(query) = search {
+            if let Err(error) = self.go_to_part_or_pin(view_id, &query) {
+                self.message = Some(error);
+            }
+            self.repaint_editors(ui.ctx());
         }
         if let Some(action) = reference_action {
             self.apply_reference_action(action);

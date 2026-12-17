@@ -1117,6 +1117,12 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.go_to_part_or_pin",
+            title: "Go to Part or Pin",
+            summary: "Select and center a part or pad in a PCB Layout view without editing the board.",
+            params: &[VIEW, Param { name: "query", summary: "Part reference or reference-pad, e.g. U1 or U1-6", required: true, kind: Kind::Name }],
+        },
+        WindowCommand {
             id: "view.select_inspection",
             title: "Inspect Pins or Pads",
             summary: "Select qualified pins or pads for view-only inspection; no owner editing authority or counterpart selection is granted.",
@@ -1995,6 +2001,7 @@ mod live {
                     self.views.sync(&self.session);
                 }
                 ("view.set_panel_position", Some((view, _)), _) => self.set_panel_position(view, params)?,
+                ("view.go_to_part_or_pin", Some((view, _)), _) => self.go_to_part_or_pin(view, params["query"].as_str().unwrap_or_default())?,
                 ("view.select_inspection", Some((view, _)), _) => {
                     if params["expected_revision"].as_u64() != Some(self.session.revision())
                         || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
