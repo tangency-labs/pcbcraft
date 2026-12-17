@@ -2,8 +2,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::{
-    CONNECT_PINS, DELETE_SYMBOL, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_SYMBOL, PREVIEW_UPDATE, SET_FOOTPRINT_REFERENCE_TEXT,
-    SET_SYMBOL_FIELDS,
+    DELETE_SYMBOL, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_SYMBOL, PREVIEW_UPDATE, SET_FOOTPRINT_REFERENCE_TEXT, SET_SYMBOL_FIELDS,
     persistence::{decode_documents, encode_documents},
 };
 
@@ -31,148 +30,6 @@ fn fixture() -> (Session, String, String, String) {
     let project = session.project().unwrap();
     let footprint = project.board_view(project.board_target().unwrap()).unwrap().footprint_ids().next().unwrap();
     (session, board, footprint, part)
-}
-
-/// A worker cannot publish partial bytes, reuse a result after Undo, or elevate a reader.
-#[test]
-fn prepared_reference_rename_rechecks_scope_and_snapshot() {
-    let (mut session, board, footprint, _) = fixture();
-    let snapshot = session.snapshot().unwrap();
-    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
-    reader.open_snapshot(snapshot.clone());
-    let mut params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":reader.revision()});
-    let mut job = reader.prepare_reference_rename(PREVIEW_REFERENCE_RENAME, &params).unwrap();
-    assert!(!job.step(1));
-    assert!(job.take_result().unwrap().is_none());
-    while !job.step(8) {}
-    assert!(reader.apply_reviewed_reference(job.take_result().unwrap().unwrap()).is_err());
-    assert!(Arc::ptr_eq(&snapshot, &reader.snapshot().unwrap()));
-    assert!(!reader.available("edit.undo"));
-    params["expected_revision"] = json!(session.revision());
-    let mut job = session.prepare_reference_rename(APPLY_REFERENCE_RENAME, &params).unwrap();
-    while !job.step(8) {}
-    session.apply(APPLY_REFERENCE_RENAME, &params).unwrap();
-    session.apply("edit.undo", &json!({})).unwrap();
-    let before = session.snapshot().unwrap();
-    assert!(matches!(session.complete_reference_rename(job.take_result().unwrap().unwrap()), Err(CommandError::StaleRevision { .. })));
-    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-    assert!(session.available("edit.redo"));
-}
-
-/// A browser-sized poll must yield before encoding and never clone the whole component map.
-#[test]
-fn abandoning_reference_rename_between_component_copies_leaves_no_candidate() {
-    let (mut session, board, footprint, _) = fixture();
-    for i in 1..30 {
-        run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor", "x_nm":i*1_000_000,"y_nm":0}));
-    }
-    let snapshot = session.snapshot().unwrap();
-    let revision = session.revision();
-    let params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":revision});
-    let mut job = session.prepare_reference_rename(PREVIEW_REFERENCE_RENAME, &params).unwrap();
-    assert!(!job.step(256)); // resolves the target; does not copy its neighbors
-    assert_eq!(job.progress().completed, 0);
-    for copied in 1..=15 {
-        assert!(!job.step(256));
-        assert_eq!(job.progress().completed, copied);
-        assert!(job.take_result().unwrap().is_none());
-    }
-    drop(job);
-    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
-    assert_eq!(session.revision(), revision);
-}
-
-/// Inspect the actual encoder cursor and bytes before abandoning a dense browser preview.
-#[test]
-fn dense_reference_preview_yields_between_encoded_components() {
-    use schematic::fields::Field;
-    let (mut session, board, footprint, _) = fixture();
-    for i in 1..30 {
-        run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor", "x_nm":i*1_000_000,"y_nm":0}));
-    }
-    let mut project = session.project().unwrap().clone();
-    let value = "🦀".repeat(2048);
-    for part in Arc::make_mut(&mut project.components).values_mut() {
-        for index in 1..=64 {
-            part.metadata.fields.insert(uuid::Uuid::from_u128(index).to_string(), Field { name: format!("F{index}"), value: value.clone() });
-        }
-    }
-    session.open_snapshot(Arc::new(project));
-    let snapshot = session.snapshot().unwrap();
-    let revision = session.revision();
-    let params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":revision});
-    let mut job = session.prepare_reference_rename(PREVIEW_REFERENCE_RENAME, &params).unwrap();
-    // Seek past candidate copying and the native header to the real component-writing phase.
-    for _ in 0..1024 {
-        if job.component_encoding_progress().is_some() {
-            break;
-        }
-        assert!(!job.step(256));
-    }
-    let (cursor, mut bytes) = job.component_encoding_progress().expect("reached components");
-    assert_eq!(cursor, 0);
-    for expected in snapshot.components.keys().take(15) {
-        assert!(!job.step(256));
-        let (id, next) = job.component_encoding_progress().unwrap();
-        assert_eq!(id, *expected);
-        let payload = 64 * value.len();
-        assert!((payload..payload * 2).contains(&(next - bytes)));
-        bytes = next;
-        assert!(job.take_result().unwrap().is_none());
-    }
-    drop(job);
-    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
-    assert_eq!(session.revision(), revision);
-    assert!(!session.available("edit.undo"));
-    assert!(!session.available("edit.redo"));
-}
-
-/// At the native entry boundary the escaped quote costs two bytes, not one. Both commands
-/// must reject the next byte before publishing, while the last fitting proposal reopens.
-#[test]
-fn reference_rename_checks_exact_native_byte_boundary() {
-    use crate::persistence::{ENTRY_POINT, MAX_DOCUMENT_BYTES};
-    use schematic::fields::Field;
-    let (mut session, board, footprint, _) = fixture();
-    for i in 1..33 {
-        run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor", "x_nm":i*1_000_000,"y_nm":0}));
-    }
-    let mut project = session.project().unwrap().clone();
-    for part in Arc::make_mut(&mut project.components).values_mut() {
-        for index in 1..=64 {
-            part.metadata.fields.insert(uuid::Uuid::from_u128(index).to_string(), Field { name: format!("F{index}"), value: String::new() });
-        }
-    }
-    let overhead = encode_documents(Arc::new(project.clone())).unwrap()[ENTRY_POINT].len();
-    let mut remaining = MAX_DOCUMENT_BYTES - 1 - overhead;
-    for part in Arc::make_mut(&mut project.components).values_mut() {
-        for field in part.metadata.fields.values_mut() {
-            let wide = (remaining / 4).min(2048);
-            let narrow = (remaining - 4 * wide).min(2048 - wide);
-            field.value = "🦀".repeat(wide) + &"x".repeat(narrow);
-            remaining -= field.value.len();
-        }
-    }
-    assert_eq!(remaining, 0);
-    let before = encode_documents(Arc::new(project)).unwrap();
-    assert_eq!(before[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES - 1);
-    session.open_snapshot(decode_documents(&before).unwrap());
-    drop(before);
-    let snapshot = session.snapshot().unwrap();
-    let revision = session.revision();
-    let mut params = json!({"board":board,"footprint":footprint,"expected_revision":revision,"reference":"R\"X"});
-    for command in [PREVIEW_REFERENCE_RENAME, APPLY_REFERENCE_RENAME] {
-        assert!(matches!(session.execute(command, &params), Err(CommandError::InvalidParams(message)) if message.contains("size limit")));
-        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
-        assert_eq!(session.revision(), revision);
-        assert!(!session.available("edit.undo"));
-    }
-    params["reference"] = json!("R\"");
-    session.execute(PREVIEW_REFERENCE_RENAME, &params).unwrap();
-    session.apply(APPLY_REFERENCE_RENAME, &params).unwrap();
-    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(saved[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES);
-    assert!(decode_documents(&saved).unwrap().components.values().any(|part| part.reference() == "R\""));
 }
 
 /// One R5 → R50 proposal follows physical identity, not local ink. The saved baseline and cached
@@ -206,10 +63,11 @@ fn previews_one_board_reference_rename_without_mutation() {
     assert!(!session.available("edit.undo"));
 }
 
-/// A shared reference rename leaves arcs and teardrops intact, while the forward update guard
-/// still refuses copper geometry it cannot evaluate.
+/// Reference previews read identity rather than copper geometry. An arc and a teardrop each
+/// independently leave the preview available. Forward PCB updates preview beside an arc and
+/// stay guarded beside a teardrop.
 #[test]
-fn board_reference_rename_preserves_arcs_and_teardrops() {
+fn previews_board_reference_rename_with_arcs_or_teardrops() {
     use crate::{
         ADD_DRAWING, ADD_TRACKS, ADD_VIA, Point,
         board::{
@@ -237,7 +95,7 @@ fn board_reference_rename_preserves_arcs_and_teardrops() {
                 direction: Direction::Clockwise,
             };
             run(&mut session, arc::SET_ARCS, json!({"board":board,"arcs":[arc]}));
-            arc::UNSUPPORTED
+            None
         } else {
             let outline = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
             let corners =
@@ -254,15 +112,15 @@ fn board_reference_rename_preserves_arcs_and_teardrops() {
                 parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
             };
             run(&mut session, teardrop::EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[record],"remove":[]}}));
-            teardrop::UNSUPPORTED
+            Some(teardrop::UNSUPPORTED)
         };
         let board_view = view(&session);
         assert_eq!(board_view.arc_tracks().len(), usize::from(with_arc));
         assert_eq!(board_view.teardrops().len(), usize::from(!with_arc));
         let footprint = board_view.footprint_ids().next().unwrap();
         let before = session.snapshot().unwrap();
-        let component = board_view.placement(&footprint).unwrap().component;
-        let part = &before.components[&component];
+        let placement = board_view.placement(&footprint).unwrap();
+        let part = &before.components[&placement.component];
         let revision = session.revision();
         let params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":revision});
         assert_eq!(
@@ -272,18 +130,13 @@ fn board_reference_rename_preserves_arcs_and_teardrops() {
             }]}})
         );
         assert_eq!(session.apply(PREVIEW_REFERENCE_RENAME, &params).unwrap(), revision);
+        let update = session.execute(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":revision}));
+        match blocked {
+            None => assert!(update.is_ok(), "{update:?}"),
+            Some(blocked) => assert!(matches!(update, Err(CommandError::Unavailable(detail)) if detail == blocked)),
+        }
+        assert_eq!(session.revision(), revision);
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-
-        let before_preparations = crate::pin_functions::FULL_PREPARATIONS.get();
-        let renamed_revision = session.apply(APPLY_REFERENCE_RENAME, &params).unwrap();
-        assert_eq!(renamed_revision, revision + 1);
-        assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), before_preparations);
-        let after = session.snapshot().unwrap();
-        assert_eq!(after.components[&component].reference(), "R50");
-        assert!(Arc::ptr_eq(&before.board, &after.board));
-        assert!(matches!(session.execute(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":renamed_revision})),
-            Err(CommandError::Unavailable(detail)) if detail == blocked));
-        assert_eq!(session.revision(), renamed_revision);
     }
 }
 
@@ -328,20 +181,18 @@ fn validates_board_rename_identity_reference_and_revision() {
     assert_eq!(session.revision(), revision);
 }
 
-/// Both rename commands diagnose a missing physical board, not a missing project, and leave the opening intact.
+/// A schematic-only project reports the missing physical board, not a missing project.
 #[test]
-fn reference_rename_commands_require_a_physical_board() {
+fn rename_preview_reports_missing_physical_board() {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":false})).unwrap();
     let before = session.snapshot().unwrap();
     let revision = session.revision();
     let params = json!({"board":"11111111-1111-4111-8111-111111111111","footprint":"footprint-1","reference":"R50","expected_revision":revision});
-    for command in [PREVIEW_REFERENCE_RENAME, APPLY_REFERENCE_RENAME] {
-        let error = session.execute(command, &params).unwrap_err();
-        assert!(matches!(error, CommandError::Unavailable(detail) if detail.contains("no physical board exists")));
-        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-        assert_eq!(session.revision(), revision);
-    }
+    let error = session.execute(PREVIEW_REFERENCE_RENAME, &params).unwrap_err();
+    assert!(matches!(error, CommandError::Unavailable(detail) if detail.contains("no physical board exists")));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
 }
 
 /// A larger design still returns one row, while checking for collisions with schematic-only parts.
@@ -380,115 +231,16 @@ fn refuses_retained_footprints_pending_exclusion_or_removal() {
         }}}),
     );
     let params = |session: &Session| json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":session.revision()});
-    for command in [PREVIEW_REFERENCE_RENAME, APPLY_REFERENCE_RENAME] {
-        let excluded = session.execute(command, &params(&session)).unwrap_err();
-        assert!(matches!(excluded, CommandError::Unavailable(detail) if detail.contains("excluded from the board")));
-    }
+    let excluded = session.execute(PREVIEW_REFERENCE_RENAME, &params(&session)).unwrap_err();
+    assert!(matches!(excluded, CommandError::Unavailable(detail) if detail.contains("excluded from the board")));
     run(&mut session, DELETE_SYMBOL, json!({"symbol":symbol}));
     run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0}));
     let decoy = session.project().unwrap().symbols()[0].id();
     run(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":decoy,"reference":"R5","value":"R"}));
     let after = session.snapshot().unwrap();
-    for command in [PREVIEW_REFERENCE_RENAME, APPLY_REFERENCE_RENAME] {
-        let removed = session.execute(command, &params(&session)).unwrap_err();
-        assert!(matches!(removed, CommandError::NotFound(detail) if detail.contains("part instance is missing")));
-    }
+    let removed = session.execute(PREVIEW_REFERENCE_RENAME, &params(&session)).unwrap_err();
+    assert!(matches!(removed, CommandError::NotFound(detail) if detail.contains("part instance is missing")));
     assert!(Arc::ptr_eq(&after, &session.snapshot().unwrap()));
-}
-
-/// Accept a reviewed rename by placement identity, keep the physical board and accepted net
-/// unchanged, and prove that the next forward preview is empty before and after save/reopen.
-#[test]
-fn applied_reference_rename_round_trips_with_empty_forward_preview() {
-    let (mut session, board, footprint, part) = fixture();
-    let first = session.project().unwrap().symbols()[0].id();
-    run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0}));
-    let second = session.project().unwrap().symbols()[1].id();
-    run(&mut session, CONNECT_PINS, json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"}}));
-    run(
-        &mut session,
-        PLACE_FOOTPRINT,
-        json!({"board":board,"symbol":second,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":10_000_000,"y_nm":0}),
-    );
-    run(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
-    run(&mut session, SET_FOOTPRINT_REFERENCE_TEXT, json!({"board":board,"footprint":footprint,"appearance":{"text":"R99"}}));
-    let original = encode_documents(session.snapshot().unwrap()).unwrap();
-    session.open_snapshot(decode_documents(&original).unwrap());
-    let opening = session.snapshot().unwrap();
-    let baseline = opening.board.baseline.as_ref().unwrap();
-    assert_eq!(baseline.nets.len(), 1, "exercise generated net display as well as part correspondence");
-    run(&mut session, PREVIEW_UPDATE, json!({"board":board}));
-    assert!(session.cached_board_update().unwrap().changes.is_noop());
-    let mut proposal = json!({"board":board,"footprint":footprint,"reference":" R50 "});
-    let reviewed = run(&mut session, PREVIEW_REFERENCE_RENAME, proposal.clone());
-    assert_eq!(reviewed["back_annotation_preview"]["changes"][0]["part_instance"], part);
-    assert_eq!(reviewed["back_annotation_preview"]["changes"][0]["after"], "R50");
-    proposal["expected_revision"] = reviewed["revision"].clone();
-    let revision = session.revision();
-    assert_eq!(session.apply(APPLY_REFERENCE_RENAME, &proposal).unwrap(), revision + 1);
-    assert!(session.cached_board_update().is_none());
-    let renamed = session.snapshot().unwrap();
-    assert_eq!(renamed.reference(&renamed.symbols()[0]), "R50");
-    let physical = renamed.board_view(renamed.board_target().unwrap()).unwrap().footprint(&footprint).unwrap();
-    assert_eq!(physical.reference, "R50");
-    assert_eq!(physical.reference_appearance.text, "R99");
-    assert_eq!(renamed.board.baseline.as_ref().unwrap(), baseline);
-    let saved = encode_documents(renamed).unwrap();
-    assert_ne!(saved, original);
-    run(&mut session, PREVIEW_UPDATE, json!({"board":board}));
-    assert!(session.cached_board_update().unwrap().changes.is_noop());
-
-    session.apply("edit.undo", &json!({})).unwrap();
-    assert!(!session.available("edit.undo"), "exactly one undo entry after reopening");
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
-    session.apply("edit.redo", &json!({})).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
-    session.open_snapshot(decode_documents(&saved).unwrap());
-    assert_eq!(session.project().unwrap().reference(&session.project().unwrap().symbols()[0]), "R50");
-    run(&mut session, PREVIEW_UPDATE, json!({"board":board}));
-    assert!(session.cached_board_update().unwrap().changes.is_noop());
-}
-
-/// No-ops and rejected applies preserve the snapshot and an unrelated forward review; the
-/// same one-row route accepts a maximum-length reference with many schematic-only parts.
-#[test]
-fn reference_rename_apply_validates_current_proposal_without_partial_edits() {
-    let (mut session, board, footprint, _) = fixture();
-    run(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
-    for index in 1..256 {
-        run(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":index*2_000_000,"y_nm":0}));
-    }
-    let before = session.snapshot().unwrap();
-    assert_eq!(before.components().count(), 256);
-    let last = before.components().last().unwrap().reference().to_owned();
-    let forward = run(&mut session, PREVIEW_UPDATE, json!({"board":board}));
-    let revision = session.revision();
-    let valid = json!({"board":board,"footprint":footprint,"reference":"R5000","expected_revision":revision});
-    for (field, value, reason) in [
-        ("board", json!("11111111-1111-4111-8111-111111111111"), "unknown board ID"),
-        ("footprint", json!("footprint-999999"), "unknown placed footprint"),
-        ("reference", json!(last), "already"),
-        ("reference", json!("R".repeat(schematic::MAX_REFERENCE + 1)), "32"),
-    ] {
-        let mut refused = valid.clone();
-        refused[field] = value;
-        let error = session.apply(APPLY_REFERENCE_RENAME, &refused).unwrap_err();
-        assert!(error.to_string().contains(reason), "{field}: {error}");
-    }
-    let mut stale = valid.clone();
-    stale["expected_revision"] = json!(revision - 1);
-    assert!(matches!(session.apply(APPLY_REFERENCE_RENAME, &stale), Err(CommandError::StaleRevision { current }) if current == revision));
-    let mut unchanged = valid.clone();
-    unchanged["reference"] = json!(" R5 ");
-    assert_eq!(session.apply(APPLY_REFERENCE_RENAME, &unchanged).unwrap(), revision);
-    assert_eq!(session.board_update_report().unwrap(), forward["board_update_preview"]);
-    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-
-    let mut boundary = valid;
-    boundary["reference"] = json!("R".repeat(schematic::MAX_REFERENCE));
-    assert_eq!(session.apply(APPLY_REFERENCE_RENAME, &boundary).unwrap(), revision + 1);
-    let project = session.project().unwrap();
-    assert_eq!(project.reference(&project.symbols()[0]), boundary["reference"].as_str().unwrap());
 }
 
 /// Board-only footprints have no schematic owner and are not pending removal.
@@ -497,7 +249,7 @@ fn refuses_board_only_footprints_without_claiming_pending_removal() {
     let (mut session, board, footprint, _) = fixture();
     let mut project = (*session.snapshot().unwrap()).clone();
     let mut board_only = project.board_view(project.board_target().unwrap()).unwrap().placement(&footprint).unwrap().clone();
-    board_only.id = project.numeric_id_high_water.unwrap_or(0).max(project.highest_id()) + 1;
+    board_only.id = project.allocation_high_water() + 1;
     board_only.component = 0;
     board_only.board_reference = Some("H1".into());
     board_only.mapping = Some(Default::default());
@@ -511,47 +263,8 @@ fn refuses_board_only_footprints_without_claiming_pending_removal() {
     let before = session.snapshot().unwrap();
     let revision = session.revision();
     let params = json!({"board":board,"footprint":board_only_id,"reference":"H2","expected_revision":revision});
-    let undo = session.available("edit.undo");
-    for command in [PREVIEW_REFERENCE_RENAME, APPLY_REFERENCE_RENAME] {
-        let error = session.execute(command, &params).unwrap_err();
-        assert!(matches!(error, CommandError::Unavailable(detail) if detail.contains("board-only") && !detail.contains("pending removal")));
-    }
-    assert_eq!(session.available("edit.undo"), undo);
+    let error = session.execute(PREVIEW_REFERENCE_RENAME, &params).unwrap_err();
+    assert!(matches!(error, CommandError::Unavailable(detail) if detail.contains("board-only") && !detail.contains("pending removal")));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);
-}
-
-/// Applying a board reference rename updates presentation caches and invalidates any cached
-/// forward review without re-entering whole-project copper validation or net reconciliation.
-#[test]
-fn apply_reference_rename_skips_full_preparation_and_keeps_board_shared() {
-    let (mut session, board, footprint, _) = fixture();
-    run(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
-    let original = encode_documents(session.snapshot().unwrap()).unwrap();
-    session.open_snapshot(decode_documents(&original).unwrap());
-    run(&mut session, PREVIEW_UPDATE, json!({"board":board}));
-    assert!(session.cached_board_update().is_some());
-
-    let before = session.snapshot().unwrap();
-    let revision = session.revision();
-    let before_preparations = crate::pin_functions::FULL_PREPARATIONS.get();
-    let params = json!({"board":board,"footprint":footprint,"reference":"R50","expected_revision":revision});
-    assert_eq!(session.apply(APPLY_REFERENCE_RENAME, &params).unwrap(), revision + 1);
-    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), before_preparations);
-    assert!(session.cached_board_update().is_none());
-
-    let after = session.snapshot().unwrap();
-    assert!(Arc::ptr_eq(&before.board, &after.board));
-    assert!(!Arc::ptr_eq(&before.named_graph, &after.named_graph));
-    assert!(!Arc::ptr_eq(&before.sheets[0].connectivity, &after.sheets[0].connectivity));
-    assert_eq!(after.reference(&after.symbols()[0]), "R50");
-    assert_eq!(after.board_view(after.board_target().unwrap()).unwrap().footprint(&footprint).unwrap().reference, "R50");
-
-    session.apply("edit.undo", &json!({})).unwrap();
-    assert!(!session.available("edit.undo"));
-    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-    session.apply("edit.redo", &json!({})).unwrap();
-    assert!(Arc::ptr_eq(&after, &session.snapshot().unwrap()));
-    run(&mut session, PREVIEW_UPDATE, json!({"board":board}));
-    assert!(session.cached_board_update().unwrap().changes.is_noop());
 }

@@ -190,11 +190,15 @@ pub struct Node<'a> {
     pub problem: Option<&'a str>,
     pub icon: crate::workspace::ToolIcon,
     pub accessible: &'a str,
+    /// Named live target for the row, published through the shared automation registry.
+    pub target: Option<&'a str>,
 }
 
 /// Reuse the pinned tree's fold/count/status slots; electronics glyphs occupy its reserved icon slot.
+/// A row with a `target` publishes it as a named live target while the row is visible, and a
+/// foldable one also publishes `<target>:fold` over its fold arrow.
 pub fn tree(ui: &mut Ui, id: egui::Id, node: Node<'_>) -> (bool, bool) {
-    let Node { label, depth, fold, selected, count, readonly, problem, icon, accessible } = node;
+    let Node { label, depth, fold, selected, count, readonly, problem, icon, accessible, target: handle } = node;
     let response = kit::tree_row(
         ui,
         id,
@@ -226,6 +230,13 @@ pub fn tree(ui: &mut Ui, id: egui::Id, node: Node<'_>) -> (bool, bool) {
     }
     if let Some(target) = response.resp.as_ref() {
         target.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, accessible));
+        if let Some(handle) = handle {
+            crate::automation::publish(ui, target, handle);
+            if let (Some(_), Some(at), Some(rect)) = (fold, response.fold_at, response.rect) {
+                let arrow = egui::Rect::from_center_size(at, egui::vec2(Tokens::get().space_16, rect.height()));
+                crate::automation::region(ui, format!("{handle}:fold"), arrow, true);
+            }
+        }
     }
     let mut folded = response.fold;
     if let Some(target) = response.resp.as_ref()
@@ -251,6 +262,9 @@ pub struct TableEntry {
 pub enum ItemAction {
     Select(usize),
     Toggle(usize),
+    /// The display index of a row and the index into that row's menu of the picked action,
+    /// from [`table_with_menus`].
+    Menu(usize, usize),
 }
 
 /// Read-only tables use the kit's selectable rows, clipping, cell widths and accessibility.
@@ -261,7 +275,27 @@ pub fn table(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], select: impl Fn
 /// Reuse the selectable table while revealing a keyboard-selected row within its scroll area.
 /// The empty-state note fits within the header, which can still scroll in a narrow pane.
 /// Callers bound the result set, optionally supply names in row order, and own selection policy.
-pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], reveal: bool, handles: &[String], mut select: impl FnMut(ItemAction)) {
+pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], reveal: bool, handles: &[String], select: impl FnMut(ItemAction)) {
+    item_table(ui, headers, rows, reveal, handles, &[], select);
+}
+
+/// The selectable table with a row context menu: a secondary click on display row `i` opens
+/// `menus[i]` at the pointer (a row past the end, or with an empty menu, has none), and a pick
+/// reports [`ItemAction::Menu`]. Each item is the live MCP target `library_items:{row key}:menu:{key}`.
+pub fn table_with_menus(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], menus: &[&[RowMenuItem<'_>]], select: impl FnMut(ItemAction)) {
+    item_table(ui, headers, rows, false, &[], menus, select);
+}
+
+/// Draw the selectable table shared by [`table_with_reveal`] and [`table_with_menus`].
+fn item_table(
+    ui: &mut Ui,
+    headers: &[&str],
+    rows: &[TableEntry],
+    reveal: bool,
+    handles: &[String],
+    menus: &[&[RowMenuItem<'_>]],
+    mut select: impl FnMut(ItemAction),
+) {
     ui.spacing_mut().scroll.floating = false;
     ui.spacing_mut().scroll.bar_width = Tokens::get().space_6;
     let columns: Vec<_> = headers
@@ -283,6 +317,7 @@ pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], rev
                 let response = table.row_visible(ui, key, entry.selected, entry.selected && reveal, |row| {
                     for (column, cell) in entry.cells.iter().enumerate() {
                         row.cell(|ui| {
+                            crate::theme::selected_row_text(ui, entry.selected);
                             if column == 0 {
                                 if entry.nested {
                                     ui.add_space(Tokens::get().space_24);
@@ -323,6 +358,9 @@ pub fn table_with_reveal(ui: &mut Ui, headers: &[&str], rows: &[TableEntry], rev
                 if fold {
                     select(ItemAction::Toggle(index));
                 }
+                if let Some(action) = menus.get(index).and_then(|menu| row_context_menu(ui, &response, "library_items", key, menu)) {
+                    select(ItemAction::Menu(index, action));
+                }
             }
         });
     });
@@ -340,6 +378,16 @@ impl ColumnSort {
             sort.apply(items, |item| cell(item, column));
         }
     }
+
+    /// Sort by `column`, A to Z when `ascending`, otherwise Z to A, as a header click would.
+    pub fn by(column: usize, ascending: bool) -> Self {
+        Self(Some((column, if ascending { kit::Sort::Ascending } else { kit::Sort::Descending })))
+    }
+
+    /// The sorted column, or `None` while the table shows the listed order.
+    pub fn column(self) -> Option<usize> {
+        self.0.map(|(column, _)| column)
+    }
 }
 
 /// A read-only table whose headers sort the display. A header click steps that column through
@@ -355,7 +403,32 @@ pub fn sortable_table(
     empty: &str,
     height: f32,
 ) -> Option<usize> {
-    let columns: Vec<_> = headers.iter().map(|label| kit::Column::new(label, 1.0).flex().min_content_width(90.0)).collect();
+    let columns: Vec<_> = headers.iter().map(|header| (*header, 1.)).collect();
+    weighted_sortable_table(ui, id, &columns, sort, rows, empty, height)
+}
+
+/// [`sortable_table`] with a share of the width beside each heading, for a table with one column
+/// of longer text.
+pub fn weighted_sortable_table(
+    ui: &mut Ui,
+    id: &str,
+    headers: &[(&str, f32)],
+    sort: &mut ColumnSort,
+    rows: &[TableEntry],
+    empty: &str,
+    height: f32,
+) -> Option<usize> {
+    // Each column keeps room for its heading and sort chevron, so a wide table fits by eliding
+    // cells instead of pushing its last columns past the frame.
+    let t = solidcraft_theme::Tokens::get();
+    let font = kit::type_face::semibold(t.font_small);
+    let columns: Vec<_> = headers
+        .iter()
+        .map(|(label, weight)| {
+            let heading = ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), t.form_dim).size().x.ceil();
+            kit::Column::new(label, *weight).flex().min_content_width(heading + t.space_4 + t.space_14)
+        })
+        .collect();
     let mut clicked = None;
     egui::ScrollArea::vertical().id_salt((id, "vertical")).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
         kit::table_custom(ui, id, &columns, empty, |ui, table| {
@@ -364,7 +437,7 @@ pub fn sortable_table(
                     Some((sorted, order)) if sorted == column => order,
                     _ => kit::Sort::Listed,
                 };
-                if kit::sort_header(ui, headers[column], &mut order).clicked() {
+                if kit::sort_header(ui, headers[column].0, &mut order).clicked() {
                     *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
                 }
                 true
@@ -373,6 +446,7 @@ pub fn sortable_table(
                 let response = table.row_visible(ui, &entry.key, entry.selected, false, |row| {
                     for cell in &entry.cells {
                         row.cell(|ui| {
+                            crate::theme::selected_row_text(ui, entry.selected);
                             ui.add(egui::Label::new(cell.as_str()).selectable(false).truncate().show_tooltip_when_elided(false)).on_hover_text(cell);
                         });
                     }
@@ -384,6 +458,284 @@ pub fn sortable_table(
         });
     });
     clicked
+}
+
+/// The fixed layout of an [`edit_table`].
+pub struct EditTable<'a> {
+    /// Stable widget ID of the table and its scroll area.
+    pub id: &'a str,
+    /// Each column's heading and minimum width.
+    pub headers: &'a [(&'a str, f32)],
+    /// Maximum height of the scrolling rows.
+    pub height: f32,
+    /// Label of the add row under the last row.
+    pub add_label: &'a str,
+    /// Prefix of the live MCP targets: `{handle}:add` and `{handle}:{row key}:delete`.
+    pub handle: &'a str,
+    /// Actions of the row context menu that a secondary click anywhere on a row opens, in
+    /// order. An empty list gives the rows no menu.
+    pub row_menu: &'a [RowMenuItem<'a>],
+    /// Display index of the row holding the host's cell editor. It is built even when scrolled
+    /// off screen, so the editor keeps its keyboard focus.
+    pub edited: Option<usize>,
+    /// Scroll the [`Self::edited`] row into view this frame, as when its editor opens.
+    pub reveal: bool,
+    /// Use the kit's compact rows for long lists: `control_height` instead of the regular
+    /// table row, with the kit's tighter cell padding, delete control and add row.
+    pub compact: bool,
+}
+
+/// One action in an [`edit_table`]'s row context menu, drawn as a shared [`crate::MenuItem`].
+#[derive(Clone, Copy, Debug)]
+pub struct RowMenuItem<'a> {
+    /// Stable action name; the row's item is the live MCP target `{handle}:{row key}:menu:{key}`.
+    pub key: &'a str,
+    /// Menu label.
+    pub label: &'a str,
+    /// Shortcut shown in the menu's shortcut column; the host handles the keys.
+    pub shortcut: &'a str,
+    /// Draw a divider above this item.
+    pub separated: bool,
+    /// Whether the item can be picked; a disabled item is shown dimmed and does nothing.
+    pub enabled: bool,
+    /// Mark an item that removes work, such as Delete pin, with the shared menu's danger ink.
+    pub danger: bool,
+}
+
+/// What an [`edit_table`] reports after a frame.
+#[derive(Debug, Default)]
+pub struct EditTableOutput {
+    /// A heading click changed the sort; the host reorders its rows now.
+    pub sorted: bool,
+    /// The add row was clicked.
+    pub added: bool,
+    /// The display index of a row whose delete control was clicked.
+    pub deleted: Option<usize>,
+    /// The display index of a row and the index into [`EditTable::row_menu`] of the context
+    /// menu action picked on it.
+    pub row_action: Option<(usize, usize)>,
+}
+
+/// An editable table with the look of the library item tables: the kit's table with plain
+/// cells, sortable headings and row hover, plus a delete control per row and an add row.
+/// `cell` draws each cell of display row `row` and column `col`; the host shows a value and
+/// swaps in an editor such as [`cell_field`] for the cell being edited. Off-screen rows keep
+/// their space without building cells. With [`EditTable::row_menu`] actions, a secondary click
+/// anywhere on a row, its cells included, opens them in the shared menu surface at the pointer.
+pub fn edit_table(
+    ui: &mut Ui,
+    layout: EditTable<'_>,
+    sort: &mut ColumnSort,
+    rows: &[String],
+    mut cell: impl FnMut(&mut Ui, usize, usize),
+) -> EditTableOutput {
+    let EditTable { id, headers, height, add_label, handle, row_menu, edited, reveal, compact } = layout;
+    let mut columns: Vec<_> = headers.iter().map(|(label, min)| kit::Column::new(label, *min).flex().min_content_width(*min)).collect();
+    columns.push(kit::Column::new("", Tokens::get().control_height).min_content_width(Tokens::get().control_height).icon_only());
+    let mut output = EditTableOutput::default();
+    egui::ScrollArea::vertical().id_salt((id, "vertical")).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+        kit::table_custom(ui, id, &columns, "", |ui, table| {
+            if compact {
+                table.compact();
+            }
+            table.headers(ui, |ui, column| {
+                let Some((label, _)) = headers.get(column) else { return false };
+                let mut order = match sort.0 {
+                    Some((current, order)) if current == column => order,
+                    _ => kit::Sort::Listed,
+                };
+                if kit::sort_header(ui, label, &mut order).clicked() {
+                    *sort = ColumnSort((order != kit::Sort::Listed).then_some((column, order)));
+                    output.sorted = true;
+                }
+                true
+            });
+            for (index, key) in rows.iter().enumerate() {
+                let force = edited == Some(index);
+                let response = table.row_visible(ui, key, false, force, |row| {
+                    for column in 0..headers.len() {
+                        row.cell(|ui| cell(ui, index, column));
+                    }
+                    row.cell(|ui| {
+                        let response = kit::bin_button(ui, "Delete row");
+                        crate::automation::publish(ui, &response, format!("{handle}:{key}:delete"));
+                        if response.clicked() {
+                            output.deleted = Some(index);
+                        }
+                    });
+                });
+                if force && reveal {
+                    table.reveal_row(response.rect);
+                }
+                if let Some(action) = row_context_menu(ui, &response, handle, key, row_menu) {
+                    output.row_action = Some((index, action));
+                }
+            }
+            let add = table.add_prompt(ui, add_label, add_label);
+            crate::automation::publish(ui, &add, format!("{handle}:add"));
+            output.added = add.clicked();
+        });
+    });
+    output
+}
+
+/// The popup ID of the context menu of [`edit_table`] row `key` in the table named `handle`.
+fn row_menu_id(handle: &str, key: &str) -> egui::Id {
+    egui::Id::unique((handle, key, "row_menu"))
+}
+
+/// Close the open context menu of any of the [`edit_table`] rows `keys` in the table named
+/// `handle`. Returns whether a menu was open. A host that reads Escape before the table draws
+/// calls this first, so Escape closes the menu instead of reaching the host's edit.
+pub fn close_row_menu<'k>(ctx: &egui::Context, handle: &str, keys: impl IntoIterator<Item = &'k str>) -> bool {
+    let Some(id) = keys.into_iter().map(|key| row_menu_id(handle, key)).find(|&id| egui::Popup::is_id_open(ctx, id)) else {
+        return false;
+    };
+    egui::Popup::close_id(ctx, id);
+    true
+}
+
+/// Show the context menu of row `key` at the pointer after a secondary click inside the row,
+/// including one on a cell widget that takes the click itself. Each item is the live MCP target
+/// `{handle}:{key}:menu:{item key}`. Returns the index of the picked item; the menu closes on a
+/// pick, a click elsewhere, Escape or [`close_row_menu`]. Tables other than [`edit_table`] call
+/// it with their own row responses.
+pub fn row_context_menu(ui: &Ui, row: &egui::Response, handle: &str, key: &str, items: &[RowMenuItem<'_>]) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let scope = format!("{handle}:{key}:menu");
+    let clicked = ui.input(|input| input.pointer.secondary_clicked() && input.pointer.interact_pos().is_some_and(|pos| row.rect.contains(pos)));
+    let opened = clicked && ui.is_enabled() && ui.rect_contains_pointer(row.rect);
+    let mut picked = None;
+    egui::Popup::menu(row)
+        .id(row_menu_id(handle, key))
+        .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)))
+        .at_pointer_fixed()
+        .frame(crate::menu::frame())
+        .show(|ui| {
+            ui.set_min_width(120.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (index, item) in items.iter().enumerate() {
+                if item.separated {
+                    crate::menu::separator(ui);
+                }
+                let handle = format!("{scope}:{}", item.key);
+                let row = crate::MenuItem::new(item.label).shortcut(item.shortcut).enabled(item.enabled).named(&handle);
+                if if item.danger { row.danger() } else { row }.show(ui) {
+                    picked = Some(index);
+                }
+            }
+        });
+    picked
+}
+
+/// A cell's value as plain text, as in the library tables. The whole cell takes the click, not
+/// only its text, and is announced as a button by its value, or by `empty` while it has none;
+/// `handle` is its live MCP target. Returns true when it was clicked.
+pub fn cell_value(ui: &mut Ui, text: &str, empty: &str, error: bool, handle: &str) -> bool {
+    paint_cell(ui, text, empty, error, handle, true).clicked()
+}
+
+/// A read-only cell's value as plain text, drawn like [`cell_value`] but announced as a label and
+/// not as an action, so assistive technology does not offer an edit that cannot be made. `handle`
+/// is its live MCP target. Returns true when the pointer clicked it, which picks its row.
+pub fn cell_text(ui: &mut Ui, text: &str, empty: &str, handle: &str) -> bool {
+    let response = paint_cell(ui, text, empty, false, handle, false);
+    response.contains_pointer() && ui.input(|input| input.pointer.primary_clicked())
+}
+
+/// Paint a cell's text over the full cell, with the button role and a click sense only when
+/// `editable`.
+fn paint_cell(ui: &mut Ui, text: &str, empty: &str, error: bool, handle: &str, editable: bool) -> egui::Response {
+    let t = Tokens::get();
+    let sense = if editable { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height), sense);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    kit::paint_text(ui, rect, text, font, if error { t.error } else { t.text }, false);
+    let name = if text.is_empty() { empty } else { text };
+    let role = if editable { egui::Role::Button } else { egui::Role::Label };
+    response.widget_info(|| egui::WidgetInfo::labeled(role, ui.is_enabled(), name));
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// Keys a focused cell editor keeps instead of egui's focus navigation: Tab and Shift+Tab, Escape
+/// and the arrows stay with the table, whose host moves between cells, so they never move focus
+/// to another control of the dialog.
+const CELL_KEYS: egui::EventFilter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+
+/// Keep the table's cell keys ([`CELL_KEYS`]) with a focused cell editor.
+fn lock_cell_keys(ui: &Ui, response: &egui::Response) {
+    ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, CELL_KEYS));
+}
+
+/// The kit's table cell editor, focused with its text selected when it opens, so typing replaces
+/// the value. In a compact table it takes the compact cell height and padding. Its stable ID
+/// comes from `handle`, so each cell keeps its own editor state. Returns the field's response;
+/// the host ends the edit when it loses focus. While focused, Tab, Escape and the arrows do not
+/// move egui focus; the host reads them to move between cells. The field takes over the cell's
+/// `handle`.
+pub fn cell_field(ui: &mut Ui, value: &mut String, open: bool, handle: &str) -> egui::Response {
+    let response = kit::cell_editor(ui, ui.make_persistent_id(handle), value, "", false);
+    crate::automation::publish(ui, &response, handle);
+    lock_cell_keys(ui, &response);
+    if open {
+        response.request_focus();
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(value.chars().count()));
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), response.id);
+        }
+    }
+    response
+}
+
+/// What happened to a [`cell_choice`] this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceCell {
+    /// The list is open or the dropdown is waiting.
+    Open,
+    /// An option was picked.
+    Picked,
+    /// The list closed without a pick, such as a click outside it.
+    Dismissed,
+}
+
+/// The dropdown of the Properties panel in a cell. With `open`, its list opens at once and the
+/// dropdown takes keyboard focus, so one click on a value or a Tab into the cell both starts the
+/// edit and shows the options. While focused, Tab, Escape and the arrows stay with the table, as
+/// for [`cell_field`]; the host may change `selected` from the keyboard before this call, which
+/// is not reported as a pick. `options` are stable keys with labels; the dropdown takes over the
+/// cell's `handle` and each option is `{handle}:{key}`.
+pub fn cell_choice(ui: &mut Ui, id: impl egui::AsIdSalt, selected: &mut usize, options: &[(&str, &str)], open: bool, handle: &str) -> ChoiceCell {
+    let before = *selected;
+    let current = options.get(*selected).map(|(_, label)| *label).unwrap_or_default();
+    let response = kit::dropdown_menu(ui, id, current, |ui| {
+        for (index, (key, label)) in options.iter().enumerate() {
+            let option = ui.selectable_value(selected, index, *label);
+            crate::automation::publish(ui, &option, format!("{handle}:{key}"));
+        }
+    });
+    crate::automation::publish(ui, &response, handle);
+    crate::shell::keep_dropdown_above(ui, &response);
+    lock_cell_keys(ui, &response);
+    if open {
+        response.request_focus();
+        egui::Popup::open_id(ui.ctx(), response.id.with("popup"));
+    }
+    if *selected != before {
+        ChoiceCell::Picked
+    } else if open || egui::ComboBox::is_open(ui.ctx(), response.id) {
+        ChoiceCell::Open
+    } else {
+        ChoiceCell::Dismissed
+    }
+}
+
+/// Compare two cell texts in the natural order the sortable headers use, so `2` comes before `10`.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    kit::natural_cmp(a, b)
 }
 
 /// Section headings retain the existing app's shared semibold face and type scale.
@@ -407,8 +759,8 @@ pub fn revision(ui: &mut Ui, label: &str, selected: bool) -> bool {
 
 /// Type is the existing kind filter; category definitions are only dependency metadata here.
 pub fn type_filter(ui: &mut Ui, current: &mut usize) {
-    const TYPES: [&str; 5] = ["All", "Symbol", "Footprint", "Generic part", "Orderable part"];
-    let mut value = TYPES[(*current).min(4)].to_owned();
+    const TYPES: [&str; 6] = ["All", "Symbol", "Footprint", "Generic part", "Orderable part", "3D model"];
+    let mut value = TYPES[(*current).min(TYPES.len() - 1)].to_owned();
     let options: Vec<_> = TYPES.into_iter().map(|s| (s, s.to_owned())).collect();
     crate::properties::choice(ui, "Type", ui.make_persistent_id("library_type"), &mut value, &options);
     *current = TYPES.iter().position(|s| *s == value).unwrap_or(0);
@@ -483,6 +835,7 @@ mod tests {
                     problem: None,
                     icon: crate::workspace::ToolIcon::Shared("library"),
                     accessible: NAME,
+                    target: None,
                 },
             );
         });

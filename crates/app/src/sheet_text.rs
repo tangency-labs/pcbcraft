@@ -4,7 +4,7 @@ use crate::{
     Dialog, PcbApp, ViewInput,
     schematic_canvas::{Camera, Click, Tool},
 };
-use egui::{Key, Modifiers, Pos2, Rect, Response, Ui};
+use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Ui};
 use pcbcraft_chrome::{MenuItem, Tokens, shell, units};
 use pcbcraft_engine::{
     Project, SheetTarget,
@@ -60,10 +60,12 @@ impl Edit {
         }
     }
 
-    /// Parse the lengths, then apply the engine's own note rules so the form refuses exactly
-    /// what the command would. A new note's position comes from the canvas, not the form.
+    /// Parse the lengths, then tidy the text and apply the engine's own note rules so the form
+    /// refuses exactly what the command would. A new note's position comes from the canvas, not
+    /// the form.
     fn read(&self) -> Result<Text, String> {
         let mut text = self.text.clone();
+        text.text = engine::normalize(&text.text);
         text.height_nm = units::parse_length(&self.height, self.units).map_err(|e| format!("Height: {e}"))?;
         if text.id != 0 {
             text.at = Point {
@@ -89,7 +91,8 @@ impl Edit {
     }
 }
 
-/// A note's lettering in sheet coordinates with its extent and stroke width.
+/// A note's lettering in sheet coordinates, every line together, with its extent and stroke
+/// width.
 struct Lettering {
     paths: Vec<Vec<Point>>,
     min: Point,
@@ -114,10 +117,11 @@ struct Layout;
 
 impl<'a> egui::cache::ComputerMut<LayoutKey<'a>, Arc<Lettering>> for Layout {
     fn compute(&mut self, key: LayoutKey<'a>) -> Arc<Lettering> {
-        let graphic = key.0.graphic();
-        let paths = graphic.paths();
+        let graphics = key.0.graphics();
+        let paths: Vec<_> = graphics.iter().flat_map(|graphic| graphic.paths()).collect();
         let [min, max] = corners(key.0, &paths);
-        Arc::new(Lettering { paths, min, max, stroke_nm: graphic.stroke_nm })
+        let stroke_nm = graphics.first().map_or(1, |graphic| graphic.stroke_nm);
+        Arc::new(Lettering { paths, min, max, stroke_nm })
     }
 }
 
@@ -133,9 +137,11 @@ fn corners(text: &Text, paths: &[Vec<Point>]) -> [Point; 2] {
     }
 }
 
-/// Model corners of a note's lettering without the frame cache, for Fit, which has no context.
+/// Model corners of a note's lettering, every line included, without the frame cache, for
+/// Fit, which has no context.
 pub(crate) fn extent(text: &Text) -> [Point; 2] {
-    corners(text, &text.graphic().paths())
+    let paths: Vec<_> = text.graphics().iter().flat_map(|graphic| graphic.paths()).collect();
+    corners(text, &paths)
 }
 
 /// The cached lettering of one note; entries unused for a frame are dropped by egui.
@@ -158,7 +164,7 @@ fn at<'a>(
     point: Pos2,
     filters: crate::selection_filters::Filters,
 ) -> Option<&'a Text> {
-    project.texts().iter().rev().filter(|_| filters.text).find(|text| bounds(ctx, camera, rect, text).contains(point))
+    project.texts().iter().rev().filter(|_| filters.text).find(|text| bounds(ctx, camera, rect, &text.resolved(project)).contains(point))
 }
 
 /// Whether the pointer is over an enabled note; shortcut routing leaves its keys to the canvas.
@@ -166,19 +172,34 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, p
     camera.schematic_rect().is_some_and(|rect| at(ctx, project, camera, rect, point, filters).is_some())
 }
 
+/// Paint lettering paths with round stroke ends. A one-point path (the dot of `i` or `j`) is
+/// kept and drawn as a disc; paths are never mitred or squared off.
+fn stroke_paths(painter: &egui::Painter, paths: &[Vec<Point>], to_screen: impl Fn(Point) -> Pos2, width: f32, ink: egui::Color32) {
+    for path in paths {
+        let points: Vec<Pos2> = path.iter().map(|p| to_screen(*p)).collect();
+        if !points.is_empty() {
+            pcbcraft_chrome::board::physical_stroke(painter, &points, false, width, ink);
+        }
+    }
+}
+
 /// Paint committed notes and the placement preview with the stroke font used everywhere else.
-pub(super) fn paint(ui: &Ui, rect: Rect, camera: &Camera, project: &Project, tool: Option<&Tool>, pointer: Option<Point>, selected: &Selection) {
-    let painter = ui.painter_at(rect);
-    let tokens = Tokens::get();
+pub(super) fn paint(
+    painter: &Painter,
+    rect: Rect,
+    camera: &Camera,
+    project: &Project,
+    tool: Option<&Tool>,
+    pointer: Option<Point>,
+    selected: &Selection,
+) {
+    let tokens = Tokens::drawing();
     let scale = camera.unit_step() / GRID_NM as f32;
     let draw = |text: &Text, ink| {
-        let lettering = lettering(ui.ctx(), text);
-        let stroke = egui::Stroke::new((lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE), ink);
-        for path in &lettering.paths {
-            if path.len() >= 2 {
-                painter.add(egui::Shape::line(path.iter().map(|p| camera.screen(*p, rect)).collect(), stroke));
-            }
-        }
+        let projected = text.resolved(project);
+        let lettering = lettering(painter.ctx(), &projected);
+        let width = (lettering.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE);
+        stroke_paths(painter, &lettering.paths, |p| camera.screen(p, rect), width, ink);
     };
     for text in project.texts() {
         draw(text, if selected.texts.contains(&text.object_id()) { tokens.accent } else { tokens.text });
@@ -204,12 +225,18 @@ pub(super) fn input(
     selection: &Selection,
     pointer: Option<Point>,
     filters: crate::selection_filters::Filters,
+    keymap: &crate::keymap::Keymap,
 ) -> Option<Option<Click>> {
+    let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if let Some(Tool::Text { text, .. }) = tool {
-        if !enabled || response.secondary_clicked() || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))) {
+        if !enabled
+            || routed.is_some()
+            || response.secondary_clicked()
+            || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+        {
             return Some(Some(Click::TextCancel));
         }
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::R)) {
+        if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
             return Some(Some(Click::TextRotate));
         }
         if response.clicked()
@@ -242,36 +269,52 @@ pub(super) fn input(
     if !enabled && !response.context_menu_opened() {
         return None;
     }
+    let menu_id = response.id.with("sheet_text_context");
+    let secondary_click = routed.is_some() || response.secondary_clicked();
     if selection.len() > 1 {
+        if secondary_click || !response.context_menu_opened() {
+            ui.data_mut(|data| data.remove::<u64>(menu_id));
+        }
         return None;
     }
-    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(|p| at(ui.ctx(), project, camera, rect, p, filters)).cloned();
-    let menu_id = response.id.with("sheet_text_context");
-    if response.secondary_clicked() {
-        ui.data_mut(|data| match &hit {
+    let hit_at = |p| at(ui.ctx(), project, camera, rect, p, filters).cloned();
+    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(&hit_at);
+    if secondary_click {
+        let context_hit = if let Some(p) = routed { hit_at(p) } else { hit.clone() };
+        ui.data_mut(|data| match &context_hit {
             Some(text) => {
                 data.insert_temp(menu_id, text.id);
             }
             None => data.remove::<u64>(menu_id),
         });
+    } else if !response.context_menu_opened() {
+        ui.data_mut(|data| data.remove::<u64>(menu_id));
     }
     if let Some(id) = ui.data(|data| data.get_temp::<u64>(menu_id))
         && let Some(text) = project.texts().iter().find(|text| text.id == id && filters.text)
-        && let Some(menu) = pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), |ui| {
-            for (name, key, action) in [
-                ("Properties…", "E", Action::Properties),
-                ("Move", "M", Action::Move),
-                ("Rotate", "R", Action::Rotate),
-                ("Mirror X", "X", Action::Mirror(MirrorAxis::Horizontal)),
-                ("Mirror Y", "Y", Action::Mirror(MirrorAxis::Vertical)),
-                ("Delete Text", "Del", Action::Delete),
-            ] {
-                if MenuItem::new(name).shortcut(key).show(ui) {
-                    return Some(Click::TextAction(text.clone(), action));
+        && let Some(menu) =
+            pcbcraft_chrome::menu::named_context_with_click(response, format!("canvas_menu:{}:schematic:text:{id}", view.0), routed, |ui| {
+                use pcbcraft_chrome::workspace::ToolIcon;
+                for (name, icon, key, action) in [
+                    ("Properties…", ToolIcon::Settings, keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT), Action::Properties),
+                    ("Move", ToolIcon::Move, keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE), Action::Move),
+                    ("Rotate", ToolIcon::Rotate, keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE), Action::Rotate),
+                    (
+                        "Mirror X",
+                        ToolIcon::Mirror,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X),
+                        Action::Mirror(MirrorAxis::Horizontal),
+                    ),
+                    ("Mirror Y", ToolIcon::Mirror, keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
+                    ("Delete Text", ToolIcon::Delete, "Del".to_owned(), Action::Delete),
+                ] {
+                    let row = MenuItem::new(name).tool_icon(icon).shortcut(&key);
+                    if if matches!(action, Action::Delete) { row.danger() } else { row }.show(ui) {
+                        return Some(Click::TextAction(text.clone(), action));
+                    }
                 }
-            }
-            None
-        })
+                None
+            })
     {
         return Some(menu.inner);
     }
@@ -280,18 +323,19 @@ pub(super) fn input(
     }
     let hovered = hit.is_some();
     let text = hit.or_else(|| selection.single_text().and_then(|id| project.texts().iter().find(|t| t.id == id && filters.text).cloned()))?;
-    for (key, action) in [
-        (Key::E, Action::Properties),
-        (Key::M, Action::Move),
-        (Key::R, Action::Rotate),
-        (Key::X, Action::Mirror(MirrorAxis::Horizontal)),
-        (Key::Y, Action::Mirror(MirrorAxis::Vertical)),
-        (Key::Delete, Action::Delete),
-        (Key::Backspace, Action::Delete),
+    for (action_id, action) in [
+        (crate::keymap::SCHEMATIC_EDIT, Action::Properties),
+        (crate::keymap::SCHEMATIC_MOVE, Action::Move),
+        (crate::keymap::SCHEMATIC_ROTATE, Action::Rotate),
+        (crate::keymap::SCHEMATIC_MIRROR_X, Action::Mirror(MirrorAxis::Horizontal)),
+        (crate::keymap::SCHEMATIC_MIRROR_Y, Action::Mirror(MirrorAxis::Vertical)),
     ] {
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+        if keymap.consume(ui.ctx(), action_id) {
             return Some(Some(Click::TextAction(text, action)));
         }
+    }
+    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace)) {
+        return Some(Some(Click::TextAction(text, Action::Delete)));
     }
     if hovered && response.double_clicked() {
         return Some(Some(Click::TextAction(text, Action::Properties)));
@@ -449,7 +493,7 @@ impl PcbApp {
             width,
             |ui| {
                 pcbcraft_chrome::properties::inspector_body(ui);
-                pcbcraft_chrome::properties::identity(ui, &edit.text.text, "Text");
+                pcbcraft_chrome::properties::identity(ui, &heading(&edit.text.text), "Text");
                 if !enabled {
                     return;
                 }
@@ -508,18 +552,26 @@ impl PcbApp {
     }
 }
 
-/// Text, height, orientation, alignment and, for an existing note, position. Returns whether
-/// Enter was pressed in a text field.
+/// A note's first line with text for the Properties heading, followed by an ellipsis when more
+/// lines follow, so a multi-line note keeps a one-line heading.
+fn heading(text: &str) -> String {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.next().unwrap_or_default();
+    if lines.next().is_some() { format!("{first} …") } else { first.to_owned() }
+}
+
+/// Text, height, orientation, alignment and, for an existing note, position. The text is a
+/// multi-line field, where Enter starts a new line. Returns whether Enter was pressed in one
+/// of the single-line fields.
 fn text_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
     use pcbcraft_chrome::properties as form;
     let scope = edit.scope();
-    let body = form::named_text(ui, "Text", &mut edit.text.text, format!("{scope}:text"));
+    let body = form::named_text_area(ui, "Text", &mut edit.text.text, format!("{scope}:text"), 3, engine::MAX_CHARS);
     if focus && !edit.focused {
         body.request_focus();
         edit.focused = true;
     }
-    let mut enter = body.lost_focus();
-    enter |= form::named_text(ui, "Height", &mut edit.height, format!("{scope}:height")).lost_focus();
+    let mut enter = form::named_text(ui, "Height", &mut edit.height, format!("{scope}:height")).lost_focus();
     form::named_rotation(ui, &mut edit.text.rotation, &format!("{scope}:rotation"));
     let mut align = match edit.text.align {
         TextAlign::Start => "start",
@@ -545,4 +597,27 @@ fn text_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
         enter |= form::named_text(ui, "Y", &mut edit.y, format!("{scope}:y")).lost_focus();
     }
     enter && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Note lettering ends in round discs and keeps one-point paths such as the dot of `i` (#759).
+    #[test]
+    fn note_lettering_has_round_ends_and_keeps_dots() {
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let paths = vec![vec![point(0, 0), point(10, 0)], vec![point(5, 20)]];
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            stroke_paths(ui.painter(), &paths, |p| Pos2::new(p.x_nm as f32, p.y_nm as f32), 4., egui::Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let shapes: Vec<_> = output.shapes.iter().map(|clipped| &clipped.shape).collect();
+        let discs: Vec<_> = shapes.iter().filter_map(|s| if let egui::Shape::Circle(c) = s { Some(c) } else { None }).collect();
+        assert_eq!(discs.len(), 3, "a disc at each path point, including the lone dot");
+        assert!(discs.iter().all(|c| (c.radius - 2.).abs() < 1e-3));
+        assert!(discs.iter().any(|c| c.center == Pos2::new(5., 20.)), "the dot is drawn");
+        assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Path(_))), "no mitred polyline");
+    }
 }

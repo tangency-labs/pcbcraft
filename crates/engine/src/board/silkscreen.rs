@@ -42,7 +42,7 @@ impl TryFrom<RawSettings> for Settings {
         Ok(Self { text_height_nm: raw.text_height_nm, stroke_width_nm: raw.stroke_width_nm, pad_clearance_nm: raw.pad_clearance_nm })
     }
 }
-/// Original sample geometry uses the same physical lettering and pad-clipping path as boards.
+/// Sample geometry shows full lettering and the pad envelopes for the clearance overlay.
 #[derive(Debug)]
 pub struct Preview {
     pub paths: Vec<Vec<Point>>,
@@ -72,8 +72,10 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
             corner_radius_nm: 0,
             drill_nm: None,
             plated_slot: None,
+            machining: Vec::new(),
             opposite_copper: None,
             pad_stack: None,
+            process: None,
         })
         .collect::<Vec<_>>();
     let mut paths = lettering("R1", -2_000_000, settings);
@@ -84,7 +86,7 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
         Point { x_nm: -1_400_000, y_nm: 800_000 },
         Point { x_nm: -1_400_000, y_nm: -800_000 },
     ]);
-    Ok(Preview { paths: clipped(paths, pads.iter(), settings), pads })
+    Ok(Preview { paths, pads })
 }
 
 impl Session {
@@ -153,8 +155,53 @@ fn glyph(c: char) -> &'static str {
 }
 
 /// Lay out centered lettering with exact overall ink height and stroke width. Letter spacing
-/// is 0.2 times height; all paths remain physical geometry before any viewport projection.
+/// scales with the run height. Scripts shift from the common baseline, and overbars add
+/// physical strokes. Malformed or over-budget markup retains literal glyphs.
 pub(super) fn legacy_lettering(text: &str, top: i64, style: Settings) -> Vec<Vec<Point>> {
+    if pcbcraft_text::has_markup(text) {
+        let runs = pcbcraft_text::runs(text);
+        if !matches!(runs.as_slice(), [run] if run.text == text && run.format == pcbcraft_text::Format::default()) {
+            let h = style.text_height_nm as f64;
+            let total: f64 = runs.iter().map(|run| run.text.chars().count() as f64 * h * f64::from(run.format.scale)).sum();
+            let mut cursor = -total / 2.;
+            let mut paths = Vec::new();
+            for run in runs {
+                let scale = f64::from(run.format.scale);
+                let width = run.text.chars().count() as f64 * h * scale;
+                let inner = Settings {
+                    text_height_nm: (h * scale).round() as i64,
+                    stroke_width_nm: (style.stroke_width_nm as f64 * scale).round().max(1.) as i64,
+                    ..style
+                };
+                // Runs contain literal text only; call the unchanged primitive directly.
+                paths.extend(
+                    legacy_plain(
+                        run.text,
+                        top + style.text_height_nm - inner.text_height_nm - (f64::from(run.format.rise) * h).round() as i64,
+                        inner,
+                    )
+                    .into_iter()
+                    .map(|mut path| {
+                        for point in &mut path {
+                            point.x_nm += (cursor + width / 2.).round() as i64;
+                        }
+                        path
+                    }),
+                );
+                if let Some(rise) = run.format.overbar {
+                    let y_nm = top + style.text_height_nm - (f64::from(rise) * h).round() as i64;
+                    paths.push(vec![Point { x_nm: cursor.round() as i64, y_nm }, Point { x_nm: (cursor + width).round() as i64, y_nm }]);
+                }
+                cursor += width;
+            }
+            return paths;
+        }
+    }
+    legacy_plain(text, top, style)
+}
+
+/// Preserve the versioned legacy glyph geometry for ordinary literal runs.
+fn legacy_plain(text: &str, top: i64, style: Settings) -> Vec<Vec<Point>> {
     let h = style.text_height_nm;
     let s = style.stroke_width_nm;
     let advance = h;

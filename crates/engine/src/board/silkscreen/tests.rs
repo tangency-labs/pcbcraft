@@ -145,8 +145,10 @@ fn test_pad(center: Point, size_nm: i64) -> super::super::definition::RectPad {
         corner_radius_nm: 0,
         drill_nm: None,
         plated_slot: None,
+        machining: Vec::new(),
         opposite_copper: None,
         pad_stack: None,
+        process: None,
     }
 }
 

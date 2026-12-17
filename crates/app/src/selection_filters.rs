@@ -3,7 +3,10 @@ use crate::{
     PcbApp,
     editor_view::{BoardState, ViewId, Workspace},
 };
-use pcbcraft_engine::{board::view::BoardView, selection::Selection};
+use pcbcraft_engine::{
+    board::{clipboard::BoardSelection, view::BoardView},
+    selection::Selection,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -24,6 +27,7 @@ pub(super) struct Filters {
     pub footprints: bool,
     pub tracks: bool,
     pub vias: bool,
+    /// Board drawings in a board view; standalone lines and rectangles in a schematic view.
     pub graphics: bool,
     pub zones: bool,
     pub include_locked: bool,
@@ -51,6 +55,46 @@ impl Default for Filters {
 }
 
 impl Filters {
+    /// Every category on, to find what a gesture reached before a view's filters applied.
+    pub(super) const ALL: Self = Self {
+        symbols: true,
+        pins: true,
+        pads: true,
+        wires: true,
+        sheets: true,
+        labels: true,
+        no_connects: true,
+        text: true,
+        footprints: true,
+        tracks: true,
+        vias: true,
+        graphics: true,
+        zones: true,
+        include_locked: true,
+    };
+
+    /// Status-bar text after a click or box reached objects only through the filter rows keyed
+    /// in `excluded`. Names them in card order, or says every filter is off; `None` when the
+    /// gesture reached nothing these filters exclude.
+    pub(super) fn excluded_hint<'a>(self, workspace: Workspace, excluded: impl IntoIterator<Item = &'a str>) -> Option<String> {
+        let excluded: BTreeSet<&str> = excluded.into_iter().collect();
+        if excluded.is_empty() {
+            return None;
+        }
+        let rows = self.rows(workspace);
+        if rows.iter().filter(|row| row.enabled).all(|row| !row.checked) {
+            return Some("Every selection filter is off".into());
+        }
+        let names: Vec<String> = rows.iter().filter(|row| excluded.contains(row.key)).map(|row| row.label.to_lowercase()).collect();
+        Some(format!("Selection filters exclude {}", names.join(", ")))
+    }
+
+    /// The board categories as [`PcbApp::set_selection_filters`] takes them.
+    pub(super) fn board_params(self) -> Value {
+        let rows = self.rows(Workspace::Board).into_iter().filter(|row| row.enabled);
+        Value::Object(rows.map(|row| (row.key.to_owned(), Value::Bool(row.checked))).collect())
+    }
+
     /// Local/global annotations follow Labels; native power instances follow Symbols normally.
     pub(super) fn allows_net_label(self, _style: pcbcraft_engine::net_labels::Style) -> bool {
         self.labels
@@ -63,7 +107,7 @@ impl Filters {
         Value::Object(self.rows(workspace).into_iter().filter(|row| row.enabled).map(|row| (row.key.to_owned(), Value::Bool(row.checked))).collect())
     }
 
-    /// Restrict components, wires and named anchors without changing geometry or connectivity.
+    /// Restrict components, wires, drawings and named anchors without changing geometry or connectivity.
     /// Named-anchor styles are resolved on the addressed sheet; absent anchors are dropped.
     pub(super) fn retain(self, selection: &mut Selection, project: Option<&pcbcraft_engine::Project>) {
         selection
@@ -74,6 +118,9 @@ impl Filters {
         }
         if !self.text {
             selection.texts.clear();
+        }
+        if !self.graphics {
+            selection.graphics.clear();
         }
         if !self.symbols {
             selection.symbols.clear();
@@ -107,6 +154,43 @@ impl Filters {
         self.retain_unlocked_copper(board, &mut state.tracks.selected);
     }
 
+    /// Drop board edit targets whose category, or locked state, these filters exclude, as clicks
+    /// and box selection do. Returns the excluded filter rows' keys for [`Self::excluded_hint`],
+    /// empty when nothing was dropped. Callers keep their own framing and inspection highlight.
+    pub(super) fn retain_board(self, board: BoardView<'_>, selection: &mut BoardSelection) -> Vec<&'static str> {
+        let mut excluded = Vec::new();
+        let mut category = |allowed: bool, empty: bool, key: &'static str| {
+            let drop = !allowed && !empty;
+            if drop {
+                excluded.push(key);
+            }
+            drop
+        };
+        if category(self.footprints, selection.footprints.is_empty(), "footprints") {
+            selection.footprints.clear();
+        }
+        if category(self.tracks, selection.tracks.is_empty(), "tracks") {
+            selection.tracks.clear();
+        }
+        if category(self.vias, selection.vias.is_empty(), "vias") {
+            selection.vias.clear();
+        }
+        if category(self.zones, selection.zones.is_empty(), "zones") {
+            selection.zones.clear();
+        }
+        if category(self.graphics, selection.drawings.is_empty(), "graphics") {
+            selection.drawings.clear();
+        }
+        let before = selection.footprints.len() + selection.tracks.len() + selection.vias.len();
+        self.retain_unlocked_footprints(board, &mut selection.footprints);
+        self.retain_unlocked_copper(board, &mut selection.tracks);
+        self.retain_unlocked_copper(board, &mut selection.vias);
+        if selection.footprints.len() + selection.tracks.len() + selection.vias.len() < before {
+            excluded.push("include_locked");
+        }
+        excluded
+    }
+
     /// Drop locked tracks and vias from a mixed copper selection.
     pub(super) fn retain_unlocked_copper(self, board: BoardView<'_>, selected: &mut BTreeSet<uuid::Uuid>) {
         if !self.include_locked {
@@ -127,7 +211,7 @@ impl Filters {
                 row("wires", "Wires", self.wires),
                 row("labels", "Labels", self.labels),
                 row("no_connects", "No connects", self.no_connects),
-                planned("graphics", "Graphics"),
+                row("graphics", "Graphics", self.graphics),
                 planned("images", "Images"),
                 row("text", "Text", self.text),
                 row("sheets", "Sheets", self.sheets),
@@ -172,6 +256,7 @@ impl PcbApp {
                 (Workspace::Schematic, "labels") => &mut next.labels,
                 (Workspace::Schematic, "no_connects") => &mut next.no_connects,
                 (Workspace::Schematic, "text") => &mut next.text,
+                (Workspace::Schematic, "graphics") => &mut next.graphics,
                 (Workspace::Board, "footprints") => &mut next.footprints,
                 (Workspace::Board, "tracks") => &mut next.tracks,
                 (Workspace::Board, "vias") => &mut next.vias,
@@ -199,6 +284,7 @@ impl PcbApp {
             next.retain(&mut view.schematic.selection, project.as_deref());
             if !next.wires {
                 view.schematic.selected_leg = None;
+                view.schematic.selected_bus = None;
                 view.schematic.whole_wire_drag = false;
             }
             view.schematic.selected_hierarchy = view.schematic.selected_hierarchy.filter(|(kind, _)| kind.allowed(next));
@@ -232,6 +318,14 @@ impl PcbApp {
             view.filters_collapsed = collapsed;
         }
         Ok(())
+    }
+
+    /// Turn every supported category of a view's filters on, as the card's Reset does.
+    pub(super) fn reset_selection_filters(&mut self, id: ViewId) -> Result<(), String> {
+        let view = self.views.view(id).ok_or("The addressed view closed")?;
+        let params =
+            view.filters.rows(view.workspace).into_iter().filter(|row| row.enabled).map(|row| (row.key.to_owned(), Value::Bool(true))).collect();
+        self.set_selection_filters(id, &Value::Object(params))
     }
 
     /// Draw the focused view's filters below Properties and dispatch changes through the same

@@ -35,6 +35,71 @@ fn ui_automation_ignores_detached_assistant_targets() {
     assert!(h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":"button:Dock Assistant"})).is_err());
 }
 
+#[test]
+fn embedded_assistant_keeps_its_project_title() {
+    for integrated in [false, true] {
+        let mut h = harness();
+        resistor_with_board_at_origin(&mut h);
+        h.ctx.set_embed_viewports(true);
+        h.state_mut().integrated_titlebar = integrated;
+        h.run();
+        click(&mut h, "Assistant");
+        click(&mut h, "Pop out Assistant");
+        h.run_steps(4);
+        let title = format!("{} — Assistant", h.state().session.project().unwrap().name);
+        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == title)));
+        h.get_by_label("Dock Assistant");
+    }
+}
+
+/// The pop-out inherits the desktop frame policy and its window controls target only the Assistant.
+#[test]
+fn detached_assistant_uses_the_host_titlebar_policy() {
+    for integrated in [false, true] {
+        let (mut h, peers) = many_windows();
+        h.state_mut().integrated_titlebar = integrated;
+        h.run();
+        click(&mut h, "Assistant");
+        click(&mut h, "Pop out Assistant");
+        let id = ViewportId::from_hash_of("pcbcraft_assistant");
+        let child = peers.borrow()[&id].clone();
+        child.borrow_mut().size = Some(vec2(320.0, 480.0));
+        h.run_steps(4);
+        assert_eq!(child.borrow().decorations, Some(!integrated || cfg!(target_os = "macos")));
+        let has = |label: &str| child.borrow().nodes.values().any(|node| node.label() == Some(label));
+        assert_eq!(has("Close Assistant"), !integrated);
+        assert_eq!(has("Close window"), integrated);
+        if integrated {
+            let mut right = child_rect(&child, "New chat").right();
+            for (label, command) in [
+                ("Minimize window", ViewportCommand::Minimized(true)),
+                ("Maximize window", ViewportCommand::Maximized(true)),
+                ("Close window", ViewportCommand::Close),
+            ] {
+                let rect = child_rect(&child, label);
+                assert!(rect.left() >= right && rect.right() <= 320.0, "{label} {rect:?}");
+                right = rect.right();
+                focus(&mut h, &child, true);
+                let pos = rect.center();
+                child.borrow_mut().events.push(Event::PointerMoved(pos));
+                h.run();
+                for pressed in [true, false] {
+                    child.borrow_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                    h.step();
+                }
+                assert!(h.output().viewport_output[&id].commands.contains(&command), "{label}");
+                assert!(!h.output().viewport_output[&ViewportId::ROOT].commands.contains(&command));
+            }
+            child.borrow_mut().close = true;
+            h.run_steps(4);
+            assert!(!h.output().viewport_output.contains_key(&id));
+        } else {
+            child_click_at(&mut h, &child, child_rect(&child, "Dock Assistant").center());
+            h.get_by_label("Pop out Assistant");
+        }
+    }
+}
+
 /// Named geometry remains window-local even though immediate hosts share the toolkit registry.
 #[test]
 fn ui_automation_lookup_keeps_detached_hosts_separate() {
@@ -222,19 +287,11 @@ fn detached_browser_navigation_and_selection_stay_in_the_child_host() {
     let target = h.state().views.active.target();
     let camera = h.state().views.active.camera.saved_state();
     let before = h.state().session.snapshot().unwrap();
-    for label in ["Sheets", "Main", "Boards"] {
-        child_rect(&peer, label);
-    }
-    let at = child_rect(&peer, "Board Board").center();
+    child_rect(&peer, "Main");
+    let at = child_rect(&peer, "Choose workspace").center();
     child_click_at(&mut h, &peer, at);
-    let child = h.state().views.hosts[&HostId(1)].focused;
-    assert_eq!(h.state().views.view(child).unwrap().workspace, crate::editor_view::Workspace::Schematic);
-    for pressed in [true, false] {
-        peer.borrow_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
-        h.run();
-    }
-    h.run_steps(3);
-    let at = child_rect(&peer, "Open in PCB layout").center();
+    h.run();
+    let at = child_rect(&peer, "PCB Layout").center();
     child_click_at(&mut h, &peer, at);
     // Shared ribbon metrics leave less vertical room in this 760 pt child. Reveal the
     // footprint row through the child's Browser, retaining its independent input stream.
@@ -605,6 +662,45 @@ fn native_resize_recovers_after_the_compositor_consumes_release() {
             assert!(matches!(h.state().dialog, Dialog::Preferences(_)), "ordinary controls work after native grabs");
             assert_eq!(h.state().session.inspect(), before);
         }
+    }
+}
+
+/// A compositor can end a title-bar move or edge resize without the client seeing the release
+/// or the pointer leave (#816). Nothing may still look held afterwards: live UI input is gated
+/// on held buttons, and the next ordinary click must work.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn native_grab_leaves_no_held_button_when_the_release_never_arrives() {
+    for start_move in [false, true] {
+        let (mut h, _peer) = multi_window();
+        h.state_mut().integrated_titlebar = true;
+        detach(&mut h);
+        h.input_mut().focused = true;
+        h.run_steps(3);
+        let before = h.state().session.inspect();
+        let send = |h: &mut Harness<'_, PcbApp>, event| {
+            h.event(event);
+            h.step();
+        };
+        let start = if start_move { pos2(18.0, 24.0) } else { pos2(1400.0 - 2.0, 900.0 - 2.0) };
+        send(&mut h, Event::PointerMoved(start));
+        send(&mut h, Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        if start_move {
+            send(&mut h, Event::PointerMoved(start + vec2(20., 8.)));
+        }
+        let command = if start_move { ViewportCommand::StartDrag } else { ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast) };
+        assert!(h.output().viewport_output[&editor_windows::viewport(HostId::ROOT)].commands.contains(&command), "move={start_move}");
+        // The compositor consumed the release; the pointer stayed over the focused window.
+        h.run_steps(2);
+        assert!(!h.ctx.input(|input| input.pointer.any_down()), "move={start_move}: a button still looks held");
+        assert!(
+            !h.output().viewport_output[&editor_windows::viewport(HostId::ROOT)].commands.contains(&command),
+            "move={start_move}: grab restarted"
+        );
+        let preferences = h.get_by_label("Preferences").rect();
+        window_click(&mut h, None, preferences.center());
+        assert!(matches!(h.state().dialog, Dialog::Preferences(_)), "move={start_move}: the next click works");
+        assert_eq!(h.state().session.inspect(), before);
     }
 }
 
@@ -2039,7 +2135,7 @@ fn no_connect_show_focuses_the_detached_source_window() {
     focus(&mut h, &peer, true);
     let source = h.state().views.hosts[&HostId(1)].focused;
     h.state_mut().bind_editor_host(HostId(1));
-    h.state_mut().inspect_no_connects();
+    h.state_mut().run_erc();
     h.state_mut().bind_editor_host(HostId::ROOT);
     h.run();
     focus(&mut h, &peer, false);
@@ -2051,6 +2147,108 @@ fn no_connect_show_focuses_the_detached_source_window() {
     assert_eq!(h.state().views.owner(source), Some(HostId(1)));
     assert_eq!(h.state().views.view(source).unwrap().schematic.selection.single_symbol(), Some(before.symbols()[0].id().as_str()));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// An open schematic beside the active PCB pane can supply input after the source host closes.
+#[test]
+fn erc_dialog_uses_another_open_schematic_after_source_closes() {
+    let (mut h, peer) = multi_window();
+    let project = h.state().session.project().unwrap();
+    let target = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":revision}));
+    detach(&mut h);
+    let app = h.state_mut();
+    let root = app.views.active.id();
+    let remaining = app.views.open_beside(root).unwrap();
+    app.views.active.switch(Workspace::Board, &app.session);
+    app.bind_editor_host(HostId(1));
+    let source = app.views.active.id();
+    app.run_erc();
+    app.bind_editor_host(HostId::ROOT);
+    peer.borrow_mut().close = true;
+    h.run_steps(3);
+    let app = h.state();
+    assert!(app.views.view(source).is_none());
+    assert_eq!(app.views.active.id(), root);
+    assert!(app.views.active.sheet_input(&app.session).is_none());
+    let Dialog::NoConnects(inspection) = &app.dialog else { panic!("the report stays open") };
+    assert_eq!(inspection.source.view(), remaining);
+    for action in ["Show R1 pin 1", "Remove marker", "Run again"] {
+        assert!(!h.get_by_label(action).accesskit_node().is_disabled(), "{action}");
+    }
+    click(&mut h, "Remove marker");
+    let session = &h.state().session;
+    assert_eq!(session.project().unwrap().check_no_connects(session.revision()).total_markers, 0);
+}
+
+/// Closing the source schematic leaves ERC readable, but a live PCB view cannot authorize its
+/// actions. They become available again when the surviving view switches to the schematic.
+#[test]
+fn erc_dialog_refuses_pcb_only_input_after_closing_its_source() {
+    use crate::editor_view::DocumentTarget;
+    use pcbcraft_engine::{erc, no_connect};
+
+    let (mut h, peer) = multi_window();
+    let project = h.state().session.project().unwrap();
+    let target = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(no_connect::SET, &json!({"target": &target, "marked": true, "expected_revision": revision}));
+    detach(&mut h);
+    {
+        let app = h.state_mut();
+        app.views.active.switch(Workspace::Board, &app.session);
+        app.bind_editor_host(HostId(1));
+        app.run_erc();
+        app.bind_editor_host(HostId::ROOT);
+    }
+    let Dialog::NoConnects(inspection) = &h.state().dialog else { panic!("the ERC dialog is open") };
+    let source = inspection.source.view();
+    assert_eq!(h.state().views.owner(source), Some(HostId(1)));
+    let (shown, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, erc::Status::Current);
+    assert_eq!(shown.no_connect().unwrap().total_markers, 1);
+    let before = h.state().session.snapshot().unwrap();
+
+    peer.borrow_mut().close = true;
+    h.run_steps(3);
+    assert!(h.state().views.view(source).is_none());
+    assert_eq!(h.state_mut().views.all_mut().count(), 1);
+    assert!(matches!(h.state().views.active.target(), Some(DocumentTarget::Board(_))));
+    h.get_by_label("R1 pin 1 · Intentionally unconnected");
+    h.get_by_label("Open a schematic view to navigate.");
+    for action in ["Show R1 pin 1", "Remove marker", "Run again"] {
+        let button = h.get_by_label(action);
+        assert!(button.accesskit_node().is_disabled(), "{action}");
+        button.click();
+        h.run();
+    }
+    let pcb = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().set_no_connect(pcb, target.into(), false);
+    assert!(matches!(h.state().dialog, Dialog::NoConnects(_)));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), shown.revision);
+    assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
+    assert!(h.state().session.next_undo_is_authored());
+    assert!(!h.state().session.available("edit.redo"));
+
+    let app = h.state_mut();
+    app.views.active.switch(Workspace::Schematic, &app.session);
+    h.run();
+    assert!(h.query_by_label("Open a schematic view to navigate.").is_none());
+    for action in ["Show R1 pin 1", "Remove marker", "Run again"] {
+        assert!(!h.get_by_label(action).accesskit_node().is_disabled(), "{action}");
+    }
+    click(&mut h, "Remove marker");
+    let marker_count = |app: &PcbApp| app.session.project().unwrap().check_no_connects(app.session.revision()).total_markers;
+    assert_eq!(marker_count(h.state()), 0);
+
+    // Undo must reach the original placement in exactly two steps: no refused PCB action
+    // may add a history entry between the real placement and removal.
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(marker_count(h.state()), 1, "first Undo reverses the schematic removal");
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(marker_count(h.state()), 0, "second Undo reverses the original placement");
 }
 
 /// Detached PCB tools use that host's input, cancel on focus loss, and commit through the shared
@@ -2161,6 +2359,37 @@ fn arrangement_dialog_stays_in_its_host_when_main_enters_a_library_workspace() {
     assert_eq!(h.state().arrangement_dialog_host(), Some(HostId(1)));
     assert!(h.query_by_label("Arrangement name").is_none());
     assert!(peer.borrow().nodes.values().any(|n| n.role() == egui::accesskit::Role::TextInput));
+}
+
+/// A view preset form opens in the window of the view it saves, and a preset that is replaced or
+/// deleted is no longer marked in views that took the old one.
+#[test]
+fn view_presets_follow_their_window_and_their_latest_meaning() {
+    use crate::board_view_presets::{Action, Intent};
+    let (mut h, peer) = multi_window();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    h.state_mut().view_preset_action(child, Action::Open(Intent::Save));
+    h.run();
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Save View Preset").is_none());
+    child_rect(&peer, "Name");
+    h.state_mut().dialog = Dialog::None;
+
+    let main = h.state().views.active.id();
+    let app = h.state_mut();
+    app.views.active.switch(crate::editor_view::Workspace::Board, &app.session);
+    h.run();
+    h.state_mut().save_view_preset(child, "Review", false).unwrap();
+    h.state_mut().apply_view_preset(main, "Review").unwrap();
+    let marked = |h: &Harness<'_, PcbApp>| [main, child].map(|view| h.state().views.view(view).unwrap().board.view_preset.is_some());
+    assert_eq!(marked(&h), [true, true]);
+    h.state_mut().apply_view_preset(child, "Top side").unwrap();
+    h.state_mut().save_view_preset(child, "review", true).unwrap();
+    assert_eq!(marked(&h), [false, true], "the main view shows the replaced preset");
+    h.state_mut().delete_view_preset("Review").unwrap();
+    assert_eq!(marked(&h), [false, false]);
 }
 
 /// Parts Library obeys the same arrangement-form owner as project and definition hosts.
@@ -2563,4 +2792,288 @@ fn the_issue_report_opens_in_the_initiating_detached_window() {
     let Dialog::Report(draft) = &h.state().dialog else { panic!("closing the window dropped the report") };
     assert_eq!(draft.description, "Detached window report");
     h.get_by_label("Continue on GitHub");
+}
+
+/// Command search belongs to the window that opened it: Ctrl+K in a detached sheet draws the box
+/// there, and a command run from it fills in that window's sheet, not the main window's.
+#[test]
+fn command_search_opened_in_a_detached_window_runs_on_its_sheet() {
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Power","expected_revision":revision})).unwrap();
+    let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    h.run();
+    detach(&mut h);
+    let at = child_rect(&peer, "Power").center();
+    child_click_at(&mut h, &peer, at);
+    h.run();
+    let main_symbols = h.state().session.project().unwrap().symbols().len();
+    child_key(&mut h, &peer, Key::K, Modifiers::COMMAND);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::CommandSearch(_)), "Ctrl+K in the detached window opens command search");
+    // Type into whichever window shows the box, so the sheet check also reads a misplaced box.
+    let line = r#"schematic.place_resistor {"x_nm": 0, "y_nm": 0}"#;
+    let in_main = h.query_by_role_and_label(egui::accesskit::Role::TextInput, "Search commands").is_some();
+    if in_main {
+        focus(&mut h, &peer, false);
+        h.input_mut().events.push(Event::Text(line.into()));
+        h.run();
+        h.key_press(Key::Enter);
+        h.run();
+    } else {
+        child_rect(&peer, "Search commands");
+        peer.borrow_mut().events.push(Event::Text(line.into()));
+        h.run();
+        child_key(&mut h, &peer, Key::Enter, Modifiers::NONE);
+        h.run();
+    }
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.symbols().len(), main_symbols, "the resistor went to the main window's sheet: {:?}", h.state().message);
+    assert_eq!(project.for_sheet(power).unwrap().symbols().len(), 1, "{:?}", h.state().message);
+    assert!(!in_main, "the detached window's command search was drawn in the main window");
+}
+
+/// The navigation bar in a detached window steps the zoom of the view it sits on, through the
+/// child's own input, and leaves the primary window's view where it was.
+#[test]
+fn the_detached_navigation_bar_zooms_only_its_own_view() {
+    let (mut h, peer) = multi_window();
+    detach(&mut h);
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    let root = h.state().views.active.id();
+    assert_ne!(child, root);
+    let zoom = |h: &Harness<'_, PcbApp>, id: ViewId| h.state().views.view(id).unwrap().camera.zoom();
+    let (before, primary) = (zoom(&h, child), zoom(&h, root));
+    // The child window has one pane, so its bar names the canvas as the canvas itself does.
+    child_click_at(&mut h, &peer, child_rect(&peer, "Zoom in (Schematic canvas)").center());
+    assert!((zoom(&h, child) - before * 1.25).abs() < 1e-4 * before, "{before} -> {}", zoom(&h, child));
+    assert_eq!(zoom(&h, root), primary);
+}
+
+/// A dialog drawn only in a detached window leaves the main window enabled, but its navigation
+/// bars are blocked like its canvas, a sibling workspace pane's too: the buttons read as
+/// disabled and a click does not zoom.
+#[test]
+fn a_detached_dialog_blocks_the_main_navigation_bar() {
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":revision}),
+    );
+    let root = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Footprint Editor beside current view");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, root);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    // Board Properties is drawn only in the window of the view it was opened from.
+    let canvas = child_rect(&peer, "PCB canvas");
+    let origin = h.state().views.view(child).unwrap().camera.screen(Point { x_nm: 0, y_nm: 0 }, canvas);
+    focus(&mut h, &peer, true);
+    peer.borrow_mut().events.push(Event::PointerMoved(origin));
+    h.run();
+    h.run_steps(24);
+    // A double-click opens it; the harness's quarter-second frames are too slow for one.
+    let start = h.ctx.input(|input| input.time);
+    for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+        h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
+        peer.borrow_mut().events.push(Event::PointerButton { pos: origin, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.input_mut().time = None;
+    h.run();
+    focus(&mut h, &peer, false);
+    assert!(matches!(h.state().dialog, Dialog::BoardProperties(_)));
+    assert!(h.query_by_label("Footprint Properties").is_none(), "the dialog is in the detached window");
+    child_rect(&peer, "Footprint Properties");
+    let zoom = h.state().views.view(root).unwrap().camera.zoom();
+    // The sibling footprint editor's bar is blocked too.
+    assert!(h.get_by_label_contains("Zoom in (Library canvas").accesskit_node().is_disabled());
+    let button = h.get_by_label_contains("Zoom in (Schematic canvas");
+    assert!(button.accesskit_node().is_disabled());
+    let at = button.rect().center();
+    h.hover_at(at);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run();
+    assert_eq!(h.state().views.view(root).unwrap().camera.zoom(), zoom);
+}
+
+/// Opening Chamfer Outline Corners from a detached PCB Layout window renders the dialog in that
+/// detached window rather than the main window, including when the main window displays a
+/// non-editor workspace such as Manufacturing or Libraries.
+#[test]
+fn chamfer_dialog_renders_in_detached_board_window() {
+    let (mut h, peer) = multi_window();
+    let outline_layer = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+        .unwrap()
+        .id;
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({
+            "layer": outline_layer,
+            "points": [
+                {"x_nm": 0, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 10_000_000},
+                {"x_nm": 0, "y_nm": 10_000_000}
+            ],
+            "closed": true,
+            "expected_revision": rev
+        }),
+    );
+    h.run();
+    let drawing_id = h.state().session.project().unwrap().boards().next().unwrap().drawings().last().unwrap().id;
+
+    // Open PCB Layout in a detached window (HostId(1)) while main stays on Schematic.
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    h.run_steps(4);
+    let child_view = h.state().views.hosts[&HostId(1)].focused;
+    let open_in_detached = |h: &mut Harness<'_, PcbApp>| {
+        let source = h.state().views.view(child_view).unwrap().control_input(&h.state().session).unwrap();
+        h.state_mut().begin_outline_corners(crate::board_outline_corners::OpenRequest {
+            style: pcbcraft_engine::board::drawing::CornerStyle::Chamfer,
+            source,
+            drawing: drawing_id,
+            corners: None,
+        });
+        h.run_steps(4);
+    };
+    open_in_detached(&mut h);
+
+    assert!(matches!(h.state().dialog, Dialog::OutlineCorners(_)));
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main window");
+    child_rect(&peer, "Chamfer Outline Corners");
+
+    // With the main window on 3D Render (non-main render_workspace/native.rs host chain), the
+    // dialog must still render exclusively in the detached board window.
+    h.state_mut().dialog = Dialog::None;
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run_steps(4);
+    open_in_detached(&mut h);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main 3D render host");
+    child_rect(&peer, "Chamfer Outline Corners");
+
+    // With the main window on Manufacturing, the dialog must still stay in the detached window.
+    h.state_mut().dialog = Dialog::None;
+    h.run_steps(2);
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run_steps(4);
+    open_in_detached(&mut h);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main manufacturing host");
+    child_rect(&peer, "Chamfer Outline Corners");
+
+    // With the main window on Libraries, the dialog must still stay in the detached window.
+    h.state_mut().dialog = Dialog::None;
+    h.run_steps(2);
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run_steps(4);
+    open_in_detached(&mut h);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Chamfer Outline Corners").is_none(), "dialog must not render in main libraries host");
+    child_rect(&peer, "Chamfer Outline Corners");
+}
+
+/// A Via tool click inside zones of two nets in a detached PCB window opens the net menu in that
+/// window, at the via's point, and a choice there places the via on that net.
+#[test]
+fn via_zone_menu_opens_in_the_detached_board_window() {
+    use super::board_via_nets::{copper_layers, named_net, zone_at_placement};
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let gnd = named_net(&mut h, "GND", 0);
+    let vcc = named_net(&mut h, "VCC", 10_000_000);
+    let top = copper_layers(&h).into_iter().find(|layer| layer.1 == "Top").unwrap().0;
+    zone_at_placement(&mut h, &gnd, &top);
+    zone_at_placement(&mut h, &vcc, &top);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    h.run_steps(4);
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    // Focus the child first: a focus change ends canvas tools.
+    focus(&mut h, &peer, true);
+    h.state_mut().views.view_mut(child).unwrap().board.tracks.start_via();
+    h.run();
+    let canvas = child_rect(&peer, "PCB canvas");
+    let point = Point { x_nm: 5_080_000, y_nm: 5_080_000 };
+    let anchor = h.state().views.view(child).unwrap().camera.screen(point, canvas);
+    assert!(canvas.contains(anchor));
+    child_click_at(&mut h, &peer, anchor + vec2(5., 4.));
+    for _ in 0..200 {
+        if matches!(h.state().dialog, Dialog::ViaZoneNet(_)) {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.run_steps(4);
+    assert!(matches!(h.state().dialog, Dialog::ViaZoneNet(_)), "{:?}", h.state().message);
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("VCC (Top zone)").is_none(), "the menu must not open in the main window");
+    let row = child_rect(&peer, "VCC (Top zone)");
+    let other = child_rect(&peer, "GND (Top zone)");
+    let menu = row.min.min(other.min);
+    child_click_at(&mut h, &peer, row.center());
+    for _ in 0..200 {
+        if !h.state().views.view(child).unwrap().board.tracks.committing() && !matches!(h.state().dialog, Dialog::ViaZoneNet(_)) {
+            break;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.run_steps(4);
+    let vias = h.state().session.project().unwrap().boards().next().unwrap().vias().to_vec();
+    assert_eq!(vias.len(), 1, "{:?}", h.state().message);
+    // The first row starts inside the menu frame's margin from the via's point in the child view.
+    let anchor = h.state().views.view(child).unwrap().camera.screen(vias[0].at, canvas);
+    let offset = menu - anchor;
+    assert!((0.0..10.0).contains(&offset.x) && (0.0..10.0).contains(&offset.y), "menu at {menu:?} is not at the via point {anchor:?}");
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.boards().next().unwrap().copper_nets().unwrap()[&vias[0].id], "VCC");
+}
+
+/// Opening another sheet from a detached window keeps that window's panels with it: the Net
+/// Inspector opened there stays out of the root window when the root takes the render slot back.
+#[test]
+fn opening_a_sheet_from_a_detached_window_keeps_each_windows_panels() {
+    let (mut h, _peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Power","expected_revision":revision})).unwrap();
+    let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    h.run();
+    detach(&mut h);
+    let app = h.state_mut();
+    let source = app.views.hosts[&HostId(1)].focused;
+    app.bind_editor_host(HostId(1));
+    app.net_inspector.open = true;
+    let opened = app.views.open_document(source, crate::editor_view::DocumentTarget::Sheet(power), &app.session);
+    assert!(opened.is_some());
+    assert_eq!(app.views.host, HostId(1), "opening a sheet must not move the painting host");
+    app.bind_editor_host(HostId::ROOT);
+    assert!(!app.net_inspector.open, "the root window must keep its own closed Net Inspector");
+    assert!(app.saved_editor_panels(HostId(1)).nets, "the detached window keeps its open Net Inspector");
 }

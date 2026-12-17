@@ -234,7 +234,7 @@ mod tests {
         };
         let from = at(-400_000, 100_000);
         let toward = at(-300_000, 300_000);
-        let push = Push { from, toward, collision: [from, toward], piece: 0, hit: 0 };
+        let push = Push { from, toward, collision: [from, toward], piece: 0, hit: 0, lateral: None };
         assert_eq!(crossing_station(&track, false, push), 0.3);
         assert_eq!(crossing_station(&track, true, push), 0.7);
     }

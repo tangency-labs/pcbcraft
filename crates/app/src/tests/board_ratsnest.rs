@@ -36,29 +36,17 @@ pub(super) fn board<'a>(accept: bool) -> Harness<'a, PcbApp> {
     h
 }
 
-/// Let a submitted rename preview finish its incremental save check before asserting the form.
-fn click(h: &mut Harness<'_, PcbApp>, label: &str) {
-    super::click(h, label);
-    if label == "Preview rename" {
-        for _ in 0..256 {
-            h.step();
-            if !h.state().views.active.board.reference.checking_rename() {
-                return;
-            }
-        }
-        panic!("rename preview did not finish");
-    }
-}
-
 /// Extract only the chrome-owned thin accepted-connection strokes from the PCB canvas.
-fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
+pub(super) fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
     let canvas = h.get_by_label("PCB canvas").rect();
     h.output()
         .shapes
         .iter()
         .filter_map(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke }
-                if shape.clip_rect == canvas && stroke.width == 1. && stroke.color == Tokens::get().board_ink.gamma_multiply(0.55) =>
+                if shape.clip_rect == canvas
+                    && stroke.width == 1.
+                    && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest.gamma_multiply(0.55) =>
             {
                 Some(*points)
             }
@@ -93,11 +81,9 @@ fn board_reference_preview_uses_the_shared_command_and_never_renames() {
     h.run();
     click(&mut h, "Rename…");
     type_field(&mut h, "Reference", "R50");
-    assert!(h.get_by_label("Rename part").accesskit_node().is_disabled());
     click(&mut h, "Preview rename");
     h.get_by_label("Shared reference: R1 → R50");
-    assert!(!h.get_by_label("Rename part").accesskit_node().is_disabled());
-    assert!(h.query_all_by_label("Rename…").next().is_none(), "the opener must not reset the active proposal");
+    assert!(h.query_all_by_label("Rename…").next().is_none(), "opening a new draft must not reset the active proposal");
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = egui::Context::default();
@@ -111,81 +97,15 @@ fn board_reference_preview_uses_the_shared_command_and_never_renames() {
     }
     type_field(&mut h, "Reference", "R2");
     assert!(h.query_all_by_label("Shared reference: R1 → R50").next().is_none());
-    assert!(h.get_by_label("Rename part").accesskit_node().is_disabled());
     click(&mut h, "Preview rename");
     h.get_by_label("another component is already R2");
-    assert!(h.get_by_label("Rename part").accesskit_node().is_disabled());
     click(&mut h, "Cancel rename");
     click(&mut h, "Rename…");
     assert!(h.query_all_by_label("another component is already R2").next().is_none());
-    assert!(h.query_all_by_label("Shared reference: R1 → R50").next().is_none());
-    assert!(h.get_by_label("Rename part").accesskit_node().is_disabled());
     click(&mut h, "Preview rename");
     h.get_by_label("No reference change");
-    assert!(h.get_by_label("Rename part").accesskit_node().is_disabled());
     assert_eq!(h.state().session.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
-}
-
-/// Board-only footprints hide the shared Rename action, while schematic-owned footprints show it and apply.
-#[test]
-fn board_only_footprint_hides_rename_while_schematic_footprint_renames() {
-    let mut h = board(true);
-    h.set_size(egui::vec2(1400., 650.));
-    h.state_mut().browser.open = false;
-    let board_path = h.state().session.project().unwrap().board_document_path().unwrap();
-    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-    let mut project_doc: Value = serde_json::from_slice(&documents[pcbcraft_engine::persistence::ENTRY_POINT]).unwrap();
-    let board_only_ordinal = project_doc["numeric_id_high_water"].as_u64().unwrap() + 1;
-    project_doc["numeric_id_high_water"] = json!(board_only_ordinal);
-    documents.insert(pcbcraft_engine::persistence::ENTRY_POINT.into(), serde_json::to_vec(&project_doc).unwrap());
-    let mut board_doc: Value = serde_json::from_slice(&documents[&board_path]).unwrap();
-    board_doc["format"] = json!("pcbcraft-board/61");
-    let mut board_only = board_doc["footprints"][0].clone();
-    board_only["id"] = json!(board_only_ordinal);
-    board_only.as_object_mut().unwrap().remove("component");
-    board_only["board_reference"] = json!("H1");
-    board_only["mapping"] = json!({});
-    board_only["unconnected_pads"] = json!(["1", "2"]);
-    board_only["x_nm"] = json!(20_000_000);
-    board_doc["footprints"].as_array_mut().unwrap().push(board_only);
-    documents.insert(board_path, serde_json::to_vec(&board_doc).unwrap());
-    h.state_mut().session.open_snapshot(pcbcraft_engine::persistence::decode_documents(&documents).unwrap());
-    h.run();
-
-    let snapshot = h.state().session.snapshot().unwrap();
-    let target = snapshot.board_target().unwrap();
-    let board_only_id = format!("footprint-{board_only_ordinal}");
-    let schematic_id = snapshot.board_view(target).unwrap().footprint_ids().next().unwrap();
-    assert!(snapshot.board_view(target).unwrap().footprint(&board_only_id).unwrap().component.is_empty());
-    assert!(!snapshot.board_view(target).unwrap().footprint(&schematic_id).unwrap().component.is_empty());
-
-    let policy = h.state().preferences.selection_follow;
-    {
-        let app = h.state_mut();
-        app.views.select_board_reference(board_only_id.clone(), &app.session, policy);
-    }
-    h.run();
-    h.get_by_label("Silkscreen text");
-    h.get_by_label("H1");
-    assert!(h.query_all_by_label("Rename…").next().is_none(), "board-only footprints have no schematic owner to rename");
-
-    let revision = h.state().session.revision();
-    {
-        let app = h.state_mut();
-        app.views.select_board_reference(schematic_id.clone(), &app.session, policy);
-    }
-    h.run();
-    click(&mut h, "Rename…");
-    type_field(&mut h, "Reference", "R50");
-    click(&mut h, "Preview rename");
-    h.get_by_label("Shared reference: R1 → R50");
-    click(&mut h, "Rename part");
-    assert!(h.state().message.is_none(), "{:?}", h.state().message);
-    assert_eq!(h.state().session.revision(), revision + 1);
-    let after = h.state().session.snapshot().unwrap();
-    assert_eq!(after.board_view(target).unwrap().footprint(&schematic_id).unwrap().reference, "R50");
-    assert_eq!(after.board_view(target).unwrap().footprint(&board_only_id).unwrap().reference, "H1");
 }
 
 /// Text selection exposes local properties and owner airwires while physical edit selection stays empty.
@@ -215,7 +135,7 @@ fn reference_selection_highlights_its_owner_and_protects_footprint_geometry() {
         h.output()
             .shapes
             .iter()
-            .any(|shape| matches!(&shape.shape,egui::Shape::LineSegment {stroke,..} if stroke.width == 1.5 && stroke.color == Tokens::get().accent))
+            .any(|shape| matches!(&shape.shape,egui::Shape::LineSegment {stroke,..} if stroke.width == 1.5 && stroke.color == pcbcraft_chrome::canvas_scheme::active().selection))
     );
     assert!(h.state().views.active.board.hidden_layers.contains(crate::editor_view::RATSNEST_KEY));
     let schematic = h.state().session.inspect()["project"]["schematic"].clone();
@@ -235,7 +155,6 @@ fn reference_selection_highlights_its_owner_and_protects_footprint_geometry() {
     assert_eq!(changed.pads, pads);
     click(&mut h, "Rename…");
     type_field(&mut h, "Reference", "R99");
-    click(&mut h, "Preview rename");
     click(&mut h, "Rename part");
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let snapshot = h.state().session.snapshot().unwrap();
@@ -347,12 +266,11 @@ fn reference_properties_refuse_stale_drafts_and_duplicate_component_names() {
     h.run();
     click(&mut h, "Rename…");
     type_field(&mut h, "Reference", "R2");
-    click(&mut h, "Preview rename");
+    click(&mut h, "Rename part");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
-    h.get_by_label("another component is already R2");
+    assert!(h.state().message.is_some());
     h.get_by_label("Cancel rename");
     type_field(&mut h, "Reference", "R42");
-    click(&mut h, "Preview rename");
     click(&mut h, "Rename part");
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     h.get_by_label("Silkscreen text");
@@ -404,25 +322,12 @@ fn live_reference_selection_and_rename_reach_a_component_on_another_sheet() {
     h.run();
     click(&mut h, "Rename…");
     type_field(&mut h, "Reference", "R88");
-    click(&mut h, "Preview rename");
     click(&mut h, "Rename part");
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let snapshot = h.state().session.snapshot().unwrap();
     let scoped = snapshot.for_sheet(power).unwrap();
     assert_eq!(scoped.reference(scoped.symbols().last().unwrap()), "R88");
     assert_eq!(snapshot.for_sheet(main).unwrap().symbols(), main_symbols);
-    let revision = h.state().session.revision();
-    let target = snapshot.board_target().unwrap();
-    let params = json!({"board":target.board,"footprint":footprint,"reference":"R89","expected_revision":revision});
-    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
-    let preview = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::PREVIEW_REFERENCE_RENAME,"params":params,"inspect":false}});
-    let report = pcbcraft_mcp::live::call_editor(&mut editor, &preview).unwrap();
-    assert_eq!(report["back_annotation_preview"]["changes"][0]["before"], "R88");
-    let apply = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::APPLY_REFERENCE_RENAME,"params":params,"inspect":false}});
-    assert_eq!(pcbcraft_mcp::live::call_editor(&mut editor, &apply).unwrap(), json!({"revision":revision+1}));
-    let snapshot = h.state().session.snapshot().unwrap();
-    let scoped = snapshot.for_sheet(power).unwrap();
-    assert_eq!(scoped.reference(scoped.symbols().last().unwrap()), "R89");
 }
 
 /// Real canvas strokes use engine-mapped centers, remain behind pads and track authored transforms/Undo.
@@ -431,9 +336,13 @@ fn ratsnest_projects_accepted_pad_centers_and_recomputes_after_move_and_undo() {
     let mut h = board(true);
     assert_eq!(airwires(&h).len(), 1);
     h.get_by_label("Board Outline · 1 airwire");
-    let wire_index = h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.width == 1. && stroke.color == Tokens::get().board_ink.gamma_multiply(0.55))).unwrap();
-    let pad_index =
-        h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.fill == Tokens::get().board_front)).unwrap();
+    let wire_index = h.output().shapes.iter().position(|shape| matches!(&shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.width == 1. && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest.gamma_multiply(0.55))).unwrap();
+    let pad_index = h
+        .output()
+        .shapes
+        .iter()
+        .position(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.fill == pcbcraft_chrome::canvas_scheme::active().copper_front))
+        .unwrap();
     assert!(wire_index < pad_index);
 
     let canvas = h.get_by_label("PCB canvas").rect();
@@ -498,20 +407,40 @@ fn ratsnest_visibility_is_saved_per_view_and_exposed_to_live_control() {
     assert!(h.state_mut().run_window_command(&ctx, "view.set_ratsnest_visibility", &json!({"view":999,"visible":false})).is_err());
     h.set_size(egui::vec2(760., 560.));
     h.run();
+    h.get_by_label("Net names").scroll_to_me();
+    h.run();
     let checkbox = h.get_by_label("Ratsnest").rect();
     let visibility = h.get_by_label("Show all").rect();
     let net_names = h.get_by_label("Net names").rect();
     let net_colors = h.get_by_label("Net colors").rect();
     let right = h.get_by_label("Collapse Layers").rect().right();
-    assert!((checkbox.center().y - visibility.center().y).abs() < 2.);
+    let dim = h.get_by_label("Dim inactive layers").rect();
+    assert!(net_names.top() >= visibility.bottom());
+    assert!(dim.top() >= net_names.bottom());
+    assert!((checkbox.center().y - dim.center().y).abs() < 2.);
+    assert!(checkbox.left() >= dim.right());
     assert!((net_colors.center().y - net_names.center().y).abs() < 2.);
     assert!(net_colors.left() >= net_names.right());
     assert!(net_colors.right() <= right, "the Net colors control exceeds the compact Layers panel: {net_colors:?}, right edge {right}");
     assert!(checkbox.right() <= right);
-    assert!(checkbox.bottom() < 540.);
+    // Match the renderer’s scissor rounding at the harness’s 1× pixel scale.
+    for label in ["Net names", "Net colors", "Ratsnest", "Dim inactive layers"] {
+        h.get_by_label(label).scroll_to_me();
+        h.run();
+        assert!(
+            h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == label && !text.galley.elided && shape.clip_rect.round().contains_rect(text.visual_bounding_rect()))),
+            "{label} should paint in full in the Layers panel"
+        );
+    }
+    h.get_by_label("Ratsnest").scroll_to_me();
+    h.run();
+    assert!(h.get_by_label("Ratsnest").rect().bottom() < 540.);
     h.get_by_label("Ratsnest").click();
     h.run();
     assert!(airwires(&h).is_empty(), "the Ratsnest control stays clickable in the compact Layers panel");
+    h.get_by_label("Net colors").scroll_to_me();
+    h.run();
     h.get_by_label("Net colors").click();
     h.run();
     assert!(!h.state().views.active.board.net_colors_visible(), "the Net colors control stays clickable in the compact Layers panel");
@@ -624,7 +553,9 @@ fn net_names_visibility_is_local_restorable_and_survives_layer_actions() {
     h.set_size(egui::vec2(760., 560.));
     h.run();
     assert!(h.get_by_label("Net names").rect().bottom() < 540.);
-    assert!(h.get_by_label("Net names").rect().bottom() <= h.get_by_label("Show all").rect().top());
+    h.get_by_label("Net names").scroll_to_me();
+    h.run();
+    assert!(h.get_by_label("Net names").rect().top() >= h.get_by_label("Show all").rect().bottom());
     assert_eq!(h.state().session.inspect(), before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }

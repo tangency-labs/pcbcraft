@@ -18,6 +18,11 @@ pub trait Publication {
     fn reference(&self) -> crate::library::parts::Reference;
     /// Record kind, independently of its item identity.
     fn kind(&self) -> crate::library::sources::Kind;
+    /// One optional immutable binary file (a model's geometry) under its portable relative path,
+    /// written before the record. Text-only publications have none.
+    fn asset(&self) -> Option<(&str, &[u8])> {
+        None
+    }
 }
 
 impl Publication for Prepared {
@@ -133,9 +138,10 @@ pub fn reserved_destination(library: &str) -> bool {
 /// many draft edits preceded it, and later ones follow the highest published revision (#618).
 /// The file is named from the item's name; [`Prepared::in_library`] settles it against the
 /// destination. An older base requires explicit consent; preparation neither merges changes nor
-/// writes files.
+/// writes files. Packaged assets require a binary transport, so a library publication refuses them.
 pub fn prepare(item: Arc<Item>, manifest: &str, latest: u32, base: Option<u32>, allow_older: bool) -> Result<Prepared, String> {
     item.encode()?;
+    item.require_standalone_assets()?;
     let library = destination(manifest)?;
     if item.library != "user" && item.library != library {
         return Err("Use Edit copy to publish this item into another library.".into());

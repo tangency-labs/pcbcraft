@@ -5,15 +5,31 @@
 `pcb.export_fabrication` generates the addressed board's fabrication files without
 editing it; `execute` returns `fabrication.files`, each with a `name` and text `contents`,
 and `fabrication.origin`, the placement origin used for coordinates in the generated
-files. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
+files. An export whose configuration gives no `origin` uses the board's saved
+placement origin, or board zero when none is saved, with Y up. Board coordinates
+grow downward, so with no saved origin a board drawn at positive y has negative Y
+in the output. To measure such exports from the outline's lower-left corner, which
+gives the board nonnegative coordinates, set
+[`pcb.set_placement_origin`](../automation/board-commands.md#placement-origin) with
+`{"kind":"outline_lower_left"}`; no export configuration is needed. A configured
+`origin` always takes precedence for that run. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
-holes also get a separate non-plated drill file. Export requires a board setup, a
+holes also get a separate non-plated drill file. When drill files are selected and a
+via has a stated [protection](../pcb/via-protection.md#fabrication-output), the set
+also contains `-Via-Protection.csv`, listing those vias with their IPC-4761 type; the
+mask files write a via's own opening only on the faces its protection leaves
+uncovered. Pad openings and authored mask artwork are written independently and
+can still expose a covered face. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
 profile includes the closed loops and omits open outline paths. Copper zones are
 written from the board's current fill as conductor regions in their layer's copper
-file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Export does
-not pour copper: while the fill is pending, after `pcb.unfill_zones`, or when it failed,
-the export is refused; run `pcb.refill_zones` and export again. Boards with non-plated
+file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). In an edit
+session, export does not pour copper: while the fill is pending, after `pcb.unfill_zones`,
+or when it failed, the export is refused; run `pcb.refill_zones` and export again. A
+`--read-only` session cannot run `pcb.refill_zones`, so when no fill has been calculated
+for the current board the command pours it in memory first, the way `pcb.check_design`
+does. This changes no revision, Undo history or project file. After `pcb.unfill_zones`,
+or when the fill failed, a read-only export is refused with the failure's reason. Boards with non-plated
 holes whose diameters round to zero in the drill file are also refused before any
 output is returned.
 File names are deterministic and unique after portable-name sanitization,
@@ -22,7 +38,8 @@ validates board and file generation, not ZIP construction; `execute` also return
 `fabrication.manifest` for the same captured files and `fabrication.drill_chart`.
 Its `rows` list every tool of each returned drill file, plated file first, in
 declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
-`diameter_nm`, `size_mm` as the tool declaration writes it and the hole `count`.
+`diameter_nm` and `size_mm`, the tool's diameter as the declaration writes it (holes that round
+to the same 0.001 mm size share one tool) and the hole `count`.
 The rows are built from the same holes as the drill files, so their counts always
 match the files' hits. `fabrication.outline` describes the board edge the outline
 file draws, in the same output frame: `contours` lists every closed Board Outline
@@ -36,7 +53,8 @@ or changes the project or revision; `execute` does not build or return a ZIP.
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
 physical board, supplies the filename stem, lists the Gerber layer UUIDs,
-chooses whether to include drill files, and may add Gerber X3 assembly layers.
+chooses whether to include drill files, and may add Gerber X3 assembly layers
+or the bare-board test netlist.
 If supplied, the outer `board` must
 match that address. Use `units: "mm"` and omit `assembly_profile` for bare-board
 fabrication. An optional `origin` overrides the board's placement origin for
@@ -64,16 +82,34 @@ review budget, is refused the same way. Manufacturing lists the layers as
 **Top assembly** and
 **Bottom assembly** and draws them with the bare-board files.
 
+With `test_netlist: true`, the package also carries `<stem>-Netlist.d356`, the
+IPC-D-356A file a fabricator tests bare boards against. It is additive in the
+same way, and refuses the package while the board and schematic differ. See
+[Bare-board test netlist](test-netlist.md).
+
+Pass a saved output recipe UUID as `recipe` instead of `configuration` (the two
+cannot be combined) to select the files and capture the current project without
+editing it. `execute` then also returns `fabrication.run` with capture
+provenance. Each Gerber in the run (including Gerber X3 assembly layers when
+`assembly_layers` is true) includes `.CreationDate` and `.ProjectId`; a recipe
+with Gerber layers or assembly layers requires an RFC 4122 version 1 or 4
+project UUID, while drill-only recipes without assembly layers do not have this
+requirement. When `assembly_layers` is true, the saved recipe package is read
+back through the Manufacturing reader the same way as an inline configuration
+before anything is returned. In a `--read-only` session a missing zone fill is
+poured in memory before the capture, as for an inline configuration. See
+[captured recipe runs](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs).
 The manifest matches the `manifest.json` embedded in the fabrication ZIP for the
 same capture: `generator_version` and ordered `files` records with `name`,
 `size_bytes` and lowercase hexadecimal `sha256` of the uncompressed UTF-8 bytes.
-It lists the generated files. An explicit configuration also sets
-`selected_outputs: true`, so Manufacturing checks the included files without
+It lists the generated files. An explicit `configuration` or saved `recipe` also
+sets `selected_outputs: true`, so Manufacturing checks the included files without
 requiring all files in the default set. Clients that used
 `fabrication.manifest.archive` must adapt: the outer ZIP name, size and digest are
 no longer reported. Member records are independent of the ZIP filename. They
-support byte checks. Source identity and design-check freshness are unavailable. See
-[desktop/browser publication limits](../editor-guide.md).
+support byte checks. Source identity and design-check freshness are reported in
+`fabrication.run` for saved `recipe` runs and remain unavailable on default or
+inline-`configuration` runs. See [desktop/browser publication limits](../editor-guide.md).
 
 ## Review a fabrication ZIP
 
@@ -83,8 +119,125 @@ To review a PCBcraft fabrication ZIP, use `app.set_workspace` with
 `workspace: "manufacturing"` and the desired pane placement, then call
 `app.open_fabrication_package` with that view ID and an absolute ZIP path.
 The `last_fabrication_export` field in `inspect_editor` reports the last
-successful desktop export path for the current project opening.
+successful desktop export path for the current project opening. A successful
+bare-board export may contain [native Gerber arcs](../pcb/circular-copper-records.md#gerber-export);
+Manufacturing flattens circular strokes into display chords against its shared
+1,000,000-mark review budget, so a bare-board ZIP without assembly layers can
+still be refused on open if its total review marks exceed that budget.
 Inspect `views[].manufacturing` for the pending read, verified layer and drill-tool
 details, preflight findings, or an error. A failed read preserves the previous
 package. Use `app.set_fabrication_layer` with the exact member filename to set
 visibility in that pane, and `view.fit` to frame the package.
+
+## Check connectivity against the schematic
+
+`pcb.check_fabrication_connectivity` checks that a fabrication package connects
+the pads the schematic nets require. Board DRC and `pcb.export_netlist` check the
+board model; this check reads the supplied files, so a package that passes them can
+still be caught here with a missing or extra connection in its artwork. It edits
+nothing and runs in `--read-only` sessions and the live editor.
+
+Pass the package as `package`, the ZIP as base64 (at most 8 MiB decoded), or as
+`files`, the `{name, contents}` list `pcb.export_fabrication` returns, which the
+command packs with a fresh manifest. `files` holds at most 79 members, leaving
+room in the reader's 80-entry limit for the manifest, with names of at most
+1024 bytes. Give exactly one. `board` addresses the
+board, as for export. The ZIP must be one the Manufacturing reader opens: its
+manifest must match every member, so a file changed after export needs a new
+manifest (passing `files` provides one).
+
+The expected connections come from the board's accepted netlist, the
+[`pcb.export_netlist`](../formats/netlist-format.md) basis: each net names its
+terminals, and the accepted package mapping names each terminal's pads. Pads are
+identified as the copper plots write them, by footprint reference and pad number.
+The pads of an unconnected terminal must touch no other net.
+
+The found connections come from the package alone:
+
+- Each copper plot is the union of its flashes, strokes and regions, including
+  poured zones, so marks on one layer that overlap or share an edge are one piece
+  of copper.
+- Non-plated holes and slots remove copper on every layer, and copper outside the
+  board profile is removed. The profile must be drawn with strokes; its closed
+  loops are read with the even-odd rule, so a loop inside the board is a cut-out.
+  Loops that cross or touch each other, and a loop that encloses no area, are
+  unsupported.
+- A plated hole or slot joins every piece of copper its barrel shares area with,
+  on every layer. A barrel that only touches a piece at its edge, within 1 nm,
+  does not join it.
+- A Gerber X2 `.P` attribute on copper says which marks are which pad; `.P`
+  attributes on other plots, such as assembly drawings, are not used. It
+  does not establish contact: a pad lies on each piece of copper its own marks
+  share area with, and a mark that only touches a piece at its edge does not lie
+  on it. Every surviving mark with a pad's name must reach the pad's net, so a
+  split pad with one part off the net, or two footprints plotted with one
+  reference, are not joined by their shared name. A mark removed entirely by
+  the profile or a non-plated opening is not checked: if another mark of the
+  same pad reaches the net, the pad passes. A pad with no copper left on any
+  layer is reported missing. The `.N` net attributes are not used.
+
+`execute` returns `connectivity` with:
+
+- `verdict`: `match`, `mismatch`, or `incomplete`.
+- `opens`: each expected net whose pads lie on separate pieces of copper, with
+  `net`, `net_id` and `fragments`, the pads (`reference`, `pad`) of each piece.
+  A pad whose marks lie on several pieces is listed in each of their fragments.
+- `shorts`: each piece of copper that holds pads of more than one expected net,
+  with each net's `net`, `net_id` and `pads` on it, in expected net order.
+- `missing_pads`: expected pads that no copper plot names, or whose named marks
+  have no copper left inside the profile.
+- `incomplete`: the reasons the evidence cannot support a verdict, each with a
+  `kind` and `message`.
+- `checked`: the expected `nets` and `pads`, the X2 numbers of the
+  `copper_layers` read, and the `plated_holes` and `non_plated_holes` counted.
+
+`net` and `net_id` are null for the pads of an unconnected terminal. The verdict
+is `incomplete` when any reason is listed:
+
+| `kind` | Meaning |
+| --- | --- |
+| `unreadable_package` | The Manufacturing reader refused the ZIP; the message gives its reason. |
+| `missing_file` | A copper layer of the board setup, the board profile, or a plated or non-plated drill file the board's holes need is absent. |
+| `out_of_sync` | The schematic has changes the board has not accepted, a component on a net has no placed footprint, a terminal on a net maps to no pad, a reference names more than one footprint, a pad is expected on two nets, the board has no accepted baseline, or the package plots copper layers or names references the board does not have. |
+| `unsupported_geometry` | The profile is open, is not a set of separate closed loops, has loops that cross, touch or enclose no area, or contains marks other than strokes, or the geometry kernel could not evaluate a shape. |
+
+A missing or unreadable file, or unsupported geometry, stops the check before
+copper is compared, because the opens it would report come from the missing
+evidence. Two `out_of_sync` reasons also stop it with empty `opens` and
+`shorts`: a package that plots more copper layers than the board has, and a
+board without a setup. When only the schematic and board are out of sync, or the
+package names references the board does not place, opens and shorts are still
+listed against the accepted nets.
+
+The package carries no source board revision, so the check cannot prove that
+the files came from the board's current revision. The reply's `revision` is the
+session's, not the package's. Package age alone is not detected: a package
+exported from an older revision is compared with the current accepted nets and
+its connection differences are reported as opens, shorts or missing pads.
+Structural differences can still make it `out_of_sync`, such as pads of a
+reference the board no longer places or copper layers the board no longer has.
+
+The check covers the file set PCBcraft writes. It does not verify the board model
+([#937](https://github.com/tangency-labs/pcbcraft/issues/937) tracks profile-clipped
+pad-to-via connectivity there), package provenance or check freshness
+([#88](https://github.com/tangency-labs/pcbcraft/issues/88)). Pads with copper only on
+inner layers carry no `.P` attribute and are reported as missing. Blind and buried
+vias and back-drilling are not modelled: every plated hole is a through hole.
+
+In the Manufacturing workspace, **Review → Package → Check connectivity**
+(`toolbar:Package:Check connectivity`) runs the same checker on the package open in
+that pane, against the project's board, without rereading the ZIP or applying the
+8 MiB transport limit. The expected nets are read when the check starts; the copper
+comparison then runs on a background thread, and one check runs at a time. The browser
+has no background path for the comparison, so there the command is disabled and its
+tooltip says it needs the desktop app. The pane lists the verdict, any reasons it is
+incomplete, and one row per open, short and missing pad with the net names and pads.
+Selecting a row centers on the first named pad and shows its copper layer; a row whose
+first pad has no plotted copper marks, such as most missing pads, is disabled. The result is marked out
+of date after any design edit, including one made while the check ran, and cleared when
+another package opens; a check still running when another package opens is discarded. Handles are
+`manufacturing:VIEW_ID:connectivity` for the verdict and
+`manufacturing:VIEW_ID:connectivity:open:N`, `…:short:N` and `…:missing:N` for the
+rows, in report order. `views[].manufacturing.connectivity` in `inspect_editor`
+holds the report and the session `revision` it checked, and `views[].manufacturing.checking`
+is true while that pane's check runs.

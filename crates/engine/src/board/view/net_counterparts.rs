@@ -42,6 +42,9 @@ impl NetCounterparts {
 impl BoardView<'_> {
     /// Read a display label for one board membership in this exact snapshot.
     pub fn net_membership_name(self, index: usize) -> Option<String> {
+        if let Some(name) = self.project.board.local_nets.name(index) {
+            return Some(name.to_owned());
+        }
         let name = if let Some(baseline) = &self.project.board.baseline {
             baseline.net_name(index)
         } else {

@@ -7,8 +7,11 @@ use pcbcraft_engine::{
 
 /// Paint editable geometry with its physical line width; chrome supplies colors rather than
 /// storing theme-dependent ink in the definition. Open paths and text remain unfilled.
+/// Fine lettering uses one antialiased path per pen stroke. At larger scales the
+/// individual round caps and joins are large enough to resolve.
 pub(super) fn paint(p: &Painter, graphic: &Graphic, at: impl Fn(Point) -> Pos2, scale: f32, ink: Color32, background: Color32) {
     let stroke = Stroke::new((graphic.stroke_nm as f32 * scale).max(pcbcraft_chrome::authoring::MIN_DRAWING_STROKE), ink);
+    let lettering = matches!(graphic.geometry, pcbcraft_engine::library_graphics::Geometry::Text { .. });
     for path in graphic.paths() {
         let mut points: Vec<_> = path.into_iter().map(&at).collect();
         if graphic.closed() && points.first() == points.last() {
@@ -21,6 +24,20 @@ pub(super) fn paint(p: &Painter, graphic: &Graphic, at: impl Fn(Point) -> Pos2, 
                 Fill::Background => egui::Shape::convex_polygon(points, background, stroke),
             };
             p.add(shape);
+        } else if lettering && !points.is_empty() {
+            // Separate discs at every sample of a small curve accumulate coverage
+            // and turn thin letters into uneven bright blobs. Keep isolated dots.
+            points.dedup();
+            if stroke.width * p.pixels_per_point() < 4. && points.len() >= 2 {
+                if points.len() > 3 && points.first() == points.last() {
+                    points.pop();
+                    p.add(egui::Shape::closed_line(points, stroke));
+                } else {
+                    p.add(egui::Shape::line(points, stroke));
+                }
+            } else {
+                pcbcraft_chrome::board::physical_stroke(p, &points, false, stroke.width, ink);
+            }
         } else if points.len() >= 2 {
             p.add(egui::Shape::line(points, stroke));
         }
@@ -45,35 +62,6 @@ pub(super) fn paint_lettering(
             paint(&painter.with_clip_rect(clip), if knockout { surface } else { ink });
         }
     }
-}
-
-/// Keep native lettering readable after schematic placement mirroring and rotation, retaining
-/// its interior alignment when a half turn would otherwise put labels upside down. No file
-/// geometry changes.
-pub(super) fn symbol_text(graphic: &Graphic, turns: u8, mirrored: bool) -> Graphic {
-    use pcbcraft_engine::{
-        library_graphics::Geometry,
-        schematic::{TextAlign, rotate},
-    };
-    let mut copy = graphic.clone();
-    if let Geometry::Text { at, rotation, align, .. } = &mut copy.geometry {
-        if mirrored {
-            at.x_nm = -at.x_nm;
-            *rotation = (180 - i32::from(*rotation)).rem_euclid(360) as u16;
-        }
-        (at.x_nm, at.y_nm) = rotate(at.x_nm, at.y_nm, turns);
-        let mut degrees = (i32::from(*rotation) - 90 * i32::from(turns % 4)).rem_euclid(360);
-        if (90..270).contains(&degrees) {
-            degrees = (degrees + 180) % 360;
-            *align = match align {
-                TextAlign::Start => TextAlign::End,
-                TextAlign::End => TextAlign::Start,
-                TextAlign::Middle => TextAlign::Middle,
-            };
-        }
-        *rotation = degrees as u16;
-    }
-    copy
 }
 
 #[cfg(test)]
@@ -126,13 +114,61 @@ mod tests {
             stroke_nm: 100_000,
             fill: Fill::None,
         };
-        let rotated = symbol_text(&original, 2, false);
+        let rotated = original.in_pose(2, false);
         assert!(matches!(rotated.geometry, Geometry::Text { at: Point { x_nm: -2_000_000, y_nm: 0 }, rotation: 0, align: TextAlign::End, .. }));
         assert!(matches!(original.geometry, Geometry::Text { rotation: 0, align: TextAlign::Start, .. }));
-        assert_eq!(symbol_text(&original, 4, false), original);
-        let vertical = symbol_text(&original, 1, false);
+        assert_eq!(original.in_pose(4, false), original);
+        let vertical = original.in_pose(1, false);
         assert!(matches!(vertical.geometry, Geometry::Text { rotation: 270, align: TextAlign::Start, .. }));
-        let other_vertical = symbol_text(&original, 3, false);
+        let other_vertical = original.in_pose(3, false);
         assert!(matches!(other_vertical.geometry, Geometry::Text { rotation: 270, align: TextAlign::End, .. }));
+    }
+
+    /// Paint `graphic` through the real tessellation-free shape list and return the egui shapes.
+    fn shapes(graphic: &Graphic) -> Vec<egui::Shape> {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint(ui.painter(), graphic, |p| Pos2::new(p.x_nm as f32, p.y_nm as f32), 1., Color32::WHITE, Color32::BLACK);
+        });
+        output.textures_delta.clear();
+        output.shapes.into_iter().map(|clipped| clipped.shape).collect()
+    }
+
+    /// Tiny curved glyphs need a single stroke without overdraw at every vertex.
+    #[test]
+    fn small_lettering_uses_connected_paths() {
+        let graphic = Graphic {
+            geometry: Geometry::Text { at: Point { x_nm: 0, y_nm: 0 }, text: "O".into(), height_nm: 12, rotation: 0, align: TextAlign::Start },
+            stroke_nm: 1,
+            fill: Fill::None,
+        };
+        let shapes = shapes(&graphic);
+        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Path(path) if path.points.len() > 2)));
+        assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Circle(_))));
+    }
+
+    /// A one-glyph stub in lettering gets a round disc of half the stroke width at each end.
+    #[test]
+    fn lettering_paths_end_in_round_discs() {
+        let graphic = Graphic {
+            geometry: Geometry::Text { at: Point { x_nm: 0, y_nm: 0 }, text: "I".into(), height_nm: 1_000, rotation: 0, align: TextAlign::Start },
+            stroke_nm: 10,
+            fill: Fill::None,
+        };
+        let shapes = shapes(&graphic);
+        let discs: Vec<_> = shapes.iter().filter_map(|s| if let egui::Shape::Circle(c) = s { Some(c) } else { None }).collect();
+        assert!(!discs.is_empty(), "lettering must paint round stroke ends");
+        assert!(discs.iter().all(|c| (c.radius - 5.).abs() < 1e-3), "discs must have half the stroke width as radius");
+        assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Path(_))), "lettering must not use a mitred polyline");
+    }
+
+    /// Non-lettering graphics keep their single mitred polyline and add no round discs.
+    #[test]
+    fn other_graphics_keep_the_plain_polyline() {
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let graphic = Graphic { geometry: Geometry::Line { from: point(0, 0), to: point(100, 0) }, stroke_nm: 10, fill: Fill::None };
+        let shapes = shapes(&graphic);
+        assert_eq!(shapes.len(), 1);
+        assert!(matches!(&shapes[0], egui::Shape::Path(path) if path.points.len() == 2));
     }
 }

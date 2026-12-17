@@ -36,7 +36,7 @@ pub enum Fill {
     Background,
 }
 /// Shared, revision-checked transformations operate about an explicit local pivot.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transform {
     pub pivot: Point,
@@ -148,8 +148,32 @@ impl Graphic {
             }
         }
     }
+    /// Lettering as a symbol placed in this pose draws it: the anchor follows the symbol, and the
+    /// glyphs stay readable, so a half turn swaps the alignment instead of putting a label upside
+    /// down. Other graphics are returned unchanged; their points follow [`crate::schematic::place`].
+    #[must_use]
+    pub fn in_pose(&self, turns: u8, mirrored: bool) -> Self {
+        let mut posed = self.clone();
+        if let Geometry::Text { at, rotation, align, .. } = &mut posed.geometry {
+            (at.x_nm, at.y_nm) = crate::schematic::place(at.x_nm, at.y_nm, turns, mirrored);
+            let local = if mirrored { 180 - i32::from(*rotation) } else { i32::from(*rotation) };
+            let mut degrees = (local - 90 * i32::from(turns % 4)).rem_euclid(360);
+            if (90..270).contains(&degrees) {
+                degrees = (degrees + 180) % 360;
+                *align = align.reversed();
+            }
+            *rotation = degrees as u16;
+        }
+        posed
+    }
     /// Validate parameters before tessellation, then bound every generated point, including text extent.
     pub fn validate(&self, limit: i64) -> Result<(), String> {
+        self.validate_geometry(limit, MIN_STROKE_NM)?;
+        self.validate_convex_fill()
+    }
+
+    /// Validate a drawing's geometry independently from the rules for filling it.
+    pub(crate) fn validate_geometry(&self, limit: i64, min_stroke_nm: i64) -> Result<(), String> {
         if limit <= 0 {
             return Err("Drawing bounds must be positive.".into());
         }
@@ -172,12 +196,16 @@ impl Graphic {
                     && *rotation < 360
             }
         };
-        if !valid || !(MIN_STROKE_NM..=MAX_STROKE_NM).contains(&self.stroke_nm) || (self.fill != Fill::None && !self.closed()) {
+        if !valid || !(min_stroke_nm..=MAX_STROKE_NM).contains(&self.stroke_nm) || (self.fill != Fill::None && !self.closed()) {
             return Err("Invalid drawing geometry, stroke or fill.".into());
         }
         if self.paths().iter().flatten().any(|p| !(-limit..=limit).contains(&p.x_nm) || !(-limit..=limit).contains(&p.y_nm)) {
             return Err("Drawing extends outside the definition bounds.".into());
         }
+        Ok(())
+    }
+
+    fn validate_convex_fill(&self) -> Result<(), String> {
         if self.fill != Fill::None
             && let Geometry::Polyline { points, .. } = &self.geometry
         {
