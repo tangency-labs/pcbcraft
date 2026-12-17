@@ -1227,13 +1227,18 @@ impl Keymap {
     /// keys, when exceeding `MAX_KEYS`, or when another clashing action holds `key` unless
     /// `replace` is `true` (which removes `key` from those clashing actions).
     pub fn bind_at(&mut self, id: &str, slot: Option<usize>, key: &str, replace: bool) -> Result<(), BindError> {
+        self.bind_at_on(id, slot, key, replace, cfg!(target_arch = "wasm32"))
+    }
+
+    /// Validate the completed chord for the target before offering a conflict or moving a binding.
+    fn bind_at_on(&mut self, id: &str, slot: Option<usize>, key: &str, replace: bool, web: bool) -> Result<(), BindError> {
         let spec = find_spec(id).ok_or_else(|| BindError::UnknownAction(id.to_owned()))?;
         if !spec.editable {
             return Err(BindError::ReadOnly(spec.id));
         }
         let canonical = if key.is_empty() { String::new() } else { canonical_key(key).ok_or_else(|| BindError::InvalidKey(key.to_owned()))? };
         let key = canonical.as_str();
-        if !key.is_empty() && (reserved_for(spec, key, WINDOWS) || browser_owned(key, cfg!(target_arch = "wasm32"))) {
+        if !key.is_empty() && (reserved_for(spec, key, WINDOWS) || browser_owned(key, web)) {
             return Err(BindError::Reserved(canonical));
         }
         let mut list = self.keys(spec.id);
@@ -1445,7 +1450,7 @@ impl Keymap {
             shortcuts::scope(ui, |ui| {
                 let t = Tokens::get();
                 if cfg!(target_arch = "wasm32") {
-                    shortcuts::text(ui, "Browser shortcuts such as F5, reload and paste cannot be recorded.", shortcuts::Text::Hint("browser_keys"));
+                    shortcuts::text(ui, "Browser keys for tabs, search, reload (F5) and paste are unavailable.", shortcuts::Text::Hint("browser_keys"));
                 }
                 if let Some(chosen) = self.outcome(ui) {
                     action = Some(chosen);
@@ -1784,10 +1789,22 @@ fn row_matches(spec: &ShortcutSpec, keys: &[String], searching: bool, page_match
     }
 }
 
-/// Refuse new web assignments for browser refresh, developer tools and clipboard actions.
-/// Leave desktop assignments and the built-in Paste options binding unchanged.
+/// Refuse new assignments for common browser actions that eframe leaves to the browser.
+/// Check the canonical chord: the user can press the letter before the modifier, bypassing
+/// the browser action during capture but not during dispatch. Keep desktop defaults intact.
 fn browser_owned(key: &str, web: bool) -> bool {
-    web && matches!(key, "F5" | "Ctrl+F5" | "Shift+F5" | "Ctrl+R" | "Ctrl+Shift+R" | "Ctrl+Shift+C" | "Ctrl+C" | "Ctrl+X" | "Ctrl+V" | "Ctrl+Shift+V")
+    if !web {
+        return false;
+    }
+    let tabs = matches!(key, "Ctrl+T" | "Ctrl+Shift+T" | "Ctrl+W" | "Ctrl+Shift+W" | "Ctrl+Tab" | "Ctrl+Shift+Tab" | "Ctrl+F4");
+    let cycle_tab = matches!(key, "Ctrl+PageUp" | "Ctrl+PageDown");
+    let select_tab = matches!(key, "Ctrl+1" | "Ctrl+2" | "Ctrl+3" | "Ctrl+4" | "Ctrl+5" | "Ctrl+6" | "Ctrl+7" | "Ctrl+8" | "Ctrl+9");
+    let windows = matches!(key, "Ctrl+N" | "Ctrl+Shift+N" | "Ctrl+Q" | "Ctrl+Shift+Q" | "Alt+F4");
+    let search = matches!(key, "Ctrl+K" | "Ctrl+E" | "Ctrl+L" | "Alt+D" | "Ctrl+F" | "Ctrl+G" | "Ctrl+Shift+G" | "F3" | "Shift+F3");
+    let reload = matches!(key, "F5" | "Ctrl+F5" | "Shift+F5" | "Ctrl+Shift+F5" | "Ctrl+R" | "Ctrl+Shift+R");
+    let tools = matches!(key, "F12" | "Ctrl+Shift+C" | "Ctrl+Shift+I" | "Ctrl+Shift+J" | "Ctrl+Shift+K");
+    let clipboard = matches!(key, "Ctrl+C" | "Ctrl+X" | "Ctrl+V" | "Ctrl+Shift+V");
+    tabs || cycle_tab || select_tab || windows || search || reload || tools || clipboard
 }
 
 /// Whether `key` (in canonical form) is reserved and cannot be bound on this platform.
@@ -2483,6 +2500,37 @@ mod tests {
         for key in ["F6", "R", "Shift+V", "Ctrl+Alt+V", "Ctrl+S"] {
             assert!(!browser_owned(key, true));
         }
+    }
+
+    /// A letter pressed before Ctrl can reach the recorder without triggering the browser.
+    /// Refuse the settled chord even on a Move retry, but allow the same assignment on desktop.
+    #[test]
+    fn browser_shortcuts_recorded_letter_first_cannot_move_or_override() -> Result<(), String> {
+        for letter in [egui::Key::W, egui::Key::K, egui::Key::T, egui::Key::N, egui::Key::Q, egui::Key::F] {
+            let mut rec = Recorder::default();
+            let mut input = input_with(vec![pressed(letter, egui::Modifiers::NONE)]);
+            input.keys_down.insert(letter);
+            assert_eq!(rec.update_on(&input, false, false), Recording::Waiting);
+            input.events = vec![egui::Event::ModifiersChanged(CTRL)];
+            input.modifiers = CTRL;
+            assert_eq!(rec.update_on(&input, false, false), Recording::Waiting);
+            let mut released = input_with(Vec::new());
+            released.time = 2.0;
+            assert_eq!(rec.update_on(&released, false, false), Recording::Waiting);
+            released.time += RECORD_SETTLE_SECONDS;
+            let Recording::Complete(key) = rec.update_on(&released, false, false) else {
+                return Err(format!("expected a settled Ctrl+{letter:?}"));
+            };
+            assert_eq!(key, format!("Ctrl+{letter:?}"));
+            let mut km = Keymap::default();
+            for replace in [false, true] {
+                assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, replace, true), Err(BindError::Reserved(key.clone())));
+                assert!(km.custom.is_empty());
+            }
+            assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, true, false), Ok(()));
+            assert_eq!(km.keys(SCHEMATIC_DRAW_WIRE), vec![key]);
+        }
+        Ok(())
     }
 
     #[test]
