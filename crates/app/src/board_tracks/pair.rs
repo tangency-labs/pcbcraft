@@ -365,6 +365,8 @@ pub(crate) struct PairTool {
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
+    /// Last validated click, not the newer pointer request.
+    fixed_ink: Option<Shown>,
     /// Leave each vertex on a 45° diagonal, or with 90° corners vertically, first. Toggled with
     /// `/` once the join is fixed.
     diagonal_first: bool,
@@ -418,6 +420,7 @@ impl PairTool {
         self.off_route = None;
         self.requested = None;
         self.shown = None;
+        self.fixed_ink = None;
         self.radius.forget_steps();
         self.note = Note::default();
         self.converge = None;
@@ -1365,6 +1368,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
         out.error = Some(format!("A pair route has at most {MAX_CENTERLINE_POINTS} centerline points. Finish it here and continue with another."));
         return;
     }
+    pair.fixed_ink = pair.shown.clone().filter(|shown| shown.params == request);
     draft.points = draft.points.first().copied().into_iter().chain(points).collect();
     // The checked steps count from the join; the draft's count from the start pads' midpoint.
     draft.steps = shifted(&steps, 1);
@@ -1400,6 +1404,7 @@ fn settle_via(state: &mut State, board: Uuid, out: &mut Interaction) {
         out.error = Some(reason.to_owned());
     } else if state.preparation.ready_report().is_some() {
         out.switch_layer = Some(proposed.current_layer().to_owned());
+        pair.fixed_ink = pair.shown.clone().filter(|shown| shown.params == request);
         pair.draft = pair.pending_via.take();
         pair.target = None;
         pair.off_route = None;
@@ -1485,10 +1490,17 @@ pub(super) fn paint(
             let clearance = width_px(camera, rect, draft.clearance_nm);
             for clearance in [Some(clearance), None] {
                 for (layer, track) in &shown.sections {
-                    let path: Vec<_> = track.iter().map(|point| camera.screen(*point, rect)).collect();
                     if hatch && current && clearance.is_none() && state.preparation.committing_params().is_none() {
-                        pcbcraft_chrome::preview_style::hatched_polyline(p, &path, false, width, layer_color(view, appearance, layer));
+                        let fixed = pair
+                            .fixed_ink
+                            .as_ref()
+                            .and_then(|old| {
+                                old.sections.iter().find(|(old_layer, old_track)| old_layer == layer && old_track.first() == track.first())
+                            })
+                            .map_or(&[][..], |(_, points)| points.as_slice());
+                        super::paint_member(p, track, fixed, |pt| camera.screen(pt, rect), width, layer_color(view, appearance, layer));
                     } else {
+                        let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
                         pcbcraft_chrome::board::routing_path(p, path, width, clearance, layer_color(view, appearance, layer));
                     }
                 }
@@ -1502,7 +1514,12 @@ pub(super) fn paint(
                     false,
                     true,
                     None,
-                    pcbcraft_chrome::board::PreviewState::commit(hatch && current && state.preparation.committing_params().is_none()),
+                    pcbcraft_chrome::board::PreviewState::commit(
+                        hatch
+                            && current
+                            && state.preparation.committing_params().is_none()
+                            && !pair.fixed_ink.as_ref().is_some_and(|old| old.vias.contains(at)),
+                    ),
                 );
             }
         }

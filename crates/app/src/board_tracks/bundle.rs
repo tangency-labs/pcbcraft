@@ -174,6 +174,8 @@ pub(crate) struct BundleTool {
     /// The latest dry-run request, so painting can tell a current preview from an older one.
     requested: Option<Value>,
     shown: Option<Shown>,
+    /// Last validated click, not the newer pointer request.
+    fixed_ink: Option<Shown>,
     /// Leave each vertex on a 45° diagonal, or with 90° corners vertically, first. Toggled with `/`.
     diagonal_first: bool,
     /// The board's preferred width and clearance, used until a pad is picked.
@@ -220,6 +222,7 @@ impl BundleTool {
         self.pending = None;
         self.requested = None;
         self.shown = None;
+        self.fixed_ink = None;
         self.radius.forget_steps();
         self.note = Note::default();
     }
@@ -960,6 +963,7 @@ fn settle_click(state: &mut State, board: Uuid, out: &mut Interaction) {
     let Some(draft) = &mut state.bundle.draft else { return };
     let Some((points, steps)) = course(draft, &target, style).filter(|(points, _)| points.len() > 1) else { return };
     out.advanced = draft.points != points || draft.steps != steps;
+    state.bundle.fixed_ink = state.bundle.shown.clone().filter(|shown| shown.params == request);
     (draft.points, draft.steps) = (points, steps);
     if finish {
         match commit(state, board, None) {
@@ -1048,11 +1052,12 @@ pub(super) fn paint(
             let clearance = width_px(camera, rect, draft.members.iter().map(|member| member.clearance_nm).max().unwrap_or_default());
             let color = layer_color(view, appearance, &draft.layer);
             for clearance in [Some(clearance), None] {
-                for (track, width_nm) in &shown.tracks {
-                    let path: Vec<_> = track.iter().map(|point| camera.screen(*point, rect)).collect();
+                for (index, (track, width_nm)) in shown.tracks.iter().enumerate() {
                     if hatch && current && clearance.is_none() && state.preparation.committing_params().is_none() {
-                        pcbcraft_chrome::preview_style::hatched_polyline(p, &path, false, width_px(camera, rect, *width_nm), color);
+                        let fixed = tool.fixed_ink.as_ref().and_then(|old| old.tracks.get(index)).map_or(&[][..], |(points, _)| points.as_slice());
+                        super::paint_member(p, track, fixed, |pt| camera.screen(pt, rect), width_px(camera, rect, *width_nm), color);
                     } else {
+                        let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
                         pcbcraft_chrome::board::routing_path(p, path, width_px(camera, rect, *width_nm), clearance, color);
                     }
                 }

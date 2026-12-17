@@ -2465,6 +2465,33 @@ fn visible_arc_ranges(center: Pos2, radius: f64, start: f64, sweep: f64, rect: R
         .collect()
 }
 
+/// Pair and bundle reports contain complete offset paths. Keep the portion that
+/// coincides with the last accepted click solid, even across a merged straight leg.
+fn paint_member(p: &egui::Painter, track: &[Point], fixed: &[Point], screen: impl Fn(Point) -> Pos2, width: f32, color: egui::Color32) {
+    let common = track.iter().zip(fixed).take_while(|(a, b)| a == b).count();
+    let mut solid: Vec<_> = track[..common].iter().copied().map(&screen).collect();
+    let mut tail: Vec<_> = track[common.saturating_sub(1)..].iter().copied().map(&screen).collect();
+    if let (Some(&start), Some(&end), Some(&old)) = (solid.last(), tail.get(1), fixed.get(common)) {
+        let old = screen(old);
+        let along = (old - start).dot(end - start);
+        if along > 0. && (old - start).rot90().dot((end - start).normalized()).abs() < 0.01 {
+            if along < (end - start).length_sq() {
+                solid.push(old);
+                tail[0] = old;
+            } else {
+                solid.push(end);
+                tail.remove(0);
+            }
+        }
+    }
+    if solid.len() >= 2 {
+        pcbcraft_chrome::board::routing_path(p, solid, width, None, color);
+    }
+    if tail.len() >= 2 {
+        pcbcraft_chrome::preview_style::hatched_polyline(p, &tail, false, width, color);
+    }
+}
+
 /// Paint the full-only landing underneath the immediate landing when one obstacle
 /// moves twice. Compare geometry as well as identity, including the fixed prefix.
 fn shove_ink<'a, T: Eq>(
