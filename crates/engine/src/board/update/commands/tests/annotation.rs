@@ -209,8 +209,14 @@ fn duplicate_repair_keeps_placed_footprints_and_accepted_board() {
 
     session.open_snapshot(decode_documents(&documents).unwrap());
     let reopened = session.project().unwrap().boards().next().unwrap();
-    assert_eq!(reopened.footprint(&footprints[0]).unwrap().reference, "R1");
-    assert_eq!(reopened.footprint(&footprints[1]).unwrap().reference, "R2");
+    for (id, reference) in footprints.iter().zip(["R1", "R2"]) {
+        let saved = new_board.footprint(id).unwrap();
+        let restored = reopened.footprint(id).unwrap();
+        assert_eq!(restored.reference, reference);
+        assert_eq!(restored.component, saved.component);
+        assert_eq!(restored.reference_offset, saved.reference_offset);
+        assert_eq!(restored.reference_appearance, saved.reference_appearance);
+    }
     plan(&mut session);
     assert!(session.cached_board_update().unwrap().changes.is_noop());
 }
