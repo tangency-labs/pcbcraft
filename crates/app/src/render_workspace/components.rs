@@ -170,7 +170,10 @@ fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec
         let axes = alignment.axes;
         alignment.axes = std::array::from_fn(|i| std::array::from_fn(|j| axes[j][i]));
     }
-    let transform = pcbcraft_board_solid::assembly::component_pose(p.position, p.rotation, p.bottom, thickness, &alignment);
+    // Back-side KiCad models turn about X. The native assembly turns about Y,
+    // so a half-turn about Z reconciles the frames, including the model offset.
+    let rotation = if p.kicad_rotation && p.bottom { (p.rotation % 360 + 180) % 360 } else { p.rotation };
+    let transform = pcbcraft_board_solid::assembly::component_pose(p.position, rotation, p.bottom, thickness, &alignment);
     let [x, y, z] = transform.axes.map(|[x, y, z]| Vec3::new(x, y, z));
     let [tx, ty, tz] = transform.translation_nm.map(|v| v as f64 * 1e-6);
     let origin = Vec3::new(tx, ty, tz) - center;
@@ -213,4 +216,30 @@ fn kicad_import_builds_component_surfaces_offline() {
     let mut triangles = 0;
     bodies.visit(|_, _, _| triangles += 1);
     assert!(triangles >= 12);
+}
+
+#[test]
+fn kicad_back_connector_pins_follow_the_drill_row() {
+    use pcbcraft_storage::kicad::{EmbedStep, import_with_models};
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("Connector.kicad_pcb");
+    std::fs::write(source.path().join("body.step"), include_bytes!("../../../geometry/tests/fixtures/step/box.step")).unwrap();
+    std::fs::write(
+        &path,
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Demo:Connector" (layer "B.Cu") (at 10 20 -90) (attr board_only) (property "Reference" "J1")
+          (pad "1" thru_hole circle (at 0 0 270) (size 1.7 1.7) (drill 1) (layers "*.Cu" "*.Mask"))
+          (pad "2" thru_hole circle (at 2.5 0 270) (size 1.7 1.7) (drill 1) (layers "*.Cu" "*.Mask"))
+          (model "body.step" (offset (xyz 0.5 0 0)))))"#,
+    )
+    .unwrap();
+    let project = import_with_models(&path, None, None, Some(&EmbedStep::default())).unwrap().project;
+    let placement = project.placed_models()[0].placements[0];
+    let transform = pose(placement, 1_600_000, Vec3::new(0., 0., 0.));
+    for x in [0., 2.5] {
+        let pin = transform(Vec3::new(x - 0.5, 0., 0.));
+        assert!((pin.x - 10.).abs() < 1e-8 && (pin.y + 20. + x).abs() < 1e-8 && (pin.z + 1.6).abs() < 1e-8, "{pin:?}");
+    }
+    let body = transform(Vec3::new(-0.5, 1., 1.));
+    assert!((body.x - 9.).abs() < 1e-8 && (body.z + 2.6).abs() < 1e-8);
 }
