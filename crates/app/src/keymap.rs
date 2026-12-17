@@ -1805,9 +1805,9 @@ fn browser_owned(key: &str, web: bool) -> bool {
     // Web Command and Option become Ctrl and Alt in canonical chords. Shifted brackets
     // can arrive as braces depending on the browser's logical key translation.
     let cycle_tab = matches!(key, "Ctrl+PageUp" | "Ctrl+PageDown" | "Ctrl+Alt+Left" | "Ctrl+Alt+Right");
-    let brackets = key.strip_prefix("Ctrl+Shift+").is_some_and(|name| {
-        ["[", "]", "{", "}"].into_iter().filter_map(egui::Key::from_name).any(|key| key.name() == name)
-    });
+    let brackets = key
+        .strip_prefix("Ctrl+Shift+")
+        .is_some_and(|name| ["[", "]", "{", "}"].into_iter().filter_map(egui::Key::from_name).any(|key| key.name() == name));
     let select_tab = matches!(key, "Ctrl+1" | "Ctrl+2" | "Ctrl+3" | "Ctrl+4" | "Ctrl+5" | "Ctrl+6" | "Ctrl+7" | "Ctrl+8" | "Ctrl+9");
     let windows = matches!(key, "Ctrl+N" | "Ctrl+Shift+N" | "Ctrl+Q" | "Ctrl+Shift+Q" | "Alt+F4");
     let search = matches!(key, "Ctrl+K" | "Ctrl+E" | "Ctrl+L" | "Alt+D" | "Ctrl+F" | "Ctrl+G" | "Ctrl+Shift+G" | "F3" | "Shift+F3");
