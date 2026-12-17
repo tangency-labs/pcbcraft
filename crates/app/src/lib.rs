@@ -4173,6 +4173,10 @@ impl PcbApp {
                         view.fit_opened_project();
                     }
                     self.home = false;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.home_open_path = None;
+                    }
                     // A report draft is discarded only by its own Close or Escape; its generated
                     // details now describe the opened project.
                     let details = self.report_details();
@@ -4584,10 +4588,6 @@ impl eframe::App for PcbApp {
         let before = self.preferences.clone();
         let previous_keymap = self.keymap.clone();
         let previous_libraries = self.library_preferences.clone();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.files.picker_parent = frame.winit_window().map(std::sync::Arc::downgrade).unwrap_or_default();
-        }
         self.frame_inner(ui, !IN_BROWSER);
         #[cfg(not(target_arch = "wasm32"))]
         if !self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {

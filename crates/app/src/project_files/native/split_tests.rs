@@ -208,7 +208,7 @@ fn previous_split_folder_opens_previews_and_saves_in_place() {
     let revision = s.revision();
     assert!(!files.dirty(&s), "opening a legacy project does not invent electrical edits");
     assert!(files.open_notice().contains("add paper to older sheets"), "{}", files.open_notice());
-    let result = save(s.snapshot().unwrap(), Some(previous), None, &Default::default());
+    let result = save(s.snapshot().unwrap(), Some(previous), None);
     assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
     assert_eq!(s.revision(), revision);
     assert!(!files.dirty(&s));
@@ -1024,7 +1024,7 @@ fn zone_hole_board_format_retains_exact_native_bytes() {
             if edit {
                 apply(&mut editor, MOVE_SYMBOL, json!({"symbol":ids[0],"x_nm":0,"y_nm":2_540_000}));
             }
-            save(editor.snapshot().unwrap(), Some((opened.snapshot, opened.target)), None, &Default::default()).unwrap();
+            save(editor.snapshot().unwrap(), Some((opened.snapshot, opened.target)), None).unwrap();
             let reopened = load(&path).unwrap();
             let written = reopened.target.documents().unwrap();
             assert_eq!(written[&sheet] != fixture[&sheet], edit, "{label}");
@@ -1517,7 +1517,7 @@ fn designator_lock_unchanged_save_adopts_layout_across_undo() {
     let revision = s.revision();
 
     let previous = files.previous(&captured);
-    let result = save(captured.clone(), previous, None, &Default::default());
+    let result = save(captured.clone(), previous, None);
     assert!(matches!(&result, Ok(Outcome::Saved(saved, _)) if Arc::ptr_eq(&saved.snapshot, &captured)));
     assert!(matches!(complete(&mut files, &mut s, result), Some(Update::Message(_))));
     assert!(!files.dirty(&s));
@@ -1534,7 +1534,7 @@ fn designator_lock_unchanged_save_adopts_layout_across_undo() {
     assert!(files.dirty(&s));
 
     let previous = files.previous(&unlocked);
-    assert!(matches!(complete(&mut files, &mut s, save(unlocked, previous, None, &Default::default())), Some(Update::Message(_))));
+    assert!(matches!(complete(&mut files, &mut s, save(unlocked, previous, None)), Some(Update::Message(_))));
     assert!(!files.dirty(&s));
     assert!(!root.join("board.json").exists());
     assert_eq!(fs::read(root.join(&board_path)).unwrap(), board_bytes);

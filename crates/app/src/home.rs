@@ -298,14 +298,14 @@ impl PcbApp {
                 if let Err(error) = self.stop_waiting_for_file(Some(id)) {
                     self.message = Some(error);
                 } else if opening {
-                    self.home_open_path = Some(String::new());
+                    self.home_open_path.get_or_insert_with(String::new);
                 }
                 ctx.request_repaint();
             }
             #[cfg(not(target_arch = "wasm32"))]
             Action::OpenPath => {
                 if !self.files.busy()
-                    && let Some(path) = self.home_open_path.take()
+                    && let Some(path) = self.home_open_path.as_deref()
                 {
                     self.unless_unsaved(super::unsaved::Then::OpenRecent(path.trim().into()), ctx);
                 }
