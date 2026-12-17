@@ -261,8 +261,8 @@ impl EditorViews {
     }
 
     /// Protect unfinished input in the active view and in other native hosts.
-    pub(super) fn has_pending_input(&self) -> bool {
-        self.active.has_pending_input() || self.rest.values().any(|view| view.has_pending_input())
+    pub(super) fn has_pending_input(&self, session: &Session) -> bool {
+        self.active.has_pending_input(session) || self.rest.values().any(|view| view.has_pending_input(session))
     }
 
     /// Visit every view, including hidden panes, for shared-project invalidation and preferences.

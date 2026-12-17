@@ -1283,7 +1283,8 @@ impl EditorView {
 
     /// Input and checks that suspending this view would discard, including completed work
     /// still waiting to be polled. Merely arming a tool does not hold up review.
-    pub(super) fn has_pending_input(&self) -> bool {
+    /// Hidden inspectors may not repaint after suspension; count only drafts still owned by this input.
+    pub(super) fn has_pending_input(&self, session: &Session) -> bool {
         use crate::schematic_canvas::Tool;
         let board = &self.board;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1292,8 +1293,7 @@ impl EditorView {
         }
         board.drc.pending()
             || board.editing_property
-            || board.reference.has_pending_edit()
-            || self.schematic.properties.has_pending_edit()
+            || self.input(session).is_some_and(|input| board.reference.has_pending_edit(input) || self.schematic.properties.has_pending_edit(input))
             || board.draft.is_some()
             || board.reference_drag.is_some()
             || board.movement.has_pending_edit()

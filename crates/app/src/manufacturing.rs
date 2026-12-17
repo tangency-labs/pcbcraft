@@ -212,7 +212,7 @@ impl PcbApp {
             || arriving
             || pointer_busy
             || self.clipboard_request.is_some()
-            || self.views.has_pending_input()
+            || self.views.has_pending_input(&self.session)
             || egui::DragAndDrop::payload::<crate::PartDrag>(ctx).is_some()
             // The main render slot is restored between frames, even when a child owns the offer.
             || self.message.as_deref().is_some_and(|message| {

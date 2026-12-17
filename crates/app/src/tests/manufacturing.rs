@@ -1305,7 +1305,7 @@ fn automatic_review_waits_for_schematic_properties() {
     h.state_mut().properties_open = true;
     h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol("symbol-2".into()));
     h.run();
-    assert!(!h.state().views.active.schematic.properties.has_pending_edit());
+    assert!(!h.state().views.active.has_pending_input(&h.state().session));
     h.get_by_label("Value").click();
     h.run();
     h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
@@ -1316,6 +1316,36 @@ fn automatic_review_waits_for_schematic_properties() {
     click(&mut h, "Apply changes");
     assert_canvas_review(&mut h, editor);
     assert_eq!(h.state().session.inspect()["project"]["schematic"]["symbols"][0]["value"], "4.7k");
+}
+
+/// Switching tabs expires a dirty Value. Review must open once without repainting the hidden inspector.
+#[test]
+fn automatic_review_ignores_expired_properties_in_a_hidden_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
+    let schematic = h.state().views.active.id();
+    h.state_mut().properties_open = true;
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol("symbol-2".into()));
+    h.run();
+    h.get_by_label("Value").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.get_by_label("Value").type_text("4.7k");
+    h.run();
+    assert!(h.state().views.active.has_pending_input(&h.state().session));
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let board = h.state().views.active.id();
+    assert_ne!(board, schematic);
+    assert!(h.state().views.view(schematic).is_some());
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    deliver_canvas_export(&mut h, dir.path());
+    assert_canvas_review(&mut h, board);
 }
 
 /// Pair can own uncommitted ribbon text before the first pad. Enter must apply it

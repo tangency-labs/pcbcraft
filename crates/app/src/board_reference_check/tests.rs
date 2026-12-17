@@ -57,13 +57,13 @@ fn automatic_review_waits_for_another_views_reference_check() {
     let app = h.state_mut();
     let owner = app.views.active.id();
     let other = app.views.open_beside(owner).unwrap();
-    assert!(!app.views.has_pending_input());
+    assert!(!app.views.has_pending_input(&app.session));
     app.views.active.board.reference_check.run(&app.session, target, submitted);
     assert!(app.views.active.board.reference_check.pending());
     app.views.bind(other);
-    assert!(app.views.has_pending_input());
+    assert!(app.views.has_pending_input(&app.session));
     app.views.view_mut(owner).unwrap().board.reference_check.cancel();
-    assert!(!app.views.has_pending_input());
+    assert!(!app.views.has_pending_input(&app.session));
 }
 
 /// A saved profile drives the card end to end: the picker lists only profiles addressing the

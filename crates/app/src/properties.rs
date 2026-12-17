@@ -17,7 +17,7 @@ pub(crate) mod fields;
 pub(super) struct State {
     draft: Option<Edit>,
     /// The active label, note or drawing inspector compares its fields with the model each pass.
-    pub(super) inspector_changed: bool,
+    pub(super) changed_inspector: Option<ViewInput>,
     pub(super) collapsed: bool,
     pub(super) net_draft: Option<crate::net_labels::Edit>,
     pub(super) text_draft: Option<crate::sheet_text::Edit>,
@@ -30,10 +30,10 @@ pub(super) struct State {
 
 impl State {
     /// Unapplied Properties edits are bound to the view's input epoch, unlike a pristine inspection.
-    pub(super) fn has_pending_edit(&self) -> bool {
-        self.inspector_changed
-            || self.draft.as_ref().is_some_and(Edit::changed)
-            || self.wire_appearance.as_ref().is_some_and(crate::net_appearance::Inspector::changed)
+    pub(super) fn has_pending_edit(&self, source: ViewInput) -> bool {
+        self.changed_inspector == Some(source)
+            || self.draft.as_ref().is_some_and(|edit| edit.source == source && edit.changed())
+            || self.wire_appearance.as_ref().is_some_and(|edit| edit.has_pending_edit(source))
     }
 }
 
@@ -41,7 +41,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             draft: None,
-            inspector_changed: false,
+            changed_inspector: None,
             collapsed: false,
             net_draft: None,
             text_draft: None,
@@ -282,7 +282,7 @@ impl PcbApp {
             self.views.active.schematic.properties.rect = Rect::NOTHING;
             return Rect::NOTHING;
         }
-        self.views.active.schematic.properties.inspector_changed = false;
+        self.views.active.schematic.properties.changed_inspector = None;
         let nets_selected =
             crate::net_appearance::has_net_selection(self.session.project(), self.views.active.target(), &self.views.active.schematic.selection);
         if !nets_selected {

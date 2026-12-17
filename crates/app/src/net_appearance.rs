@@ -149,8 +149,11 @@ fn draft_actions(ui: &mut egui::Ui, handle: &str) -> (bool, bool) {
 }
 
 impl Inspector {
-    /// Inspect only changes that would enable Apply, including mixed-selection assignments.
-    pub(super) fn changed(&self) -> bool {
+    /// Count only changes still applicable to this input, including mixed-selection assignments.
+    pub(super) fn has_pending_edit(&self, source: ViewInput) -> bool {
+        if self.source != source {
+            return false;
+        }
         match &self.edit {
             Ok(Some(Fields::Single(edit))) => edit.appearance() != edit.saved,
             Ok(Some(Fields::Bulk(edit))) => edit.changed(),
