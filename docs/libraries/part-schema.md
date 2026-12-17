@@ -205,6 +205,17 @@ and alphanumeric names. Names, positions and package size codes never establish
 a map. Parts support at most 64 packages; a package maps at most 1,024
 terminals and 1,024 pads, matching the symbol and footprint limits.
 
+`library.part_pin_map` reads the complete map of an exact published generic
+part and package. It returns `rows` in the symbol's native logical-terminal
+order, with `terminal`, `name` (or `null`), `type` (the primary definition's
+[pin electrical type](symbol-schema.md)) and `pads`; `unconnected_pads` lists
+the separate, explicitly unused lands. There is one row per logical terminal,
+not per unit appearance. A missing revision, package or required drawing, or
+an invalid map, is an error; the query does not guess a fallback. Consumers
+checking a placed instance still need that instance's pinned package and any
+instance-specific pin function. Neither the query nor library-side remapping
+changes a native storage format.
+
 For large package maps, `library.review_package_map` (read-only in both the
 engine and MCP) and the part editor's package-map review collect every
 unmapped pad, duplicate pad assignment, unmapped terminal, and unknown pad or

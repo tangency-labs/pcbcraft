@@ -282,6 +282,7 @@ mod live {
         RemapRuntime,
         RemapToken,
         PartRecord,
+        PinMapEdit,
         /// Model record metadata, as `library.prepare_model_import` takes it.
         ModelMetadata,
         PlacementFilter,
@@ -354,6 +355,7 @@ mod live {
             let ids = json!({"type": "array", "uniqueItems": true, "items": {"type": "string"}});
             match self {
                 Self::PinRemaps => pcbcraft_engine::authoring::remap::schema(),
+                Self::PinMapEdit => pcbcraft_engine::library::parts::PinMapEdit::schema(),
                 Self::RemapRuntime => pcbcraft_engine::authoring::remap::Scalar::Runtime.schema(),
                 Self::RemapToken => pcbcraft_engine::authoring::remap::Scalar::Token.schema(),
                 Self::PrimitiveIds => {
@@ -506,6 +508,11 @@ mod live {
             let fits = match self {
                 Self::PlacementFilter => return crate::placement_filters::filter_from_value(value).map(|_| ()),
                 Self::ModelMetadata => return pcbcraft_engine::library::model_import::Metadata::parse(value).map(|_| ()),
+                Self::PinMapEdit => {
+                    return serde_json::from_value::<pcbcraft_engine::library::parts::PinMapEdit>(value.clone())
+                        .map_err(|error| error.to_string())?
+                        .validate();
+                }
                 Self::PinRemaps => return pcbcraft_engine::authoring::remap::decode(value).map(|_| ()),
                 Self::RemapRuntime => return pcbcraft_engine::authoring::remap::Scalar::Runtime.parse(value).map(|_| ()),
                 Self::RemapToken => return pcbcraft_engine::authoring::remap::Scalar::Token.parse(value).map(|_| ()),
@@ -567,6 +574,7 @@ mod live {
             }
             Err(match self {
                 Self::PinRemaps => "must contain explicit valid pin correspondences".into(),
+                Self::PinMapEdit => "must contain one explicit package pad remap".into(),
                 Self::RemapRuntime | Self::RemapToken => "must be a canonical decimal remap identity string".into(),
                 Self::PrimitiveIds => "must be a bounded list of distinct positive primitive IDs".into(),
                 Self::PartReferenceField => "must identify symbol, category, part or a footprint's stable package".into(),
@@ -673,6 +681,8 @@ mod live {
             let mut params = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
             if self.id == "app.library_pin_remap" {
                 params["oneOf"] = crate::library_editors::remap::phase_schema();
+            } else if let Some(object) = params.as_object_mut().filter(|_| self.id == "app.part_pin_map") {
+                object.insert("oneOf".into(), crate::part_documents::pin_map::phase_schema());
             }
             json!({
                 "id": self.id,
@@ -703,6 +713,8 @@ mod live {
             }
             if self.id == "app.library_pin_remap" {
                 crate::library_editors::remap::check_phase(params)?;
+            } else if self.id == "app.part_pin_map" {
+                crate::part_documents::pin_map::check_phase(params)?;
             }
             Ok(())
         }
@@ -991,6 +1003,22 @@ mod live {
                 Param { name: "document", summary: "Part document ID from inspection", required: true, kind: Kind::LibraryDocument },
                 Param { name: "expected_revision", summary: "Current part document revision", required: true, kind: Kind::LibraryRevision },
                 Param { name: "record", summary: "Native part or manufacturer draft", required: true, kind: Kind::PartRecord },
+            ],
+        },
+        WindowCommand {
+            id: "app.part_pin_map",
+            title: "Review Part Pin Map",
+            summary: "Preview a complete package pad remap, apply the same reviewed edit in one step, or cancel the preview.",
+            params: &[
+                Param { name: "document", summary: "Part document ID", required: true, kind: Kind::LibraryDocument },
+                Param { name: "expected_revision", summary: "Captured document revision", required: true, kind: Kind::LibraryRevision },
+                Param { name: "action", summary: "Preview, apply or cancel", required: true, kind: Kind::Choice(&["preview", "apply", "cancel"]) },
+                Param {
+                    name: "edit",
+                    summary: "Exact package and pad edit, required for preview and apply",
+                    required: false,
+                    kind: Kind::PinMapEdit,
+                },
             ],
         },
         WindowCommand {

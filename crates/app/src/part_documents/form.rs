@@ -41,11 +41,12 @@ impl PcbApp {
         let mut browse = None;
         let mut clear_field = None;
         let mut applied = Vec::new();
+        let mut map_action = None;
         let scope = format!("part_document:{id}");
         pcbcraft_chrome::part_form::document(ui, |ui, footer| {
             if footer {
                 let valid = record.validate(catalog);
-                let changed = doc.dirty() || &record != doc.session.record();
+                let changed = doc.session.dirty() || &record != doc.session.record();
                 let status = if crate::IN_BROWSER {
                     "Desktop required".into()
                 } else if busy {
@@ -115,7 +116,7 @@ impl PcbApp {
                         if let Some(category) = part.category.as_ref().and_then(|binding| catalog.category(&binding.definition).ok()) {
                             typed_fields(ui, &category, &mut part.fixed_parameters, &mut doc.pending, &mut doc.error, "Fixed parameters");
                         }
-                        package_form(ui, &scope, part, &mut doc, catalog, &mut browse, &mut applied);
+                        map_action = package_form(ui, &scope, part, &mut doc, catalog, &mut browse, &mut applied);
                         properties::section(ui, "Orderable parts");
                         for orderable in catalog.manufacturers_for(&part.reference()) {
                             if controls::button(ui, format!("{} · {} · r{}", orderable.manufacturer, orderable.mpn, orderable.revision)).clicked() {
@@ -200,6 +201,9 @@ impl PcbApp {
             for key in applied {
                 doc.pending.remove(&key);
             }
+        }
+        if let Some(action) = map_action {
+            doc.error = doc.pin_map_action(revision, catalog, action).err();
         }
         self.library_editors.parts.insert(id, doc);
         if let Some(field) = browse {
@@ -770,7 +774,7 @@ fn package_form(
     catalog: &Catalog,
     browse: &mut Option<ReferenceField>,
     applied: &mut Vec<String>,
-) {
+) -> Option<pin_map::Action> {
     properties::section(ui, "Footprints");
     ui.horizontal(|ui| {
         if controls::enabled_button(ui, part.packages.len() < 64, "Add footprint…").clicked()
@@ -805,7 +809,9 @@ fn package_form(
         let Some((package, _)) = key.strip_prefix("model/").and_then(|rest| rest.rsplit_once('/')) else { return true };
         part.packages.get(package).is_some_and(|package| matches!(package.model, Some(ModelBinding::Library { .. })))
     });
-    let Some(package) = part.packages.get_mut(&chosen) else { return };
+    let Some(package) = part.packages.get_mut(&chosen) else {
+        return (doc.pin_map_input != Default::default() && controls::button(ui, "Cancel remap").clicked()).then_some(pin_map::Action::Cancel);
+    };
     let scope = format!("{scope}:package:{chosen}");
     let footprint = reference_name(catalog, Some(&package.footprint), Kind::Footprint);
     if pcbcraft_chrome::part_form::reference(ui, "Footprint", &footprint, false, &format!("{scope}:footprint"))
@@ -820,8 +826,17 @@ fn package_form(
         }
         model_form(ui, &scope, &chosen, package, catalog, browse, &mut doc.pending, applied, &mut doc.error);
     });
-    let Some(footprint) = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision) else { return };
-    let Some(symbol) = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision)) else { return };
+    let footprint = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision);
+    let symbol = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision));
+    let map = || {
+        symbol
+            .as_ref()
+            .zip(footprint.as_ref())
+            .ok_or_else(|| "Select an available symbol and footprint.".to_owned())
+            .and_then(|(symbol, footprint)| package.pin_map(symbol, footprint))
+    };
+    let action = pin_map::form(ui, doc, &chosen, map, catalog.generation());
+    let (Some(footprint), Some(symbol)) = (footprint, symbol) else { return action };
     properties::section(ui, "Pin mapping");
     if name_edited {
         doc.package_map_cache = None;
@@ -900,6 +915,7 @@ fn package_form(
     if !edited {
         doc.package_map_cache = Some(cache);
     }
+    action
 }
 
 /// Text fields of a package's model alignment, in display order: label and pending-key suffix.

@@ -182,6 +182,91 @@ fn package_mapped_and_unconnected_pads_share_the_footprint_limit() {
     assert_eq!(package.validate(), Err("A package has at most 1024 pads, not 1025.".into()));
 }
 
+/// A remap preserves exact pad IDs, other lands, native row order and explicit NC ownership.
+#[test]
+fn pin_map_moves_and_swaps_without_inferring_pad_identity() {
+    let docs = documents();
+    let mut symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    symbol.pins.reverse();
+    let mut footprint = (*crate::board::definition::read_saved(docs["footprints/resistor-0603.json"].as_bytes()).unwrap()).clone();
+    for number in ["EP", "01"] {
+        let mut pad = footprint.pads[0].clone();
+        pad.number = number.into();
+        footprint.pads.push(pad);
+    }
+    let mut package = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+    package.mapping.get_mut("2").unwrap().push("EP".into());
+    package.unconnected_pads.push("01".into());
+    let initial = package.pin_map(&symbol, &footprint).unwrap();
+    assert_eq!(initial.rows.iter().map(|row| row.terminal.as_str()).collect::<Vec<_>>(), ["2", "1"]);
+    assert_eq!(initial.rows[0].pads, ["2", "EP"]);
+    assert_eq!(initial.unconnected_pads, ["01"]);
+    let edit =
+        PinMapEdit { package: "0603".into(), terminal: "1".into(), old_pad: "1".into(), new_pad: "EP".into(), released: ReleasedPad::Unconnected };
+    let (moved, change) = package.prepare_pin_map(&symbol, &footprint, &edit).unwrap();
+    assert_eq!(moved.mapping["1"], ["EP"]);
+    assert_eq!(moved.mapping["2"], ["2"]);
+    assert_eq!(change.changes[0].terminal, "2");
+    assert_eq!(change.unconnected_before, ["01"]);
+    assert_eq!(change.unconnected_after, ["01", "1"]);
+    let move_again = PinMapEdit { old_pad: "EP".into(), new_pad: "2".into(), ..edit.clone() };
+    assert!(moved.prepare_pin_map(&symbol, &footprint, &move_again).unwrap_err().contains("Terminal 2"));
+    let swap_nc = PinMapEdit { new_pad: "01".into(), released: ReleasedPad::Swap, ..edit.clone() };
+    let (swapped, _) = package.prepare_pin_map(&symbol, &footprint, &swap_nc).unwrap();
+    assert_eq!(swapped.mapping["1"], ["01"]);
+    assert_eq!(swapped.unconnected_pads, ["1"]);
+    for (old, new, reason) in [("01", "EP", "does not own"), ("1", "1", "already owns"), ("1", "004", "No footprint pad")] {
+        let invalid = PinMapEdit { old_pad: old.into(), new_pad: new.into(), ..edit.clone() };
+        assert!(package.prepare_pin_map(&symbol, &footprint, &invalid).unwrap_err().contains(reason));
+    }
+    package.unconnected_pads.clear();
+    assert!(package.pin_map(&symbol, &footprint).unwrap_err().contains("every footprint pad"));
+}
+
+/// Project complete terminal tables through the native limit; duplicate display names are not identities.
+#[test]
+fn pin_map_keeps_every_row_through_the_native_limit() {
+    let docs = documents();
+    let mut symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
+    let mut footprint = (*crate::board::definition::read_saved(docs["footprints/resistor-0603.json"].as_bytes()).unwrap()).clone();
+    let mut package = PartDefinition::read(&docs["parts/resistor.json"]).unwrap().packages["0603"].clone();
+    let pin = symbol.pins[0].clone();
+    let pad = footprint.pads[0].clone();
+    for count in [128, 1024] {
+        symbol.pins.clear();
+        footprint.pads.clear();
+        package.mapping.clear();
+        for index in 0..count {
+            let number = index.to_string();
+            let land = format!("P{index}");
+            let mut entry = pin.clone();
+            entry.number.clone_from(&number);
+            symbol.pins.push(entry);
+            let mut contact = pad.clone();
+            contact.number.clone_from(&land);
+            footprint.pads.push(contact);
+            package.mapping.insert(number, vec![land]);
+        }
+        let map = package.pin_map(&symbol, &footprint).unwrap();
+        assert_eq!(map.rows.len(), count);
+        for (i, row) in map.rows.iter().enumerate() {
+            assert_eq!(row.terminal, i.to_string());
+            assert_eq!(row.pads, [format!("P{i}")]);
+        }
+        let swap = PinMapEdit {
+            package: "0603".into(),
+            terminal: "0".into(),
+            old_pad: "P0".into(),
+            new_pad: format!("P{}", count - 1),
+            released: ReleasedPad::Swap,
+        };
+        let (swapped, preview) = package.prepare_pin_map(&symbol, &footprint, &swap).unwrap();
+        assert_eq!(preview.changes.len(), 2);
+        assert_eq!(swapped.mapping["0"], [format!("P{}", count - 1)]);
+        assert_eq!(swapped.mapping[&(count - 1).to_string()], ["P0"]);
+    }
+}
+
 /// Fixed part parameters require declared, correctly typed category fields and canonical quantities.
 #[test]
 fn typed_fixed_values_and_uncategorized_parts_have_distinct_meanings() {

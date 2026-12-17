@@ -1,14 +1,17 @@
 //! Generic and orderable part documents live inside the existing Parts Library workspace.
 mod form;
 pub(crate) mod picker;
+pub(crate) mod pin_map;
 mod publishing;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests_pin_map;
 use crate::{Dialog, PcbApp};
 use pcbcraft_chrome::{controls, properties};
 use pcbcraft_engine::{
     library::{
-        parts::Reference,
+        parts::{PinMapEdit, Reference},
         sources::{Catalog, Key, Kind},
     },
     part_authoring::{Record, ReferenceField, Session},
@@ -117,6 +120,10 @@ pub(crate) struct Document {
     pub(crate) pending: BTreeMap<String, String>,
     package: Option<String>,
     selected_pad: Option<String>,
+    /// Read-only navigation: selected package and terminal, independent of a pending remap.
+    pin_map_selection: Option<(String, String)>,
+    pin_map_input: PinMapEdit,
+    pin_map_review: Option<pin_map::Review>,
     error: Option<String>,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
@@ -135,15 +142,18 @@ impl Document {
             pending: BTreeMap::new(),
             package,
             selected_pad: None,
+            pin_map_selection: None,
+            pin_map_input: PinMapEdit::default(),
+            pin_map_review: None,
             error: None,
             symbol_camera: Default::default(),
             footprint_camera: Default::default(),
             package_map_cache: None,
         })
     }
-    /// Invalid typed input participates in close/deletion protection even before it is applied.
+    /// Unapplied fields and remap input participate in close/deletion protection even before it is applied.
     pub(crate) fn dirty(&self) -> bool {
-        self.session.dirty() || self.has_unapplied()
+        self.session.dirty() || self.has_unapplied() || self.pin_map_input != PinMapEdit::default()
     }
     /// Change history only after unresolved input is handled. Clear applied editing buffers
     /// after success so they cannot hide the restored record or block another history action.
@@ -359,6 +369,11 @@ impl PcbApp {
             "app.part_edit" => {
                 let record = serde_json::from_value(params["record"].clone()).map_err(|e| e.to_string())?;
                 self.replace_part_document(document()?, revision()?, record)?;
+            }
+            "app.part_pin_map" => {
+                let doc = self.library_editors.parts.get_mut(&document()?).ok_or("Unknown part document.")?;
+                doc.pin_map_action(revision()?, self.session.libraries(), pin_map::Action::from_params(params)?)?;
+                doc.error = None;
             }
             "app.part_reference" => {
                 let field: ReferenceField = serde_json::from_value(params["field"].clone()).map_err(|e| e.to_string())?;
