@@ -74,6 +74,7 @@ keyring = { version = "=3.6.3", default-features = false, features = ["apple-nat
 craft-control = { path = "../craft-control" }
 eframe = { workspace = true, features = ["wayland", "x11"] }
 rfd = "=0.17.2"
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 tempfile = "=3.27.0"
 pcbcraft-storage = { workspace = true }
 

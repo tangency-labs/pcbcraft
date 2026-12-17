@@ -556,3 +556,35 @@ fn reopening_saved_file_after_allocation_stays_clean() {
     assert!(!h.state().files.dirty(h.state().session()));
     assert_eq!(pcbcraft_storage::open(&path).unwrap().symbols().len(), 2);
 }
+
+#[test]
+/// Stopping a picker must ignore a late result and preserve the normal save prompt.
+fn home_releases_a_stalled_picker_without_closing_or_abandoning_a_save() {
+    let mut h = unsaved_project();
+    open_home(&mut h);
+    let revision = h.state().session().revision();
+    let late = h.state_mut().files.stall_open_picker(revision);
+    h.run();
+    h.get_by_label("Opening project…");
+    click(&mut h, "Stop waiting");
+    assert!(!h.state().files.busy());
+    assert!(h.state().home && h.state().waiting.is_none());
+    assert!(late());
+    h.run();
+    assert_eq!(h.state().session().revision(), revision);
+    assert!(h.state().files.dirty(h.state().session()));
+    assert!(h.query_by_label("Stop waiting").is_none());
+    let path = std::env::temp_dir().join("example.pc");
+    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.run();
+    h.get_by_role(egui::accesskit::Role::TextInput).type_text(&path.to_string_lossy());
+    h.run();
+    assert_eq!(h.state().home_open_path.as_deref(), path.to_str());
+    click(&mut h, "Open by path");
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::OpenRecent(_))));
+    click(&mut h, "Cancel");
+    let _save = h.state_mut().files.stall("save", None, revision);
+    h.run();
+    h.get_by_label("Saving project…");
+    assert!(h.query_by_label("Stop waiting").is_none());
+}

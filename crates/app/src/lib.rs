@@ -579,6 +579,8 @@ pub struct PcbApp {
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    home_open_path: Option<String>,
     /// Project previews for Home's bundled example cards, prepared when Home is first drawn.
     example_previews: example_projects::ExamplePreviews,
     /// The project path the desktop command line asked to open, spent on the first drawn
@@ -777,6 +779,8 @@ impl PcbApp {
         Self {
             library_sources: native_sources::Sources::restore(cc.storage.and_then(|s| s.get_string(native_sources::STORAGE_KEY))),
             home: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            home_open_path: None,
             properties_open: true,
             arrangements: arrangements::Arrangements::from_storage(cc.storage.and_then(|storage| storage.get_string(arrangements::STORAGE_KEY))),
             preferences,
@@ -4580,6 +4584,10 @@ impl eframe::App for PcbApp {
         let before = self.preferences.clone();
         let previous_keymap = self.keymap.clone();
         let previous_libraries = self.library_preferences.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.files.picker_parent = frame.winit_window().map(std::sync::Arc::downgrade).unwrap_or_default();
+        }
         self.frame_inner(ui, !IN_BROWSER);
         #[cfg(not(target_arch = "wasm32"))]
         if !self.views.hosts.contains_key(&editor_layout::HostId::ROOT) {

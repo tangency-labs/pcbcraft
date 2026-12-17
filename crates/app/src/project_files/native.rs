@@ -138,10 +138,29 @@ pub(super) fn open(directories: [Option<&Path>; 2], pick: impl FnOnce(Option<&Pa
     load(&path).map(Outcome::Opened)
 }
 
+/// Capture the handles on the UI thread. rfd copies them, so retain the window
+/// until the worker has finished using the dialog (including a companion picker).
+#[derive(Default)]
+pub(super) struct Picker {
+    dialog: rfd::FileDialog,
+    _parent: Option<Arc<winit::window::Window>>,
+}
+
+impl Picker {
+    /// Bind the dialog to the current viewport when available, including for worker use.
+    pub(super) fn new(parent: Option<Arc<winit::window::Window>>) -> Self {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(window) = parent.as_deref() {
+            dialog = dialog.set_parent(window);
+        }
+        Self { dialog, _parent: parent }
+    }
+}
+
 /// Open the native picker for a project entry point or a packed archive.
 #[cfg(not(test))]
-pub(super) fn pick_project_file(directory: Option<&Path>) -> Option<PathBuf> {
-    let dialog = rfd::FileDialog::new().set_title("Open Project").add_filter("PCBCraft project", &["pc", "json", "zip"]);
+pub(super) fn pick_project_file(picker: &Picker, directory: Option<&Path>) -> Option<PathBuf> {
+    let dialog = picker.dialog.clone().set_title("Open Project").add_filter("PCBCraft project", &["pc", "json", "zip"]);
     let dialog = match directory {
         Some(path) => dialog.set_directory(path),
         None => dialog,
@@ -151,8 +170,8 @@ pub(super) fn pick_project_file(directory: Option<&Path>) -> Option<PathBuf> {
 
 /// Open the native picker for the project a new one starts from.
 #[cfg(not(test))]
-pub(super) fn pick_template_file(directory: Option<&Path>) -> Option<PathBuf> {
-    let dialog = rfd::FileDialog::new().set_title("New from Template").add_filter("PCBCraft project", &["pc", "json", "zip"]);
+pub(super) fn pick_template_file(picker: &Picker, directory: Option<&Path>) -> Option<PathBuf> {
+    let dialog = picker.dialog.clone().set_title("New from Template").add_filter("PCBCraft project", &["pc", "json", "zip"]);
     match directory {
         Some(path) => dialog.set_directory(path),
         None => dialog,
@@ -162,14 +181,16 @@ pub(super) fn pick_template_file(directory: Option<&Path>) -> Option<PathBuf> {
 
 /// Choose one interchange entry point. The file type determines the import scope.
 #[cfg(not(test))]
-pub(super) fn pick_kicad_source() -> Option<PathBuf> {
-    rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch", "kicad_pcb"]).pick_file()
+pub(super) fn pick_kicad_source(picker: &Picker) -> Option<PathBuf> {
+    picker.dialog.clone().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch", "kicad_pcb"]).pick_file()
 }
 
 /// Locate a renamed or relocated root when a selected KiCad project has no same-stem schematic.
 #[cfg(not(test))]
-pub(super) fn pick_kicad_schematic(project: &Path) -> Option<PathBuf> {
-    rfd::FileDialog::new()
+pub(super) fn pick_kicad_schematic(picker: &Picker, project: &Path) -> Option<PathBuf> {
+    picker
+        .dialog
+        .clone()
         .set_title("Locate the KiCad project's schematic")
         .set_directory(project.parent().unwrap_or(Path::new(".")))
         .add_filter("KiCad schematic", &["kicad_sch"])
@@ -208,7 +229,12 @@ fn load_resolved(path: &Path, shown: &Path) -> Result<Saved, String> {
 /// Unchanged documents retain their bytes; dismissing the picker returns `Outcome::Cancelled`.
 /// A first save suggests the project's name; one still named Untitled is saved under its chosen
 /// folder or archive name (see [`name_for`]); success carries the original captured snapshot.
-pub(super) fn save(snapshot: Arc<Project>, previous: Option<(Arc<Project>, Target)>, format: Option<SaveFormat>) -> Result<Outcome, String> {
+pub(super) fn save(
+    snapshot: Arc<Project>,
+    previous: Option<(Arc<Project>, Target)>,
+    format: Option<SaveFormat>,
+    picker: &Picker,
+) -> Result<Outcome, String> {
     if let Some((old, target)) = previous.as_ref().filter(|_| format.is_none()) {
         return save_target(snapshot, Some(old), target.clone(), &mut |_| Ok(()));
     }
@@ -216,7 +242,7 @@ pub(super) fn save(snapshot: Arc<Project>, previous: Option<(Arc<Project>, Targe
         Some(file) => stem(file).to_owned(),
         None => file_name_for(&snapshot.name),
     };
-    let mut dialog = rfd::FileDialog::new();
+    let mut dialog = picker.dialog.clone();
     if let Some(parent) = previous.as_ref().and_then(|(_, target)| target.path().parent()) {
         dialog = dialog.set_directory(parent);
     }

@@ -107,6 +107,9 @@ pub(super) enum Template {
 
 #[derive(Debug, Default)]
 pub(super) struct ProjectFiles {
+    /// Do not keep a retired viewport alive between picker requests.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) picker_parent: std::sync::Weak<winit::window::Window>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) recent: crate::recent_projects::RecentProjects,
     #[cfg(not(target_arch = "wasm32"))]
@@ -427,6 +430,24 @@ impl ProjectFiles {
         self.job.is_some()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Offer direct path entry only after abandoning a project open.
+    pub(super) fn opening_project(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.operation == "open")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Describe the current desktop file job while Home disables competing operations.
+    pub(super) fn home_activity(&self) -> Option<&'static str> {
+        Some(match self.job.as_ref()?.operation {
+            "open" | "open_example" => "Opening project…",
+            "pick_template" | "new_from_template" => "Opening template…",
+            "import_kicad" => "Importing project…",
+            "save" => "Saving project…",
+            _ => "File operation in progress…",
+        })
+    }
+
     /// Release the closed project's save baseline and location, retaining recent files and job IDs.
     pub(super) fn release_project(&mut self) {
         self.saved = None;
@@ -471,6 +492,8 @@ impl ProjectFiles {
         let ctx = ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(not(test))]
+            let picker = native::Picker::new(self.picker_parent.upgrade());
             let active = self.project_directory(session).map(std::path::Path::to_owned);
             let remembered = self.open_picker_directory.clone();
             #[cfg(test)]
@@ -479,7 +502,7 @@ impl ProjectFiles {
                 .name("pcbcraft-open".to_owned())
                 .spawn(move || {
                     #[cfg(not(test))]
-                    let pick = native::pick_project_file;
+                    let pick = |directory: Option<&std::path::Path>| native::pick_project_file(&picker, directory);
                     #[cfg(test)]
                     let pick = |_: Option<&std::path::Path>| picked;
                     let _ = send.send(native::open([active.as_deref(), remembered.as_deref()], pick));
@@ -551,12 +574,14 @@ impl ProjectFiles {
     /// are; canceling the picker ends the job without a result.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn pick_template(&mut self, session: &Session, ctx: &egui::Context) -> Result<(), String> {
+        #[cfg(not(test))]
+        let picker = native::Picker::new(self.picker_parent.upgrade());
         let directory = self.template_directory.clone().or_else(|| self.open_picker_directory.clone());
         #[cfg(test)]
         let picked = self.open_project_source.take();
         self.start_template_job("pick_template", None, session.revision(), ctx, move || {
             #[cfg(not(test))]
-            let path = native::pick_template_file(directory.as_deref());
+            let path = native::pick_template_file(&picker, directory.as_deref());
             #[cfg(test)]
             let path = {
                 let _ = &directory;
@@ -633,6 +658,8 @@ impl ProjectFiles {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
         let ctx = ctx.clone();
+        #[cfg(not(test))]
+        let picker = native::Picker::new(self.picker_parent.upgrade());
         let destination = match &input {
             KiCadInput::Picker => None,
             KiCadInput::Paths { source, .. } => Some(source.display().to_string()),
@@ -648,7 +675,7 @@ impl ProjectFiles {
                         KiCadInput::Paths { source, board } => (source, board, None),
                         KiCadInput::Picker => {
                             #[cfg(not(test))]
-                            let pick = native::pick_kicad_source;
+                            let pick = || native::pick_kicad_source(&picker);
                             #[cfg(test)]
                             let pick = || picked.0;
                             let path = pick_if_import_active(&cancelled, pick);
@@ -659,7 +686,7 @@ impl ProjectFiles {
                                 && !path.with_extension("kicad_sch").try_exists().map_err(|error| format!("{}: {error}", path.display()))?
                             {
                                 #[cfg(not(test))]
-                                let pick = || native::pick_kicad_schematic(&path);
+                                let pick = || native::pick_kicad_schematic(&picker, &path);
                                 #[cfg(test)]
                                 let pick = || picked.1;
                                 let root = pick_if_import_active(&cancelled, pick);
@@ -716,11 +743,16 @@ impl ProjectFiles {
             #[cfg(not(test))]
             let send = Some(send);
             if let Some(send) = send {
+                let picker = if previous.is_some() && encoding.is_none() {
+                    native::Picker::default()
+                } else {
+                    native::Picker::new(self.picker_parent.upgrade())
+                };
                 let ctx = ctx.clone();
                 std::thread::Builder::new()
                     .name("pcbcraft-save".to_owned())
                     .spawn(move || {
-                        let _ = send.send(native::save(snapshot, previous, encoding));
+                        let _ = send.send(native::save(snapshot, previous, encoding, &picker));
                         ctx.request_repaint();
                     })
                     .map_err(|error| format!("Could not start saving the project: {error}"))?;
