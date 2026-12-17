@@ -11,7 +11,9 @@ A route is a run of segments with one width on one layer. Straightening joins tw
 of the route's own corners with at most one straight and one 45° piece. It keeps
 the result when the route gets shorter, or stays as long with fewer corners, and
 the new copper passes the same checks as a new track. It repeats until nothing
-improves, so running it again changes nothing.
+improves, for at most 16 passes over the selection, so running it again normally
+changes nothing. A long chain of routes where each one can only move after the
+next has moved can need a second run.
 
 These points stay where they are:
 
@@ -31,6 +33,7 @@ that another net holds in place stays as it is. Vias are not removed.
 | `own_zone` | Tracks that touch a zone of their own net. Other copper can divide the zone, and the track can be what joins the parts |
 | `divides_zone` | Tracks of a route whose shorter path would change the zones so that pads or vias they join come apart |
 | `unsupported_route` | Tracks in a loop, or in a route with too many contacts or too long to check |
+| `local_nets` | Tracks of a route whose segments are assigned to different board-local nets |
 
 When a route's old or shorter path reaches a zone, the zones are filled with the new tracks as a
 check. If that separates pads or vias that were joined, every selected route that reaches a zone

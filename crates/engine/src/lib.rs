@@ -9302,7 +9302,7 @@ impl Session {
     /// of copper geometry. On a board with circular tracks only the commands named by
     /// [`board::arc::lacks_support`] are refused; every other command runs there, and its own checks
     /// must see the arcs. Copper commands other than the copper edits refuse active teardrops.
-    /// Track merge and unroute refuse active
+    /// Track merge, straightening and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
     /// the writer because a configured run can leave copper out. The Specctra export writes no
     /// routed copper and reports arcs and teardrops among what it leaves out, so it runs on any

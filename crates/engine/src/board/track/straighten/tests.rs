@@ -425,8 +425,8 @@ fn a_route_that_holds_back_a_zone_stays() {
     assert_eq!(report["skipped"][0]["reason"], "divides_zone", "{report}");
 }
 
-/// While a schematic change to a net waits for Update PCB, its zone, its pair and its matching
-/// group still protect the copper the board has for it.
+/// While a schematic change to a net waits for Update PCB, its zone still protects the copper
+/// the board has for it, whether the tracks are selected or the net is the `target`.
 #[test]
 fn a_net_waiting_for_update_stays_protected() {
     let mut s = routed_fixture();
@@ -447,7 +447,53 @@ fn a_net_waiting_for_update_stays_protected() {
     let report = straighten(&mut s, &tracks);
     assert_eq!((&report["changed"], segments(&s)), (&json!(false), before), "{report}");
     assert_eq!(report["skipped"][0]["reason"], "own_zone", "{report}");
+    let by_net = run(&mut s, STRAIGHTEN_TRACKS, json!({"target":target,"dry_run":true}))["straighten_tracks"].clone();
+    let reasons: Vec<&Value> = by_net["skipped"].as_array().unwrap().iter().map(|skip| &skip["reason"]).collect();
+    assert!(reasons.contains(&&json!("own_zone")), "{by_net}");
     let net: Uuid = serde_json::from_value(target["net"].clone()).unwrap();
     let project = s.project().unwrap();
     assert_eq!(Accepted::new(project).unwrap().of(project, view(&s), net), [membership]);
+}
+
+/// Assign board-local nets to tracks: each entry is a net ID, its name and its tracks.
+fn assign_local_nets(s: &mut Session, nets: &[(u32, &str, &[Uuid])]) {
+    use crate::board::local_nets::{LocalNets, Row};
+    let mut project = s.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let mut rows = Vec::new();
+    for &(id, name, tracks) in nets {
+        rows.push(Row::Net { id, name: name.into() });
+        rows.extend(tracks.iter().map(|&object| Row::Copper { object, net: id }));
+    }
+    board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    s.open_snapshot(Arc::new(project));
+}
+
+/// When only a removed segment holds a route's board-local net, the straight replacement takes
+/// that net, so the copper keeps its authored assignment.
+#[test]
+fn a_removed_segment_passes_on_its_board_local_net() {
+    let mut s = routed_fixture();
+    let tracks = route(&mut s, &[p(0, 40), p(5, 40), p(5, 46), p(12, 46), p(12, 40), p(20, 40)]);
+    assign_local_nets(&mut s, &[(1, "LOCAL", &tracks[2..3])]);
+    let report = straighten(&mut s, &tracks);
+    assert_eq!(report["changed"], true, "{report}");
+    assert_eq!(report["nets"][0]["name"], "LOCAL", "{report}");
+    let left = view(&s).tracks().to_vec();
+    assert_eq!(left.len(), 1);
+    assert!(s.project().unwrap().board.local_nets.copper(left[0].id).is_some(), "the replacement keeps the net");
+}
+
+/// Two board-local nets with one name are listed apart, each with its own totals.
+#[test]
+fn nets_of_one_name_are_totalled_apart() {
+    let mut s = routed_fixture();
+    let first = route(&mut s, &[p(0, 40), p(5, 40), p(5, 46), p(12, 46), p(12, 40), p(20, 40)]);
+    let second = route(&mut s, &[p(0, 60), p(5, 60), p(5, 66), p(12, 66), p(12, 60), p(20, 60)]);
+    assign_local_nets(&mut s, &[(1, "SAME", &first[..]), (2, "SAME", &second[..])]);
+    let tracks: Vec<Uuid> = first.iter().chain(&second).copied().collect();
+    let report = straighten(&mut s, &tracks);
+    let nets = report["nets"].as_array().unwrap();
+    assert_eq!(nets.len(), 2, "{report}");
+    assert!(nets.iter().all(|net| net["name"] == "SAME" && net["after"]["segments"] == 1), "{report}");
 }

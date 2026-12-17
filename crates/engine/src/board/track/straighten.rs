@@ -5,7 +5,8 @@
 //! between. Between two fixed points the planner joins two of the route's own corners with at
 //! most one straight and one 45° leg, and keeps the result when it is shorter, or as short with
 //! fewer corners, and clear of everything else. It repeats over all selected routes until none
-//! can improve, so running the command again changes nothing.
+//! can improve, or for at most [`MAX_ROUNDS`] passes. Running the command again then changes
+//! nothing, unless the cap stopped a long chain of routes that each waited for the next to move.
 //!
 //! Other nets and parts never move. When new copper crosses a zone, the zones are filled with it
 //! and a route that would separate pads or vias the copper joined before stays as it is. Locked tracks, differential pairs and length-matched nets
@@ -15,6 +16,7 @@ use super::{
     merge::PreparedMerge,
     *,
 };
+use crate::board::local_nets::LocalNets;
 use crate::board::{
     clearance::{ClearanceQuery, ObjectKind, index::Tree},
     drc::Outline,
@@ -203,6 +205,10 @@ struct Placed {
 }
 
 impl Placed {
+    /// Index each route by its layer and the box around its original points, and record the
+    /// widest track and the largest clearance of any route. [`Self::near`] widens its search by
+    /// those two, so the index holds while every new path stays within the box of the points it
+    /// joins; a change that lets a shortcut leave that box, or widen a track, needs a new index.
     fn new(routes: &[Route], chains: &Chains, query: &ClearanceQuery) -> Self {
         let mut placed = Self::default();
         let mut boxes: BTreeMap<Uuid, (Vec<usize>, Vec<[f64; 4]>)> = BTreeMap::new();
@@ -460,6 +466,9 @@ enum Skip {
     DividesZone,
     /// The track is part of a loop or of a route too long to check.
     Unsupported,
+    /// The route's segments carry different board-local net assignments, which one shorter
+    /// route could not all keep.
+    LocalNets,
 }
 
 impl Skip {
@@ -472,6 +481,7 @@ impl Skip {
             Self::OwnZone => "own_zone",
             Self::DividesZone => "divides_zone",
             Self::Unsupported => "unsupported_route",
+            Self::LocalNets => "local_nets",
         }
     }
 }
@@ -569,11 +579,16 @@ impl Reserved {
 }
 
 /// The tracks a request addresses: an explicit list, or every track of one net.
+///
+/// A persistent net `target` of this project takes the board copper accepted for it, so a net
+/// whose schematic change waits for Update PCB is addressed as its selected tracks would be.
+/// A target that resolves to no copper fails as [`crate::board::power::resolve_net_membership`] does.
 fn addressed(
     project: &Project,
     view: BoardView<'_>,
     query: &ClearanceQuery,
     chains: &Chains,
+    accepted: &Accepted,
     params: &Value,
 ) -> Result<BTreeSet<usize>, CommandError> {
     match (params.get("tracks"), params.get("target")) {
@@ -586,8 +601,17 @@ fn addressed(
             Ok(chains.tracks.iter().filter(|(_, track)| listed.contains(&track.id)).map(|(&index, _)| index).collect())
         }
         (None, Some(target)) => {
-            let (membership, _) = crate::board::power::resolve_net_membership(project, view, &ClassTarget::parse(target)?)?;
-            let on_net = |index: &usize| query.objects()[*index].intended_nets.contains(&membership);
+            let target = ClassTarget::parse(target)?;
+            let resolved = crate::board::power::resolve_net_membership(project, view, &target);
+            let memberships = match &target {
+                ClassTarget::Persistent { project: owner, scope, net } if *owner == project.id && *scope == project.net_scope() => {
+                    // Includes the resolved membership when the net resolves.
+                    let accepted = accepted.of(project, view, *net);
+                    if accepted.is_empty() { vec![resolved?.0] } else { accepted }
+                }
+                _ => vec![resolved?.0],
+            };
+            let on_net = |index: &usize| query.objects()[*index].intended_nets.iter().any(|net| memberships.contains(net));
             Ok(chains.tracks.keys().copied().filter(on_net).collect())
         }
         _ => Err(CommandError::InvalidParams("give either tracks or target".into())),
@@ -660,29 +684,50 @@ fn records(chains: &Chains, route: &Route) -> Result<Records, CommandError> {
 
 /// The records a plan changes, and the net totals before and after it.
 struct Edit {
-    nets: BTreeMap<Option<String>, (Totals, Totals)>,
+    /// Totals before and after for each net, keyed by its display name and then by the
+    /// memberships it resolves to, so two nets of one name stay apart. Copper without a
+    /// membership shares one row.
+    nets: BTreeMap<(Option<String>, Vec<usize>), (Totals, Totals)>,
     removed: BTreeSet<Uuid>,
     kept: BTreeMap<Uuid, Track>,
     /// New tracks, each with the original whose net it inherits.
     fresh: Vec<(Track, Uuid)>,
+    /// Kept records that take the board-local net of a removed original, because no record of
+    /// their route keeps an assigned ID.
+    carried: BTreeMap<Uuid, Uuid>,
 }
 
 impl Edit {
     /// Compare the planned routes with the tracks they come from.
-    async fn new(view: BoardView<'_>, query: &ClearanceQuery, chains: &Chains, routes: &[Route]) -> Result<Self, CommandError> {
-        let mut edit = Self { nets: BTreeMap::new(), removed: BTreeSet::new(), kept: BTreeMap::new(), fresh: Vec::new() };
+    ///
+    /// A changed route whose board-local net assignment was held only by removed segments passes
+    /// it on: every new record without an assignment of its own takes it from such a segment, so
+    /// the copper keeps its authored net. Routes with more than one assignment were left out when
+    /// the tracks were chosen ([`Skip::LocalNets`]).
+    async fn new(view: BoardView<'_>, query: &ClearanceQuery, chains: &Chains, routes: &[Route], local: &LocalNets) -> Result<Self, CommandError> {
+        let mut edit = Self { nets: BTreeMap::new(), removed: BTreeSet::new(), kept: BTreeMap::new(), fresh: Vec::new(), carried: BTreeMap::new() };
         for route in routes {
             yield_unit().await;
             let members = &chains.units[&route.unit].members;
             let stored = || members.iter().map(|member| chains.tracks[&member.0].clone());
-            let (before, after) = edit.nets.entry(query.objects()[route.unit].net.clone()).or_default();
+            let object = &query.objects()[route.unit];
+            let (before, after) = edit.nets.entry((object.net.clone(), object.intended_nets.clone())).or_default();
             before.0.extend(stored());
             if !route.changed {
                 after.0.extend(stored());
                 continue;
             }
-            let records = records(chains, route)?;
+            let mut records = records(chains, route)?;
             after.0.extend(records.kept.iter().chain(records.fresh.iter().map(|(track, _)| track)).cloned());
+            let carrier = members.iter().map(|member| chains.tracks[&member.0].id).find(|&id| local.copper(id).is_some());
+            if let Some(carrier) = carrier
+                && records.kept.iter().all(|track| local.copper(track.id).is_none())
+            {
+                edit.carried.extend(records.kept.iter().map(|track| (track.id, carrier)));
+                for (_, original) in &mut records.fresh {
+                    *original = carrier;
+                }
+            }
             edit.removed.extend(members.iter().map(|member| chains.tracks[&member.0].id));
             for track in records.kept {
                 edit.removed.remove(&track.id);
@@ -704,7 +749,8 @@ impl Edit {
                 tracks.push(self.kept.get(&track.id).unwrap_or(track).clone());
             }
         }
-        let origins: BTreeMap<Uuid, Uuid> = self.fresh.iter().map(|(track, original)| (track.id, *original)).collect();
+        let mut origins: BTreeMap<Uuid, Uuid> = self.fresh.iter().map(|(track, original)| (track.id, *original)).collect();
+        origins.extend(&self.carried);
         tracks.extend(self.fresh.iter().map(|(track, _)| track.clone()));
         let mut vias = project.board.vias.clone();
         validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
@@ -793,13 +839,20 @@ pub(super) async fn prepare(
 
     let mut skipped: BTreeMap<Skip, Vec<Uuid>> = BTreeMap::new();
     let mut selected = BTreeSet::new();
+    // Whether the route `unit` holds segments assigned to different board-local nets.
+    let mixed_local_nets = |unit: usize| {
+        let members = chains.units.get(&unit).map_or(&[][..], |chain| &chain.members[..]);
+        let local = &project.board.local_nets;
+        members.iter().filter_map(|member| local.copper(chains.tracks[&member.0].id)).collect::<BTreeSet<_>>().len() > 1
+    };
     let reserved = Reserved::new(project, view, query, &accepted)?;
-    for index in addressed(project, view, query, &chains, params)? {
+    for index in addressed(project, view, query, &chains, &accepted, params)? {
         yield_unit().await;
         let track = &chains.tracks[&index];
         let skip = if track.locked { Some(Skip::Locked) } else { reserved.skip(&query.objects()[index]) };
         let unsupported = || chains.unsupported.contains(&index) || !chains.units.contains_key(&chains.owner[index]);
         let skip = skip.or_else(|| unsupported().then_some(Skip::Unsupported));
+        let skip = skip.or_else(|| mixed_local_nets(chains.owner[index]).then_some(Skip::LocalNets));
         let skip = skip.or_else(|| scene.reaches_own_zone(index, &[track.start, track.end]).then_some(Skip::OwnZone));
         match skip {
             Some(skip) => skipped.entry(skip).or_default().push(track.id),
@@ -825,7 +878,7 @@ pub(super) async fn prepare(
                 break;
             }
         }
-        let edit = Edit::new(view, query, &chains, &routes).await?;
+        let edit = Edit::new(view, query, &chains, &routes, &project.board.local_nets).await?;
         if changed.is_empty() {
             break (edit, None);
         }
@@ -847,7 +900,7 @@ pub(super) async fn prepare(
 
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let rows: Vec<Value> =
-        edit.nets.iter().map(|(name, (before, after))| json!({"name": name, "before": before.value(), "after": after.value()})).collect();
+        edit.nets.iter().map(|((name, _), (before, after))| json!({"name": name, "before": before.value(), "after": after.value()})).collect();
     let skipped: Vec<Value> = skipped.iter().map(|(skip, tracks)| json!({"reason": skip.reason(), "tracks": tracks})).collect();
     let mut after: Vec<Value> = edit.kept.values().map(Track::inspect).collect();
     after.extend(edit.fresh.iter().map(|(track, _)| {

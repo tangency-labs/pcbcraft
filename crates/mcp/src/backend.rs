@@ -765,7 +765,9 @@ fn read_command_keeps_result(id: &str) -> bool {
 }
 
 /// Whether an `engine.execute` call with `inspect: false` suppresses the trailing inspection
-/// and runs [`Session::execute_without_inspection`].
+/// and runs [`Session::execute_without_inspection`], which replies with the revision only.
+/// Previews, read commands and the commands listed below answer with their own report, such as
+/// [`pcbcraft_engine::STRAIGHTEN_TRACKS`]'s per-net change, so `inspect: false` keeps that report.
 fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
     let pair_preview = matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
         && params["params"]["dry_run"].as_bool() == Some(true);

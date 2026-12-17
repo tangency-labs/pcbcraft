@@ -264,8 +264,8 @@ lost reference would be refused with `remap_required` or `would_lose` and
 `pcb.straighten_tracks` takes an explicit `board`, `expected_revision` and either
 `tracks` (unique UUIDs) or `target` (a net class target, for every track of that net),
 and removes detours and needless corners in one undo step. With `dry_run` true it only
-reports. The result is `revision` plus `straighten_tracks`: `nets` with `before` and
-`after` objects of `length_nm`, `corners` and `segments`, the `removed`, `reshaped` and
+reports. The result is `revision` plus `straighten_tracks`: `nets`, one entry per net
+(nets that share a name are listed apart), with `name` and `before` and `after` objects of `length_nm`, `corners` and `segments`, the `removed`, `reshaped` and
 `added` UUIDs, `after` track records, `skipped` tracks with a `reason`, `changed` and
 `dry_run`. A dry run leaves `added` empty and gives new tracks no `id`. See
 [Straighten tracks](../pcb/straighten-tracks.md).
