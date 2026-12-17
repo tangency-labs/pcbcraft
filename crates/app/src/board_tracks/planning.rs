@@ -677,6 +677,23 @@ mod tests {
         (s, view, draft)
     }
 
+    /// Radius alone changes the live cache key; transient arc IDs do not change it on repaint.
+    #[test]
+    fn rounded_route_cache_key_tracks_the_displayed_radius() {
+        let (_, _, mut draft) = fixture();
+        draft.points.extend([Point { x_nm: 10_000_000, y_nm: 0 }, Point { x_nm: 10_000_000, y_nm: 10_000_000 }]);
+        let mut state = State { draft: Some(draft), width_nm: 250_000, ..Default::default() };
+        state.corner_radius.select(4_000_000).unwrap();
+        let rounded = state.live_route_preview().unwrap();
+        assert_eq!(rounded.arcs.len(), 1);
+        assert_eq!(rounded.segments[0].2.x_nm, 6_000_000);
+        assert_eq!(rounded, state.live_route_preview().unwrap());
+        state.corner_radius.select(1_000_000).unwrap();
+        let smaller = state.live_route_preview().unwrap();
+        assert_eq!(smaller.tip, rounded.tip);
+        assert_ne!(smaller, rounded);
+    }
+
     /// The checkbox revokes old previews, follows the request/commit, and cannot alter fixed vertices.
     #[test]
     fn same_net_merge_policy_is_captured_and_locked_with_the_gesture() {

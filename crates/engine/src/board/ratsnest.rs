@@ -85,12 +85,37 @@ pub struct Ratsnest {
 pub struct RoutePreview {
     /// Preview track segments: `(layer_id, start, end, width_nm)`.
     pub segments: Vec<(Uuid, Point, Point, i64)>,
+    /// Resolved corner arcs, with transient identities removed for cache equality.
+    pub arcs: Vec<super::arc::ArcTrack>,
     /// Preview through-vias: `(position, diameter_nm)`.
     pub vias: Vec<(Point, i64)>,
     /// Active tip of the route (the current end of the preview path).
     pub tip: Point,
     /// Layer of the active tip, used when the route has no segment yet.
     pub tip_layer: Option<Uuid>,
+}
+
+impl RoutePreview {
+    /// Replace sharp legs with their straight remainders and analytic arcs using the same
+    /// radius reductions as the route painter. Generated IDs are not part of the geometry.
+    pub fn round_corners(&mut self, radius_nm: i64, known: &[(usize, i64)]) {
+        let tracks: Vec<_> = self
+            .segments
+            .iter()
+            .map(|&(layer, start, end, width_nm)| super::track::Track { id: Uuid::nil(), locked: false, layer, start, end, width_nm })
+            .collect();
+        let rounded = super::round_corners::route::preview(&tracks, radius_nm, known);
+        self.segments = rounded.segments.into_iter().flatten().map(|track| (track.layer, track.start, track.end, track.width_nm)).collect();
+        self.arcs = rounded
+            .arcs
+            .into_iter()
+            .map(|(vertex, mut arc)| {
+                // Arc validation requires a non-nil identity, even for transient geometry.
+                arc.id = Uuid::from_u128(vertex as u128 + 1);
+                arc
+            })
+            .collect();
+    }
 }
 
 /// Exact 129-bit squared Euclidean distance `(carry, low)` for arbitrary `i64` coordinates.
@@ -160,7 +185,7 @@ impl BoardView<'_> {
     }
 
     /// Recompute exact Euclidean MST airwires for one accepted net with an uncommitted active
-    /// route preview. Islands of `net` contacted by the preview's segments or vias merge live,
+    /// route preview. Islands of `net` contacted by the preview's segments, arcs or vias merge live,
     /// and the active route tip acts as a live anchor on the merged island so airwires rubber-band
     /// and disappear before the route is committed. Legacy markers and unconfigured pads remain
     /// logical endpoints, but their centers are not copper contacts. On a pads-only board, start
@@ -201,9 +226,13 @@ impl BoardView<'_> {
 
         // Build exact copper contact primitives for every preview segment and via.
         let mut preview_shapes: Vec<(Option<Uuid>, Point, Point, bool, PadContour)> =
-            Vec::with_capacity(preview.segments.len() + preview.vias.len() + 1);
+            Vec::with_capacity(preview.segments.len() + preview.arcs.len() + preview.vias.len() + 1);
         for &(layer, start, end, width_nm) in &preview.segments {
             preview_shapes.push((Some(layer), start, end, width_nm > 0, PadContour::capsule(start, end, width_nm.max(0) as f64 / 2.0)));
+        }
+        for arc in &preview.arcs {
+            let geometry = ArcGeometry::from_track(arc)?;
+            preview_shapes.push((Some(arc.layer), arc.start, arc.end, true, PadContour::from_arc(geometry)));
         }
         for &(pos, diameter_nm) in &preview.vias {
             preview_shapes.push((None, pos, pos, diameter_nm > 0, PadContour::capsule(pos, pos, diameter_nm.max(0) as f64 / 2.0)));

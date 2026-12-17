@@ -989,7 +989,11 @@ impl State {
             .collect();
         let vias = route.changes.iter().filter_map(|(at, _)| route.path.get(*at).copied().map(|pos| (pos, self.via_diameter_nm))).collect();
         let tip_layer = Uuid::try_parse(&draft.layer).ok();
-        Some(pcbcraft_engine::board::ratsnest::RoutePreview { segments, vias, tip, tip_layer })
+        let mut preview = pcbcraft_engine::board::ratsnest::RoutePreview { segments, arcs: Vec::new(), vias, tip, tip_layer };
+        if let Some(radius) = self.corner_radius.requested() {
+            preview.round_corners(radius, self.known_corners(&route.path));
+        }
+        Some(preview)
     }
     /// Whether a tool, unfinished route or accepted pending commit owns canvas input.
     pub(super) fn busy(&self) -> bool {
