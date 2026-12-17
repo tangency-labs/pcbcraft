@@ -4,7 +4,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, ScopedJoinHandle, Thread},
@@ -93,11 +93,19 @@ enum RequestDecision {
     Committing,
 }
 
+/// A successful channel send does not guarantee the socket still wants the answer.
+#[derive(Clone, Copy)]
+enum ReplyEvent {
+    EditorCancelled = 1,
+    SocketAbandoned = 2,
+}
+
 /// Serialize server cancellation and publication authorization. Never hold this lock while
 /// preparing an edit, publishing it, waiting for a response or talking to the peer.
 #[derive(Default)]
 struct RequestAuthority {
     trace: crate::diagnostics::RequestTrace,
+    reply_events: AtomicU8,
     decision: Mutex<RequestDecision>,
     setup_upload: Mutex<Option<SetupUpload>>,
 }
@@ -133,6 +141,17 @@ impl Drop for SetupUploadPermit {
 }
 
 impl RequestAuthority {
+    /// The second distinct event records the cancellation, even if the reply is
+    /// buffered. A socket that handles a reply logs its own result instead.
+    fn note_reply(&self, event: ReplyEvent) {
+        let bit = event as u8;
+        // Only the bits are shared. No other data is published by this handoff.
+        let previous = self.reply_events.fetch_or(bit, Ordering::Relaxed);
+        if previous != 0 && previous & bit == 0 {
+            self.trace.cancelled();
+        }
+    }
+
     /// Whether this request holds the shared expanded-request budget.
     fn has_setup_upload(&self) -> bool {
         self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
@@ -360,10 +379,10 @@ impl Request {
         let Request { body, reply, authority, .. } = self;
         drop(body);
         authority.finish_setup_upload();
-        if let Err(mpsc::TrySendError::Disconnected(response)) = reply.try_send(response)
-            && response["code"] == ErrorCode::Cancelled.as_str()
-        {
-            authority.trace.cancelled();
+        let cancelled = response["code"] == ErrorCode::Cancelled.as_str();
+        let _ = reply.try_send(response);
+        if cancelled {
+            authority.note_reply(ReplyEvent::EditorCancelled);
         }
     }
 }
@@ -551,6 +570,7 @@ impl LiveControl {
 
     /// Bind the endpoint with explicit waits and optional direct-request timing sink.
     fn start_with_waits_and_timing(ctx: &egui::Context, wait: Waits, timing_sink: Option<TimingSink>) -> io::Result<Self> {
+        crate::diagnostics::revoke_pending_clear()?;
         let listener = Listener::bind(0)?;
         listener.set_nonblocking(true)?;
         let port = listener.port()?;
@@ -2117,7 +2137,11 @@ fn serve_peer(
             // requests may already be running on the editor thread: close without a reply so the
             // client reports `no_reply` and inspects before retrying.
             if deferred {
-                let answer = response.try_recv().unwrap_or_else(|_| expired_reply(command.as_deref(), budget));
+                let answer = response.try_recv().unwrap_or_else(|_| {
+                    // A synthetic timeout answers the client without consuming the editor reply.
+                    authority.note_reply(ReplyEvent::SocketAbandoned);
+                    expired_reply(command.as_deref(), budget)
+                });
                 let editor_timing = request_timing
                     .as_ref()
                     .map_or_else(EditorTiming::default, |t| t.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot());
@@ -2164,6 +2188,9 @@ fn serve_peer(
                 break;
             }
         }
+    }
+    if !answered {
+        authority.note_reply(ReplyEvent::SocketAbandoned);
     }
     if !answered && let Some(timing) = &request_timing {
         // Closed without a reply: still one record, so abandoned and expired requests count.
@@ -4448,6 +4475,28 @@ pub(crate) mod timing_tests {
             Connection::connect(endpoint.port, &endpoint.token, json!({"method":"project.inspect","params":{}}), Duration::from_secs(5)).unwrap();
         assert!(client.receive(4096).map_or(true, |reply| reply.is_none()));
         assert!(endpoint.poll().unwrap().is_none());
+        let check = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::CHECK_DESIGN,"params":{}}});
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, check, Duration::from_secs(5)).unwrap();
+        assert_eq!(client.receive(4096).unwrap().unwrap()["code"], "cancelled");
+        assert!(endpoint.poll().unwrap().is_none());
+        // Keep the receiver alive in both orders so try_send succeeds. The third
+        // request follows the normal delivery path and must not log a late cancellation.
+        for order in ["editor_first", "socket_first", "delivered"] {
+            let (request, receiver) = Request::local(json!({}), Instant::now(), 0);
+            let authority = Arc::clone(&request.authority);
+            if order == "socket_first" {
+                authority.note_reply(ReplyEvent::SocketAbandoned);
+            }
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "expired")));
+            if order == "editor_first" {
+                authority.note_reply(ReplyEvent::SocketAbandoned);
+            }
+            let reply = receiver.try_recv().unwrap();
+            assert_eq!(reply["code"], "cancelled");
+            if order == "delivered" {
+                authority.trace.result(&reply);
+            }
+        }
         guard
     }
 
