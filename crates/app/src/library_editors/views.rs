@@ -157,17 +157,10 @@ impl PcbApp {
             });
         if let Some(view) = pending
             && self.views.view(view).is_some_and(|view| view.definition == Some(id))
-            && let Some(host) = self.views.owner(view)
+            // A pane parked by a collapsed split has no owner; reopen it below instead.
+            && self.views.owner(view).is_some()
         {
-            self.home = false;
-            if host == self.views.host {
-                self.activate_editor(ctx, view);
-            } else if let Some(layout) = self.views.hosts.get_mut(&host) {
-                layout.focused = view;
-                layout.layout.activate(view);
-            }
-            self.bind_library_view(view);
-            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
+            self.focus_definition_view(ctx, view);
         } else {
             self.message = self.place_library_document(ctx, id, Placement::Here).err();
             if let Some(doc) = self.library_editors.documents.get_mut(&id)
@@ -344,6 +337,19 @@ impl PcbApp {
     pub(crate) fn sync_library_focus(&mut self) {
         let id = if self.home && self.views.host == self.views.main { None } else { self.bind_library_view(self.views.active.id()) };
         self.library_editors.active = id;
+    }
+    /// Bring an existing definition pane to the front in whichever window shows it.
+    pub(super) fn focus_definition_view(&mut self, ctx: &Context, view: ViewId) {
+        let Some(host) = self.views.owner(view) else { return };
+        self.home = false;
+        if host == self.views.host {
+            self.activate_editor(ctx, view);
+        } else if let Some(layout) = self.views.hosts.get_mut(&host) {
+            layout.focused = view;
+            layout.layout.activate(view);
+        }
+        self.bind_library_view(view);
+        ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
     }
     /// Place an existing definition through the same pane/window layout as project editors.
     /// The old project target stays parked in that pane, and neither placement nor closing a

@@ -270,6 +270,8 @@ impl PcbApp {
         let update = self.update_version_owned();
         let preferences_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(crate::keymap::ASSISTANT_TOGGLE);
+        let draw_views = self.view_controls();
+        let mut strip = None;
         shell::app_bar(
             ui,
             Some(title),
@@ -279,9 +281,12 @@ impl PcbApp {
             |ui| {
                 menu::file(ui, |ui| self.file_menu(ui));
             },
-            |_| {},
+            |ui| strip = draw_views(ui),
             |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
+        }
         if home {
             self.show_home();
             if !main {
@@ -431,7 +436,7 @@ impl PcbApp {
             "Parts Library",
             &["Manage", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 let rows = if shown == 0 { &tools[..] } else { &layouts[..] };
@@ -547,7 +552,6 @@ impl PcbApp {
         if let Some(state) = self.views.active.library.as_mut() {
             state.tab = tab;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }

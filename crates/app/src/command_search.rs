@@ -10,7 +10,7 @@ use pcbcraft_engine::command_search::{SearchableCommand, search_commands};
 use pcbcraft_mcp::live::call_editor;
 use serde_json::{Value, json};
 
-use crate::{Dialog, PcbApp, editor_view::ViewId, live_control::LiveEditor};
+use crate::{Dialog, PcbApp, editor_view::ViewId, live_editor::LiveEditor};
 
 /// The most the result list takes before it scrolls: eight rows, as the toolkit draws them.
 const ROWS_HEIGHT: f32 = 8.0 * 38.0;
@@ -283,7 +283,7 @@ impl PcbApp {
 
     /// Run `entry` with `params` as an MCP `execute` call through the live dispatcher, after
     /// filling in what the window's own controls give it: the current revision, the focused
-    /// view, the auto-heal preference and the focused sheet (see [`Self::window_defaults`]).
+    /// view, the auto-heal and keep-wires preferences and the focused sheet (see [`Self::window_defaults`]).
     /// Values already given are kept. Returns the dispatcher's refusal or failure message.
     fn run_searched_command(&mut self, ctx: &Context, entry: &Entry, mut params: Value) -> Result<(), String> {
         if let Some(object) = params.as_object_mut() {

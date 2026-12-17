@@ -324,7 +324,7 @@ impl PcbApp {
             "Manufacturing",
             &["Review", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 if shown == 0 {
@@ -368,7 +368,6 @@ impl PcbApp {
             }
             None => {}
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }

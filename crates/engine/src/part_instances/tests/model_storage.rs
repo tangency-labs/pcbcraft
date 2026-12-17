@@ -15,6 +15,8 @@ use std::{
     },
 };
 
+mod model_states;
+
 const SET: &str = "project.set_model_storage";
 const BODY: &[u8] = b"ISO-10303-21;\n/* body */\nEND-ISO-10303-21;\n";
 const TALL: &[u8] = b"ISO-10303-21;\n/* tall */\nEND-ISO-10303-21;\n";
@@ -599,7 +601,7 @@ fn simulation_sources_and_embedded_models_save_and_reopen_together() {
     assert_eq!(manifest["format"], "pcbcraft-container/4");
     let unpacked = decode_packed(&packed).unwrap();
     assert_eq!(unpacked.documents, native);
-    assert_eq!(simulation_sources(&unpacked.project), vec![settings.clone()]);
+    assert_eq!(simulation_sources(&unpacked.project), vec![settings]);
     assert_eq!(encode_packed(unpacked.project).unwrap(), packed);
     session
         .apply(crate::net_labels::ADD, &json!({"name":"${PROJECTNAME}","style":"local","x_nm":0,"y_nm":0,"expected_revision":session.revision()}))

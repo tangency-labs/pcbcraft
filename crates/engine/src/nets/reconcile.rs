@@ -4,7 +4,7 @@ use super::{
     Anchor, AnchorKind, Appearance, Lineage, MAX_RECORDS, Pair, PairState, Record, Registry, Retirement, Scope, State,
     graph::{Graph, Network},
 };
-use crate::{CommandError, Project, Terminal, WireEndpoint, board::update::SourceCapture};
+use crate::{CommandError, Project, Terminal, WireEndpoint, board::update::SourceCapture, schematic::Connectivity};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -31,7 +31,7 @@ fn source_capture(capture: &mut Option<SourceCapture>, before: &Project) -> Resu
     if let Some(capture) = capture {
         return Ok(capture.clone());
     }
-    let saved = crate::board::update::capture_source(before)?;
+    let saved = crate::phase_timing::timed("source_capture", || crate::board::update::capture_source(before))?;
     *capture = Some(saved.clone());
     Ok(saved)
 }
@@ -49,13 +49,24 @@ pub(super) fn requalify(records: &mut Registry, scope: Scope) {
     }
 }
 
-/// Choose only unique persisted anchor evidence, never largest membership or traversal order.
-fn continuation(record: &Record, targets: &[usize], after: &Graph, relocated: &BTreeMap<Anchor, Anchor>) -> Option<usize> {
+/// Choose only unique persisted anchor or name evidence, never largest membership or traversal order.
+///
+/// A sole target continues the net, and so does the branch holding the stored primary. When the
+/// primary is lost, the one branch that still carries the net's authored name (its surviving
+/// same-name labels, ports or power symbols) continues it, even if a stored fallback terminal went
+/// to an unnamed branch: fallbacks are not refreshed when labels join, so a lone fallback can be a
+/// pin that left with the deleted label. Otherwise the one branch holding every surviving fallback
+/// continues the net, and anything else stays ambiguous.
+fn continuation(record: &Record, names: &BTreeSet<String>, targets: &[usize], after: &Graph, relocated: &BTreeMap<Anchor, Anchor>) -> Option<usize> {
     if targets.len() == 1 {
         return targets.first().copied();
     }
     let lookup = |anchor: &Anchor| after.network(anchor).or_else(|| relocated.get(anchor).and_then(|mapped| after.network(mapped)));
     if let Some(index) = lookup(&record.primary).filter(|index| targets.contains(index)) {
+        return Some(index);
+    }
+    let mut named = targets.iter().copied().filter(|index| !after.networks[*index].names.is_disjoint(names));
+    if let (Some(index), None) = (named.next(), named.next()) {
         return Some(index);
     }
     let fallbacks: BTreeSet<_> = record.fallbacks.iter().filter_map(lookup).filter(|index| targets.contains(index)).collect();
@@ -106,8 +117,10 @@ fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scop
     }
     for group in before.board.matching_groups.iter() {
         for member in &group.members {
-            let crate::board::matching_groups::Member::Net { net } = member;
-            ids.insert(*net);
+            // Path members address pads, not nets, so only net members name an identity here.
+            if let crate::board::matching_groups::Member::Net { net } = member {
+                ids.insert(*net);
+            }
         }
     }
     ids
@@ -400,11 +413,11 @@ impl Project {
     /// Reconcile nets while following explicit old-to-new anchor relocations (for example a
     /// surviving net label whose occurrence changed when its child sheet merged into its parent).
     pub(crate) fn reconcile_nets_with_anchors(&mut self, before: Option<&Project>, relocated: &BTreeMap<Anchor, Anchor>) -> Result<(), CommandError> {
-        self.reconcile_registry(before, relocated)?;
+        crate::phase_timing::timed("registry", || self.reconcile_registry(before, relocated))?;
         if let Some(before) = before.filter(|before| before.same_document(self))
             && !Arc::ptr_eq(&before.net_registry, &self.net_registry)
         {
-            self.follow_retired_nets(&before.net_registry);
+            crate::phase_timing::timed("follow_retired", || self.follow_retired_nets(&before.net_registry));
         }
         Ok(())
     }
@@ -432,16 +445,24 @@ impl Project {
         }
         #[cfg(test)]
         crate::annotation::tests::count_work(|work| work.reconcile_graphs += 1);
-        let mut old = Graph::build(before).map_err(CommandError::InvalidParams)?;
+        let mut old = crate::phase_timing::timed("graph_before", || Graph::build(before)).map_err(CommandError::InvalidParams)?;
         #[cfg(test)]
         crate::annotation::tests::count_work(|work| work.reconcile_graphs += 1);
-        let after = Graph::build(self).map_err(CommandError::InvalidParams)?;
-        let mut registry = (*before.net_registry).clone();
+        // Build the wiring once. Its display names depend on the registry, so they are assigned
+        // only when the registry is final. Only wiring built here is trusted for that: with a
+        // graph that was cached before this call, the result is rebuilt and validated in full.
+        let topology = self.named_graph.get().is_none().then(|| crate::phase_timing::timed("topology", || self.build_net_topology(None)));
+        let after = crate::phase_timing::timed("graph_after", || match &topology {
+            Some(topology) => Graph::build_over(self, topology),
+            None => Graph::build(self),
+        })
+        .map_err(CommandError::InvalidParams)?;
+        let mut registry = crate::phase_timing::timed("registry_clone", || (*before.net_registry).clone());
         if old_scope != scope {
             old.requalify(scope);
             requalify(&mut registry, scope);
         }
-        if old.networks == after.networks {
+        if crate::phase_timing::timed("networks_equal", || old.networks == after.networks) {
             let mut explicit = (*self.net_registry).clone();
             if old_scope != scope {
                 requalify(&mut explicit, scope);
@@ -454,18 +475,21 @@ impl Project {
             if explicit != *self.net_registry {
                 self.net_registry = Arc::new(explicit);
             }
+            let fresh = topology.is_some();
             if identity_changed {
-                self.invalidate_net_presentation();
+                self.rename_net_presentation(topology);
+            } else {
+                self.cache_net_presentation(topology);
             }
-            self.net_registry.validate(self).map_err(CommandError::InvalidParams)?;
-            return Ok(());
+            return self.validate_reconciled(fresh.then_some(&after));
         }
         if !Arc::ptr_eq(&self.net_registry.pairs, &registry.pairs) && self.net_registry.pairs != registry.pairs {
             return Err(CommandError::InvalidParams("Differential pair edits cannot accompany net topology changes.".into()));
         }
-        before.net_registry.validate(before).map_err(CommandError::InvalidParams)?;
-        let plan = super::numbering::plan(&registry, &old.networks).map_err(CommandError::InvalidParams)?;
-        adopt_numbers(&mut registry, &old, &plan)?;
+        crate::phase_timing::timed("validate_before", || before.net_registry.validate_source(before)).map_err(CommandError::InvalidParams)?;
+        let plan =
+            crate::phase_timing::timed("numbering", || super::numbering::plan(&registry, &old.networks)).map_err(CommandError::InvalidParams)?;
+        crate::phase_timing::timed("adopt_numbers", || adopt_numbers(&mut registry, &old, &plan))?;
         let mut by_source = BTreeMap::<usize, Record>::new();
         for record in registry.records.as_slice() {
             if matches!(record.state, State::Active {}) {
@@ -501,7 +525,8 @@ impl Project {
                 sources[*branch].push(index);
             }
         }
-        let chosen: BTreeMap<_, _> = by_source.iter().map(|(index, r)| (r.id, continuation(r, &targets[*index], &after, relocated))).collect();
+        let chosen: BTreeMap<_, _> =
+            by_source.iter().map(|(index, r)| (r.id, continuation(r, &old.networks[*index].names, &targets[*index], &after, relocated))).collect();
         let mut result: BTreeMap<_, _> = registry.records.iter().map(|r| (r.id, r.clone())).collect();
         let mut ids = registry.reserved_ids();
         let mut assigned = vec![None; after.networks.len()];
@@ -602,26 +627,59 @@ impl Project {
         }
         let pairs = reconcile_pairs(registry.pairs, &result, &by_source, &assigned, &old, &after, &targets);
         let next = Registry { records: Arc::new(result.into_values().collect()), pairs };
-        if next == *self.net_registry {
+        if crate::phase_timing::timed("registry_equal", || next == *self.net_registry) {
             if !next.records.is_empty() {
                 // Geometry can change while every authored identity survives. Reuse the
                 // already constructed graph to prove the new immutable inputs at publication.
-                self.net_registry.validate_records_against(self, &after).map_err(CommandError::InvalidParams)?;
+                crate::phase_timing::timed("validate_records", || self.net_registry.validate_records_against(self, &after))
+                    .map_err(CommandError::InvalidParams)?;
             }
+            self.cache_net_presentation(topology);
             return Ok(());
         }
         self.net_registry = Arc::new(next);
-        self.invalidate_net_presentation();
-        if !self.net_registry.records.is_empty() {
-            if self.layout.is_none() {
-                *self = self.with_board_folders(".").map_err(CommandError::InvalidParams)?;
-            }
-            if !self.has_sheet_occurrences() {
-                *self = self.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
-            }
-            self.net_registry.validate(self).map_err(CommandError::InvalidParams)?;
+        // The first saved net adopts the layout and occurrences, which the graph's anchors
+        // refer to, so nothing built before that can be kept.
+        let adopts = !self.net_registry.records.is_empty() && (self.layout.is_none() || !self.has_sheet_occurrences());
+        let topology = topology.filter(|_| !adopts);
+        let fresh = topology.is_some();
+        self.rename_net_presentation(topology);
+        if self.net_registry.records.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        if self.layout.is_none() {
+            *self = self.with_board_folders(".").map_err(CommandError::InvalidParams)?;
+        }
+        if !self.has_sheet_occurrences() {
+            *self = self.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
+        }
+        self.validate_reconciled(fresh.then_some(&after))
+    }
+
+    /// Validate the reconciled registry against `after`, the graph of these same sheets, or
+    /// against a newly built graph without one.
+    fn validate_reconciled(&self, after: Option<&Graph>) -> Result<(), CommandError> {
+        crate::phase_timing::timed("validate_after", || match after {
+            Some(after) => self.net_registry.validate_with_graph(self, after),
+            None => self.net_registry.validate(self),
+        })
+        .map_err(CommandError::InvalidParams)
+    }
+
+    /// Cache `topology`, built from the current sheets, with the display names the current
+    /// registry gives it. Without one, the next reader builds the graph if it is missing.
+    fn cache_net_presentation(&self, topology: Option<Connectivity>) {
+        if let Some(mut graph) = topology {
+            crate::phase_timing::timed("display", || super::display::assign(self, &mut graph));
+            let _ = self.named_graph.set(graph);
+        }
+    }
+
+    /// Drop presentation derived from the previous registry, then name `topology` from the
+    /// current one so the next reader does not rebuild the wiring.
+    fn rename_net_presentation(&mut self, topology: Option<Connectivity>) {
+        self.invalidate_net_presentation();
+        self.cache_net_presentation(topology);
     }
 
     /// Number adoption changes presentation without changing electrical topology. Drop both

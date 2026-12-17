@@ -621,8 +621,27 @@ impl Session {
         Ok(())
     }
 
+    /// End every wire still in `next` at the former pins of the symbols `deleted` matches. `next`
+    /// is a candidate of the open project from which the wires to remove are already gone. Object
+    /// IDs are reserved only when such a wire exists, so other deletes work, and store what they
+    /// did before, in a project that has used up its IDs; otherwise running out fails without a
+    /// usable `next`.
+    pub(crate) fn free_wire_ends(&self, next: &mut Project, deleted: impl Fn(u64) -> bool) -> Result<(), CommandError> {
+        let project = self.open_project()?;
+        let freed = |end: &WireEndpoint| matches!(end, WireEndpoint::Terminal(pin) if deleted(pin.symbol));
+        if !next.wires().iter().any(|wire| wire.endpoints().iter().any(freed)) {
+            return Ok(());
+        }
+        let mut cursor = self.next_object_id()?;
+        crate::clipboard::detach_wire_ends(project, next, &BTreeSet::new(), &mut cursor, freed)?;
+        next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor - 1));
+        Ok(())
+    }
+
     /// Remove a validated group of components, wires and named anchors, incident wires,
-    /// orphan junctions and unused live components together. Accepted footprints
+    /// orphan junctions and unused live components together. With `keep_wires`, unselected
+    /// wires attached to a deleted symbol stay and end at the former pin as a free endpoint;
+    /// wires attached to a deleted named anchor are still removed. Accepted footprints
     /// remain pending removal when a board baseline is enabled. A failure leaves
     /// every item and history entry unchanged.
     pub(crate) fn delete_items(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -635,18 +654,21 @@ impl Session {
             next.remove_no_connect_attachment(target);
         }
         let deleted: BTreeSet<_> = project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).map(|s| s.ordinal).collect();
-        Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !deleted.contains(&s.ordinal));
-        Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|label| !items.net_labels.contains(&label.object_id()));
-        Arc::make_mut(&mut next.sheet_mut().texts).retain(|text| !items.texts.contains(&text.object_id()));
-        Arc::make_mut(&mut next.sheet_mut().graphics).retain(|graphic| !items.graphics.contains(&graphic.object_id()));
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|wire| {
             !items.wires.contains(&wire.id())
-                && wire.terminals().iter().all(|pin| !deleted.contains(&pin.symbol))
                 && wire.endpoints().iter().all(|end| match end {
                     WireEndpoint::NetLabel(id) => !items.net_labels.contains(&format!("net-label-{id}")),
                     _ => true,
                 })
         });
+        if params["keep_wires"].as_bool().unwrap_or(false) {
+            self.free_wire_ends(&mut next, |symbol| deleted.contains(&symbol))?;
+        }
+        Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !deleted.contains(&s.ordinal));
+        Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|label| !items.net_labels.contains(&label.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().texts).retain(|text| !items.texts.contains(&text.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().graphics).retain(|graphic| !items.graphics.contains(&graphic.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().wires).retain(|wire| wire.terminals().iter().all(|pin| !deleted.contains(&pin.symbol)));
         Arc::make_mut(&mut next.units).retain(|_, symbol| !deleted.contains(symbol));
         let used: BTreeSet<_> = next.all_symbols().map(|s| s.component).collect();
         let removed: BTreeSet<_> =

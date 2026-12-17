@@ -1163,11 +1163,11 @@ mod tests {
         let hidden = |name: &str| std::fs::metadata(dir.path().join(name)).unwrap().file_attributes() & crate::FILE_ATTRIBUTE_HIDDEN != 0;
         let directory = Directory::open(dir.path()).unwrap();
         let fresh = directory.lock_file(".library-publish.pcbcraft-lock").unwrap();
-        fresh.try_lock().unwrap();
+        crate::try_lock(&fresh).unwrap();
         assert!(hidden(".library-publish.pcbcraft-lock"));
 
         std::fs::write(dir.path().join(".earlier.pcbcraft-lock"), b"").unwrap();
-        directory.lock_file(".earlier.pcbcraft-lock").unwrap().try_lock().unwrap();
+        crate::try_lock(&directory.lock_file(".earlier.pcbcraft-lock").unwrap()).unwrap();
         assert!(!hidden(".earlier.pcbcraft-lock"));
     }
 

@@ -1840,8 +1840,10 @@ fn bus_sheet_pins_and_interface_labels_are_refused() {
 /// committed board with the divider, and a small hierarchy are imported and packed, and the
 /// SHA-256 of each result ("refused" for a refusal) is compared with `fixture_digests.txt`,
 /// recorded from the code before #1029, except `notes-kicad10.kicad_sch`, recorded after #897
-/// kept imported notes' line breaks; after blessing on pre-#1029 code, restore that one line
-/// from Git (or bless again on current code and keep only that line). Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
+/// kept imported notes' line breaks, and the two `divider.kicad_sch+…kicad_pcb` lines,
+/// recorded after #1110 derived board IDs from narrower seeds. After
+/// blessing on pre-#1029 code, restore those lines from Git (or bless again on current code
+/// and keep only those lines). Run with `PCBCRAFT_BLESS_IMPORT_DIGESTS=1` to rewrite
 /// that record instead; do so only on the code whose output is the reference.
 #[test]
 fn existing_fixtures_import_byte_identical() {
@@ -1886,11 +1888,13 @@ fn existing_fixtures_import_byte_identical() {
     }
     let recorded = std::fs::read_to_string(record).unwrap_or_default();
     // `notes-kicad10.kicad_sch` was re-recorded when imported notes kept their line breaks
-    // (#897), so code before #1029 no longer reproduces that one digest.
+    // (#897), and the paired board lines when board IDs got stable seeds (#1110), so code
+    // before #1029 no longer reproduces those digests.
     assert_eq!(
         recorded, found,
         "record the reference with PCBCRAFT_BLESS_IMPORT_DIGESTS=1 on the code before #1029, \
-         except notes-kicad10.kicad_sch, which is recorded on the code after #897's multi-line notes"
+         except notes-kicad10.kicad_sch, which is recorded on the code after #897's multi-line notes, \
+         and the paired board lines, recorded on the code after #1110's stable board IDs"
     );
 }
 

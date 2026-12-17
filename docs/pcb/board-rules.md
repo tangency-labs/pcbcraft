@@ -11,7 +11,7 @@ cancelling the form changes no project data.
 | Copper clearance | 0.2 mm | Minimum spacing between different intended nets |
 | Minimum track width | 0.15 mm | Hard minimum checked against existing tracks |
 | Board edge clearance | 0.3 mm | Minimum copper-to-outline spacing |
-| Minimum annular ring | 0.1 mm | Minimum radial via copper around the drill |
+| Minimum annular ring | 0.1 mm | Minimum radial copper around the drill of a via or plated pad, or around a plated slot |
 | Minimum / maximum via diameter | 0.050001 / 10 mm | Supported outer-diameter bounds |
 | Minimum / maximum via drill | 0.05 / 9.999999 mm | Supported drill-diameter bounds |
 | Preferred track width | 0.25 mm | Initial width for upcoming routes |
@@ -19,6 +19,7 @@ cancelling the form changes no project data.
 | Hole to hole (optional) | Not checked | Minimum drill edge to drill edge distance |
 | Hole to copper (optional) | Not checked | Minimum drill edge to other-net copper distance |
 | Minimum mask sliver (optional) | Not checked | Narrowest strip of solder mask between two openings on one side |
+| [Parallel runs](#parallel-runs) (optional) | None | How long two nets may run side by side closer than a gap |
 
 The broad built-in via bounds preserve the existing supported geometry range;
 they are not a fabrication qualification. Preferred dimensions must satisfy all
@@ -87,6 +88,47 @@ the least, and remove a narrower dam, which joins the openings and invites solde
 The rule does not change mask expansion or gang openings; that stays a design decision.
 Copper slivers in zone fill are covered by the zone's minimum width.
 
+## Parallel runs
+
+Clearance says how close two nets may get, not for how long. A parallel run limit says that
+two nets may run side by side, closer than a gap, for at most a length. On **Board defaults**
+the limits are under **Parallel runs**; **Add limit** adds one and **Remove** takes it away.
+There are none by default, and without one nothing is checked. A board can have 64.
+
+Each limit has:
+
+- **two net classes**, in either order, or **Any net** for one or both;
+- **the layers**: on one copper layer, or on neighbouring ones. Neighbouring layers have no
+  copper layer between them, so a plane between two layers ends the check there;
+- **the gap**, between copper edges as seen from above. A distance equal to the gap passes;
+- **the length** allowed, equality included.
+
+DRC and `pcb.check_design` report a `parallel_run` finding for each pair of nets that exceeds a
+limit on a layer, or on a pair of neighbouring layers. It gives both nets, the layer or layers, the total
+length and the smallest gap, names the tracks, and marks the middle of the longest stretch.
+Separate stretches of the same two nets add up, also where the nets change places between the
+two layers.
+
+What counts:
+
+- Tracks and arcs, each on one net. Pads, vias and zone fills do not, nor does copper that is on
+  no net or joins several.
+- The part of a track that directly faces the other one, where the two run within 45° of each
+  other. A crossing at 45° or more is not a parallel run, whatever its gap. Arcs are measured
+  as exact circles. Where tracks of one net lie over each other, the length counts once.
+- The length along each of the two nets; the longer one is compared with the limit.
+
+The two nets of one differential pair are never compared with each other, also while a schematic
+change waits for Update PCB. A net class that a
+limit names cannot be removed until the limit changes; rebinding the class to another one
+changes the limit too. A `parallel_run_unavailable` finding says that a limit was not checked
+because its class is missing.
+
+On a board with arc tracks or teardrops the other board defaults cannot change yet, but these
+limits can.
+
+This is a limit on geometry. It does not estimate crosstalk, and routing does not enforce it.
+
 ## Resolution and commands
 
 Each property resolves from an authored board default when present, otherwise
@@ -107,8 +149,13 @@ not clear them; `rules: null` removes them with the other defaults, and refuses 
 nonempty `hole_spacing`. The optional `solder_mask` parameter holds
 `min_mask_sliver_nm` the same way: a given object replaces the saved mask rules, `{}`
 leaves the rule unchecked, omitting it keeps the saved one, and `rules: null` removes it
-and refuses a nonempty `solder_mask`. Inspection and DRC reports carry the set minimums in
-separate `hole_spacing` and `solder_mask` objects, each omitted when none is set. The form's **Use built-in defaults** performs that reset.
+and refuses a nonempty `solder_mask`. The optional `parallel_runs` parameter is the complete list
+of [limits](#parallel-runs), such as
+`[{"classes": ["<class UUID>", null], "layers": "same", "gap_nm": 300000, "length_nm": 20000000}]`;
+null stands for any net and `layers` is `same` or `neighboring`. Omitting it keeps the saved
+limits, `[]` removes them, and `rules: null` removes them and refuses a nonempty list. Inspection and DRC reports carry the set minimums in
+separate `hole_spacing` and `solder_mask` objects, and the limits in `parallel_runs`, each
+omitted when none is set. The form's **Use built-in defaults** performs that reset.
 Changing values retains the saved rule UUID; identical values and repeated resets
 do not create history steps. Changes are atomic and undoable.
 
@@ -161,7 +208,14 @@ it is set. A board that sets it saves as
 [`pcbcraft-board/88`](../formats/native-project-storage.md#solder-mask-rules), so builds
 that only read earlier formats report a newer board file. An empty, null or out-of-range
 `solder_mask` is refused on load. A board that leaves it unset keeps its format and exact
-bytes, and clearing it restores them.
+bytes, and clearing it restores them. A board that also has a
+[matching-group path member](../formats/matching-groups.md) saves as format 89.
+
+Parallel run limits are a `parallel_runs` list after `solder_mask`, only when there is one. A
+board that has them saves as [`pcbcraft-board/92`](../formats/native-project-storage.md#parallel-run-limits),
+and removing the last one restores the format its other data needs. If nothing else
+changed and the board already had authored rules, the bytes are the earlier ones too. When adding the limit created the rule
+record, an empty list keeps that record with its ID; resetting to built-in defaults removes it.
 
 An unchanged canonical board without authored rules round-trips byte-for-byte
 through the codec. Clearing authored rules rewrites the board document and can

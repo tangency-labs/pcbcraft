@@ -220,7 +220,8 @@ fn named_fields_get_columns_and_cells_are_escaped() {
 }
 
 /// A cell a spreadsheet would read as a formula (CWE-1236) starts with a single quote; plain
-/// numbers, such as negative placement coordinates, are left as numbers.
+/// numbers, such as negative placement coordinates, are left as numbers. Text that already has
+/// the quote gets another one, unless a number follows it.
 #[test]
 fn formula_like_cells_are_neutralized() {
     for (text, written) in [
@@ -237,6 +238,10 @@ fn formula_like_cells_are_neutralized() {
         ("-.", "'-."),
         ("-1.2.3", "'-1.2.3"),
         ("+3", "+3"),
+        ("'=1+1", "''=1+1"),
+        ("''@cmd", "'''@cmd"),
+        ("'-5", "'-5"),
+        ("'quoted'", "'quoted'"),
         ("10k", "10k"),
         ("", ""),
     ] {
@@ -262,7 +267,7 @@ fn custom_fields_named_like_fixed_columns_keep_distinct_headers() {
     let report = export(&mut f.s).unwrap();
     assert_eq!(
         lines(&file(&report, "-BOM.csv"))[0],
-        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,'=1+1,'=1+1 (custom field),mpn (custom field),Quantity (custom field),\
+        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,''=1+1,'=1+1,mpn (custom field),Quantity (custom field),\
          Quantity (custom field) (custom field),DNP,Component ID,Quantity"
     );
 }

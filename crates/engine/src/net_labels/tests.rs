@@ -2,6 +2,7 @@ use super::*;
 use crate::schematic::GRID_NM as G;
 
 mod drag;
+mod name_loss;
 mod shape;
 mod vector_bus;
 

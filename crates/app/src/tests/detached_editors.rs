@@ -35,6 +35,71 @@ fn ui_automation_ignores_detached_assistant_targets() {
     assert!(h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":"button:Dock Assistant"})).is_err());
 }
 
+#[test]
+fn embedded_assistant_keeps_its_project_title() {
+    for integrated in [false, true] {
+        let mut h = harness();
+        resistor_with_board_at_origin(&mut h);
+        h.ctx.set_embed_viewports(true);
+        h.state_mut().integrated_titlebar = integrated;
+        h.run();
+        click(&mut h, "Assistant");
+        click(&mut h, "Pop out Assistant");
+        h.run_steps(4);
+        let title = format!("{} — Assistant", h.state().session.project().unwrap().name);
+        assert!(h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == title)));
+        h.get_by_label("Dock Assistant");
+    }
+}
+
+/// The pop-out inherits the desktop frame policy and its window controls target only the Assistant.
+#[test]
+fn detached_assistant_uses_the_host_titlebar_policy() {
+    for integrated in [false, true] {
+        let (mut h, peers) = many_windows();
+        h.state_mut().integrated_titlebar = integrated;
+        h.run();
+        click(&mut h, "Assistant");
+        click(&mut h, "Pop out Assistant");
+        let id = ViewportId::from_hash_of("pcbcraft_assistant");
+        let child = peers.borrow()[&id].clone();
+        child.borrow_mut().size = Some(vec2(320.0, 480.0));
+        h.run_steps(4);
+        assert_eq!(child.borrow().decorations, Some(!integrated || cfg!(target_os = "macos")));
+        let has = |label: &str| child.borrow().nodes.values().any(|node| node.label() == Some(label));
+        assert_eq!(has("Close Assistant"), !integrated);
+        assert_eq!(has("Close window"), integrated);
+        if integrated {
+            let mut right = child_rect(&child, "New chat").right();
+            for (label, command) in [
+                ("Minimize window", ViewportCommand::Minimized(true)),
+                ("Maximize window", ViewportCommand::Maximized(true)),
+                ("Close window", ViewportCommand::Close),
+            ] {
+                let rect = child_rect(&child, label);
+                assert!(rect.left() >= right && rect.right() <= 320.0, "{label} {rect:?}");
+                right = rect.right();
+                focus(&mut h, &child, true);
+                let pos = rect.center();
+                child.borrow_mut().events.push(Event::PointerMoved(pos));
+                h.run();
+                for pressed in [true, false] {
+                    child.borrow_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                    h.step();
+                }
+                assert!(h.output().viewport_output[&id].commands.contains(&command), "{label}");
+                assert!(!h.output().viewport_output[&ViewportId::ROOT].commands.contains(&command));
+            }
+            child.borrow_mut().close = true;
+            h.run_steps(4);
+            assert!(!h.output().viewport_output.contains_key(&id));
+        } else {
+            child_click_at(&mut h, &child, child_rect(&child, "Dock Assistant").center());
+            h.get_by_label("Pop out Assistant");
+        }
+    }
+}
+
 /// Named geometry remains window-local even though immediate hosts share the toolkit registry.
 #[test]
 fn ui_automation_lookup_keeps_detached_hosts_separate() {
@@ -222,19 +287,11 @@ fn detached_browser_navigation_and_selection_stay_in_the_child_host() {
     let target = h.state().views.active.target();
     let camera = h.state().views.active.camera.saved_state();
     let before = h.state().session.snapshot().unwrap();
-    for label in ["Sheets", "Main", "Boards"] {
-        child_rect(&peer, label);
-    }
-    let at = child_rect(&peer, "Board Board").center();
+    child_rect(&peer, "Main");
+    let at = child_rect(&peer, "Choose workspace").center();
     child_click_at(&mut h, &peer, at);
-    let child = h.state().views.hosts[&HostId(1)].focused;
-    assert_eq!(h.state().views.view(child).unwrap().workspace, crate::editor_view::Workspace::Schematic);
-    for pressed in [true, false] {
-        peer.borrow_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
-        h.run();
-    }
-    h.run_steps(3);
-    let at = child_rect(&peer, "Open in PCB layout").center();
+    h.run();
+    let at = child_rect(&peer, "PCB Layout").center();
     child_click_at(&mut h, &peer, at);
     // Shared ribbon metrics leave less vertical room in this 760 pt child. Reveal the
     // footprint row through the child's Browser, retaining its independent input stream.
@@ -2304,6 +2361,37 @@ fn arrangement_dialog_stays_in_its_host_when_main_enters_a_library_workspace() {
     assert!(peer.borrow().nodes.values().any(|n| n.role() == egui::accesskit::Role::TextInput));
 }
 
+/// A view preset form opens in the window of the view it saves, and a preset that is replaced or
+/// deleted is no longer marked in views that took the old one.
+#[test]
+fn view_presets_follow_their_window_and_their_latest_meaning() {
+    use crate::board_view_presets::{Action, Intent};
+    let (mut h, peer) = multi_window();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    h.state_mut().view_preset_action(child, Action::Open(Intent::Save));
+    h.run();
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Save View Preset").is_none());
+    child_rect(&peer, "Name");
+    h.state_mut().dialog = Dialog::None;
+
+    let main = h.state().views.active.id();
+    let app = h.state_mut();
+    app.views.active.switch(crate::editor_view::Workspace::Board, &app.session);
+    h.run();
+    h.state_mut().save_view_preset(child, "Review", false).unwrap();
+    h.state_mut().apply_view_preset(main, "Review").unwrap();
+    let marked = |h: &Harness<'_, PcbApp>| [main, child].map(|view| h.state().views.view(view).unwrap().board.view_preset.is_some());
+    assert_eq!(marked(&h), [true, true]);
+    h.state_mut().apply_view_preset(child, "Top side").unwrap();
+    h.state_mut().save_view_preset(child, "review", true).unwrap();
+    assert_eq!(marked(&h), [false, true], "the main view shows the replaced preset");
+    h.state_mut().delete_view_preset("Review").unwrap();
+    assert_eq!(marked(&h), [false, false]);
+}
+
 /// Parts Library obeys the same arrangement-form owner as project and definition hosts.
 #[test]
 fn review_arrangement_dialog_owner_in_parts_library() {
@@ -2860,7 +2948,12 @@ fn chamfer_dialog_renders_in_detached_board_window() {
     let child_view = h.state().views.hosts[&HostId(1)].focused;
     let open_in_detached = |h: &mut Harness<'_, PcbApp>| {
         let source = h.state().views.view(child_view).unwrap().control_input(&h.state().session).unwrap();
-        h.state_mut().begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing_id, corners: None });
+        h.state_mut().begin_outline_corners(crate::board_outline_corners::OpenRequest {
+            style: pcbcraft_engine::board::drawing::CornerStyle::Chamfer,
+            source,
+            drawing: drawing_id,
+            corners: None,
+        });
         h.run_steps(4);
     };
     open_in_detached(&mut h);

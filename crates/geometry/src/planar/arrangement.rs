@@ -477,7 +477,8 @@ fn relevant_cut(stock: Option<Bounds>, cut: &Regions, op: Operation) -> bool {
     cut.bounds_nm().is_some_and(|bounds| op == Operation::Union || stock.is_some_and(|stock| bounds::near(stock, bounds, super::TOLERANCE_NM)))
 }
 
-fn make_index(bounds: impl ExactSizeIterator<Item = Bounds>) -> Option<StaticAABB2DIndex<f64>> {
+/// Index envelopes by their position. None when there are none to index.
+pub(super) fn make_index(bounds: impl ExactSizeIterator<Item = Bounds>) -> Option<StaticAABB2DIndex<f64>> {
     let mut builder = StaticAABB2DIndexBuilder::new(bounds.len());
     for [min_x, min_y, max_x, max_y] in bounds {
         builder.add(min_x, min_y, max_x, max_y);

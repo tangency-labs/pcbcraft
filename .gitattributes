@@ -6,6 +6,8 @@
 # and their packed-output digest baseline under Windows core.autocrlf checkouts.
 crates/kicad/tests/fixtures/*.kicad_sch -text
 crates/kicad/tests/fixtures/*.kicad_pcb -text
+crates/kicad/tests/fixtures/*.kicad_sym -text
+crates/kicad/tests/fixtures/*.kicad_symdir/*.kicad_sym -text
 crates/engine/src/kicad_import/fixture_digests.txt -text
 
 # Original command-generated performance fixtures and raw timing evidence.
