@@ -259,3 +259,23 @@ fn capacitor_contacts_have_straight_wire_clearance() {
         }
     }
 }
+
+/// Keep the complete printed strokes inside the straight section of the rounded 42 × 28 mm board.
+#[test]
+fn header_references_clear_the_board_edge() {
+    let project = decode_packed(ARCHIVE).unwrap().project;
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    for reference in ["J3", "J4"] {
+        let footprint = board.footprints().find(|f| f.reference == reference).unwrap();
+        let paths = footprint.graphics.iter().filter(|g| g.reference);
+        let mut printed = false;
+        for path in paths {
+            let radius = (path.stroke_nm.unwrap() + 1) / 2;
+            for point in &path.points {
+                printed = true;
+                assert!(point.x_nm.abs() + radius <= 19_000_000 && point.y_nm.abs() + radius <= 12_000_000, "{reference} touches the edge margin");
+            }
+        }
+        assert!(printed, "missing {reference} silkscreen");
+    }
+}
