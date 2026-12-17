@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "pcbcraft-demos",
+  "id": "pinheader-1x05-p2-54mm-vertical",
+  "revision": 1,
+  "name": "PinHeader_1x05_P2.54mm_Vertical",
+  "license": "CC-BY-SA-4.0 WITH KiCad library exception",
+  "source": {
+    "kind": "external",
+    "reference": "https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x05_P2.54mm_Vertical.step",
+    "locator": "KiCad 3D library 9.0.0, unmodified model. See file header."
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "f03b716e453f6d4f2a111a227c671d96f92708e72a5a663cd4889296d021f4c3",
+    "size_bytes": 180757
+  }
+}

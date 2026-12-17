@@ -209,3 +209,19 @@ fn preview_can_grow_beyond_640_without_changing_browser_or_project() {
         assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
     }
 }
+
+/// External sources are listed by the name the tree shows, not by their internal source ID:
+/// `native-2` named "Alpha" comes before `native-1` named "Zulu".
+#[test]
+fn source_tree_lists_sources_by_shown_name() {
+    let mut h = fixture(1800.);
+    for (source, name) in [("native-1", "Zulu"), ("native-2", "Alpha")] {
+        let manifest = pcbcraft_engine::authoring::publishing::new_library(source, name, "MIT OR Apache-2.0").unwrap();
+        let documents = std::collections::BTreeMap::from([("library.json".to_owned(), manifest)]);
+        h.state_mut().session.install_library_source(source, Arc::new(sources::NativeSource::load(&documents).unwrap())).unwrap();
+    }
+    h.run();
+    let alpha = h.get_by_label("Alpha").rect();
+    let zulu = h.get_by_label("Zulu").rect();
+    assert!(alpha.top() < zulu.top(), "Alpha at {alpha:?}, Zulu at {zulu:?}");
+}
