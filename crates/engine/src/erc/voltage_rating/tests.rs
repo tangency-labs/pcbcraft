@@ -101,6 +101,8 @@ fn declare(session: &mut Session, name: &str, volts: &str, basis: &str, referenc
     apply(session, intent::SET, json!({"version":1,"target":target,"intent":{"working_voltage":voltage}})).unwrap();
 }
 
+/// A working voltage of `volts` and `basis`, measured from Earth when `reference` is `None` and
+/// otherwise from the named net, by its persistent address.
 fn voltage(session: &Session, volts: &str, basis: &str, reference: Option<&str>) -> Json {
     let reference = reference.map_or(json!({"kind":"earth"}), |name| json!({"kind":"net","address":net(session, name)}));
     json!({"magnitude":{"value":volts,"unit":"V"},"basis":basis,"reference":reference})
@@ -128,7 +130,9 @@ fn a_capacitor_is_compared_with_the_usable_share_of_its_rating() {
     let mut session = session();
     let rated = place(&mut session, "rated", 0, ["VCC", "GND"]);
     declare(&mut session, "VCC", "5", "dc", Some("GND"));
-    assert!(report(&session).not_checked.is_empty(), "nothing is checked without a rule");
+    let unruled = report(&session);
+    let totals = (unruled.total_within_limit, unruled.total_findings, unruled.total_not_checked);
+    assert_eq!(totals, (0, 0, 0), "nothing is compared without a rule");
     apply(&mut session, SET, rules(50)).unwrap();
     let over = report(&session);
     assert_eq!((over.total_findings, over.total_errors, over.total_within_limit, over.total_not_checked), (1, 0, 0, 0));
@@ -319,4 +323,28 @@ fn quanta_are_exact() {
         assert_eq!(decimal(quanta(text).unwrap()), text);
     }
     assert_eq!(quanta(&"9".repeat(36)), None);
+}
+
+/// A usable share keeps the fraction of a quantum that the percentage leaves, and so does the
+/// margin to it; a rating as large as a quantum can hold still has an exact share.
+#[test]
+fn usable_shares_keep_their_fraction() {
+    assert_eq!(usable_share(3, 50), Some((1, 50)));
+    assert_eq!(usable_share(6_300_000_000_000_000_000, 50), Some((3_150_000_000_000_000_000, 0)));
+    assert_eq!(usable_share(i128::MAX, 100), Some((i128::MAX, 0)));
+    assert_eq!(decimal_hundredths(1, 50), "0.0000000000000000015");
+    assert_eq!(decimal_hundredths(1 - 2, 50), "-0.0000000000000000005");
+    assert_eq!(decimal_hundredths(-2_000_000_000_000_000_000, 25), format!("-1.{}75", "9".repeat(18)));
+    assert_eq!(decimal_hundredths(-1_850_000_000_000_000_000, 0), "-1.85");
+}
+
+/// A declared voltage that fits is compared, however far it is over the rating.
+#[test]
+fn a_large_declared_voltage_is_compared() {
+    let mut session = session();
+    place(&mut session, "rated", 0, ["VCC", "GND"]);
+    apply(&mut session, SET, rules(50)).unwrap();
+    declare(&mut session, "VCC", "2000000000000000000", "dc", Some("GND"));
+    let report = report(&session);
+    assert_eq!((report.total_errors, report.total_not_checked), (1, 0), "{report:?}");
 }
