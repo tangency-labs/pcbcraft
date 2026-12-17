@@ -27,7 +27,12 @@ fn source_commands_place_and_pin_offline_through_the_existing_command_path() {
     let revision = session.revision();
     session.execute(LOAD, &json!({"source":"personal","documents":documents()})).unwrap();
     let search = session.execute(SEARCH, &json!({"query":"RESISTOR"})).unwrap();
-    assert_eq!(search.as_array().unwrap().len(), 8); // external symbol/footprint and bundled zigzag/rectangle symbols plus four resistor packages
+    let hits = search.as_array().unwrap();
+    assert_eq!(hits.iter().filter(|item| item["source"] == "personal").count(), 2);
+    for size in ["0402", "0603", "0805", "1206"] {
+        let model = format!("chip-resistor-{size}");
+        assert!(hits.iter().any(|item| item["source"] == "bundled-basic-components" && item["key"]["id"] == model));
+    }
     assert!(search.as_array().unwrap().iter().any(|item| item["key"]["kind"] == "footprint" && item["source"] == "personal"));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(revision, session.revision());

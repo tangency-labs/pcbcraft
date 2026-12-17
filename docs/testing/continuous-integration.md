@@ -7,6 +7,15 @@ warnings as errors without running the tests. Adding `approved-for-ci` enables t
 with Clippy and tests for the affected packages and their dependents. The
 aggregate `checks` result reports whether the selected stage passed.
 
+## README badge
+
+The badge tracks the latest push to `main`. Yellow indicates a queued or
+running build. Click the badge for the live run list if the image is cached.
+The **Update main CI badge** workflow queries Actions at each transition so
+an older build finishing cannot overwrite the latest result. It publishes
+only `ci.svg` on the dedicated `ci-badge` branch. To refresh the image after
+a publication failure, run that workflow manually from `main`.
+
 ## What runs when
 
 | Stage/event | Work |

@@ -383,31 +383,31 @@ fn overlapping_field_drags_belong_to_the_focused_split_pane() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
-/// Default and explicitly positioned labels keep a fixed physical ratio to the symbol at zoom.
+/// Keep R1's layout proportional to the grid and check the painted glyphs across raster sizes.
 #[test]
 fn symbol_text_scales_with_the_canvas_instead_of_staying_at_screen_size() {
     let mut h = fixture();
-    let mut sizes = Vec::new();
-    for zoom in [0.75, 1., 4.] {
+    let half_pixel = 0.5 / h.ctx.pixels_per_point();
+    let mut measure = |zoom| {
         h.state_mut().views.active.camera.set_zoom(zoom);
         h.run();
         let step = h.state().views.active.camera.unit_step();
-        let size = h
-            .output()
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.job.text == "R1" => Some(text.visual_bounding_rect().height()),
-                _ => None,
-            })
-            .unwrap();
-        sizes.push((size, step));
+        let field = field_ink(&h, "R1");
+        (step, field.galley.size().y, field.visual_bounding_rect().height())
+    };
+    // Use the largest sample as the reference so rounding at overview size isn't magnified.
+    let (step, layout, ink) = measure(4.);
+    assert!(layout > 0. && ink > 0.);
+    for zoom in [0.5, 0.75, 1., 2., 3.] {
+        let (grid, height, painted) = measure(zoom);
+        let ratio = zoom / 4.;
+        assert!((grid - step * ratio).abs() < 0.001, "grid step {grid} at zoom {zoom}");
+        assert!((height / (layout * ratio) - 1.).abs() < 0.03, "layout height {height}, grid step {grid}");
+        // Near-size rasters round glyph edges. Allow a half-pixel floor on the 3% ink tolerance.
+        let expected = ink * ratio;
+        let tolerance = (expected * 0.03).max(half_pixel);
+        assert!((painted - expected).abs() <= tolerance, "ink height {painted}, expected {expected} at zoom {zoom}");
     }
-    let physical_ratio = sizes[0].0 / sizes[0].1;
-    for (height, step) in &sizes {
-        assert!((height / step / physical_ratio - 1.).abs() < 0.03, "ink height {height}, grid step {step}");
-    }
-    assert!((sizes[2].0 / sizes[1].0 - 4.).abs() < 0.1);
 }
 
 /// Send two complete primary clicks within the platform double-click interval.
