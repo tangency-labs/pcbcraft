@@ -10056,6 +10056,30 @@
         "type": "object"
       }
     },
+    "pcb.apply_reference_rename": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "token",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.apply_relation_preview": {
       "params": {
         "additionalProperties": false,
@@ -17453,6 +17477,26 @@
           "board",
           "footprint",
           "reference",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.preview_reference_renumber": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "board",
           "expected_revision"
         ],
         "type": "object"
