@@ -269,11 +269,13 @@ impl PcbApp {
     }
 
     /// The Library workspace temporarily owns its state while drawing, so resolve that captured
-    /// state directly rather than consulting the temporarily empty view slot.
+    /// state directly rather than consulting the temporarily empty view slot. Part drafts
+    /// outlive their project and can still resolve their bindings from installed libraries.
     fn model_preview_input_from_state(&self, state: &crate::library_workspace::State) -> Result<Input, String> {
         let (project, binding) = if let Some(id) = state.part_document {
             let doc = self.library_editors.parts.get(&id).ok_or("The part document closed.")?;
-            (doc.project, Some(doc.preview_binding().ok_or("Select a package model.")?))
+            let project = doc.project.filter(|id| self.session.project().is_some_and(|p| p.id() == *id));
+            (project, Some(doc.preview_binding().ok_or("Select a package model.")?))
         } else {
             (state.project_id(), state.preview_binding.clone())
         };

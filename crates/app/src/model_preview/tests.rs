@@ -313,3 +313,33 @@ fn browse_generic_package_and_bundled_model_without_source_folders() {
         assert_eq!(inspect(&h)["selected"]["id"], expected);
     }
 }
+
+/// Closing or replacing the project keeps a part draft usable without borrowing another project's assets.
+#[test]
+fn package_draft_uses_installed_model_after_project_close_or_replacement() {
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    let part = app
+        .session
+        .libraries()
+        .source_items("bundled-basic-components")
+        .iter()
+        .find(|item| item.key.id == "smd-resistor-0603")
+        .unwrap()
+        .part()
+        .unwrap();
+    let record = pcbcraft_engine::part_authoring::Record::Part((*part).clone());
+    let id = app.library_editors.open_part(record, true, None).unwrap();
+    let doc = app.library_editors.parts.get_mut(&id).unwrap();
+    doc.project = Some(app.session.project().unwrap().id());
+    doc.package = Some("0603".into());
+    app.session.close_project();
+    app.place_part_document(&egui::Context::default(), id).unwrap();
+    let view = app.views.active.id();
+    let input = app.model_preview_input(view).unwrap();
+    assert_eq!(input.source, "bundled-basic-components");
+    assert_eq!(input.record.id, "chip-resistor-0603");
+    assert!(input.package.is_some());
+    app.session.apply("project.new", &json!({})).unwrap();
+    assert_eq!(app.model_preview_input(view).unwrap().source, input.source);
+}

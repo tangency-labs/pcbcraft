@@ -12,7 +12,7 @@ use super::work::{Progress, Source};
 use crate::{
     Command, CommandError, Param, Project, Session,
     library::{
-        parts::{Alignment, ModelBinding, ModelRecord, Redistribution, Reference},
+        parts::{Alignment, ModelBinding, ModelRecord, Redistribution, Reference, SourceFrame},
         sources::{Catalog, ModelAssetError},
     },
     part_instances::model_storage::ModelMode,
@@ -153,13 +153,14 @@ pub struct ModelPlacement {
     pub alignment: Option<Alignment>,
 }
 
-/// Placements share an asset read only when its origin and verification inputs agree.
+/// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ModelGroupKey(Reference, String, u64, bool);
+pub struct ModelGroupKey(Reference, String, u64, bool, Option<SourceFrame>);
 
 impl ModelGroupKey {
+    /// Include the coordinate correction applied when building the shared mesh.
     fn new(record: &ModelRecord, embedded: bool) -> Self {
-        Self(record.reference(), record.geometry.sha256.clone(), record.geometry.size_bytes, embedded)
+        Self(record.reference(), record.geometry.sha256.clone(), record.geometry.size_bytes, embedded, record.source_frame)
     }
 }
 
@@ -452,11 +453,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_groups_distinguish_origin_and_declared_size() {
+    fn read_groups_distinguish_origin_declared_size_and_source_frame() {
         let session = crate::Session::default();
         let record = session.libraries().source_items("bundled-basic-components").iter().find_map(|item| item.model()).unwrap();
         let mut group = PlacedModel { record, bytes: Bytes::Library, placements: Vec::new() };
+        Arc::make_mut(&mut group.record).source_frame = None;
         let linked = group.group_key();
+        let frame = SourceFrame { up_axis: Some(crate::library::parts::UpAxis::Y), origin_offset: None };
+        Arc::make_mut(&mut group.record).source_frame = Some(frame);
+        assert_ne!(group.group_key(), linked);
+        Arc::make_mut(&mut group.record).source_frame = None;
         group.bytes = Bytes::Embedded(Arc::default());
         assert_ne!(group.group_key(), linked);
         group.bytes = Bytes::Library;
