@@ -948,9 +948,9 @@ mod live {
                 },
                 Param {
                     name: "type",
-                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts",
+                    summary: "0 all, 1 symbols, 2 footprints, 3 generic parts, 4 orderable parts, 5 3D models",
                     required: false,
-                    kind: Kind::Integer { min: 0, max: 4, step: 1 },
+                    kind: Kind::Integer { min: 0, max: 5, step: 1 },
                 },
                 Param { name: "item", summary: "Item ID within selected source and Type", required: false, kind: Kind::Name },
                 Param {
@@ -1902,10 +1902,24 @@ mod live {
             summary: "Open an unsaved copy of a bundled example project in place of the current one, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
             params: &[Param {
                 name: "example",
-                summary: "The example's stable ID: sensor-node or dual-led",
+                summary: "The example's stable ID: sensor-node, dual-led or stm32-led-controller",
                 required: true,
                 kind: Kind::Choice(crate::example_projects::IDS),
             }],
+        },
+        WindowCommand {
+            id: "file.new_from_template",
+            title: "New from Template",
+            summary: "Start a new unsaved project from any saved project in place of the current one, as File › New from Template does. The copy has its own project ID, the given name and empty Revision and Date parameters; everything else is as in the template, whose files are only read. Set parameters with parameter.set and save with file.save_as. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
+            params: &[
+                Param {
+                    name: "path",
+                    summary: "Absolute path of the template's project folder, entry point or archive",
+                    required: true,
+                    kind: Kind::Path,
+                },
+                Param { name: "name", summary: "The new project's name", required: true, kind: Kind::Text(200) },
+            ],
         },
         WindowCommand {
             id: "file.import_kicad",
@@ -3069,6 +3083,20 @@ mod live {
                     let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
                     let board = params["board"].as_str().map(std::path::PathBuf::from);
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
+                }
+                ("file.new_from_template", _, _) => {
+                    // As with file.open, a live client saves first instead of answering the GUI's question.
+                    if self.files.dirty(&self.session) {
+                        return Err(
+                            "The open project has unsaved changes. Save them first, or discard them in the editor, before starting a new project."
+                                .to_owned(),
+                        );
+                    }
+                    let template = crate::project_files::Template::Path(params["path"].as_str().unwrap_or_default().into());
+                    let name = params["name"].as_str().unwrap_or_default().to_owned();
+                    self.files.start_from_template(template, name, None, self.session.revision(), ctx)?;
+                    self.message = None;
+                    self.file_notice = None;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 (crate::kicad_import_ui::CLOSE_REPORT, _, _) => self.close_kicad_import_report()?,

@@ -8,7 +8,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{
-        OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -24,7 +24,42 @@ const TRACE: usize = 5;
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
+#[cfg(test)]
+#[cfg(unix)]
+pub(crate) fn preview_validity() -> impl Fn() -> bool {
+    let permit = LOGGER.get().unwrap().review_permit().unwrap();
+    move || permit.valid()
+}
+
+/// Connection startup must never wait for disk I/O on the UI thread.
+pub(crate) fn revoke_pending_clear() -> std::io::Result<()> {
+    LOGGER.get().map_or(Ok(()), Logger::revoke_pending_clear)
+}
+
+#[derive(Debug)]
+struct ClearPermit {
+    epoch: u64,
+    scope: Arc<Mutex<u64>>,
+}
+
+impl ClearPermit {
+    fn valid(&self) -> bool {
+        self.scope.try_lock().is_ok_and(|current| *current == self.epoch)
+    }
+
+    /// Hold through every destructive operation, including interrupted-session cleanup.
+    fn begin(&self) -> std::io::Result<std::sync::MutexGuard<'_, u64>> {
+        let mut current = self.scope.lock().map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        if *current != self.epoch {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        *current = current.wrapping_add(1);
+        Ok(current)
+    }
+}
+
 struct Logger {
+    clear_epoch: Arc<Mutex<u64>>,
     tx: SyncSender<Message>,
     path: Option<PathBuf>,
     stderr: AtomicUsize,
@@ -38,10 +73,16 @@ struct Logger {
     backend: OnceLock<&'static str>,
 }
 
+enum Review {
+    Session,
+    All,
+    Clear { expected: String, permit: ClearPermit },
+}
+
 enum Message {
     Event(u128, usize, String),
     Settings(usize, usize),
-    Review { clear: bool, reply: SyncSender<Result<String, &'static str>> },
+    Review { action: Review, reply: SyncSender<Result<String, &'static str>> },
     Shutdown(SyncSender<()>),
 }
 
@@ -93,6 +134,7 @@ pub fn start(storage: Option<PathBuf>, stderr: Option<Level>, file: Option<Level
         start: Instant::now(),
         beat: 0.into(),
         focused: false.into(),
+        clear_epoch: Arc::default(),
         backend: OnceLock::new(),
     };
     let worker = logger.tx.clone();
@@ -154,6 +196,20 @@ fn now() -> u128 {
 }
 
 impl Logger {
+    fn revoke_pending_clear(&self) -> std::io::Result<()> {
+        let mut current = self
+            .clear_epoch
+            .try_lock()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::ResourceBusy, "Local logs are being cleared. Try connecting again shortly."))?;
+        *current = current.wrapping_add(1);
+        Ok(())
+    }
+
+    fn review_permit(&self) -> Option<ClearPermit> {
+        let epoch = *self.clear_epoch.try_lock().ok()?;
+        Some(ClearPermit { epoch, scope: Arc::clone(&self.clear_epoch) })
+    }
+
     fn begin_pass(&self, focused: bool) -> UiPass<'_> {
         self.focused.store(focused, Ordering::Relaxed);
         self.beat.store(self.start.elapsed().as_millis() as u64 + 1, Ordering::Release);
@@ -294,13 +350,16 @@ impl<'a, W: Write> Output<'a, W> {
                     self.configure(stderr, file, false);
                     self.log.applying.store(false, Ordering::Release);
                 }
-                Ok(Message::Review { clear, reply }) => {
+                Ok(Message::Review { action, reply }) => {
                     let result = match (&mut self.disk, &self.log.path) {
-                        (Some(disk), _) => disk.review(clear),
-                        (_, Some(path)) => files::review_closed(path, clear),
+                        (Some(disk), _) => disk.review(action, &self.session),
+                        (_, Some(path)) => files::review_closed(path, action, &self.session),
                         _ => Err(std::io::ErrorKind::NotFound.into()),
                     };
-                    let _ = reply.send(result.map_err(|_| "Could not access local logs. Check permissions and other running windows."));
+                    let _ = reply.send(result.map_err(|e| match e.kind() {
+                        std::io::ErrorKind::InvalidInput => "Logs or access changed. Review again before clearing.",
+                        _ => "Could not access local logs. Check permissions and other running windows.",
+                    }));
                 }
                 Ok(Message::Shutdown(done)) => {
                     self.write(now(), INFO, "session.shutdown");
@@ -336,6 +395,73 @@ pub(super) fn rename(request: u64, revision: u64, success: bool) {
 pub(super) fn save(operation: u64, revision: u64, kind: &'static str, status: &'static str) {
     let level = if matches!(status, "failed" | "unknown") { WARN } else { INFO };
     event(level, format_args!("file.{kind} operation={operation} revision={revision} outcome={status}"));
+}
+
+/// Keep source paths and human-readable refusal text in the local report only.
+pub(super) fn import_kicad(
+    operation: u64,
+    path: &std::path::Path,
+    board: Option<&std::path::Path>,
+    root: Option<&std::path::Path>,
+    models: Option<&pcbcraft_storage::kicad::ModelOptions>,
+    mut update: impl FnMut(pcbcraft_storage::kicad::ImportStage),
+) -> Result<pcbcraft_engine::kicad_import::Imported, String> {
+    use pcbcraft_storage::kicad::{self, ImportStage};
+    let source = if kicad::is_project_file(path) {
+        "project"
+    } else if kicad::is_board_file(path) {
+        "board"
+    } else {
+        "schematic"
+    };
+    let mode = match models {
+        Some(options) if options.embed => "embed",
+        Some(_) => "link",
+        None => "reference",
+    };
+    let start = Instant::now();
+    let mut stage = "input";
+    let mut code = "source";
+    let mut reason = "read";
+    let result = kicad::import_with_progress(path, board, root, models, &mut |step| {
+        update(step);
+        let elapsed = start.elapsed().as_millis();
+        stage = match step {
+            ImportStage::Work(_) => return,
+            ImportStage::ProjectSettings => "project_settings",
+            ImportStage::SchematicRead => "schematic_read",
+            ImportStage::SchematicConvert { files, bytes, sheets } => {
+                event(INFO, format_args!("file.import_kicad operation={operation} files={files} sheets={sheets} schematic_bytes={bytes}"));
+                "schematic_convert"
+            }
+            ImportStage::BoardRead => "board_read",
+            ImportStage::BoardConvert { bytes } => {
+                event(INFO, format_args!("file.import_kicad operation={operation} board_bytes={bytes}"));
+                "board_convert"
+            }
+            ImportStage::BoardDefaults => "board_defaults",
+            ImportStage::Refused { code: error, reason: category } => {
+                code = error.as_str();
+                reason = category;
+                return;
+            }
+        };
+        event(INFO, format_args!("file.import_kicad operation={operation} source={source} models={mode} stage={stage} elapsed_ms={elapsed}"));
+    });
+    let elapsed = start.elapsed().as_millis();
+    match &result {
+        Ok(data) => {
+            let notes = data.report.notes().count();
+            event(INFO, format_args!("file.import_kicad operation={operation} outcome=converted note_kinds={notes} elapsed_ms={elapsed}"));
+        }
+        Err(_) => event(
+            WARN,
+            format_args!(
+                "file.import_kicad operation={operation} source={source} models={mode} stage={stage} outcome=failed code={code} reason={reason} elapsed_ms={elapsed}"
+            ),
+        ),
+    }
+    result
 }
 
 #[cfg(test)]

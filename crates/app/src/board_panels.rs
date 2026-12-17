@@ -339,17 +339,27 @@ impl PcbApp {
                                     }
                                 });
                             });
-                        if !drawing.arcs.is_empty() || pcbcraft_engine::board::drawing::corners::eligible_corners(&drawing).is_empty() {
+                        if pcbcraft_engine::board::drawing::corners::eligible_corners(&drawing).is_empty() {
                             return;
                         }
                         ui.add_space(6.0);
-                        let button =
-                            pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));
-                        if button.clicked()
-                            && let Some(source) = input
-                        {
-                            outline_corners_pick = Some(crate::board_outline_corners::OpenRequest { source, drawing: id, corners: None });
-                        }
+                        use pcbcraft_engine::board::drawing::CornerStyle;
+                        ui.horizontal_wrapped(|ui| {
+                            for (style, label, key) in
+                                [(CornerStyle::Chamfer, "Chamfer corners…", "open"), (CornerStyle::Round, "Round corners…", "round")]
+                            {
+                                if style == CornerStyle::Round && !crate::board_outline_corners::can_round(target, &drawing) {
+                                    continue;
+                                }
+                                if pcbcraft_chrome::controls::named_button(ui, can_open, label, format!("outline_corners:{}:{key}", view_id.0))
+                                    .clicked()
+                                    && let Some(source) = input
+                                {
+                                    outline_corners_pick =
+                                        Some(crate::board_outline_corners::OpenRequest { style, source, drawing: id, corners: None });
+                                }
+                            }
+                        });
                         return;
                     }
                     if state.zones.selected.is_some() {

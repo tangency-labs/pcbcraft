@@ -1,7 +1,13 @@
 //! Physical component surfaces shared by the desktop raster and ray-traced views.
+mod cache;
 use crate::model_preview::geometry;
-use pcbcraft_engine::library::parts::{ModelRecord, Reference};
-use pcbcraft_engine::{Project, board::model_states::ModelPlacement, library::sources::Catalog};
+pub(super) use cache::Cache as MeshCache;
+use pcbcraft_engine::library::parts::ModelRecord;
+use pcbcraft_engine::{
+    Project,
+    board::model_states::{ModelGroupKey, ModelPlacement, PlacedModel},
+    library::sources::Catalog,
+};
 use pcbcraft_geometry::substrate::BoardMesh;
 use solidcore_record::Vec3;
 use solidcraft_viewport::vec::{Bounds, Vec3Ops};
@@ -10,26 +16,73 @@ use std::{collections::BTreeMap, sync::Arc};
 /// Cap expanded geometry across the board, including repeated placements.
 const MAX_TRIANGLES: usize = 1_000_000;
 
+type Triangle = ([Vec3; 3], Option<[u8; 4]>);
+
 struct Group {
     record: Arc<ModelRecord>,
-    local: Arc<Vec<[Vec3; 3]>>,
+    local: Arc<Vec<Triangle>>,
     placements: Vec<ModelPlacement>,
 }
 
 #[derive(Default)]
 pub(super) struct Bodies {
-    groups: BTreeMap<Reference, Group>,
+    groups: BTreeMap<ModelGroupKey, Group>,
     center: Option<Vec3>,
     thickness: i64,
     pub(super) skipped: usize,
 }
 
+/// Read linked files even on cache hits. A removed or changed library asset must disappear.
+fn local_mesh(
+    model: &PlacedModel,
+    catalog: &Catalog,
+    previous: Option<&Bodies>,
+    disk: Option<&cache::Cache>,
+    before_import: impl FnOnce(),
+) -> Option<Arc<Vec<Triangle>>> {
+    let bytes = model.read(catalog).ok()?;
+    if let Some(group) = previous.and_then(|old| old.groups.get(&model.group_key())).filter(|group| group.record == model.record) {
+        return Some(Arc::clone(&group.local));
+    }
+    if let Some(local) = disk.and_then(|cache| cache.get(&model.record)) {
+        return Some(Arc::new(local));
+    }
+    before_import();
+    let mut local = Vec::new();
+    geometry::visit(&bytes, &model.record, |points, _, color| local.push((points, color))).ok()?;
+    if let Some(cache) = disk {
+        let _ = cache.put(&model.record, &local);
+    }
+    Some(Arc::new(local))
+}
+
 impl Bodies {
     /// Read each pinned record once on the scene worker. A failed model never leaves
     /// partial geometry behind or prevents the rest of the board from rendering.
-    pub(super) fn build(project: &Project, catalog: &Catalog, stock: &BoardMesh, thickness: i64, previous: Option<&Self>) -> Self {
+    pub(super) fn build(
+        project: &Project,
+        catalog: Option<&Catalog>,
+        stock: &BoardMesh,
+        thickness: i64,
+        previous: Option<&Self>,
+        disk: Option<&MeshCache>,
+        mut progress: impl FnMut(&Self),
+    ) -> Self {
         let mut result = Self::default();
-        let models = project.placed_models();
+        let mut models = catalog.map_or_else(|| project.placed_models(), |catalog| project.placed_models_with_catalog(catalog));
+        // Home automatically visits recent files. Bound import work and never resolve external assets.
+        let empty;
+        let catalog = match catalog {
+            Some(catalog) => catalog,
+            None => {
+                models.retain(PlacedModel::is_embedded);
+                if models.len() > 32 || models.iter().fold(0_u64, |sum, m| sum.saturating_add(m.record.geometry.size_bytes)) > 8 * 1024 * 1024 {
+                    return result;
+                }
+                empty = Catalog::default();
+                &empty
+            }
+        };
         if models.is_empty() {
             return result;
         }
@@ -39,51 +92,67 @@ impl Bodies {
         }
         result.center = Some(bounds.center());
         result.thickness = thickness;
-        let mut remaining = MAX_TRIANGLES;
-        for model in models {
-            let count = model.placements.len();
-            if remaining == 0 {
-                result.skipped += count;
-                continue;
-            }
-            let Ok(bytes) = model.read(catalog) else {
-                result.skipped += count;
-                continue;
-            };
-            // Always verify current bytes first. Placement edits and undo can then
-            // reuse tessellation if the entire record (including its source frame) matches.
-            let key = model.record.reference();
-            let local = if let Some(group) = previous.and_then(|old| old.groups.get(&key)).filter(|group| group.record == model.record) {
-                Arc::clone(&group.local)
-            } else {
-                let mut local = Vec::new();
-                if geometry::visit(&bytes, &model.record, |points, _| local.push(points)).is_err() {
+        // Overlap one expensive embedded import with earlier models. Never start
+        // speculative library I/O, or change placement order at the triangle limit.
+        let ahead = if previous.is_none() && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            models
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, m)| (128 * 1024..=2 * 1024 * 1024).contains(&m.record.geometry.size_bytes) && m.is_embedded())
+                .max_by_key(|(_, m)| m.record.geometry.size_bytes)
+        } else {
+            None
+        };
+        std::thread::scope(|scope| {
+            let mut pending = ahead.and_then(|(index, model)| {
+                std::thread::Builder::new()
+                    .name("pcbcraft-step-preview".into())
+                    .spawn_scoped(scope, move || local_mesh(model, catalog, None, disk, || {}))
+                    .ok()
+                    .map(|job| (index, job))
+            });
+            let mut remaining = MAX_TRIANGLES;
+            for (index, model) in models.iter().enumerate() {
+                let count = model.placements.len();
+                if remaining == 0 {
                     result.skipped += count;
                     continue;
                 }
-                Arc::new(local)
-            };
-            let mut placements = model.placements;
-            placements.truncate(remaining / local.len());
-            result.skipped += count - placements.len();
-            if !placements.is_empty() {
-                remaining -= placements.len() * local.len();
-                result.groups.insert(key, Group { record: model.record, local, placements });
+                let local = if let Some((_, job)) = pending.take_if(|(i, _)| *i == index) {
+                    if !job.is_finished() {
+                        progress(&result);
+                    }
+                    job.join().ok().flatten()
+                } else {
+                    local_mesh(model, catalog, previous, disk, || progress(&result))
+                };
+                let Some(local) = local else {
+                    result.skipped += count;
+                    continue;
+                };
+                let kept = count.min(remaining / local.len());
+                result.skipped += count - kept;
+                if kept > 0 {
+                    remaining -= kept * local.len();
+                    let placements = model.placements[..kept].to_vec();
+                    result.groups.insert(model.group_key(), Group { record: Arc::clone(&model.record), local, placements });
+                }
             }
-        }
+        });
         result
     }
 
     /// All placements preserve handedness, so the transformed winding gives the outward normal.
-    pub(super) fn visit(&self, mut emit: impl FnMut([Vec3; 3], Vec3)) {
+    pub(super) fn visit(&self, mut emit: impl FnMut([Vec3; 3], Vec3, Option<[u8; 4]>)) {
         let Some(center) = self.center else { return };
         for group in self.groups.values() {
             for &placement in &group.placements {
                 let transform = pose(placement, self.thickness, center);
-                for triangle in group.local.iter() {
+                for (triangle, color) in group.local.iter() {
                     let [a, b, c] = triangle.map(&transform);
                     if let Some(n) = (b - a).cross(c - a).normalized() {
-                        emit([a, b, c], n);
+                        emit([a, b, c], n, *color);
                     }
                 }
             }
@@ -94,19 +163,87 @@ impl Bodies {
 /// The reader has applied the source frame. Apply T · Rz · side · alignment
 /// in board/1 millimetres, then recenter exactly as for the substrate.
 fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
-    let translation_nm = p.alignment.and_then(|a| a.offset).map_or([0; 3], |o| [o.x_nm, o.y_nm, o.z_nm]);
-    let rotation = p.alignment.and_then(|a| a.rotation_mdeg).unwrap_or_default();
-    let [(sx, cx), (sy, cy), (sz, cz)] = [rotation.x, rotation.y, rotation.z].map(|v| (f64::from(v) * 0.001).to_radians().sin_cos());
-    // Columns of Rx · Ry · Rz, the images of the model's basis vectors.
-    let axes = [
-        [cy * cz, cx * sz + sx * sy * cz, sx * sz - cx * sy * cz],
-        [-cy * sz, cx * cz - sx * sy * sz, sx * cz + cx * sy * sz],
-        [sy, -sx * cy, cx * cy],
-    ];
-    let alignment = pcbcraft_geometry::Transform { axes, translation_nm };
-    let transform = pcbcraft_board_solid::assembly::component_pose(p.position, p.rotation, p.bottom, thickness, &alignment);
+    let mut alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
+    if p.kicad_rotation {
+        // KiCad's Rz(-z) · Ry(-y) · Rx(-x) is the transpose of the native
+        // Rx(x) · Ry(y) · Rz(z). The offset stays in the footprint frame.
+        let axes = alignment.axes;
+        alignment.axes = std::array::from_fn(|i| std::array::from_fn(|j| axes[j][i]));
+    }
+    // Back-side KiCad models turn about X. The native assembly turns about Y,
+    // so a half-turn about Z reconciles the frames, including the model offset.
+    let rotation = if p.kicad_rotation && p.bottom { (p.rotation % 360 + 180) % 360 } else { p.rotation };
+    let transform = pcbcraft_board_solid::assembly::component_pose(p.position, rotation, p.bottom, thickness, &alignment);
     let [x, y, z] = transform.axes.map(|[x, y, z]| Vec3::new(x, y, z));
     let [tx, ty, tz] = transform.translation_nm.map(|v| v as f64 * 1e-6);
     let origin = Vec3::new(tx, ty, tz) - center;
-    move |v| origin + x * v.x + y * v.y + z * v.z
+    let [sx, sy, sz] = p.scale_ppm.map_or([1.; 3], |s| [s.x, s.y, s.z].map(|v| f64::from(v) * 1e-6));
+    move |v| origin + x * (v.x * sx) + y * (v.y * sy) + z * (v.z * sz)
+}
+
+/// Exercise the desktop STEP reader and board placement path after the source disappears.
+#[test]
+fn kicad_import_builds_component_surfaces_offline() {
+    use pcbcraft_storage::kicad::{ModelOptions, import_with_models};
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("Board.kicad_pcb");
+    std::fs::write(source.path().join("body.step"), include_bytes!("../../../geometry/tests/fixtures/step/box.step")).unwrap();
+    std::fs::write(
+        &path,
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Demo:Body" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+          (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+          (model "body.step" (rotate (xyz -90 0 0)))))"#,
+    )
+    .unwrap();
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let linked = import_with_models(&path, None, None, None).unwrap().project;
+    source.close().unwrap();
+    let mut placement = project.placed_models()[0].placements[0];
+    let zero = Vec3::new(0., 0., 0.);
+    let transform = pose(placement, 1_600_000, zero);
+    let up = transform(Vec3::new(0., 1., 0.)) - transform(zero);
+    assert!((up.z - 1.).abs() < 1e-9);
+    // A compound rotation distinguishes reversing the signs from reversing the order as well.
+    placement.alignment.as_mut().unwrap().rotation_mdeg = Some(pcbcraft_engine::library::parts::RotationMdeg { x: 20_000, y: 30_000, z: 40_000 });
+    let transform = pose(placement, 1_600_000, zero);
+    let axis = transform(Vec3::new(1., 0., 0.)) - transform(zero);
+    assert!((axis.x - 0.663413948).abs() < 1e-8 && (axis.y + 0.556670399).abs() < 1e-8 && (axis.z - 0.5).abs() < 1e-8);
+    let stock = BoardMesh { positions_nm: vec![[0; 3], [20_000_000, 20_000_000, 1_600_000]], triangles: Vec::new() };
+    let bodies = Bodies::build(&project, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});
+    assert_eq!(bodies.skipped, 0);
+    let thumbnail = Bodies::build(&project, None, &stock, 1_600_000, None, None, |_| {});
+    assert_eq!(thumbnail.groups.len(), 1);
+    let external = Bodies::build(&linked, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});
+    assert_eq!(external.groups.len(), 1);
+    assert!(Bodies::build(&linked, None, &stock, 1_600_000, None, None, |_| {}).groups.is_empty());
+    let mut triangles = 0;
+    bodies.visit(|_, _, _| triangles += 1);
+    assert!(triangles >= 12);
+}
+
+#[test]
+fn kicad_back_connector_pins_follow_the_drill_row() {
+    use pcbcraft_storage::kicad::{ModelOptions, import_with_models};
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("Connector.kicad_pcb");
+    std::fs::write(source.path().join("body.step"), include_bytes!("../../../geometry/tests/fixtures/step/box.step")).unwrap();
+    std::fs::write(
+        &path,
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Demo:Connector" (layer "B.Cu") (at 10 20 -90) (attr board_only) (property "Reference" "J1")
+          (pad "1" thru_hole circle (at 0 0 270) (size 1.7 1.7) (drill 1) (layers "*.Cu" "*.Mask"))
+          (pad "2" thru_hole circle (at 2.5 0 270) (size 1.7 1.7) (drill 1) (layers "*.Cu" "*.Mask"))
+          (model "body.step" (offset (xyz 0.5 0 0)))))"#,
+    )
+    .unwrap();
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let placement = project.placed_models()[0].placements[0];
+    let transform = pose(placement, 1_600_000, Vec3::new(0., 0., 0.));
+    for x in [0., 2.5] {
+        let pin = transform(Vec3::new(x - 0.5, 0., 0.));
+        assert!((pin.x - 10.).abs() < 1e-8 && (pin.y + 20. + x).abs() < 1e-8 && (pin.z + 1.6).abs() < 1e-8, "{pin:?}");
+    }
+    let body = transform(Vec3::new(-0.5, 1., 1.));
+    assert!((body.x - 9.).abs() < 1e-8 && (body.z + 2.6).abs() < 1e-8);
 }

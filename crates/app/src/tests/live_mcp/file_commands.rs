@@ -226,6 +226,8 @@ fn diagnostics_live_rename_and_save() {
     const CHILD: &str = "PCBCRAFT_TEST_DIAGNOSTICS_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let (_dir, root) = project_directory();
+        std::fs::create_dir(root.join("diagnostics")).unwrap();
+        std::fs::write(root.join("diagnostics/desktop.log"), "1 INFO session=1-1 sensitive history\n").unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
             .env(CHILD, &root)
@@ -242,9 +244,20 @@ fn diagnostics_live_rename_and_save() {
         assert!(log.contains("file.save operation=2") && log.contains("outcome=failed"), "{log}");
         assert!(log.contains("ui_wait_us=") && log.contains("session.shutdown"), "{log}");
         assert!(log.contains("desktop.startup_failed") && !console.contains("sensitive"));
-        let timeout = log.lines().find(|line| line.contains("mcp.timeout outcome=unknown")).unwrap();
-        let request = timeout.split_whitespace().find(|field| field.starts_with("request=")).unwrap();
-        assert_eq!(log.matches(&format!("mcp.cancelled outcome=cancelled {request} ")).count(), 1, "{log}");
+        let timeouts: Vec<_> = log.lines().filter(|line| line.contains("mcp.timeout outcome=unknown")).collect();
+        assert_eq!(timeouts.len(), 2, "{log}");
+        for timeout in timeouts {
+            let request = timeout.split_whitespace().find(|field| field.starts_with("request=")).unwrap();
+            assert_eq!(log.matches(&format!("mcp.cancelled outcome=cancelled {request} ")).count(), 1, "{log}");
+        }
+        let buffered: std::collections::HashSet<_> = log
+            .lines()
+            .filter(|line| line.contains("mcp.cancelled outcome=cancelled") && line.contains("command=unknown "))
+            .map(|line| line.split_whitespace().find(|field| field.starts_with("request=")).unwrap())
+            .collect();
+        assert_eq!(buffered.len(), 2, "{log}");
+        assert_eq!(log.matches("mcp.cancelled outcome=cancelled").count(), 4, "{log}");
+        assert_eq!(log.matches("command=unknown code=cancelled").count(), 1, "{log}");
         for (operation, status) in [
             ("save operation=2", "failed"),
             ("save operation=3", "succeeded"),
@@ -293,6 +306,7 @@ fn diagnostics_live_rename_and_save() {
         assert!(Instant::now() < deadline, "review did not finish");
         h.step();
     }
+    assert!(h.get_by_label("Clear…").accesskit_node().is_disabled());
     click(&mut h, "Export log");
     let Dialog::Report(draft) = &h.state().dialog else { panic!("export closed the report") };
     let exported = draft.saved_text.as_deref().unwrap();

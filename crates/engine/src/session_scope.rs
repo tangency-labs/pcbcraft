@@ -140,6 +140,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
             | crate::page_references::LIST
+            | crate::schematic_pdf::EXPORT_PDF
             | crate::net_labels::bus::INSPECT
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET

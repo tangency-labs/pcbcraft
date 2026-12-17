@@ -93,3 +93,65 @@ pub(crate) fn circle(view: pcbcraft_engine::board::view::BoardView<'_>, drawing:
     let (_, radius) = pcbcraft_engine::board::circular_guide::drawing_geometry(drawing).ok_or("Select a circle.")?;
     view.preview_circle_radius(drawing.id, solve_diameter(radius, diameter)?)
 }
+
+/// Recognize an existing minor tangent arc rather than reshaping an arbitrary authored curve.
+pub(super) fn tangent_corner(d: &Drawing, edge: usize) -> bool {
+    let n = d.points.len();
+    if !d.closed || n < 4 || edge >= n || d.arcs.iter().any(|a| a.edge == (edge + n - 1) % n || a.edge == (edge + 1) % n) {
+        return false;
+    }
+    let Some(arc) = d.arcs.iter().find(|a| a.edge == edge) else {
+        return false;
+    };
+    if !d.arc_geometry(arc).is_ok_and(|a| a.sweep() < std::f64::consts::PI) {
+        return false;
+    }
+    for (i, j, sign) in [((edge + n - 1) % n, edge, 1.), ((edge + 2) % n, (edge + 1) % n, -1.)] {
+        let line = relative(d.points[i], d.points[j]);
+        let radial = relative(arc.center, d.points[j]);
+        let len = line.x.hypot(line.y);
+        let r = radial.x.hypot(radial.y);
+        if (line.x * radial.x + line.y * radial.y).abs() > 2e-6 * (len + r)
+            || ((radial.x * line.y - radial.y * line.x) * sign > 0.) != (arc.direction == Direction::Clockwise)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fix both remote endpoints and line bearings. The sketch shares the tangent
+/// endpoints with the arc so driving its radius trims both lines in one edit.
+pub(super) fn fillet(view: pcbcraft_engine::board::view::BoardView<'_>, d: &Drawing, edge: usize, nm: i64) -> Result<Drawing, String> {
+    if !(1..=MAX_DIMENSION_NM).contains(&nm) || !tangent_corner(d, edge) {
+        return Err("Enter a positive radius for a tangent corner.".into());
+    }
+    let n = d.points.len();
+    let origin = d.arcs.iter().find(|a| a.edge == edge).ok_or("Missing round.")?.center;
+    let [p, a, b, q] = [edge + n - 1, edge, edge + 1, edge + 2].map(|i| relative(origin, d.points[i % n]));
+    let mut sk = Sketch::new();
+    let first = sk.add_line(p, a, None, None, None).map_err(|e| e.to_string())?;
+    let last = sk.add_line(b, q, None, None, None).map_err(|e| e.to_string())?;
+    let (left, i) = sk.curves[first].kind.ends().ok_or("Missing incoming line.")?;
+    let (j, right) = sk.curves[last].kind.ends().ok_or("Missing outgoing line.")?;
+    let arc = sk.add_arc(Vec2::ZERO, a, b, [None, Some(i), Some(j)], None).map_err(|e| e.to_string())?;
+    let solidcraft_sketch::CurveKind::Arc { c, .. } = sk.curves[arc].kind else {
+        return Err("Missing corner arc.".into());
+    };
+    for constraint in [
+        C::Fix { p: left },
+        C::Fix { p: right },
+        C::LineAngle { l: first, value: (a.y - p.y).atan2(a.x - p.x) },
+        C::LineAngle { l: last, value: (q.y - b.y).atan2(q.x - b.x) },
+        C::Tangent { a: first, b: arc },
+        C::Tangent { a: last, b: arc },
+    ] {
+        sk.add_constraint(constraint, None).map_err(|e| e.to_string())?;
+    }
+    drive(&mut sk, C::Radius { c: arc, value: nm as f64 / 1e6 })?;
+    let next = view.preview_corner_radius(d.id, edge, board(origin, &sk, i)?, board(origin, &sk, c)?, board(origin, &sk, j)?)?;
+    if !tangent_corner(&next, edge) {
+        return Err("The new radius would lose tangency.".into());
+    }
+    Ok(next)
+}

@@ -2948,7 +2948,12 @@ fn chamfer_dialog_renders_in_detached_board_window() {
     let child_view = h.state().views.hosts[&HostId(1)].focused;
     let open_in_detached = |h: &mut Harness<'_, PcbApp>| {
         let source = h.state().views.view(child_view).unwrap().control_input(&h.state().session).unwrap();
-        h.state_mut().begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing_id, corners: None });
+        h.state_mut().begin_outline_corners(crate::board_outline_corners::OpenRequest {
+            style: pcbcraft_engine::board::drawing::CornerStyle::Chamfer,
+            source,
+            drawing: drawing_id,
+            corners: None,
+        });
         h.run_steps(4);
     };
     open_in_detached(&mut h);
