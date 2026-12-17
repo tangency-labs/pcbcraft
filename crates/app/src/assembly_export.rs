@@ -468,7 +468,11 @@ impl PcbApp {
         });
         let compare_refs: Vec<(&str, String)> = compare_options.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
         let format_options: Vec<(&str, String)> = FORMATS.iter().map(|(key, label)| (*key, (*label).to_owned())).collect();
-        let preview = bom_board.map(|target| self.session.execute(EXPORT_ASSEMBLY, &table.assembly_params(target, &project, true)));
+        // An invalid build already has its refusal in the BOM summary. Comparison and check
+        // errors, on the other hand, need not prevent previewing the build itself.
+        let preview = bom_board
+            .filter(|_| shown.is_ok() || table.comparing() || table.checking())
+            .map(|target| self.session.execute(EXPORT_ASSEMBLY, &table.assembly_params(target, &project, true)));
         table.placement_preview_csv = preview
             .as_ref()
             .and_then(|result| result.as_ref().ok())

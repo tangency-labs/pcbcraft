@@ -682,6 +682,11 @@ fn placement_columns_preview_edge_counts_overrides_and_escaping() {
     assert!(preview_text.starts_with("\"Part, \"\"Ref\"\"\",'=MidX,Rotation (deg)\r\n"), "{preview_text:?}");
     assert!(written.as_bytes().starts_with(preview_text.as_bytes()));
 
+    // A title that already looks guarded gains another quote, keeping the two headers distinct.
+    let guarded = json!({"placement_columns":[{"field":"reference","title":"=A"},{"field":"value","title":"'=A"}]});
+    let guarded = s.execute(super::EXPORT_ASSEMBLY, &guarded).unwrap();
+    assert!(file(&guarded["assembly"], "-Placement.csv").starts_with("'=A,''=A\r\n"));
+
     // Recipe origin and adopted assembly profile apply; unadopted recipe profile is refused.
     let profile_id = "00000000-0000-0000-0000-000000001274";
     adopt_resistor_profile(&mut s, profile_id);
@@ -740,7 +745,7 @@ fn invalid_placement_columns_and_recipes_are_refused() {
         json!([{"field":"reference"},{"field":"reference","title":"Ref2"}]),
         json!([{"field":"reference","title":"Mid X"},{"field":"x_mm","title":"mid x"}]),
         json!([{"field":"reference","title":"Value"},{"field":"value"}]),
-        json!([{"field":"reference","title":"=A"},{"field":"value","title":"'=A"}]),
+        json!([{"field":"reference","title":"=A"},{"field":"value","title":"=a"}]),
     ] {
         let error = s.execute(super::EXPORT_ASSEMBLY, &json!({"placement_columns":invalid})).unwrap_err();
         assert!(matches!(error, crate::CommandError::InvalidParams(_)), "expected InvalidParams for {invalid}, got {error:?}");
