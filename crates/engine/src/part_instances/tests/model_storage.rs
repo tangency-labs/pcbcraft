@@ -614,3 +614,37 @@ fn simulation_sources_and_embedded_models_save_and_reopen_together() {
     assert_eq!(reopened.net_labels()[0].name, "${PROJECTNAME}");
     assert_eq!(encode_documents(reopened).unwrap(), with_expression);
 }
+
+/// One copy deletes the only part using an embedded model, which drops its bytes; the other
+/// places a second part using that model. The merged project keeps the second part with its
+/// embedded bytes. When the other copy edits something else instead, no part uses the model and
+/// the merged project carries no bytes for it.
+#[test]
+fn a_merge_keeps_embedded_bytes_for_a_surviving_part() {
+    let models: &[(&str, &[u8], &str)] = &[("resistor-body", BODY, "allowed")];
+    let mut session = fixture(models, library(&[BODY]));
+    try_set(&mut session, json!({"default":"embed"})).unwrap();
+    let start = session.snapshot().unwrap();
+    let base = encode_documents(start.clone()).unwrap();
+    let mut edit = |change: &dyn Fn(&mut Session)| {
+        session.open_snapshot(start.clone());
+        change(&mut session);
+        encode_documents(session.snapshot().unwrap()).unwrap()
+    };
+    let ours = edit(&|session| {
+        let symbol = session.project().unwrap().symbols()[0].id();
+        apply(session, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    });
+    let theirs = edit(&|session| place(session, models, 0));
+    let unrelated = edit(&|session| apply(session, crate::parameters::SET, json!({"scope":"project","name":"Revision","value":"B"})));
+    assert!(!ours.contains_key(&asset(BODY)) && theirs.contains_key(&asset(BODY)));
+
+    let merged = crate::project_merge::merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(merged.documents.get(&asset(BODY)).map(Vec::as_slice), Some(BODY));
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.components().count(), 1);
+    assert_eq!(project.asset_payload(&asset(BODY)), Some(BODY));
+
+    let merged = crate::project_merge::merge(&base, &ours, &unrelated, None).unwrap();
+    assert!(!merged.documents.keys().any(|path| path.starts_with("assets/")), "{:?}", merged.documents.keys().collect::<Vec<_>>());
+}

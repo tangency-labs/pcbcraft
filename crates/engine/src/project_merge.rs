@@ -154,7 +154,7 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
             merged.extend(value.map(|value| (path.clone(), value)));
         } else {
             let bytes = merger.bytes(path, base.get(path), ours.get(path), theirs.get(path));
-            documents.extend(bytes.map(|bytes| (path.clone(), bytes.clone())));
+            documents.extend(bytes.or_else(|| embedded_model(path, [ours, theirs])).map(|bytes| (path.clone(), bytes.clone())));
         }
     }
     let restored = restore_definitions(&mut merged, [&our_json, &their_json]);
@@ -227,6 +227,19 @@ fn restore_definitions(merged: &mut Parsed, sides: [&Parsed; 2]) -> BTreeSet<Str
         }
     }
     restored
+}
+
+/// The bytes of the embedded 3D model at `path` from whichever copy still carries them, when the
+/// merge dropped them. A copy that deleted the last part using a model drops its bytes, while the
+/// other copy can have added another part using it. A model's path names the SHA-256 of its
+/// bytes, so both copies hold the same bytes. Opening the merged project adopts them only for a
+/// surviving Embed record they verify against, and the next save leaves out any other, so bytes
+/// restored for a model nothing uses are not written. `None` for any other path.
+fn embedded_model<'d>(path: &str, sides: [&'d Documents; 2]) -> Option<&'d Vec<u8>> {
+    if !crate::persistence::assets::is_model_asset_path(path) {
+        return None;
+    }
+    sides.into_iter().find_map(|side| side.get(path))
 }
 
 /// Decode the merged documents, dropping each `restored` library file that the project turns out
