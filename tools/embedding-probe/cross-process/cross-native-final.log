@@ -1,0 +1,152 @@
+experiment: adapter=AdapterInfo { name: "NVIDIA GeForce RTX 4070 Ti", vendor: 4318, device: 10114, device_type: DiscreteGpu, device_pci_bus_id: "0000:01:00.0", driver: "NVIDIA", driver_info: "620.85.02", backend: Vulkan, subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: Some(false), limit_bucket: None }
+experiment: start generation=1 host=521022 guest=522033
+experiment: connected app=MockCAE
+INFO  wgpu_hal::vulkan::adapter: Found 6 cooperative matrix configurations supported by wgpu
+INFO  wgpu_hal::vulkan::adapter: Found 2 cooperative matrix configurations supported by wgpu
+INFO  craft_embed::fps: guest: frames drawn: 61.5 frames/s, frame 0.35 ms, of it waiting for the GPU 0.15 ms
+experiment: visibility=false frames=71
+experiment: visibility=true frames=71
+INFO  craft_embed::fps: guest: frames drawn: 21.9 frames/s, frame 0.48 ms, of it waiting for the GPU 0.14 ms
+experiment: copied frames=120
+experiment: stopped generation=1 frames=128
+experiment: start generation=2 host=521022 guest=522282
+experiment: connected app=MockCAE
+INFO  wgpu_hal::vulkan::adapter: Found 6 cooperative matrix configurations supported by wgpu
+INFO  wgpu_hal::vulkan::adapter: Found 2 cooperative matrix configurations supported by wgpu
+INFO  craft_embed::fps: guest: frames drawn: 61.5 frames/s, frame 0.48 ms, of it waiting for the GPU 0.14 ms
+experiment: copied frames=120
+INFO  craft_embed::fps: guest: frames drawn: 60.7 frames/s, frame 0.45 ms, of it waiting for the GPU 0.14 ms
+INFO  craft_embed::fps: guest: frames drawn: 60.7 frames/s, frame 0.35 ms, of it waiting for the GPU 0.13 ms
+experiment: copied frames=240
+INFO  craft_embed::fps: guest: frames drawn: 60.1 frames/s, frame 0.52 ms, of it waiting for the GPU 0.28 ms
+INFO  craft_embed::fps: guest: frames drawn: 59.3 frames/s, frame 0.93 ms, of it waiting for the GPU 0.57 ms
+experiment: copied frames=360
+INFO  craft_embed::fps: guest: frames drawn: 59.1 frames/s, frame 0.94 ms, of it waiting for the GPU 0.59 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.6 frames/s, frame 1.64 ms, of it waiting for the GPU 1.32 ms
+experiment: copied frames=480
+INFO  craft_embed::fps: guest: frames drawn: 58.8 frames/s, frame 1.56 ms, of it waiting for the GPU 1.24 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.9 frames/s, frame 1.66 ms, of it waiting for the GPU 1.31 ms
+experiment: copied frames=600
+INFO  craft_embed::fps: guest: frames drawn: 58.7 frames/s, frame 1.10 ms, of it waiting for the GPU 0.83 ms
+INFO  craft_embed::fps: guest: frames drawn: 59.9 frames/s, frame 0.93 ms, of it waiting for the GPU 0.61 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.7 frames/s, frame 2.09 ms, of it waiting for the GPU 1.72 ms
+experiment: copied frames=720
+INFO  craft_embed::fps: guest: frames drawn: 58.3 frames/s, frame 1.46 ms, of it waiting for the GPU 1.10 ms
+INFO  craft_embed::fps: guest: frames drawn: 59.2 frames/s, frame 0.88 ms, of it waiting for the GPU 0.54 ms
+experiment: copied frames=840
+INFO  craft_embed::fps: guest: frames drawn: 58.2 frames/s, frame 1.19 ms, of it waiting for the GPU 0.86 ms
+INFO  craft_embed::fps: guest: frames drawn: 57.3 frames/s, frame 1.63 ms, of it waiting for the GPU 1.28 ms
+experiment: copied frames=960
+INFO  craft_embed::fps: guest: frames drawn: 58.5 frames/s, frame 1.54 ms, of it waiting for the GPU 1.20 ms
+INFO  craft_embed::fps: guest: frames drawn: 57.6 frames/s, frame 1.61 ms, of it waiting for the GPU 1.24 ms
+experiment: copied frames=1080
+INFO  craft_embed::fps: guest: frames drawn: 58.9 frames/s, frame 1.31 ms, of it waiting for the GPU 0.94 ms
+INFO  craft_embed::fps: guest: frames drawn: 59.5 frames/s, frame 0.79 ms, of it waiting for the GPU 0.65 ms
+experiment: copied frames=1200
+INFO  craft_embed::fps: guest: frames drawn: 58.5 frames/s, frame 1.79 ms, of it waiting for the GPU 1.55 ms
+INFO  craft_embed::fps: guest: frames drawn: 59.1 frames/s, frame 1.50 ms, of it waiting for the GPU 1.19 ms
+experiment: copied frames=1320
+INFO  craft_embed::fps: guest: frames drawn: 58.9 frames/s, frame 1.44 ms, of it waiting for the GPU 1.10 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.8 frames/s, frame 0.98 ms, of it waiting for the GPU 0.65 ms
+experiment: copied frames=1440
+INFO  craft_embed::fps: guest: frames drawn: 58.9 frames/s, frame 1.37 ms, of it waiting for the GPU 1.03 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.2 frames/s, frame 1.71 ms, of it waiting for the GPU 1.32 ms
+experiment: copied frames=1560
+INFO  craft_embed::fps: guest: frames drawn: 58.5 frames/s, frame 1.73 ms, of it waiting for the GPU 1.38 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.6 frames/s, frame 1.44 ms, of it waiting for the GPU 1.11 ms
+experiment: copied frames=1680
+INFO  craft_embed::fps: guest: frames drawn: 58.4 frames/s, frame 0.96 ms, of it waiting for the GPU 0.64 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.4 frames/s, frame 1.43 ms, of it waiting for the GPU 1.11 ms
+experiment: copied frames=1800
+INFO  craft_embed::fps: guest: frames drawn: 58.3 frames/s, frame 1.78 ms, of it waiting for the GPU 1.44 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.7 frames/s, frame 1.52 ms, of it waiting for the GPU 1.15 ms
+experiment: copied frames=1920
+INFO  craft_embed::fps: guest: frames drawn: 59.3 frames/s, frame 0.98 ms, of it waiting for the GPU 0.62 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.5 frames/s, frame 1.83 ms, of it waiting for the GPU 1.49 ms
+experiment: copied frames=2040
+INFO  craft_embed::fps: guest: frames drawn: 58.3 frames/s, frame 1.73 ms, of it waiting for the GPU 1.39 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.7 frames/s, frame 1.58 ms, of it waiting for the GPU 1.26 ms
+experiment: copied frames=2160
+INFO  craft_embed::fps: guest: frames drawn: 57.9 frames/s, frame 1.26 ms, of it waiting for the GPU 0.93 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.9 frames/s, frame 1.04 ms, of it waiting for the GPU 0.71 ms
+experiment: copied frames=2280
+INFO  craft_embed::fps: guest: frames drawn: 58.0 frames/s, frame 1.89 ms, of it waiting for the GPU 1.55 ms
+INFO  craft_embed::fps: guest: frames drawn: 57.6 frames/s, frame 1.63 ms, of it waiting for the GPU 1.31 ms
+experiment: copied frames=2400
+INFO  craft_embed::fps: guest: frames drawn: 59.4 frames/s, frame 1.36 ms, of it waiting for the GPU 1.00 ms
+INFO  craft_embed::fps: guest: frames drawn: 59.7 frames/s, frame 1.24 ms, of it waiting for the GPU 0.86 ms
+experiment: copied frames=2520
+INFO  craft_embed::fps: guest: frames drawn: 58.7 frames/s, frame 1.84 ms, of it waiting for the GPU 1.49 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.9 frames/s, frame 1.89 ms, of it waiting for the GPU 1.54 ms
+experiment: copied frames=2640
+INFO  craft_embed::fps: guest: frames drawn: 59.3 frames/s, frame 1.11 ms, of it waiting for the GPU 0.77 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.7 frames/s, frame 1.13 ms, of it waiting for the GPU 0.81 ms
+experiment: copied frames=2760
+INFO  craft_embed::fps: guest: frames drawn: 58.7 frames/s, frame 1.41 ms, of it waiting for the GPU 1.09 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.2 frames/s, frame 1.71 ms, of it waiting for the GPU 1.39 ms
+experiment: copied frames=2880
+INFO  craft_embed::fps: guest: frames drawn: 58.2 frames/s, frame 1.48 ms, of it waiting for the GPU 1.12 ms
+experiment: guest exited: the guest closed its end of the channel
+experiment: start generation=3 host=521022 guest=523193
+experiment: connected app=MockCAE
+INFO  wgpu_hal::vulkan::adapter: Found 6 cooperative matrix configurations supported by wgpu
+INFO  wgpu_hal::vulkan::adapter: Found 2 cooperative matrix configurations supported by wgpu
+INFO  craft_embed::fps: guest: frames drawn: 61.7 frames/s, frame 0.47 ms, of it waiting for the GPU 0.14 ms
+experiment: copied frames=120
+INFO  craft_embed::fps: guest: frames drawn: 60.8 frames/s, frame 0.40 ms, of it waiting for the GPU 0.12 ms
+INFO  craft_embed::fps: guest: frames drawn: 60.7 frames/s, frame 0.45 ms, of it waiting for the GPU 0.14 ms
+experiment: copied frames=240
+INFO  craft_embed::fps: guest: frames drawn: 60.1 frames/s, frame 0.57 ms, of it waiting for the GPU 0.23 ms
+INFO  craft_embed::fps: guest: frames drawn: 59.9 frames/s, frame 0.64 ms, of it waiting for the GPU 0.32 ms
+experiment: copied frames=360
+INFO  craft_embed::fps: guest: frames drawn: 59.3 frames/s, frame 0.89 ms, of it waiting for the GPU 0.53 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.8 frames/s, frame 1.23 ms, of it waiting for the GPU 0.89 ms
+experiment: copied frames=480
+INFO  craft_embed::fps: guest: frames drawn: 57.8 frames/s, frame 1.66 ms, of it waiting for the GPU 1.31 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.0 frames/s, frame 1.71 ms, of it waiting for the GPU 1.33 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.8 frames/s, frame 0.88 ms, of it waiting for the GPU 0.56 ms
+experiment: copied frames=600
+INFO  craft_embed::fps: guest: frames drawn: 59.4 frames/s, frame 1.17 ms, of it waiting for the GPU 0.83 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.2 frames/s, frame 1.72 ms, of it waiting for the GPU 1.43 ms
+experiment: copied frames=720
+INFO  craft_embed::fps: guest: frames drawn: 57.9 frames/s, frame 1.81 ms, of it waiting for the GPU 1.57 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.3 frames/s, frame 1.39 ms, of it waiting for the GPU 1.10 ms
+experiment: copied frames=840
+INFO  craft_embed::fps: guest: frames drawn: 59.1 frames/s, frame 1.62 ms, of it waiting for the GPU 1.30 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.1 frames/s, frame 1.09 ms, of it waiting for the GPU 0.75 ms
+experiment: copied frames=960
+INFO  craft_embed::fps: guest: frames drawn: 58.3 frames/s, frame 1.65 ms, of it waiting for the GPU 1.29 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.9 frames/s, frame 1.46 ms, of it waiting for the GPU 1.12 ms
+experiment: copied frames=1080
+INFO  craft_embed::fps: guest: frames drawn: 58.5 frames/s, frame 1.36 ms, of it waiting for the GPU 0.99 ms
+INFO  craft_embed::fps: guest: frames drawn: 59.3 frames/s, frame 0.91 ms, of it waiting for the GPU 0.62 ms
+experiment: copied frames=1200
+INFO  craft_embed::fps: guest: frames drawn: 58.0 frames/s, frame 1.53 ms, of it waiting for the GPU 1.19 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.3 frames/s, frame 1.75 ms, of it waiting for the GPU 1.42 ms
+experiment: copied frames=1320
+INFO  craft_embed::fps: guest: frames drawn: 58.0 frames/s, frame 1.68 ms, of it waiting for the GPU 1.35 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.1 frames/s, frame 1.69 ms, of it waiting for the GPU 1.35 ms
+experiment: copied frames=1440
+INFO  craft_embed::fps: guest: frames drawn: 58.3 frames/s, frame 1.32 ms, of it waiting for the GPU 0.97 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.6 frames/s, frame 1.70 ms, of it waiting for the GPU 1.32 ms
+experiment: copied frames=1560
+INFO  craft_embed::fps: guest: frames drawn: 59.2 frames/s, frame 1.12 ms, of it waiting for the GPU 0.76 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.4 frames/s, frame 1.10 ms, of it waiting for the GPU 0.74 ms
+experiment: copied frames=1680
+INFO  craft_embed::fps: guest: frames drawn: 58.3 frames/s, frame 1.52 ms, of it waiting for the GPU 1.34 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.6 frames/s, frame 1.37 ms, of it waiting for the GPU 1.11 ms
+experiment: copied frames=1800
+INFO  craft_embed::fps: guest: frames drawn: 58.8 frames/s, frame 1.18 ms, of it waiting for the GPU 0.83 ms
+INFO  craft_embed::fps: guest: frames drawn: 59.4 frames/s, frame 0.95 ms, of it waiting for the GPU 0.61 ms
+experiment: copied frames=1920
+INFO  craft_embed::fps: guest: frames drawn: 59.0 frames/s, frame 1.40 ms, of it waiting for the GPU 1.05 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.8 frames/s, frame 1.29 ms, of it waiting for the GPU 0.97 ms
+experiment: copied frames=2040
+INFO  craft_embed::fps: guest: frames drawn: 59.5 frames/s, frame 1.02 ms, of it waiting for the GPU 0.68 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.3 frames/s, frame 1.52 ms, of it waiting for the GPU 1.17 ms
+experiment: copied frames=2160
+INFO  craft_embed::fps: guest: frames drawn: 57.9 frames/s, frame 1.39 ms, of it waiting for the GPU 1.03 ms
+INFO  craft_embed::fps: guest: frames drawn: 58.7 frames/s, frame 1.48 ms, of it waiting for the GPU 1.15 ms
+experiment: copied frames=2280
+INFO  craft_embed::fps: guest: frames drawn: 58.8 frames/s, frame 1.07 ms, of it waiting for the GPU 0.72 ms
+experiment: cancelled generation=3 frames=2329

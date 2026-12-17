@@ -1,0 +1,10 @@
+{
+  "revision": "fb4d5a279da3b8e6548bc055bcf78b12c1656a93",
+  "hardware": "NVIDIA RTX 4070 Ti; local host CPU",
+  "os": "Fedora Linux 7.3.8-200.fc44.x86_64; Wayland; NVIDIA 620.85.02",
+  "runtime": "native Wayland Vulkan; one-iteration integration smoke",
+  "compiler": "rustc 1.100.0",
+  "profile": "ci",
+  "power": "unknown; shared development host",
+  "notes": "Single matched replay for ordinary editor compatibility; no tail-latency or endurance claim."
+}

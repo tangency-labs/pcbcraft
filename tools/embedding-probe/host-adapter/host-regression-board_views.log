@@ -1,0 +1,47 @@
+
+running 43 tests
+test tests::board_views::live_footprint_deletion_shares_history_and_rejects_stale_requests ... ok
+test tests::board_views::board_follow_prefers_current_match_then_project_sheet_order ... ok
+test tests::board_views::failed_project_open_preserves_current_pcb_binding ... ok
+test tests::board_views::footprint_drag_with_snapping_off_follows_the_pointer_exactly ... ok
+test tests::board_views::backspace_deletes_the_board_selection_like_delete ... ok
+test tests::board_views::board_follow_reuses_cached_sheet_views_and_settles ... ok
+test tests::board_views::directed_follow_keeps_the_primary_pane_across_sheet_changes ... ok
+test tests::board_views::committed_footprint_transforms_never_paint_the_previous_pose ... ok
+test tests::board_views::footprint_drag_rotation_and_undo_share_one_command ... ok
+test tests::board_views::mixed_panes_highlight_both_ways_without_granting_schematic_edit_authority ... ok
+test tests::board_views::footprint_drag_snaps_to_board_grid_at_several_zoom_levels ... ok
+test tests::board_views::live_footprint_transform_shares_editor_history_and_invalidates_drafts ... ok
+test tests::board_views::physical_demo_labels_drills_and_detail_visibility ... ok
+test tests::board_views::footprint_tools_in_split_views_share_history_without_sharing_input ... ok
+test tests::board_views::board_browser_properties_and_layers_share_stable_addresses ... ok
+test tests::board_views::footprint_hotkeys_and_ribbon_preserve_exact_quarter_turns ... ok
+test tests::board_views::board_canvas_and_ribbon_remain_distinct_from_schematic ... ok
+test tests::board_views::footprint_box_excludes_locked_without_hiding_inspection ... ok
+test tests::board_views::zoomed_editor_reference_grows_and_stays_painted_at_the_canvas_edge ... ok
+test tests::board_views::a_right_press_counts_where_it_lands_within_the_frame ... ok
+test tests::board_views::board_selection_reveals_the_owning_child_sheet_once ... ok
+test tests::board_views::a_right_press_on_a_floating_window_keeps_the_board_move ... ok
+test tests::board_views::smd_pads_render_physical_geometry_and_respect_layer_visibility ... ok
+test tests::board_views::footprint_delete_menu_accepts_pointer_clicks ... ok
+test tests::board_views::pcb_box_selection_cancels_and_respects_filters ... ok
+test tests::board_views::pcb_zoom_reaches_copper_detail_and_round_trips_in_arrangements ... ok
+test tests::board_views::switching_workspaces_restores_navigation_and_rejects_stale_schematic_input ... ok
+test tests::board_views::mixed_follow_uses_destination_geometry_and_keeps_zoom ... ok
+test tests::board_views::right_drag_pan_in_the_other_pane_keeps_the_copper_move ... ok
+test tests::board_views::silkscreen_settings_apply_cancel_and_undo ... ok
+test tests::board_views::workspace_keyboard_navigation_reaches_board_and_placement_actions ... ok
+test tests::board_views::footprint_deletion_uses_selected_placements_and_shared_undo ... ok
+test tests::board_views::pcb_reference_can_move_with_m_or_primary_drag ... ok
+test tests::board_views::click_then_delete_removes_footprint_without_using_the_ribbon ... ok
+test tests::board_views::right_drag_pan_in_the_other_pane_keeps_the_board_move ... ok
+test tests::board_views::pcb_box_selection_direction_modifiers_and_delete ... ok
+test tests::board_views::footprint_rotation_follows_the_screen_in_both_board_views ... ok
+test tests::board_views::opening_another_project_from_pcb_layout_binds_its_board ... ok
+test tests::board_views::mixed_pane_close_buttons_preserve_the_surviving_view ... ok
+test tests::board_views::pcb_grid_preferences_restore_hidden_grid ... ok
+test tests::board_views::silkscreen_editor_preserves_unedited_precision_in_both_units ... ok
+test tests::board_views::pcb_grid_preferences_are_shared_display_settings ... ok
+test tests::board_views::footprint_moves_cancel_on_escape_panel_release_and_stale_revision ... ok
+
+test result: ok. 43 passed; 0 failed; 0 ignored; 0 measured; 2424 filtered out; finished in 0.98s

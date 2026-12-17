@@ -1,0 +1,21 @@
+    Blocking waiting for file lock on build directory
+   Compiling pcbcraft-app v0.2.0 (/home/travisl/projects/PCBcraft/work/craft-embed-integration/crates/app)
+    Finished `ci` profile [optimized + debuginfo] target(s) in 3m 35s
+     Running unittests src/lib.rs (/home/travisl/projects/PCBcraft/main/target/ci/build/pcbcraft-app/5bda720cd848b97e/out/pcbcraft_app-5bda720cd848b97e)
+
+running 13 tests
+test hosted_panes::tests::input_congestion_cancels_instead_of_losing_a_focus_release ... ok
+test hosted_panes::tests::full_request_queue_refuses_start_without_consuming_session_identity ... ok
+test hosted_panes::tests::failed_registration_preserves_existing_owner_and_cancels_only_the_rejected_port ... ok
+test hosted_panes::tests::leased_frames_follow_generation_and_stop_lifetimes ... ok
+test hosted_panes::tests::stalled_start_is_cancelled_without_waiting_for_or_joining_the_provider ... ok
+test hosted_panes::tests::restart_synchronizes_visibility_after_a_stopping_hide ... ok
+test hosted_panes::tests::stale_completions_cannot_replace_a_restarted_session_or_revive_a_stopped_one ... ok
+test hosted_panes::tests::configured_host_shortcuts_remain_local_while_surface_keys_are_consumed ... ok
+test hosted_panes::tests::pointer_batches_keep_inside_presses_and_their_outside_releases ... ok
+test hosted_panes::tests::foreground_widget_keeps_its_keys_and_does_not_focus_the_covered_pane ... ok
+test hosted_panes::tests::registration_survives_opening_a_project_through_the_normal_startup_worker ... ok
+test ui_automation::tests::hosted_pane_cannot_capture_home_input ... ok
+test ui_automation::tests::hosted_pane_actions_and_focused_keys_share_live_targets_without_editing_the_board ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 2460 filtered out; finished in 0.11s
