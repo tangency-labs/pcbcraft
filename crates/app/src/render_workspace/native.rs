@@ -981,7 +981,7 @@ impl PcbApp {
             let (right, up, back) = state.camera.basis();
             let (view, orbit) = chrome::compass(ui, navigator, [array(right), array(up), array(back)], &mut state.compass_drag);
             if let Some(step) = orbit {
-                state.camera.orbit(step.dx, step.dy);
+                state.camera.orbit_unlimited(step.dx, step.dy);
                 ui.ctx().request_repaint();
             }
             if let Some(view) = view {
@@ -991,8 +991,10 @@ impl PcbApp {
                         state.fit();
                     }
                     ViewAction::Snap { axis, .. } => snap_view(state, axis),
-                    // The compass offers Turn Around only with a hover label, and chrome passes none.
-                    ViewAction::TurnAround => {}
+                    ViewAction::TurnAround => {
+                        flip_board_view(&mut state.camera);
+                        state.trace.clear_frames();
+                    }
                 }
                 ui.ctx().request_repaint();
             }
@@ -1234,7 +1236,7 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
     if canvas_gesture {
         let d = response.drag_delta();
         if response.dragged_by(egui::PointerButton::Primary) {
-            camera.orbit(f64::from(d.x), f64::from(d.y));
+            camera.orbit_unlimited(f64::from(d.x), f64::from(d.y));
         } else if response.dragged_by(egui::PointerButton::Middle) {
             camera.pan(f64::from(d.x), f64::from(d.y), f64::from(canvas.height()));
         }
@@ -1243,6 +1245,11 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
         camera.zoom_at((-f64::from(scroll) * 0.003).exp(), None);
     }
     button_held && response.is_pointer_button_down_on() && canvas_gesture
+}
+
+/// Look from the opposite side without changing the pivot, magnification or screen up.
+fn flip_board_view(camera: &mut Camera) {
+    camera.rotate_in_view(solidcore_record::Vec3::new(0., std::f64::consts::PI, 0.));
 }
 
 /// Match the shared compass gesture by reversing when the selected axis already faces the camera.
@@ -1312,6 +1319,21 @@ mod tests {
     };
     use serde_json::json;
     use solidcore_record::Vec3;
+
+    #[test]
+    fn flip_view_reverses_the_camera_and_preserves_screen_up() {
+        use solidcraft_viewport::vec::Vec3Ops;
+        for view in [StandardView::Top, StandardView::Iso, StandardView::Bottom] {
+            let mut camera = Camera::default();
+            camera.set_view(view);
+            let (_, up, back) = camera.basis();
+            flip_board_view(&mut camera);
+            let (_, flipped_up, flipped_back) = camera.basis();
+            assert!(up.dot(flipped_up) > 0.99999 && back.dot(flipped_back) < -0.99999);
+            flip_board_view(&mut camera);
+            assert!(back.dot(camera.basis().2) > 0.99999);
+        }
+    }
 
     /// The bar's zoom steps move the orbit camera by the editors' step and back; Fit is left to
     /// the pane, which knows the displayed bounds.
