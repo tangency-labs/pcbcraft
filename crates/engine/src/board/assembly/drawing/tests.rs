@@ -324,12 +324,17 @@ fn parts_the_build_does_not_fit_are_crossed_out() {
 fn a_pending_removal_or_a_foreign_variant_is_refused() {
     use crate::CREATE_VARIANT;
     let (mut s, _) = fixture();
+    let update = |s: &mut Session| {
+        let preview = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap()["board_update_preview"].clone();
+        apply(s, crate::APPLY_UPDATE, json!({"plan_token":preview["plan_token"]}));
+    };
+    // Accept the placed parts first: only then does deleting a symbol leave its part placed.
+    update(&mut s);
     let symbol = s.project().unwrap().symbols()[0].id();
     apply(&mut s, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
     let error = view(&s).assembly_drawing(None, None).unwrap_err().to_string();
     assert!(error.contains("removed from the schematic") && error.contains("Update PCB"), "{error}");
-    let preview = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap()["board_update_preview"].clone();
-    apply(&mut s, crate::APPLY_UPDATE, json!({"plan_token":preview["plan_token"]}));
+    update(&mut s);
     assert!(view(&s).assembly_drawing(None, None).is_ok());
 
     let (mut other, _) = fixture();
