@@ -2703,7 +2703,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: erc::power_tree::POWER_TREE,
         title: "Power Tree",
-        summary: "Read-only deterministic power tree derived strictly from declared pin electrical types, authored working-voltage rules and pinned library part supply ranges. Never guesses roles, voltages or ground from names; edits nothing.",
+        summary: "Inspect the read-only schematic power tree. Uses declared pin electrical types, working-voltage rules and pinned part supply ranges; never guesses roles from names.",
         params: &[],
     },
     Command {

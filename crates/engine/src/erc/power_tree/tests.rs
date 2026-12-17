@@ -63,7 +63,12 @@ impl Harness {
     }
 
     fn register_part(&mut self, id: &str, name: &str, pins: &[PinSpec<'_>]) {
+        self.register_with_marker(id, name, pins, None);
+    }
+
+    fn register_with_marker(&mut self, id: &str, name: &str, pins: &[PinSpec<'_>], marker: Option<&str>) {
         let mut symbol = Item::new(Kind::Symbol).unwrap();
+        symbol.behavior = marker.map(|terminal| crate::library::Behavior::Power { terminal: terminal.into() });
         symbol.id = id.into();
         symbol.name = name.into();
         let has_alternates = pins.iter().any(|pin| !pin.alternates.is_empty());
@@ -669,6 +674,30 @@ fn net_class_voltage_agreement_conflict_and_review_state() {
     assert_eq!(conflict["power_tree"]["rails"][0]["voltage"], Json::Null);
     assert_eq!(conflict["power_tree"]["rails"][0]["voltage_status"], "conflicting_classes");
     assert_eq!(conflict["power_tree"]["unresolved"][0]["kind"], "conflicting_class_rule_voltages");
+
+    h.set_net_voltage_vs_earth(rail_id, "5");
+    let rev = h.session.revision();
+    h.session.apply(nets::SET_CLASSES, &json!({"target": net_target, "classes": [c2], "expected_revision": rev})).unwrap();
+    let direct = h.session.project().unwrap().power_tree(0).unwrap();
+    assert!(direct.rails[0].voltage.is_none());
+    assert_eq!(direct.unresolved[0].reasons, [c2.to_string(), rail_id.to_string()]);
+
+    let rev = h.session.revision();
+    h.session
+        .apply(
+            nets::intent::SET,
+            &json!({
+                "version": 1, "target": {"kind": "net_class", "project": project_id, "class": c2},
+                "intent": {"working_voltage": {"magnitude": {"value": "5", "unit": "V"}, "basis": "dc",
+                    "reference": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": rail_id}}}},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let invalid = h.session.project().unwrap().power_tree(0).unwrap();
+    assert!(invalid.rails[0].voltage.is_none());
+    assert!(invalid.unresolved[0].detail.contains("self-referenced"));
+    assert!(invalid.unresolved[0].reasons.contains(&c2.to_string()));
 }
 
 #[test]
@@ -765,6 +794,146 @@ fn cycles_and_shared_rails_terminate_deterministically() {
     assert!(first["power_tree"]["unresolved"].as_array().unwrap().iter().any(|item| item["kind"] == "power_cycle"));
     let leaf = &first["power_tree"]["roots"][0]["converters"][0]["outputs"][0]["converters"][0]["outputs"][0];
     assert_eq!(leaf["cycle"], true);
+}
+
+fn pin(number: &str, electrical_type: ElectricalType) -> PinSpec<'_> {
+    PinSpec { number, name: number, electrical_type, supply_range: None, alternates: vec![] }
+}
+
+#[test]
+fn voltage_only_signal_does_not_hide_its_reference_supply() {
+    let mut h = Harness::new();
+    h.register_part("src", "Source", &[pin("1", ElectricalType::PowerOut), pin("2", ElectricalType::Output)]);
+    h.register_part("sink", "Sink", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::Input)]);
+    let s = h.place_part("src", "J1", "Source");
+    let l = h.place_part("sink", "U1", "Sink");
+    h.connect(&s, "1", &l, "1");
+    h.connect(&s, "2", &l, "2");
+    h.label_pin(&s, "1", "A");
+    h.label_pin(&s, "2", "B");
+    let a = h.promote_pin(&s, "1");
+    let b = h.promote_pin(&s, "2");
+    h.set_net_voltage_vs_net(b, "5", a);
+    let tree = h.session.project().unwrap().power_tree(0).unwrap();
+    assert_eq!(tree.summary.rails, 1);
+    assert_eq!(tree.rails[0].net_id, Some(a));
+    assert_eq!(tree.summary.sources, 1);
+    assert_eq!(tree.summary.loads, 1);
+    assert!(tree.unresolved.iter().any(|i| i.kind == UnresolvedKind::MissingPowerRole));
+    assert!(!tree.unresolved.iter().any(|i| i.kind == UnresolvedKind::MissingPowerDriver));
+}
+
+#[test]
+fn open_input_is_not_an_independent_source_and_mixed_unknowns_are_visible() {
+    let mut h = Harness::new();
+    h.register_part("conv", "Converter", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerOut)]);
+    let mut rated = pin("1", ElectricalType::PowerIn);
+    rated.supply_range = Some(("1 V", "5 V"));
+    h.register_part("sink", "Sink", &[rated, pin("2", ElectricalType::Unspecified)]);
+    let c = h.place_part("conv", "U1", "Converter");
+    let l = h.place_part("sink", "U2", "Sink");
+    h.connect(&c, "2", &l, "1");
+    h.connect(&c, "2", &l, "2");
+    let tree = h.session.project().unwrap().power_tree(0).unwrap();
+    assert!(tree.sources.is_empty());
+    assert_eq!(tree.converters.len(), 1);
+    assert!(tree.converters[0].input_rails.is_empty());
+    assert!(tree.loads[0].terminals[0].supply_range.is_some());
+    assert!(tree.unresolved.iter().any(|i| i.kind == UnresolvedKind::DisconnectedPowerTerminal && i.terminal.as_deref() == Some("1")));
+    assert!(tree.unresolved.iter().any(|i| i.kind == UnresolvedKind::UnspecifiedPinElectricalType && i.terminal.as_deref() == Some("2")));
+}
+
+#[test]
+fn marker_does_not_consume_other_terminals() {
+    let mut h = Harness::new();
+    h.register_with_marker("mixed", "Mixed", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerIn)], Some("1"));
+    h.register_part("src", "Source", &[pin("1", ElectricalType::PowerOut), pin("2", ElectricalType::PowerOut)]);
+    let s = h.place_part("src", "J1", "Source");
+    let m = h.place_part("mixed", "U1", "Mixed");
+    h.connect(&s, "1", &m, "1");
+    h.connect(&s, "2", &m, "2");
+    let tree = h.session.project().unwrap().power_tree(0).unwrap();
+    assert_eq!(tree.rails.iter().map(|r| r.power_symbols.len()).sum::<usize>(), 1);
+    assert_eq!(tree.loads[0].terminals[0].terminal, "2");
+}
+
+#[test]
+fn wide_converter_materializes_each_output_only_once() {
+    const WIDTH: usize = 512;
+    let mut h = Harness::new();
+    h.register_part("conv", "Converter", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerOut)]);
+    h.place_part("conv", "U1", "Converter");
+    let project = h.session.project().unwrap();
+    let ordinal = project.symbols()[0].component;
+    let nets: Vec<_> = (0..2 * WIDTH)
+        .map(|index| NetInfo {
+            index,
+            net_id: None,
+            rail_key: index.to_string(),
+            name: format!("R{index}"),
+            names: vec![],
+            voltage: NetVoltage::Missing,
+            pins: vec![],
+        })
+        .collect();
+    let edges = ConverterEdges {
+        in_by_rail: (0..WIDTH)
+            .map(|i| (i, vec![TerminalPin { terminal: i.to_string(), name: None, electrical_type: ElectricalType::PowerIn, supply_range: None }]))
+            .collect(),
+        out_by_rail: (WIDTH..2 * WIDTH)
+            .map(|i| {
+                (
+                    i,
+                    vec![RailTerminalPin {
+                        rail: i.to_string(),
+                        terminal: i.to_string(),
+                        name: None,
+                        electrical_type: ElectricalType::PowerOut,
+                        supply_range: None,
+                    }],
+                )
+            })
+            .collect(),
+        out_rails: (WIDTH..2 * WIDTH).collect(),
+    };
+    let mut ctx = TreeBuildContext {
+        expanded_converters: BTreeSet::new(),
+        project,
+        nets: &nets,
+        net_names_by_id: &BTreeMap::new(),
+        rail_driven: &BTreeMap::new(),
+        rail_sources: &BTreeMap::new(),
+        power_symbols_by_rail: &BTreeMap::new(),
+        rail_loads: &BTreeMap::new(),
+        rail_converters_out: &(0..WIDTH).map(|i| (i, vec![ordinal])).collect(),
+        converter_data: &BTreeMap::from([(ordinal, edges)]),
+    };
+    let mut expanded = BTreeSet::new();
+    let roots: Vec<_> = (0..WIDTH).map(|i| ctx.expand_rail(i, &mut BTreeSet::new(), &mut expanded, &mut Vec::new())).collect();
+    let branches: Vec<_> = roots.iter().flat_map(|r| &r.converters).collect();
+    assert_eq!(branches.iter().map(|b| b.input_terminals.len()).sum::<usize>(), WIDTH);
+    assert_eq!(branches.iter().map(|b| b.output_terminals.len()).sum::<usize>(), WIDTH);
+    assert_eq!(branches.iter().map(|b| b.outputs.len()).sum::<usize>(), WIDTH);
+    assert_eq!(branches.iter().filter(|b| b.shared_reference).count(), WIDTH - 1);
+    assert!(serde_json::to_vec(&roots).unwrap().len() < 16 * 1024 * 1024);
+}
+
+#[test]
+fn long_chain_round_trips_through_command_json() {
+    let mut h = Harness::new();
+    h.register_part("conv", "Converter", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerOut)]);
+    let mut previous = h.place_part("conv", "U1", "Converter");
+    for n in 2..=36 {
+        let next = h.place_part("conv", &format!("U{n}"), "Converter");
+        h.connect(&previous, "2", &next, "1");
+        previous = next;
+    }
+    let reply = h.session.execute(POWER_TREE, &json!({})).unwrap();
+    let bytes = serde_json::to_vec(&reply).unwrap();
+    let decoded: Json = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(decoded["power_tree"]["summary"]["rails"], 35);
+    assert_eq!(decoded["power_tree"]["summary"]["converters"], 36);
+    assert!(decoded["power_tree"]["roots"].as_array().unwrap().len() > 1);
 }
 
 #[test]
