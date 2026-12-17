@@ -1163,7 +1163,12 @@ mod tests {
         let view = LayoutView { region: Some([min, max]), ..Default::default() };
         let reference = render_comparison(&read_copy(&earlier).unwrap(), &project, target, &view, [160, 160]).unwrap();
         let plain = render_layout(project.board_view(target).unwrap(), &view, [160, 160]).unwrap();
-        assert_ne!(reference.image.rgba(), plain.image.rgba());
+        // Sample the mark and its surroundings against a fixed reference mask.
+        let samples = [74, 80, 86];
+        let mask = samples.map(|y| samples.map(|x| if reference.image.pixel(x, y) == plain.image.pixel(x, y) { b'.' } else { b'+' }));
+        assert_eq!(mask, [*b"...", *b".+.", *b"..."]);
+        let [red, green, blue, _] = reference.image.pixel(80, 80).unwrap();
+        assert!(green > red && green > blue);
         let mut cli = CliHeadless::new(session);
         let request = json!({"command": RENDER_LAYOUT_COMMAND, "params": {"compare_to": earlier, "width": 160, "height": 160,
             "region": {"min": min, "max": max}}});
