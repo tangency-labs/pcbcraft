@@ -215,6 +215,38 @@ fn drc_uses_current_fill_and_stricter_diagnostics_do_not_replace_it() {
 }
 
 #[test]
+fn peer_zones_reserve_both_outlines_and_publish_in_id_order() {
+    let mut session = fixture(Connection::Solid, 0);
+    let v = view(&session);
+    let first = &v.zones()[0];
+    let layer = first.layers[0];
+    let net = first.net;
+    let other = obstacles(v, &BoardGeometry::new(v)).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
+    let target = v.net_class_target_for_copper(&other.object.name).unwrap().unwrap();
+    let points =
+        [[8_000_000, 5_000_000], [16_000_000, 5_000_000], [16_000_000, 15_000_000], [8_000_000, 15_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = Options { connection: Connection::Solid, remove_unconnected_islands: false, ..Options::default() };
+    session
+        .apply(ADD_ZONE, &json!({"target":target,"layer":layer,"points":points,"options":options,"expected_revision":session.revision()}))
+        .unwrap();
+    let v = view(&session);
+    let mut progress = Vec::new();
+    let result = compute_cancellable(v, None, &mut |n| progress.push(n)).unwrap();
+    assert_eq!(progress, [1, 2]);
+    assert_eq!(result.zones.len(), 2);
+    assert!(result.zones[0].id < result.zones[1].id);
+    // The inner zone lies entirely within its peer's authored outline.
+    // Its own outline excludes copper even though no inner fill survives.
+    assert!(result.zones.iter().find(|z| z.net != net).unwrap().islands.is_empty());
+    let outer = result.zones.iter().find(|z| z.net == net).unwrap();
+    assert!(!outer.islands.is_empty());
+    let inner = zone_material(v.zones().iter().find(|z| z.net != net).unwrap()).unwrap();
+    for island in &outer.islands {
+        assert!(clip(&island.region, &inner, Operation::Intersection).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn higher_priority_foreign_fill_reserves_the_larger_zone_clearance() {
     let mut s = fixture(Connection::Solid, 0);
     let (net, layer) = {
@@ -1582,9 +1614,9 @@ fn unconnected_island_area_limit_selects_its_board_format() {
     // Format 83 is the readable reference-intent header; without reference records it refuses
     // on its own gate, so the newer-release probe moves above the reader ceiling at 85.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/83")).err().unwrap();
-    assert!(error.contains("reference_intent requires board format 83, 84, 85, 86 or 87"), "{error}");
-    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/88")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/88"), "{error}");
+    assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"), "{error}");
+    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/94")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/94"), "{error}");
     // Format 81 also requires a multi-layer zone, which this board lacks.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/81")).err().unwrap();
     assert!(error.contains("board format 81 requires a zone on several copper layers"), "{error}");
@@ -1632,12 +1664,12 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
         documents.insert(path.clone(), text(&both).replacen("\"format\": \"pcbcraft-board/81\"", &format!("\"format\": \"{to}\""), 1).into_bytes());
         documents
     };
-    assert!(decode_documents(&with_header("pcbcraft-board/73")).err().unwrap().contains("a zone layers list requires board format 70, 75 or 79–87"));
+    assert!(decode_documents(&with_header("pcbcraft-board/73")).err().unwrap().contains("a zone layers list requires board format 70, 75 or 79–93"));
     assert!(
         decode_documents(&with_header("pcbcraft-board/70"))
             .err()
             .unwrap()
-            .contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87")
+            .contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93")
     );
     // Format 79 refuses this board earlier, for lacking matching groups or a mask entry.
     assert!(decode_documents(&with_header("pcbcraft-board/79")).is_err());
@@ -1648,9 +1680,9 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
     // newer-release probe sits above the reader ceiling at 85.
     let error = decode_documents(&with_header("pcbcraft-board/83")).err().unwrap();
-    assert!(error.contains("reference_intent requires board format 83, 84, 85, 86 or 87"), "{error}");
-    let error = decode_documents(&with_header("pcbcraft-board/88")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/88; this version reads formats up to pcbcraft-board/87"), "{error}");
+    assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"), "{error}");
+    let error = decode_documents(&with_header("pcbcraft-board/94")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/94; this version reads formats up to pcbcraft-board/93"), "{error}");
 
     // Back to one layer: format 73 and its earlier bytes.
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"layers":[copper_layers(&s)[0]],"expected_revision":s.revision()})).unwrap();
@@ -1717,22 +1749,28 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     };
     for header in ["pcbcraft-board/69", "pcbcraft-board/75"] {
         let error = with_header(&both, header);
-        assert!(error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87"), "{header}: {error}");
+        assert!(
+            error.contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"),
+            "{header}: {error}"
+        );
     }
     let error = with_header(&both, "pcbcraft-board/73");
-    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–87"), "{error}");
+    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–93"), "{error}");
     // Format 81 refuses this board first for lacking a multi-layer zone; it never accepts a width.
     assert!(!with_header(&both, "pcbcraft-board/81").is_empty());
     // Format 80 accepts the width but requires a driving relation and refuses the limit.
-    assert!(with_header(&both, "pcbcraft-board/80").contains("driving relations require board format 80, 82, 83, 84, 85, 86 or 87"));
+    assert!(
+        with_header(&both, "pcbcraft-board/80")
+            .contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93")
+    );
     assert!(with_header(&width_only, "pcbcraft-board/82").contains("board format 82 requires a zone with min_unconnected_island_area_nm2"));
     assert!(with_header(&limit_only, "pcbcraft-board/82").contains("board format 82 requires a zone minimum width"));
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
     // newer-release probe sits above the reader ceiling at 85.
     let error = with_header(&both, "pcbcraft-board/83");
-    assert!(error.contains("reference_intent requires board format 83, 84, 85, 86 or 87"), "{error}");
-    let error = with_header(&both, "pcbcraft-board/88");
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/88; this version reads formats up to pcbcraft-board/87"), "{error}");
+    assert!(error.contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"), "{error}");
+    let error = with_header(&both, "pcbcraft-board/94");
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/94; this version reads formats up to pcbcraft-board/93"), "{error}");
 
     // A multi-layer zone keeps format 82; without the width it is format 81.
     let zone = view(&s).zones()[0].id;
@@ -1746,9 +1784,10 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     let reopened = decode_documents(&layered).unwrap();
     assert_eq!(reopened.board.zones[0].layers, layers);
     assert_eq!(encode_documents(reopened).unwrap(), layered);
-    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–87"));
+    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–93"));
     assert!(
-        with_header(&layered, "pcbcraft-board/75").contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86 or 87")
+        with_header(&layered, "pcbcraft-board/75")
+            .contains("min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93")
     );
     set_zone_options(&mut s, limited.clone()).unwrap();
     assert_eq!(format(&save(&s)), "pcbcraft-board/81");
@@ -2071,6 +2110,55 @@ fn minimum_width_drops_an_island_that_vanishes() {
     assert_eq!(gone.reason, RemovalReason::MinimumWidth);
     assert!((gone.area_nm2 - 1.5e11).abs() < 1.0, "{gone:?}");
     assert_eq!(gone.bounds_nm, [3_000_000., 0., 6_000_000., 50_000.]);
+}
+
+/// A pour with more edges than one kernel operation holds still gets its minimum width: the
+/// 50 µm strip between each pair of holes goes, and nothing else changes (#855).
+#[test]
+fn minimum_width_handles_more_edges_than_one_operation_holds() {
+    // 1200 holes of 8 edges: one kernel operation takes 1024 loops and 8192 edges.
+    const PITCH: i64 = 1_000_000;
+    let [columns, rows] = [40, 30];
+    let pair = |index: i64| {
+        let (x, y) = ((index % columns + 1) * PITCH, (index / columns + 1) * PITCH);
+        square(x, y, 300_000).boolean(&square(x + 350_000, y, 300_000), Operation::Union).unwrap()
+    };
+    let pairs: Vec<_> = (0..columns * rows).map(pair).collect();
+    let sheet = rectangle(0, 0, (columns + 2) * PITCH, (rows + 2) * PITCH);
+    let material = sheet.subtract_independent_enclosed(&pairs).unwrap().unwrap();
+    let (islands, removed) = open_to_width(&material, 100_000, None).unwrap();
+    assert!(removed.is_empty());
+    let [island] = islands.as_slice() else { panic!("{} islands", islands.len()) };
+    let lost = (material.area().unwrap().value_nm2 - island.area().unwrap().value_nm2) / pairs.len() as f64;
+    // A disc still reaches a little way into both ends of a strip.
+    assert!(lost > 50_000. * 280_000. && lost < 50_000. * 300_000. + 1e7, "{lost}");
+    assert_eq!(island.contains([PITCH + 325_000, PITCH + 150_000]).unwrap(), Some(false));
+    assert_eq!(island.contains([PITCH + 325_000, PITCH + 400_000]).unwrap(), Some(true));
+}
+
+/// Opening an island in parts gives what opening it whole gives, with copper caught between
+/// holes kept as an island of its own.
+#[test]
+fn minimum_width_gives_the_same_in_parts_as_whole() {
+    let cuts = [
+        // A ring of four walls around a 1 mm island, with 40 µm of copper at each corner.
+        rectangle(2_000_000, 2_000_000, 1_400_000, 200_000),
+        rectangle(2_000_000, 3_240_000, 1_400_000, 200_000),
+        rectangle(2_000_000, 2_240_000, 200_000, 960_000),
+        rectangle(3_200_000, 2_240_000, 200_000, 960_000),
+        // One hole near the edge and one far from everything.
+        Regions::circle([5_000_000, 350_000], 600_000).unwrap(),
+        Regions::circle([6_000_000, 5_000_000], 600_000).unwrap(),
+    ];
+    let material = cuts.iter().fold(square(0, 0, 8_000_000), |sheet, cut| clip(&sheet, cut, Operation::Difference).unwrap());
+    let radius = 49_999;
+    let Ok(whole) = open_island(&material, radius, None) else { panic!("the whole island opens") };
+    let parts = open_in_parts(&material, radius, None).unwrap().expect("the island has separate parts");
+    assert_eq!((whole.region_count(), parts.region_count()), (2, 2));
+    for operation in [(&whole, &parts), (&parts, &whole)] {
+        let rest = clip(operation.0, operation.1, Operation::Difference).unwrap();
+        assert!(rest.area().unwrap().value_nm2 < 100., "{:?}", rest.area());
+    }
 }
 
 /// A width of 0 returns the islands exactly as filled, so the default changes no fill.

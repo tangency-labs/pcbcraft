@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
+pub mod reshape;
+
 /// Create zone intent and promote an eligible net in one transaction.
 pub const ADD_ZONE: &str = "pcb.add_zone";
 /// Replace the addressed zone properties while retaining its UUID.
@@ -165,7 +167,7 @@ impl SettingWarning {
     pub fn message(self) -> &'static str {
         match self {
             Self::MinWidthExceedsSpokeWidth => {
-                "Minimum width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
+                "Minimum copper width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
             }
         }
     }
@@ -676,6 +678,8 @@ impl Project {
         }
     }
     /// Inspect authored outlines plus current identity status; inspection never promotes nets.
+    /// `effective_thermal` reports the connection, thermal gap and spoke width pads without
+    /// their own override receive, with the zone or net class each comes from.
     pub fn inspect_zones(&self) -> Value {
         json!(
             self.board
@@ -684,6 +688,7 @@ impl Project {
                 .map(|zone| {
                     let mut value = zone.inspect();
                     value["net_state"] = json!(self.zone_net_state(zone.net));
+                    value["effective_thermal"] = self.zone_thermal(zone).map_or(Value::Null, |thermal| json!(thermal));
                     value
                 })
                 .collect::<Vec<_>>()
@@ -706,6 +711,20 @@ impl<'a> super::view::BoardView<'a> {
     /// Report unresolved identity status for the addressed board's zone inspector.
     pub fn zone_net_state(self, net: Uuid) -> &'static str {
         self.project().zone_net_state(net)
+    }
+    /// The zone's effective connection, thermal gap and spoke width after its net's class
+    /// thermal settings, with the source of each; errors as [`crate::Project::zone_thermal`].
+    pub fn zone_thermal(self, zone: &Zone) -> Result<super::class_thermal::ZoneThermal, crate::CommandError> {
+        self.project().zone_thermal(zone)
+    }
+    /// The display name of net class `id`, or `None` when the catalog has no such class.
+    pub fn net_class_name(self, id: Uuid) -> Option<&'a str> {
+        self.project().net_classes().get(id).map(|class| class.name.as_str())
+    }
+
+    /// Every net class of the project with its name, in ID order.
+    pub fn net_class_names(self) -> impl Iterator<Item = (Uuid, &'a str)> {
+        self.project().net_classes().definitions.iter().map(|class| (class.id, class.name.as_str()))
     }
 }
 /// Authored ordinary zone inputs with the owner already resolved, before UUID allocation.

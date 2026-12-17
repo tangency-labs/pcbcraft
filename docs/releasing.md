@@ -12,6 +12,14 @@ base for `pkgver()`, with a Git revision suffix for development builds.
 The current [0.2.0 preparation record](releases/0.2.0.md) tracks the candidate notes
 and qualification evidence.
 
+Linux RPM and DEB packages install the desktop entry, application icons and
+AppStream metadata under `/usr/share`. The metadata associates the `pcbcraft`
+package with the PCBcraft name, description and icon for software centers.
+Validate packaging changes with `desktop-file-validate` and
+`appstreamcli validate --no-net` against the files in `packaging/linux/`.
+Software centers can retain cached package details after an update; including
+metadata does not guarantee that every local-package preview refreshes immediately.
+
 ## Workflows
 
 | Workflow | Purpose |
@@ -103,6 +111,8 @@ GitHub's latest stable release and the tagged commit before deploying the site.
 
 Scheduled and manual **PCBcraft Nightly** runs build desktop packages from `main`
 and update the rolling prerelease under the `nightly` tag after the package checks
-pass. Nightly builds use the workspace version and identify the source commit in
-the app and release notes. The [desktop builds guide](testing/desktop-builds-and-releases.md#nightlies)
-shows how to start a run and find its downloads.
+pass. The title shows the UTC date of the package refresh, and the release notes
+show when the packages were verified and which commit they were built from.
+Nightly builds use the workspace version and identify the source commit in the app.
+The [desktop builds guide](testing/desktop-builds-and-releases.md#nightlies) shows
+how to start a run and find its downloads.

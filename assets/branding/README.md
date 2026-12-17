@@ -9,6 +9,15 @@ The app bar embeds this master. The browser favicon, native window icons and
 Linux packages use its generated 256 px PNG or scalable SVG. The macOS bundle
 uses its generated ICNS through the existing packaging script.
 
+`pcbcraft-loading.svg` animates the same three boards for the loading screens: they drop
+in one at a time, press together once and settle into the logo, and the "PCBCraft" wordmark
+lands beneath them last. The wordmark is IBM Plex Sans SemiBold (the app bar's face, under
+the SIL Open Font License) converted to outlines, so the page needs no font before the app
+starts. Its board shapes and colors
+are copied from the master, and its still frame (with reduced motion, or without CSS) is the
+logo itself. The browser page inlines it. The desktop app paints the same animation in
+`crates/chrome/src/loading_mark.rs`, whose keyframes copy the SVG's. Change both together.
+
 After editing the master, install the development tools `rsvg-convert` (librsvg)
 and Python's Pillow, then run from the repository root:
 

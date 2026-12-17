@@ -128,9 +128,8 @@ to clear that purpose. A pad or via can carry both purposes. The face is relativ
 to the board, not the footprint's orientation.
 
 Each change is one undo step, and repeating the same mark does not advance the
-revision. A marked pad must be a real land, not a legacy placeholder. Like other
-`pcb.*` edits, `pcb.set_test_point` is currently refused on boards with stored
-circular copper (`arcs`) or stored straight via teardrops (`teardrops`). Inspection
+revision. A marked pad must be a real land, not a legacy placeholder. `pcb.set_test_point`
+is currently refused on boards with stored straight via teardrops (`teardrops`). Inspection
 includes `test_point` on marked pads and vias, and native save/reopen preserves
 it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
 or generate a fixture report. On a board with relations, changing test-point marks
@@ -144,8 +143,7 @@ Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
 `protection` of `open`, `tented_top`, `tented_bottom`, `tented`, `plugged`,
 `filled`, `filled_capped` or `null`, and either `vias` or `board_default: true`.
 It is one undo step, a repeat does not advance the revision, and locked vias
-accept it. Like other `pcb.*` edits it is refused on boards with stored `arcs` or
-`teardrops`. See [via protection](../pcb/via-protection.md) for the mask openings,
+accept it. It is refused on boards with stored `teardrops`. See [via protection](../pcb/via-protection.md) for the mask openings,
 the `-Via-Protection.csv` fabrication schedule and storage.
 
 ## Saved board defaults
@@ -227,14 +225,22 @@ project data, revision or undo history. A successful run returns `revision`,
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. Each entry has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
-The rules are `no_connect`, whose `result.no_connect_check` matches what
-`schematic.check_no_connects` returns under that key, then `bus`, whose
-`result.bus_check` lists bus and bus entry findings with `key`, `rule`,
-`severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
-any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
-names involved (see
-[bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)). Two runs on one
-revision return identical bytes.
+The rules, in this order, are:
+
+- `no_connect`: `result.no_connect_check` matches what `schematic.check_no_connects`
+  returns under that key.
+- `bus`: `result.bus_check` lists bus and bus entry findings with `key`, `rule`,
+  `severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
+  any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
+  names involved (see
+  [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)).
+- `hierarchy_pairing`: `result.hierarchy_pairing` contains
+  `unmatched_hierarchical_label` errors for hierarchical labels on sheets without a
+  parent sheet-symbol placement. Findings name the label and give its sheet path and
+  position. The result includes at most 256 detailed findings, with the exact
+  `total_findings` and a `truncated` flag.
+
+Two runs on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
@@ -286,6 +292,10 @@ per-file or project byte budget returns `cap_exceeded`. Each applied change has
 one Undo step, and none alters
 connectivity or copper. See the
 [native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
+To route both tracks of a saved pair, pass its UUID to `pcb.route_pair`; see
+[Differential pairs](../pcb/route-planning.md#differential-pairs). To route up to 32 nets next
+to each other along one centerline, use `pcb.route_bundle`; see
+[Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 
 ## Explicit net-class rules
 
@@ -295,7 +305,9 @@ project catalog with `expected_revision`, without creating a physical board.
 explicit `classes` and optional `other_classes` UUID sets with built-ins or an
 explicitly addressed `board`. Both queries return their data with `inspect: false`.
 See the [property, conflict and storage contract](../formats/net-classes.md) for examples
-and precedence. `nets.inspect_classes` discovers current typed targets without
+and precedence. Both authoring commands accept an optional sparse `thermal` object
+(`connection`, `thermal_gap_nm`, `spoke_width_nm`) that zone fill applies to pads
+of the class's nets; project inspection reports each zone's `effective_thermal`. `nets.inspect_classes` discovers current typed targets without
 promotion; with a target it returns bindings, origins and conflicts.
 `nets.find_class_candidates` previews authored names matching a `*`/`?` pattern
 and returns typed targets and current classes in strictly bounded pages
@@ -360,7 +372,9 @@ field is still refused. Saved records never contain them.
 
 ## Footprint moves and dragged tracks
 
-`pcb.set_footprint_transform`, `pcb.place_near_pad` and `pcb.align_footprints` carry the ends of tracks
+`pcb.set_footprint_transform`, `pcb.place_near_pad`, `pcb.align_footprints`,
+`pcb.swap_footprints` and
+[`pcb.arrange_on_circle`](../pcb/arrange-on-circle.md#through-mcp) carry the ends of tracks
 that sit on a moved pad on the track's layer; the rest of each track stretches
 (see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
 Their result names those tracks in `dragged_tracks`, taken from the same pass
@@ -409,11 +423,12 @@ changes nothing reports `count: 0`.
 With the default `inspect: true`, `dragged_tracks` and `courtyard_overlaps` are
 added beside the project inspection. With `inspect: false` the result is only
 `revision`, `dragged_tracks` and `courtyard_overlaps`, plus `placement` for
-`pcb.place_near_pad`. Undo restores the tracks with the footprints in one step.
+`pcb.place_near_pad` and `pcb.arrange_on_circle`. Undo restores the tracks with
+the footprints in one step.
 
-For `pcb.set_footprint_transform` and `pcb.align_footprints`, `dry_run: true`
-plans the move and refuses it exactly as the edit would (a
-stale revision, a locked footprint or a new short), then returns `revision`,
+For `pcb.set_footprint_transform`, `pcb.align_footprints`, `pcb.swap_footprints` and
+`pcb.arrange_on_circle`, `dry_run: true` plans the move and refuses it exactly as
+the edit would (a stale revision, a locked footprint or a new short), then returns `revision`,
 `"dry_run": true`, `dragged_tracks` and `courtyard_overlaps` without the
 project inspection. The project, revision and Undo/Redo do not change.
 
@@ -593,7 +608,8 @@ Parameters, all optional:
   coordinates, integer nanometres, edges included; `min` may not exceed `max`
   on either axis. Omit it for the whole sheet.
 - `kinds`: a nonempty list from `symbols`, `wires`, `junctions`, `net_labels`,
-  `hierarchical_labels`, `sheet_symbols`, `buses`, `bus_entries` and `texts`.
+  `hierarchical_labels`, `sheet_symbols`, `buses`, `bus_entries`, `texts` and
+  `graphics` (standalone lines and rectangles).
   Omit it for all of them.
 - `limit`, `max_bytes`, `offset` and `expected_revision`: the same page limits
   (default 200 records and 32,000 bytes of records, at least one record per
@@ -613,13 +629,13 @@ given. `record` is the sheet's own record from project inspection
 (`project.sheets[].schematic`), unchanged; it is wrapped because a symbol record
 already has a `kind` of its own (its definition). `kind` is `symbol`, `wire`,
 `junction`, `net_label`, `hierarchical_label`, `sheet_symbol`, `bus`,
-`bus_entry` or `text`. `relation` is `inside` when the item lies wholly in the
+`bus_entry`, `text` or `graphic`. `relation` is `inside` when the item lies wholly in the
 rectangle, otherwise `crossing`. Objects are ordered
 by kind in the list above, then in the sheet's stored order, and all pages read
 at one revision together give the result once each. A symbol meets the
 rectangle by the box of its drawn body and pin ends, a sheet symbol by its box,
-a wire or bus by its drawn path, and a junction, label, bus entry or text by
-its anchor point.
+a wire or bus by its drawn path, a line or rectangle by its outline without the
+line width, and a junction, label, bus entry or text by its anchor point.
 
 A symbol record keeps the placed symbol `id`. To read the symbol's definition
 (pins, drawings and default fields), pass that ID as `symbol` to
@@ -629,22 +645,87 @@ The project netlist and `effective_fields` stay in project inspection.
 
 ## Outline corners
 
-`pcb.edit_outline_corners` modifies corners of a closed board outline drawing
-(outer contour, inner cut-out, or other closed non-text polyline drawing) using
-ordinary straight segments with no file-format change. It takes `drawing` (UUID),
-`style` (`"chamfer"`), `size_nm` (positive integer nanometres), and
-`expected_revision`, plus optional `board` (UUID), `corners` (array of 0-based
-vertex indices; omit to target every straight corner of the closed outline), and
-`dry_run` (`true` previews the edit without changing project data, revision, or
-undo history).
+`pcb.edit_outline_corners` takes a closed `drawing` UUID, `expected_revision`,
+`style` and a positive integer `size_nm`. For `"chamfer"` the size is the
+distance along each line. For `"round"` it is the tangent arc radius on
+Board Outline. Supply an optional `board` UUID and zero-based `corners` array
+or omit the array to edit every join between straight edges.
 
-Both `dry_run: true` and applied edits return `revision` and `outline_corners`
-(`drawing`, `style`, `size_nm`, `corners`, `dry_run`, `changed`, `before`,
-`after`), including when `inspect: false` is set. Applied edits commit as one
-undo step and are immediately visible to DRC closure, cut-outs, edge clearance,
-3D board substrate, and Gerber profile export. The command refuses atomically
-and identifies the offending corner when the outline is not a closed chain, a
-selected corner is not between two straight edges, the distance does not fit an
-adjoining edge, two chamfers on the same edge would overlap, the edit would
-self-intersect or collide with another outline contour, or `expected_revision` is
-stale.
+With `dry_run: true` the command previews the edit without changing history.
+Both preview and commit return `revision` and `outline_corners` with `drawing`,
+`style`, `size_nm`, `corners`, `dry_run`, `changed`, `before`, `after` and
+`arcs`, even with `inspect: false`. Arc indices address the `after` vertices.
+All corners commit in one Undo step. Overlapping trims, invalid joins and
+stale revisions leave the drawing unchanged. Rounded outlines use the existing
+arc format and currently block fabrication export and whole-board pours.
+
+## Artwork import
+
+`pcb.import_artwork` adds SVG or DXF artwork to a non-copper board layer as
+ordinary drawings, or imports a board outline from closed contours, in one undo
+step. It takes `format` (`"svg"` or `"dxf"`), `text` (the file's UTF-8 text, at
+most 4 MiB), `layer` (a non-copper layer UUID) and `expected_revision`, plus
+optional `board`, `units` (`mm`, `cm`, `m`, `in`, `mil`, `ft`, `um`, `pt` or
+`px`; omit to use the file's own units), `scale` (0.001 to 1000), `anchor`
+(`file_origin`, `center`, `top_left`, `top_right`, `bottom_left` or
+`bottom_right`), `origin` (`{x_nm, y_nm}`), `mirror`, `fill` (`outline` or
+`solid`; solid on silkscreen only), `stroke_nm` (required off Board Outline
+unless `fill` is `solid`; solid fill makes filled drawings without a stroke, so
+the artwork keeps its exact size, and a passed width is noted as unused),
+`tolerance_nm` (curve chord tolerance, 1000 to 1000000, default 10000),
+`source_layers` (names of file layers to import; an empty name is SVG artwork
+outside the listed groups), `replace_outline` (Board
+Outline only), `skip_unsupported` and `dry_run`.
+
+The reply's `artwork_import` reports the placement (`units`, `mm_per_unit`,
+`units_source`, `scale`, `anchor`, `origin`, `mirror`, `bounds`), the
+`drawings` with their points, `stroked_points`, `filled_points`, `replaced`,
+`skipped` elements with their locations, `notes`, the file's `source_layers`
+and `dry_run`; an applied import adds `drawing_ids`. A refusal changes nothing
+and names each reason with its location: elements the import can't represent
+(unless `skip_unsupported`), open, crossing or touching contours on Board
+Outline, contact with an existing outline on any outline layer, a resulting outline that
+fabrication can't use (open drawings, a contour over 256 points, or a footprint cutout
+outside board material), and imports
+beyond the board drawing limits, with their counts. A refused file's source
+layers are named too when it has several. Copper arcs on the board don't block
+an import; teardrops block only an outline import (`unavailable`). See [Artwork import](../pcb/artwork-import.md) for
+what each format reads. The dialog publishes `artwork_import:VIEW_ID:` targets
+`browse`, `path`, `load`, `format`, `layer`, `units`, `scale`, `anchor`, `x`,
+`y`, `stroke`, `fill`, `tolerance`, `mirror`, `replace_outline`,
+`skip_unsupported`, `source_layer:INDEX`, `ok` and `cancel`; dropdown options
+append their key, such as `:anchor:center`.
+
+## Outline dimensions
+
+`pcb.set_outline_dimension` sets one dimension of a closed outline drawing
+(outer contour, cut-out, or other closed non-text drawing) by moving its
+vertices. Drawings with arc edges are refused. It keeps the vertex count and order, so edge and corner indices stay
+the same, and it writes ordinary vertices with no file-format change: the
+dimension itself is not stored. It takes `drawing` (UUID), `dimension`, and
+`expected_revision`, plus optional `board` (UUID) and `dry_run`:
+
+| `dimension` | Parameters | Effect |
+| --- | --- | --- |
+| `edge_length` | `edge`, `value_nm`, optional `anchor` | Edge `i` runs from vertex `i` to the next vertex. The free vertex moves along the edge's own line; only that vertex moves. |
+| `width`, `height` | `value_nm`, optional `anchor` | Every vertex strictly past the midline of the drawing's extent on the free side moves by the same distance along X or Y, so chamfers and notches near that side keep their shape. |
+| `corner` | `vertex`, `x_nm`, `y_nm` | Moves one vertex to the exact position. |
+
+`anchor` is `start` (default: the edge's first vertex, or the side with the
+smaller coordinate) or `end`. A parameter that belongs to another dimension is
+refused rather than ignored.
+
+Both previews and applied edits return `revision` and `outline_dimension`
+(`drawing`, `dimension`, `value_nm`, `moved`, `dry_run`, `changed`, `before`,
+`after`), including when `inspect: false` is set. `value_nm` is the resulting
+length: exact for width, height and axis-aligned edges, and the rounded length
+of a diagonal edge whose moved vertex was rounded to whole nanometres; it is
+`null` for `corner`. A value equal to the current one changes nothing. An
+applied change is one undo step. The command refuses atomically when the
+drawing is open or text, an index is out of range, a stretch would fold the
+outline so the requested extent is not reached, an edge would collapse, the
+outline would cross itself, or `expected_revision` is stale. For a drawing on a
+Board Outline layer it also refuses a result that makes the board profile
+invalid when it was valid before, a changed edge that touches or crosses an
+edge of another outline drawing the original outline did not already touch,
+and an edit that moves a cut-out or another outline across this one.

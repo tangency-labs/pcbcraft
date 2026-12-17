@@ -148,7 +148,7 @@ impl Thumbnail {
         let copper =
             |id| layer(id).map_or(Ink::Copper(None, 0), |layer| Ink::Copper(layer.side, crate::board_appearance::inner_position(view, layer)));
         let front = |layer: &pcbcraft_engine::board::setup::Layer| layer.side != Some(Side::Back);
-        for drawing in view.drawings().into_iter().filter(|drawing| drawing.text.is_none()) {
+        for drawing in view.drawings().into_iter().filter(|drawing| !drawing.is_anchored()) {
             let Some(layer) = layer(drawing.layer) else { continue };
             let ink = match layer.purpose {
                 LayerPurpose::Outline => Ink::Outline,
@@ -190,11 +190,12 @@ impl Thumbnail {
                     GraphicPurpose::Fabrication => board::GraphicStyle::Fabrication,
                     GraphicPurpose::Courtyard => continue,
                 };
+                // Like a filled board drawing, filled silkscreen artwork may have no outline stroke.
                 thumb.push(Path {
                     points: graphic.points.into_iter().map(mm).collect(),
                     closed: graphic.closed,
-                    width: graphic.stroke_nm.map(length_mm),
-                    fill: None,
+                    width: graphic.stroke_nm.map(length_mm).filter(|width| *width > 0.0),
+                    fill: (!graphic.triangles.is_empty()).then_some(graphic.triangles),
                     ink: Ink::Technical(style, graphic.side == Side::Front),
                 })?;
             }

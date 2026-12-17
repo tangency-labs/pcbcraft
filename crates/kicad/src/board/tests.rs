@@ -466,16 +466,15 @@ fn parses_edge_cuts_by_layer() {
 }
 
 #[test]
-fn reports_markup_in_silkscreen_text_and_imports_plain_labels() {
+fn preserves_markup_and_variables_in_silkscreen_text() {
     let source = r#"(kicad_pcb (version 20221018)
         (gr_text "~{RESET}" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1))))
         (gr_text "x^{2}" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1))))
         (gr_text "R_{1}" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1))))
-        (gr_text "RESET" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1)))))"#;
+        (gr_text "${PROJECTNAME}" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1)))))"#;
     let board = read_board(source).unwrap();
-    let [label] = board.silk_text.as_slice() else { panic!("expected one plain label") };
-    assert_eq!(label.content, "RESET");
-    assert!(board.notes.iter().any(|(note, count)| count == 3 && note.contains("overbar, superscript, and subscript")));
+    assert_eq!(board.silk_text.iter().map(|text| text.content.as_str()).collect::<Vec<_>>(), ["~{RESET}", "x^{2}", "R_{1}", "${PROJECTNAME}"]);
+    assert!(!board.notes.iter().any(|(note, _)| note.contains("markup") || note.contains("variable")));
 }
 
 #[test]

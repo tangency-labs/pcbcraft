@@ -1,5 +1,7 @@
 //! Library browsing owns per-pane presentation; reviewed adoption uses shared project history.
 mod adoption;
+mod row_actions;
+use row_actions::RowAction;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) mod checks;
 pub(super) mod project;
@@ -11,7 +13,7 @@ use pcbcraft_chrome::{
     workspace::{self, Placement, RibbonTool, ToolIcon},
 };
 use pcbcraft_engine::library::{
-    parts::{PartDefinition, Reference},
+    parts::{Alignment, ModelBinding, PartDefinition, Reference},
     sources::{Item, Key, Kind},
 };
 use serde_json::Value;
@@ -23,6 +25,8 @@ use std::sync::Arc;
 /// Disposable navigation is copied when opening beside and retained by its own pane.
 #[derive(Clone, Debug, Default)]
 pub(super) struct State {
+    row_action: Option<RowAction>,
+    pub(crate) preview_binding: Option<(Reference, Reference, Option<Alignment>)>,
     pub(crate) part_document: Option<u64>,
     pub(crate) part_order: Vec<u64>,
     adoption: Option<adoption::Review>,
@@ -48,6 +52,9 @@ pub(super) struct State {
     where_used: Option<project::WhereUsedPreview>,
     symbol_camera: crate::library_preview::Camera,
     footprint_camera: crate::library_preview::Camera,
+    /// Parts picked with Add to comparison from an item row's context menu; two open the
+    /// Comparison tab beside the items until Close comparison.
+    pub(crate) compare: crate::parts_browser::comparison::Comparison,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) model_preview: crate::model_preview::State,
 }
@@ -65,6 +72,9 @@ impl State {
     /// Authoring actions retain the exact selected revision rather than choosing the latest item.
     pub(crate) fn selected_key(&self) -> Option<&Key> {
         self.selected.as_ref()
+    }
+    pub(crate) fn expand_preview(&mut self) {
+        self.preview_collapsed = false;
     }
     /// Collapse Preview as its panel header does, so tests can start from a collapsed pane.
     #[cfg(test)]
@@ -110,6 +120,7 @@ impl State {
     /// including when a command selects an item and configures its camera in the same request.
     fn sync_preview(&mut self) {
         if self.preview_key != self.selected {
+            self.preview_binding = None;
             self.preview_key = self.selected.clone();
             self.where_used = None;
             self.symbol_camera = Default::default();
@@ -248,7 +259,7 @@ impl PcbApp {
     /// Share the project File menu and title while the catalog retains its own canvas input.
     /// Opening Home or a dialog in another window asks that window to take focus.
     pub(super) fn library_workspace_frame(&mut self, ui: &mut egui::Ui, integrated: bool) -> egui::Rect {
-        ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().canvas);
+        ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().backdrop);
         let ctx = ui.ctx().clone();
         let main = self.views.host == self.views.main;
         // Assistant focus only withholds editing keys, so Ctrl+, below stays available.
@@ -266,6 +277,8 @@ impl PcbApp {
         let update = self.update_version_owned();
         let preferences_shortcut = self.keymap.display_or_empty(crate::keymap::FILE_PREFERENCES);
         let assistant_shortcut = self.keymap.display_or_empty(crate::keymap::ASSISTANT_TOGGLE);
+        let draw_views = self.view_controls();
+        let mut strip = None;
         shell::app_bar(
             ui,
             Some(title),
@@ -275,9 +288,12 @@ impl PcbApp {
             |ui| {
                 menu::file(ui, |ui| self.file_menu(ui));
             },
-            |_| {},
+            |ui| strip = draw_views(ui),
             |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref(), &preferences_shortcut, &assistant_shortcut),
         );
+        if let Some(action) = strip {
+            self.strip_action(ui.ctx(), action);
+        }
         if home {
             self.show_home();
             if !main {
@@ -427,7 +443,7 @@ impl PcbApp {
             "Parts Library",
             &["Manage", "View"],
             &mut tab,
-            workspace::Workspaces { entries: &entries, search: search.as_deref(), ..crate::WORKSPACES },
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
             |ui, shown| {
                 let rows = if shown == 0 { &tools[..] } else { &layouts[..] };
@@ -543,7 +559,6 @@ impl PcbApp {
         if let Some(state) = self.views.active.library.as_mut() {
             state.tab = tab;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -988,7 +1003,7 @@ impl PcbApp {
 
     /// Render a pane from its own navigation state, including inactive mixed editor panes.
     pub(super) fn library_workspace_pane(&mut self, ui: &mut egui::Ui, view: ViewId) {
-        ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().canvas);
+        ui.painter().rect_filled(ui.max_rect(), 0, pcbcraft_chrome::Tokens::get().backdrop);
         let Some(mut state) = self.views.view_mut(view).and_then(|v| v.library.take()) else { return };
         if adoption::panel(ui, self, &mut state.adoption) {
             if let Some(target) = self.views.view_mut(view) {
@@ -1014,6 +1029,7 @@ impl PcbApp {
                     (data.is_none_or(|s| s["builtin"] != true), self.source_tree_name(id, data).to_lowercase(), id.to_string())
                 })
                 .cloned();
+            state.kind = state.source.as_deref().map_or(0, |id| default_source_kind(id, state.tree_cache.counts(self.session.libraries(), id)));
             state.selected = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -1039,12 +1055,19 @@ impl PcbApp {
                 chrome::Region::Items => {
                     if let Some(id) = state.part_document {
                         self.part_document_form(ui, id);
+                    } else if state.compare.tabs(ui, "library:compare:tab") {
+                        state.compare.show(ui, self.session.libraries(), "library:compare", |_| Default::default());
                     } else {
                         self.library_items(ui, &mut state, &loaded);
                     }
                 }
                 chrome::Region::Preview => {
                     if let Some(id) = state.part_document {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if self.library_editors.parts.get(&id).and_then(|doc| doc.preview_binding()).is_some() {
+                            self.library_model_preview(ui, view, &mut state);
+                            return;
+                        }
                         self.part_document_preview(ui, id);
                     } else {
                         self.library_item_preview(ui, &mut state, view);
@@ -1063,9 +1086,35 @@ impl PcbApp {
         state.preview_collapsed = preview_collapsed;
         state.browser = browser;
         state.preview_width = preview_width;
+        let row_action = state.row_action.take();
         if let Some(target) = self.views.view_mut(view) {
             target.panels[crate::workspace_panels::PROPERTIES] = preview;
             target.library = Some(state);
+        }
+        if let Some(action) = row_action
+            && self.views.active.id() == view
+        {
+            self.message = match action {
+                RowAction::Edit(copy) => self.edit_catalog_selection(ui.ctx(), copy).err(),
+                #[cfg(not(target_arch = "wasm32"))]
+                RowAction::Model(copy) => {
+                    let footprint = self.views.active.library.as_ref().and_then(|s| s.selected.as_ref()).is_some_and(|k| k.kind == Kind::Footprint);
+                    self.edit_catalog_selection(ui.ctx(), copy)
+                        .and_then(|()| {
+                            if footprint {
+                                let id = self.library_editors.active.ok_or("Footprint closed.")?;
+                                self.begin_footprint_model(ui.ctx(), id, false)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .err()
+                }
+                RowAction::Delete => {
+                    let target = self.views.active.library.as_ref().and_then(|s| s.source.clone().zip(s.selected.clone()));
+                    target.and_then(|(source, key)| self.begin_library_item_delete(ui.ctx(), &source, &key).err())
+                }
+            };
         }
     }
     /// Name a source row shows, as [`crate::native_sources::Sources::display_name`] resolves it: the
@@ -1128,7 +1177,7 @@ impl PcbApp {
                             label: name,
                             depth: 1,
                             fold: (count != "0").then_some(open),
-                            selected: state.source.as_ref() == Some(id) && state.kind == 0,
+                            selected: state.source.as_ref() == Some(id) && (state.kind == 0 || !open),
                             count: &count,
                             readonly: builtin || registration.is_some_and(|r| !r.writable && !crate::IN_BROWSER),
                             problem,
@@ -1144,13 +1193,14 @@ impl PcbApp {
                         state.project = None;
                         state.project_library = None;
                         state.source = Some(id.clone());
-                        state.kind = 0;
+                        state.kind = default_source_kind(id, counts);
+                        state.query.clear();
                         state.selected = None;
                         state.compact = 1;
                         state.part_document = None;
                     }
                     if open {
-                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts"), (5, "3D models")] {
+                        for (kind, label) in TREE_KINDS {
                             if counts[kind] == 0 {
                                 continue;
                             }
@@ -1354,7 +1404,8 @@ impl PcbApp {
             self.library_table(ui, state, &rows, state.kind == 4, &counts);
         }
     }
-    /// Build domain columns while the chrome adapter owns selectable table rendering.
+    /// Build domain columns while the chrome adapter owns selectable table rendering. Part and
+    /// orderable rows have a context menu with Add to comparison.
     fn library_table(
         &self,
         ui: &mut egui::Ui,
@@ -1407,14 +1458,13 @@ impl PcbApp {
         } else {
             &["Name", "Type", "Category", "Packages", "Orderable", "Rev"]
         };
-        chrome::table(ui, headers, &rows, |action| match action {
-            chrome::ItemAction::Select(index) => state.selected = Some(items[index].0.key.clone()),
-            chrome::ItemAction::Toggle(index) => toggle(&mut state.expanded, items[index].0.key.clone()),
-        });
+        let entries: Vec<_> = items.iter().map(|(item, _)| *item).collect();
+        self.item_table(ui, state, headers, &rows, &entries);
     }
     /// Preview exact metadata and dependencies, with an opt-in use report for an open project.
     fn library_item_preview(&mut self, ui: &mut egui::Ui, state: &mut State, _view: ViewId) {
         state.sync_preview();
+        state.preview_binding = None;
         let inventory = state.project.and_then(|_| self.project_library_inventory().ok());
         let all: Vec<&Item> = if let Some(inventory) = &inventory {
             inventory.entries().map(|entry| &entry.item).collect()
@@ -1440,7 +1490,7 @@ impl PcbApp {
                 egui::RichText::new(format!("{} · {}/{} · r{}", kind_name(item.key.kind), item.key.library, item.key.id, item.key.revision)).small(),
             );
             if let Some(inventory) = &inventory {
-                chrome::detail(ui, "Source status", inventory.status(&item, self.session.libraries()));
+                chrome::detail(ui, "Source status", self.project_source_status(inventory, &item));
                 let usage = inventory
                     .entries()
                     .find(|entry| entry.item.key == item.key)
@@ -1462,6 +1512,8 @@ impl PcbApp {
             }
             if let Some(footprint) = item.footprint() {
                 crate::library_preview::workspace_footprint(ui, &footprint, &mut state.footprint_camera);
+                let address = Reference { library: item.key.library.clone(), id: item.key.id.clone(), revision: item.key.revision };
+                state.preview_binding = self.default_preview_binding(state.project, &address, &footprint);
             }
             if let Some(model) = item.model() {
                 chrome::detail(ui, "Geometry", &format!("STEP · {} bytes", model.geometry.size_bytes));
@@ -1508,6 +1560,23 @@ impl PcbApp {
             {
                 references.push(binding.definition.clone());
             }
+            if let Some((model, _, _)) = &state.preview_binding {
+                chrome::section(ui, "3D model");
+                ui.label(format!("{}/{} r{}", model.library, model.id, model.revision));
+                #[cfg(not(target_arch = "wasm32"))]
+                self.library_model_preview(ui, _view, state);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(item.key.kind, Kind::Footprint | Kind::Part) {
+                let writable =
+                    state.project.is_none() && state.source.as_ref().is_some_and(|s| self.writable_libraries().iter().any(|(id, _)| id == s));
+                let enabled = !self.library_sources.busy()
+                    && !self.library_mutation_busy()
+                    && (state.project.is_some() || !self.session.libraries().conflicting(&item.key));
+                if controls::named_button(ui, enabled, row_actions::model_action_label(writable), "library:edit_model").clicked() {
+                    state.row_action = Some(RowAction::Model(!writable));
+                }
+            }
             chrome::section(ui, "Revisions");
             for revision in revisions {
                 let label = format!("r{}", revision.revision);
@@ -1528,6 +1597,18 @@ impl PcbApp {
     /// Show authored search metadata and HTTP(S) references alongside geometry. Orderable records
     /// choose their exact package; generic browsing uses the first package. Missing selections
     /// never fall back silently.
+    fn default_preview_binding(
+        &self,
+        project: Option<uuid::Uuid>,
+        address: &Reference,
+        fp: &pcbcraft_engine::board::definition::FootprintDefinition,
+    ) -> Option<(Reference, Reference, Option<Alignment>)> {
+        let link = pcbcraft_engine::board::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models)?;
+        let draft = self.draft_catalog(project);
+        link.resolve(draft.as_deref().unwrap_or_else(|| self.session.libraries())).ok()?;
+        Some((link.model, address.clone(), link.alignment))
+    }
+
     fn generic_preview(&self, ui: &mut egui::Ui, part: &PartDefinition, package: Option<&str>, references: &mut Vec<Reference>, state: &mut State) {
         references.extend(part.symbol.clone());
         if let Some(category) = &part.category {
@@ -1560,11 +1641,19 @@ impl PcbApp {
                 }
                 let selected = package.map_or_else(|| part.packages.values().next(), |id| part.packages.get(id));
                 if let Some(package) = selected {
+                    if let Some(ModelBinding::Library { definition, alignment }) = &package.model {
+                        state.preview_binding = Some((definition.clone(), package.footprint.clone(), *alignment));
+                    }
                     let footprint = if state.project.is_some() {
                         self.project_library_inventory().ok().and_then(|inventory| inventory.footprint(&package.footprint))
                     } else {
                         self.session.libraries().footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision)
                     };
+                    if package.model.is_none()
+                        && let Some(fp) = &footprint
+                    {
+                        state.preview_binding = self.default_preview_binding(state.project, &package.footprint, fp);
+                    }
                     if let Some(symbol) = &resolved.symbol {
                         ui.columns(2, |columns| {
                             chrome::detail(&mut columns[0], "Symbol", &symbol.name);
@@ -1597,6 +1686,9 @@ impl PcbApp {
         }
         for package in part.packages.values() {
             references.push(package.footprint.clone());
+            if let Some(ModelBinding::Library { definition, .. }) = &package.model {
+                references.push(definition.clone());
+            }
             chrome::detail(ui, &package.name, &format!("{} terminals mapped", package.mapping.len()));
             controls::collapsing(ui, ("package_mapping", &package.name), "Pin map", false, None, |ui| {
                 let mut rows: Vec<(&str, Vec<&str>)> = package
@@ -1658,6 +1750,14 @@ fn kind_slug(kind: usize) -> (&'static str, ToolIcon) {
     }
 }
 
+const TREE_KINDS: [(usize, &str); 5] = [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts"), (5, "3D models")];
+
+/// Start the built-in collection with complete parts, leaving individual definitions
+/// accessible through the type selector and tree. Preserve folder library browsing.
+fn default_source_kind(source: &str, counts: [usize; 6]) -> usize {
+    let parts = kind_index(Kind::Part);
+    if source == "bundled-basic-components" && counts[parts] > 0 { parts } else { 0 }
+}
 /// Stable kind mapping keeps display vocabulary separate from stored schema names.
 fn kind_index(kind: Kind) -> usize {
     match kind {

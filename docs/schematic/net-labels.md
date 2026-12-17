@@ -43,6 +43,26 @@ readable names. A net with authored names uses the UTF-8 bytewise smallest name;
 inspection retains all aliases. This presentation choice does not resolve an
 electrical conflict or change which labels connect.
 
+### Removing the last label
+
+A net is named only by its labels, hierarchical labels and power symbols; there
+is no separate stored net name. When an edit leaves a wired net with none of
+them, the net keeps its connections and falls back to its
+[generated name](#generated-names-and-copper-labels). To keep a name on a net
+that is joined by wires, leave at least one label on it.
+
+The edit is not refused. Its reply carries `net_names_lost`, one record per net
+left unnamed: the old display name `net`, its authored `names`, its persistent
+`id`, the generated `new_net`, the continuing net's `new_id` and a `message`.
+The editor shows the message as a warning in the status bar, without a dialog,
+until the next edit, Undo or Redo. It does so for its own edits and for edits
+made through live MCP or the Assistant. Deleting or moving a text or hierarchical label, deleting a
+power symbol or a selection, moving a symbol or selection off its wires, and Cut report it. A `dry_run` of
+`schematic.delete_net_label` or `schematic.set_net_label` includes the same
+records. Nothing is reported when another label keeps one of the net's names, when
+the net is renamed, or when no two of its pins stay connected. Whether `new_id`
+equals `id` follows the [net identity](../design/net-identity.md) continuation rule.
+
 ## Global label shapes
 
 A global label can show which way its signal goes. Its optional shape is
@@ -233,7 +253,7 @@ optional `"style": "bus"` record in the same net-label array. It does not change
 the written format or the normal migration from older sheets. Builds without
 bus-label support refuse the record. Buses and bus entries are optional
 `buses` and `bus_entries` arrays, written one record per line only when a sheet
-has them; such a sheet is saved as sheet format 15 (17 with a locked wire) and other sheets keep their
+has them; such a sheet is saved as sheet format 15 (17 with a locked wire, 19 with a drawing, 20 with a drawing and a locked wire) and other sheets keep their
 format. A sheet holds at most 256 buses of up to 66 points and 512 entries.
 Builds without bus support refuse a sheet holding them as a newer format.
 Power uses the normal component budget

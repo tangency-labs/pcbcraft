@@ -38,7 +38,8 @@ validates board and file generation, not ZIP construction; `execute` also return
 `fabrication.manifest` for the same captured files and `fabrication.drill_chart`.
 Its `rows` list every tool of each returned drill file, plated file first, in
 declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
-`diameter_nm`, `size_mm` as the tool declaration writes it and the hole `count`.
+`diameter_nm` and `size_mm`, the tool's diameter as the declaration writes it (holes that round
+to the same 0.001 mm size share one tool) and the hole `count`.
 The rows are built from the same holes as the drill files, so their counts always
 match the files' hits. `fabrication.outline` describes the board edge the outline
 file draws, in the same output frame: `contours` lists every closed Board Outline
@@ -52,7 +53,8 @@ or changes the project or revision; `execute` does not build or return a ZIP.
 Pass optional `configuration` with the [content of an output recipe](../formats/native-project-storage.md#authored-output-recipes)
 to generate the same selection as Output Setup. The configuration addresses a
 physical board, supplies the filename stem, lists the Gerber layer UUIDs,
-chooses whether to include drill files, and may add Gerber X3 assembly layers.
+chooses whether to include drill files, and may add Gerber X3 assembly layers
+or the bare-board test netlist.
 If supplied, the outer `board` must
 match that address. Use `units: "mm"` and omit `assembly_profile` for bare-board
 fabrication. An optional `origin` overrides the board's placement origin for
@@ -79,6 +81,11 @@ it is returned, so one that reader cannot open, such as a package beyond its
 review budget, is refused the same way. Manufacturing lists the layers as
 **Top assembly** and
 **Bottom assembly** and draws them with the bare-board files.
+
+With `test_netlist: true`, the package also carries `<stem>-Netlist.d356`, the
+IPC-D-356A file a fabricator tests bare boards against. It is additive in the
+same way, and refuses the package while the board and schematic differ. See
+[Bare-board test netlist](test-netlist.md).
 
 Pass a saved output recipe UUID as `recipe` instead of `configuration` (the two
 cannot be combined) to select the files and capture the current project without
@@ -215,5 +222,22 @@ The check covers the file set PCBcraft writes. It does not verify the board mode
 pad-to-via connectivity there), package provenance or check freshness
 ([#88](https://github.com/tangency-labs/pcbcraft/issues/88)). Pads with copper only on
 inner layers carry no `.P` attribute and are reported as missing. Blind and buried
-vias and back-drilling are not modelled: every plated hole is a through hole. The Manufacturing workspace does not yet offer the check; use the
-command.
+vias and back-drilling are not modelled: every plated hole is a through hole.
+
+In the Manufacturing workspace, **Review → Package → Check connectivity**
+(`toolbar:Package:Check connectivity`) runs the same checker on the package open in
+that pane, against the project's board, without rereading the ZIP or applying the
+8 MiB transport limit. The expected nets are read when the check starts; the copper
+comparison then runs on a background thread, and one check runs at a time. The browser
+has no background path for the comparison, so there the command is disabled and its
+tooltip says it needs the desktop app. The pane lists the verdict, any reasons it is
+incomplete, and one row per open, short and missing pad with the net names and pads.
+Selecting a row centers on the first named pad and shows its copper layer; a row whose
+first pad has no plotted copper marks, such as most missing pads, is disabled. The result is marked out
+of date after any design edit, including one made while the check ran, and cleared when
+another package opens; a check still running when another package opens is discarded. Handles are
+`manufacturing:VIEW_ID:connectivity` for the verdict and
+`manufacturing:VIEW_ID:connectivity:open:N`, `…:short:N` and `…:missing:N` for the
+rows, in report order. `views[].manufacturing.connectivity` in `inspect_editor`
+holds the report and the session `revision` it checked, and `views[].manufacturing.checking`
+is true while that pane's check runs.

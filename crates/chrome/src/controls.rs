@@ -43,7 +43,7 @@ pub fn collapsing<R>(
     open: Option<bool>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    collapsing_control(ui, id, title, default_open, open, None, add)
+    collapsing_control(ui, id, title, default_open, open, None, true, add)
 }
 
 /// Give a shared disclosure a stable caller-owned name.
@@ -56,9 +56,24 @@ pub fn named_collapsing<R>(
     handle: String,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
-    collapsing_control(ui, id, title, default_open, open, Some(handle), add)
+    collapsing_control(ui, id, title, default_open, open, Some(handle), true, add)
 }
 
+/// A named disclosure whose fields stay aligned with the surrounding form.
+pub fn named_collapsing_unindented<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    handle: String,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_control(ui, id, title, default_open, open, Some(handle), false, add)
+}
+
+/// Use the persisted open state unless overridden, with an optionally indented body.
+#[allow(clippy::too_many_arguments)]
 fn collapsing_control<R>(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,
@@ -66,6 +81,7 @@ fn collapsing_control<R>(
     default_open: bool,
     open: Option<bool>,
     handle: Option<String>,
+    indent: bool,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     let id = ui.make_persistent_id(id);
@@ -118,7 +134,11 @@ fn collapsing_control<R>(
     if response.clicked() || disclosure.clicked() {
         state.toggle(ui);
     }
-    state.show_body_indented(&response, ui, add).map(|body| body.inner)
+    if indent {
+        state.show_body_indented(&response, ui, add).map(|body| body.inner)
+    } else {
+        state.show_body_unindented(ui, add).map(|body| body.inner)
+    }
 }
 
 /// Render a panel disclosure button using shared toolkit chrome, keeping `accessible_label` in

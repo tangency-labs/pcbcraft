@@ -642,6 +642,15 @@ fn direction(shape: Option<&str>) -> Option<Direction> {
 /// New IDs are seeded by `name` and every occurrence's file, path and source digest, so the same
 /// hierarchy gives the same project.
 pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, CommandError> {
+    import_with_settings(occurrences, name, None)
+}
+
+/// Import a hierarchy with project text variables. Electrical expressions in hierarchical
+/// contexts are refused until sheet-field substitution can be preserved exactly.
+pub fn import_with_settings(occurrences: &[Occurrence], name: &str, settings: Option<&serde_json::Value>) -> Result<Imported, CommandError> {
+    for occurrence in occurrences {
+        super::text_variables::validate_source(&occurrence.source, settings, occurrences.len() == 1 && occurrence.source.sheets.is_empty())?;
+    }
     let mut seed: Vec<&[u8]> = vec![b"kicad-hierarchy".as_slice(), name.as_bytes()];
     for occurrence in occurrences {
         seed.extend([occurrence.file.as_bytes(), occurrence.instance_path.as_bytes(), &occurrence.source_sha256[..]]);
@@ -650,9 +659,10 @@ pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, Comman
     if let [root] = occurrences
         && root.source.sheets.is_empty()
     {
-        return super::import_sheet((*root.source).clone(), name, None, &[], &mut super::PlacementState::default())
-            .map(|(imported, _)| imported)
-            .map_err(super::Blocked::into_error);
+        let (mut imported, _) = super::import_sheet((*root.source).clone(), name, None, &[], &mut super::PlacementState::default())
+            .map_err(super::Blocked::into_error)?;
+        super::text_variables::finish(&mut imported, settings)?;
+        return Ok(imported);
     }
     let structure = build_sheet_structure(occurrences, name).map_err(|error| {
         let mut lost = super::Refusals::default();
@@ -730,7 +740,9 @@ pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, Comman
         return Err(refusals.into_error(super::SCHEMATIC_REFUSED, &report));
     }
     verify_nets(source, &project)?;
-    Ok(Imported { project, report })
+    let mut imported = Imported { project, report };
+    super::text_variables::finish(&mut imported, settings)?;
+    Ok(imported)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

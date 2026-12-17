@@ -34,11 +34,14 @@ enum Node {
     Boards,
     Board(BoardTarget),
     Footprints(BoardTarget),
+    BoardNets(BoardTarget),
+    Layers(BoardTarget),
     Pins(SheetTarget, u64),
     Pads(BoardTarget, u64),
 }
 
 impl Node {
+    /// Stable expansion key scoped to the owning sheet or board and its object IDs.
     fn key(self) -> String {
         match self {
             Self::Project => "project".into(),
@@ -48,6 +51,8 @@ impl Node {
             Self::Nets(sheet) => format!("nets:{}", sheet.id()),
             Self::Boards => "boards".into(),
             Self::Board(board) => format!("board:{}", board.board),
+            Self::BoardNets(board) => format!("board_nets:{}", board.board),
+            Self::Layers(board) => format!("layers:{}", board.board),
             Self::Footprints(board) => format!("footprints:{}", board.board),
             Self::Pins(sheet, symbol) => format!("pins:{}:symbol-{symbol}", sheet.id()),
             Self::Pads(board, footprint) => format!("pads:{}:footprint-{footprint}", board.board),
@@ -59,7 +64,7 @@ impl Node {
         match self {
             Self::Sheet(sheet) => active == DocumentTarget::Sheet(sheet),
             Self::Board(board) => active == DocumentTarget::Board(board),
-            Self::Symbols(_) | Self::Nets(_) | Self::Pins(..) | Self::Pads(..) => false,
+            Self::Symbols(_) | Self::Nets(_) | Self::BoardNets(_) | Self::Layers(_) | Self::Pins(..) | Self::Pads(..) => false,
             _ => true,
         }
     }
@@ -87,6 +92,16 @@ pub(crate) enum Action {
         at: Point,
         zoom: bool,
     },
+    /// Highlight a board net using the membership index from this project snapshot.
+    HighlightNet {
+        board: BoardTarget,
+        membership: usize,
+    },
+    /// Make a layer active without changing its visibility.
+    ActivateLayer {
+        board: BoardTarget,
+        id: String,
+    },
     ManageSheet {
         command: &'static str,
         sheet: Option<SheetTarget>,
@@ -106,7 +121,7 @@ pub(crate) enum Action {
 }
 
 impl Action {
-    /// Explicit navigation stays available in each row's context menu across workspaces.
+    /// Document and object rows keep their explicit open actions.
     fn open_label(&self) -> Option<&'static str> {
         match self {
             Self::OpenDocument(DocumentTarget::Sheet(_)) => Some("Open in Schematic"),
@@ -115,7 +130,13 @@ impl Action {
             Self::Inspection { .. } => Some("Show in PCB layout"),
             Self::Schematic { .. } => Some("Show in Schematic"),
             Self::Footprint { .. } => Some("Show in PCB layout"),
-            Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
+            Self::HighlightNet { .. }
+            | Self::ActivateLayer { .. }
+            | Self::CloseProject
+            | Self::ManageSheet { .. }
+            | Self::SetPage { .. }
+            | Self::SetTemplate { .. }
+            | Self::UpdatePcb => None,
         }
     }
 
@@ -128,7 +149,9 @@ impl Action {
             }
             Self::Inspection { source: pcbcraft_engine::board::correspondence::Source::Pad(target), .. } => Some(DocumentTarget::Board(target.board)),
             Self::Schematic { sheet, .. } => Some(DocumentTarget::Sheet(*sheet)),
-            Self::Footprint { board, .. } => Some(DocumentTarget::Board(*board)),
+            Self::Footprint { board, .. } | Self::HighlightNet { board, .. } | Self::ActivateLayer { board, .. } => {
+                Some(DocumentTarget::Board(*board))
+            }
             Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
         }
     }
@@ -191,6 +214,8 @@ struct BoardItems {
     target: BoardTarget,
     name: String,
     footprints: Vec<Item>,
+    nets: std::sync::OnceLock<Vec<(usize, String)>>,
+    layers: std::sync::OnceLock<Vec<(String, String)>>,
 }
 
 impl Lists {
@@ -219,7 +244,13 @@ impl Lists {
                     })
                     .collect::<Vec<_>>();
                 footprints.sort_by(|a, b| natural(&a.0, &b.0));
-                BoardItems { target: board.target, name: board.name().to_owned(), footprints: footprints.into_iter().map(|(_, item)| item).collect() }
+                BoardItems {
+                    nets: Default::default(),
+                    layers: Default::default(),
+                    target: board.target,
+                    name: board.name().to_owned(),
+                    footprints: footprints.into_iter().map(|(_, item)| item).collect(),
+                }
             })
             .collect();
         Self { project, sheets, boards }
@@ -378,10 +409,8 @@ impl ProjectBrowser {
         action
     }
 
-    /// Render identical project/document rows in either workspace. Cached labels rebuild after
-    /// edits; a different project resets folding. Item selection belongs only to the active
-    /// document. Ordinary clicks stay in the current workspace; context
-    /// menu actions explicitly open a document or object in another workspace.
+    /// The focused workspace determines which documents the Browser can navigate.
+    /// Both trees retain their fold state across workspace changes.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tree(
         &mut self,
@@ -416,7 +445,7 @@ impl ProjectBrowser {
             picked: None,
         };
         if tree.branch(ui, Node::Project, 0, TreeIcon::Folder, &lists.project.name, false, None) {
-            if tree.branch(ui, Node::Sheets, 1, TreeIcon::Folder, "Sheets", false, None) {
+            if matches!(active, DocumentTarget::Sheet(_)) && tree.branch(ui, Node::Sheets, 1, TreeIcon::Folder, "Sheets", false, None) {
                 for items in &lists.sheets {
                     if items.ancestors.iter().any(|parent| !tree.open(Node::Sheet(*parent))) {
                         continue;
@@ -508,7 +537,7 @@ impl ProjectBrowser {
                     }
                 }
             }
-            if tree.branch(ui, Node::Boards, 1, TreeIcon::Folder, "Boards", false, None) {
+            if !matches!(active, DocumentTarget::Sheet(_)) && tree.branch(ui, Node::Boards, 1, TreeIcon::Folder, "Boards", false, None) {
                 for board in &lists.boards {
                     if !tree.branch(
                         ui,
@@ -520,6 +549,9 @@ impl ProjectBrowser {
                         Some(Action::OpenDocument(DocumentTarget::Board(board.target))),
                     ) {
                         continue;
+                    }
+                    if let Some(view) = lists.project.board_view(board.target) {
+                        tree.board_navigation(ui, board, view);
                     }
                     let node = Node::Footprints(board.target);
                     if !tree.branch(ui, node, 3, TreeIcon::Board, "Footprints", false, None) {
@@ -657,6 +689,50 @@ impl Tree<'_> {
         });
     }
 
+    /// Cache names only when expanded. Membership indices belong to this project snapshot.
+    fn board_navigation(&mut self, ui: &mut Ui, items: &BoardItems, view: pcbcraft_engine::board::view::BoardView<'_>) {
+        let board = items.target;
+        if self.branch(ui, Node::BoardNets(board), 3, TreeIcon::Tool(ToolIcon::Wire), "Nets", false, None) {
+            let nets = items.nets.get_or_init(|| {
+                let members: BTreeSet<_> = view.footprints().flat_map(|fp| fp.pads.into_iter().filter_map(|pad| pad.net_membership)).collect();
+                let mut nets: Vec<_> = members.into_iter().filter_map(|member| Some((member, view.net_membership_name(member)?))).collect();
+                nets.sort_by(|a, b| natural(&a.1, &b.1));
+                nets
+            });
+            if nets.is_empty() {
+                empty_row(ui, 4, "No connected nets");
+            }
+            for (membership, name) in nets {
+                self.board_row(
+                    ui,
+                    format!("board_net:{}:{membership}", board.board),
+                    name,
+                    "Highlight net",
+                    Action::HighlightNet { board, membership: *membership },
+                );
+            }
+        }
+        if self.branch(ui, Node::Layers(board), 3, TreeIcon::Folder, "Board layers", false, None) {
+            let layers = items.layers.get_or_init(|| {
+                let layers = crate::board_panels::ordered_layers(view);
+                layers.iter().map(|layer| (layer.id.to_string(), crate::board_panels::layer_name(layer, &layers).to_owned())).collect()
+            });
+            for (id, name) in layers {
+                self.board_row(ui, format!("layer:{}:{id}", board.board), name, "Set active layer", Action::ActivateLayer { board, id: id.clone() });
+            }
+        }
+    }
+
+    /// These rows change view state without opening a context menu or selecting geometry.
+    fn board_row(&mut self, ui: &mut Ui, key: String, label: &str, tip: &str, action: Action) {
+        let access = format!("{tip} {label}");
+        let row = TreeRow { depth: 4, fold: None, icon: None, label, accessibility_label: Some(&access), tip, selected: false };
+        let handle = format!("browser:{}:{key}", self.view.0);
+        if workspace::browser_row(ui, ui.make_persistent_id(&handle), &row, Some(handle)).clicked {
+            self.picked = Some(action);
+        }
+    }
+
     /// A single click may navigate sheets or boards within the current workspace, never across it.
     fn same_workspace(&self, action: &Action) -> bool {
         matches!(
@@ -665,7 +741,7 @@ impl Tree<'_> {
         )
     }
 
-    /// Cross-workspace opening is an explicit menu action, shared by document and object rows.
+    /// Document and object rows share the same explicit open action.
     fn open_menu(&mut self, ui: &mut Ui, menu: &str, action: &Action) -> bool {
         let Some(label) = action.open_label() else {
             return false;
@@ -688,7 +764,7 @@ impl Tree<'_> {
             let menu = format!("{handle}:menu");
             self.open_menu(ui, &menu, &action);
             if let Some(zoomed) = &zoomed
-                && MenuItem::new("Zoom to Selection").named(&format!("{menu}:zoom_to_selection")).show(ui)
+                && MenuItem::new("Zoom to Selection").tool_icon(ToolIcon::ZoomSelection).named(&format!("{menu}:zoom_to_selection")).show(ui)
             {
                 self.picked = Some(zoomed.clone());
             }
@@ -731,12 +807,13 @@ impl Tree<'_> {
                     self.reset = Some(node);
                 }
                 if matches!(node, Node::Sheet(_) | Node::Board(_))
-                    && MenuItem::new("Update PCB from schematic…").named(&format!("{menu}:update_pcb")).show(ui)
+                    && MenuItem::new("Update PCB from schematic…").tool_icon(ToolIcon::Sync).named(&format!("{menu}:update_pcb")).show(ui)
                 {
                     self.picked = Some(Action::UpdatePcb);
                 }
                 if matches!(node, Node::Sheets | Node::Sheet(_))
                     && MenuItem::new("New Sheet…")
+                        .tool_icon(ToolIcon::Sheet)
                         .named(&format!("{menu}:new_sheet"))
                         .enabled(self.sheet_count < pcbcraft_engine::sheets::MAX_SHEETS)
                         .show(ui)
@@ -747,7 +824,13 @@ impl Tree<'_> {
                     if MenuItem::new("Rename Sheet…").named(&format!("{menu}:rename_sheet")).show(ui) {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::RENAME_SHEET, sheet: Some(sheet) });
                     }
-                    if MenuItem::new("Delete Sheet…").named(&format!("{menu}:delete_sheet")).enabled(self.sheet_count > 1).show(ui) {
+                    if MenuItem::new("Delete Sheet…")
+                        .named(&format!("{menu}:delete_sheet"))
+                        .tool_icon(ToolIcon::Delete)
+                        .danger()
+                        .enabled(self.sheet_count > 1)
+                        .show(ui)
+                    {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::DELETE_SHEET, sheet: Some(sheet) });
                     }
                     if let Some(page) = self.sheets.iter().find(|row| row.target == sheet).and_then(|row| row.page) {

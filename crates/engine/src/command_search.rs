@@ -128,6 +128,8 @@ const PHRASE_SYNONYMS: &[(&str, &[&str])] = &[
     ("erc", &["run erc", "erc report", "electrical rule"]),
     ("electrical rule check", &["run erc", "erc report"]),
     ("bom", &["bill of materials", "export bom", "bom and placement", "project bom"]),
+    ("bom difference", &["compare bom"]),
+    ("missing part number", &["check bom"]),
     ("bill of materials", &["bom", "export bom", "bom and placement"]),
     ("pick and place", &["placement files", "export assembly"]),
     ("pnp", &["placement files", "export assembly"]),

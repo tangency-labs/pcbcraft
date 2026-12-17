@@ -691,14 +691,30 @@ fn live_panel_commands_open_and_close_modal_catalog_without_switching_modes() {
 #[test]
 fn equivalent_source_registrations_do_not_duplicate_catalog_libraries() {
     let mut h = editor(1400.);
+    let catalog = h.state().session.libraries();
+    let library_count = collections(&catalog.inspect()).len();
+    let entry_count = entries("", catalog).len();
     let (_, docs) = library::bundled_documents().find(|(id, _)| *id == "basic-components").unwrap();
     h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"folder-copy","documents":docs})).unwrap();
     h.run();
-    assert_eq!(collections(&h.state().session.libraries().inspect()).len(), 3);
-    assert_eq!(entries("", h.state().session.libraries()).len(), 41);
+    assert_eq!(collections(&h.state().session.libraries().inspect()).len(), library_count);
+    assert_eq!(entries("", h.state().session.libraries()).len(), entry_count);
     h.get_by_label("Basic components");
     click(&mut h, "Basic components");
     h.get_by_label("Capacitor");
+}
+
+/// A fresh session can place the voltage source from the default Simulation collection.
+#[test]
+fn simulation_source_is_in_the_default_symbol_catalog() {
+    let mut h = editor(1400.);
+    click(&mut h, "Simulation");
+    click(&mut h, "Voltage source");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    let source = &h.state().session.project().unwrap().symbols()[0];
+    assert_eq!(source.definition.library, "simulation");
+    assert_eq!(source.definition.id, "voltage-source");
 }
 
 /// Catalog placement and property edits preserve the central native part/MPN relation through the GUI path.
@@ -984,13 +1000,14 @@ fn scale_catalog(libraries: usize, parts: usize) -> library::sources::Catalog {
 #[ignore = "opt-in catalog scale diagnostic"]
 fn catalog_scale_probe() {
     let catalog = scale_catalog(16, 200);
+    let default_sources = library::sources::Catalog::bundled().inspect().as_array().unwrap().len();
     let mut browser = PartsBrowser::default();
     let mut samples = Vec::new();
     for _ in 0..10 {
         let start = std::time::Instant::now();
         let rows = browser.catalog_results(&catalog);
         assert!(rows.all.len() >= 3200);
-        assert_eq!(rows.sources.as_array().unwrap().len(), 18);
+        assert_eq!(rows.sources.as_array().unwrap().len(), default_sources + 16);
         samples.push(start.elapsed().as_nanos());
     }
     println!("CATALOG_SCALE_NS={samples:?}");
@@ -1055,6 +1072,7 @@ fn expanded_catalog_defaults_to_seventy_percent_and_remembers_resizing() {
         click(&mut harness, "Library preferences…");
         harness.get_by_label("Include Basic components");
         harness.get_by_label("Include Power");
+        harness.get_by_label("Include Simulation");
         click(&mut harness, "Cancel");
         assert!(harness.state().parts.open);
     }
@@ -1069,16 +1087,21 @@ fn library_preferences_apply_cancel_and_filter_catalog_only() {
     click(&mut h, "Filters…");
     click(&mut h, "Library preferences…");
     click(&mut h, "Include Basic components");
+    click(&mut h, "Include Simulation");
     click(&mut h, "Cancel");
     assert!(h.state().session.libraries().builtin_enabled("basic-components"));
+    assert!(h.state().session.libraries().builtin_enabled("simulation"));
     click(&mut h, "Filters…");
     click(&mut h, "Library preferences…");
+    click(&mut h, "Include Simulation");
     click(&mut h, "Use placement filters");
     click(&mut h, "Require manufacturer and MPN");
     click(&mut h, "OK");
     h.run();
     assert!(h.query_by_label("Resistor").is_none());
     h.get_by_label("GND");
+    assert!(!h.state().session.libraries().builtin_enabled("simulation"));
+    assert!(h.state().session.libraries().latest_symbol("simulation", "voltage-source").is_none());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     assert_eq!(h.state().session.revision(), revision);
     // The setting filters choices; ordinary engine editing retains the flexible schema contract.
@@ -1337,18 +1360,18 @@ fn library_preferences_search_finds_category_and_parameter_controls() {
     h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
     click(&mut h, "Filters…");
     click(&mut h, "Library preferences…");
-    h.get_by_label("Search settings").click();
+    h.get_by_label("Search preferences").click();
     h.run();
-    h.get_by_label("Search settings").type_text("Category");
+    h.get_by_label("Search preferences").type_text("Category");
     h.run();
     assert!(h.query_by_label("Include Basic components").is_none());
     h.get_by_role_and_label(egui::Role::ComboBox, "Category").click();
     h.run();
     click(&mut h, "Resistor · parts-demo/resistor r1");
-    h.get_by_label("Search settings").click();
+    h.get_by_label("Search preferences").click();
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.get_by_label("Search settings").type_text("Resistance");
+    h.get_by_label("Search preferences").type_text("Resistance");
     h.run();
     h.get_by_role_and_label(egui::Role::ComboBox, "Parameter").click();
     h.run();
@@ -1540,6 +1563,9 @@ fn selected_uncategorized_stays_listed_when_empty() {
 #[test]
 fn categories_list_hides_empty_rows_and_counts_visible_ones() {
     let mut h = editor(1400.);
+    // This fixture requires no other source supplying either test category.
+    h.state_mut().library_preferences.basic_components = false;
+    h.state_mut().sync_library_preferences();
     click(&mut h, "Cancel");
     for (source, documents) in documents_with_empty_category() {
         h.state_mut().session.execute(library::sources::LOAD, &json!({"source":source,"documents":documents})).unwrap();
@@ -1841,6 +1867,9 @@ fn power_shortcut_clears_has_manufacturer_parts_and_keeps_saved_requirements() {
 #[test]
 fn selected_category_stays_chosen_after_its_sources_are_removed() {
     let mut h = editor(1400.);
+    // This fixture requires no other source supplying either test category.
+    h.state_mut().library_preferences.basic_components = false;
+    h.state_mut().sync_library_preferences();
     click(&mut h, "Cancel");
     for (source, documents) in mpn_documents() {
         h.state_mut().session.execute(library::sources::LOAD, &json!({"source":source,"documents":documents})).unwrap();
@@ -1994,4 +2023,284 @@ fn filters_menu_and_live_mcp_narrow_by_package_and_manufacturer_names() {
     let refused = set(&mut h, json!({"enabled":true,"package_name":" 0603"}));
     assert!(format!("{refused:?}").contains("package_name"), "{refused:?}");
     assert_eq!(h.state().library_preferences.filter.manufacturer_name.as_deref(), Some("other MANUFACTURER"));
+}
+
+/// Load a synthetic capacitor library made through the shared publication command: one generic
+/// part and three orderables typed from user text, `CAP-50V` (0.1 µF, 50 V), `CAP-16V` (100 nF,
+/// 16000 mV) and `CAP-UNRATED` (100 nF, no rating). Returns the capacitor category.
+pub(crate) fn load_capacitors(session: &mut pcbcraft_engine::Session) -> library::parts::Category {
+    use library::{
+        parts::{CATEGORY_FORMAT, Category, CategoryBinding, Field, FieldType, Package, Quantity, Reference},
+        sources::{Documents, LOAD, PREPARE_PART_PUBLICATION},
+    };
+    use pcbcraft_engine::{authoring::publishing::new_library, part_authoring::Record as Draft};
+    use std::collections::BTreeMap;
+    const LIBRARY: &str = "compare-fixture";
+    let field = |name: &str, quantity, unit: &str| Field { name: name.into(), value_type: FieldType::Quantity { quantity, unit: unit.into() } };
+    let category = Category {
+        format: CATEGORY_FORMAT.into(),
+        library: LIBRARY.into(),
+        id: "capacitor".into(),
+        revision: 1,
+        name: "Synthetic capacitor".into(),
+        license: "MIT OR Apache-2.0".into(),
+        fields: BTreeMap::from([
+            ("fixture:capacitance".into(), field("Capacitance", Quantity::Capacitance, "F")),
+            ("fixture:voltage-rating".into(), field("Voltage rating", Quantity::Voltage, "V")),
+        ]),
+    };
+    let mut documents = Documents::from([
+        ("library.json".into(), new_library(LIBRARY, "Synthetic comparison fixture", "MIT OR Apache-2.0").unwrap()),
+        ("categories/capacitor.json".into(), category.encode().unwrap()),
+    ]);
+    session.execute(LOAD, &json!({"source":LIBRARY,"documents":documents})).unwrap();
+    let mut publish = |session: &mut pcbcraft_engine::Session, draft: &Draft| {
+        let prepared = session.execute(PREPARE_PART_PUBLICATION, &json!({"record":draft,"documents":documents})).unwrap();
+        documents.extend(serde_json::from_value::<Documents>(prepared["documents"].clone()).unwrap());
+        session.execute(LOAD, &json!({"source":LIBRARY,"documents":documents})).unwrap();
+    };
+    let mut generic = Draft::new_part(Reference { library: "basic-components".into(), id: "capacitor".into(), revision: 3 }).unwrap();
+    let Draft::Part(part) = &mut generic else { panic!("expected a generic draft") };
+    part.id = "capacitor".into();
+    part.name = "Synthetic capacitor".into();
+    part.category = Some(CategoryBinding { definition: category.reference(), primary_value: Some("fixture:capacitance".into()) });
+    part.packages.insert(
+        "test".into(),
+        Package {
+            model: None,
+            name: "Synthetic package".into(),
+            footprint: Reference { library: "basic-components".into(), id: "capacitor-0603".into(), revision: 4 },
+            mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    publish(session, &generic);
+    let part = Reference { library: LIBRARY.into(), id: "capacitor".into(), revision: 1 };
+    for (mpn, capacitance, voltage) in [("CAP-50V", "0.1 µF", Some("50 V")), ("CAP-16V", "100 nF", Some("16000 mV")), ("CAP-UNRATED", "100 nF", None)]
+    {
+        let mut orderable = Draft::new_orderable(session.libraries(), part.clone()).unwrap();
+        let Draft::Orderable(record) = &mut orderable else { panic!("expected a manufacturer draft") };
+        record.id = mpn.to_lowercase();
+        record.manufacturer = "Synthetic manufacturer".into();
+        record.mpn = mpn.into();
+        record.specifications.insert("fixture:capacitance".into(), category.fields["fixture:capacitance"].parse_input(capacitance).unwrap());
+        if let Some(voltage) = voltage {
+            record.specifications.insert("fixture:voltage-rating".into(), category.fields["fixture:voltage-rating"].parse_input(voltage).unwrap());
+        }
+        publish(session, &orderable);
+    }
+    category
+}
+
+/// Choose the selected part's orderable option `label` and add it to the comparison.
+fn add_to_comparison(h: &mut egui_kittest::Harness<'static, PcbApp>, label: &str) {
+    h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").click();
+    h.run();
+    click(h, label);
+    h.get_by_label("Add to comparison").scroll_to_me();
+    h.run();
+    click(h, "Add to comparison");
+}
+
+/// Two orderable capacitors picked in the Parts Catalog show side by side through the shared
+/// comparison: 0.1 µF and 100 nF agree. Turning on the saved "at least 25 V" placement filter
+/// judges the shown pair: a 16 V rating fails and a missing rating stays Unknown. Closing the
+/// comparison returns to the parts list.
+#[test]
+fn catalog_compares_two_picked_candidates_against_the_placement_filter() {
+    use library::{
+        filter::{Filter, Parameter},
+        parts::Requirement,
+    };
+    let mut h = editor(1600.);
+    let category = load_capacitors(&mut h.state_mut().session);
+    let at_least = category.fields["fixture:voltage-rating"].parse_input("25 V").unwrap();
+    // Saved but off: an insufficient or unrated candidate stays listed and can be picked.
+    h.state_mut().library_preferences.filter = Filter {
+        enabled: false,
+        category: Some(category),
+        parameters: vec![Parameter { field: "fixture:voltage-rating".into(), requirement: Some(Requirement::AtLeast { value: at_least }) }],
+        ..Default::default()
+    };
+    h.run();
+    let before = h.state().session.inspect();
+    h.get_by_label("Search parts").type_text("Synthetic capacitor");
+    h.run();
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-50V");
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-16V");
+    h.get_by_label("Comparison");
+    assert!(h.query_by_label("Parts").is_none(), "the comparison takes the place of the parts list");
+    h.get_by_label("Capacitance · 100 nF · 100 nF · Same");
+    h.get_by_label("Voltage rating · 50 V · 16 V · Different");
+    h.get_by_label("Package · Synthetic package · Synthetic package");
+    assert!(h.query_by_label_contains("Suitability").is_none(), "no requirements apply while the filter is off");
+    h.state_mut().library_preferences.filter.enabled = true;
+    h.run();
+    h.get_by_label("Voltage rating · 50 V (meets) · 16 V (fails) · at least 25 V · Different");
+    h.get_by_label("Suitability · Meets · Fails");
+
+    click(&mut h, "Close comparison");
+    h.get_by_label("Parts");
+    h.state_mut().library_preferences.filter.enabled = false;
+    h.run();
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-50V");
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-UNRATED");
+    h.state_mut().library_preferences.filter.enabled = true;
+    h.run();
+    h.get_by_label("Voltage rating · 50 V (meets) · Unknown · at least 25 V · Unknown");
+    h.get_by_label("Suitability · Meets · Unknown");
+    assert_eq!(h.state().session.inspect(), before, "comparing leaves the project unchanged");
+}
+
+/// Enter on a focused comparison button acts on that button only: it never also confirms the
+/// catalog, so the catalog stays open and no placement tool is armed.
+#[test]
+fn enter_on_a_comparison_button_does_not_place_the_part() {
+    let mut h = editor(1600.);
+    load_capacitors(&mut h.state_mut().session);
+    h.run();
+    h.get_by_label("Search parts").type_text("Synthetic capacitor");
+    h.run();
+    h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").click();
+    h.run();
+    click(&mut h, "Synthetic manufacturer · CAP-50V");
+    h.get_by_label("Add to comparison").scroll_to_me();
+    h.run();
+    h.get_by_label("Add to comparison").focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().parts.compare.picks.len(), 1, "Enter pressed the focused Add to comparison button");
+    assert!(h.state().parts.open, "Enter on Add to comparison closed the catalog");
+    assert!(h.state().views.active.schematic.tool.is_none(), "Enter on Add to comparison armed placement");
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-16V");
+    h.get_by_label("Comparison");
+    h.get_by_label("Close comparison").focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().parts.compare.picks.is_empty(), "Enter pressed the focused Close comparison button");
+    assert!(h.state().parts.open, "Enter on Close comparison closed the catalog");
+    assert!(h.state().views.active.schematic.tool.is_none(), "Enter on Close comparison armed placement");
+}
+
+/// A placement filter that requires a voltage rating to be present judges the comparison too:
+/// with capacitance exactly 100 nF and voltage rating Present, the unrated capacitor's
+/// suitability stays Unknown instead of Meets.
+#[test]
+fn catalog_comparison_keeps_a_present_filter_on_a_missing_value() {
+    use library::{
+        filter::{Filter, Parameter},
+        parts::Requirement,
+    };
+    let mut h = editor(1600.);
+    let category = load_capacitors(&mut h.state_mut().session);
+    let exact = category.fields["fixture:capacitance"].parse_input("100 nF").unwrap();
+    h.state_mut().library_preferences.filter = Filter {
+        enabled: false,
+        category: Some(category),
+        parameters: vec![
+            Parameter { field: "fixture:capacitance".into(), requirement: Some(Requirement::Exact { value: exact }) },
+            Parameter { field: "fixture:voltage-rating".into(), requirement: None },
+        ],
+        ..Default::default()
+    };
+    h.run();
+    h.get_by_label("Search parts").type_text("Synthetic capacitor");
+    h.run();
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-50V");
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-UNRATED");
+    h.state_mut().library_preferences.filter.enabled = true;
+    h.run();
+    h.get_by_label("Capacitance · 100 nF (meets) · 100 nF (meets) · 100 nF · Same");
+    h.get_by_label("Voltage rating · 50 V (meets) · Unknown · Present · Unknown");
+    h.get_by_label("Suitability · Meets · Unknown");
+}
+
+/// Right-click the catalog row `label` and pick Add to comparison from its context menu: the
+/// menu row that opens over the clicked row, not the button under the selected part's details.
+fn add_row_to_comparison(h: &mut egui_kittest::Harness<'static, PcbApp>, label: &str) {
+    h.get_by_label(label).scroll_to_me();
+    h.run();
+    let row = h.get_by_label(label).rect();
+    h.get_by_label(label).click_secondary();
+    h.run();
+    let item = h.query_all_by_label("Add to comparison").map(|node| node.rect()).find(|item| row.x_range().contains(item.left()));
+    let item = item.expect("the row menu offers Add to comparison").center();
+    h.hover_at(item);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+}
+
+/// Add to comparison on two catalog rows' context menus compares parts of different libraries
+/// and categories: after the second pick the Comparison tab shows each category's specs on its
+/// own side and the missing values as Unknown. The Results tab shows the parts again with the
+/// pair kept, and the project is not changed.
+#[test]
+fn catalog_row_menu_compares_parts_of_different_categories_in_a_tab() {
+    let mut h = editor(1600.);
+    load_capacitors(&mut h.state_mut().session);
+    h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
+    h.run();
+    let before = h.state().session.inspect();
+    add_row_to_comparison(&mut h, "Generic resistor");
+    assert!(h.query_by_label("Close comparison").is_none(), "one pick does not open the comparison");
+    add_row_to_comparison(&mut h, "Synthetic capacitor");
+    h.get_by_label("Resistance · Unknown · —");
+    h.get_by_label("Capacitance · — · Unknown");
+    h.get_by_label("Package · 0603 · Synthetic package");
+    click(&mut h, "Results");
+    h.get_by_label("Parts");
+    h.get_by_label("Generic resistor");
+    assert_eq!(h.state().parts.compare.picks.len(), 2, "the Results tab keeps the pair");
+    click(&mut h, "Comparison");
+    h.get_by_label("Resistance · Unknown · —");
+    assert_eq!(h.state().session.inspect(), before, "comparing leaves the project unchanged");
+}
+
+/// Two picks from compact catalog tiles open the expanded catalog, where the Comparison tab and
+/// Close comparison are shown; compact mode has no room for the comparison table.
+#[test]
+fn a_second_compact_pick_opens_the_expanded_comparison() {
+    let mut h = editor(1600.);
+    // Leave space for the package controls above the compact tile grid.
+    h.set_size(egui::vec2(1600., 1200.));
+    load_capacitors(&mut h.state_mut().session);
+    h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
+    h.state_mut().parts.mode = Mode::Compact;
+    h.run();
+    add_row_to_comparison(&mut h, "Generic resistor");
+    assert_eq!(h.state().parts.mode, Mode::Compact, "one pick keeps the compact catalog");
+
+    add_row_to_comparison(&mut h, "Synthetic capacitor");
+    assert_eq!(h.state().parts.mode, Mode::Expanded, "the second pick opens the expanded catalog");
+    h.get_by_label("Close comparison");
+    h.get_by_label("Resistance · Unknown · —");
+}
+
+/// Enter on a focused Results or Comparison tab switches the tab only: it never also confirms
+/// the catalog, so the catalog stays open and no placement tool is armed.
+#[test]
+fn enter_on_a_comparison_tab_does_not_place_the_part() {
+    let mut h = editor(1600.);
+    load_capacitors(&mut h.state_mut().session);
+    h.run();
+    h.get_by_label("Search parts").type_text("Synthetic capacitor");
+    h.run();
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-50V");
+    add_to_comparison(&mut h, "Synthetic manufacturer · CAP-16V");
+    h.get_by_label("Results").focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().parts.open, "Enter on the Results tab closed the catalog");
+    assert!(h.state().views.active.schematic.tool.is_none(), "Enter on the Results tab armed placement");
+    assert!(!h.state().parts.compare.shown, "Enter on the focused Results tab shows the results");
 }

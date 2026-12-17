@@ -157,7 +157,11 @@ remain visible as disabled fields.
 Net Classes pages use `net_classes:VIEW_ID:page:KEY`, with `classes`,
 `net`, and `voltage` as page keys. If the page chooser is used, open
 `net_classes:VIEW_ID:page` first. Class definitions are scoped to their
-class ID or `new` while drafting. Net and voltage choices use their
+class ID or `new` while drafting. Zone connection rows add
+`net_classes:VIEW_ID:definition:CLASS:thermal:SETTING:enabled` and `:value`,
+with `connection`, `thermal_gap_nm` and `spoke_width_nm` as settings; open the
+connection value to reach `:value:thermal`, `:value:solid` and `:value:none`.
+Net and voltage choices use their
 electrical identities. Discover the exact handles with `ui.handles` after
 opening each chooser. From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
 opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
@@ -165,7 +169,8 @@ opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
 `discard`, with chooser rows keyed by pair or persistent net UUID.
 
 Routing sizes use `routing_size:VIEW_ID:width` and
-`routing_size:VIEW_ID:via` in the Layout ribbon. Open them to discover
+`routing_size:VIEW_ID:via` in the Layout ribbon, and while the route tool is armed
+the text field `routing_size:VIEW_ID:corner_radius`. Open the two sizes to discover
 `preset:WIDTH_NM` or `preset:PAD_NM:DRILL_NM` choices and the `custom` action.
 The custom form exposes `value` for width, or `pad` and `drill` for a via.
 It also exposes `save_preset`, `use`, and `cancel` under the same prefix.
@@ -266,7 +271,7 @@ and `:reset`. The reference chooser publishes `part_reference_picker:search`,
 `part_reference_picker:choice:LIBRARY/ID/rREVISION`.
 
 Open File with `menu:File`. Its actions include `file:project.rename`,
-`file:save_as`, and `file:close_project`. Open `file:layouts` to discover
+`file:import_artwork`, `file:save_as`, and `file:close_project`. Open `file:layouts` to discover
 `file:layouts:LAYOUT_ID` entries. Open an entry to discover actions such as
 `file:layouts:LAYOUT_ID:activate` and `file:layouts:LAYOUT_ID:rename`.
 
@@ -307,11 +312,14 @@ Custom dimensions appear after choosing Custom. The pad modal also exposes
 Selected tracks and vias expose the editable fields under
 `copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
 key with `ui.handles` and keep it opaque. Fields include `width`,
+`corner_radius` (tracks that meet at a sharp corner; commits [corner rounding](../pcb/round-corners.md)),
 `via_pad`, `via_drill`, `via_net`, `via_protection` and `lock`. The lock
 choices use `lock:locked` and `lock:unlocked`. Open `via_protection` before
 clicking a choice: `via_protection:board_default` or
 `via_protection:VALUE` with a [via protection](../pcb/via-protection.md)
-value such as `via_protection:filled_capped`. After changing the selection,
+value such as `via_protection:filled_capped`. Selected circular arcs add
+`arc_width` and `arc_layer`; open `arc_layer` before clicking
+`arc_layer:LAYER_ID` for a copper layer. After changing the selection,
 discover its handles again.
 
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
@@ -353,6 +361,14 @@ and `catalog:filters:enabled`, `catalog:filters:manufacturer` and
 `catalog:filters:package_name` and `catalog:filters:manufacturer_name` open the
 name dropdowns; choose `:any` or the JSON-quoted name under that prefix, such as
 `catalog:filters:package_name:"0603"`.
+`catalog:compare:add` picks the selected part or manufacturer part for the
+comparison, and `catalog:compare:close` closes it. A part row's context menu item
+is `<row handle>:menu:compare`, such as
+`catalog:item:part:["parts-demo","resistor",1]:menu:compare`; with two picks,
+`catalog:compare:tab:results` and `catalog:compare:tab:comparison` switch tabs.
+In Parts Library the same item is `library_items:<row name>:menu:compare`, with
+`library:compare:tab:results`, `library:compare:tab:comparison` and
+`library:compare:close`.
 Where a pinned project part has an unplaced unit, open `catalog:existing_unit` and select
 `catalog:existing_unit:[COMPONENT_ID,UNIT_ID]`.
 

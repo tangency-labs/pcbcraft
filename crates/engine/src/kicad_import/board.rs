@@ -23,6 +23,7 @@ use std::{
 mod compound;
 mod outline;
 mod process;
+mod record_ids;
 mod reference_images;
 mod routing;
 mod silkscreen;
@@ -52,7 +53,8 @@ pub fn import_with_settings(imported: Imported, text: &str, settings: Option<&se
 }
 
 /// Import native file identities supplied by the storage caller's explicit source context.
-/// Unresolved model paths are preserved as provenance.
+/// Unresolved model paths are preserved as provenance. Project text variables are
+/// supplied during schematic conversion. This stage applies the board defaults.
 pub fn import_with_model_files(
     imported: Imported,
     text: &str,
@@ -75,6 +77,19 @@ pub fn import_standalone(
     session.apply("project.new", &serde_json::json!({"name":name}))?;
     let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
     convert(Imported { project, report: Default::default() }, text, None, resolve_model, Pairing::Standalone)
+}
+
+/// Whether a KiCad model locator starts with KiCad's 3D model directory variable:
+/// `${KICAD_3DMODEL_DIR}/` or a versioned `${KICADn_3DMODEL_DIR}/` such as
+/// `${KICAD10_3DMODEL_DIR}/`. The import cannot resolve these against the board's folder, so
+/// the report counts them apart from other unresolved model files (#1190). Other variables,
+/// including `${KIPRJMOD}`, and locators without the trailing separator do not match.
+fn uses_kicad_model_directory(path: &str) -> bool {
+    let Some((variable, rest)) = path.strip_prefix("${").and_then(|path| path.split_once('}')) else {
+        return false;
+    };
+    let version = variable.strip_prefix("KICAD").and_then(|variable| variable.strip_suffix("_3DMODEL_DIR"));
+    version.is_some_and(|version| version.bytes().all(|byte| byte.is_ascii_digit())) && rest.starts_with(['/', '\\'])
 }
 
 /// Check a board whose schematic was refused, so the same attempt names the board's own
@@ -118,6 +133,59 @@ enum Pairing {
     PartsUnknown,
 }
 
+/// Encode everything that decides the imported layer setup, and the order its IDs are drawn
+/// in: the copper layer names, the authored physical stack and whether adhesive layers are
+/// added. Each field is length-prefixed or tagged, so distinct stacks give distinct seeds; the
+/// encoding is explicit rather than `Debug` output so it stays the same across Rust versions.
+fn setup_seed(copper: &[String], stackup: &source::Stackup, adhesive: bool) -> Vec<u8> {
+    /// Append a presence tag, then the length-prefixed text when present.
+    fn text(seed: &mut Vec<u8>, value: Option<&str>) {
+        match value {
+            None => seed.push(0),
+            Some(value) => {
+                seed.push(1);
+                seed.extend((value.len() as u64).to_le_bytes());
+                seed.extend(value.as_bytes());
+            }
+        }
+    }
+    /// Append a presence tag, then the little-endian value when present.
+    fn number(seed: &mut Vec<u8>, value: Option<i64>) {
+        match value {
+            None => seed.push(0),
+            Some(value) => {
+                seed.push(1);
+                seed.extend(value.to_le_bytes());
+            }
+        }
+    }
+    let mut seed = vec![u8::from(adhesive)];
+    seed.extend((copper.len() as u64).to_le_bytes());
+    for name in copper {
+        text(&mut seed, Some(name));
+    }
+    number(&mut seed, stackup.finished_thickness_nm);
+    seed.extend((stackup.layers.len() as u64).to_le_bytes());
+    for layer in &stackup.layers {
+        match layer {
+            source::StackLayer::Copper { name, thickness_nm } => {
+                seed.push(b'c');
+                text(&mut seed, Some(name));
+                number(&mut seed, *thickness_nm);
+            }
+            source::StackLayer::Dielectric { construction, thickness_nm, material, dk_millionths, df_millionths } => {
+                seed.push(b'd');
+                text(&mut seed, construction.as_deref());
+                number(&mut seed, *thickness_nm);
+                text(&mut seed, material.as_deref());
+                number(&mut seed, dk_millionths.map(i64::from));
+                number(&mut seed, df_millionths.map(i64::from));
+            }
+        }
+    }
+    seed
+}
+
 /// Resolve every distinct model path once, in source order, keyed by path. The sorted map is
 /// both the lookup for conversion and the deterministic seed input for the resolved metadata.
 fn resolve_models(
@@ -150,10 +218,13 @@ fn resolve_models(
 /// named as not yet run. Nothing is returned unless every check passes, so a refused import
 /// never yields a partly built project; a size limit stops at once.
 ///
-/// New IDs are seeded by the incoming project's ID, the board text, the settings and the
-/// metadata `resolve_model` returns for each referenced model path, so a reproducible
-/// schematic import followed by the same board and model files gives the same project,
-/// while changed model bytes (a different SHA-256) change the imported footprint library pin.
+/// A reproducible schematic import followed by the same board, settings and model files gives
+/// the same project. IDs are seeded narrowly so a board edit keeps those it does not touch
+/// (#1110): the board and rule set IDs follow the project ID; the layer, stackup and material
+/// IDs also follow the layer stack ([`setup_seed`]); records without a KiCad UUID follow their
+/// kind and content ([`record_ids::RecordIds`]); saved nets follow their own pad; and the
+/// footprint library pin follows the converted definitions and model bytes ([`pin_definitions`]).
+/// Any other ID falls back to a stream seeded by the whole source.
 /// `resolve_model` is called once per distinct path, in source order.
 ///
 /// A footprint's printed silkscreen reference keeps its source position on the board. A visible
@@ -194,16 +265,22 @@ fn convert(
         let error = CommandError::InvalidParams("KiCad copper stack must have unique layers ordered from F.Cu to B.Cu".into());
         return Err(refusals.stop(error, BOARD_REFUSED, &imported.report));
     }
+    let adhesive = source
+        .footprints
+        .iter()
+        .flat_map(|footprint| &footprint.artwork)
+        .any(|artwork| matches!(artwork.layer.as_str(), "F.Adhes" | "B.Adhes" | "F.Adhesive" | "B.Adhesive"));
+    // Layer, stackup and material IDs follow the layer stack, not the whole board text (#1110).
+    let setup_ids = crate::id_entropy::SeededScope::new(&[
+        b"kicad-board-setup",
+        imported.project.id().as_bytes(),
+        &setup_seed(&copper, &source.stackup, adhesive),
+    ]);
     let mut setup = match stackup::import(&copper, &source.stackup, &mut imported.report) {
         Ok(setup) => setup,
         Err(error) => return Err(refusals.stop(error, BOARD_REFUSED, &imported.report)),
     };
-    if source
-        .footprints
-        .iter()
-        .flat_map(|footprint| &footprint.artwork)
-        .any(|artwork| matches!(artwork.layer.as_str(), "F.Adhes" | "B.Adhes" | "F.Adhesive" | "B.Adhesive"))
-    {
+    if adhesive {
         use board::setup::{LayerPurpose, Side};
         for (name, side) in [("Top Adhesive", Side::Front), ("Bottom Adhesive", Side::Back)] {
             if !setup.layers().iter().any(|layer| layer.purpose == LayerPurpose::Adhesive && layer.side == Some(side)) {
@@ -211,20 +288,25 @@ fn convert(
             }
         }
     }
+    drop(setup_ids);
     let user_layer_names = imported_user_layer_names(&source.footprints, &source.user_layer_names, setup.layers(), &mut imported.report);
     if imported.project.board_target().is_some() {
         return Err(CommandError::InvalidParams("Import the board alongside its source schematic into a new project".into()));
     }
+    // The board ID (and so its folder) and the rule set ID follow the project ID alone, so
+    // board edits keep them (#1110). Board-visible user layer IDs derive from the board ID.
+    let board_ids = crate::id_entropy::SeededScope::new(&[b"kicad-board-identity", imported.project.id().as_bytes()]);
     let mut scratch = crate::Session::default();
     scratch.open_snapshot(imported.project.clone());
     scratch.apply(board::identity::CREATE_BOARD, &serde_json::json!({"setup":setup,"expected_revision":scratch.revision()}))?;
     let mut project = if let Some(settings) = settings {
         imported.project = scratch.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
-        super::project_settings::apply(&mut imported, settings)?;
+        super::project_settings::apply_board_defaults(&mut imported, settings)?;
         (*imported.project).clone()
     } else {
         scratch.open_project()?.clone()
     };
+    drop(board_ids);
     let target = project.board_target().ok_or_else(|| CommandError::Unavailable("the imported board is unavailable".into()))?;
     let mut board = (*project.board).clone();
     let components: BTreeMap<_, _> = project
@@ -239,9 +321,8 @@ fn convert(
     let mut pad_nets = BTreeMap::new();
     let mut next = project.allocation_high_water();
     let mut asset_payloads = (*project.asset_payloads).clone();
-    // Drawn under the board seed, not taken from the schematic-derived project ID, so a
-    // board-only edit that changes a saved definition also changes its library pin.
-    let library = format!("kicad-{}", crate::fresh_id()?.simple());
+    // Replaced by `pin_definitions` once every definition is final.
+    let library = "kicad-import".to_owned();
     // Filled silkscreen from board-only footprints, in board coordinates, imported with the
     // board's own silkscreen polygons.
     let mut footprint_silk = Vec::new();
@@ -361,9 +442,15 @@ fn convert(
                 assembly_label: None,
                 courtyard_required: false,
             };
-            let unresolved_models = definition.imported_body_models.iter().filter(|model| model.asset.is_none()).count();
-            if !diagnostic_only && unresolved_models != 0 {
-                imported.report.add("footprint model references retained without resolving model files", unresolved_models);
+            if !diagnostic_only {
+                let unresolved = definition.imported_body_models.iter().filter(|model| model.asset.is_none());
+                let (directory, other): (Vec<_>, Vec<_>) =
+                    unresolved.partition(|model| model.source_path.as_deref().is_some_and(uses_kicad_model_directory));
+                imported.report.add(
+                    "footprint model references through a KiCad 3D model directory variable retained without resolving model files",
+                    directory.len(),
+                );
+                imported.report.add("footprint model references retained without resolving model files", other.len());
             }
             let mut mapping = BTreeMap::<String, Vec<String>>::new();
             let mut unconnected = Vec::new();
@@ -696,6 +783,7 @@ fn convert(
                 }
                 placed_reference_offset = (placed != board::DEFAULT_REFERENCE_OFFSET).then_some(placed);
             }
+            definition.format = definition::write_format(&definition.artwork, &definition.rule_areas).into();
             definition.validate().map_err(error)?;
             let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
             if let Some((_, part)) = owner {
@@ -768,10 +856,12 @@ fn convert(
     project.asset_payloads = Arc::new(asset_payloads);
     project.numeric_id_high_water = Some(next);
     let allow_open = project.board.definitions.values().any(|definition| !definition.outline_segments.is_empty());
-    let outlined = record(&mut refusals, outline::import(&mut project, &source.edges, allow_open, &mut imported.report))?;
+    let mut record_ids = record_ids::RecordIds::new(project.id());
+    let outlined = record(&mut refusals, outline::import(&mut project, &source.edges, allow_open, &mut record_ids, &mut imported.report))?;
     if outlined {
         record(&mut refusals, outline::classify_footprint_exteriors(&mut project))?;
     }
+    pin_definitions(Arc::make_mut(&mut project.board))?;
     if outlined
         && source.footprints.iter().any(|footprint| !footprint.edges.is_empty())
         && let Some(view) = project.boards().next()
@@ -779,7 +869,10 @@ fn convert(
     {
         imported.report.note(&error);
     }
-    record(&mut refusals, silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut imported.report))?;
+    record(
+        &mut refusals,
+        silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut record_ids, &mut imported.report),
+    )?;
     let routed = routing::import(
         &mut project,
         &copper,
@@ -790,6 +883,7 @@ fn convert(
         &mut imported.report,
         &mut refusals,
         source.refused_routes,
+        &mut record_ids,
     );
     record(&mut refusals, routed)?;
     let complete_keepouts = match zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report) {
@@ -810,6 +904,7 @@ fn convert(
             &copper,
             &source_nets,
             source.zone_record_count - complete_keepouts,
+            &mut record_ids,
             &mut imported.report,
         );
         record(&mut refusals, zoned)?;
@@ -828,6 +923,19 @@ fn convert(
     imported.report.note("other board drawings left out");
     imported.project = Arc::new(project);
     Ok(imported)
+}
+
+/// Give the imported definitions their library pin: a digest of every definition, including the
+/// SHA-256 of each resolved model and image. Moving a placement, track or drawing keeps the pin;
+/// changing a footprint or its model changes it. The definitions must be final, because the
+/// pinned library name promises their content.
+fn pin_definitions(board: &mut board::Board) -> Result<(), CommandError> {
+    use sha2::{Digest, Sha256};
+    let definitions: Vec<_> = board.definitions.values().collect();
+    let content = serde_json::to_vec(&definitions).map_err(|error| CommandError::Unavailable(format!("imported footprint pin: {error}")))?;
+    let digest = format!("{:x}", Sha256::digest(content));
+    board.rename_library(&format!("kicad-{}", &digest[..32]));
+    Ok(())
 }
 
 /// Record a board stage's refusal and go on, so the stages after it are checked too. `Ok(true)`
@@ -854,7 +962,7 @@ fn drawings_only(footprint: &source::Footprint) -> bool {
     footprint.drawings_only
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 enum SourceNet<'a> {
     Name(&'a str),
     Code(u32),
@@ -921,22 +1029,30 @@ fn verify_nets(
 }
 
 /// Copy mounting-side technical art through the same local transform as the pads.
+///
+/// A filled closed silkscreen shape stays filled footprint artwork, which the definition then
+/// writes in format 23; it must pass the footprint fill check, so a self-crossing outline or one
+/// beyond the polyline point limit returns `None`. Filled fabrication art also returns `None`, as
+/// does anything on another layer or face; the caller tries other conversions or reports it.
 fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
     let (face, layer) = source.layer.split_once('.')?;
     if face != if bottom { "B" } else { "F" } {
         return None;
     }
     let purpose = match layer {
-        // Footprint artwork holds outlines only; board-only footprints move filled silk to the board.
-        "Fab" | "SilkS" if source.filled => return None,
+        "Fab" if source.filled => return None,
         "SilkS" => GraphicPurpose::Silkscreen,
         "Fab" => GraphicPurpose::Fabrication,
         "CrtYd" => GraphicPurpose::Courtyard,
         _ => return None,
     };
-    let graphic = convert_artwork_shape(source, bottom)?;
-    graphic.validate(definition::MAX_OFFSET_NM).ok()?;
-    Some(Artwork::new(purpose, graphic))
+    let artwork = Artwork::new(purpose, convert_artwork_shape(source, bottom)?);
+    if artwork.filled() {
+        artwork.validate_fill().ok()?;
+    } else {
+        artwork.graphic.validate(definition::MAX_OFFSET_NM).ok()?;
+    }
+    Some(artwork)
 }
 
 /// A filled silkscreen polygon or rectangle of a footprint, as a board silkscreen polygon at its
@@ -1091,6 +1207,7 @@ fn convert_footprint_keepouts(
             .into_iter()
             .flatten()
             .collect(),
+            allow_pad_nets: Vec::new(),
         };
         let area_points = footprint_rule_area::point_count(&area);
         if points + area_points > MAX_TOTAL_POINTS {
@@ -2134,7 +2251,8 @@ mod tests {
 
     /// IDs invented for records KiCad gives none (here the outline and the segment without a
     /// UUID) and for the project, board, layers and fields follow from the source, so the same
-    /// files give byte-identical documents. A different board gives different invented IDs.
+    /// files give byte-identical documents. A different outline keeps the board ID (#1110) but
+    /// changes the documents.
     #[test]
     fn reimporting_the_same_sources_gives_identical_documents() {
         use crate::persistence::encode_documents;
@@ -2152,9 +2270,107 @@ mod tests {
         for (path, bytes) in &first {
             assert!(second[path] == *bytes, "{path} differs between identical imports");
         }
-        let (other_board, _) = run(&board.replace("(end 25 25)", "(end 25 26)"));
-        assert_ne!(first_board, other_board);
+        let (other_board, other) = run(&board.replace("(end 25 25)", "(end 25 26)"));
+        assert_eq!(first_board, other_board);
+        assert_ne!(first, other);
         assert_ne!(crate::fresh_id().unwrap(), crate::fresh_id().unwrap());
+    }
+
+    /// #1110: adding one silkscreen note to the board keeps the board ID, its saved folder, the
+    /// layer, stackup and rule set IDs and the documents' paths. A changed layer stack gives
+    /// the layers and stackup new IDs while the board keeps its own.
+    #[test]
+    fn a_small_board_edit_keeps_board_layer_and_rule_ids() {
+        use crate::persistence::encode_documents;
+        let outline = r#" (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#;
+        let board = format!("{}{outline}", ROUTED_BOARD.strip_suffix(')').unwrap());
+        let settings = json!({"board":{"design_settings":{"rules":{"min_clearance":0.2}}}});
+        let ids = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import_with_model_files(schematic, board, Some(&settings), &mut |_| None).unwrap().project;
+            let setup = project.board.setup.clone().unwrap();
+            let layers: Vec<_> = setup.layers().iter().map(|layer| (layer.name.clone(), layer.id)).collect();
+            let rules = project.board.rules.as_ref().map(|rules| rules.id);
+            let paths: Vec<_> = encode_documents(project.clone()).unwrap().into_keys().collect();
+            (project.board_target().unwrap().board, layers, setup.stackup().id, rules, paths)
+        };
+        let note = r#" (gr_text "note" (at 4 3) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)))))"#;
+        let noted = format!("{}{note}", board.strip_suffix(')').unwrap());
+        let before = ids(&board);
+        assert!(before.3.is_some(), "the settings must create a rule set");
+        assert!(before.4.iter().any(|path| path.contains(&before.0.simple().to_string()[..12])), "{:?}", before.4);
+        assert_eq!(before, ids(&noted));
+        let thicker = board.replacen("(kicad_pcb (version 20260206)", "(kicad_pcb (version 20260206) (general (thickness 1.2))", 1);
+        assert_ne!(thicker, board);
+        let restacked = ids(&thicker);
+        assert_eq!((before.0, before.3, &before.4), (restacked.0, restacked.3, &restacked.4));
+        assert_ne!(before.2, restacked.2);
+        for ((name, id), (_, other)) in before.1.iter().zip(&restacked.1) {
+            assert_ne!(id, other, "layer {name} kept its ID across a changed stack");
+        }
+    }
+
+    /// #1110: an added note and track keep every other record's ID, also for tracks and drawings without
+    /// a KiCad UUID, and keep the footprint library pin.
+    #[test]
+    fn an_added_record_keeps_the_ids_of_records_without_a_kicad_uuid() {
+        let plain = r#" (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts"))
+            (gr_text "one" (at 4 3) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+            (segment (start 20 20) (end 21 20) (width 0.25) (layer "F.Cu") (net 0))
+            (segment (start 20 21) (end 21 21) (width 0.25) (layer "F.Cu") (net 0) (tstamp 5e0a11bc)))"#;
+        let board = format!("{}{plain}", ROUTED_BOARD.strip_suffix(')').unwrap());
+        let records = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import(schematic, board).unwrap().project;
+            let view = project.boards().next().unwrap();
+            let drawings: BTreeSet<_> = view.drawings().iter().map(|drawing| drawing.id).collect();
+            let tracks: BTreeSet<_> = view.tracks().iter().map(|track| track.id).collect();
+            let pins: BTreeSet<_> = project.board.footprints().iter().map(|footprint| footprint.library.clone()).collect();
+            let nets: BTreeSet<_> = project.net_registry.records.iter().map(|record| record.id).collect();
+            (drawings, tracks, pins, nets)
+        };
+        let before = records(&board);
+        // The new records come first in the file, so a shared counter would shift every later ID.
+        let edited = board
+            .replacen(
+                r#"(gr_text "one""#,
+                r#"(gr_text "zero" (at 4 6) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15)))) (gr_text "one""#,
+                1,
+            )
+            .replacen(
+                "(segment (start 20 20)",
+                r#"(segment (start 20 19) (end 21 19) (width 0.25) (layer "F.Cu") (net 0)) (segment (start 20 20)"#,
+                1,
+            )
+            // The timestamp still names this track after it moves.
+            .replacen("(start 20 21) (end 21 21)", "(start 20 22) (end 21 22)", 1);
+        let after = records(&edited);
+        assert_eq!(after.0.len(), before.0.len() + 1);
+        assert_eq!(after.1.len(), before.1.len() + 1);
+        assert!(before.0.is_subset(&after.0) && before.1.is_subset(&after.1), "{before:?} {after:?}");
+        assert_eq!((before.2, before.3), (after.2, after.3));
+    }
+
+    /// A zone without a KiCad UUID is told apart by its settings too, so adding one with the same
+    /// boundary and another priority in front of it keeps its ID.
+    #[test]
+    fn an_added_zone_with_other_settings_keeps_the_first_ones_id() {
+        let zone = |priority: u32| {
+            format!(
+                r#" (zone (net "joined") (layer "F.Cu") (priority {priority}) (connect_pads (clearance 0.5)) (min_thickness 0.25)
+                (fill (thermal_gap 0.5) (thermal_bridge_width 0.5))
+                (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))))"#
+            )
+        };
+        let ids = |zones: String| {
+            let board = format!("{}{zones})", ROUTED_BOARD.strip_suffix(')').unwrap());
+            let project = import(super::super::import(SCHEMATIC, "Repeatable").unwrap(), &board).unwrap().project;
+            project.board.zones.iter().map(|zone| (zone.options.priority, zone.id)).collect::<BTreeMap<_, _>>()
+        };
+        let before = ids(zone(0));
+        let after = ids(zone(1) + &zone(0));
+        assert_eq!((before.len(), after.len()), (1, 2));
+        assert_eq!(before[&0], after[&0]);
     }
 
     /// A board-only edit that changes a footprint's pads gives that footprint a different
@@ -2284,24 +2500,51 @@ mod tests {
         }
     }
 
-    /// A standalone import has no schematic owners, but a part footprint's filled silkscreen
-    /// stays with the part rule: it is left out and reported, not moved to the board where it
-    /// would no longer follow the footprint.
+    /// A part footprint keeps a filled silkscreen pin-1 mark as filled footprint artwork, in a
+    /// project or a standalone import: the definition writes format 23, the mark follows the
+    /// placement, and the top silkscreen Gerber plots it as a filled region. Nothing moves to the
+    /// board or is reported as left out.
     #[test]
-    fn standalone_part_filled_silkscreen_is_left_out_not_detached() {
+    fn part_filled_silkscreen_stays_with_its_footprint() {
+        use crate::persistence::{decode_packed, encode_packed};
         let source = ROUTED_BOARD.replace(
             r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))"#,
             r#"(pad "1" smd circle (at 0 -4) (size 0.8 0.8) (layers "F.Cu"))
-            (fp_poly (pts (xy -1 1) (xy 0 1) (xy -1 2)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))"#,
+            (fp_poly (pts (xy -1 -4) (xy -0.6 -4) (xy -1 -3.6)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))"#,
         );
-        let imported = import_standalone("Board alone", &source, &mut |_| None).unwrap();
-        let notes: Vec<_> = imported.report.notes().collect();
-        assert!(notes.contains(&("footprint \"R1\": artwork on an unsupported layer or outside native drawing limits left out", 1)), "{notes:?}");
-        assert!(!notes.iter().any(|(note, _)| note.contains("imported as board silkscreen")), "{notes:?}");
-        let project = imported.project;
-        let view = project.board_view(project.board_target().unwrap()).unwrap();
-        assert!(view.drawings().iter().all(|drawing| !drawing.filled));
-        assert_eq!(view.footprints().count(), 2);
+        let source = format!(
+            r#"{} (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#,
+            source.strip_suffix(')').unwrap()
+        );
+        let project = import(super::super::import(SCHEMATIC, "Filled silk").unwrap(), &source).unwrap();
+        let standalone = import_standalone("Board alone", &source, &mut |_| None).unwrap();
+        for imported in [project, standalone] {
+            let notes: Vec<_> = imported.report.notes().collect();
+            assert!(
+                !notes.iter().any(|(note, _)| note.contains("artwork on an unsupported layer") || note.contains("imported as board silkscreen")),
+                "{notes:?}"
+            );
+            let archive = encode_packed(imported.project).unwrap();
+            let project = decode_packed(&archive).unwrap().project;
+            assert_eq!(encode_packed(project.clone()).unwrap(), archive);
+            let definition = project.board.definitions.values().find(|definition| !definition.artwork.is_empty()).unwrap();
+            assert_eq!(definition.format, definition::FILLED_SILK_FORMAT);
+            let [mark] = definition.artwork.as_slice() else { panic!("expected the pin-1 mark alone") };
+            assert_eq!((mark.purpose, mark.graphic.fill, mark.graphic.stroke_nm), (GraphicPurpose::Silkscreen, Fill::Solid, 0));
+            assert!(matches!(&mark.graphic.geometry, Geometry::Polyline { points, closed: true } if points.len() == 3));
+
+            let view = project.board_view(project.board_target().unwrap()).unwrap();
+            assert!(view.drawings().iter().all(|drawing| !drawing.filled), "the mark stays on the footprint");
+            let part = view.footprints().find(|part| part.reference == "R1").unwrap();
+            let placed = part.graphics.iter().find(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && !graphic.reference).unwrap();
+            assert_eq!(placed.triangles.len(), 1);
+            assert!(placed.points.contains(&Point { x_nm: 9_000_000, y_nm: 6_000_000 }), "{:?}", placed.points);
+
+            let outputs = view.fabrication_outputs().unwrap();
+            let silk = &outputs.iter().find(|file| file.name.ends_with("-Silkscreen_Top.gbr")).unwrap().contents;
+            assert_eq!(silk.matches("G36*").count(), 1, "{silk}");
+            assert!(silk.contains("X9000000Y-6000000D02*"), "{silk}");
+        }
     }
 
     /// A non-plated drill with a wildcard copper layer must still preserve or refuse its net.
@@ -2501,6 +2744,67 @@ mod tests {
         }
     }
 
+    /// A project revision stays live in both legends after a save. Each line is an editable drawing.
+    #[test]
+    fn multiline_silk_keeps_faces_alignment_and_revision() {
+        use crate::board::setup::Side;
+        let source = r#"(kicad_pcb (version 20221018)
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (36 "B.SilkS" user) (37 "F.SilkS" user) (44 "Edge.Cuts" user))
+            (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts") (width 0.05))
+            (gr_text "Board\n${REVISION}" (at 10 20) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.1)) (justify bottom)))
+            (gr_text "Board\n${REVISION}" (at 10 20) (layer "B.SilkS") (effects (font (size 1 1) (thickness 0.1)) (justify bottom mirror)))
+            (gr_text "A\n\nB" (at 5 10 90) (layer "F.SilkS") (effects (font (size 1 1)) (justify top left)))
+            (gr_text "C\nD" (at 15 15 270) (layer "B.SilkS") (effects (font (size 1 1)) (justify mirror))))"#;
+        let settings = json!({"text_variables":{"REVISION":"v0.2"}});
+        let schematic = super::super::import_with_settings(SCHEMATIC, "Board", Some(&settings)).unwrap();
+        let imported = import(schematic, source).unwrap();
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let drawings = view.drawings();
+        assert_eq!(drawings.iter().filter(|drawing| drawing.text.is_some()).count(), 8);
+        let layers = view.layers();
+        let line = |name: &str, side| {
+            let drawing = drawings
+                .iter()
+                .find(|d| d.text.as_ref().is_some_and(|t| t.content == name) && layers.iter().any(|l| l.id == d.layer && l.side == Some(side)))
+                .unwrap();
+            assert_eq!(drawing.text.as_ref().unwrap().mirrored, side == Side::Back);
+            drawing
+        };
+        let fabricated = view.fabrication().unwrap();
+        let frame = fabricated.origin.frame();
+        for (side, suffix) in [(Side::Front, "Silkscreen_Top.gbr"), (Side::Back, "Silkscreen_Bottom.gbr")] {
+            assert_eq!(line("Board", side).points[0].y_nm, 18_390_056);
+            let revision = line("${REVISION}", side);
+            assert_eq!(revision.points[0].y_nm, 20_000_000);
+            let shown = revision.resolved(&project);
+            assert_eq!(shown.text.as_ref().unwrap().content, "v0.2");
+            let gerber = &fabricated.files.iter().find(|f| f.name.ends_with(suffix)).unwrap().contents;
+            let first = frame.to_output(shown.text_paths()[0][0]);
+            assert!(gerber.contains(&format!("X{}Y{}D02*", first.x_nm, first.y_nm)), "{suffix}");
+        }
+        assert_eq!(line("A", Side::Front).points[0].x_nm, 5_000_000);
+        assert_eq!(line("B", Side::Front).points[0].x_nm, 8_219_888);
+        assert_eq!(line("C", Side::Back).points[0].x_nm, 15_804_972);
+        assert_eq!(line("D", Side::Back).points[0].x_nm, 14_195_028);
+    }
+
+    /// A final line outside native bounds must not leave a misleading partial label.
+    #[test]
+    fn multiline_silk_is_imported_atomically() {
+        let source = r#"(kicad_pcb (version 20221018)
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (37 "F.SilkS" user) (44 "Edge.Cuts" user))
+            (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts") (width 0.05))
+            (gr_text "OK" (at 10 10) (layer "F.SilkS") (effects (font (size 1 1))))
+            (gr_text "Partial\nLost" (at 10 986) (layer "F.SilkS") (effects (font (size 1 1)) (justify top))))"#;
+        let imported = import(super::super::import(SCHEMATIC, "Board").unwrap(), source).unwrap();
+        let drawings = imported.project.boards().next().unwrap().drawings();
+        let labels: Vec<_> = drawings.iter().filter_map(|drawing| drawing.text.as_ref().map(|t| t.content.as_str())).collect();
+        assert_eq!(labels, ["OK"]);
+        assert!(imported.report.notes().any(|(note, _)| note.contains("Partial") && note.contains("left out")));
+    }
+
     #[test]
     fn board_text_keeps_its_style_across_edit_reopen_and_gerber() {
         use crate::{
@@ -2651,7 +2955,6 @@ mod tests {
         let imported = import(super::super::import(SCHEMATIC, "Thermal zones").unwrap(), &source).unwrap();
         for (label, reason) in [
             ("Thermal plane", "cached KiCad fill left out"),
-            ("Thermal plane", "minimum fill thickness left out"),
             ("Track keepout", "keepout rules are unsupported"),
             ("missing", "no matching schematic net"),
         ] {
@@ -2672,9 +2975,37 @@ mod tests {
         assert_eq!(first.options.clearance_nm, Some(250_000));
         assert_eq!(first.options.thermal_gap_nm, 300_000);
         assert_eq!(first.options.spoke_width_nm, 400_000);
+        assert_eq!(first.options.min_width_nm, 150_000);
         assert!(first.options.remove_unconnected_islands);
         assert_eq!(first.options.connection, board::zones::Connection::Thermal);
         assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
+    }
+
+    /// A minimum fill thickness becomes the zone's minimum width. Zero and an absent value leave it
+    /// off, and one outside the native range or unreadable is reported instead of dropping the zone.
+    #[test]
+    fn imported_zones_keep_the_minimum_fill_thickness() {
+        for (record, width, reported) in [
+            ("", 0, false),
+            ("(min_thickness 0)", 0, false),
+            ("(min_thickness 0.25)", 250_000, false),
+            ("(min_thickness 0.001)", 0, true),
+            ("(min_thickness 11)", 0, true),
+            ("(min_thickness -0.2)", 0, true),
+            ("(min_thickness 0.2 0.3)", 0, true),
+        ] {
+            let source = format!(
+                r#"{}{OUTLINE}
+                (zone (net "joined") (layer "F.Cu") (name "Ground") {record}
+                  (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4))
+                  (polygon (pts (xy 7 8) (xy 23 8) (xy 23 14) (xy 7 14)))))"#,
+                ROUTED_BOARD.strip_suffix(')').unwrap()
+            );
+            let imported = import(super::super::import(SCHEMATIC, "Minimum fill").unwrap(), &source).unwrap();
+            assert_eq!(imported.report.notes().any(|(note, _)| note.contains("minimum fill thickness")), reported, "{record}");
+            let [zone] = &imported.project.board.zones[..] else { panic!("expected one imported zone") };
+            assert_eq!(zone.options.min_width_nm, width, "{record}");
+        }
     }
 
     /// An omitted island policy drops disconnected copper just like explicit mode zero. Mode 2
@@ -4144,6 +4475,7 @@ mod tests {
                         holes: Vec::new(),
                         layers: vec![CopperSelector::Mounting],
                         disallow: vec![restriction],
+                        allow_pad_nets: Vec::new(),
                     })
                     .collect();
             }
@@ -4922,6 +5254,53 @@ mod tests {
         let encoded = editor.snapshot().encode().unwrap();
         let reopened = crate::authoring::Item::decode(&encoded).unwrap().footprint().unwrap();
         assert_eq!(reopened.imported_body_models, models);
+    }
+
+    /// #1190: references through KiCad's model directory variable get their own report line,
+    /// so the report says why stock models stay unresolved; other references keep the old line.
+    #[test]
+    fn kicad_model_directory_references_are_reported_apart_from_other_unresolved_models() {
+        for path in [
+            "${KICAD_3DMODEL_DIR}/R.3dshapes/R.wrl",
+            "${KICAD10_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step",
+            "${KICAD6_3DMODEL_DIR}\\x.step",
+        ] {
+            assert!(uses_kicad_model_directory(path), "{path}");
+        }
+        for path in [
+            "",
+            "${KIPRJMOD}/body.step",
+            "${KICAD10_FOOTPRINT_DIR}/body.step",
+            "${KICAD_USER_3DMODEL_DIR}/body.step",
+            "${KICADX_3DMODEL_DIR}/body.step",
+            "${KICAD10_3DMODEL_DIR}",
+            "${KICAD10_3DMODEL_DIR}body.step",
+            "$(KICAD10_3DMODEL_DIR)/body.step",
+            "models/${KICAD10_3DMODEL_DIR}/body.step",
+        ] {
+            assert!(!uses_kicad_model_directory(path), "{path}");
+        }
+
+        let source = MECHANICAL_BOARD.replace(
+            r#"(property "Reference" "R1")"#,
+            r#"(property "Reference" "R1")
+              (model "${KICAD10_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step")
+              (model "${KICAD_3DMODEL_DIR}/Resistor_SMD.3dshapes/R_0603_1608Metric.wrl")
+              (model "${KIPRJMOD}/body.step")
+              (model "${KICAD10_FOOTPRINT_DIR}/body.step")
+              (model "body.wrl")"#,
+        );
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Model directory").unwrap(), &source).unwrap();
+        let notes: BTreeMap<_, _> = imported.report.notes().collect();
+        assert_eq!(
+            notes.get("footprint model references through a KiCad 3D model directory variable retained without resolving model files"),
+            Some(&2)
+        );
+        assert_eq!(notes.get("footprint model references retained without resolving model files"), Some(&3));
+        let definition = imported.project.board.definitions.values().find(|definition| !definition.imported_body_models.is_empty()).unwrap();
+        assert_eq!(definition.imported_body_models.len(), 5);
+        assert!(definition.imported_body_models.iter().all(|model| model.asset.is_none()));
+        assert_eq!(definition.imported_body_models[0].source_path.as_deref(), Some("${KICAD10_3DMODEL_DIR}/Package_TO_SOT_SMD.3dshapes/SOT-23.step"));
     }
 
     /// Artwork discarded at either stage names the affected placement in a successful import.

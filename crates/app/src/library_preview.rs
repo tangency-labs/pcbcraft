@@ -205,7 +205,7 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
     for artwork in &definition.artwork {
         for points in artwork.graphic.paths() {
             graphics.push(board::GraphicDrawing {
-                triangles: Vec::new(),
+                triangles: artwork.fill_triangles(&points),
                 color: None,
                 points: points.into_iter().map(at).collect(),
                 style: match artwork.purpose {
@@ -252,6 +252,7 @@ pub(super) fn workspace_symbol_sized(
     height: Option<f32>,
 ) {
     workspace_geometry(ui, "Symbol preview", false, camera, height, |painter, rect, camera| {
+        let reference = definition.power_terminal().is_none().then(|| format!("{}1", definition.reference_prefix()));
         crate::schematic_canvas::paint_preview_transformed(
             painter,
             definition,
@@ -259,6 +260,7 @@ pub(super) fn workspace_symbol_sized(
             pcbcraft_chrome::Tokens::get().canvas_ink,
             camera.zoom,
             camera.pan,
+            reference.as_deref(),
         );
     });
 }

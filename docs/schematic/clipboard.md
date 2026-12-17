@@ -325,7 +325,9 @@ or board drawings with circular-arc edges use `pcbcraft-clipboard/14`, which can
 also carry track/via locks, explicit via assignments, filled silkscreen drawings
 and editable silkscreen text. Without copper arcs or curved drawings, text
 drawings select `pcbcraft-clipboard/13`, even alongside filled drawings; filled
-drawings without text keep `pcbcraft-clipboard/12`. Combining circular copper
+drawings without text keep `pcbcraft-clipboard/12`. A fragment with a
+[QR code](../pcb/qr-codes.md) uses `pcbcraft-clipboard/15`, which can carry all of these
+and requires a code. Combining circular copper
 arcs with any of the pinned features in the table is refused; curved drawings
 without copper arcs keep the pinned definitions above in `/14`. Paste transforms
 curved-drawing arc centers with the paste position and rotation. Engine and MCP
