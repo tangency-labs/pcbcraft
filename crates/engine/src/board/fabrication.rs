@@ -1355,7 +1355,9 @@ impl BoardView<'_> {
                 if drill < DRILL_UNIT_NM / 2 {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
-                holes.entry(DrillTool { diameter_nm: written_drill_nm(drill), finished: pad.finished_hole }).or_default().push([pad.center; 2]);
+                let diameter_nm = written_drill_nm(drill);
+                let finished = written_finished(pad.finished_hole, drill, diameter_nm, "Plated drill")?;
+                holes.entry(DrillTool { diameter_nm, finished }).or_default().push([pad.center; 2]);
             }
             if let Some(slot) = pad.plated_slot {
                 add_routed_opening(&mut holes, slot, pad.finished_hole, "Plated")?;
@@ -1378,10 +1380,9 @@ impl BoardView<'_> {
                         hole.diameter_nm, footprint.id
                     ));
                 }
-                holes
-                    .entry(DrillTool { diameter_nm: written_drill_nm(hole.diameter_nm), finished: hole.finished_hole })
-                    .or_default()
-                    .push([hole.center; 2]);
+                let diameter_nm = written_drill_nm(hole.diameter_nm);
+                let finished = written_finished(hole.finished_hole, hole.diameter_nm, diameter_nm, "Non-plated drill")?;
+                holes.entry(DrillTool { diameter_nm, finished }).or_default().push([hole.center; 2]);
             }
             for (_, slot) in footprint.mechanical_slots(definition) {
                 add_routed_opening(&mut holes, slot, None, "Non-plated")?;
@@ -1419,8 +1420,28 @@ fn add_routed_opening(
     if start == end && slot.length_nm() != width {
         return Err(format!("{plating} slot endpoints coincide on the board coordinate grid."));
     }
-    holes.entry(DrillTool { diameter_nm: written_drill_nm(width), finished }).or_default().push([start, end]);
+    let diameter_nm = written_drill_nm(width);
+    let finished = written_finished(finished, width, diameter_nm, &format!("{plating} slot"))?;
+    holes.entry(DrillTool { diameter_nm, finished }).or_default().push([start, end]);
     Ok(())
+}
+
+/// The requirements of a hole authored at `authored_nm` as written for its tool of `written_nm`.
+/// A tolerance is measured from the written size, so the finished sizes it allows are exactly the
+/// authored ones; a hole already on the 0.001 mm grid keeps its tolerance unchanged.
+///
+/// # Errors
+/// Refuses a tolerance narrower than the rounding, as the written size would lie outside it.
+fn written_finished(finished: Option<FinishedHole>, authored_nm: i64, written_nm: i64, what: &str) -> Result<Option<FinishedHole>, String> {
+    let Some(FinishedHole { tolerance: Some(Tolerance { plus_nm, minus_nm }), press_fit }) = finished else { return Ok(finished) };
+    let shift = written_nm - authored_nm;
+    let tolerance = Tolerance { plus_nm: plus_nm - shift, minus_nm: minus_nm + shift };
+    if tolerance.plus_nm < 0 || tolerance.minus_nm < 0 {
+        return Err(format!(
+            "{what} size {authored_nm} nm with a tolerance of +{plus_nm}/-{minus_nm} nm cannot be written: the 0.001 mm tool size {written_nm} nm lies outside it."
+        ));
+    }
+    Ok(Some(FinishedHole { tolerance: Some(tolerance), press_fit }))
 }
 
 /// Decimal places of drill tool diameters (0.001 mm). Hole and slot sizes are rounded to this.

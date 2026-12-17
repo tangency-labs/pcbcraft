@@ -110,3 +110,18 @@ fn a_board_pad_override_keeps_the_library_requirements() {
     let rows = view(&reopened).fabrication().unwrap().drill_chart.rows;
     assert!(rows.iter().any(|row| row.diameter_nm == 1_200_000 && row.finished_hole == Some(FIT)), "{rows:?}");
 }
+
+/// A toleranced hole off the 0.001 mm grid keeps its finished interval: the tolerance is written
+/// from the rounded tool size. A tolerance narrower than the rounding is refused.
+#[test]
+fn a_rounded_tool_keeps_the_finished_interval() {
+    let tolerance = |plus_nm, minus_nm| Some(FinishedHole { tolerance: Some(Tolerance { plus_nm, minus_nm }), press_fit: false });
+    let refused = written_finished(tolerance(1, 1), 1_000_499, 1_000_000, "Hole").unwrap_err();
+    assert!(refused.contains("lies outside it"), "{refused}");
+    // [999_999, 1_000_500] nm, rounded down to 1 mm.
+    assert_eq!(written_finished(tolerance(1, 500), 1_000_499, 1_000_000, "Hole"), Ok(tolerance(500, 1)));
+    // [1_000_400, 1_001_100] nm, rounded up to 1.001 mm.
+    assert_eq!(written_finished(tolerance(600, 100), 1_000_500, 1_001_000, "Hole"), Ok(tolerance(100, 600)));
+    assert_eq!(written_finished(Some(FIT), 1_000_000, 1_000_000, "Hole"), Ok(Some(FIT)));
+    assert_eq!(written_finished(None, 1_000_499, 1_000_000, "Hole"), Ok(None));
+}

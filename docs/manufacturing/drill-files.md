@@ -53,7 +53,10 @@ T3C1.000
 ```
 
 `TD` ends the attributes, so they apply to that tool only. A one-sided tolerance
-has a 0. The Manufacturing view shows both beside the tool. Other tools have no
+has a 0. A toleranced size off the 0.001 mm tool grid keeps its finished range:
+the tolerance is written from the rounded tool size, and export stops with the
+reason when the tolerance is narrower than that rounding. The Manufacturing view
+shows both beside the tool. Other tools have no
 attributes, and a board without tolerances or press-fit has none at all. Many fabricators
 work from the drawing or the order notes, so state critical tolerances there too.
 
