@@ -100,13 +100,7 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
                 clockwise: true,
                 width: OUTLINE_NM,
             },
-            ReadArc {
-                start: pt(0, -3_000_000),
-                end: pt(3_000_000, 0),
-                center: pt(3_000_000, -3_000_000),
-                clockwise: true,
-                width: OUTLINE_NM,
-            },
+            ReadArc { start: pt(0, -3_000_000), end: pt(3_000_000, 0), center: pt(3_000_000, -3_000_000), clockwise: true, width: OUTLINE_NM },
         ]
     );
     for arc in &read.arcs {
