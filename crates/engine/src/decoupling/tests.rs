@@ -182,6 +182,32 @@ fn ties_are_stored_one_per_line() {
     assert_eq!(header(&entry(&save(&session))), header(&plain));
 }
 
+/// The save writes one tie per record step and gives the same bytes at any step budget.
+#[test]
+fn ties_are_saved_one_step_each() {
+    let mut session = routed_fixture();
+    let ids = parts(&session);
+    // The steps a budget of one record takes to save the project, and the saved documents.
+    let steps = |session: &Session| {
+        let mut encoder = persistence::DocumentsEncoder::new(session.snapshot().unwrap());
+        let mut count = 0;
+        loop {
+            count += 1;
+            if let Some(documents) = encoder.step(1).unwrap() {
+                return (count, documents);
+            }
+        }
+    };
+    apply(&mut session, EDIT, json!({"ties":[{"capacitor":ids[0],"part":ids[1],"pins":["1"]}]})).unwrap();
+    let (one, documents) = steps(&session);
+    assert_eq!(documents, persistence::encode_documents(session.snapshot().unwrap()).unwrap());
+    let ties = json!([{"capacitor":ids[1],"part":ids[0],"pins":["1"]},{"capacitor":ids[2],"part":ids[1],"pins":["1"]}]);
+    apply(&mut session, EDIT, json!({"ties":ties})).unwrap();
+    let (three, documents) = steps(&session);
+    assert_eq!(documents, persistence::encode_documents(session.snapshot().unwrap()).unwrap());
+    assert!(three >= one + 2, "each tie takes a step: {one} then {three}");
+}
+
 /// A pad-stack override that replaces the capacitor pad's shared land is measured instead of it.
 #[test]
 fn the_distance_uses_pad_stack_overrides() {

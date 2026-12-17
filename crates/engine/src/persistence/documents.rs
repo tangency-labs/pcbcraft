@@ -3183,8 +3183,10 @@ fn parse<T: serde::de::DeserializeOwned>(documents: &Documents, path: &str) -> R
     serde_json::from_slice(bytes).map_err(|error| format!("{path}: {error}"))
 }
 
-/// Write the decoupling ties with one tie per line, so a changed tie changes one line.
-fn write_decoupling(out: &mut Vec<u8>, decoupling: &crate::decoupling::Decoupling) -> Result<(), String> {
+/// Open the decoupling record: the default limit and, when there are ties, the start of their
+/// list. [`write_decoupling_tie`] writes one tie per line, so a changed tie changes one line, and
+/// [`write_decoupling_tail`] closes the record.
+fn write_decoupling_head(out: &mut Vec<u8>, decoupling: &crate::decoupling::Decoupling) -> Result<(), String> {
     out.extend_from_slice(b"  \"decoupling\": {");
     if let Some(limit) = decoupling.max_distance_nm {
         let comma = if decoupling.ties.is_empty() { "" } else { "," };
@@ -3192,14 +3194,23 @@ fn write_decoupling(out: &mut Vec<u8>, decoupling: &crate::decoupling::Decouplin
     }
     if !decoupling.ties.is_empty() {
         out.extend_from_slice(b"\n    \"ties\": [\n");
-        for (index, tie) in decoupling.ties.iter().enumerate() {
-            let comma = if index + 1 == decoupling.ties.len() { "" } else { "," };
-            writeln!(out, "      {}{comma}", json(tie)?).map_err(|error| error.to_string())?;
-        }
+    }
+    Ok(())
+}
+
+/// Write tie `index` of the decoupling record on its own line, with a comma unless it is the last.
+fn write_decoupling_tie(out: &mut Vec<u8>, decoupling: &crate::decoupling::Decoupling, index: usize) -> Result<(), String> {
+    let Some(tie) = decoupling.ties.get(index) else { return Ok(()) };
+    let comma = if index + 1 == decoupling.ties.len() { "" } else { "," };
+    writeln!(out, "      {}{comma}", json(tie)?).map_err(|error| error.to_string())
+}
+
+/// Close the decoupling record opened by [`write_decoupling_head`].
+fn write_decoupling_tail(out: &mut Vec<u8>, decoupling: &crate::decoupling::Decoupling) {
+    if !decoupling.ties.is_empty() {
         out.extend_from_slice(b"    ]");
     }
     out.extend_from_slice(b"\n  },\n");
-    Ok(())
 }
 
 /// A project document whose format tag names the release that wrote it.
@@ -3455,6 +3466,8 @@ pub struct DocumentsEncoder {
     dependency_encoding: crate::part_instances::storage::DependencyEncoding,
     /// The last variant substitute whose pinned records are stored (variant index, ordinal).
     substitute_cursor: Option<(usize, u64)>,
+    /// The next decoupling tie to write in the `DECOUPLING_TIES` phase.
+    decoupling_tie: usize,
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
@@ -3511,6 +3524,7 @@ impl DocumentsEncoder {
             registry_validation: crate::nets::RegistryValidation::default(),
             dependency_encoding: crate::part_instances::storage::DependencyEncoding::default(),
             substitute_cursor: None,
+            decoupling_tie: 0,
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
@@ -3599,6 +3613,28 @@ impl DocumentsEncoder {
     #[cfg(test)]
     pub(crate) fn board_drawing_checks_progress(&self) -> Option<usize> {
         (self.phase == 31 && self.board_checks.phase == BOARD_DRAWING_CHECK_PHASE).then_some(self.board_checks.index)
+    }
+
+    /// Write the project fields after the decoupling record, open the components list and
+    /// continue with the variant substitutes.
+    fn finish_project_fields(&mut self) -> Result<(), String> {
+        let p = &self.project;
+        let sheets = p
+            .sheets
+            .iter()
+            .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
+            .collect::<Vec<_>>();
+        // /75, /76, /78 and /80 own the setup document only through this flag; /74 owns it implicitly.
+        if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some() || !p.decoupling.is_empty())
+            && !p.simulation_setups.is_empty()
+        {
+            self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
+        }
+        write_parameters(&mut self.bytes, &p.parameters)?;
+        write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
+        self.substitute_cursor = None;
+        self.phase = VARIANT_SUBSTITUTES;
+        Ok(())
     }
 
     /// Advance within the caller's record budget, checking the active buffer against the document byte limit.
@@ -3830,15 +3866,6 @@ impl DocumentsEncoder {
                 }
                 38 => {
                     let p = &self.project;
-                    let sheets = p
-                        .sheets
-                        .iter()
-                        .map(|sheet| SheetReference {
-                            id: sheet.sheet_id,
-                            name: sheet.sheet_name.clone(),
-                            file: format!("sheets/{}.json", sheet.sheet_id),
-                        })
-                        .collect::<Vec<_>>();
                     let recipes = p.output_recipes();
                     if !recipes.is_empty() {
                         self.bytes.extend_from_slice(b"  \"output_recipes\": [\n");
@@ -3858,19 +3885,27 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    if !p.decoupling.is_empty() {
-                        write_decoupling(&mut self.bytes, &p.decoupling)?;
+                    let ties = !p.decoupling.is_empty();
+                    if ties {
+                        write_decoupling_head(&mut self.bytes, &p.decoupling)?;
                     }
-                    // /75, /76, /78 and /80 own the setup document only through this flag; /74 owns it implicitly.
-                    if (p.net_classes.has_thermal() || self.header.has_alternates || p.page_reference_settings.is_some() || !p.decoupling.is_empty())
-                        && !p.simulation_setups.is_empty()
-                    {
-                        self.bytes.extend_from_slice(b"  \"simulation_setup\": true,\n");
+                    self.decoupling_tie = 0;
+                    if ties {
+                        self.phase = DECOUPLING_TIES;
+                    } else {
+                        self.finish_project_fields()?;
                     }
-                    write_parameters(&mut self.bytes, &p.parameters)?;
-                    write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
-                    self.substitute_cursor = None;
-                    self.phase = VARIANT_SUBSTITUTES;
+                }
+                DECOUPLING_TIES => {
+                    // One tie per step, then the record's end and the remaining project fields.
+                    let decoupling = &self.project.decoupling;
+                    if self.decoupling_tie < decoupling.ties.len() {
+                        write_decoupling_tie(&mut self.bytes, decoupling, self.decoupling_tie)?;
+                        self.decoupling_tie += 1;
+                    } else {
+                        write_decoupling_tail(&mut self.bytes, decoupling);
+                        self.finish_project_fields()?;
+                    }
                 }
                 VARIANT_SUBSTITUTES => {
                     // One pinned dependency of one variant substitute per step, then its symbol,
@@ -4660,6 +4695,8 @@ const BOARD_MATCHING_GROUPS: u8 = 44;
 const SHEET_BUSES: u8 = 46;
 const SHEET_BUS_ENTRIES: u8 = 47;
 const VARIANT_SUBSTITUTES: u8 = 49;
+/// Writes one decoupling tie of the project document per step.
+const DECOUPLING_TIES: u8 = 50;
 
 /// The first variant substitute after `after` (a variant index and component ordinal), in
 /// variant order and then component order, or the first of all for None.
