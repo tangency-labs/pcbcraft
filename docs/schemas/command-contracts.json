@@ -28183,6 +28183,196 @@
         "type": "object"
       }
     },
+    "pcb.tune_pair_length": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "target_length_nm"
+                  ]
+                },
+                {
+                  "required": [
+                    "group"
+                  ]
+                },
+                {
+                  "required": [
+                    "member"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "add_length_nm"
+            ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "group"
+                  ]
+                },
+                {
+                  "required": [
+                    "member"
+                  ]
+                },
+                {
+                  "required": [
+                    "add_length_nm"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "target_length_nm"
+            ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "target_length_nm"
+                  ]
+                },
+                {
+                  "required": [
+                    "add_length_nm"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "group",
+              "member"
+            ]
+          }
+        ],
+        "properties": {
+          "add_length_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "amplitude_max_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "amplitude_min_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "chamfer_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "group": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "layout": {
+            "enum": [
+              "spread",
+              "packed"
+            ],
+            "type": "string"
+          },
+          "member": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "pair"
+                  },
+                  "pair": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "pair"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "negative_track": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "pair": {
+            "format": "uuid",
+            "maxLength": 36,
+            "minLength": 36,
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+            "type": "string"
+          },
+          "positive_track": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "side": {
+            "enum": [
+              "left",
+              "right",
+              "both"
+            ],
+            "type": "string"
+          },
+          "spacing_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target_length_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "pair",
+          "positive_track",
+          "negative_track",
+          "amplitude_max_nm"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.tune_track_length": {
       "params": {
         "additionalProperties": false,
@@ -31144,6 +31334,26 @@
       "params": {
         "additionalProperties": false,
         "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "schematic.export_pdf": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "style": {
+            "enum": [
+              "monochrome",
+              "color"
+            ],
+            "type": "string"
+          }
+        },
         "required": [],
         "type": "object"
       }
@@ -36773,6 +36983,29 @@
         },
         "required": [
           "path"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "file.new_from_template": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "name"
         ],
         "type": "object"
       },
