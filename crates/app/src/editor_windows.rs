@@ -577,11 +577,29 @@ impl PcbApp {
                     self.views.bind(view);
                 }
             }
+            Dialog::LabelPins(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }
             Dialog::OutlineCorners(edit) => {
                 self.views.bind(edit.source.view());
+            }
+            Dialog::SelectMatching(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::Code(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::ArtworkImport(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::SchematicPdf(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::ArrangeCircle(edit) => {
+                self.views.bind(edit.view());
             }
             Dialog::ViaZoneNet(choice) => {
                 self.views.bind(choice.source().view());

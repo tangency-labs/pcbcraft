@@ -669,6 +669,7 @@ fn conservative_overlap_ignores_zero_thickness_height_bands() {
         holes: Vec::new(),
         layers: vec![crate::board::padstack::CopperSelector::Mounting],
         disallow: vec![Restriction::Footprints],
+        allow_pad_nets: Vec::new(),
     });
     let s = overlapping_in_plan(flat_rings, keepout_owner);
     let violations = view(&s).check_design(Rules::default()).violations;

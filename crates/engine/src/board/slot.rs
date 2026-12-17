@@ -65,6 +65,11 @@ impl PlatedSlot {
         Self { rotation_mdeg: angle.rem_euclid(FULL_TURN_MDEG as i32) as u32, ..self }
     }
 
+    /// Turn the slot axis counterclockwise by whole degrees, as its land turns.
+    pub(crate) fn turned(self, degrees: u16) -> Self {
+        Self { rotation_mdeg: (self.rotation_mdeg + u32::from(degrees) * 1_000) % FULL_TURN_MDEG, ..self }
+    }
+
     /// Report the native board-space angle with the same mirror-then-rotate convention as the hole.
     pub(crate) fn placement_angle(self, footprint_rotation: u16, bottom: bool) -> u32 {
         let angle = if bottom { FULL_TURN_MDEG + 2 * QUARTER_TURN_MDEG - self.rotation_mdeg } else { self.rotation_mdeg };

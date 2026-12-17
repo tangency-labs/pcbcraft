@@ -1629,19 +1629,31 @@ fn plated_drills_require_all_copper_and_a_positive_annulus() {
 
 /// Physical mappings, per-sheet net annotations and pinned geometry survive a multi-sheet
 /// folder/archive round trip and resolve independently of the requesting schematic projection.
+/// The second sheet cannot short its net to the first by placing directly over the first part.
 #[test]
 fn physical_footprints_on_multiple_sheets_share_the_board_without_aliasing_nets() {
     let mut s = session();
     s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Aux","expected_revision":s.revision()})).unwrap();
     let sheets: Vec<_> = s.project().unwrap().sheets().map(|sheet| (sheet.target, sheet.name.to_owned())).collect();
-    for (target, _) in &sheets {
+    // Each sheet's footprint gets its own spot: placements that overlap pads of different nets
+    // are refused as shorts.
+    for (index, (target, _)) in sheets.iter().enumerate() {
         let mut symbols = Vec::new();
         for x in [-10_000_000, 10_000_000] {
             s.apply(PLACE_SYMBOL, &json!({"sheet":target.sheet,"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
             symbols.push(s.project().unwrap().for_sheet(*target).unwrap().symbols().last().unwrap().id());
         }
         s.apply(crate::CONNECT_PINS,&json!({"sheet":target.sheet,"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()})).unwrap();
-        s.apply(PLACE_FOOTPRINT,&json!({"sheet":target.sheet,"symbol":symbols[0],"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let mut placement = json!({
+            "sheet":target.sheet, "symbol":symbols[0], "definition":"resistor-0402", "mapping":{"1":"2","2":"1"},
+            "x_nm":0, "y_nm":0, "expected_revision":s.revision()
+        });
+        if index > 0 {
+            let error = s.apply(PLACE_FOOTPRINT, &placement).unwrap_err();
+            assert!(error.to_string().contains("would connect nets"), "{error}");
+            placement["x_nm"] = json!(index as i64 * 5_000_000);
+        }
+        s.apply(PLACE_FOOTPRINT, &placement).unwrap();
     }
     let snapshot = s.snapshot().unwrap();
     let target = snapshot.board_target().unwrap();
@@ -1809,14 +1821,14 @@ fn filled_silkscreen_artwork_needs_and_keeps_format_23() {
     let mut outlined = (*basic_components("sot23").unwrap()).clone();
     outlined.format = CURRENT_FORMAT.into();
     outlined.artwork.push(pin_one_mark(Fill::None));
-    assert_eq!(write_format(&outlined.artwork), CURRENT_FORMAT);
+    assert_eq!(write_format(&outlined.artwork, &[]), CURRENT_FORMAT);
     let unfilled = write_saved(&outlined).unwrap();
     assert_eq!(write_saved(&read_saved(&unfilled).unwrap()).unwrap(), unfilled, "an unfilled format 22 footprint keeps its bytes");
 
     let mut filled = outlined.clone();
     filled.artwork[0].graphic.fill = Fill::Solid;
     assert_eq!(filled.validate().unwrap_err(), format!("filled silkscreen artwork requires footprint format {FILLED_SILK_FORMAT}"));
-    filled.format = write_format(&filled.artwork).into();
+    filled.format = write_format(&filled.artwork, &[]).into();
     assert_eq!(filled.format, FILLED_SILK_FORMAT);
     filled.validate().unwrap();
     let bytes = write_saved(&filled).unwrap();
