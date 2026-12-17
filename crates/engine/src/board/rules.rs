@@ -665,7 +665,7 @@ impl<'a> BoardView<'a> {
         let mut value = json!(effective.values);
         for field in Field::ALL.into_iter().filter(|field| !field.is_preference()) {
             let name = field.as_str();
-            if let Some(given) = params.get(*name) {
+            if let Some(given) = params.get(name) {
                 let n = given
                     .as_i64()
                     .filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n))
