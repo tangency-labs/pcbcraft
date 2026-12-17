@@ -303,6 +303,20 @@ impl Template {
         frame
     }
 
+    /// The zone of `page` that holds `at`, divided as the markers in the border show. None when
+    /// the template has no zones or the point lies outside its border.
+    pub(crate) fn zone(&self, page: Page, at: Point) -> Option<Zone> {
+        let zones = self.border.zones.as_ref()?;
+        let [min, max] = page.corners();
+        let inset = self.border.inset_nm;
+        let along = |at: i64, min: i64, max: i64| {
+            let (start, length) = (min + inset, max - min - 2 * inset);
+            let count = zone_count(length, zones.pitch_nm);
+            (length > 0 && (0..=length).contains(&(at - start))).then(|| (1..count).take_while(|i| start + length * i / count <= at).count())
+        };
+        Some(Zone { row: along(at.y_nm, min.y_nm, max.y_nm)?, column: along(at.x_nm, min.x_nm, max.x_nm)? })
+    }
+
     /// The area the title block and other items cover on `page`, as top-left and bottom-right
     /// corners, so an adopted drawing can avoid it. Text extents are estimated generously.
     /// `None` for a template with only a border.
@@ -386,6 +400,22 @@ fn add_zones(frame: &mut Frame, outer: [Point; 2], zones: &Zones) {
         for x in [min.x_nm + band / 2, max.x_nm - band / 2] {
             frame.texts.push(label(Point { x_nm: x, y_nm: y }, row_letter(i as usize)));
         }
+    }
+}
+
+/// One zone of a sheet's frame, shown as its row letter and column number, such as `B3`. Zones
+/// order by row, then column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Zone {
+    /// Row from the top, from 0.
+    row: usize,
+    /// Column from the left, from 0.
+    column: usize,
+}
+
+impl fmt::Display for Zone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", row_letter(self.row), self.column + 1)
     }
 }
 

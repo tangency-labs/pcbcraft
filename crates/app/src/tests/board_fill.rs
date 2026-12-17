@@ -57,26 +57,29 @@ fn automatic_fill_updates_real_canvas_and_ratsnest_without_an_authored_edit() {
     assert!(cached.2.is_some());
 }
 
+/// Refilling through Layout replaces the derived fill without changing the saved design.
 #[test]
 fn board_ribbon_refills_without_dirtying_or_adding_undo() {
     let mut h = board();
     h.set_size(egui::vec2(1400., 780.));
     h.run();
     let revision = h.state().session.revision();
+    let dirty = h.state().files.dirty(&h.state().session);
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let p = h.state().session.project().unwrap();
     let target = p.board_target().unwrap();
     let before = p.board_view(target).unwrap().filled_zones().unwrap().unwrap();
     click(&mut h, "Layout");
-    for label in ["Fill zone outlines with copper", "Remove poured copper and keep zone outlines"] {
-        let button = h.get_by_label(label).rect();
-        assert!(button.right() < h.get_by_label("Active layer").rect().left());
-    }
-    assert!(!h.get_by_label("Fill zone outlines with copper").accesskit_node().is_disabled());
-    click(&mut h, "Fill zone outlines with copper");
+    let pour = "Fill zone outlines with copper";
+    assert!(!h.get_by_label(pour).accesskit_node().is_disabled());
+    // The click helper scrolls the Layout commands into view if they exceed the ribbon viewport.
+    click(&mut h, pour);
     h.run();
     let after = h.state().session.project().unwrap().board_view(target).unwrap().filled_zones().unwrap().unwrap();
     assert!(!std::sync::Arc::ptr_eq(&before, &after));
     assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().files.dirty(&h.state().session), dirty);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
 
 #[test]
@@ -120,7 +123,7 @@ fn poured_triangles(h: &Harness<'_, PcbApp>) -> usize {
     let canvas = h.get_by_label("PCB canvas").rect();
     let project = h.state().session.project().unwrap();
     let view = project.board_view(project.board_target().unwrap()).unwrap();
-    let layer = view.layers().into_iter().find(|layer| layer.id == view.zones()[0].layer).unwrap();
+    let layer = view.layers().into_iter().find(|layer| layer.id == view.zones()[0].layers[0]).unwrap();
     let ink = h.state().board_appearance.color(view, &layer).gamma_multiply(0.32);
     h.output()
         .shapes
@@ -147,8 +150,7 @@ fn ribbon_pour_and_remove_change_physical_copper_without_deleting_zones() {
         let hidden = h.state().views.active.board.hidden_layers.clone();
         assert!(poured_triangles(&h) > 0);
         click(&mut h, "Layout");
-        click(&mut h, "Remove poured copper and keep zone outlines");
-        h.run();
+        click_ribbon(&mut h, "Remove poured copper and keep zone outlines", "Board", "Remove pours");
         assert_eq!(poured_triangles(&h), 0);
         let project = h.state().session.project().unwrap();
         let view = project.board_view(project.board_target().unwrap()).unwrap();
@@ -156,10 +158,9 @@ fn ribbon_pour_and_remove_change_physical_copper_without_deleting_zones() {
         assert!(!view.ratsnest().unwrap().lines.is_empty());
         assert!(!view.zone_fill_enabled());
         assert_eq!(h.state().views.active.board.hidden_layers, hidden);
-        assert!(h.get_by_label("Remove poured copper and keep zone outlines").accesskit_node().is_disabled());
-        assert!(!h.get_by_label("Fill zone outlines with copper").accesskit_node().is_disabled());
-        click(&mut h, "Fill zone outlines with copper");
-        h.run();
+        assert!(!ribbon_enabled(&mut h, "Remove poured copper and keep zone outlines", "Board", "Remove pours"));
+        assert!(ribbon_enabled(&mut h, "Fill zone outlines with copper", "Board", "Pour copper"));
+        click_ribbon(&mut h, "Fill zone outlines with copper", "Board", "Pour copper");
         assert!(poured_triangles(&h) > 0);
         let project = h.state().session.project().unwrap();
         let view = project.board_view(project.board_target().unwrap()).unwrap();

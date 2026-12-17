@@ -27,6 +27,8 @@
 //! ordinary save path and never through this module.
 
 use crate::open_lock_file;
+pub mod offer;
+
 use pcbcraft_engine::{
     Project,
     edits::{CommittedEdit, EditObserver},
@@ -307,11 +309,14 @@ fn read_frame_bounded(reader: &mut impl Read, max_bytes: usize) -> Result<Option
 fn encode_record(edit: &CommittedEdit, before: &Documents, before_sha256: &str, after: &Documents, after_sha256: &str) -> Result<Vec<u8>, String> {
     let changed: Vec<(&String, &Vec<u8>)> = after.iter().filter(|(path, bytes)| before.get(*path) != Some(*bytes)).collect();
     let mut params = edit.params.clone();
-    // Setup review authority is session-local and already spent. Recovery replays the documents, not this capability.
-    if edit.command == pcbcraft_engine::SET_BOARD_SETUP
-        && let Some(params) = params.as_object_mut()
-    {
-        params.remove("plan_token");
+    // Review authority is session-local and already spent. Recovery replays documents, not commands.
+    let spent_token = match edit.command.as_str() {
+        pcbcraft_engine::SET_BOARD_SETUP => Some("plan_token"),
+        pcbcraft_engine::annotation::APPLY => Some("token"),
+        _ => None,
+    };
+    if let (Some(field), Some(params)) = (spent_token, params.as_object_mut()) {
+        params.remove(field);
     }
     let record = Record {
         command: edit.command.clone(),
@@ -382,7 +387,11 @@ fn publish_staged(dir: &Path, path: &Path, staged: tempfile::NamedTempFile) -> R
         return Err(before("The recovery file could not be staged.".to_owned()));
     }
     staged.as_file().sync_all().map_err(|e| before(e.to_string()))?;
+    #[cfg(test)]
+    tests::snapshot_kills::checkpoint(path, false);
     let file = staged.persist(path).map_err(|e| before(e.error.to_string()))?;
+    #[cfg(test)]
+    tests::snapshot_kills::checkpoint(path, true);
     sync_after_rename(dir).map_err(|message| PublishError { replaced: true, message })?;
     Ok(file)
 }
@@ -566,7 +575,7 @@ impl EditJournal {
             }
         }
         let lock = open_entry_lock(&entry_file(dir, id, "lock"), fresh).map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
+        crate::try_lock(&lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
         Ok(Self {
             dir: dir.to_path_buf(),
             id: id.to_owned(),
@@ -1366,7 +1375,7 @@ fn try_lock_candidate(dir: &Path, id: &str) -> Option<Option<File>> {
     match fs::symlink_metadata(&lock_path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Some(None),
         Ok(metadata) if metadata.file_type().is_file() => match open_candidate_lock(dir, &lock_path) {
-            Ok(lock) if lock.try_lock().is_ok() => Some(Some(lock)),
+            Ok(lock) if crate::try_lock(&lock).is_ok() => Some(Some(lock)),
             Ok(_) => None,
             Err(error) if error.kind() == ErrorKind::NotFound => Some(None),
             Err(_) => None,
@@ -1387,6 +1396,12 @@ where
     prune_with_hooks(dir, retention, scan_limit, discover, |_| {}, |_| {})
 }
 
+/// [`prune`] under the folder gate, with test hooks: `on_scan` runs for each candidate while its
+/// entry lock is held, and `before_delete` just before a selected entry is locked again. Keeps the
+/// `retention.max_entries` newest entries that are not older than `retention.max_age` and deletes
+/// the rest; returns how many were deleted. Only the first `scan_limit` names from `discover` are
+/// considered. A missing folder or a busy gate deletes nothing. An entry is skipped when its lock is
+/// held by a session, it is not a recovery entry, or its files changed between scan and delete.
 fn prune_with_hooks<I>(
     dir: &Path,
     retention: Retention,
@@ -1407,7 +1422,7 @@ where
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.to_string()),
     };
-    if gate.try_lock().is_err() {
+    if crate::try_lock(&gate).is_err() {
         return Ok(0);
     }
     let mut ids = std::collections::BTreeSet::new();
@@ -1488,7 +1503,7 @@ fn remove_unlocked(dir: &Path, id: &str, lock: Option<File>) -> Result<(), Strin
 /// that old lock and then lose its path. Contention is refused without waiting.
 fn entry_gate(dir: &Path) -> std::io::Result<File> {
     let gate = open_lock_file(&dir.join(".entries.lock"))?;
-    gate.try_lock().map_err(|_| std::io::Error::other("Recovery entries are being opened or removed."))?;
+    crate::try_lock(&gate).map_err(|_| std::io::Error::other("Recovery entries are being opened or removed."))?;
     Ok(gate)
 }
 
@@ -1553,7 +1568,7 @@ pub fn remove_entry(dir: &Path, id: &str) -> Result<(), String> {
     let lock_path = entry_file(dir, id, "lock");
     match open_entry_lock(&lock_path, false) {
         Ok(lock) => {
-            lock.try_lock().map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
+            crate::try_lock(&lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
             remove_unlocked(dir, id, Some(lock))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
