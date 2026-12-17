@@ -289,11 +289,12 @@ fn a_thermal_waiver_keeps_to_its_layer() {
 }
 
 /// A board with a teardrop still takes and drops waivers: they change no copper, so the teardrop
-/// guard lets them through.
+/// guard lets them through. The design check refuses teardrop boards, so the finding is read first.
 #[test]
 fn waivers_can_be_edited_on_a_board_with_a_teardrop() {
     use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
     let (mut s, [a, ..]) = board();
+    let ring = finding(&report(&s), "annular_ring", &a);
     let board = view(&s).target.board;
     let layer = view(&s).setup().unwrap().copper_stack().next().unwrap().layer;
     let center = Point { x_nm: 20 * MM, y_nm: 20 * MM };
@@ -311,9 +312,8 @@ fn waivers_can_be_edited_on_a_board_with_a_teardrop() {
     s.apply(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
     assert_eq!(view(&s).teardrops(), &[record]);
 
-    let ring = finding(&report(&s), "annular_ring", &a);
     let id = waive(&mut s, &ring, "Agreed with the fabricator").unwrap();
-    assert_eq!(report(&s)["waived"][0]["waiver"], json!(id));
+    assert_eq!(s.project().unwrap().board.waivers.iter().map(|waiver| waiver.id.to_string()).collect::<Vec<_>>(), [id.clone()]);
     s.apply(REMOVE_WAIVER, &json!({"board":board,"waiver":id,"expected_revision":s.revision()})).unwrap();
     assert!(s.project().unwrap().board.waivers.is_empty());
     assert_eq!(view(&s).teardrops(), &[record]);
