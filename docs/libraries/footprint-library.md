@@ -265,6 +265,7 @@ orientation and label settings, and
 [courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards).
 A footprint with filled silkscreen artwork uses `pcbcraft-footprint/23` instead, and one with a rule area that
 [allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-footprint/24`.
+A [castellated pad](footprint-schema.md#castellated-pads) selects `pcbcraft-footprint/25` instead.
 Existing files retain their original format
 (including historical `pcbcraft-footprint/8` for opposite-face lands,
 `pcbcraft-footprint/9` for per-layer copper or process openings,

@@ -360,7 +360,9 @@ fn castellated_pad_history_copy_and_offline_round_trip() {
     assert!(editor.execute(revision, Action::Undo).is_err());
     assert_eq!(editor.snapshot(), marked);
     apply(&mut editor, Action::Undo);
-    assert_eq!(editor.snapshot().encode().unwrap(), before.encode().unwrap());
+    // Undo restores the definition, not the draft's non-rewinding allocation watermark.
+    assert_eq!(editor.snapshot().export_native().unwrap(), before.export_native().unwrap());
+    assert_eq!(editor.snapshot().format, PAD_NET_AREA_ITEM_FORMAT);
     apply(&mut editor, Action::Redo);
     let bytes = marked.encode().unwrap();
     assert_eq!(editor.snapshot().encode().unwrap(), bytes);

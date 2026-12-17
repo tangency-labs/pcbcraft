@@ -570,7 +570,7 @@ a `pcbcraft-footprint/15` definition. Format 67 also accepts every format 66
 record. A board whose overrides list no openings keeps its earlier format, an
 older board header that carries a list is refused, and format 67 without one
 is refused. Pinned footprints keep their own format, so a library footprint
-with windows is stored as `pcbcraft-footprint/15` or `pcbcraft-footprint/21` through `/23`
+with windows is stored as `pcbcraft-footprint/15` or `pcbcraft-footprint/21` through `/25`
 without changing the board format.
 
 Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
@@ -1905,6 +1905,8 @@ placements, and legacy single-file export refuses physical definitions. A header
 migration preserves marker placements and their existing geometry. Deleting the last placement using a physical definition removes its
 unused pinned copy on save.
 
+Pinned footprints with [castellated pads](../libraries/footprint-schema.md#castellated-pads) require `pcbcraft-footprint/25`.
+Older readers refuse this format rather than dropping the role.
 Pinned footprints hold up to 1,024 pads and 256 artwork objects, pinned symbols
 up to 1,024 terminals, and a mapping up to 1,024 terminals. The formats keep their
 numbers; earlier releases refuse records above their old limit of 128.
