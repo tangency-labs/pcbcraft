@@ -36,7 +36,7 @@ impl PcbApp {
             controls::named_checkbox(ui, &mut embed, "Embed STEP models", "file:import:kicad:embed");
             let mut valid = true;
             if embed {
-                ui.label("Only include models you have permission to copy.");
+                ui.label("PCBcraft can read configured model folders, including network shares. Only include models you have permission to copy.");
                 let label = ui.label("Stock KiCad 3D model folder");
                 controls::text_with_hint(ui, &mut directory, "Use KiCad settings or environment variables").labelled_by(label.id);
                 valid = directory.trim().is_empty() || std::path::Path::new(directory.trim()).is_absolute();
@@ -116,40 +116,21 @@ impl PcbApp {
             Status::Imported(_) => "KiCad Import Report",
             Status::Failed(_) => "KiCad Import Failed",
         };
-        let dismissed = shell::dialog(ctx, "kicad_import", title, |ui| {
-            match &status {
-                Status::Options { .. } => return,
-                Status::Loading => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Waiting for the file picker or import to finish.");
-                    });
-                    if let Some(error) = &self.message {
-                        ui.label(shell::error(error.as_str()));
-                    }
+        let dismissed = if loading {
+            shell::dialog(ctx, "kicad_import", title, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Waiting for the file picker or import to finish.");
+                });
+                if let Some(error) = &self.message {
+                    ui.label(shell::error(error.as_str()));
                 }
-                Status::Imported(report) => {
-                    if report.notes().next().is_none() {
-                        ui.label("Project imported with no reported omissions or conversions.");
-                    } else {
-                        ui.label("Omissions and conversions");
-                        egui::ScrollArea::vertical().max_height(260.).show(ui, |ui| {
-                            for (note, count) in report.notes() {
-                                ui.label(format!("{note} ({count}×)"));
-                            }
-                        });
-                    }
-                }
-                Status::Failed(error) => {
-                    egui::ScrollArea::vertical().max_height(260.).show(ui, |ui| {
-                        ui.label(shell::error(error.as_str()));
-                    });
-                }
-            }
-            ui.separator();
-            let (label, handle) = if loading { ("Cancel", "file:import:kicad:cancel") } else { ("Close", "file:import:kicad:close") };
-            clicked = controls::named_button(ui, true, label, handle).clicked();
-        });
+                ui.separator();
+                clicked = controls::named_button(ui, true, "Cancel", "file:import:kicad:cancel").clicked();
+            })
+        } else {
+            report_dialog(ctx, title, &status)
+        };
         if !(clicked || dismissed) {
             self.dialog = Dialog::KiCadImport(status);
         } else if loading && let Err(error) = self.stop_waiting_for_file(None) {
@@ -157,4 +138,59 @@ impl PcbApp {
             self.dialog = Dialog::KiCadImport(status);
         }
     }
+}
+
+/// Format the complete result independently of scroll position and line wrapping.
+fn report_lines(status: &Status) -> Vec<String> {
+    match status {
+        Status::Failed(error) => vec![error.clone()],
+        Status::Imported(report) if report.notes().next().is_none() => vec!["Project imported with no reported omissions or conversions.".into()],
+        Status::Imported(report) => {
+            std::iter::once("Omissions and conversions".into()).chain(report.notes().map(|(note, count)| format!("{note} ({count}×)"))).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Keep the report actions accessible even when the list exceeds the viewport.
+fn report_dialog(ctx: &egui::Context, title: &str, status: &Status) -> bool {
+    let key = egui::Id::unique("kicad_import_expanded");
+    let expanded = ctx.data(|d| d.get_temp::<bool>(key).unwrap_or_default());
+    let width = if expanded { ctx.content_rect().width() } else { 540. };
+    let mut close = false;
+    let dismissed = shell::form_dialog_width(
+        ctx,
+        "kicad_import",
+        title,
+        width,
+        &mut (),
+        |ui, _| {
+            let show = |ui: &mut egui::Ui| {
+                for line in report_lines(status) {
+                    if matches!(status, Status::Failed(_)) {
+                        ui.label(shell::error(line));
+                    } else {
+                        ui.label(line);
+                    }
+                }
+            };
+            if expanded {
+                show(ui);
+            } else {
+                egui::ScrollArea::vertical().max_height(300.).show(ui, show);
+            }
+        },
+        |ui, _| {
+            ui.horizontal_wrapped(|ui| {
+                if controls::named_button(ui, true, "Copy report", "file:import:kicad:copy").clicked() {
+                    ui.ctx().copy_text(format!("{title}\n{}", report_lines(status).join("\n")));
+                }
+                if controls::named_button(ui, true, if expanded { "Restore" } else { "Expand" }, "file:import:kicad:expand").clicked() {
+                    ctx.data_mut(|d| d.insert_temp(key, !expanded));
+                }
+                close = controls::named_button(ui, true, "Close", "file:import:kicad:close").clicked();
+            });
+        },
+    );
+    close || dismissed
 }

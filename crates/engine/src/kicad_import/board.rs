@@ -2506,6 +2506,28 @@ mod tests {
         assert!(!encode_documents(Arc::new(orphan)).unwrap().contains_key(&path));
     }
 
+    #[test]
+    fn clipboard_carries_embedded_step_into_another_project() {
+        use crate::{
+            clipboard::{Fragment, PASTE},
+            selection::Selection,
+        };
+        let source = MECHANICAL_BOARD.replace(r#"(property "Reference" "R1")"#, r#"(property "Reference" "R1") (model "body.step")"#);
+        let schematic = super::super::import(MECHANICAL_SCHEMATIC, "Source").unwrap();
+        let project = import_with_assets(schematic, &source, None, &mut |_| Some(ModelFile::Step(b"ISO-10303-21; body".to_vec()))).unwrap().project;
+        assert_eq!(project.asset_payloads.len(), 1);
+        let items = Selection { symbols: project.symbols().iter().map(|s| s.id()).collect(), ..Default::default() };
+        let text = Fragment::capture(&project, &items).unwrap().to_text().unwrap();
+        let mut target = crate::Session::default();
+        target.apply("project.new", &json!({"name":"Destination"})).unwrap();
+        for x in [0, 100_000_000] {
+            target.apply(PASTE, &json!({"text":text,"x_nm":x,"y_nm":0,"expected_revision":target.revision()})).unwrap();
+            assert_eq!(target.project().unwrap().asset_payloads, project.asset_payloads);
+            let inventory = crate::library::sources::inventory::Inventory::for_browser(target.project().unwrap()).unwrap();
+            assert_eq!(inventory.entries().filter(|e| e.item.model().is_some()).count(), 1);
+        }
+    }
+
     /// Review of #896: same source text, different resolved model bytes must not reuse the
     /// library pin, and the same model bytes must give byte-identical output.
     #[test]

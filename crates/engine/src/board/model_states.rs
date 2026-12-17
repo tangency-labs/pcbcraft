@@ -150,6 +150,8 @@ pub struct ModelPlacement {
     pub rotation: u16,
     pub bottom: bool,
     pub alignment: Option<Alignment>,
+    /// Imported KiCad body angles describe the inverse of the native alignment rotation.
+    pub kicad_rotation: bool,
     /// Per-instance scale, applied in the STEP file frame before alignment.
     pub scale_ppm: Option<super::footprint_assets::Axes>,
 }
@@ -200,7 +202,7 @@ pub struct Job {
 
 /// Adapt an already verified footprint payload for the shared STEP reader. This transient
 /// identity grants no library publication rights and never opens the source locator.
-fn packaged_record(asset: &super::footprint_assets::Asset, size: usize) -> ModelRecord {
+pub(crate) fn packaged_record(asset: &super::footprint_assets::Asset, size: usize) -> ModelRecord {
     use crate::library::parts::{Geometry, GeometryKind, MODEL_FORMAT};
     ModelRecord {
         format: MODEL_FORMAT.into(),
@@ -248,7 +250,7 @@ impl Project {
             });
             let rotation_mdeg = body.rotation_mdeg.map(|r| crate::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z });
             let alignment = Some(Alignment { offset: body.offset, rotation_mdeg });
-            group.placements.push(ModelPlacement { alignment, scale_ppm: body.scale_ppm, ..placement });
+            group.placements.push(ModelPlacement { alignment, kicad_rotation: true, scale_ppm: body.scale_ppm, ..placement });
         }
         placed
     }
@@ -306,6 +308,7 @@ impl Project {
                 bottom: footprint.bottom,
                 alignment: None,
                 scale_ppm: None,
+                kicad_rotation: false,
             };
             let (record, alignment, embedded) = match package.and_then(|p| p.model.as_ref()) {
                 Some(ModelBinding::NoBody {}) => {

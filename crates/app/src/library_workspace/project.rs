@@ -254,7 +254,7 @@ impl PcbApp {
         };
         if !cache.snapshot.upgrade().is_some_and(|previous| Arc::ptr_eq(&previous, &snapshot)) {
             cache.draft = None;
-            cache.inventory = Some(Inventory::from_project(&snapshot).map(Arc::new));
+            cache.inventory = Some(Inventory::for_browser(&snapshot).map(Arc::new));
             cache.snapshot = Arc::downgrade(&snapshot);
         }
         cache.inventory.clone().ok_or_else(|| "Project inventory is unavailable".to_owned())?

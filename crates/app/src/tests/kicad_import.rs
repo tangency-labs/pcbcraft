@@ -339,6 +339,50 @@ fn desktop_embeds_step_only_for_the_selected_import() {
     click_handle(&mut h, "file:import:kicad:choose");
     finish_file(&mut h);
     assert_eq!(h.state().session.project().unwrap().placed_models().len(), 1);
+    let inventory = h.state().project_library_inventory().unwrap();
+    let entry = inventory.entries().find(|entry| entry.item.model().is_some()).unwrap();
+    assert_eq!(entry.item.name, "body.step");
+    assert!(entry.used_by.contains("H1"));
+    assert_eq!(inventory.project_collection(&entry.item.key.library), "3D models");
+    let model = entry.item.model().unwrap();
+    assert!(h.state().session.project().unwrap().embedded_model_bytes(&model).is_some());
     h.state_mut().pick_kicad_source();
     assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Options { embed: false, .. })));
+}
+
+#[test]
+fn copy_and_expand_include_the_entire_import_report() {
+    use crate::kicad_import_ui::Status;
+    let mut h = harness();
+    let mut report = pcbcraft_engine::kicad_import::Report::default();
+    for index in 0..60 {
+        report.note(&format!("Item {index:02}"));
+    }
+    report.note("Item 59");
+    h.state_mut().dialog = Dialog::KiCadImport(Status::Imported(report));
+    h.run();
+    let compact = shell::dialog_rect(&h.ctx, "kicad_import").unwrap();
+    h.get_by_label("Copy report").click();
+    let mut copied = None;
+    for _ in 0..3 {
+        h.step();
+        for command in &h.output().platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = command {
+                copied = Some(text.clone());
+            }
+        }
+    }
+    let copied = copied.unwrap();
+    assert_eq!(copied.lines().count(), 62);
+    assert!(copied.ends_with("Item 59 (2×)"));
+    h.get_by_label("Expand").click();
+    h.run();
+    let large = shell::dialog_rect(&h.ctx, "kicad_import").unwrap();
+    assert!(large.width() > compact.width() && large.height() > compact.height(), "{large:?} {compact:?}");
+    h.get_by_label("Restore").click();
+    h.run();
+    assert_eq!(shell::dialog_rect(&h.ctx, "kicad_import").unwrap().size(), compact.size());
+    h.get_by_label("Close").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
 }

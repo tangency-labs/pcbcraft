@@ -21,6 +21,7 @@ pub struct Inventory {
     entries: BTreeMap<Key, Entry>,
     parts: BTreeMap<Reference, Arc<ResolvedPart>>,
     names: BTreeMap<String, String>,
+    packaged_library: Option<String>,
     imported_collections: BTreeMap<String, &'static str>,
 }
 
@@ -31,6 +32,9 @@ impl Inventory {
         let mut catalog = registered.clone();
         let mut groups = BTreeMap::<String, Vec<Item>>::new();
         for entry in self.entries() {
+            if self.packaged_library.as_ref() == Some(&entry.item.key.library) {
+                continue;
+            }
             groups.entry(entry.item.key.library.clone()).or_default().push(entry.item.clone());
         }
         for (library, items) in groups {
@@ -100,6 +104,56 @@ impl Inventory {
             for key in baseline.package_keys() {
                 let definition = project.board.definitions.get(&key).ok_or("Missing accepted board package")?;
                 inventory.insert(Definition::Footprint(definition.clone()), "Accepted board history")?;
+            }
+        }
+        Ok(inventory)
+    }
+
+    /// Include read-only STEP previews without creating library pins or draft dependencies.
+    ///
+    /// # Errors
+    /// Returns the inventory error if saved definitions conflict.
+    pub fn for_browser(project: &Project) -> Result<Self, String> {
+        let mut inventory = Self::from_project(project)?;
+        let mut library = "packaged-step".to_owned();
+        let mut suffix = 0;
+        while inventory.entries.keys().any(|key| key.library == library) {
+            suffix += 1;
+            library = format!("packaged-step-{suffix}");
+        }
+        let mut records = BTreeMap::new();
+        for entry in inventory.entries() {
+            let Some(fp) = entry.item.footprint() else { continue };
+            for asset in crate::persistence::assets::footprint_models(&fp) {
+                let Some(bytes) = project.asset_payload(&asset.path) else { continue };
+                // Aliases of one file share a row and all their reference designators.
+                let (_, refs) = records.entry(asset.sha256.clone()).or_insert_with(|| {
+                    let mut record = crate::board::model_states::packaged_record(asset, bytes.len());
+                    record.library.clone_from(&library);
+                    if let Some(name) = fp
+                        .imported_body_models
+                        .iter()
+                        .find(|body| body.asset.as_ref() == Some(&asset.id))
+                        .and_then(|body| body.source_path.as_deref())
+                        .and_then(|path| path.rsplit(['/', '\\']).next())
+                    {
+                        let name = name.trim().chars().take(64).collect::<String>();
+                        if !name.is_empty() && !name.chars().any(char::is_control) {
+                            record.name = name.trim_end().into();
+                        }
+                    }
+                    (Arc::new(record), BTreeSet::new())
+                });
+                refs.extend(entry.used_by.iter().cloned());
+            }
+        }
+        if !records.is_empty() {
+            inventory.imported_collections.insert(library.clone(), "3D models");
+            inventory.packaged_library = Some(library);
+            for (record, refs) in records.into_values() {
+                for reference in refs {
+                    inventory.insert(Definition::Model(record.clone()), &reference)?;
+                }
             }
         }
         Ok(inventory)

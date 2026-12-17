@@ -548,6 +548,12 @@ impl Fragment {
             if next.assignment_definition(&copy.key()).is_some_and(|existing| existing != definition) {
                 return Err(invalid("copied footprint conflicts with a pinned definition of the same identity/revision"));
             }
+            for asset in crate::persistence::assets::footprint_models(definition) {
+                if let Some(bytes) = self.project.asset_payloads.get(&asset.path) {
+                    crate::persistence::assets::insert_model(Arc::make_mut(&mut next.asset_payloads), &asset.sha256, bytes.clone())
+                        .map_err(invalid)?;
+                }
+            }
             if next.board_target().is_some() {
                 let board = Arc::make_mut(&mut next.board);
                 board.definitions.insert(copy.key(), definition.clone());

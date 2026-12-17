@@ -163,7 +163,13 @@ impl Bodies {
 /// The reader has applied the source frame. Apply T · Rz · side · alignment
 /// in board/1 millimetres, then recenter exactly as for the substrate.
 fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
-    let alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
+    let mut alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
+    if p.kicad_rotation {
+        // KiCad's Rz(-z) · Ry(-y) · Rx(-x) is the transpose of the native
+        // Rx(x) · Ry(y) · Rz(z). The offset stays in the footprint frame.
+        let axes = alignment.axes;
+        alignment.axes = std::array::from_fn(|i| std::array::from_fn(|j| axes[j][i]));
+    }
     let transform = pcbcraft_board_solid::assembly::component_pose(p.position, p.rotation, p.bottom, thickness, &alignment);
     let [x, y, z] = transform.axes.map(|[x, y, z]| Vec3::new(x, y, z));
     let [tx, ty, tz] = transform.translation_nm.map(|v| v as f64 * 1e-6);
@@ -184,11 +190,21 @@ fn kicad_import_builds_component_surfaces_offline() {
         r#"(kicad_pcb (version 20260206)
         (footprint "Demo:Body" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
           (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
-          (model "body.step")))"#,
+          (model "body.step" (rotate (xyz -90 0 0)))))"#,
     )
     .unwrap();
     let project = import_with_models(&path, None, None, Some(&EmbedStep::default())).unwrap().project;
     source.close().unwrap();
+    let mut placement = project.placed_models()[0].placements[0];
+    let zero = Vec3::new(0., 0., 0.);
+    let transform = pose(placement, 1_600_000, zero);
+    let up = transform(Vec3::new(0., 1., 0.)) - transform(zero);
+    assert!((up.z - 1.).abs() < 1e-9);
+    // A compound rotation distinguishes reversing the signs from reversing the order as well.
+    placement.alignment.as_mut().unwrap().rotation_mdeg = Some(pcbcraft_engine::library::parts::RotationMdeg { x: 20_000, y: 30_000, z: 40_000 });
+    let transform = pose(placement, 1_600_000, zero);
+    let axis = transform(Vec3::new(1., 0., 0.)) - transform(zero);
+    assert!((axis.x - 0.663413948).abs() < 1e-8 && (axis.y + 0.556670399).abs() < 1e-8 && (axis.z - 0.5).abs() < 1e-8);
     let stock = BoardMesh { positions_nm: vec![[0; 3], [20_000_000, 20_000_000, 1_600_000]], triangles: Vec::new() };
     let bodies = Bodies::build(&project, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});
     assert_eq!(bodies.skipped, 0);

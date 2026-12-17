@@ -227,8 +227,18 @@ containing the `.3dshapes` directories. **Use this folder by default** saves
 that choice after a successful import. Custom variables still use their own
 folders, and each import asks separately before copying models.
 
-Only local `.step` and `.stp` files are embedded. Absolute model paths,
+Configured folders can include network shares accessible to your account.
+Only `.step` and `.stp` files are embedded. Absolute model paths,
 parent traversal and symbolic links below the selected roots remain unresolved.
+This also applies to reference-only imports, even for links pointing inside
+the folder. Use a direct path to the file instead.
+
+Open **Project → 3D models** in the library browser to preview embedded
+files and see which footprints use them. The project lists identical files
+once, while each placement retains its own scale, rotation and offset.
+In the import report, **Expand** makes room for longer entries and
+**Copy report** includes all entries, even those outside the visible area.
+
 Each imported STEP file is limited to 8 MiB. Embedded models share a 256 MiB
 project budget separate from reference images. An import also reads at most
 256 MiB of source models, including files on omitted footprints. The report
