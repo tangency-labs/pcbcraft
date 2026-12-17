@@ -24,6 +24,9 @@ undo step as creation; inspection reports authored zone records and current net
 identity state. These commands do not create conductive fill. `pcb.add_zone`
 adds the new zone's UUID to its result as `zone_id`; `pcb.set_zone` and
 `pcb.delete_zones` take that ID.
+`pcb.split_zone`, `pcb.subtract_from_zone`, `pcb.merge_zones` and `pcb.copy_zone`
+change whole outlines and list the `changed`, `created` and `removed` zone UUIDs
+under `zones` in their result.
 
 `pcb.inspect_zone_fill` reports the current fill without starting a pour. With
 `geometry: true` it also returns each zone's filled copper as outer loops and
@@ -306,7 +309,9 @@ published. Previewing loop removals requires both `dry_run: true` and
 planning removals); with `dry_run` true, revision and history stay unchanged and
 nothing is published. When either `remove_loops` or `dry_run` is true, callers
 must omit `replacements` and `via_moves` completely, including empty arrays,
-because loop removal would treat displaced copper as old copper.
+because loop removal would treat displaced copper as old copper. `remove_loops: true`
+cannot be combined with `corner_radius_nm` either, because loop removal does not
+follow arcs.
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a

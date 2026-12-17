@@ -1199,6 +1199,63 @@ fn right_angle_corners_are_a_choice_while_routing() {
     assert!(routed.iter().any(|track| (track.start.x_nm - track.end.x_nm).abs() == (track.start.y_nm - track.end.y_nm).abs()), "{routed:?}");
 }
 
+/// The corner radius of the route tool follows the key, the wheel with Alt held and the ribbon
+/// field while routing. The committed track has the arcs, in one undo step, and the pair tool
+/// keeps its own radius.
+#[test]
+fn a_track_rounds_its_corners_while_routing() {
+    let mut h = routable();
+    click(&mut h, "Layout");
+    click(&mut h, "Route tracks on the active copper layer");
+    let start = Point { x_nm: 2_540_000, y_nm: 2_540_000 };
+    let at = |x: i64, y: i64| Point { x_nm: start.x_nm + x * 1_270_000, y_nm: start.y_nm + y * 1_270_000 };
+    let radius = |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.corner_radius.requested();
+    click_route(&mut h, start);
+    click_route(&mut h, at(4, 0));
+    assert_eq!(radius(&h), None);
+    h.key_press(Key::Period);
+    h.run();
+    let first = radius(&h).expect("a step up from sharp corners rounds them");
+    let zoom = h.state().views.active.camera.zoom();
+    // A click in a test takes the pointer away again; the wheel needs it over the canvas.
+    let pointer = self::at(&h, at(6, 1));
+    h.hover_at(pointer);
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., 1.),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::ALT,
+    });
+    h.run();
+    assert!(radius(&h).unwrap() > first);
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
+    h.key_press(Key::Comma);
+    h.run();
+    assert_eq!(radius(&h), Some(first));
+    h.state_mut().views.active.board.tracks.corner_radius.select(500_000).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.corner_radius_text, pcbcraft_chrome::units::edit_label(500_000, h.state().preferences.units));
+    click_route(&mut h, at(7, 3));
+    let revision = h.state().session.revision();
+    h.key_press(Key::Enter);
+    for _ in 0..300 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+    }
+    assert_eq!(h.state().message, None);
+    let arcs = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().to_vec();
+    assert_eq!(arcs.len(), 1, "the corner at the second vertex");
+    assert!((arcs[0].radius_squared_nm2().unwrap() as f64).sqrt().round() == 500_000.);
+    assert_eq!(h.state().views.active.board.tracks.pair.size(crate::board_tracks::pair::Size::Radius), 0);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().is_empty());
+}
+
 /// While a route, a copper line or a zone outline is being drawn, Backspace still removes its
 /// last vertex and leaves a board selection and everything else in place.
 #[test]
@@ -9614,6 +9671,20 @@ fn circular_board_alt_pickup_is_optional_and_returns_to_normal() {
     circular_hover_modifiers(&mut h, edge, alt);
     assert!(h.state().views.active.board.tracks.radius.active);
     assert!(!h.state().views.active.board.tracks.radius.approaching(), "Alt starts the arc at the existing head without a separate entry click");
+    // Alt with the wheel still changes the corner radius, not the zoom.
+    let zoom = h.state().views.active.camera.zoom();
+    for (delta, rounds) in [(1., true), (-1., false)] {
+        h.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0., delta),
+            phase: egui::TouchPhase::Move,
+            modifiers: alt,
+        });
+        h.run();
+        assert_eq!(h.state().views.active.board.tracks.corner_radius.requested().is_some(), rounds);
+    }
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
     assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
     circular_hover_modifiers(&mut h, Point { x_nm: 2_000_000, y_nm: -10_000_000 }, Modifiers::NONE);
     assert!(h.state().views.active.board.tracks.tool);

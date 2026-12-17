@@ -138,6 +138,14 @@ pub struct OutlineDimensionPlan {
     pub after: Vec<Point>,
 }
 
+impl BoardView<'_> {
+    /// Validate an outline edit against this board using the same planner as the command.
+    /// No project data, revision or undo history changes while the editor previews a value.
+    pub fn preview_outline_dimension(self, drawing: Uuid, edit: DimensionEdit) -> Result<OutlineDimensionPlan, CommandError> {
+        plan_outline_dimension(self.project(), self, drawing, edit).map(|(plan, _)| plan)
+    }
+}
+
 /// The integer length of segment `(a, b)`, rounded to the nearest nanometre.
 pub fn segment_length_nm(a: Point, b: Point) -> i64 {
     let dx = (i128::from(b.x_nm) - i128::from(a.x_nm)) as f64;
@@ -486,6 +494,85 @@ impl Session {
                 "after": plan.after
             }
         }))
+    }
+}
+
+impl BoardView<'_> {
+    /// Project a solved radius onto the existing pair of semicircles, keeping the centre,
+    /// seam direction and winding. The caller commits these points with the original arcs
+    /// through the revision-checked drawing command.
+    pub fn preview_circle_radius(self, id: Uuid, radius_nm: i64) -> Result<Drawing, String> {
+        use crate::board::{circular_guide::drawing_geometry, geometry::arcs_meet};
+        let mut data = Drawings::capture(self);
+        let layers: BTreeSet<_> = self.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
+        let item = data.items.iter_mut().find(|d| d.id == id && layers.contains(&d.layer)).ok_or("Select a board outline circle.")?;
+        let (center, old) = drawing_geometry(item).ok_or("Expected a circle made of two semicircles.")?;
+        if !(1..=MAX_CENTER_NM).contains(&radius_nm) {
+            return Err("The radius is outside the board coordinate range.".into());
+        }
+        for p in &mut item.points {
+            *p = offset_along_edge(center, *p, radius_nm).ok_or("The circle extends beyond the board coordinate range.")?;
+        }
+        let (_, new) = drawing_geometry(item).ok_or("The circle cannot be represented at this size.")?;
+        if center.x_nm.abs().max(center.y_nm.abs()) as f64 + new > MAX_CENTER_NM as f64 {
+            return Err("The circle extends beyond the board coordinate range.".into());
+        }
+        let candidate = item.clone();
+        data.validate(self.project())?;
+        // Check both exact semicircles and reject a change of nesting even if an edit
+        // jumps entirely past a neighbouring cutout without touching its final position.
+        let others = data.items.iter().filter(|d| d.id != id && layers.contains(&d.layer) && !d.is_anchored());
+        let owned: Vec<_> = self.footprint_outline().collect();
+        for other in others.chain(&owned) {
+            let n = other.points.len();
+            for (i, &start) in other.points.iter().enumerate() {
+                if !other.closed && i + 1 == n {
+                    break;
+                }
+                let end = other.points[(i + 1) % n];
+                let distance = ((start.x_nm - center.x_nm) as f64).hypot((start.y_nm - center.y_nm) as f64);
+                let contact = candidate.arcs.iter().any(|a| {
+                    let half = ArcEdge { center, start: candidate.points[a.edge], end: candidate.points[1 - a.edge], direction: a.direction };
+                    match other.arcs.iter().find(|arc| arc.edge == i) {
+                        Some(arc) => arcs_meet(half, ArcEdge { center: arc.center, start, end, direction: arc.direction }),
+                        None => segment_meets_arc(start, end, half),
+                    }
+                });
+                if contact || (distance < old) != (distance < new) {
+                    return Err("This diameter would cross or touch another outline or cutout.".into());
+                }
+            }
+        }
+        Ok(candidate)
+    }
+}
+
+impl Drawing {
+    /// Return a validated centerline for one authored circular edge, including a
+    /// closing edge. Use the actual sweep for picking and disposable display meshes.
+    pub fn arc_geometry(&self, arc: &super::DrawingArc) -> Result<crate::board::arc::geometry::ArcGeometry, String> {
+        let start = *self.points.get(arc.edge).ok_or("Missing arc start.")?;
+        let end = *self.points.get(arc.edge + 1).or_else(|| self.points.first().filter(|_| self.closed)).ok_or("Missing arc end.")?;
+        crate::board::arc::geometry::ArcGeometry::from_edge(ArcEdge { center: arc.center, start, end, direction: arc.direction })
+    }
+
+    /// The analytic stroke of a standalone arc, excluding closed circles and compound paths.
+    pub fn single_arc(&self) -> Option<crate::board::arc::geometry::ArcGeometry> {
+        if self.closed || self.points.len() != 2 || self.arcs.len() != 1 {
+            return None;
+        }
+        self.arc_geometry(&self.arcs[0]).ok()
+    }
+
+    /// Validate the solver's rounded endpoints under the same model rules as SET_DRAWING.
+    pub fn with_segment_ends(&self, edge: usize, ends: [Point; 2]) -> Result<Self, String> {
+        if self.closed || self.is_anchored() || (!self.arcs.is_empty() && self.single_arc().is_none()) {
+            return Err("Select an individual line or arc.".into());
+        }
+        let mut next = self.clone();
+        next.points.get_mut(edge..).and_then(|rest| rest.get_mut(..2)).ok_or("Missing segment.")?.copy_from_slice(&ends);
+        next.validate()?;
+        Ok(next)
     }
 }
 
