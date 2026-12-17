@@ -4,7 +4,7 @@
 //! (the same source of truth used by `pcb.inspect_zone_fill`) without mutating board documents,
 //! revision, undo history or selection state.
 use crate::{board_appearance, board_net_choice::net_choices, editor_view::ViewId};
-use egui::{Color32, Event, Id, Key, Modifiers, Rect, Ui};
+use egui::{Color32, Event, Id, Key, Rect, Ui};
 use pcbcraft_chrome::{controls, pour_inspector as chrome, shell, workspace};
 use pcbcraft_engine::board::{
     fill::{Fill, ZoneMetrics, summarize_fill},
@@ -331,14 +331,15 @@ impl State {
     }
 }
 
-/// Remove every Pour Inspector-owned vertical arrow press from `input` in event order and return
-/// its step direction (`true` for Down, `false` for Up). Unrelated events, Ctrl/Cmd chords, and
-/// key releases stay in `input.events`.
+/// Remove every Pour Inspector-owned unmodified vertical arrow press from `input` in event order
+/// and return its step direction (`true` for Down, `false` for Up). Modified arrow chords
+/// (`Shift`, `Alt`, `Ctrl`/`Cmd`, and combinations), unrelated events, and key releases stay in
+/// `input.events`.
 fn consume_vertical_steps(input: &mut egui::InputState) -> Vec<bool> {
     let mut steps = Vec::new();
     input.events.retain(|event| {
         if let Event::Key { key: key @ (Key::ArrowDown | Key::ArrowUp), pressed: true, modifiers, .. } = *event
-            && modifiers.matches_logically(Modifiers::NONE)
+            && modifiers.is_none()
         {
             steps.push(key == Key::ArrowDown);
             return false;
@@ -372,7 +373,7 @@ impl crate::PcbApp {
 pub(crate) mod tests {
     use super::*;
     use crate::PcbApp;
-    use egui::accesskit::Toggled;
+    use egui::{Modifiers, accesskit::Toggled};
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -787,9 +788,42 @@ pub(crate) mod tests {
         assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
 
-        // Confirm `canvas_point` genuinely arms `board_nudge` when Pour Inspector is collapsed:
-        // reopening and collapsing Pour Inspector yields ArrowDown to `board_nudge`, moving the
-        // selected footprint without stepping the Pour Inspector highlight.
+        // While Pour Inspector is expanded, modified vertical shortcuts (Shift+Up for ten-grid
+        // nudge, Alt+Down for tenth-grid nudge, and Shift+Alt) must pass through untouched without
+        // stepping the highlighted pour.
+        let grid_nm = h.state().views.active.camera.snap_nm();
+        h.state_mut().views.active.board.pour_inspector.set_open(true);
+        h.state_mut().views.active.board.selection.insert(fp_id.clone());
+        h.hover_at(canvas_point);
+        h.run();
+        h.key_press(Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+        assert_eq!(fp_pos(&h), fp_pos_before);
+
+        h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowUp);
+        h.run();
+        let after_shift_up = Point { x_nm: fp_pos_before.x_nm, y_nm: fp_pos_before.y_nm - 10 * grid_nm };
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+        assert_eq!(fp_pos(&h), after_shift_up, "Shift+Up must invoke board_nudge ten-grid step");
+
+        h.key_press_modifiers(Modifiers::ALT, Key::ArrowDown);
+        h.run();
+        let after_alt_down = Point { x_nm: after_shift_up.x_nm, y_nm: after_shift_up.y_nm + (grid_nm + 5) / 10 };
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+        assert_eq!(fp_pos(&h), after_alt_down, "Alt+Down must invoke board_nudge tenth-grid step");
+
+        h.key_press_modifiers(Modifiers::SHIFT | Modifiers::ALT, Key::ArrowDown);
+        h.run();
+        assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), Some(PourKey { zone: zone_a, layer: top }));
+        assert_eq!(fp_pos(&h), after_alt_down, "Shift+Alt+Down must neither step pours nor nudge");
+
+        // Confirm `canvas_point` genuinely arms `board_nudge` for plain arrows when Pour Inspector
+        // is collapsed: reopening and collapsing Pour Inspector yields ArrowDown to `board_nudge`,
+        // moving the selected footprint without stepping the Pour Inspector highlight.
+        let pos_before_collapsed_nudge = fp_pos(&h);
+        h.state_mut().views.active.board.pour_inspector.set_open(false);
+        h.run();
         h.state_mut().views.active.board.pour_inspector.set_open(true);
         h.run();
         h.get_by_label("Collapse Pour Inspector").click();
@@ -802,7 +836,7 @@ pub(crate) mod tests {
         h.key_press(Key::ArrowDown);
         h.run();
         assert_eq!(h.state().views.active.board.pour_inspector.active_highlight(), None);
-        assert_ne!(fp_pos(&h), fp_pos_before, "collapsed Pour Inspector must yield ArrowDown to board_nudge");
+        assert_ne!(fp_pos(&h), pos_before_collapsed_nudge, "collapsed Pour Inspector must yield ArrowDown to board_nudge");
     }
 
     /// When an enclosing `Ui` is disabled (such as behind a window, arrangement, or rule dialog
@@ -957,19 +991,25 @@ pub(crate) mod tests {
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
     }
 
-    /// `consume_vertical_steps` removes every inspector-owned vertical press (including repeats)
-    /// in event order while preserving releases, Ctrl/Cmd chords, horizontal arrows and non-key
-    /// events.
+    /// `consume_vertical_steps` removes every unmodified vertical press (including repeats) in
+    /// event order while preserving releases, Shift/Alt/Shift+Alt/Ctrl/Cmd vertical chords,
+    /// horizontal arrows and non-key events in their original order.
     #[test]
     fn consume_vertical_steps_preserves_releases_and_unrelated_events() {
         let key_event = |key, pressed, repeat, modifiers| Event::Key { key, physical_key: None, pressed, repeat, modifiers };
         let mut input = egui::InputState::default();
         input.events = vec![
+            key_event(Key::ArrowUp, true, false, Modifiers::SHIFT),
             key_event(Key::ArrowDown, true, false, Modifiers::NONE),
             key_event(Key::ArrowDown, false, false, Modifiers::NONE),
+            key_event(Key::ArrowDown, true, false, Modifiers::ALT),
             key_event(Key::ArrowLeft, true, false, Modifiers::NONE),
             key_event(Key::ArrowUp, true, false, Modifiers::CTRL),
+            key_event(Key::ArrowDown, true, false, Modifiers::SHIFT | Modifiers::ALT),
+            key_event(Key::ArrowUp, true, false, Modifiers::COMMAND),
+            key_event(Key::ArrowUp, true, false, Modifiers::MAC_CMD),
             key_event(Key::ArrowUp, true, true, Modifiers::NONE),
+            key_event(Key::ArrowUp, true, false, Modifiers::SHIFT | Modifiers::ALT),
             key_event(Key::ArrowUp, false, false, Modifiers::NONE),
             Event::Text("keep".to_owned()),
         ];
@@ -978,9 +1018,15 @@ pub(crate) mod tests {
         assert_eq!(
             input.events,
             vec![
+                key_event(Key::ArrowUp, true, false, Modifiers::SHIFT),
                 key_event(Key::ArrowDown, false, false, Modifiers::NONE),
+                key_event(Key::ArrowDown, true, false, Modifiers::ALT),
                 key_event(Key::ArrowLeft, true, false, Modifiers::NONE),
                 key_event(Key::ArrowUp, true, false, Modifiers::CTRL),
+                key_event(Key::ArrowDown, true, false, Modifiers::SHIFT | Modifiers::ALT),
+                key_event(Key::ArrowUp, true, false, Modifiers::COMMAND),
+                key_event(Key::ArrowUp, true, false, Modifiers::MAC_CMD),
+                key_event(Key::ArrowUp, true, false, Modifiers::SHIFT | Modifiers::ALT),
                 key_event(Key::ArrowUp, false, false, Modifiers::NONE),
                 Event::Text("keep".to_owned()),
             ]
