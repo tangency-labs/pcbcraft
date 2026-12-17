@@ -128,9 +128,12 @@ Custom Windows builds must be x64 MSVC executables compatible with the presentin
 The separate `Fuzz` workflow fuzzes the Altium ASCII reader
 (`crates/altium-ascii`) for one hour each week, and for a chosen number of seconds
 when started by hand. It never runs on pull requests. The harness in
-`crates/altium-ascii/fuzz` is its own Cargo workspace, so the main lock file and
-workspace tests are unchanged; it needs nightly Rust and `cargo-fuzz`. A run fails
-on a panic, a broken reader property, an input that takes over 10 seconds, a single
+`crates/altium-ascii/fuzz` has its own Cargo workspace and needs nightly Rust and
+`cargo-fuzz`. Main workspace commands do not build the fuzz package, and the main
+lock file is unchanged. `cargo test --workspace` now runs the reader's regression
+tests in `crates/altium-ascii/tests/fuzz_regressions.rs`.
+
+A fuzz run fails on a panic, a broken reader property, an input that takes over 10 seconds, a single
 allocation over 256 MiB or more than 2 GiB in use, and uploads the failing input.
 The seed corpus is synthetic. Failing inputs belong in
 `crates/altium-ascii/fuzz/regressions`, where the ordinary test run checks them
