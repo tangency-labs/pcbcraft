@@ -349,7 +349,7 @@ impl PcbApp {
         let selected = |key: &str| params[key].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok());
         let (kind, name) = if id == EXPORT_ASSEMBLY {
             let variant = selected("variant").and_then(|id| project.assembly_variants().iter().find(|v| v.id == id));
-            (Kind::Assembly, assembly::archive_name(&project.name, variant.map(|v| v.name.as_str())))
+            (Kind::Assembly, assembly::archive_name(project, variant))
         } else {
             let recipe = selected("recipe").and_then(|id| project.output_recipes().iter().find(|r| r.id == id));
             let stem =
