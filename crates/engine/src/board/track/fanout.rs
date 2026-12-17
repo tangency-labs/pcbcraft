@@ -276,6 +276,7 @@ struct Planner<'q> {
     overlay: Overlay<'q>,
     /// Stable pad and obstacle descriptions for signal escapes only.
     escape_obstacles: BTreeMap<Uuid, String>,
+    drills: Option<escape::Drills>,
     outline: Outline,
     copper: Vec<Uuid>,
     /// Inner-layer zones as (net, zone index into the board's zones).
@@ -330,6 +331,7 @@ impl<'q> Planner<'q> {
             query,
             overlay: query.overlay(),
             escape_obstacles: BTreeMap::new(),
+            drills: None,
             outline: view.outline_edges(),
             copper,
             planes,
@@ -571,6 +573,11 @@ impl<'q> Planner<'q> {
             return block("rule_area", area, None, None);
         }
         for (contour, layers) in via.map(|v| (v, &self.copper[..])).into_iter().chain([(stub, std::slice::from_ref(&layer))]) {
+            if let Some(drills) = &self.drills
+                && let Some(block) = drills.check_copper(self.query, pad, contour, at)
+            {
+                return Ok(Some(block));
+            }
             let probe = self.overlay.probe(contour, layers, Some(ObstacleId::Source(pad)))?;
             let mut spacing = None;
             for decision in &probe.decisions {

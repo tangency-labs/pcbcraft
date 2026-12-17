@@ -1,7 +1,10 @@
 //! Ordered surface-channel and through-via signal escapes. The plane planner supplies
 //! pad addressing, rules, candidate checking, overlay and resumable job machinery.
 use super::*;
+
+mod drills;
 use crate::board::setup::CopperRole;
+pub(super) use drills::Drills;
 
 /// Escape explicitly selected surface pads to a usable routing layer and open endpoint.
 pub const ESCAPE_PADS: &str = "pcb.escape_pads";
@@ -103,6 +106,21 @@ impl Planner<'_> {
         if objects.len() > 1 || pad.layers.len() != 1 {
             return refuse("through_hole", format!("{name} already spans several copper layers"));
         }
+        // An island can lend a net to an otherwise unused land. Require the pad's own
+        // board assignment (including board-local nets), not an inherited net or UUID.
+        let placed = view.footprint(footprint);
+        let assignment = placed.as_ref().and_then(|fp| fp.pads.iter().find(|p| p.number == number)).and_then(|p| p.net_membership);
+        let project = view.project();
+        let marked = crate::board::Pad::parse(footprint, number)
+            .and_then(|address| project.board.component_pin_for(address))
+            .and_then(|(component, pin)| project.component_terminal(component, pin))
+            .is_some_and(|terminal| project.has_no_connect(terminal));
+        if marked || (assignment.is_none() && view.placement(footprint).is_some_and(|fp| fp.unconnected_pads.iter().any(|p| p == number))) {
+            return refuse("unconnected", format!("{name} is intentionally unconnected; pick a signal pad instead"));
+        }
+        if assignment.is_none() {
+            return refuse("unassigned", format!("{name} has no assigned signal; assign a board net before escaping it"));
+        }
         let pad_layer = pad.layers[0];
         let routing_layers: Vec<_> = self
             .copper
@@ -130,7 +148,7 @@ impl Planner<'_> {
             return refuse("dimensions", "track width outside the permitted range".into());
         }
         let gap = hard.clearance_nm.max(self.values.clearance_nm);
-        let footprint_at = view.footprint(footprint).map_or(center, |placed| placed.position);
+        let footprint_at = placed.map_or(center, |placed| placed.position);
         let fp_bounds = self.footprint_pad_bounds(footprint, pad_layer).unwrap_or(bounds);
         let candidate_dirs = directions(request.direction, center, footprint_at);
         if candidate_dirs.is_empty() {
@@ -224,6 +242,13 @@ impl Planner<'_> {
                         first_block.get_or_insert(block);
                         continue;
                     }
+                    let drill = Contour::capsule(via_at, via_at, drill_nm as f64 / 2.);
+                    if let Some(drills) = &self.drills
+                        && let Some(block) = drills.check_drill(self, index, &drill, via_at)?
+                    {
+                        first_block.get_or_insert(block);
+                        continue;
+                    }
                     // Found a clear via spot; now find a clear exit segment on a usable routing layer.
                     let exit_len = diameter_nm as f64 / 2. + gap as f64 + width_nm as f64 / 2.;
                     let mut chosen_exit = None;
@@ -264,6 +289,9 @@ impl Planner<'_> {
                     let via = through_via(via_at, diameter_nm, drill_nm)?;
                     let stub = Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: via_at };
                     let exit_track = Track { id: crate::fresh_id()?, locked: false, layer: exit_layer, width_nm, start: via_at, end: endpoint };
+                    if let Some(drills) = &mut self.drills {
+                        drills.stage(index, drill, &name);
+                    }
                     self.add_escape_obstacle(index, "planned via", via_contour, self.copper.clone())?;
                     self.add_escape_obstacle(index, "planned track", stub_contour, vec![pad_layer])?;
                     self.add_escape_obstacle(index, "planned exit track", exit_contour, vec![exit_layer])?;
@@ -324,6 +352,7 @@ pub(super) async fn prepare(
 ) -> Result<Prepared, CommandError> {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let mut planner = Planner::new(query, view, canceled)?;
+    planner.drills = Drills::new(view, query);
     if planner.outline.polygons.is_empty() {
         return Err(CommandError::Unavailable("Signal escape needs a closed Board Outline.".into()));
     }

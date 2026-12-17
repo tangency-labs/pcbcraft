@@ -514,10 +514,9 @@ fn raised_limits_accept_the_last_good_value_and_refuse_the_next() {
     assert_eq!(project.validate_no_connects(), Err("No-connect intent exceeds its terminal or project limits.".to_string()));
 }
 
-/// The second stub clears the first stub, but not its unpublished continuation.
-#[test]
-fn escape_pads_names_the_same_reserved_channel_on_replay_and_apply() {
-    use crate::{ADD_DRAWING, ESCAPE_PADS, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
+/// Two single-land components; the first optionally has no assigned net.
+fn escape_fixture(first: Option<&str>, second_x: i64) -> (Session, Json) {
+    use crate::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     let mut grid = footprint(1, 0);
@@ -528,13 +527,15 @@ fn escape_pads_names_the_same_reserved_channel_on_replay_and_apply() {
     grid["graphics"][0]["height_nm"] = json!(600_000);
     assert_eq!(load(&mut session, symbol(1), grid, part(1)), json!([]));
     let resolved = session.execute(sources::RESOLVE_PART, &json!({"library":"grid","definition":"bga-1024","definition_revision":1})).unwrap();
-    for (name, x, bx, by) in [("A", 0, 0, 0), ("B", 38_100_000, 1_150_000, 670_000)] {
+    for (name, x, bx, by) in [(first, 0, 0, 0), (Some("B"), 38_100_000, second_x, 670_000)] {
         apply(
             &mut session,
             PLACE_PART,
             json!({"library":"grid","definition":"bga-1024","definition_revision":1,"definition_digest":resolved["digest"],"x_nm":x,"y_nm":0}),
         );
-        apply(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":x-10_160_000,"y_nm":-5_080_000}));
+        if let Some(name) = name {
+            apply(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":x-10_160_000,"y_nm":-5_080_000}));
+        }
         let id = session.project().unwrap().components().last().unwrap().id();
         apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":id,"x_nm":bx,"y_nm":by}));
     }
@@ -546,15 +547,65 @@ fn escape_pads_names_the_same_reserved_channel_on_replay_and_apply() {
     let mut fps: Vec<_> = view.footprints().collect();
     fps.sort_by_key(|fp| fp.position.x_nm);
     let pads = json!([{"footprint":fps[0].id,"pad":"A1"},{"footprint":fps[1].id,"pad":"A1"}]);
-    let expected = format!("reserved continuation for {}:A1", fps[0].id);
     let outline = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     apply(
         &mut session,
         ADD_DRAWING,
         json!({"layer":outline,"points":[{"x_nm":-5000000,"y_nm":-5000000},{"x_nm":5000000,"y_nm":-5000000},{"x_nm":5000000,"y_nm":5000000},{"x_nm":-5000000,"y_nm":5000000}],"closed":true}),
     );
-    let mut params =
+    let params =
         json!({"board":target.board,"expected_revision":session.revision(),"pads":pads,"direction":"right","width_nm":500000,"dry_run":true});
+    (session, params)
+}
+
+#[test]
+fn escape_pads_unused_pick_does_not_reserve_the_channel() {
+    let (mut session, mut params) = escape_fixture(None, 1_150_000);
+    let preview = session.execute(crate::ESCAPE_PADS, &params).unwrap();
+    assert_eq!(preview["escape"]["refused"][0]["reason"], "unassigned", "{preview}");
+    assert_eq!(preview["escape"]["escaped"][0]["pad"], params["pads"][1]);
+    params["dry_run"] = json!(false);
+    let applied = session.execute(crate::ESCAPE_PADS, &params).unwrap();
+    assert_eq!(applied["escape"]["refused"], preview["escape"]["refused"]);
+    assert_eq!(applied["escape"]["escaped"][0]["net"], "B");
+    assert_eq!(session.project().unwrap().board.tracks.len(), 1);
+}
+
+#[test]
+fn escape_pads_observes_independent_drill_spacing_in_preview_and_apply() {
+    for enabled in [false, true] {
+        let (mut session, mut params) = escape_fixture(Some("A"), 3_000_000);
+        params["pads"] = json!([params["pads"][0]]);
+        apply(&mut session, crate::ADD_VIA, json!({"at":{"x_nm":650000,"y_nm":850000},"via_diameter_nm":600000,"via_drill_nm":300000}));
+        if enabled {
+            let project = session.project().unwrap();
+            let rules = project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values;
+            apply(&mut session, crate::SET_RULES, json!({"board":params["board"],"rules":rules,"hole_spacing":{"hole_to_copper_nm":500000}}));
+        }
+        params["expected_revision"] = json!(session.revision());
+        let preview = session.execute(crate::ESCAPE_PADS, &params).unwrap();
+        if enabled {
+            let block = &preview["escape"]["refused"][0]["blocked"];
+            assert_eq!(block["rule"], "hole_to_copper", "{preview}");
+            assert_eq!(block["actual_nm"], 450_000);
+        } else {
+            assert_eq!(preview["escape"]["escaped"][0]["endpoint"], json!({"x_nm":650000,"y_nm":0}));
+        }
+        params["dry_run"] = json!(false);
+        let applied = session.execute(crate::ESCAPE_PADS, &params).unwrap();
+        assert_eq!(applied["escape"]["refused"], preview["escape"]["refused"]);
+        assert_eq!(session.project().unwrap().board.tracks.len(), usize::from(!enabled));
+    }
+}
+
+/// The second stub clears the first stub, but not its unpublished continuation.
+#[test]
+fn escape_pads_names_the_same_reserved_channel_on_replay_and_apply() {
+    use crate::ESCAPE_PADS;
+    let (mut session, mut params) = escape_fixture(Some("A"), 1_150_000);
+    let target = session.project().unwrap().board_target().unwrap();
+    let pads = params["pads"].clone();
+    let expected = format!("reserved continuation for {}:A1", pads[0]["footprint"].as_str().unwrap());
     let preview = session.execute(ESCAPE_PADS, &params).unwrap();
     let report = &preview["escape"];
     assert_eq!(report["escaped"][0]["pad"], pads[0], "{preview}");
@@ -570,23 +621,22 @@ fn escape_pads_names_the_same_reserved_channel_on_replay_and_apply() {
     assert_eq!(session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
 }
 
-/// A three-row slice of the native BGA, with the inner ball requested before the outer one.
+/// Full 32 × 32 grid, 0.5 mm round lands on 1 mm pitch, two copper layers. Pick the inner signal first.
 #[test]
 fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
     use crate::{ADD_DRAWING, ESCAPE_PADS, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    let mut grid = footprint(96, 0);
-    for pad in grid["pads"].as_array_mut().unwrap() {
-        pad["center"]["y_nm"] = json!(pad["center"]["y_nm"].as_i64().unwrap() + 14_500_000);
-    }
-    assert_eq!(load(&mut session, symbol(96), grid, part(96)), json!([]));
+    assert_eq!(load(&mut session, symbol(1024), footprint(1024, 0), part(1024)), json!([]));
     let resolved = session.execute(sources::RESOLVE_PART, &json!({"library":"grid","definition":"bga-1024","definition_revision":1})).unwrap();
     apply(
         &mut session,
         PLACE_PART,
         json!({"library":"grid","definition":"bga-1024","definition_revision":1,"definition_digest":resolved["digest"],"x_nm":0,"y_nm":0}),
     );
+    for (name, x, y) in [("INNER", 7, -2), ("OUTER", -5, -3)] {
+        apply(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":x*1_270_000,"y_nm":y*1_270_000}));
+    }
     let id = session.project().unwrap().components().next().unwrap().id();
     apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":id,"x_nm":0,"y_nm":0}));
     apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
@@ -594,7 +644,9 @@ fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
     let project = session.project().unwrap();
     let target = project.board_target().unwrap();
     let view = project.board_view(target).unwrap();
-    let fp = view.footprints().next().unwrap().id;
+    let placed = view.footprints().next().unwrap();
+    assert_eq!(placed.pads.len(), 1024);
+    let fp = placed.id;
     let outline = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     let layers: Vec<_> = view.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
     apply(
@@ -612,6 +664,8 @@ fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
     assert_eq!(session.revision(), revision);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     let rows = &preview["escape"]["escaped"];
+    assert_eq!(rows[0]["net"], "INNER", "{preview}");
+    assert_eq!(rows[1]["net"], "OUTER", "{preview}");
     assert_eq!(rows[0]["exit_layer"], json!(layers[1]), "{preview}");
     assert_eq!(rows[0]["via"]["at"], rows[0]["tracks"][1]["start"]);
     assert_eq!(rows[1]["exit_layer"], json!(layers[0]));
@@ -623,6 +677,7 @@ fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
     for i in 0..2 {
         let row = &applied["escape"]["escaped"][i];
         assert_eq!(row["pad"], pads[i]);
+        assert_eq!(row["net"], rows[i]["net"]);
         assert_eq!(row["tracks"], rows[i]["tracks"]);
         let last = row["track_ids"].as_array().unwrap().last().unwrap();
         let track = board.tracks().iter().find(|track| json!(track.id) == *last).unwrap();
