@@ -4467,7 +4467,12 @@ const CATALOG: &[Command] = &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "drawing", required: true, summary: "Drawing UUID of a closed outline chain from inspection", kind: ParamKind::DrawingId },
-            Param { name: "style", required: true, summary: "Corner treatment style (chamfer, round or fillet)", kind: ParamKind::OutlineCornerStyle },
+            Param {
+                name: "style",
+                required: true,
+                summary: "Corner treatment style (chamfer, round or fillet)",
+                kind: ParamKind::OutlineCornerStyle,
+            },
             Param {
                 name: "size_nm",
                 required: true,
