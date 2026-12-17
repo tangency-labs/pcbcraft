@@ -339,3 +339,17 @@ fn a_pending_removal_or_a_foreign_variant_is_refused() {
     assert!(view(&s).assembly_drawing(None, Some(foreign)).is_err());
     assert!(view(&other).assembly_drawing(None, Some(foreign)).is_ok());
 }
+
+/// A part left out whose outline is one straight line still gets two distinct crossing lines, a
+/// millimetre either side of the line, and an ordinary box keeps its own corners.
+#[test]
+fn a_cross_over_a_single_line_has_height() {
+    let p = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm };
+    let part = |outline: Vec<Point>| Part { side: Side::Front, outlines: vec![(outline, false)], label: None, fitted: false };
+    let [first, second] = part(vec![p(0, 5_000_000), p(2_000_000, 5_000_000)]).cross().unwrap();
+    assert_eq!(first, [p(0, 4_000_000), p(2_000_000, 6_000_000)]);
+    assert_eq!(second, [p(0, 6_000_000), p(2_000_000, 4_000_000)]);
+    let [first, _] = part(vec![p(0, 0), p(3_000_000, 1_000_000)]).cross().unwrap();
+    assert_eq!(first, [p(0, 0), p(3_000_000, 1_000_000)]);
+    assert!(Part { fitted: true, ..part(vec![p(0, 0), p(1, 1)]) }.cross().is_none());
+}

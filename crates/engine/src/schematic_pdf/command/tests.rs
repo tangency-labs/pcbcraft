@@ -108,3 +108,40 @@ fn a_variant_of_another_project_is_refused() {
     assert_eq!(export_with_style(other.project().unwrap(), sheet, print).unwrap_err(), PdfError::UnusableVariant);
     assert!(export_project_with_style(owner.project().unwrap(), print).is_ok());
 }
+
+/// On A4 portrait the title block leaves little room beside it, so a long build note wraps at
+/// spaces into lines that start at the same place, the last lowest, while a short note on the
+/// same page stays one line.
+#[test]
+fn a_long_build_note_keeps_clear_of_the_title_block() {
+    use crate::{CREATE_VARIANT, SET_VARIANT_POPULATION, schematic_pdf::tests::text_runs};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Power stage"})).unwrap();
+    let apply = |s: &mut Session, command: &str, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+    };
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let sheet = s.project().unwrap().sheet_target();
+    apply(&mut s, crate::sheets::page::SET_PAGE, json!({"sheet":sheet.id(),"paper":"a4","orientation":"portrait"}));
+    let part = s.project().unwrap().components().next().unwrap().id();
+    let runs = |s: &mut Session, variant: uuid::Uuid| {
+        let bytes = pdf(s, json!({"variant":variant})).1;
+        let objects = objects(&bytes);
+        text_runs(&objects, kids(&objects)[0])
+    };
+    let (short, long) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    apply(&mut s, CREATE_VARIANT, json!({"variant":short,"name":"Lite"}));
+    apply(&mut s, CREATE_VARIANT, json!({"variant":long,"name":"W".repeat(80)}));
+    for variant in [short, long] {
+        apply(&mut s, SET_VARIANT_POPULATION, json!({"variant":variant,"population":{part.clone():false}}));
+    }
+    let at =
+        |runs: &[(String, [f64; 6])], start: &str| runs.iter().find(|(text, _)| text.starts_with(start)).map(|(_, matrix)| [matrix[4], matrix[5]]);
+    assert!(at(&runs(&mut s, short), "Variant: Lite. Crossed-out parts are not fitted.").is_some(), "one line");
+    let long = runs(&mut s, long);
+    let lines =
+        ["Variant:", "WWWW", "Crossed-out parts are not fitted."].map(|start| at(&long, start).unwrap_or_else(|| panic!("{start}: {long:?}")));
+    assert!(lines.iter().all(|line| (line[0] - lines[0][0]).abs() < 1e-3), "{lines:?}");
+    assert!(lines[0][1] > lines[1][1] && lines[1][1] > lines[2][1], "the last line is lowest: {lines:?}");
+}

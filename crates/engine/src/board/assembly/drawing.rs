@@ -149,22 +149,26 @@ impl Part {
     }
 
     /// The two lines that cross out a part the build does not fit: the diagonals of the box around
-    /// its outlines, or around its reference position when it has none.
+    /// its outlines, or around its reference position when it has none. A box without width or
+    /// height, such as one around a single line or a point, grows by a millimetre each way on that
+    /// axis, so the two lines never coincide.
     fn cross(&self) -> Option<[[Point; 2]; 2]> {
         if self.fitted {
             return None;
         }
         let shown: Vec<Point> = self.outlines.iter().flat_map(|(points, _)| points).copied().collect();
-        let (points, margin) = match &self.label {
-            Some(label) if shown.is_empty() => (vec![label.at], 1_000_000),
-            _ => (shown, 0),
+        let points = match &self.label {
+            Some(label) if shown.is_empty() => vec![label.at],
+            _ => shown,
         };
         let (min, max) = points.iter().fold(None, |bounds: Option<(Point, Point)>, p| {
             let (min, max) = bounds.unwrap_or((*p, *p));
             let low = Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) };
             Some((low, Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) }))
         })?;
-        let [left, top, right, bottom] = [min.x_nm - margin, min.y_nm - margin, max.x_nm + margin, max.y_nm + margin];
+        let grow = |low: i64, high: i64| if low == high { 1_000_000 } else { 0 };
+        let [x_margin, y_margin] = [grow(min.x_nm, max.x_nm), grow(min.y_nm, max.y_nm)];
+        let [left, top, right, bottom] = [min.x_nm - x_margin, min.y_nm - y_margin, max.x_nm + x_margin, max.y_nm + y_margin];
         let corner = |x_nm, y_nm| Point { x_nm, y_nm };
         Some([[corner(left, top), corner(right, bottom)], [corner(left, bottom), corner(right, top)]])
     }
@@ -242,7 +246,7 @@ impl BoardView<'_> {
             )));
         }
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
-        let fixed: Vec<Point> = outline
+        let mut fixed: Vec<Point> = outline
             .iter()
             .map(|drawing| &drawing.points)
             .chain(notes.iter().map(|(points, _)| points))
@@ -250,6 +254,8 @@ impl BoardView<'_> {
             .flatten()
             .copied()
             .collect();
+        // A cross can reach past its part's outlines, so the page fits it too.
+        fixed.extend(parts.iter().filter_map(Part::cross).flat_map(|lines| lines.into_iter().flatten()));
         let mut frame = Frame::new(&fixed);
         // Text keeps a minimum size in points, so its board extent depends on the scale; each
         // refit changes the scale less, and the margin absorbs what remains after three.

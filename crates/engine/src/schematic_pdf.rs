@@ -472,6 +472,10 @@ fn draw_symbol(
 
 /// Name the printed variant, and explain the crosses on a page that has any, in the lower left
 /// corner of the sheet. A page of Base with every part fitted gets no note.
+///
+/// The note keeps left of the frame's title block when that reaches its height, or else of the
+/// border. It wraps at spaces, its last line lowest, and prints smaller when a line still does not
+/// fit, as a long variant name without spaces might.
 fn draw_build(page: &mut Drawing, paper: Page, print: Print, crossed: bool) -> Result<(), PdfError> {
     let variant = print.variant.map(|variant| format!("Variant: {}.", variant.name));
     let cross = crossed.then(|| "Crossed-out parts are not fitted.".to_owned());
@@ -483,7 +487,31 @@ fn draw_build(page: &mut Drawing, paper: Page, print: Print, crossed: bool) -> R
         page.pdf.set_ink([0, 0, 0]);
     }
     let [top_left, bottom_right] = paper.border_corners();
-    page.text(Point { x_nm: top_left.x_nm + NOTE_INSET_NM, y_nm: bottom_right.y_nm - NOTE_INSET_NM }, LABEL_NM, 0, TextAlign::Start, &note)
+    let (left, bottom) = (top_left.x_nm + NOTE_INSET_NM, bottom_right.y_nm - NOTE_INSET_NM);
+    let block = paper.template().and_then(|template| template.items_bounds(paper)).filter(|[low, _]| low.y_nm < bottom + LABEL_NM);
+    let right = block.map_or(bottom_right.x_nm - NOTE_INSET_NM, |[low, _]| low.x_nm - GRID_NM);
+    let width = (right - left).max(LABEL_NM);
+    let mut lines: Vec<String> = Vec::new();
+    for word in note.split(' ') {
+        if let Some(last) = lines.last_mut() {
+            let joined = format!("{last} {word}");
+            if page.text_width(LABEL_NM, &joined)? <= width {
+                *last = joined;
+                continue;
+            }
+        }
+        lines.push(word.to_owned());
+    }
+    let mut widest = 0;
+    for line in &lines {
+        widest = widest.max(page.text_width(LABEL_NM, line)?);
+    }
+    let height = if widest > width { (LABEL_NM as i128 * width as i128 / widest as i128) as i64 } else { LABEL_NM };
+    let spacing = height * 3 / 2;
+    for (row, line) in lines.iter().rev().enumerate() {
+        page.text(Point { x_nm: left, y_nm: bottom - row as i64 * spacing }, height, 0, TextAlign::Start, line)?;
+    }
+    Ok(())
 }
 
 /// The extent of the posed body drawing without generated pin ink, or `None` for an empty
