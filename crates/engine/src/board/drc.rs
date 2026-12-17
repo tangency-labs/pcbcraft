@@ -515,7 +515,7 @@ fn ray_crosses(point: Point, a: Point, b: Point) -> bool {
 
 /// Horizontal ray crossings of one contour edge to the right of `point`, or `None` when
 /// `point` lies directly on a curved contour's boundary (excluded from the fill).
-fn contour_edge_crossings(point: Point, edge: ContourEdge, curved: bool) -> Option<usize> {
+pub(super) fn contour_edge_crossings(point: Point, edge: ContourEdge, curved: bool) -> Option<usize> {
     match edge {
         ContourEdge::Line(a, b) => {
             if curved {
@@ -1365,7 +1365,7 @@ impl CourtyardOverlaps {
 
 /// One edge of a closed Board Outline contour: either a straight segment or a true circular arc.
 #[derive(Clone, Copy)]
-enum ContourEdge {
+pub(super) enum ContourEdge {
     Line(Point, Point),
     Arc(ArcEdge),
 }
@@ -1477,7 +1477,7 @@ fn bounds_meet(a: [i64; 4], b: [i64; 4]) -> bool {
 }
 
 /// Whether two contour edges cross, touch or share any boundary point.
-fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
+pub(super) fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
     bounds_meet(u.bounds(), v.bounds())
         && match (u, v) {
             (ContourEdge::Line(p, q), ContourEdge::Line(r, s)) => courtyard::segments_meet(p, q, r, s),
@@ -1841,6 +1841,7 @@ mod parallel_tests;
 
 mod courtyard;
 mod holes;
+pub(in crate::board) use holes::drilled_holes;
 mod mask;
 mod parallel;
 pub(crate) mod placement;

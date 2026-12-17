@@ -1280,6 +1280,40 @@ fn closing_a_library_pane_retains_pending_fields_for_review() {
     assert!(h.state().library_editors.documents[&document].error.is_some());
     assert!(!h.state().close_allowed);
 }
+/// Collapsing a split from the other pane parks the pane with pending fields outside the
+/// displayed layout. Review must reveal those fields in a displayed pane, not do nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn review_reveals_pending_fields_of_a_pane_parked_by_a_collapsed_split() {
+    let mut h = crate::tests::harness();
+    h.state_mut().new_library_item(Kind::Footprint);
+    h.run();
+    let document = h.state().library_editors.active.unwrap();
+    crate::tests::click(&mut h, "Pad 1 · 1");
+    h.get_by_label("Width (mm)").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label("Width (mm)").type_text("bad length");
+    h.run();
+    let source = h.state().views.active.id();
+    let ctx = Context::default();
+    h.state_mut().run_window_command(&ctx, "view.open_beside", &json!({"view":source.0})).unwrap();
+    h.run();
+    let other = h.state().views.hosts[&h.state().views.main].layout.views().into_iter().find(|id| *id != source).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.split", &json!({"view":other.0,"split":false})).unwrap();
+    h.run();
+    assert!(h.state().views.view(source).is_some(), "the parked pane is retained");
+    assert!(h.state().views.owner(source).is_none(), "but no longer displayed");
+    assert!(h.state().library_editors.documents[&document].pending_any());
+    h.state_mut().begin_project_close(&ctx);
+    h.run();
+    crate::tests::click(&mut h, "Review edits");
+    let doc = &h.state().library_editors.documents[&document];
+    let bound = doc.bound_view.expect("Review binds the document to a pane");
+    assert!(h.state().views.owner(bound).is_some(), "the reviewed fields are in a displayed pane");
+    assert!(doc.pending());
+    assert_eq!(doc.selected, Some(1));
+}
 /// Detach/dock and original-host retirement preserve the same definition identity and
 /// history; closing a non-last native host does not discard a hidden definition document.
 #[cfg(not(target_arch = "wasm32"))]
