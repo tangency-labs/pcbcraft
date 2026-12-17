@@ -1695,8 +1695,11 @@ impl PcbApp {
                     if let Some(symbol) = &resolved.symbol {
                         ui.columns(2, |columns| {
                             chrome::detail(&mut columns[0], "Symbol", &symbol.name);
-                            crate::library_preview::workspace_symbol(&mut columns[0], symbol, &mut state.symbol_camera);
                             chrome::detail(&mut columns[1], "Footprint", &package.name);
+                        });
+                        // Start both controls and canvases below the taller wrapped caption.
+                        ui.columns(2, |columns| {
+                            crate::library_preview::workspace_symbol(&mut columns[0], symbol, &mut state.symbol_camera);
                             if let Some(footprint) = footprint {
                                 crate::library_preview::workspace_footprint(&mut columns[1], &footprint, &mut state.footprint_camera);
                             }

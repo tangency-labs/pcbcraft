@@ -258,7 +258,7 @@ fn check_imported_preview(embed: bool) {
         (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")
            (property "Value" "1k") (property "Manufacturer" "Example") (property "MPN" "R-1000")))"#;
     let board = r#"(kicad_pcb (version 20260206)
-        (footprint "Test:Body" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+        (footprint "Test:R_0402_1005Metric_Pad0.72x0.64mm_HandSolder" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
            (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
            (model "body.step")))"#;
     let source = tempfile::tempdir().unwrap();
@@ -330,6 +330,11 @@ fn check_imported_preview(embed: bool) {
 #[allow(clippy::unwrap_used)]
 fn assert_step_geometry(h: &mut Harness<'_, PcbApp>) {
     use std::time::{Duration, Instant};
+    for prefix in ["Fit ", ""] {
+        let symbol = h.get_by_label(&format!("{prefix}Symbol preview")).rect();
+        let footprint = h.get_by_label(&format!("{prefix}Footprint preview")).rect();
+        assert_eq!(symbol.y_range(), footprint.y_range());
+    }
     assert!(h.get_by_label("Orderable parts").rect().bottom() <= h.get_by_label("body.step").rect().top());
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
