@@ -214,7 +214,18 @@ not per unit appearance. A missing revision, package or required drawing, or
 an invalid map, is an error; the query does not guess a fallback. Consumers
 checking a placed instance still need that instance's pinned package and any
 instance-specific pin function. Neither the query nor library-side remapping
-changes a native storage format.
+changes a native storage format. This is a definition query, not a sheet or
+instance lookup: it does not run ERC, derive connectivity, cross-probe a
+placement or update a board. Unplaced units have no sheet position here.
+
+For a reproducible large example, the engine test
+`pin_map_covers_sixteen_banks_on_one_bga` stages 1,024 rows through the pin
+table preview (256 KiB input limit) and builds a format 6 drawing with 14 I/O
+banks and two supply banks on one 32 × 32 footprint. Each bank has 64 distinct
+contacts at 2.54 mm pitch on one side, with drawing extents within ±100 mm.
+The test parses the drawing and compares every terminal, type, name and pad
+against the staged rows. The part editor caps the table viewport at 320 points
+above 12 rows; scroll to browse, or select a row for its full pad list.
 
 For large package maps, `library.review_package_map` (read-only in both the
 engine and MCP) and the part editor's package-map review collect every
