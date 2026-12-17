@@ -204,7 +204,9 @@ mod tests {
         assert!(matches!(missing, TableFileError::Io { .. }));
 
         let directory = load_file(dir.path()).unwrap_err();
-        assert!(matches!(directory, TableFileError::Io { .. }));
+        assert!(matches!(&directory, TableFileError::Io { path, .. } if *path == plain_path_if_equivalent(dir.path().to_path_buf())));
+        // Windows can reject the directory at open, before the metadata check.
+        #[cfg(unix)]
         assert!(directory.to_string().contains("not a regular file"));
 
         let oversized_path = dir.path().join("oversized.json");

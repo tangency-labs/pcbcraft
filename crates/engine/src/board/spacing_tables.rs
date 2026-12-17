@@ -231,6 +231,7 @@ pub struct TableMetadata {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub reference_altitude_m: Option<u32>,
     /// Offline provenance of the user-supplied table data.
+    #[serde(deserialize_with = "validation::object")]
     pub source: Source,
 }
 
@@ -246,6 +247,7 @@ pub struct RatedImpulseRow {
     /// Rated impulse withstand voltage, in whole volts.
     pub rated_impulse_v: u32,
     /// Clause and row provenance in the user's source document.
+    #[serde(deserialize_with = "validation::object")]
     pub provenance: RowProvenance,
 }
 
@@ -268,6 +270,7 @@ pub struct ImpulseClearanceRow {
     /// Minimum required clearance in whole nanometres (1 mm = 1,000,000 nm).
     pub clearance_nm: i64,
     /// Clause and row provenance in the user's source document.
+    #[serde(deserialize_with = "validation::object")]
     pub provenance: RowProvenance,
 }
 
@@ -289,6 +292,7 @@ pub struct RationalisedVoltageRow {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub rationalised_line_to_earth_v: Option<u32>,
     /// Clause and row provenance in the user's source document.
+    #[serde(deserialize_with = "validation::object")]
     pub provenance: RowProvenance,
 }
 
@@ -312,6 +316,7 @@ pub struct CreepageRow {
     /// Minimum required creepage distance in whole nanometres (1 mm = 1,000,000 nm).
     pub creepage_nm: i64,
     /// Clause and row provenance in the user's source document.
+    #[serde(deserialize_with = "validation::object")]
     pub provenance: RowProvenance,
 }
 
@@ -327,6 +332,7 @@ pub struct SteadyStateClearanceRow {
     /// Minimum required clearance in whole nanometres (1 mm = 1,000,000 nm).
     pub clearance_nm: i64,
     /// Clause and row provenance in the user's source document.
+    #[serde(deserialize_with = "validation::object")]
     pub provenance: RowProvenance,
 }
 
@@ -339,6 +345,7 @@ pub struct AltitudeFactorRow {
     /// Clearance multiplication factor in parts per million (`1_000_000` = 1.000000x).
     pub factor_ppm: u32,
     /// Clause and row provenance in the user's source document.
+    #[serde(deserialize_with = "validation::object")]
     pub provenance: RowProvenance,
 }
 

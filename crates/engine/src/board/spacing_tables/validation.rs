@@ -7,6 +7,7 @@ use super::{
     RationalisedVoltageRow, RowProvenance, SpacingTableSet, SteadyStateClearanceRow, SurfaceKind, TableKind, TableLoadError, TableLoadErrorKind,
     TableMetadata, present,
 };
+use crate::board::materials::MaterialGroup;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -14,6 +15,33 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_SHORT_TEXT_CHARS: usize = 80;
 const MAX_NOTE_CHARS: usize = 200;
+
+/// Require named fields without collecting into a map that would discard duplicate keys.
+pub(super) fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
+}
+
+/// Decode a complete JSON object, rejecting any trailing input.
+fn parse_object<'de, T: Deserialize<'de>>(text: &'de str) -> serde_json::Result<T> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = object(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
 
 /// Top-level JSON envelope capturing raw table row slices so syntax or type errors inside
 /// any row report the exact table family and zero-based input row index.
@@ -69,9 +97,9 @@ pub(super) fn load_bytes(bytes: &[u8]) -> Result<LoadedSpacingTableSet, TableLoa
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, format!("spacing table is not valid UTF-8: {error}")))?;
-    let envelope: RawEnvelope<'_> = serde_json::from_str(text).map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, error.to_string()))?;
+    let envelope: RawEnvelope<'_> = parse_object(text).map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, error.to_string()))?;
     validate_format(&envelope.format)?;
-    let metadata: TableMetadata = serde_json::from_str(envelope.metadata.get())
+    let metadata: TableMetadata = parse_object(envelope.metadata.get())
         .map_err(|error| TableLoadError::top(TableLoadErrorKind::Syntax, format!("invalid spacing table metadata: {error}")))?;
 
     let table_set = SpacingTableSet {
@@ -150,7 +178,7 @@ fn decode_rows<T: serde::de::DeserializeOwned>(table: TableKind, raw_rows: Optio
     }
     let mut rows = Vec::with_capacity(raw_rows.len());
     for (index, raw) in raw_rows.into_iter().enumerate() {
-        match serde_json::from_str::<T>(raw.get()) {
+        match parse_object::<T>(raw.get()) {
             Ok(row) => rows.push(row),
             Err(error) => {
                 let row_ref = probe_row_ref(raw.get());
@@ -613,26 +641,30 @@ fn validate_creepage(rows: Vec<CreepageRow>) -> Result<Vec<CreepageRow>, TableLo
     }
 
     let mut by_pd: Vec<&IndexedRow<CreepageRow>> = indexed.iter().collect();
-    by_pd.sort_by_key(|item| (item.row.surface, item.row.material_group, item.row.rms_v, item.row.pollution_degree, item.index));
-    for pair in by_pd.windows(2) {
-        let (prev, curr) = (pair[0], pair[1]);
-        if prev.row.surface == curr.row.surface
-            && prev.row.material_group == curr.row.material_group
-            && prev.row.rms_v == curr.row.rms_v
-            && curr.row.creepage_nm < prev.row.creepage_nm
-        {
-            return Err(monotonicity_error(
-                table,
-                curr,
-                prev,
-                format!(
-                    "creepage_nm {} nm for {} drops below {} nm for lower pollution degree {}",
-                    curr.row.creepage_nm,
-                    curr.row.pollution_degree.name(),
-                    prev.row.creepage_nm,
-                    prev.row.pollution_degree.name()
-                ),
-            ));
+    by_pd.sort_by_key(|item| (item.row.surface, item.row.rms_v, item.row.pollution_degree, item.index));
+    // A material-independent row applies to every group, not a separate fifth group.
+    for group in [MaterialGroup::One, MaterialGroup::Two, MaterialGroup::ThreeA, MaterialGroup::ThreeB] {
+        let mut previous = None::<&IndexedRow<CreepageRow>>;
+        for curr in by_pd.iter().copied().filter(|item| item.row.material_group.is_none_or(|value| value == group)) {
+            if let Some(prev) = previous
+                && prev.row.surface == curr.row.surface
+                && prev.row.rms_v == curr.row.rms_v
+                && curr.row.creepage_nm < prev.row.creepage_nm
+            {
+                return Err(monotonicity_error(
+                    table,
+                    curr,
+                    prev,
+                    format!(
+                        "creepage_nm {} nm for {} drops below {} nm for lower pollution degree {}",
+                        curr.row.creepage_nm,
+                        curr.row.pollution_degree.name(),
+                        prev.row.creepage_nm,
+                        prev.row.pollution_degree.name()
+                    ),
+                ));
+            }
+            previous = Some(curr);
         }
     }
 

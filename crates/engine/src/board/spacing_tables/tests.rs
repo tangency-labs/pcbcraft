@@ -707,6 +707,63 @@ fn monotonicity_and_cross_column_invariants_reject_corrupted_rows() {
     assert_eq!(err.row_index, Some(2));
 }
 
+/// Serde's positional representation of a struct is not part of the file format.
+#[test]
+fn named_objects_cannot_be_replaced_by_arrays() {
+    let doc = synthetic_json();
+    let envelope = json!([doc["format"], doc["metadata"], [], [], [], [], [], doc["altitude_factors"]]);
+    let mut metadata = doc.clone();
+    let m = &doc["metadata"];
+    metadata["metadata"] = json!([
+        m["id"],
+        m["standard"],
+        m["edition"],
+        m["table_version"],
+        m["synthetic"],
+        m["max_frequency_hz"],
+        m["reference_altitude_m"],
+        m["source"]
+    ]);
+    let mut source = doc.clone();
+    source["metadata"]["source"] = json!(["synthetic document", "revision", "locator"]);
+    for invalid in [envelope, metadata, source] {
+        let err = LoadedSpacingTableSet::load_str(&invalid.to_string()).unwrap_err();
+        assert_eq!(err.kind, TableLoadErrorKind::Syntax);
+    }
+
+    let mut row = doc.clone();
+    row["altitude_factors"][1] = json!([2750, 1123000, doc["altitude_factors"][1]["provenance"]]);
+    let mut provenance = doc;
+    provenance["altitude_factors"][1]["provenance"] = json!(["S.A2", "SYN-AF-2", "synthetic"]);
+    for invalid in [row, provenance] {
+        let err = LoadedSpacingTableSet::load_str(&invalid.to_string()).unwrap_err();
+        assert_eq!(err.kind, TableLoadErrorKind::CorruptedRow);
+        assert_eq!(err.table, Some(TableKind::AltitudeFactors));
+        assert_eq!(err.row_index, Some(1));
+    }
+}
+
+/// A group-independent degree must be compared with each applicable explicit group.
+#[test]
+fn pollution_order_spans_material_scope_changes() {
+    for group in [MaterialGroup::One, MaterialGroup::Two, MaterialGroup::ThreeA, MaterialGroup::ThreeB] {
+        for specific in [0, 1] {
+            let mut set = synthetic_table_set();
+            set.creepage.truncate(2);
+            set.creepage[specific].material_group = Some(group);
+            set.creepage.reverse();
+            LoadedSpacingTableSet::from_table_set(set.clone()).unwrap();
+            set.creepage[0].creepage_nm = 320_000;
+            let err = LoadedSpacingTableSet::from_table_set(set).unwrap_err();
+            assert_eq!(err.kind, TableLoadErrorKind::CorruptedRow);
+            assert_eq!(err.table, Some(TableKind::Creepage));
+            assert_eq!(err.row_index, Some(0));
+            assert_eq!(err.row_ref.as_deref(), Some("SYN-CR-2"));
+            assert!(err.to_string().contains("SYN-CR-1"));
+        }
+    }
+}
+
 /// Top-level envelope limits, format header, metadata, empty table sets and row limits are enforced.
 #[test]
 fn envelope_metadata_and_bounds_are_enforced() {
