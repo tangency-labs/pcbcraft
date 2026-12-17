@@ -314,6 +314,7 @@ pub struct Violation {
 /// `counts` and `total` cover every finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
+    #[serde(serialize_with = "super::rules::serialize_resolved")]
     pub rules: Rules,
     /// Drill-spacing minimums used by this check; omitted when neither is set.
     #[serde(skip_serializing_if = "super::rules::HoleSpacing::is_empty")]
@@ -661,7 +662,7 @@ fn capture_class_rules(
             needed.extend([MinPlatedDrillNm, MaxPlatedDrillNm]);
         }
         if plated_slot_pads.contains(name) {
-            needed.extend([MinPlatedSlotWidthNm, MaxPlatedSlotWidthNm, MinAnnularRingNm]);
+            needed.extend([MinPlatedSlotWidthNm, MaxPlatedSlotWidthNm]);
         }
         if let Err(error) = context.policies[index].require(&needed) {
             conflicts.entry((index, error.to_string())).or_default().push(name.clone());

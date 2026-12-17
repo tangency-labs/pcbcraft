@@ -63,6 +63,15 @@ fn default_max_hole_drill_nm() -> i64 {
     MAX_HOLE_DRILL_NM
 }
 
+// Keep unextended version-1 records in their original eleven-field shape.
+fn default_minimum(value: &i64) -> bool {
+    *value == 0
+}
+
+fn default_maximum(value: &i64) -> bool {
+    *value == MAX_HOLE_DRILL_NM
+}
+
 /// Every board-default dimensional field in stable display and inspection order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Field {
@@ -201,28 +210,28 @@ pub struct Values {
     /// Hard upper bound on routed via drill diameter.
     pub max_via_drill_nm: i64,
     /// Hard lower bound on plated circular pad drill diameter; zero disables this diagnostic.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "default_minimum")]
     pub min_plated_drill_nm: i64,
     /// Hard upper bound on plated circular pad drill diameter.
-    #[serde(default = "default_max_hole_drill_nm")]
+    #[serde(default = "default_max_hole_drill_nm", skip_serializing_if = "default_maximum")]
     pub max_plated_drill_nm: i64,
     /// Hard lower bound on plated slot finished width; zero disables this diagnostic.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "default_minimum")]
     pub min_plated_slot_width_nm: i64,
     /// Hard upper bound on plated slot finished width.
-    #[serde(default = "default_max_hole_drill_nm")]
+    #[serde(default = "default_max_hole_drill_nm", skip_serializing_if = "default_maximum")]
     pub max_plated_slot_width_nm: i64,
     /// Hard lower bound on non-plated circular hole diameter; zero disables this diagnostic.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "default_minimum")]
     pub min_non_plated_drill_nm: i64,
     /// Hard upper bound on non-plated circular hole diameter.
-    #[serde(default = "default_max_hole_drill_nm")]
+    #[serde(default = "default_max_hole_drill_nm", skip_serializing_if = "default_maximum")]
     pub max_non_plated_drill_nm: i64,
     /// Hard lower bound on non-plated mechanical slot finished width; zero disables this diagnostic.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "default_minimum")]
     pub min_non_plated_slot_width_nm: i64,
     /// Hard upper bound on non-plated mechanical slot finished width.
-    #[serde(default = "default_max_hole_drill_nm")]
+    #[serde(default = "default_max_hole_drill_nm", skip_serializing_if = "default_maximum")]
     pub max_non_plated_slot_width_nm: i64,
     /// Initial upcoming track width, independently validated against hard limits.
     pub preferred_track_width_nm: i64,
@@ -594,10 +603,16 @@ pub enum Source {
     Request,
 }
 
+// Unlike stored records, inspection and DRC expose even the implicit bounds.
+pub(crate) fn serialize_resolved<S: serde::Serializer>(values: &Values, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(Field::ALL.map(|field| (field.as_str(), field.value(values))))
+}
+
 /// A resolved value set and per-property sources, derived without dirtying the project.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Effective {
     /// Resolved or authored dimensions; preferences never substitute for hard bounds.
+    #[serde(serialize_with = "serialize_resolved")]
     pub values: Values,
     /// Optional drill-spacing minimums; omitted when neither is set.
     #[serde(skip_serializing_if = "HoleSpacing::is_empty")]
@@ -648,18 +663,19 @@ impl<'a> BoardView<'a> {
         }
         let mut effective = self.effective_rules();
         let mut value = json!(effective.values);
-        for name in LIMIT_FIELDS {
+        for field in Field::ALL.into_iter().filter(|field| !field.is_preference()) {
+            let name = field.as_str();
             if let Some(given) = params.get(*name) {
                 let n = given
                     .as_i64()
                     .filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n))
                     .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be integer nanometres from 0 to the board coordinate range")))?;
-                let bound = value[*name].as_i64().ok_or_else(|| CommandError::InvalidParams("Invalid rule value".into()))?;
-                if self.authored_rules().is_some() && if name.starts_with("max_") { n > bound } else { n < bound } {
+                let bound = field.value(&effective.values);
+                if self.authored_rules().is_some() && if field.is_maximum() { n > bound } else { n < bound } {
                     return Err(CommandError::InvalidParams(format!("{name} cannot weaken an authored board limit")));
                 }
-                value[*name] = json!(n);
-                effective.sources.insert((*name).into(), Source::Request);
+                value[name] = json!(n);
+                effective.sources.insert(name.into(), Source::Request);
             }
         }
         for name in HOLE_FIELDS {
@@ -715,6 +731,15 @@ pub(crate) fn field_schema(name: &str) -> Value {
 pub(crate) fn schema() -> Value {
     let properties: BTreeMap<_, _> = CORE_LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).map(|name| (*name, field_schema(name))).collect();
     json!({"oneOf":[{"type":"null"},{"type":"object","properties":properties,"required":CORE_LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).collect::<Vec<_>>(),"additionalProperties":false}]})
+}
+
+// The command's closed core is narrower than the persisted Values record.
+pub(crate) fn command_values(value: &Value) -> Result<Values, &'static str> {
+    let fields = value.as_object().ok_or("rules must be an object")?;
+    if fields.keys().any(|key| !CORE_LIMIT_FIELDS.contains(&key.as_str()) && !PREFERENCE_FIELDS.contains(&key.as_str())) {
+        return Err("rules accepts only core fields; supply drill range extensions at top level");
+    }
+    serde_json::from_value(value.clone()).map_err(|_| "must contain complete board rule values")
 }
 
 /// Build a schema-strict `pcb.set_rules` parameter object from full values or reset `None`.
@@ -834,13 +859,9 @@ impl Session {
             }
             None
         } else {
-            let mut values: Values = serde_json::from_value(params["rules"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
-            let rules_obj = params["rules"].as_object();
+            let mut values = command_values(&params["rules"]).map_err(|e| CommandError::InvalidParams(e.into()))?;
             for name in HOLE_DRILL_LIMIT_FIELDS {
                 if let Some(given) = params.get(*name) {
-                    if rules_obj.is_some_and(|obj| obj.contains_key(*name)) {
-                        return Err(CommandError::InvalidParams(format!("Specify {name} either in rules or at top level, not both.")));
-                    }
                     let value = given.as_i64().ok_or_else(|| CommandError::InvalidParams(format!("{name} must be integer nanometres.")))?;
                     match *name {
                         "min_plated_drill_nm" => values.min_plated_drill_nm = value,

@@ -1700,8 +1700,8 @@ impl ParamKind {
                 .filter(|id| !id.is_nil())
                 .map(|_| ())
                 .ok_or("must identify a class by non-nil UUID"),
-            Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
-            Self::BoardRules => Err("must contain complete board rule values or null to reset"),
+            Self::BoardRules if value.is_null() => Ok(()),
+            Self::BoardRules => board::rules::command_values(value).map(|_| ()),
             Self::HoleSpacing if serde_json::from_value::<board::rules::HoleSpacing>(value.clone()).is_ok_and(|s| s.validate().is_ok()) => Ok(()),
             Self::HoleSpacing => Err("must be an object of optional hole_to_hole_nm and hole_to_copper_nm lengths"),
             Self::SolderMask

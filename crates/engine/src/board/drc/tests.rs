@@ -939,15 +939,35 @@ fn net_class_plated_drill_and_slot_limits_and_conflicts() {
         object: component,
         terminal: "1".into(),
     };
+    // A 0.2 mm via cannot fit the built-in drill plus two rings. No via consumes that policy here.
+    assert!(view(&s).vias().is_empty());
+    s.apply(net_classes::CREATE, &json!({"name":"TinyVia","rules":{"max_via_diameter_nm":200_000},"expected_revision":s.revision()})).unwrap();
+    let tiny = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "TinyVia").unwrap().id;
+    let target = ClassTarget::Derived { anchor: slot_anchor };
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[tiny],"expected_revision":s.revision()})).unwrap();
+    let no_via = s.check_design(&json!({"board":board})).unwrap();
+    assert_eq!(no_via["counts"]["net_class_conflict"], 1, "{no_via:#}");
+    let only = no_via["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "net_class_conflict").unwrap();
+    assert_eq!(only["items"], json!([format!("{fp}:2")]));
+
     s.apply(net_classes::CREATE, &json!({"name":"SlotLimits","rules":{"min_plated_slot_width_nm":600_000},"expected_revision":s.revision()}))
         .unwrap();
     let slot_class = s.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "SlotLimits").unwrap().id;
-    s.apply(nets::SET_CLASSES, &json!({"target":ClassTarget::Derived{anchor:slot_anchor},"classes":[slot_class],"expected_revision":s.revision()}))
-        .unwrap();
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[slot_class],"expected_revision":s.revision()})).unwrap();
     let slot_report = s.check_design(&json!({"board": board})).unwrap();
     assert_eq!(slot_report["counts"]["plated_slot_width"], 1, "{slot_report:#}");
     let slot_finding = slot_report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "plated_slot_width").unwrap();
     assert_eq!(slot_finding["items"], json!([format!("{fp}:3")]));
+
+    let incompatible = s.check_design(&json!({"board":board,"max_plated_slot_width_nm":500_000})).unwrap();
+    assert_eq!(incompatible["counts"]["net_class_conflict"], 2, "{incompatible:#}");
+    assert!(
+        incompatible["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| { v["kind"] == "net_class_conflict" && v["items"] == json!([format!("{fp}:3")]) })
+    );
 }
 
 /// The report of the resumable job, stepped in small batches.

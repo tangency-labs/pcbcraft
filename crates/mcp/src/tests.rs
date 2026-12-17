@@ -803,17 +803,23 @@ fn board_rules_mcp_discovery_authorship_and_diagnostics_agree() {
     let created = body(&call(&mut s, "execute", json!({"command":"project.new","params":{"create_board":true}})));
     let board = created["project"]["boards"][0]["id"].clone();
     let values = pcbcraft_engine::board::rules::Values { clearance_nm: 400_000, ..Default::default() };
-    let changed = call(
-        &mut s,
-        "execute",
-        json!({"command":pcbcraft_engine::SET_RULES,"params":{"board":board,"expected_revision":created["revision"],"rules":values}}),
+    let params = pcbcraft_engine::board::rules::set_rules_params(
+        serde_json::from_value(board.clone()).unwrap(),
+        created["revision"].as_u64().unwrap(),
+        Some(values),
     );
+    let changed = call(&mut s, "execute", json!({"command":pcbcraft_engine::SET_RULES,"params":params}));
     assert_ne!(changed["isError"], true, "{changed}");
     let changed = body(&changed);
     assert_eq!(changed["project"]["boards"][0]["rules"]["effective"]["values"]["clearance_nm"], 400_000);
     let report = body(&call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board}})));
     assert_eq!(report["design_check"]["rules"]["clearance_nm"], 400_000);
     assert_eq!(report["design_check"]["sources"]["clearance_nm"]["kind"], "board");
+    for name in pcbcraft_engine::board::rules::HOLE_DRILL_LIMIT_FIELDS {
+        let resolved = &changed["project"]["boards"][0]["rules"]["effective"]["values"][*name];
+        assert!(resolved.is_number(), "{name}");
+        assert_eq!(&report["design_check"]["rules"][*name], resolved);
+    }
     let invalid = call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"clearance_nm":0}}));
     assert_eq!(invalid["isError"], true);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), changed);

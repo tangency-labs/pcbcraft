@@ -304,6 +304,18 @@ fn hole_drill_rules_validate_persist_override_and_decode_legacy_rules() {
     assert_eq!(reopened.board.rules.as_ref().unwrap().values, authored);
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 
+    // A single nested extension is invalid even without a duplicate at top level.
+    let revision = session.revision();
+    let core = set_rules_params(board, revision, Some(authored))["rules"].clone();
+    assert_eq!(core.as_object().unwrap().len(), 11);
+    for name in HOLE_DRILL_LIMIT_FIELDS {
+        let mut params = json!({"board":board,"expected_revision":revision,"rules":core});
+        params["rules"][*name] = json!(600_000);
+        assert!(session.apply(SET_RULES, &params).is_err(), "{name}");
+        assert_eq!(session.revision(), revision);
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    }
+
     // Legacy 11-field `pcbcraft-rules/1` board.json decodes cleanly with hole drill defaults.
     let mut legacy_docs = saved.clone();
     let (board_path, bytes) = legacy_docs.iter().find(|(path, _)| path.ends_with("board.json")).map(|(p, b)| (p.clone(), b.clone())).unwrap();
