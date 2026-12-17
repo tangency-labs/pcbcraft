@@ -6,11 +6,28 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Lists whose records merge field by field. A record of any other list is one unit, because its
 /// fields describe one shape: half of each side's track would be a track nobody drew.
 const FIELDWISE: &[&str] = &["components", "footprints", "symbols"];
-/// Lists of plain object numbers.
-const NUMBERS: &[&str] = &["no_connect_ends"];
+/// Lists whose items identify themselves: plain object numbers, and the project's ascending
+/// registry of assembly variant UUIDs.
+const SELF_IDENTIFIED: &[&str] = &["no_connect_ends", "assembly_variants"];
+/// Compact part-group memberships index a group dictionary by position, so the dictionary and
+/// the rows that point into it only make sense together and merge as one unit.
+const COMPACT_MEMBERSHIPS: &str = "compact_part_group_memberships";
 /// Lists that the writer omits when empty and the reader refuses as an empty array, such as a
 /// board's tracks and a sheet's drawings. Other lists, such as a sheet's wires, are always written.
-const OMITTED_WHEN_EMPTY: &[&str] = &["zones", "arcs", "teardrops", "tracks", "vias", "graphics", "texts", "no_connect_ends", "buses", "bus_entries"];
+const OMITTED_WHEN_EMPTY: &[&str] = &[
+    "zones",
+    "arcs",
+    "teardrops",
+    "tracks",
+    "vias",
+    "graphics",
+    "texts",
+    "no_connect_ends",
+    "buses",
+    "bus_entries",
+    "assembly_variants",
+    "part_group_memberships",
+];
 /// Fields that together say where an object is. They are taken from one side.
 const POSE: &[&str] = &["x_nm", "y_nm", "rotation", "bottom", "mirrored"];
 
@@ -94,6 +111,7 @@ impl Merger {
             (Some(Value::String(left)), Some(Value::String(right))) if key == "format" => Some(Value::String(newer(left, right).to_owned())),
             // Replaced afterwards, see `accepted_state`.
             (Some(Value::Object(left)), Some(Value::Object(right))) if key == "baseline" => Some(self.baseline(base, left, right)),
+            (Some(Value::Object(_)), Some(Value::Object(_))) if key == COMPACT_MEMBERSHIPS => self.unit(&object, base, ours, theirs),
             (Some(Value::Object(left)), Some(Value::Object(right))) => {
                 let base = base.and_then(Value::as_object);
                 let keys: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
@@ -246,6 +264,7 @@ impl Merger {
             ("symbols", Key::Number(id)) => with(format!("symbol-{id}")),
             (_, Key::Number(id)) => format!("object {id} in `{list}`"),
             (_, Key::Text(id)) => format!("{id} in `{list}`"),
+            (_, Key::Pair(part, group)) => format!("part instance {part} in group {group} in `{list}`"),
         }
     }
 }
@@ -255,23 +274,38 @@ impl Merger {
 enum Key {
     Number(u64),
     Text(String),
+    /// A membership row, by part instance and then group, the order in which they are saved.
+    Pair(Box<Key>, Box<Key>),
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(id) => write!(f, "{id}"),
+            Self::Text(id) => write!(f, "{id}"),
+            Self::Pair(first, second) => write!(f, "{first}/{second}"),
+        }
+    }
 }
 
 /// Every record of a list with its identity, or `None` when the list is not a set of identified
-/// records: a path's points, for example, are one shape. Object numbers in [`NUMBERS`] identify
-/// themselves.
+/// records: a path's points, for example, are one shape. A record is identified by its `id` or
+/// `component`, a part-group membership row by its `part_instance` and `group` together, and an
+/// item of a list in [`SELF_IDENTIFIED`] by itself.
 fn records<'v>(list: &str, items: &'v [Value]) -> Option<Vec<(Key, &'v Value)>> {
-    let identity = |item: &Value| {
-        let id = match item {
-            Value::Object(fields) => fields.get("id").or_else(|| fields.get("component"))?,
-            Value::Number(_) if NUMBERS.contains(&list) => item,
-            _ => return None,
-        };
-        match id {
-            Value::Number(id) => id.as_u64().map(Key::Number),
-            Value::String(id) => Some(Key::Text(id.clone())),
+    let scalar = |id: &Value| match id {
+        Value::Number(id) => id.as_u64().map(Key::Number),
+        Value::String(id) => Some(Key::Text(id.clone())),
+        _ => None,
+    };
+    let identity = |item: &Value| match item {
+        Value::Object(fields) => match (fields.get("id").or_else(|| fields.get("component")), fields.get("part_instance"), fields.get("group")) {
+            (Some(id), _, _) => scalar(id),
+            (None, Some(part), Some(group)) => Some(Key::Pair(Box::new(scalar(part)?), Box::new(scalar(group)?))),
             _ => None,
-        }
+        },
+        Value::Number(_) | Value::String(_) if SELF_IDENTIFIED.contains(&list) => scalar(item),
+        _ => None,
     };
     let records: Vec<_> = items.iter().map(|item| Some((identity(item)?, item))).collect::<Option<_>>()?;
     let distinct: BTreeSet<&Key> = records.iter().map(|(key, _)| key).collect();

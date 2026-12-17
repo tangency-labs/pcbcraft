@@ -30,7 +30,9 @@ text conflict. This command matches objects by their saved numbers, gives collid
 
 ## What merges
 
-- Objects that only one copy added, changed or deleted.
+- Objects that only one copy added, changed or deleted, including part-group memberships, matched
+  by part and group, and assembly variants. Compact part-group memberships, which number their
+  groups by position, merge as a whole.
 - Different fields of one part, symbol or footprint: one person changes the value, another moves the
   footprint. A position with its rotation and side counts as one field.
 - Board updates that both copies accepted. The merged board has then accepted the merged schematic.

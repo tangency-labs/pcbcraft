@@ -642,3 +642,42 @@ fn accepted_packages_are_compared_without_copied_fields() {
     let found = conflicts(merge(&base, &ours, &package("resistor-0805"), None));
     assert!(found.iter().any(|line| line.starts_with("The accepted package of R1")), "{found:?}");
 }
+
+/// Each copy puts a different part in a different part group. The membership rows are matched by
+/// part and group, so both memberships are kept without a conflict.
+#[test]
+fn part_group_memberships_merge_by_part_and_group() {
+    use crate::part_groups;
+    let base = edited(&base(), |session| {
+        apply(session, part_groups::CREATE, json!({"name":"Analog"}));
+        apply(session, part_groups::CREATE, json!({"name":"Power"}));
+    });
+    let project = open(&base).project().unwrap().clone();
+    let groups: Vec<uuid::Uuid> = project.part_groups().groups.iter().map(|group| group.id).collect();
+    let parts: Vec<u64> = project.components.keys().copied().collect();
+    let assign = |part: u64, group: uuid::Uuid| {
+        edited(&base, move |session| {
+            apply(session, part_groups::SET_GROUPS, json!({"part_instance":part_groups::part_instance_address(part),"groups":[group]}));
+        })
+    };
+    let merged = merge(&base, &assign(parts[0], groups[0]), &assign(parts[1], groups[1]), None).unwrap();
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.groups_of_part_instance(parts[0]).collect::<Vec<_>>(), [groups[0]]);
+    assert_eq!(project.groups_of_part_instance(parts[1]).collect::<Vec<_>>(), [groups[1]]);
+}
+
+/// Each copy creates a different assembly variant. The project's variant registry keeps both
+/// IDs, in order, with both variant documents.
+#[test]
+fn assembly_variants_of_both_copies_are_kept() {
+    use crate::board::assembly::variants::CREATE_VARIANT;
+    let base = base();
+    let (first, second) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let create = |variant: uuid::Uuid, name: &'static str| {
+        edited(&base, move |session| apply(session, CREATE_VARIANT, json!({"variant":variant,"name":name})))
+    };
+    let merged = merge(&base, &create(second, "Full"), &create(first, "Lite"), None).unwrap();
+    let project = decode_documents(&merged.documents).unwrap();
+    let variants: Vec<_> = project.assembly_variants().iter().map(|variant| (variant.id, variant.name.as_str())).collect();
+    assert_eq!(variants, [(first, "Lite"), (second, "Full")]);
+}
