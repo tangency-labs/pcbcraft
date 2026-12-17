@@ -31,6 +31,7 @@ mod object_attributes;
 mod outline_view;
 mod pours;
 mod run;
+mod test_netlist;
 mod via_schedule;
 pub(super) use pours::{check_island as check_pour_island, min_width_advice};
 
@@ -70,7 +71,7 @@ pub(super) const OUTLINE_NM: i64 = 100_000;
 /// Segments per corner for rounded pads that cannot use a macro.
 const CORNER_SEGMENTS: usize = 6;
 /// Conservative minimum endpoint separation for Gerber arcs (Ucamco 2026.05 §4.7.2).
-const MIN_ARC_CHORD_NM: i64 = 2_000;
+pub(super) const MIN_ARC_CHORD_NM: i64 = 2_000;
 /// Allow 1 nm of radius error when comparing the emitted and authored diameters.
 const ROUNDED_DIAMETER_TOLERANCE_NM: u64 = 2;
 /// Two coordinates can move toward each other by 1 µm under Gerber §4.14.2.
@@ -332,6 +333,9 @@ impl Gerber {
     fn arc(&mut self, track: &ArcTrack) -> Result<(), String> {
         self.has_arcs = true;
         self.aperture(Aperture::Circle(track.width_nm), Some(ApertureFunction::Conductor));
+        if !plottable_arc(track) {
+            return Err(format!("Cannot export circular track {}: plot endpoints are less than 2 µm apart.", track.id));
+        }
         let mut start = self.frame.to_output(track.start);
         let center = self.frame.to_output(track.center);
         // Board clockwise from +X goes towards board +Y, i.e. toward Gerber -Y.
@@ -342,10 +346,6 @@ impl Gerber {
         let _ = writeln!(self.body, "X{}Y{}D02*\n{mode}*", start.x_nm, start.y_nm);
         for endpoint in near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)) {
             let end = self.frame.to_output(endpoint);
-            let (dx, dy) = (i128::from(end.x_nm - start.x_nm), i128::from(end.y_nm - start.y_nm));
-            if dx * dx + dy * dy < i128::from(MIN_ARC_CHORD_NM).pow(2) {
-                return Err(format!("Cannot export circular track {}: plot endpoints are less than 2 µm apart.", track.id));
-            }
             let (i, j) = (center.x_nm - start.x_nm, center.y_nm - start.y_nm);
             let _ = writeln!(self.body, "X{}Y{}I{i}J{j}D01*", end.x_nm, end.y_nm);
             start = end;
@@ -606,6 +606,18 @@ fn near_full_arc_split(track: &ArcTrack) -> Option<Point> {
         .then_some(Point { x_nm: 2 * track.center.x_nm - track.start.x_nm, y_nm: 2 * track.center.y_nm - track.start.y_nm })
 }
 
+/// Whether the Gerber writer can plot this arc: both ends of every plotted sweep are at least
+/// [`MIN_ARC_CHORD_NM`] apart. Output coordinates only shift and flip board ones, so the board
+/// distances decide. Edits that create arcs use it to refuse one that would block export.
+pub(super) fn plottable_arc(track: &ArcTrack) -> bool {
+    let mut start = track.start;
+    near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)).all(|end| {
+        let (dx, dy) = (i128::from(end.x_nm - start.x_nm), i128::from(end.y_nm - start.y_nm));
+        start = end;
+        dx * dx + dy * dy >= i128::from(MIN_ARC_CHORD_NM).pow(2)
+    })
+}
+
 // Test-only count of arc partition and emission visits on this thread, so a test can pin that one
 // export groups circular tracks once across all copper layers rather than rescanning per layer.
 #[cfg(test)]
@@ -802,6 +814,12 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
             }
             continue;
         }
+        if drawing.code.is_some() {
+            for rect in view.drawing_code_ink(&drawing) {
+                gerber.region(&rect.corners(), ApertureFunction::Material);
+            }
+            continue;
+        }
         let mut points = drawing.points;
         if drawing.filled {
             gerber.region(&points, ApertureFunction::Material);
@@ -943,6 +961,11 @@ impl<'a> Selection<'a> {
         self.content().is_none_or(|content| content.drill)
     }
 
+    /// Only a configured run can add the bare-board test netlist.
+    fn test_netlist(self) -> bool {
+        self.content().is_some_and(|content| content.test_netlist)
+    }
+
     /// Only a configured run can add Gerber X3 assembly layers, and only after the drill files.
     fn assembly_layers(self) -> bool {
         self.content().is_some_and(|content| content.assembly_layers)
@@ -980,8 +1003,9 @@ impl BoardView<'_> {
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
     /// Resolve layer IDs at generation time so stale selections cannot silently omit files.
     /// A configuration or recipe that selects assembly layers appends one Gerber X3 component
-    /// layer per populated side, in this frame and under the configuration's file stem. When such
-    /// a layer cannot be generated the whole set is refused and no file is returned. Reading the
+    /// layer per populated side, in this frame and under the configuration's file stem. One that
+    /// selects the test netlist adds it after the drill files and schedules. When such
+    /// a file cannot be generated the whole set is refused and no file is returned. Reading the
     /// package back, once it is a ZIP, runs through [`review_assembly_archive`] before files are
     /// returned.
     /// Any curved drawing on the board refuses the whole set, including a drawing on a layer
@@ -1057,9 +1081,9 @@ impl BoardView<'_> {
         let snapshot_header = selection.snapshot_header();
         let routed_nets = if has_copper { RoutedNets::new(self) } else { RoutedNets::default() };
         let nets = &routed_nets;
+        let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
         let pours = if has_copper {
-            let zone_fill = selection.0.and_then(|configured| configured.zone_fill).cloned().unwrap_or_else(|| self.capture_zone_fill());
-            pours::Pours::new(self, zone_fill, frame, |net, layer| {
+            pours::Pours::new(self, zone_fill.clone(), frame, |net, layer| {
                 let layer = copper.iter().find(|candidate| candidate.id == layer).map_or("an unknown layer", |layer| layer.name.as_str());
                 match nets.zone(net).net.filter(|name| !name.is_empty()) {
                     Some(net) => format!("copper zone of net {net} on {layer}"),
@@ -1307,6 +1331,9 @@ impl BoardView<'_> {
                 files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
             }
         }
+        if selection.test_netlist() {
+            files.push(Output { name: format!("{base}{}", test_netlist::SUFFIX), contents: self.test_netlist(frame, &frame_id, zone_fill.clone())? });
+        }
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
@@ -1316,18 +1343,18 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// Group via hits, plated pad drills and finished plated slots by tool diameter.
+    /// Group via hits, plated pad drills and finished plated slots by written tool diameter.
     fn plated_drill_hits(self) -> Result<DrillHits, String> {
         let mut holes = DrillHits::new();
         for via in self.vias() {
-            holes.entry(via.drill_nm).or_default().push([via.at; 2]);
+            holes.entry(written_drill_nm(via.drill_nm)).or_default().push([via.at; 2]);
         }
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
             if let Some(drill) = pad.drill_nm {
                 if drill < DRILL_UNIT_NM / 2 {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
-                holes.entry(drill).or_default().push([pad.center; 2]);
+                holes.entry(written_drill_nm(drill)).or_default().push([pad.center; 2]);
             }
             if let Some(slot) = pad.plated_slot {
                 add_routed_opening(&mut holes, slot, "Plated")?;
@@ -1350,7 +1377,7 @@ impl BoardView<'_> {
                         hole.diameter_nm, footprint.id
                     ));
                 }
-                holes.entry(hole.diameter_nm).or_default().push([hole.center; 2]);
+                holes.entry(written_drill_nm(hole.diameter_nm)).or_default().push([hole.center; 2]);
             }
             for (_, slot) in footprint.mechanical_slots(definition) {
                 add_routed_opening(&mut holes, slot, "Non-plated")?;
@@ -1360,7 +1387,9 @@ impl BoardView<'_> {
     }
 }
 
-/// Tool diameter mapped to the cap centres of each finished opening. Equal centres are a drill.
+/// Written tool diameter mapped to the cap centres of each finished opening. Equal centres are a
+/// drill. Keyed by [`written_drill_nm`], so diameters that round to the same 0.001 mm size share one
+/// tool instead of declaring that size twice.
 type DrillHits = BTreeMap<i64, Vec<[Point; 2]>>;
 
 /// Preserve a finished slot, refusing widths or cap centres lost before output.
@@ -1373,7 +1402,7 @@ fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSl
     if start == end && slot.length_nm() != width {
         return Err(format!("{plating} slot endpoints coincide on the board coordinate grid."));
     }
-    holes.entry(width).or_default().push([start, end]);
+    holes.entry(written_drill_nm(width)).or_default().push([start, end]);
     Ok(())
 }
 
@@ -1559,6 +1588,19 @@ impl Session {
         self.fabrication(params, true).map(|captured| captured.fabrication.files)
     }
 
+    /// Validate a typed export command as in `execute`, capturing its ZIP directly for
+    /// an interactive save instead of generating a second copy from the JSON report.
+    pub fn export_board_archive(&self, id: &str, params: &Value) -> Result<Archive, CommandError> {
+        self.authorize_command(id)?;
+        let capture = match id {
+            EXPORT_FABRICATION => Self::export_fabrication_archive,
+            crate::EXPORT_ASSEMBLY => Self::export_assembly_archive,
+            _ => return Err(CommandError::Unknown(id.to_owned())),
+        };
+        self.validate_project_command(id, params)?;
+        capture(self, params)
+    }
+
     /// Capture the addressed board's outputs and their manifest in one ZIP without editing.
     /// A package with assembly layers is returned as the exact bytes its read-back accepted, so
     /// that archive is built and reviewed once. Interactive hosts call this from the UI, so it
@@ -1650,9 +1692,10 @@ impl Session {
         }))
     }
 
-    /// In a read-only session, pour the board's zones in memory when `selection` writes copper
-    /// and no fill has been calculated for the current source, through the same derived fill slot
-    /// `pcb.check_design` uses (#1111). Edit sessions keep the pending-fill refusal. It changes no revision, history or project documents. It does nothing for a
+    /// In a read-only session, pour the board's zones in memory when `selection` writes copper or
+    /// the test netlist and no fill has been calculated for the current source, through the same
+    /// derived fill slot `pcb.check_design` uses (#1111). Edit sessions keep the pending-fill
+    /// refusal. It changes no revision, history or project documents. It does nothing for a
     /// board without zones, for removed pours or for a fill that already completed, so exporting
     /// a poured board adds no work. A failed fill is left for `Pours::new` to refuse with its Pour
     /// copper retry hint, except in a read-only session, which cannot run Pour copper: there the
@@ -1665,7 +1708,8 @@ impl Session {
             return Ok(());
         }
         let current = view.filled_zones();
-        if matches!(current, Some(Ok(_))) || !view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id)) {
+        let needed = selection.test_netlist() || view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && selection.layer(layer.id));
+        if matches!(current, Some(Ok(_))) || !needed {
             return Ok(());
         }
         let failure = match current {

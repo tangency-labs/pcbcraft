@@ -12,7 +12,9 @@ PCB workspaces, and other panes/windows keep their own document and camera.
 
 Inside the child, use **H** or **Sheets → Hierarchical label**, click an anchor position
 and enter a name and direction. The label exposes a matching pin on the parent's
-sheet symbol automatically. Draw a wire to the pointed label anchor or parent
+sheet symbol automatically. Placing the child label exactly on a wire end or
+segment connects it without redrawing the wire. At a crossing the label joins
+every wire through its anchor. Draw a wire to the pointed label anchor or parent
 pin with **W**; an ordinary click also starts a wire at an unconnected anchor.
 Parent wires and child wires then belong to one project electrical net. Repeated
 names on other sheets do not connect them. The Net Inspector lists the active sheet's endpoints after resolving named connections across the project.
@@ -26,6 +28,7 @@ by child sheets without opening each child first. A global label row is derived
 connectivity, listed apart from authored sheet pins; nothing is added or renamed. The list is read-only and follows edits, Undo and
 reopening. Matching local names alone do not join sheets. The overview omits
 nets that stay on one sheet.
+[Page references](page-references.md) print the other pages beside the labels themselves.
 Agents read the same list with `nets.sheet_overview`. Each entry names a sheet
 occurrence; while repeated instances are refused, every sheet has exactly one. See
 [named nets and power symbols](net-labels.md) for local/global names and supplies.

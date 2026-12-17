@@ -331,6 +331,61 @@ fn footprint_editor_fills_closed_silkscreen_artwork() {
     assert_eq!(editor.snapshot().export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
 }
 
+/// A rule area that allows pad nets moves the draft to item format 17 and exports footprint
+/// format 24. The pad it names cannot be removed while the area needs it.
+#[test]
+fn footprint_editor_keeps_the_pads_a_rule_area_allows() {
+    use crate::board::{
+        footprint_rule_area::{Restriction, RuleArea},
+        padstack::CopperSelector,
+    };
+    let definition = footprint::basic_components("resistor-0402").unwrap();
+    let mut editor = Session::new(Item::edit_footprint(&definition).unwrap(), false).unwrap();
+    let before = editor.snapshot().format.clone();
+    let area = |pads: &[&str]| RuleArea {
+        id: "shield".into(),
+        name: None,
+        boundary: vec![p(-1_000_000, -1_000_000), p(1_000_000, -1_000_000), p(0, 1_000_000)],
+        holes: Vec::new(),
+        layers: vec![CopperSelector::Mounting],
+        disallow: vec![Restriction::Tracks],
+        allow_pad_nets: pads.iter().map(|pad| (*pad).to_owned()).collect(),
+    };
+    apply(&mut editor, Action::SetFootprintRuleAreas { rule_areas: vec![area(&["1"])] });
+    let draft = editor.snapshot();
+    assert_eq!(draft.format, PAD_NET_AREA_ITEM_FORMAT);
+    let native = draft.export_native().unwrap();
+    assert_eq!(native["format"], footprint::PAD_NET_AREA_FORMAT);
+    assert_eq!(native["rule_areas"][0]["allow_pad_nets"], json!(["1"]));
+    assert_eq!(Item::decode(&draft.encode().unwrap()).unwrap(), *draft);
+
+    // An explicit null height bound means no bound, as in format 13. Older formats have no such key.
+    let mut raised = (*draft).clone();
+    let graphic = Graphic { geometry: Geometry::Circle { center: p(0, 0), radius_nm: 2_000_000 }, stroke_nm: 50_000, fill: Fill::None };
+    let mut artwork = footprint::Artwork::new(footprint::GraphicPurpose::Courtyard, graphic);
+    artwork.height_min_nm = Some(1_000_000);
+    raised.allocation.object += 1;
+    raised.objects.insert(raised.allocation.object, Primitive::Artwork { artwork });
+    let text = serde_json::to_string(&raised).unwrap();
+    let with_null = text.replace("\"height_min_nm\":1000000", "\"height_min_nm\":1000000,\"height_max_nm\":null");
+    assert_ne!(with_null, text);
+    let mut encoded: Value = serde_json::from_str(&with_null).unwrap();
+    assert_eq!(Item::decode(&serde_json::to_vec(&encoded).unwrap()).unwrap(), raised);
+    encoded["format"] = json!(WINDOWED_PASTE_ITEM_FORMAT);
+    assert!(Item::decode(&serde_json::to_vec(&encoded).unwrap()).is_err());
+
+    let revision = editor.revision();
+    let error = editor.execute(revision, Action::SetFootprintRuleAreas { rule_areas: vec![area(&["1", "S1"])] }).unwrap_err();
+    assert!(error.contains("allows the net of pad \"S1\""), "{error}");
+    let pad = *draft.objects.iter().find(|(_, object)| matches!(object, Primitive::Pad { pad } if pad.number == "1")).unwrap().0;
+    let error = editor.execute(revision, Action::Delete { objects: vec![pad] }).unwrap_err();
+    assert!(error.contains("allows the net of pad \"1\""), "{error}");
+    assert_eq!(editor.revision(), revision);
+
+    apply(&mut editor, Action::SetFootprintRuleAreas { rule_areas: Vec::new() });
+    assert_eq!(editor.snapshot().format, before);
+}
+
 /// Assembly label settings belong to footprints only, in every symbol editor format: a wide
 /// symbol stays valid on its own and is refused once it carries label settings.
 #[test]

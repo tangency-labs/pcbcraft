@@ -1,4 +1,5 @@
 //! Project-owned part selections reuse immutable library records and share one transaction authority.
+pub mod alternates;
 pub(crate) mod commands;
 pub(crate) mod fields;
 pub(crate) mod library_fields;

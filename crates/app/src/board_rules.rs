@@ -1,4 +1,5 @@
 //! A disposable rule draft uses the shared settings modal and engine transaction.
+mod parallel_runs;
 use crate::{Dialog, PcbApp, ViewInput};
 use pcbcraft_chrome::{automation, controls, rule_form as form, shell, units};
 use pcbcraft_engine::board::{
@@ -20,6 +21,7 @@ pub(super) struct Edit {
     holes: Vec<HoleField>,
     /// Optional solder-mask minimums, edited like the drill-spacing ones.
     mask: Vec<HoleField>,
+    parallel_runs: parallel_runs::ParallelRuns,
     error: Option<String>,
 }
 
@@ -90,6 +92,7 @@ impl Edit {
             fields,
             holes,
             mask,
+            parallel_runs: parallel_runs::ParallelRuns::capture(board, unit),
             error: None,
         }
     }
@@ -98,20 +101,31 @@ impl Edit {
         self.source
     }
     /// Advance authority only after the containing host's own validated command; text is retained.
-    pub(super) fn context_after_owned_command(&mut self, source: ViewInput) {
+    /// The net classes that a limit can name are read again, because the command may have changed
+    /// them.
+    pub(super) fn context_after_owned_command(&mut self, source: ViewInput, board: Option<pcbcraft_engine::board::view::BoardView<'_>>) {
         self.source = source;
+        if let Some(board) = board {
+            self.parallel_runs.refresh(board, self.unit);
+        }
     }
     /// Whether this page can publish; the containing host separately validates authority.
     pub(super) fn can_apply(&self) -> bool {
-        self.builtin || (self.values().is_ok() && self.hole_spacing().is_ok() && self.solder_mask().is_ok())
+        self.builtin
+            || (self.values().is_ok() && self.hole_spacing().is_ok() && self.solder_mask().is_ok() && self.parallel_runs.value(self.unit).is_ok())
     }
     /// Produce the shared command's `rules` and, unless resetting to built-ins, its
-    /// `hole_spacing` and `solder_mask`, without publishing or changing history.
+    /// `hole_spacing`, `solder_mask` and `parallel_runs`, without publishing or changing history.
     pub(super) fn rules(&self) -> Result<serde_json::Value, String> {
         if self.builtin {
             Ok(json!({"rules":null}))
         } else {
-            Ok(json!({"rules":self.values()?,"hole_spacing":self.hole_spacing()?,"solder_mask":self.solder_mask()?}))
+            Ok(json!({
+                "rules":self.values()?,
+                "hole_spacing":self.hole_spacing()?,
+                "solder_mask":self.solder_mask()?,
+                "parallel_runs":self.parallel_runs.value(self.unit)?
+            }))
         }
     }
     /// Detect edits in this page without losing exact original text at display-unit boundaries.
@@ -120,11 +134,13 @@ impl Edit {
             || self.values().map_or(true, |values| self.fields.iter().any(|field| field.property.value(&values) != field.captured))
             || self.hole_spacing().map_or(true, |spacing| self.holes.iter().any(|field| spacing.get(field.key) != field.captured))
             || self.solder_mask().map_or(true, |mask| self.mask.iter().any(|field| mask.get(field.key) != field.captured))
+            || self.parallel_runs.changed(self.unit)
     }
     /// Paint editor content only; the host supplies navigation, scrolling and actions.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool) {
         let edit = self;
-        let value = edit.values().and_then(|_| edit.hole_spacing()).and_then(|_| edit.solder_mask());
+        let value =
+            edit.values().and_then(|_| edit.hole_spacing()).and_then(|_| edit.solder_mask()).and_then(|_| edit.parallel_runs.value(edit.unit));
         let handle = format!("board_rules:{}:{}", edit.source.view().0, edit.board.board);
         ui.horizontal(|ui| {
             let builtin = controls::checkbox(ui, &mut edit.builtin, "Use built-in defaults");
@@ -145,6 +161,7 @@ impl Edit {
                     for field in edit.holes.iter_mut().chain(&mut edit.mask) {
                         *field = HoleField::new(field.key, field.captured, edit.unit);
                     }
+                    edit.parallel_runs.revert(edit.unit);
                     edit.error = None;
                 }
             }
@@ -194,6 +211,7 @@ impl Edit {
                 }
             });
         }
+        edit.parallel_runs.show(ui, edit.unit, !builtin, &handle);
         if !current {
             ui.label(shell::error("The project changed. Close and reopen Rules to continue."));
         }
@@ -213,6 +231,7 @@ impl Edit {
         for field in self.holes.iter_mut().chain(&mut self.mask) {
             *field = HoleField { captured: field.captured, ..HoleField::new(field.key, None, self.unit) };
         }
+        self.parallel_runs.clear();
         self.error = None;
     }
 
@@ -272,8 +291,8 @@ impl PcbApp {
     }
 
     /// Submit board-default values for an explicitly addressed source through the shared command.
-    /// `request` holds `rules` and optionally `hole_spacing` and `solder_mask`, as
-    /// [`Edit::rules`] produces them.
+    /// `request` holds `rules` and optionally `hole_spacing`, `solder_mask` and `parallel_runs`,
+    /// as [`Edit::rules`] produces them.
     /// Both containing hosts receive errors without losing their drafts or refreshing stale input.
     pub(super) fn apply_board_rule_values(&mut self, source: ViewInput, board: BoardTarget, request: serde_json::Value) -> Result<(), String> {
         if !self.views.view(source.view()).is_some_and(|view| view.accepts(source, &self.session)) {

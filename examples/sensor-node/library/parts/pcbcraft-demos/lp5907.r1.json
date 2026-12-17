@@ -1,0 +1,53 @@
+{
+  "format": "pcbcraft-part/7",
+  "library": "pcbcraft-demos",
+  "id": "lp5907",
+  "revision": 1,
+  "name": "LP5907-3.3",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft examples",
+    "locator": "Demo assembly"
+  },
+  "symbol": {
+    "library": "sensor-demo",
+    "id": "lp5907",
+    "revision": 1
+  },
+  "packages": {
+    "default": {
+      "name": "sot-23-5-ti-dbv0005a",
+      "footprint": {
+        "library": "sensor-demo",
+        "id": "sot-23-5-ti-dbv0005a",
+        "revision": 1
+      },
+      "mapping": {
+        "1": [
+          "1"
+        ],
+        "2": [
+          "2"
+        ],
+        "3": [
+          "3"
+        ],
+        "4": [
+          "4"
+        ],
+        "5": [
+          "5"
+        ]
+      },
+      "model": {
+        "kind": "library",
+        "definition": {
+          "library": "pcbcraft-demos",
+          "id": "sot-23-5",
+          "revision": 1
+        }
+      }
+    }
+  }
+}
