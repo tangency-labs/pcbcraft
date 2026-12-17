@@ -89,6 +89,9 @@ that every target pairs is used.
   not checked, so refill the zones and run the design check afterwards.
 
 The result is `block_layout`, with `moved`, `added`, `removed` and the lists
-above. Each list gives its full `count` and at most 50 entries.
+above. Parts that a live driving dimension moves along with the paired parts,
+also outside the targets, are in `moved` and listed again in `followed`, each
+with its `footprint` and `reference`. Each list gives its full `count` and at
+most 50 entries.
 `dry_run: true` returns the same report and changes nothing. Zones and drawings
 are not copied.

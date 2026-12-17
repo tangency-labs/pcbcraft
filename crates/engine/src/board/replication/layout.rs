@@ -272,7 +272,9 @@ impl Session {
     /// With `replace_routing`, copper on nets that only the target's own parts use is removed,
     /// except the selected copper itself and what already is as the copy would be. Other copper stays, also where it ended
     /// on a pad that moved away; that is listed in `detached_copper`. A different via that stays
-    /// in the place of a copied one is listed in `conflicting_vias`. Refuses parts that differ,
+    /// in the place of a copied one is listed in `conflicting_vias`. Parts that live driving
+    /// dimensions move along with the paired ones are in `moved` and also listed in `followed`
+    /// with their references, so a client can show them before the copy. Refuses parts that differ,
     /// nets that do not correspond, locked parts and routing, and copper that would join two nets
     /// or lie on the wrong one.
     pub(crate) fn copied_block_layout(&self, params: &Value) -> Result<(PlannedMove, Value), CommandError> {
@@ -349,6 +351,8 @@ impl Session {
         super::super::transform::require_unlocked_placements(project, moved.iter().map(|&id| project.board.placement(id)))?;
         let targeted: BTreeSet<u64> = targets.iter().flat_map(|target| &target.pairs).map(|&(_, to)| to).chain(source).collect();
         let followers = super::super::relations::follow(project, &mut next, &targeted)?;
+        let followed: Vec<Value> =
+            followers.iter().map(|&id| json!({"footprint": format!("footprint-{id}"), "reference": part_name(project, id)})).collect();
         let moved: BTreeSet<String> = moved.into_iter().chain(followers).map(|id| format!("footprint-{id}")).collect();
         let copied = copy_copper(project, &mut next, &items, &nets, &targets, &removable)?;
         let removed: BTreeSet<Uuid> = removable.into_iter().filter(|id| !copied.kept.contains_key(id)).collect();
@@ -388,6 +392,7 @@ impl Session {
             "anchor": format!("footprint-{anchor}"),
             "targets": rows,
             "moved": listed("footprints", &moved),
+            "followed": listed("footprints", followed),
             "added": {"tracks": copied.tracks, "arcs": copied.arcs, "vias": copied.vias},
             "removed": listed("copper", &removed),
             "skipped_copper": listed("copper", &copied.skipped),
