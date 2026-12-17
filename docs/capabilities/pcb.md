@@ -142,9 +142,10 @@
   provenance identifies each reference and gap by physical side, with separate heights; symmetric
   stripline requires equal heights. Stack geometries that break those rules, crossed spans and
   embedded microstrip (which needs the other side's dielectric model) return `unsupported` with
-  `reasons`, no `estimate` or `cross_section`, and never reach a solver. Even with complete supported
-  inputs, the command currently returns `unsupported`: this interface does not yet ship a numeric
-  solver. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
+  `reasons`, no `estimate` or `cross_section`, and never reach a solver. For single-ended
+  [`symmetric_stripline` and `asymmetric_stripline`](../pcb/board-materials.md#single-ended-stripline),
+  use `forward` with `width_nm` or `inverse_width` with `target_z0_milliohm`. Other complete
+  structures return `unsupported`. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
   dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
   back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
   replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs.
@@ -161,7 +162,7 @@
   belong to `pcb.estimate_impedance` only. For `pcb.calculate_impedance`, `status` is `estimated` (a
   built-in closed-form estimate), `qualified` (field-solved for this cross-section), `external` (an
   imported value), `missing_input` or `unsupported`; only the first three carry an `estimate`. Its
-  `method` block lists the method's name, sources, assumptions, scope/validity, numeric error limits,
+  `method` block lists the method's name, sources, assumptions, scope/validity, any stated error limits,
   supported structures, accuracy and the laminate-to-cover rule; a structure the method does not list
   is `unsupported` without running it, and a section the method reports outside its validity range is
   `unsupported` with no `estimate`. An optional `model` input is returned separately as
@@ -299,7 +300,7 @@
 
 ### Remaining scope
 
-- Manufacturing-profile editors, stripline and differential-pair impedance and general layer bindings
+- Manufacturing-profile editors, differential-pair impedance and general layer bindings
   [#76](https://github.com/tangency-labs/pcbcraft/issues/76), shared nets/rules
   [#77](https://github.com/tangency-labs/pcbcraft/issues/77), editable board canvas
   [#54](https://github.com/tangency-labs/pcbcraft/issues/54) and the rest of basic track/via editing
