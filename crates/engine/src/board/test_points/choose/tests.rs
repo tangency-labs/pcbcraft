@@ -105,6 +105,37 @@ fn an_assembled_board_is_probed_through_vias_and_lists_the_rest() {
     assert_eq!((&rest["kept"], &rest["added"], &rest["short"]), (&json!(1), &json!([]), &json!([])), "{rest:#}");
 }
 
+/// A kept mark whose mask opening was moved off its copper leaves nothing to probe, so it does
+/// not count and its net gets another point.
+#[test]
+fn a_mark_whose_mask_opening_misses_the_copper_does_not_count() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+    };
+    let mut session = routed_fixture();
+    let names = covered(view(&session), &json!({})).unwrap();
+    choose(&mut session, "fabrication", "top", json!({}));
+    let (footprint, number) = view(&session)
+        .footprints()
+        .find_map(|footprint| {
+            let marked = view(&session).placement(&footprint.id)?.test_points.keys().next()?.to_string();
+            Some((footprint.id, marked))
+        })
+        .unwrap();
+    let mut properties = view(&session).pad_properties(&footprint, &number).unwrap().effective.clone();
+    let geometry = LandGeometry { width_nm: 100_000, height_nm: 100_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+    let aside = OffsetLand { geometry, offset: Point { x_nm: 3_000_000, y_nm: 0 } };
+    properties.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Shape { land: aside }), ..PadStack::default() }));
+    session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":number,"properties":properties,"expected_revision":session.revision()}))
+        .unwrap();
+
+    let again = choose(&mut session, "fabrication", "top", json!({"dry_run":true}));
+    assert_eq!(again["kept"], json!(names.len() - 1), "{again:#}");
+    assert_eq!(again["added"].as_array().unwrap().len(), 1, "{again:#}");
+}
+
 /// A tented via, a land smaller than the probe and a point off the edge limit are all refused,
 /// each under its own reason.
 #[test]
