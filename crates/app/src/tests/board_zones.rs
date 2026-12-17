@@ -966,6 +966,31 @@ fn zone_fill_style_switches_to_a_hatch_and_back() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// On a board whose minimum track width is wider than the usual 0.25 mm, choosing Hatched starts
+/// at that minimum, so the engine accepts the first grid and the hatch fields stay visible.
+#[test]
+fn zone_hatch_starts_at_the_board_minimum_width() {
+    let mut h = fixture();
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let rules = pcbcraft_engine::board::rules::Values { min_track_width_nm: 400_000, preferred_track_width_nm: 500_000, ..Default::default() };
+    run(&mut h, pcbcraft_engine::SET_RULES, json!({"board":board,"rules":rules}));
+    draw(&mut h, true);
+    let edge = at(&h, 5_080_000, 0);
+    click_canvas_at(&mut h, edge);
+    h.state_mut().views.active.board.properties_collapsed = false;
+    h.run();
+    let hatch = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.hatch;
+    h.get_by_role_and_label(Role::ComboBox, "Fill").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(Role::ComboBox, "Fill").click();
+    h.run();
+    click(&mut h, "Hatched");
+    assert_eq!(h.state().message, None);
+    assert_eq!(json!(hatch(&h)), json!({"line_width_nm":400_000,"gap_nm":500_000,"angle_mdeg":0}));
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, "Hatch line width");
+}
+
 /// Open the canvas context menu at a canvas position.
 fn zone_menu(h: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
     for pressed in [true, false] {

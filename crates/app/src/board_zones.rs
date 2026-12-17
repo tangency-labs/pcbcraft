@@ -264,7 +264,8 @@ pub(super) fn properties(
     let (layers, layers_changed) = layer_choice(ui, view, zone, &handle);
     changed |= layers_changed;
     let mut options = zone.options.clone();
-    edit_options(ui, &mut options, &handle, unit, (revision, false));
+    let board_min_nm = view.effective_rules().values.min_track_width_nm;
+    edit_options(ui, &mut options, &handle, unit, (revision, false), board_min_nm);
     class_thermal_note(ui, view, zone, &handle, unit);
     changed |= options != zone.options;
     changed.then(|| {
@@ -343,8 +344,16 @@ fn layer_choice(ui: &mut egui::Ui, view: BoardView<'_>, zone: &Zone, handle: &st
 /// Edit ordinary zone options without issuing a command. Explicit forms keep hidden text and
 /// use the returned pending/invalid status to prevent review of settings not yet committed by the fields.
 /// Turning on Remove unconnected islands clears `min_unconnected_island_area_nm2` and hides its
-/// field, since every unconnected island is then removed.
-pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &str, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
+/// field, since every unconnected island is then removed. `board_min_nm` is the board's minimum
+/// track width, which a newly chosen hatch starts at or above so that the engine accepts it.
+pub(super) fn edit_options(
+    ui: &mut egui::Ui,
+    options: &mut Options,
+    handle: &str,
+    unit: pcbcraft_chrome::units::Unit,
+    source: (u64, bool),
+    board_min_nm: i64,
+) -> bool {
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     ui.label("Priority");
     let (priority, mut pending) = scalar(
@@ -430,7 +439,7 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
         pending |= waiting;
     }
     pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
-    pending |= hatch(ui, handle, options, unit, source);
+    pending |= hatch(ui, handle, options, unit, source, board_min_nm);
     // Valid but probably unintended settings, such as a width that removes every spoke.
     for warning in options.warnings() {
         controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
@@ -483,9 +492,10 @@ fn minimum_width(ui: &mut egui::Ui, handle: &str, width_nm: &mut i64, unit: pcbc
 }
 
 /// The fill style: solid, or a grid with its line width, gap and angle. Choosing Hatched starts
-/// with 0.25 mm lines, or the zone's minimum width when that is wider, and 0.5 mm gaps. Choosing
-/// Solid forgets the grid and any draft text. Returns whether a field holds uncommitted text.
-fn hatch(ui: &mut egui::Ui, handle: &str, options: &mut Options, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
+/// with 0.25 mm lines, or the zone's or the board's (`board_min_nm`) minimum width when either
+/// is wider, and 0.5 mm gaps. Choosing Solid forgets the grid and any draft text. Returns whether
+/// a field holds uncommitted text.
+fn hatch(ui: &mut egui::Ui, handle: &str, options: &mut Options, unit: pcbcraft_chrome::units::Unit, source: (u64, bool), board_min_nm: i64) -> bool {
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     let lengths = [("Hatch line width", "hatch_line_width"), ("Hatch gap", "hatch_gap")];
     let mut style = if options.hatch.is_some() { "hatched" } else { "solid" }.to_owned();
@@ -506,7 +516,7 @@ fn hatch(ui: &mut egui::Ui, handle: &str, options: &mut Options, unit: pcbcraft_
         }
         return false;
     }
-    let start = Hatch { line_width_nm: options.min_width_nm.max(250_000), gap_nm: 500_000, angle_mdeg: 0 };
+    let start = Hatch { line_width_nm: options.min_width_nm.max(board_min_nm).max(250_000), gap_nm: 500_000, angle_mdeg: 0 };
     let hatch = options.hatch.get_or_insert(start);
     let mut pending = false;
     for ((label, field), value) in lengths.into_iter().zip([&mut hatch.line_width_nm, &mut hatch.gap_nm]) {

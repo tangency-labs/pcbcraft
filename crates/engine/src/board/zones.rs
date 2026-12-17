@@ -830,7 +830,7 @@ impl Session {
                         .map_err(|e| CommandError::InvalidParams(e.to_string()))?
                         .unwrap_or_default(),
                 };
-                require_hatch_width(&next, z.options.hatch)?;
+                require_hatch_width(&next, params["board"].as_str(), z.options.hatch)?;
                 created =
                     Some(self.add_zone_to_candidate(
                         next,
@@ -858,7 +858,7 @@ impl Session {
                     zone.options = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
                     // Imported lines may be narrower; other settings of such a zone stay editable.
                     if zone.options.hatch != before {
-                        require_hatch_width(original, zone.options.hatch)?;
+                        require_hatch_width(original, params["board"].as_str(), zone.options.hatch)?;
                     }
                 }
                 zones.sort_by_key(|z| z.id);
@@ -905,9 +905,13 @@ pub(crate) fn set_layer_selector() -> Value {
     json!({"required":["layer","layers"]})
 }
 
-/// Refuse hatch lines narrower than the narrowest track the board's rules allow.
-pub(super) fn require_hatch_width(project: &Project, hatch: Option<Hatch>) -> Result<(), CommandError> {
-    let target = project.resolve_board(None)?;
+/// Refuse hatch lines narrower than the narrowest track the rules of `board` (or of the only
+/// board, when `None`) allow. A solid fill always passes.
+///
+/// # Errors
+/// An unknown board, or hatch lines below the board's minimum track width.
+pub(super) fn require_hatch_width(project: &Project, board: Option<&str>, hatch: Option<Hatch>) -> Result<(), CommandError> {
+    let target = project.resolve_board(board)?;
     let Some(view) = project.board_view(target) else { return Ok(()) };
     let minimum = view.effective_rules().values.min_track_width_nm;
     match hatch {

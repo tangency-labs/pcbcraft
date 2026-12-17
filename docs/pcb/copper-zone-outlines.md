@@ -181,8 +181,10 @@ The default of 0 leaves existing fills unchanged.
 as flexible circuits and touch sensors need. Two sets of parallel lines cross at right angles and
 leave square openings:
 
-- **Hatch line width** is the width of each line. It cannot be below the board's minimum track width
-  or the zone's own **Minimum width**.
+- **Hatch line width** is the width of each line. It cannot be below the zone's own **Minimum width**.
+  A new grid, or a changed one, cannot be below the board's minimum track width either. Lines that
+  are narrower anyway, from an imported zone or a later rule change, stay until the grid is edited,
+  and DRC reports them as a track width finding on the zone.
 - **Hatch gap** is the side of one opening.
 - **Hatch angle** turns the grid counterclockwise, from 0 to under 90 degrees.
 
@@ -195,8 +197,8 @@ neighbouring zones with the same settings line up. Other zones treat a hatched z
 outline and do not pour into the openings.
 
 DRC, connectivity, the 3D view and the Gerber files use the hatched copper. Minimum island areas count
-the copper left after hatching. One island can have up to 6000 openings; a finer grid is refused
-with a message that names the limit. The [reference copper check](reference-copper-check.md) does not
+the copper left after hatching. One island can have up to 6000 openings. A finer grid leaves the
+board's copper unpoured, with a message that names the limit; DRC reports it on that zone. The [reference copper check](reference-copper-check.md) does not
 judge a hatched zone, and the [impedance estimate](impedance.md) gives no value for a track over one. The
 [voltage drop analysis](voltage-drop.md) joins everything on an island without resistance, which is
 less accurate for a grid than for solid copper.

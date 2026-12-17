@@ -2576,6 +2576,26 @@ fn set_hatch(s: &mut Session, hatch: serde_json::Value) -> Result<u64, CommandEr
     s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone,"options":options,"expected_revision":s.revision()}))
 }
 
+/// A grid too fine for its zone makes the board's fill unavailable, and the finding is on that
+/// zone rather than the first one, so it leads to the setting to change.
+#[test]
+fn a_hatch_too_fine_for_its_zone_is_reported_on_that_zone() {
+    let mut s = fixture(Connection::Solid, 0);
+    let net = view(&s).zones()[0].net;
+    let points = [[-5_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 35_000_000], [-5_000_000, 35_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_ZONE, &json!({"layer":copper_layers(&s)[1],"net":net,"points":points,"expected_revision":s.revision()})).unwrap();
+    let (first, later) = (view(&s).zones()[0].id, view(&s).zones()[1].id);
+    let hatch = crate::board::zones::Hatch { line_width_nm: 150_000, gap_nm: 100_000, angle_mdeg: 0 };
+    let options = Options { hatch: Some(hatch), ..view(&s).zones()[1].options.clone() };
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":later,"options":options,"expected_revision":s.revision()})).unwrap();
+    let Err(message) = compute(view(&s)) else { panic!("a grid this fine is refused") };
+    assert!(message.contains("Use a larger gap or wider lines"), "{message}");
+    let problems = unavailable(view(&s), message);
+    assert_eq!(problems.iter().map(|problem| problem.zone).collect::<Vec<_>>(), [later]);
+    assert_eq!(unavailable(view(&s), "Copper fill changed during design check.".into())[0].zone, first);
+}
+
 /// A hatched zone with thermal or solid pads, a foreign track and a via joins the same copper as
 /// the solid one, passes the design check, pours identically again and writes the same copper to
 /// Gerber. Its format is dropped with the hatch.

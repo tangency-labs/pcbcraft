@@ -248,7 +248,10 @@ isolated islands smaller than `island_area_min`, read in mm²; it maps to the
 native [unconnected-island area limit](../pcb/copper-zone-outlines.md#island-removal),
 so connected islands are kept whatever their size. A hatched zone keeps its line
 width, gap and angle as a native [hatched fill](../pcb/copper-zone-outlines.md#hatched-fill);
-the report names its border, smoothing and minimum opening settings as left out. The report names skipped zone
+the report names its border, smoothing and minimum opening settings as left out,
+and a moved grid origin (`hatch_position`), because the native grid starts at the board's zero point.
+Solid zones take the native zone and vertex capacity before hatched ones, so
+when a board exceeds it, hatched zones are left out first. The report names skipped zone
 records, including unsupported keepout rules, invalid outline cutouts,
 through-hole-only thermal connections, and mode 2 zones without an
 `island_area_min` value or with one above 1 m².

@@ -142,6 +142,11 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
     }
     if hatch.is_some() {
         omissions.push("hatch border, opening smoothing and minimum opening area left out");
+        // The native grid starts at the board's zero point, so a moved grid origin is dropped.
+        let moved = |n: &Node<'_>| n.child("hatch_position").is_some();
+        if moved(node) || node.all("property").any(moved) {
+            omissions.push("hatch grid position left out");
+        }
     }
     let cached_fill = cached_fill(node, fill, budget);
     Ok(Zone {

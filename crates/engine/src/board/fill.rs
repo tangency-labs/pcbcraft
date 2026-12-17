@@ -1056,9 +1056,15 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
 }
 
 /// Associate a valid-source calculation failure with authored zone intent, without inventing copper.
+/// A failure that one zone caused, such as a hatch grid too fine for it, starts with that zone's
+/// `Zone <id>` prefix and is reported on that zone, so the finding leads to the zone to fix; any
+/// other failure is reported on the first zone.
 pub(super) fn unavailable(view: BoardView<'_>, message: String) -> Vec<Problem> {
-    view.zones()
-        .first()
+    let named = message.strip_prefix("Zone ").and_then(|rest| rest.get(..36)).and_then(|id| Uuid::parse_str(id).ok());
+    let zones = view.zones();
+    named
+        .and_then(|id| zones.iter().find(|zone| zone.id == id))
+        .or_else(|| zones.first())
         .map(|zone| vec![Problem { kind: ProblemKind::Unavailable, zone: zone.id, message, at: zone.points[0], items: Vec::new(), measure: None }])
         .unwrap_or_default()
 }

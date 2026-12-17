@@ -203,8 +203,10 @@ fn outer(setup: &BoardSetup, side: Side) -> Result<Outer<'_>, CommandError> {
 
 /// Whether the copper layer below the trace is [hatched](crate::board::zones::Options::hatch)
 /// there, so that the method's unbroken reference plane does not exist. A drawn track is
-/// compared with the hatched zones its copper lies over. A trace without a place counts only
-/// when every zone on that layer is hatched, because it may still be drawn over a solid one.
+/// compared with the hatched zones its copper lies over: its start lies in the zone, or its
+/// copper reaches the outline or a cutout's edge, so a track running from one cutout to another
+/// across hatched copper counts. A trace without a place counts only when every zone on that
+/// layer is hatched, because it may still be drawn over a solid one.
 fn reference_is_hatched(view: BoardView<'_>, setup: &BoardSetup, side: Side, track: Option<&Track>) -> bool {
     let strata = &setup.stackup().strata;
     let below = match side {
@@ -215,8 +217,8 @@ fn reference_is_hatched(view: BoardView<'_>, setup: &BoardSetup, side: Side, tra
     let mut zones = view.zones().iter().filter(|zone| zone.on_layer(*layer)).peekable();
     let Some(track) = track else { return zones.peek().is_some() && zones.all(|zone| zone.options.hatch.is_some()) };
     zones.filter(|zone| zone.options.hatch.is_some()).any(|zone| {
-        let corners = zone.points.iter().zip(zone.points.iter().cycle().skip(1));
-        zone.contains(track.start) || corners.into_iter().any(|(a, b)| 2. * segment_distance(track.start, track.end, *a, *b) < track.width_nm as f64)
+        let mut edges = std::iter::once(&zone.points).chain(&zone.holes).flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)));
+        zone.contains(track.start) || edges.any(|(a, b)| 2. * segment_distance(track.start, track.end, *a, *b) < track.width_nm as f64)
     })
 }
 
