@@ -201,7 +201,12 @@ impl Draft {
                     fields.remove("plated_slot");
                     hidden.retain(|field| *field != "drill_nm");
                 }
-                self.numbers.retain(|path, _| path != ".pad.drill_nm" && !path.starts_with(".pad.plated_slot."));
+                // An SMD pad has no hole, so typed hole limits would stay pending with no field
+                // to apply or reset them; drilled pad types keep them.
+                let smd = kind == "smd";
+                self.numbers.retain(|path, _| {
+                    path != ".pad.drill_nm" && !path.starts_with(".pad.plated_slot.") && !(smd && path.starts_with(".hole.tolerance."))
+                });
             }
         }
         let old_shape = self.value["pad"]["shape"].clone();
@@ -1155,6 +1160,31 @@ mod pad_type_tests {
         h.get_by_label("Press-fit").click();
         h.run();
         assert_eq!(finished(&h), Ok(None));
+    }
+
+    /// Switching a toleranced pad to SMD drops its typed hole limits with the hole, so nothing
+    /// stays pending without a field to apply or reset it.
+    #[test]
+    fn switching_a_toleranced_pad_to_smd_clears_its_typed_limits() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use pcbcraft_engine::{authoring::Primitive, board::definition::CopperBinding};
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        let Some(Primitive::Pad { pad }) = item.objects.get_mut(&1) else { panic!("the new footprint starts with a pad") };
+        (pad.copper, pad.drill_nm) = (CopperBinding::AllCopper, Some(pad.width_nm.min(pad.height_nm) / 2));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(900., 1400.))
+            .build_ui_state(|ui, draft| Draft::show(draft, ui, true, false, "test_definition"), Draft::new(&item, Some(1), 0));
+        h.run();
+        h.get_by_label("Hole tolerance").click();
+        h.run();
+        h.state_mut().numbers.insert(".hole.tolerance.plus_nm".into(), ("0.05".into(), "0.09".into()));
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pad type").click();
+        h.run();
+        h.query_all_by_label("SMD").last().unwrap().click();
+        h.run();
+        assert_eq!(h.state().value["pad"]["copper"], "component_side");
+        assert!(!h.state().numbers.keys().any(|path| path.starts_with(".hole.")), "{:?}", h.state().numbers);
+        assert!(h.query_by_label("Hole tolerance").is_none());
     }
 
     /// Keep editable process apertures while removing only copper the new pad type cannot use.
