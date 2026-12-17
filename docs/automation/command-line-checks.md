@@ -77,7 +77,12 @@ the recipe includes copper.
 ## GitHub Actions
 
 This workflow checks a board on every pull request and keeps the report. It
-needs a release that has the `check` command.
+needs a release that has the `check` command and reads the project's format.
+A project saved with a feature that changed the format, such as voltage rating
+rules, needs a release that has that feature: an older one refuses the project
+with status 1 rather than ignoring the new settings. Update the release the
+workflow installs before you save such a project, and keep a copy saved by the
+older release if you may need to go back to it.
 
 ```yaml
 name: Board checks
@@ -98,6 +103,8 @@ jobs:
           sudo apt-get install --yes "$RUNNER_TEMP/pcbcraft-linux-x86_64.deb"
       - name: Run ERC and DRC
         run: pcbcraft-cli check board.pc --json "$RUNNER_TEMP/report.json"
+      - name: Refuse waived ERC errors
+        run: jq -e '[.erc.waived[]? | select(.finding.severity == "error")] | length == 0' "$RUNNER_TEMP/report.json"
       - name: Write the fabrication files
         run: pcbcraft-cli export board.pc "Fabrication" "$RUNNER_TEMP/fabrication.zip"
       - uses: actions/upload-artifact@v4
@@ -108,3 +115,10 @@ jobs:
             ${{ runner.temp }}/report.json
             ${{ runner.temp }}/fabrication.zip
 ```
+
+The check honours waivers saved in the project, so a pull request could add a
+waiver for the only error that would otherwise stop the export. The
+`Refuse waived ERC errors` step stops the job before the export when any waived
+ERC finding is an error, whoever added the waiver. Leave it out if waivers in
+pull requests need an approval that your repository already enforces before
+this job runs.
