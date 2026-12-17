@@ -572,10 +572,13 @@ connected at the junction and what separates with the branch. If another route k
 the branch connected, the dialog says so. Long pin and label lists show the first five
 names and a count of the rest. **Detach** gives only that wire end its own free end at the same point:
 nothing moves, the wire keeps its far-end connection and the junction keeps its other
-branches. It is one undoable edit. Up and Down choose a branch. Pressing Enter at the
-same time as you change branches does not detach either one, even if you hold Enter
-down. After checking the new preview, press Enter again to detach (unless Cancel or
-Close has focus) or Esc to cancel.
+branches. It is one undoable edit. If a connected net loses its last name, the editor
+warns you and shows the generated name.
+
+Up and Down choose a branch. Enter cannot confirm a new choice before its preview
+has appeared, even if you hold Enter down while changing branches. After checking
+the preview, press Enter again to detach. Enter on Cancel or Close cancels instead,
+as does Esc.
 If the project changes or the view you started from closes, the dialog explains why
 Detach is disabled. Cancel and reopen **Detach Branch…** from an open schematic view
 to inspect the current branches. Agents use the read-only
