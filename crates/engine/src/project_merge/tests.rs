@@ -235,6 +235,33 @@ fn deletions_do_not_leave_broken_references() {
     }
 }
 
+/// A value changed on both sides is listed even when one copy also has board changes waiting;
+/// once a side is chosen, the waiting changes still refuse the merge.
+#[test]
+fn open_conflicts_are_listed_before_waiting_board_changes() {
+    let base = base();
+    let first = open(&base).project().unwrap().symbols()[0].id();
+    let side = |value: &'static str, column: i64, wire: bool| {
+        let first = first.clone();
+        edited(&base, move |session| {
+            apply(session, SET_SYMBOL_FIELDS, json!({"symbol":first,"reference":"R1","value":value}));
+            let part = resistor(session, column);
+            rename(session, &part, &format!("R{}", 50 + column));
+            update_board(session);
+            if wire {
+                connect(session, &first, "1", &part, "2");
+            }
+        })
+    };
+    let (ours, theirs) = (side("1k", 3, false), side("2k", 4, true));
+    let found = conflicts(merge(&base, &ours, &theirs, None));
+    assert!(found.iter().any(|line| line.ends_with("changed on both sides: value")), "{found:?}");
+    match merge(&base, &ours, &theirs, Some(Side::Ours)) {
+        Err(Refusal::Invalid(message)) => assert!(message.contains("theirs has more changes waiting"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// When both copies accepted board updates and one has more waiting, the merge would accept it
 /// unseen, so it is refused.
 #[test]

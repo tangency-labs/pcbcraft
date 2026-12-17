@@ -161,11 +161,13 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     }
     reference_numbers(&mut merged, &our_json);
     generated_numbers(&mut merged, &our_json);
-    let accepted = accepted_state(&mut merged, [&base_json, &our_json, &their_json], [&our_project, &their_project])?;
+    // Open conflicts come first: they need a choice whatever else would refuse the merge. With a
+    // preference the pending-update check below still runs before anything is published.
     let (conflicts, settled) = merger.finish();
     if !conflicts.is_empty() {
         return Err(Refusal::Conflicts(conflicts));
     }
+    let accepted = accepted_state(&mut merged, [&base_json, &our_json, &their_json], [&our_project, &their_project])?;
 
     for (path, document) in &merged {
         documents.insert(path.clone(), serde_json::to_vec(document).map_err(|error| format!("{path}: {error}"))?);

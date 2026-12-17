@@ -34,7 +34,8 @@ text conflict. This command matches objects by their saved numbers, gives collid
 - Different fields of one part, symbol or footprint: one person changes the value, another moves the
   footprint. A position with its rotation and side counts as one field.
 - Board updates that both copies accepted. The merged board has then accepted the merged schematic.
-  If one copy still has changes waiting in **Update PCB**, accept them there first.
+  If one copy still has changes waiting in **Update PCB**, accept them there first. Conflicts are
+  listed before that check, so both can be settled in one round.
 
 The merged project is opened and checked before it is written. A combination that does not fit
 together, such as a wire to a part that the other copy deleted, is refused as a whole. When the
