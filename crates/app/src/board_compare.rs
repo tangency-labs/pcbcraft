@@ -104,6 +104,11 @@ pub(crate) struct Overlay {
 }
 
 impl Overlay {
+    /// Both versions, without a selected row, for a single offscreen frame.
+    pub(crate) fn picture(before: &Project, after: &Project, target: BoardTarget) -> Result<Self, String> {
+        Ok(Self { report: Arc::new(compare(before, after, (target, 0))?), shown: Shown::Both, chosen: None })
+    }
+
     /// Draw the marks that belong to the version on the canvas, the chosen change last.
     pub(crate) fn paint(&self, painter: &egui::Painter, camera: &crate::canvas_camera::Camera, canvas: Rect, hidden: &BTreeSet<String>) {
         for last in [false, true] {

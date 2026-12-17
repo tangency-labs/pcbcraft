@@ -855,6 +855,18 @@ by default, and:
 | `board` | Board UUID. Required when the project has several boards. |
 | `layers` | UUIDs of the layers to show. By default all except fabrication and courtyard, as in a new board view. |
 | `side` | `top` (default) or `bottom`. From the bottom, x runs from right to left. |
+| `compare_to` | Absolute path to an earlier copy of this project (folder or `.pc` archive). Edit scope only, because this opens another file. |
+
+For example, to see changes including unsaved edits, call `execute` with:
+
+```json
+{"command":"pcb.render_layout","params":{"compare_to":"/absolute/path/earlier.pc"}}
+```
+
+This draws the [board comparison](../pcb/board-object-diff.md) over the current
+layout without saving either copy. The view still fits the current board; use
+`region` to include old positions outside it. Omit `compare_to` for an ordinary
+layout picture, also available in `--read-only` sessions.
 
 The shown copper layer nearest to the viewer is drawn in front; the result names
 it as `active_layer` and lists the shown `layers`. Zones are filled for the

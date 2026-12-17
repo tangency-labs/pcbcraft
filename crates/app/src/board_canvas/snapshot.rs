@@ -53,6 +53,26 @@ pub struct LayoutSnapshot {
 /// width or height or with a corner more than [`REGION_LIMIT_NM`] from the origin, a layer that is
 /// not on the board, and a board that the canvas cannot show.
 pub fn render_layout(board: BoardView<'_>, view: &LayoutView, size: [u32; 2]) -> Result<LayoutSnapshot, String> {
+    render(board, view, size, None)
+}
+
+/// Paint the current layout with the editor's old and new change marks.
+///
+/// # Errors
+/// As for [`render_layout`], or if the copies cannot be compared at this board address.
+pub fn render_comparison(
+    before: &pcbcraft_engine::Project,
+    after: &pcbcraft_engine::Project,
+    target: pcbcraft_engine::board::view::BoardTarget,
+    view: &LayoutView,
+    size: [u32; 2],
+) -> Result<LayoutSnapshot, String> {
+    let board = after.board_view(target).ok_or("The addressed board is unavailable.")?;
+    let overlay = crate::board_compare::Overlay::picture(before, after, target)?;
+    render(board, view, size, Some(overlay))
+}
+
+fn render(board: BoardView<'_>, view: &LayoutView, size: [u32; 2], compare: Option<crate::board_compare::Overlay>) -> Result<LayoutSnapshot, String> {
     if view.region.is_some_and(|[min, max]| min.x_nm >= max.x_nm || min.y_nm >= max.y_nm) {
         return Err("the region's `max` must be greater than its `min` on both axes".to_owned());
     }
@@ -76,7 +96,7 @@ pub fn render_layout(board: BoardView<'_>, view: &LayoutView, size: [u32; 2]) ->
             Some(region) => camera.frame_region(region, rect),
             None => camera.request_picture_fit(),
         }
-        failed = paint(ui, board, &mut camera, &mut state);
+        failed = paint(ui, board, &mut camera, &mut state, Overlays { compare, ..Default::default() });
         corners = [rect.min, rect.max].map(|corner| camera.unsnapped(corner, rect));
     })?;
     if let Some(message) = failed {
@@ -137,7 +157,7 @@ fn fill(board: BoardView<'_>, state: &BoardState) -> Pours {
 }
 
 /// Run the editor's canvas once without input, and return the error it would report.
-fn paint(ui: &mut Ui, board: BoardView<'_>, camera: &mut Camera, state: &mut BoardState) -> Option<String> {
+fn paint(ui: &mut Ui, board: BoardView<'_>, camera: &mut Camera, state: &mut BoardState, overlays: Overlays<'_>) -> Option<String> {
     show(
         ui,
         board,
@@ -155,7 +175,7 @@ fn paint(ui: &mut Ui, board: BoardView<'_>, camera: &mut Camera, state: &mut Boa
         Default::default(),
         "PCB layout",
         &[],
-        Default::default(),
+        overlays,
         Default::default(),
         &Default::default(),
         None,

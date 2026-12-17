@@ -13,7 +13,7 @@ use std::{
 use pcbcraft_app::board_snapshot::{
     self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, Pours, StandardView, Thickness, check_size, parse_view, render_board, view_name,
 };
-use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_layout};
+use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_comparison, render_layout};
 use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, render_sheet};
 use pcbcraft_engine::{
     Project, SessionScope,
@@ -370,6 +370,11 @@ impl CliHeadless {
 
     fn render_layout_descriptor() -> Value {
         let mut properties = picture_properties("board", LAYOUT_SIZE);
+        properties.insert(
+            "compare_to".to_owned(),
+            json!({"type": "string", "minLength": 1, "maxLength": 4096,
+            "description": "Mark changes since this earlier project folder or .pc archive (absolute path, edit scope only)"}),
+        );
         properties.extend([
             ("board".to_owned(), json!({"type": "string", "description": "Board UUID; required when the project has multiple boards"})),
             (
@@ -392,7 +397,8 @@ impl CliHeadless {
     /// Render one board of the open project in 2D. Parameters are checked before anything is drawn.
     fn execute_render_layout(&self, request: &Value) -> Result<Value, Failure> {
         let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
-        let params = picture_params(RENDER_LAYOUT_COMMAND, request, &["board", "region", "layers", "side", "theme", "width", "height"])?;
+        let params =
+            picture_params(RENDER_LAYOUT_COMMAND, request, &["board", "region", "layers", "side", "theme", "width", "height", "compare_to"])?;
         let size = picture_size(&params, LAYOUT_SIZE)?;
         let layers = params
             .get("layers")
@@ -408,7 +414,20 @@ impl CliHeadless {
         let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
         let target = picture_board(&project, &params)?;
         let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
-        let snapshot = render_layout(board, &view, size).map_err(invalid)?;
+        let snapshot = if let Some(path) = params.get("compare_to") {
+            if self.scope() != Some(SessionScope::Edit) {
+                return Err(pcbcraft_engine::CommandError::OutOfScope { command: RENDER_LAYOUT_COMMAND }.into());
+            }
+            let path = path
+                .as_str()
+                .filter(|path| path.chars().count() <= 4096 && Path::new(path).is_absolute())
+                .ok_or_else(|| invalid("`compare_to` must be an absolute path of at most 4096 characters".into()))?;
+            let earlier = read_copy(Path::new(path))?;
+            render_comparison(&earlier, &project, target, &view, size)
+        } else {
+            render_layout(board, &view, size)
+        }
+        .map_err(invalid)?;
         let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let [min, max] = snapshot.region;
         let mut reply = json!({
@@ -1119,6 +1138,43 @@ mod tests {
         let row = &report["comparison"]["changes"][0];
         assert_eq!((&row["kind"], &row["change"]), (&serde_json::json!("placement"), &serde_json::json!("added")));
         assert_eq!((&row["after"]["x_nm"], &row["after"]["reference"]), (&serde_json::json!(50_000_000), &serde_json::json!("R1")), "{row}");
+        assert_eq!(files(&root), before);
+    }
+
+    /// The headless image matches the marked reference picture, not the plain layout, even
+    /// when the new part is smaller than a pixel. Neither project on disk changes.
+    #[test]
+    fn comparison_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let mut session = headless(SessionScope::Edit, Some(&entry), Some(load_project(&entry, SessionScope::Edit).unwrap()));
+        let earlier = root.join("earlier");
+        assert_ne!(save_as(&mut session, &earlier, "folder")["isError"], true);
+        let before = files(&root);
+        let place = json!({"command": "pcb.place_footprint", "params": {"symbol": "symbol-2", "definition": "resistor-0402",
+            "mapping": {"1": "1", "2": "2"}, "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}});
+        let placed = pcbcraft_mcp::call_tool(&mut session, "execute", &place, None);
+        assert_ne!(placed["isError"], true, "{placed}");
+        let project = session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let min = Point { x_nm: -500_000_000, y_nm: -500_000_000 };
+        let max = Point { x_nm: 500_000_000, y_nm: 500_000_000 };
+        let view = LayoutView { region: Some([min, max]), ..Default::default() };
+        let reference = render_comparison(&read_copy(&earlier).unwrap(), &project, target, &view, [160, 160]).unwrap();
+        let plain = render_layout(project.board_view(target).unwrap(), &view, [160, 160]).unwrap();
+        assert_ne!(reference.image.rgba(), plain.image.rgba());
+        let mut cli = CliHeadless::new(session);
+        let request = json!({"command": RENDER_LAYOUT_COMMAND, "params": {"compare_to": earlier, "width": 160, "height": 160,
+            "region": {"min": min, "max": max}}});
+        let reply = pcbcraft_mcp::call_tool(&mut cli, "execute", &request, None);
+        assert_eq!(
+            reply["content"].as_array().and_then(|items| items.first()).and_then(|item| item.get("data")),
+            Some(&json!(reference.image.to_png_base64().unwrap()))
+        );
+        let mut reader =
+            CliHeadless::new(headless(SessionScope::ReadOnly, Some(&entry), Some(load_project(&entry, SessionScope::ReadOnly).unwrap())));
+        assert_eq!(error_code(&pcbcraft_mcp::call_tool(&mut reader, "execute", &request, None)), "out_of_scope");
         assert_eq!(files(&root), before);
     }
 

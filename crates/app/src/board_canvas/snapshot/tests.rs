@@ -132,7 +132,7 @@ fn a_picture_paints_what_the_editor_paints() {
         let (mut camera, mut state) = (Camera::board(), state(view(&session), &LayoutView::default()).unwrap());
         camera.request_fit();
         if source.is_some() {
-            assert_eq!(paint(&mut ui, view(&session), &mut camera, &mut state), None);
+            assert_eq!(paint(&mut ui, view(&session), &mut camera, &mut state, Overlays::default()), None);
         } else {
             let _ = show(
                 &mut ui,
@@ -228,16 +228,22 @@ fn zones_are_filled_without_changing_the_project() {
     let find = |purpose, side| layers.iter().find(|layer| layer.purpose == purpose && layer.side == side).unwrap().id;
     let square =
         |half: i64| json!([[-half, -half], [half, -half], [half, half], [-half, half]].map(|[x, y]| json!({"x_nm": x * MM, "y_nm": y * MM})));
-    run(pcbcraft_engine::ADD_DRAWING, json!({"layer": find(LayerPurpose::Outline, None), "points": square(10), "closed": true}));
+    let earlier = run(pcbcraft_engine::ADD_DRAWING, json!({"layer": find(LayerPurpose::Outline, None), "points": square(10), "closed": true}));
     let registry = project.inspect_net_registry().unwrap();
     let net = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == "GND").unwrap();
     let target = json!({"kind": "derived", "anchor": net["anchor"]});
-    run("pcb.add_zone", json!({"layer": find(LayerPurpose::Copper, Some(Side::Front)), "target": target, "points": square(8)}));
+    let current = run(
+        "pcb.add_zone",
+        json!({"layer": find(LayerPurpose::Copper, Some(Side::Front)), "target": target, "points": square(8), "holes": [square(2)]}),
+    );
 
     let documents = |session: &Session| pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
     let before = (session.revision(), documents(&session));
     let shown = render_layout(view(&session), &LayoutView::default(), [400, 300]).unwrap();
     assert_eq!(shown.pours, Pours::Filled);
+    let marked = render_comparison(&earlier, &current, current.board_target().unwrap(), &LayoutView::default(), [400, 300]).unwrap();
+    assert_ne!(at(&shown, false, 2.0, 1.0), at(&marked, false, 2.0, 1.0), "the cutout edge is marked");
+    assert_eq!(at(&shown, false, 1.0, 1.0), at(&marked, false, 1.0, 1.0), "the cutout stays open");
     assert_ne!(at(&shown, false, 4.0, 5.0), at(&shown, false, 9.0, 5.0), "the fill ends inside the board");
     // Without the zone's layer the fill is there but not in the picture.
     let outline = LayoutView { layers: Some([find(LayerPurpose::Outline, None)].into()), ..Default::default() };

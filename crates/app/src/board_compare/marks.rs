@@ -178,7 +178,13 @@ pub(crate) fn paint(painter: &Painter, camera: &Camera, canvas: Rect, hidden: &B
     let stroke = Stroke::new(if chosen { 3. } else { 1.5 }, color);
     let screen = |points: &[Point]| -> Vec<egui::Pos2> { points.iter().map(|&point| camera.screen(point, canvas)).collect() };
     let line = |points: Vec<egui::Pos2>| {
-        if !canvas.intersects(Rect::from_points(&points).expand(stroke.width)) {
+        let bounds = Rect::from_points(&points);
+        if !canvas.intersects(bounds.expand(stroke.width)) {
+            return;
+        }
+        // A short segment or a whole ring can collapse to one screen point.
+        if bounds.width().max(bounds.height()) < 1. {
+            painter.circle_filled(bounds.center(), stroke.width, color);
             return;
         }
         if tone.dashed() {
