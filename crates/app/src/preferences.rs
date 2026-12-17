@@ -543,9 +543,11 @@ impl Preferences {
         self.active_canvas_scheme().map_or(canvas_scheme::FOLLOW, |scheme| &scheme.id)
     }
 
-    /// The scheme the canvases draw with for an interface that is `dark`: the chosen one, or the
-    /// built-in one that follows the interface: the scheme matching the interface theme in use,
-    /// else Classic for a dark interface and Light for a light one.
+    /// The scheme the canvases draw with for an interface that is `dark`: the chosen one
+    /// (borrowed), or the one that follows the interface as [`Self::followed_canvas_scheme`]
+    /// gives it. That is a built-in scheme (borrowed) or, for an imported theme that sets its own
+    /// 3D viewport colour, a scheme derived from that theme (owned); otherwise Classic for a dark
+    /// interface and Light for a light one.
     pub fn resolved_canvas_scheme(&self, dark: bool) -> std::borrow::Cow<'_, CanvasScheme> {
         self.active_canvas_scheme().map_or_else(|| self.followed_canvas_scheme(dark), std::borrow::Cow::Borrowed)
     }
