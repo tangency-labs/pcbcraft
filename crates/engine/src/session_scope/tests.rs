@@ -279,7 +279,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::circular_guide::INSPECT_GUIDES => json!({"board":board}),
-            crate::page_references::LIST => json!({}),
+            crate::page_references::LIST | crate::schematic_pdf::EXPORT_PDF => json!({}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
@@ -367,6 +367,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             net_classes::RESOLVE => json!({"classes":[]}),
             board::matching_groups::INSPECT => json!({"board":board}),
+            board::model_states::INSPECT_MODEL_STATES => json!({"board":board}),
             board::matching_groups::report::REPORT => json!({"board":board}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::FIND_CLASS_CANDIDATES => json!({"pattern":"REV*"}),

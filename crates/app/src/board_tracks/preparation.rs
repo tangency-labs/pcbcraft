@@ -68,6 +68,9 @@ pub(super) struct Preparation {
     /// synchronous one even when the worker finishes within the same frame.
     #[cfg(test)]
     pub(super) requests: usize,
+    /// Keeps finished work from being published, so tests can act while a commit waits.
+    #[cfg(test)]
+    pub(super) paused: bool,
 }
 impl std::fmt::Debug for Preparation {
     /// Diagnostics expose lifecycle state, without formatting captured project contents.
@@ -206,6 +209,15 @@ impl Preparation {
     pub(super) fn committing(&self) -> bool {
         self.wanted.as_ref().is_some_and(|w| w.commit)
     }
+    /// Whether the edit to publish is prepared and only held back by `paused`.
+    #[cfg(test)]
+    pub(super) fn publication_waits(&self) -> bool {
+        self.paused && self.ready.as_ref().zip(self.wanted.as_ref()).is_some_and(|(ready, wanted)| wanted.commit && ready.key == wanted.key)
+    }
+    /// The parameters of the edit that awaits publication.
+    pub(super) fn committing_params(&self) -> Option<&Value> {
+        self.wanted.as_ref().filter(|wanted| wanted.commit).map(|wanted| &wanted.key.params)
+    }
     /// Only a prepared result for the current request may contribute drag geometry.
     pub(super) fn drag_displacements(&self) -> (&[Replacement], &[ViaMove]) {
         self.ready
@@ -213,6 +225,35 @@ impl Preparation {
             .filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key))
             .map_or((&[], &[]), |ready| (ready.edit.drag_replacements(), ready.edit.drag_vias()))
     }
+    /// The engine report of the latest request's validated result, such as a `pcb.route_pair`
+    /// dry run. A result for an older request, revision or size choice is never returned: a new
+    /// request clears it, and polling cancels work whose source is no longer current.
+    pub(super) fn ready_report(&self) -> Option<&Value> {
+        self.ready.as_ref().filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key)).and_then(|ready| ready.edit.report())
+    }
+    /// The corners of the latest route that get less than the requested corner radius, with the
+    /// radius each gets, once the route is validated. `None` before that and for other edits.
+    pub(super) fn ready_reduced_corners(&self) -> Option<Vec<(usize, i64)>> {
+        let ready = self.ready.as_ref().filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key))?;
+        let report = ready.edit.created_report()?;
+        let corner = |corner: &Value| Some((usize::try_from(corner["vertex"].as_u64()?).ok()?, corner["radius_nm"].as_i64()?));
+        report.get("reduced_corners")?.as_array()?.iter().map(corner).collect()
+    }
+    /// A retained canvas path can differ from the geometry the current worker validated.
+    pub(super) fn ready_route_points_match(&self, points: &[Point], radius: Option<i64>) -> bool {
+        self.ready
+            .as_ref()
+            .filter(|ready| ready.key.params["corner_radius_nm"].as_i64() == radius)
+            .and_then(|ready| ready.key.params["points"].as_array())
+            .is_some_and(|prepared| {
+                prepared.len() == points.len()
+                    && prepared
+                        .iter()
+                        .zip(points)
+                        .all(|(point, expected)| point["x_nm"].as_i64() == Some(expected.x_nm) && point["y_nm"].as_i64() == Some(expected.y_nm))
+            })
+    }
+
     /// Whether the latest pointer's candidate has completed the ordinary command validation.
     pub(super) fn ready(&self) -> bool {
         self.ready.is_some() && self.wanted.is_some()
@@ -309,6 +350,11 @@ impl Preparation {
                 self.wanted = None;
                 return Some(Err(self.notice.clone().unwrap_or_else(|| "Copper preparation failed".into())));
             }
+            return None;
+        }
+        // Hold back only the publication: the work is still prepared, and dropped when it is stale.
+        #[cfg(test)]
+        if self.publication_waits() {
             return None;
         }
         if let Some(ready) = self.ready.take() {
@@ -481,9 +527,14 @@ impl PcbApp {
                 self.message = Some(State::blocked_start_message(&blocker, tracks.width_nm, self.preferences.units));
                 ctx.request_repaint();
             }
-            let awaiting_preview = (tracks.segment.is_some() || tracks.planning.validation_current())
-                && !tracks.preparation.ready()
-                && tracks.preparation.refusal().is_none();
+            let awaiting_preview =
+                (tracks.segment.is_some() || tracks.planning.validation_current() || tracks.pair.routing() || tracks.bundle.routing())
+                    && !tracks.preparation.ready()
+                    && tracks.preparation.refusal().is_none();
+            let pair_commit = tracks.pair.routing()
+                && tracks.preparation.wanted.as_ref().is_some_and(|wanted| {
+                    wanted.commit && wanted.key.command == pcbcraft_engine::board::track::ROUTE_PAIR && Some(wanted.key.source) == source
+                });
             let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes);
             if let Some(completion) = completion {
                 let mut route = None;
@@ -528,6 +579,9 @@ impl PcbApp {
                             }
                         }
                         tracks.retry_route = None;
+                        // A published pair or group route ends its draft; a refused one keeps it below.
+                        tracks.pair.published();
+                        tracks.bundle.published();
                         self.message = None;
                         changed = true;
                     }
@@ -535,13 +589,22 @@ impl PcbApp {
                         if let Some(draft) = tracks.retry_route.take().filter(|d| Some(d.source) == source) {
                             tracks.draft = Some(draft);
                         }
+                        if pair_commit {
+                            tracks.pair.notice = Some(error.clone());
+                        }
                         // A Via tool click inside zones of several nets asks for the net at that point.
                         match (tracks.preparation.zone_choices.take(), source) {
                             (Some((params, choices)), Some(source)) if tracks.via_tool => {
                                 self.message = None;
                                 zone_menu = Some((source, params, choices, tracks.via_canvas));
                             }
-                            _ => self.message = Some(error),
+                            _ => {
+                                // A group's refusal is its own, so its next accepted pick clears it.
+                                if tracks.bundle.tool {
+                                    tracks.bundle.notice = Some(error.clone());
+                                }
+                                self.message = Some(error);
+                            }
                         }
                     }
                 }
@@ -696,6 +759,39 @@ mod tests {
         s.commit_copper_edit(edit).unwrap();
         assert_eq!(s.revision(), revision + 1);
         assert_eq!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks()[0].end.x_nm, 99_000_000);
+    }
+
+    /// Changed points reject old reductions and a pending replacement immediately invalidates the ready result.
+    #[test]
+    fn a_retargeted_route_drops_the_previous_corner_reductions() {
+        let (s, view, layer) = fixture();
+        let mut state = State::default();
+        let sizes = (250_000, 600_000, 300_000);
+        let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 1_000_000 }];
+        let edit = |points| {
+            let mut edit = command(&s, &view, &layer, 1_000_000);
+            edit.params["points"] = json!(points);
+            edit.params["corner_radius_nm"] = json!(2_000_000);
+            edit
+        };
+        state.preparation.request(edit(points), Some(layer.clone()), sizes, false).unwrap();
+        for _ in 0..30 {
+            assert!(poll(&mut state.preparation, &s, &view, &layer).is_none());
+            if state.preparation.ready() {
+                break;
+            }
+        }
+        let reduced = state.preparation.ready_reduced_corners().expect("short path has a validated reduction");
+        assert_eq!(reduced.len(), 1);
+        state.reduced_corners = (state.preparation.ready_generation(), reduced.clone());
+        assert!(state.known_corners(&points).is_empty());
+        state.corner_radius.nm = 2_000_000;
+        assert_eq!(state.known_corners(&points), reduced);
+        let mut longer = points;
+        longer[2].y_nm = 4_000_000;
+        assert!(state.known_corners(&longer).is_empty());
+        state.preparation.request(edit(longer), Some(layer), sizes, false).unwrap();
+        assert!(state.known_corners(&points).is_empty(), "the old result is invalidated before the new route is ready");
     }
 
     /// Changing only the Stop endpoint invalidates a queued farther hover. The closer

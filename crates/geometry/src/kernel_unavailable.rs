@@ -75,3 +75,8 @@ pub(crate) fn read(_text: &str) -> Result<Read> {
 pub(crate) fn crash_test() -> Result<()> {
     Err(unavailable("crash test"))
 }
+
+/// A kernel-free build cannot construct a body to tessellate.
+pub(crate) fn colored_mesh(body: &KernelBody, _chord_nm: i64) -> Result<crate::substrate::ColoredMesh> {
+    match *body {}
+}
