@@ -2921,7 +2921,7 @@ mod tests {
     }
 
     /// A minimum fill thickness becomes the zone's minimum width. Zero and an absent value leave it
-    /// off, and one outside the native range is reported instead of dropping the zone.
+    /// off, and one outside the native range or unreadable is reported instead of dropping the zone.
     #[test]
     fn imported_zones_keep_the_minimum_fill_thickness() {
         for (record, width, reported) in [
@@ -2930,6 +2930,8 @@ mod tests {
             ("(min_thickness 0.25)", 250_000, false),
             ("(min_thickness 0.001)", 0, true),
             ("(min_thickness 11)", 0, true),
+            ("(min_thickness -0.2)", 0, true),
+            ("(min_thickness 0.2 0.3)", 0, true),
         ] {
             let source = format!(
                 r#"{}{OUTLINE}
