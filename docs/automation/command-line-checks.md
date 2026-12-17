@@ -72,7 +72,12 @@ the recipe includes copper.
 ## GitHub Actions
 
 This workflow checks a board on every pull request and keeps the report. It
-needs a release that has the `check` command.
+needs a release that has the `check` command and reads the project's format.
+A project saved with a feature that changed the format, such as voltage rating
+rules, needs a release that has that feature: an older one refuses the project
+with status 1 rather than ignoring the new settings. Update the release the
+workflow installs before you save such a project, and keep a copy saved by the
+older release if you may need to go back to it.
 
 ```yaml
 name: Board checks
