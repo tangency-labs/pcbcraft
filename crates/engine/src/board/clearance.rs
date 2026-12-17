@@ -106,12 +106,19 @@ impl Authority {
             .as_ref()
             .map_err(|why| CommandError::Unavailable(why.clone()))
     }
-    /// Return the first authored area the proposed copper would violate.
-    pub(super) fn restricted_area(&self, contour: &Contour, layers: &[Uuid], restriction: Restriction) -> Result<Option<String>, CommandError> {
+    /// Return the first authored area the proposed copper would violate, with the pads whose nets
+    /// it does allow. `nets` are the copper's intended memberships, which an area can let through.
+    pub(super) fn restricted_area(
+        &self,
+        contour: &Contour,
+        layers: &[Uuid],
+        restriction: Restriction,
+        nets: &[usize],
+    ) -> Result<Option<String>, CommandError> {
         self.route_keepouts()?
-            .matches(contour, layers, restriction, None)
+            .matches(contour, layers, restriction, nets, None)
             .next()
-            .map(|result| result.map(|(_, name)| name.to_owned()))
+            .map(|result| result.map(|hit| hit.text()))
             .transpose()
             .map_err(CommandError::Unavailable)
     }
@@ -197,8 +204,6 @@ pub struct Object {
     pub(crate) net: Option<String>,
     /// An opening is an obstacle but never a conductor or a member of any island.
     pub mechanical: bool,
-    /// Hole center and finished drill diameter when this pad is marked castellated.
-    pub castellated_hole: Option<(Point, i64)>,
     /// Additional spacing requested by this pad's footprint or explicit pad process setting.
     pub(crate) local_clearance_nm: i64,
 }
@@ -500,7 +505,7 @@ impl ClearanceQuery {
             .map_or(self.authority.rules.values.clearance_nm, |rules| rules.clearance(Some(left), right, self.authority.rules.values.clearance_nm))
     }
     /// Resolve a disposable membership set against this exact captured source and rule request.
-    fn probe_policy(&self, members: &[usize]) -> Result<Option<super::class_rules::Applied>, CommandError> {
+    pub(super) fn probe_policy(&self, members: &[usize]) -> Result<Option<super::class_rules::Applied>, CommandError> {
         self.net_rules.as_ref().map(|rules| rules.resolve(&self.authority.snapshot, members)).transpose().map(Option::flatten)
     }
     /// Probe and obstacle keep separate class preferences; only their spacing requirements combine.
@@ -804,7 +809,6 @@ mod tie_clearance_tests {
             island,
             net: None,
             mechanical: false,
-            castellated_hole: None,
             local_clearance_nm: 0,
         };
         let items = vec![
@@ -877,7 +881,6 @@ mod tie_clearance_tests {
                 island: 0,
                 net: None,
                 mechanical: false,
-                castellated_hole: None,
                 local_clearance_nm: 0,
             }
         };
@@ -1171,7 +1174,6 @@ impl BoardGeometry {
                 intended_nets: intrinsic[index].map(|net| vec![net]).unwrap_or_else(|| node_nets[index].clone()),
                 net: land.net.clone().or_else(|| names[island].clone()),
                 mechanical: false,
-                castellated_hole: land.castellated_hole,
                 at,
             });
         }
@@ -1186,7 +1188,6 @@ impl BoardGeometry {
                 intended_nets: node_nets[lands.len() + index].clone(),
                 net: names[island].clone(),
                 mechanical: false,
-                castellated_hole: None,
                 local_clearance_nm: 0,
                 at: Point { x_nm: track.start.x_nm / 2 + track.end.x_nm / 2, y_nm: track.start.y_nm / 2 + track.end.y_nm / 2 },
             });
@@ -1204,7 +1205,6 @@ impl BoardGeometry {
                 net: names[island].clone(),
                 at: via.at,
                 mechanical: false,
-                castellated_hole: None,
                 local_clearance_nm: 0,
             });
         }
@@ -1220,7 +1220,6 @@ impl BoardGeometry {
                 net: names[island].clone(),
                 at: geometry.midpoint(),
                 mechanical: false,
-                castellated_hole: None,
                 local_clearance_nm: 0,
             });
         }
@@ -1243,7 +1242,6 @@ impl BoardGeometry {
                             net: None,
                             at: hole.center,
                             mechanical: true,
-                            castellated_hole: None,
                             local_clearance_nm: 0,
                         });
                     };
@@ -1268,7 +1266,6 @@ impl BoardGeometry {
                         net: None,
                         at,
                         mechanical: true,
-                        castellated_hole: None,
                         local_clearance_nm: 0,
                     });
                 }
@@ -1291,7 +1288,6 @@ impl BoardGeometry {
                 island: usize::MAX - 1 - index,
                 net: None,
                 mechanical: false,
-                castellated_hole: None,
                 local_clearance_nm: 0,
             });
         }

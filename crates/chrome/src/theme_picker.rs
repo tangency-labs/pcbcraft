@@ -52,7 +52,7 @@ pub fn choices(custom: &[ThemeFile], system_dark: bool) -> Vec<Choice> {
         name: name.into(),
         source: Source::Mode,
         dark,
-        palette: if dark { SharedTokens::dark() } else { SharedTokens::light() },
+        palette: if dark { crate::theme::shared_dark() } else { SharedTokens::light() },
     };
     let file = |theme: &ThemeFile, source| Choice {
         id: theme.id.clone(),

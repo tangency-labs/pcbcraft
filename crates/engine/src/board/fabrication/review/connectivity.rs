@@ -353,7 +353,7 @@ impl BoardView<'_> {
         let copper_layers = setup.layers().iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).count();
         Ok(Required {
             copper_layers,
-            plated_drill: !self.plated_drill_hits()?.0.is_empty(),
+            plated_drill: !self.plated_drill_hits()?.is_empty(),
             non_plated_drill: !self.non_plated_drill_hits()?.is_empty(),
         })
     }

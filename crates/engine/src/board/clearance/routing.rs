@@ -67,7 +67,6 @@ impl RouteFragments {
             net: None,
             local_clearance_nm: 0,
             mechanical: false,
-            castellated_hole: None,
         });
         let len = self.objects.len();
         if len.is_multiple_of(BLOCK_SIZE) {

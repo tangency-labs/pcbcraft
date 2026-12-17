@@ -2,6 +2,7 @@
 pub mod ball_grid;
 #[cfg(test)]
 mod basics_tests;
+pub mod circular_array;
 pub mod courtyard;
 mod operations;
 pub mod pin_edit;
@@ -54,9 +55,12 @@ const SEMICONDUCTOR_SYMBOL_FORMAT: &str = "pcbcraft-library-item/15";
 /// Library item format 13 plus solid fill on closed silkscreen footprint artwork, which it requires.
 /// It keeps every format 13 feature, all of them optional.
 const FILLED_SILK_ITEM_FORMAT: &str = "pcbcraft-library-item/16";
-/// Library item format 16 plus castellated plated through-hole pads, which it requires.
+/// Library item format 13 plus rule areas that let the nets of named pads through, which it
+/// requires. Filled silkscreen artwork is optional here.
+const PAD_NET_AREA_ITEM_FORMAT: &str = "pcbcraft-library-item/17";
+/// Library item format 17 with optional pad-net areas plus castellated plated through-hole pads, which it requires.
 /// It keeps every format 16 and format 13 feature, all of them optional.
-const CASTELLATED_ITEM_FORMAT: &str = "pcbcraft-library-item/17";
+const CASTELLATED_ITEM_FORMAT: &str = "pcbcraft-library-item/18";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -457,7 +461,7 @@ pub struct ChangeRecord {
 }
 
 /// Validated transactions shared by forms, canvas tools and live MCP.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     /// Select a drawing without changing the identities of its primitives or logical terminals.
@@ -522,6 +526,11 @@ pub enum Action {
         row_step: Point,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         numbering: Option<ArrayNumbering>,
+    },
+    /// Repeat pads around a circle as one step; see [`circular_array::Circle`].
+    CircularArray {
+        objects: Vec<u64>,
+        circle: circular_array::Circle,
     },
     Metadata {
         name: String,
@@ -602,6 +611,14 @@ pub enum Action {
 }
 
 impl Item {
+    /// Exchange the active unit's objects for those of the other unit `unit`. Returns false and
+    /// changes nothing when no other unit has that name.
+    pub fn show_unit(&mut self, unit: &str) -> bool {
+        let Some((unit, objects)) = self.other_units.remove_entry(unit) else { return false };
+        self.other_units.insert(std::mem::replace(&mut self.unit, unit), std::mem::replace(&mut self.objects, objects));
+        true
+    }
+
     /// The library-item document format this draft carries (read by tests outside this module).
     #[cfg(test)]
     pub(crate) fn format(&self) -> &str {
@@ -939,8 +956,8 @@ impl Item {
     }
 
     /// Whether the draft records a courtyard height band or requires a courtyard;
-    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`], [`FILLED_SILK_ITEM_FORMAT`] and
-    /// [`CASTELLATED_ITEM_FORMAT`] carry these fields.
+    /// [`COURTYARD_HEIGHT_ITEM_FORMAT`], [`FILLED_SILK_ITEM_FORMAT`],
+    /// [`PAD_NET_AREA_ITEM_FORMAT`] and [`CASTELLATED_ITEM_FORMAT`] carry these fields.
     fn has_courtyard_height_content(&self) -> bool {
         self.courtyard_required
             || self.objects.values().any(|object| match object {
@@ -952,14 +969,16 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
-    /// Castellated pads select format 17 (keeping every format 16 and format 13 feature); filled
-    /// silkscreen artwork selects format 16 (keeping every format 13 feature); courtyard height
-    /// content selects format 13 (keeping every format 11 feature); separate paste openings select
-    /// format 11 (keeping every format 10 feature), so drafts without any of them keep their
-    /// existing format and bytes.
+    /// Castellated pads select format 18. Otherwise a rule area allowing pad nets selects format 17.
+    /// Filled silkscreen artwork selects format 16, which keeps every format 13 feature. Courtyard height content
+    /// selects format 13 (keeping every format 11 feature); separate paste openings select format 11 (keeping every
+    /// format 10 feature), so drafts without any of them keep their existing format and bytes.
     fn footprint_format(&self) -> &'static str {
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.castellated)) {
             return CASTELLATED_ITEM_FORMAT;
+        }
+        if self.rule_areas.iter().any(|area| !area.allow_pad_nets.is_empty()) {
+            return PAD_NET_AREA_ITEM_FORMAT;
         }
         if self.objects.values().any(|object| matches!(object, Primitive::Artwork { artwork } if artwork.filled())) {
             return FILLED_SILK_ITEM_FORMAT;
@@ -1135,16 +1154,15 @@ impl Item {
                 }
             }
             // Upgrade any legacy opposite-face land into a per-layer pad stack before writing
-            // format 22, 23 or 24; an invalid pad carrying both representations stays untouched for validation.
+            // format 22 to 25; an invalid pad carrying both representations stays untouched for validation.
             for pad in &mut pads {
                 pad.adopt_legacy_stack();
             }
             let definition = footprint::FootprintDefinition {
                 // Every footprint the editor writes is a new revision in the current format, including
-                // a fork of a footprint saved in an earlier one: format 24 when it has a castellated
-                // pad, format 23 when it has filled artwork, otherwise format 22. Existing files keep
-                // their format.
-                format: footprint::write_format(&pads, &artwork).into(),
+                // a fork of a footprint saved in an earlier one: format 25 for castellated pads, otherwise 23 for filled
+                // artwork, format 24 when a rule area allows pad nets, otherwise format 22. Existing files keep their format.
+                format: footprint::write_format(&pads, &artwork, &self.rule_areas).into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -1237,6 +1255,7 @@ impl Item {
                 | SOURCED_SYMBOL_FORMAT
                 | COURTYARD_HEIGHT_ITEM_FORMAT
                 | FILLED_SILK_ITEM_FORMAT
+                | PAD_NET_AREA_ITEM_FORMAT
                 | CASTELLATED_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol
@@ -1254,6 +1273,7 @@ impl Item {
                         | WINDOWED_PASTE_ITEM_FORMAT
                         | COURTYARD_HEIGHT_ITEM_FORMAT
                         | FILLED_SILK_ITEM_FORMAT
+                        | PAD_NET_AREA_ITEM_FORMAT
                         | CASTELLATED_ITEM_FORMAT
                 ))
             || (self.kind != Kind::Footprint
@@ -1372,10 +1392,10 @@ impl Item {
         }
         let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if scope.saw_null()
-            && (item.kind != Kind::Footprint
-                || !matches!(item.format.as_str(), COURTYARD_HEIGHT_ITEM_FORMAT | FILLED_SILK_ITEM_FORMAT | CASTELLATED_ITEM_FORMAT))
-        {
+        // Formats that keep courtyard heights; earlier ones do not know the keys at all.
+        let heights = [COURTYARD_HEIGHT_ITEM_FORMAT, FILLED_SILK_ITEM_FORMAT, PAD_NET_AREA_ITEM_FORMAT, CASTELLATED_ITEM_FORMAT]
+            .contains(&item.format.as_str());
+        if scope.saw_null() && (item.kind != Kind::Footprint || !heights) {
             return Err("Invalid or oversized native library item.".into());
         }
         // Prototype simulation drafts occupied /13 and /14. Their binding distinguishes
@@ -1590,8 +1610,9 @@ impl Session {
                 let mut ball_grid_spec: Option<(u16, u16)> = None;
                 match action {
                     Action::SelectUnit { unit } => {
-                        let objects = next.other_units.remove(&unit).ok_or("Unknown symbol unit.")?;
-                        next.other_units.insert(std::mem::replace(&mut next.unit, unit), std::mem::replace(&mut next.objects, objects));
+                        if !next.show_unit(&unit) {
+                            return Err("Unknown symbol unit.".into());
+                        }
                     }
                     Action::AddUnit { unit } => {
                         if next.kind != Kind::Symbol || !footprint::valid_id(&unit) || unit == next.unit || next.other_units.contains_key(&unit) {
@@ -1693,6 +1714,7 @@ impl Session {
                             }
                         }
                     }
+                    Action::CircularArray { objects, circle } => circular_array::apply(&mut next, &objects, circle, &mut cursor)?,
                     Action::SetSimulationParameters { parameters } => {
                         let binding = next
                             .simulation
@@ -2005,6 +2027,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Duplicate { .. } => "duplicate",
         Action::Paste { .. } => "paste",
         Action::Array { .. } => "array",
+        Action::CircularArray { .. } => "circular_array",
         Action::Metadata { .. } => "metadata",
         Action::SetSimulationParameters { .. } => "set_simulation_parameters",
         Action::SetUserArtwork { .. } => "set_user_artwork",
@@ -2047,7 +2070,14 @@ fn summarize_change(
     ball_grid::natural_sort(&mut added_pads);
     renamed.sort_by(|a, b| ball_grid::natural_cmp(&a.1, &b.1));
     let renamed_pads: Vec<String> = renamed.into_iter().map(|(old, new)| format!("{old} -> {new}")).collect();
-    let summary = if let Some((rows, columns)) = ball_grid_spec {
+    let summary = if operation == "circular_array" {
+        let span = match (added_pads.first(), added_pads.last()) {
+            (Some(first), Some(last)) if first != last => format!(" ({first}..{last})"),
+            (Some(only), _) => format!(" ({only})"),
+            _ => String::new(),
+        };
+        format!("Circular array: {} pads added{span}.", added_pads.len())
+    } else if let Some((rows, columns)) = ball_grid_spec {
         let mut all_pads: Vec<&str> =
             after.objects.values().filter_map(|p| if let Primitive::Pad { pad } = p { Some(pad.number.as_str()) } else { None }).collect();
         all_pads.sort_by(|a, b| ball_grid::natural_cmp(a, b));

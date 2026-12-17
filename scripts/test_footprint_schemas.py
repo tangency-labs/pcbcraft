@@ -39,6 +39,26 @@ class FootprintSchemaTests(unittest.TestCase):
         for invalid in ([], None, [dict(hole, number="1")], [dict(hole, diameter_nm=0)], [hole] * 129):
             self.assertFalse(validator.is_valid(dict(value, non_plated_holes=invalid)))
 
+    def test_format_24_requires_a_rule_area_that_allows_pad_nets(self):
+        """Accept the nets of named pads only on areas that forbid copper, and only in format 24."""
+        schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (10, 14, 15, 21, 22, 23, 24)]
+        registry = Registry().with_resources((schema["$id"], Resource.from_contents(schema)) for schema in [self.schema, *schemas])
+        v22 = Draft202012Validator(schemas[-3], registry=registry)
+        v24 = Draft202012Validator(schemas[-1], registry=registry)
+        ring = [{"x_nm": x, "y_nm": y} for x, y in ((0, 0), (1000000, 0), (1000000, 1000000))]
+        plain = {"id": "vias", "boundary": ring, "layers": [{"side": "mounting"}], "disallow": ["vias"]}
+        shield = dict(plain, id="shield", disallow=["tracks", "pours", "footprints"], allow_pad_nets=["1"])
+        v22.validate(dict(self.definition, format="pcbcraft-footprint/22", rule_areas=[plain]))
+        self.assertFalse(v22.is_valid(dict(self.definition, format="pcbcraft-footprint/22", rule_areas=[shield])))
+        value = dict(self.definition, format="pcbcraft-footprint/24", rule_areas=[plain, shield])
+        v24.validate(value)
+        self.assertFalse(v24.is_valid(dict(value, rule_areas=[plain])), "format 24 needs an area with pad nets")
+        for invalid in (dict(shield, allow_pad_nets=[]), dict(shield, allow_pad_nets=["1", "1"]), dict(shield, disallow=["footprints"])):
+            self.assertFalse(v24.is_valid(dict(value, rule_areas=[invalid])), invalid)
+        triangle = {"type": "polyline", "points": ring, "closed": True}
+        filled = {"purpose": "silkscreen", "graphic": {"geometry": triangle, "stroke_nm": 0, "fill": "solid"}}
+        v24.validate(dict(value, artwork=[filled]))
+
     def test_format_23_requires_filled_closed_silkscreen_artwork(self):
         """Accept solid fill only on closed silkscreen shapes, and only in format 23."""
         schemas = [json.loads((ROOT / f"docs/schemas/footprint-v{n}.schema.json").read_text()) for n in (10, 14, 15, 21, 22, 23)]
@@ -408,11 +428,11 @@ for (const item of cases) {
                     result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 1)
 
-    def test_castellated_format_24_schema(self):
-        """Format 24 requires at least one castellated circular plated through-hole pad and rejects invalid uses."""
+    def test_castellated_format_25_schema(self):
+        """Format 25 requires at least one castellated circular plated through-hole pad and rejects invalid uses."""
         import tempfile
         value = copy.deepcopy(self.definition)
-        value["format"] = "pcbcraft-footprint/24"
+        value["format"] = "pcbcraft-footprint/25"
         value["pads"] = [
             {
                 "number": "1",
@@ -432,7 +452,7 @@ for (const item of cases) {
             result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-            # Format 24 retains format 22 courtyard height bands, courtyard_required, and optional format 23 filled silkscreen.
+            # Format 25 retains format 22 courtyard height bands, courtyard_required, and optional format 23 filled silkscreen.
             with_heights = copy.deepcopy(value)
             square = {"type": "rectangle", "min": {"x_nm": -1000000, "y_nm": -1000000}, "max": {"x_nm": 1000000, "y_nm": 1000000}}
             with_heights["artwork"] = [
@@ -488,22 +508,22 @@ for (const item of cases) {
                 result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, int(explicit_false), result.stderr)
 
-            # Format 24 requires at least one castellated pad.
+            # Format 25 requires at least one castellated pad.
             no_flag = copy.deepcopy(value)
             del no_flag["pads"][0]["castellated"]
             path.write_text(json.dumps(no_flag))
             result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
 
-            # Earlier formats 21, 22 and 23 reject castellated pads.
-            for old_format in ("pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23"):
+            # Earlier formats 21 through 24 reject castellated pads.
+            for old_format in ("pcbcraft-footprint/21", "pcbcraft-footprint/22", "pcbcraft-footprint/23", "pcbcraft-footprint/24"):
                 old = copy.deepcopy(value)
                 old["format"] = old_format
                 path.write_text(json.dumps(old))
                 result = subprocess.run([sys.executable, str(CHECKER), str(path)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 1, old_format)
 
-            # Format 24 refuses legacy opposite_copper.
+            # Format 25 refuses legacy opposite_copper.
             opposite = copy.deepcopy(value)
             opposite["pads"][0]["opposite_copper"] = {"width_nm": 1500000, "height_nm": 1500000, "rotation": 0, "shape": "circle"}
             path.write_text(json.dumps(opposite))

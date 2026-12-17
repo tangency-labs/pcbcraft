@@ -28,6 +28,9 @@ solidcraft-look = { git = "https://github.com/tangency-labs/solidcraft.git", rev
 # Kernel types stay private to pcbcraft-geometry (docs/design/geometry-kernel.md).
 pcbcraft-geometry = { path = "crates/geometry" }
 solidcraft-geom = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+cad-geom = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+cad-values = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+solidcraft-sketch = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09", default-features = false }
 solidcraft-gpu = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 solidcraft-render = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 solidcraft-viewport = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
@@ -40,6 +43,9 @@ solidcore-ops = { git = "https://github.com/tangency-labs/solidcraft.git", rev =
 solidcore-record = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 solidcore-step = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 solidcore-tess = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+# Shared Craft plugin contracts and native runtime (docs/RFC/plugin-host.md), same release.
+craft-plugin = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
+craft-plugin-wasm = { git = "https://github.com/tangency-labs/solidcraft.git", rev = "dd93d97dabb9425838c3523bcd2a2a827ea37c09" }
 eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "persistence", "clipboard"] }
 egui = "=0.37.0"
 egui_kittest = "=0.37.0"

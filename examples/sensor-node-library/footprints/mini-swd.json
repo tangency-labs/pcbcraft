@@ -1,0 +1,203 @@
+{
+  "format": "pcbcraft-footprint/1",
+  "library": "sensor-demo",
+  "id": "mini-swd",
+  "revision": 1,
+  "name": "mini-swd",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "https://www.adafruit.com/product/4048",
+    "locator": "Mini SWD, 2×5 on 1.27 mm pitch. Illustrative SMT lands and half-shroud."
+  },
+  "pads": [
+    {
+      "number": "1",
+      "center": {
+        "x_nm": -2540000,
+        "y_nm": 2300000
+      },
+      "width_nm": 700000,
+      "height_nm": 2000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "2",
+      "center": {
+        "x_nm": -2540000,
+        "y_nm": -2300000
+      },
+      "width_nm": 700000,
+      "height_nm": 2000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "3",
+      "center": {
+        "x_nm": -1270000,
+        "y_nm": 2300000
+      },
+      "width_nm": 700000,
+      "height_nm": 2000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "4",
+      "center": {
+        "x_nm": -1270000,
+        "y_nm": -2300000
+      },
+      "width_nm": 700000,
+      "height_nm": 2000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "5",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 2300000
+      },
+      "width_nm": 700000,
+      "height_nm": 2000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "6",
+      "center": {
+        "x_nm": 0,
+        "y_nm": -2300000
+      },
+      "width_nm": 700000,
+      "height_nm": 2000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "7",
+      "center": {
+        "x_nm": 1270000,
+        "y_nm": 2300000
+      },
+      "width_nm": 700000,
+      "height_nm": 2000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "8",
+      "center": {
+        "x_nm": 1270000,
+        "y_nm": -2300000
+      },
+      "width_nm": 700000,
+      "height_nm": 2000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "9",
+      "center": {
+        "x_nm": 2540000,
+        "y_nm": 2300000
+      },
+      "width_nm": 700000,
+      "height_nm": 2000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "10",
+      "center": {
+        "x_nm": 2540000,
+        "y_nm": -2300000
+      },
+      "width_nm": 700000,
+      "height_nm": 2000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    }
+  ],
+  "graphics": [
+    {
+      "purpose": "fabrication",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 0
+      },
+      "width_nm": 6100000,
+      "height_nm": 4640000,
+      "rotation": 0
+    },
+    {
+      "purpose": "courtyard",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 0
+      },
+      "width_nm": 6900000,
+      "height_nm": 7100000,
+      "rotation": 0
+    }
+  ],
+  "reference": "pcbcraft-technical-1",
+  "silkscreen": [
+    {
+      "points": [
+        {
+          "x_nm": -3250000,
+          "y_nm": -2400000
+        },
+        {
+          "x_nm": -3250000,
+          "y_nm": 2400000
+        }
+      ],
+      "closed": false
+    },
+    {
+      "points": [
+        {
+          "x_nm": 3250000,
+          "y_nm": -2400000
+        },
+        {
+          "x_nm": 3250000,
+          "y_nm": 2400000
+        }
+      ],
+      "closed": false
+    },
+    {
+      "points": [
+        {
+          "x_nm": -3250000,
+          "y_nm": 2900000
+        },
+        {
+          "x_nm": -3250000,
+          "y_nm": 3650000
+        },
+        {
+          "x_nm": -2400000,
+          "y_nm": 3650000
+        }
+      ],
+      "closed": false
+    }
+  ]
+}

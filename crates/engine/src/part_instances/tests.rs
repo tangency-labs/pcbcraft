@@ -8,6 +8,7 @@ use crate::{
 };
 use serde_json::json;
 
+mod alternates;
 mod capacity;
 mod fields;
 mod library_fields;

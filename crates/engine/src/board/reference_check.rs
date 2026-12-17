@@ -20,7 +20,7 @@ pub mod nets;
 #[cfg(test)]
 mod tests;
 
-pub use super::fill::coverage::{Coverage, Finding, FindingKind, MatchingComponent, Method, State};
+pub use super::fill::coverage::{Coverage, EdgeMargin, Finding, FindingKind, MatchingComponent, Method, State};
 pub use super::reference_intent::{ReferenceSide as Side, ReferenceTarget};
 
 /// Check geometric evidence for a straight track against explicit layer and net references.
@@ -229,6 +229,7 @@ pub struct Job {
     source: Source,
     track: Track,
     profile: Option<Uuid>,
+    minimum_edge_margin_nm: Option<i64>,
     pending: std::vec::IntoIter<(Side, ReferenceTarget, Basis)>,
     rows: Vec<ResultRow>,
     total: usize,
@@ -240,6 +241,12 @@ impl Session {
     /// Validate exact board-local identities and capture only already available evidence.
     /// Explicit unfill/repour revokes the job, and Ready evidence additionally requires the
     /// same completed slot. Pending reports describe only their capture instant.
+    ///
+    /// The optional `minimum_edge_margin_nm` parameter requests coverage only when omitted;
+    /// when supplied, it must be an integer from `0` through
+    /// [`crate::schematic::MAX_CENTER_NM`] inclusive (otherwise [`CommandError::InvalidParams`]
+    /// is returned). Passing `0` requests an edge-margin result and is distinct from omitting
+    /// the parameter.
     pub fn reference_check_job(&self, params: &Value) -> Result<Job, CommandError> {
         self.authorize_command(CHECK)?;
         self.refuse_stale(CHECK, params)?;
@@ -261,6 +268,12 @@ impl Session {
             .cloned()
             .ok_or_else(|| CommandError::NotFound("Choose an existing straight track on the addressed board.".into()))?;
         let (profile, sides) = selection(params, view, track.layer)?;
+        let minimum_edge_margin_nm = match params.get("minimum_edge_margin_nm") {
+            None => None,
+            Some(value) => Some(value.as_i64().filter(|n| (0..=crate::schematic::MAX_CENTER_NM).contains(n)).ok_or_else(|| {
+                CommandError::InvalidParams("`minimum_edge_margin_nm` must be a length from 0 to the board coordinate range.".into())
+            })?),
+        };
         let mut fill = None;
         let pending: Vec<_> = sides
             .iter()
@@ -300,6 +313,7 @@ impl Session {
             },
             track,
             profile,
+            minimum_edge_margin_nm,
             pending: pending.into_iter(),
             rows: Vec::with_capacity(total),
             total,
@@ -354,8 +368,10 @@ impl Job {
     /// Evaluate the projection against captured retained fill, or an authored layer known to have no zones.
     fn analyze(&self, reference: ReferenceTarget, fill: Option<&Fill>) -> Evidence {
         let result = match fill {
-            Some(fill) => coverage::analyze_cancellable(fill, &self.track, reference.layer, reference.net, Some(&self.canceled)),
-            None => coverage::analyze_no_authored_zones(&self.track, &self.canceled),
+            Some(fill) => {
+                coverage::analyze_cancellable(fill, &self.track, reference.layer, reference.net, self.minimum_edge_margin_nm, Some(&self.canceled))
+            }
+            None => coverage::analyze_no_authored_zones(&self.track, self.minimum_edge_margin_nm, &self.canceled),
         };
         geometry_evidence(result)
     }

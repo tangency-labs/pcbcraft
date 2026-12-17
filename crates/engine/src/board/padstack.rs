@@ -186,13 +186,9 @@ impl PadStack {
             .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.needs_concave_format()))
     }
 
-    /// Transform the authored orientations and offset vectors around the pad's own center,
-    /// including every separate paste opening. Fails when an offset leaves native bounds.
-    pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
-        let zero = Point { x_nm: 0, y_nm: 0 };
-        let vector = crate::library_graphics::Transform { pivot: zero, offset: zero, ..transform };
-        let lands = self
-            .copper
+    /// Every authored land of the stack: copper, mask and paste, with separate paste openings.
+    pub(crate) fn lands_mut(&mut self) -> impl Iterator<Item = &mut OffsetLand> {
+        self.copper
             .iter_mut()
             .map(|entry| &mut entry.feature)
             .chain(
@@ -205,8 +201,15 @@ impl PadStack {
                 LayerFeature::Omitted => None,
             })
             .chain(self.mounting_paste_openings.iter_mut())
-            .chain(self.opposite_paste_openings.iter_mut());
-        for land in lands {
+            .chain(self.opposite_paste_openings.iter_mut())
+    }
+
+    /// Transform the authored orientations and offset vectors around the pad's own center,
+    /// including every separate paste opening. Fails when an offset leaves native bounds.
+    pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
+        let zero = Point { x_nm: 0, y_nm: 0 };
+        let vector = crate::library_graphics::Transform { pivot: zero, offset: zero, ..transform };
+        for land in self.lands_mut() {
             land.offset = vector.point(land.offset)?;
             land.geometry.rotation = land.geometry.shape.transformed_rotation(land.geometry.rotation, transform);
             land.geometry.shape = land.geometry.shape.reflected_local(transform);

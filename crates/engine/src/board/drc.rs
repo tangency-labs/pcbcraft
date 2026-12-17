@@ -262,6 +262,10 @@ pub enum Kind {
     /// The optional solder mask sliver rule could not resolve or measure an opening, so the
     /// check is incomplete.
     MaskSliverUnavailable,
+    /// Two nets run side by side, closer than a saved limit's gap, for longer than it allows.
+    ParallelRun,
+    /// A saved parallel run limit names a net class that no longer exists, so it was not checked.
+    ParallelRunUnavailable,
     RuleArea,
 }
 
@@ -290,8 +294,8 @@ pub struct Violation {
     pub message: String,
     pub at: Point,
     pub items: Vec<String>,
-    /// Conflicting memberships for short findings, or the one membership of an unconnected
-    /// finding when it resolves; absent from other kinds. Copper item references above and
+    /// Conflicting memberships for short findings, the one membership of an unconnected finding
+    /// when it resolves, or the two nets of a parallel run; absent from other kinds. Copper item references above and
     /// logical terminals here belong to the checked board snapshot.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub nets: Vec<ShortNet>,
@@ -308,6 +312,9 @@ pub struct Report {
     /// Solder-mask minimums used by this check; omitted when none is set.
     #[serde(skip_serializing_if = "super::rules::SolderMask::is_empty")]
     pub solder_mask: super::rules::SolderMask,
+    /// Saved limits on how long nets may run side by side; omitted when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parallel_runs: Vec<super::rules::ParallelRun>,
     /// Per-property built-in, saved board-rule or request-local provenance.
     pub sources: BTreeMap<String, super::rules::Source>,
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
@@ -353,8 +360,6 @@ struct Findings {
     listed: BTreeMap<Key, Violation>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
-    // Retained across outline batches: one physical pad may produce several copper groups.
-    checked_castellations: std::collections::HashSet<String>,
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
@@ -412,6 +417,7 @@ impl Findings {
             rules: effective.values,
             hole_spacing: effective.hole_spacing,
             solder_mask: effective.solder_mask,
+            parallel_runs: effective.parallel_runs,
             sources: effective.sources,
             class_rules,
             violations: listed.into_iter().map(|(_, violation)| violation).collect(),
@@ -509,7 +515,7 @@ fn ray_crosses(point: Point, a: Point, b: Point) -> bool {
 
 /// Horizontal ray crossings of one contour edge to the right of `point`, or `None` when
 /// `point` lies directly on a curved contour's boundary (excluded from the fill).
-fn contour_edge_crossings(point: Point, edge: ContourEdge, curved: bool) -> Option<usize> {
+pub(super) fn contour_edge_crossings(point: Point, edge: ContourEdge, curved: bool) -> Option<usize> {
     match edge {
         ContourEdge::Line(a, b) => {
             if curved {
@@ -735,7 +741,7 @@ impl BoardView<'_> {
 
     /// Check this board against `rules`, counting every finding and listing the first
     /// [`MAX_LISTED`] in canonical order (kind, position, items).
-    /// The board's saved hole-spacing and solder-mask rules, if any, still apply.
+    /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
@@ -813,26 +819,30 @@ impl BoardView<'_> {
         for footprint in self.footprints() {
             silk.footprint(self, &footprint);
         }
-        let mut silk = silk.finish(self, &mut found);
+        let mut silk = silk.finish(self, self.silkscreen().pad_clearance_nm, &mut found);
         while !silk.step(4096, &mut found) {}
         let mut slivers = mask::SliverCheck::new(silk.into_openings(), &effective.solder_mask);
         while !slivers.step(4096, &mut found) {}
         let mut drills = holes::HoleCheck::new(self, &geometry, holes, &effective.hole_spacing);
         while !drills.step(&geometry, 4096, &mut found) {}
+        let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
+        while !parallel.step(self, &geometry, 4096, &mut found) {}
 
         found.finish(self, effective, class_rules)
     }
 
+    /// Report each copper item in a footprint rule area that forbids its kind, unless the item is
+    /// on exactly one net and the area lets that net through.
     fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
         for item in items {
             let Some(restriction) = Restriction::for_copper(item.kind) else { continue };
-            for hit in keepouts.matches(&item.contour, &item.layers, restriction, None) {
+            for hit in keepouts.matches(&item.contour, &item.layers, restriction, &item.intended_nets, None) {
                 match hit {
-                    Ok((owner, name)) => found.push(Violation {
+                    Ok(hit) => found.push(Violation {
                         kind: Kind::RuleArea,
-                        message: format!("Restricted copper overlaps {name}."),
+                        message: format!("Restricted copper overlaps {}.", hit.text()),
                         at: item.at,
-                        items: vec![owner.into(), item.name.clone()],
+                        items: vec![hit.owner.into(), item.name.clone()],
                         nets: Vec::new(),
                     }),
                     Err(message) => Self::rule_area_error(message, found),
@@ -890,7 +900,8 @@ impl BoardView<'_> {
         }
     }
 
-    /// Report slot and layer-specific pad ring minima on the resolved copper geometry.
+    /// Report the ring minima of plated slots and pads on the resolved copper geometry. A pad with
+    /// its own land on some layers is measured on each of them.
     fn check_plated_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
         if let Ok(mouths) = self.plated_recess_mouths() {
             for mouth in mouths {
@@ -1140,51 +1151,6 @@ impl BoardView<'_> {
             });
         }
         for item in items {
-            if let Some((hole_center, drill_nm)) = item.castellated_hole {
-                // All copper groups of one placed pad share a single finished hole.
-                if !found.checked_castellations.insert(item.name.clone()) {
-                    continue;
-                }
-                let on_closed_edge = edges.iter().any(|edge| {
-                    edge.closed
-                        && match edge.arc {
-                            Some(arc) => point_on_arc(hole_center, arc),
-                            None => courtyard::segments_meet(hole_center, hole_center, edge.start, edge.end),
-                        }
-                });
-                if !on_closed_edge && !outline.on_board(hole_center) {
-                    found.push(Violation {
-                        kind: Kind::OutsideBoard,
-                        message: "Castellated hole center lies outside the Board Outline".into(),
-                        at: hole_center,
-                        items: vec![item.name.clone()],
-                        nets: Vec::new(),
-                    });
-                    continue;
-                }
-                // Equality is intentional: an interior hole may just touch the outline from inside.
-                let limit_nm = drill_nm as f64 / 2.;
-                let distance = if on_closed_edge {
-                    0.
-                } else {
-                    let center = Contour::capsule(hole_center, hole_center, 0.);
-                    edges.iter().filter(|edge| edge.closed).map(|edge| edge.measure(&center).0).fold(f64::INFINITY, f64::min)
-                };
-                if distance > limit_nm {
-                    found.push(Violation {
-                        kind: Kind::OutsideBoard,
-                        message: format!(
-                            "Castellated hole is {} from the board edge, beyond the {} half-hole-diameter limit (not on the board edge)",
-                            mm(distance.max(0.)),
-                            mm(limit_nm)
-                        ),
-                        at: hole_center,
-                        items: vec![item.name.clone()],
-                        nets: Vec::new(),
-                    });
-                }
-                continue;
-            }
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
             let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
             if let Some((at, around)) = outline.off_board(&item.contour) {
@@ -1352,7 +1318,7 @@ impl CourtyardOverlaps {
 
 /// One edge of a closed Board Outline contour: either a straight segment or a true circular arc.
 #[derive(Clone, Copy)]
-enum ContourEdge {
+pub(super) enum ContourEdge {
     Line(Point, Point),
     Arc(ArcEdge),
 }
@@ -1464,7 +1430,7 @@ fn bounds_meet(a: [i64; 4], b: [i64; 4]) -> bool {
 }
 
 /// Whether two contour edges cross, touch or share any boundary point.
-fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
+pub(super) fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
     bounds_meet(u.bounds(), v.bounds())
         && match (u, v) {
             (ContourEdge::Line(p, q), ContourEdge::Line(r, s)) => courtyard::segments_meet(p, q, r, s),
@@ -1823,10 +1789,14 @@ mod hole_tests;
 
 #[cfg(test)]
 mod mask_tests;
+#[cfg(test)]
+mod parallel_tests;
 
 mod courtyard;
 mod holes;
+pub(in crate::board) use holes::drilled_holes;
 mod mask;
+mod parallel;
 pub(crate) mod placement;
 mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
@@ -1847,8 +1817,13 @@ pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_O
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
+pub mod capability;
+
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};
 
 mod incremental_copper;
 pub use incremental_copper::CopperCheck;
+
+mod incremental_placement;
+pub use incremental_placement::{PlacementCheck, PlacementReuse};

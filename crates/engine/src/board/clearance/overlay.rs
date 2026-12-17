@@ -163,7 +163,6 @@ impl Overlay<'_> {
                 net: None,
                 local_clearance_nm: 0,
                 mechanical: false,
-                castellated_hole: None,
             },
         );
         self.added_from.insert(id, intended_from);
