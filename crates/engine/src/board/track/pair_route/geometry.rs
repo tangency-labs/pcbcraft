@@ -310,7 +310,7 @@ pub(crate) fn via_at(track_end: Point, d: Vector, side: Side, spread_nm: i64) ->
 /// How each vertex moves for every nanometre a track is offset to the left: along the normal at
 /// the two ends, and to the mitre point `(n1 + n2) / (1 + n1·n2)` in between, which stays the
 /// same distance from both adjacent segments' lines.
-fn mitres(points: &[Point]) -> Vec<Vector> {
+pub(crate) fn mitres(points: &[Point]) -> Vec<Vector> {
     let normals: Vec<Vector> = points.windows(2).map(|pair| left_normal(direction(pair[0], pair[1]))).collect();
     (0..points.len())
         .map(|index| match (index.checked_sub(1).map(|i| normals[i]), normals.get(index)) {
@@ -336,7 +336,7 @@ pub(crate) struct Tight {
 
 /// Check that every segment of a track `left` nanometres to the left of `points` keeps at least
 /// `least` nanometres along its centerline segment's direction, more than rounding can take away.
-fn check_bends(points: &[Point], mitres: &[Vector], left: f64, least: f64) -> Result<(), Tight> {
+pub(crate) fn check_bends(points: &[Point], mitres: &[Vector], left: f64, least: f64) -> Result<(), Tight> {
     for (segment, pair) in points.windows(2).enumerate() {
         let length = distance(pair[0], pair[1]);
         let step = (mitres[segment + 1].0 - mitres[segment].0, mitres[segment + 1].1 - mitres[segment].1);

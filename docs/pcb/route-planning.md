@@ -659,8 +659,9 @@ when both lengths are known and uses planar lengths for both members otherwise. 
 on. `dry_run` runs every check and changes nothing.
 
 Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
-Not yet covered: blind and buried via pairs, routing around obstacles, and length
-matching between the members (tune each net with [Length tuning](length-tuning.md)).
+Not yet covered: blind and buried via pairs, routing around obstacles, and skew tuning between
+the members. To lengthen the whole pair, meander both tracks together with
+[`pcb.tune_pair_length`](length-tuning.md#differential-pairs).
 
 ### Interactive pair routing
 

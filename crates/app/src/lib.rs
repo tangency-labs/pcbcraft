@@ -61,6 +61,8 @@ mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_update;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod diagnostics;
 mod dialog_report;
 mod editor_layout;
 mod editor_view;
@@ -115,6 +117,8 @@ mod placement_filters;
 mod preferences;
 mod project_browser;
 mod project_files;
+#[cfg(not(target_arch = "wasm32"))]
+mod project_template;
 mod project_thumbnail;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
@@ -180,6 +184,8 @@ const PREFERENCES_KEY: &str = "pcbcraft.preferences";
 const RECENT_PROJECTS_KEY: &str = "pcbcraft.recent_projects";
 #[cfg(not(target_arch = "wasm32"))]
 const OPEN_PROJECT_DIRECTORY_KEY: &str = "pcbcraft.open_project_directory";
+#[cfg(not(target_arch = "wasm32"))]
+const TEMPLATE_DIRECTORY_KEY: &str = "pcbcraft.template_directory";
 /// App bar width below which the Help menu gives way, leaving About and Connect AI assistants
 /// to the Home page.
 const COMPACT_APP_BAR: f32 = 380.0;
@@ -360,6 +366,9 @@ enum Dialog {
     NoConnects(Box<no_connect::Inspection>),
     #[cfg(not(target_arch = "wasm32"))]
     KiCadImport(kicad_import_ui::Status),
+    /// Name and title block values of a new project started from a template.
+    #[cfg(not(target_arch = "wasm32"))]
+    Template(Box<project_template::Edit>),
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
     /// The project's named assembly variants and the parts each one fits.
@@ -791,6 +800,7 @@ impl PcbApp {
             files: project_files::ProjectFiles::with_desktop_history(
                 cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref(),
                 cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
+                cc.storage.and_then(|storage| storage.get_string(TEMPLATE_DIRECTORY_KEY)),
             ),
             #[cfg(not(target_arch = "wasm32"))]
             recovery: recovery_offer::Startup::start((!cfg!(test)).then(pcbcraft_storage::recovery::default_dir).flatten(), &cc.egui_ctx),
@@ -928,6 +938,10 @@ impl PcbApp {
         } else {
             self.session.apply(id, &params)
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "project.rename" {
+            diagnostics::rename(0, self.session.revision(), result.is_ok());
+        }
         let error = result.err();
         self.message = error.as_ref().map(ToString::to_string);
         let lost: Vec<_> = self.session.take_net_names_lost().iter().map(pcbcraft_engine::net_labels::name_loss::NetNameLoss::message).collect();
@@ -1110,7 +1124,7 @@ impl PcbApp {
     /// the file poll; the path is spent whether or not the worker starts. Mirrors a
     /// recent-project reopen: no picker or disk access runs on the editor thread, the
     /// ordinary completion path adopts or reports the result, and a worker that cannot start
-    /// reports in the status bar and prints the same line once to the launching terminal.
+    /// reports in the status bar and records one startup failure.
     /// A started worker marks the job so its failure also reaches the launching terminal.
     /// Only the native launcher sets a startup path.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1136,9 +1150,13 @@ impl PcbApp {
         std::path::absolute(&path).unwrap_or(path)
     }
 
-    /// Print one startup open failure line to the launching terminal, and keep it for tests.
+    /// The desktop logger records only the failure event. Hosts without diagnostics keep
+    /// the original terminal error, which can include the supplied path.
     #[cfg(not(target_arch = "wasm32"))]
     fn print_startup_failure(&mut self, error: &str) {
+        if diagnostics::startup_failure() {
+            return;
+        }
         eprintln!("{error}");
         #[cfg(test)]
         self.startup_reports.push(error.to_owned());
@@ -2225,6 +2243,8 @@ impl PcbApp {
                         let tool = match self.views.active.board.drawing.tool {
                             Some(board_drawing::Tool::Lines) => "Line · ",
                             Some(board_drawing::Tool::Rectangle) => "Rectangle · ",
+                            Some(board_drawing::Tool::Circle) => "Circle · ",
+                            Some(board_drawing::Tool::Arc) => "Arc · ",
                             Some(board_drawing::Tool::Code) => "QR code · ",
                             None => "",
                         };
@@ -3671,7 +3691,12 @@ impl PcbApp {
                 });
                 if submit {
                     // A bad name stays in the dialog to fix, so the person sees why.
-                    match self.session.apply(id, &json!({"name": text})) {
+                    let result = self.session.apply(id, &json!({"name":text}));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if id == "project.rename" {
+                        diagnostics::rename(0, self.session.revision(), result.is_ok());
+                    }
+                    match result {
                         Ok(_) => {
                             self.file_notice = None;
                             self.message = None;
@@ -3715,6 +3740,8 @@ impl PcbApp {
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Template(edit) => self.template_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
@@ -3836,6 +3863,8 @@ impl PcbApp {
                 }
             }
             Dialog::Report(mut draft) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                draft.diagnostics.set_live(self.live_control.is_some() || self.assistant.connected());
                 if issue_report::show(ctx, &mut draft) == issue_report::Outcome::Open {
                     self.dialog = Dialog::Report(draft);
                 }
@@ -4124,7 +4153,7 @@ impl PcbApp {
         self.report_startup_open(update.as_ref());
         if let Some(update) = update {
             match update {
-                update @ (project_files::Update::Opened | project_files::Update::OpenedExample) => {
+                update @ (project_files::Update::Opened | project_files::Update::OpenedExample | project_files::Update::Started) => {
                     self.views.bind_opened_project(&self.session);
                     for view in self.views.all_mut() {
                         view.fit_opened_project();
@@ -4140,11 +4169,12 @@ impl PcbApp {
                     }
                     self.message = None;
                     // An example copy has no file yet; say how to keep it instead of where it came from.
-                    self.file_notice = Some(if matches!(update, project_files::Update::OpenedExample) {
-                        example_projects::notice().to_owned()
-                    } else {
-                        self.files.open_notice()
-                    });
+                    self.file_notice = match update {
+                        project_files::Update::OpenedExample => Some(example_projects::notice().to_owned()),
+                        // Like New Project, which says nothing either.
+                        project_files::Update::Started => None,
+                        _ => Some(self.files.open_notice()),
+                    };
                 }
                 project_files::Update::Message(text) => {
                     // On desktop this outcome is a completed save, not a picker cancel.
@@ -4155,13 +4185,19 @@ impl PcbApp {
                     self.file_notice = Some(text);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
+                project_files::Update::Template(project) => self.open_template_form(project),
+                #[cfg(not(target_arch = "wasm32"))]
                 project_files::Update::Imported { report, standalone_board } => self.finish_kicad_import(report, standalone_board),
                 project_files::Update::Error(error) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if matches!(self.dialog, Dialog::KiCadImport(kicad_import_ui::Status::Loading)) {
                         self.dialog = Dialog::KiCadImport(kicad_import_ui::Status::Failed(error.clone()));
                     }
-                    self.message = Some(error);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let shown = self.refuse_template(&error);
+                    #[cfg(target_arch = "wasm32")]
+                    let shown = false;
+                    self.message = (!shown).then_some(error);
                 }
             }
             self.repaint_editors(ctx);
@@ -4519,6 +4555,7 @@ impl eframe::App for PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn logic(&mut self, ctx: &egui::Context, frame: &mut Frame) {
         if frame.is_logic_only() {
+            let _pass = diagnostics::ui_pass(ctx);
             let now = self.autosave.now();
             self.native_project_tick(ctx, now);
         }
@@ -4527,6 +4564,8 @@ impl eframe::App for PcbApp {
     /// Draw visible hosts, then release a dismissed native root and
     /// flush changed presentation settings and desktop history without an electrical edit or save.
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _pass = diagnostics::ui_pass(ui.ctx());
         self.frame_cpu_ms = frame.info().cpu_usage.map_or(0.0, |seconds| f64::from(seconds) * 1000.0);
         let before = self.preferences.clone();
         let previous_keymap = self.keymap.clone();
@@ -4593,6 +4632,9 @@ impl eframe::App for PcbApp {
             if let Some(directory) = self.files.open_picker_directory.as_deref().and_then(std::path::Path::to_str) {
                 storage.set_string(OPEN_PROJECT_DIRECTORY_KEY, directory.to_owned());
             }
+            if let Some(directory) = self.files.template_directory.as_deref().and_then(std::path::Path::to_str) {
+                storage.set_string(TEMPLATE_DIRECTORY_KEY, directory.to_owned());
+            }
             storage.set_string(ASSISTANT_SETTINGS_KEY, self.assistant.settings_text());
             storage.set_string(ASSISTANT_LAYOUT_KEY, self.assistant.layout_setting());
         }
@@ -4605,6 +4647,7 @@ impl eframe::App for PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn on_exit(&mut self) {
         let approved = self.close_discard_approved();
+        self.files.record_pending_exit();
         self.autosave.finish(&mut self.session, approved);
         self.recovery.finish_cleanup();
     }

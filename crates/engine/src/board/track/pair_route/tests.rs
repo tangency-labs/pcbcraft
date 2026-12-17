@@ -15,30 +15,30 @@ use crate::{
 };
 use std::sync::Arc;
 
-const MM: i64 = 1_000_000;
+pub(in crate::board::track) const MM: i64 = 1_000_000;
 
 /// A point in whole nanometres.
-fn p(x_nm: i64, y_nm: i64) -> Point {
+pub(in crate::board::track) fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
 
 /// A board with a differential pair between two pairs of 0402 resistors, and a spare part.
-struct Fixture {
-    s: Session,
-    pair: Uuid,
-    layer: Uuid,
+pub(in crate::board::track) struct Fixture {
+    pub(in crate::board::track) s: Session,
+    pub(in crate::board::track) pair: Uuid,
+    pub(in crate::board::track) layer: Uuid,
     /// Start pads, positive then negative: pad 2 (the right pad) of the parts at (5, 5) mm and
     /// (5, 7) mm.
-    start: [Value; 2],
+    pub(in crate::board::track) start: [Value; 2],
     /// End pads, positive then negative: pad 1 (the left pad) of the parts at (25, 5) mm and
     /// (25, 7) mm.
-    end: [Value; 2],
+    pub(in crate::board::track) end: [Value; 2],
     /// The spare part's footprint ID, placed at (15, 15) mm, off every route below.
-    spare: String,
+    pub(in crate::board::track) spare: String,
 }
 
 /// Apply one command at the current revision.
-fn apply(s: &mut Session, command: &str, mut params: Value) {
+pub(in crate::board::track) fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
     s.apply(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
 }
@@ -47,7 +47,7 @@ fn apply(s: &mut Session, command: &str, mut params: Value) {
 /// terminal 1 of the part at (25, 5) mm (the positive net), and likewise one row lower at
 /// y = 7 mm (the negative net); both nets are promoted and saved as one differential pair. The
 /// spare part's terminal 1 joins terminal 1 of the part at (5, 5) mm on a third net.
-fn fixture() -> Fixture {
+pub(in crate::board::track) fn fixture() -> Fixture {
     fixture_on(2)
 }
 
@@ -117,13 +117,13 @@ fn fixture_on(layer_count: usize) -> Fixture {
 }
 
 /// A route request along `centerline` at 0.2 mm width and 0.2 mm gap, from the start pads.
-fn request(f: &Fixture, centerline: &[Point]) -> Value {
+pub(in crate::board::track) fn request(f: &Fixture, centerline: &[Point]) -> Value {
     json!({"pair":f.pair,"layer":f.layer,"centerline":centerline,"width_nm":200_000,"gap_nm":200_000,
         "start_positive":f.start[0],"start_negative":f.start[1]})
 }
 
 /// Run the command at the current revision and return its reply or the refusal text.
-fn route(s: &mut Session, mut params: Value) -> Result<Value, String> {
+pub(in crate::board::track) fn route(s: &mut Session, mut params: Value) -> Result<Value, String> {
     params["expected_revision"] = json!(s.revision());
     s.execute(ROUTE_PAIR, &params).map_err(|error| error.to_string())
 }

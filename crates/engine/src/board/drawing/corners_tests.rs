@@ -948,3 +948,144 @@ fn chamfer_refuses_exceeding_combined_profile_vertex_limit_on_invalid_profile() 
     }
     assert_eq!(s.revision(), rev);
 }
+
+/// A notch has a reversed sweep. Both sweeps round-trip as native arcs in one undo step.
+#[test]
+fn round_concave_outline_preview_and_undo() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let id = add_drawing(
+        &mut s,
+        layer,
+        &[(0, 0), (20_000_000, 0), (20_000_000, 8_000_000), (10_000_000, 8_000_000), (10_000_000, 16_000_000), (0, 16_000_000)],
+        true,
+        None,
+    );
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut params = json!({"drawing":id,"style":"round","size_nm":2_000_000,"expected_revision":s.revision(),"dry_run":true});
+    let preview = s.execute(EDIT_OUTLINE_CORNERS, &params).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    params["dry_run"] = json!(false);
+    let result = s.execute(EDIT_OUTLINE_CORNERS, &params).unwrap();
+    assert_eq!(result["outline_corners"]["arcs"], preview["outline_corners"]["arcs"]);
+    let d = &s.project().unwrap().boards().next().unwrap().drawings()[0];
+    assert_eq!(d.arcs.len(), 6);
+    assert_eq!(d.points[..2], [pt(0, 2), pt(2, 0)]);
+    assert_eq!(d.arcs[0].center, pt(2, 2));
+    assert_eq!(d.arcs[3].center, pt(12, 10));
+    assert_ne!(d.arcs[0].direction, d.arcs[3].direction);
+    assert!(eligible_corners(d).is_empty());
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// An arc may neither swallow a nearby cutout nor run into the next trim.
+#[test]
+fn round_refuses_overlap_and_lost_cutout() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let id = add_drawing(&mut s, layer, &[(0, 0), (10_000_000, 0), (10_000_000, 10_000_000), (0, 10_000_000)], true, None);
+    add_drawing(&mut s, layer, &[(100_000, 100_000), (200_000, 100_000), (200_000, 200_000), (100_000, 200_000)], true, None);
+    let rev = s.revision();
+    for (size, corners) in [(2_000_000, vec![0]), (5_000_000, vec![1, 2])] {
+        assert!(
+            s.execute(EDIT_OUTLINE_CORNERS, &json!({"drawing":id,"style":"round","size_nm":size,"corners":corners,"expected_revision":rev})).is_err()
+        );
+        assert_eq!(s.revision(), rev);
+    }
+    for corner in [2, 1] {
+        s.execute(
+            EDIT_OUTLINE_CORNERS,
+            &json!({"drawing":id,"style":"round","size_nm":1_000_000,"corners":[corner],"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let d = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.id == id).unwrap();
+    assert_eq!(d.arcs.iter().map(|a| a.edge).collect::<Vec<_>>(), [1, 3]);
+}
+
+#[test]
+fn round_oblique_edges_then_chamfer_preserves_the_bend() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let id = add_drawing(&mut s, layer, &[(0, 0), (20_000_000, 0), (30_000_000, 10_000_000), (0, 10_000_000)], true, None);
+    for (style, corner) in [("round", 1), ("chamfer", 0)] {
+        s.execute(EDIT_OUTLINE_CORNERS, &json!({"drawing":id,"style":style,"size_nm":2_000_000,"corners":[corner],"expected_revision":s.revision()}))
+            .unwrap();
+        let d = &s.project().unwrap().boards().next().unwrap().drawings()[0];
+        let arc = d.arcs[0];
+        assert_eq!(arc.edge, if style == "round" { 1 } else { 2 });
+        assert_eq!(arc.center, Point { x_nm: 19_171_573, y_nm: 2_000_000 });
+        assert!((d.arc_geometry(&arc).unwrap().sweep() - std::f64::consts::FRAC_PI_4).abs() < 1e-6);
+    }
+}
+
+/// A stroked technical path keeps its existing arc and ignores unrelated board geometry.
+#[test]
+fn curved_silkscreen_allows_chamfer_but_not_round() {
+    let mut s = configured_session();
+    let layer = s.project().unwrap().boards().next().unwrap().layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer":layer, "closed":true,"stroke_nm":150_000,
+            "points":[pt(0,1),pt(1,0),pt(10,0),pt(10,10),pt(0,10)],
+            "arcs":[{"edge":0,"center":pt(1,1),"direction":"clockwise"}],
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let d = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.layer == layer).unwrap();
+    let outline = outline_layer(&s);
+    add_drawing(&mut s, outline, &mm(&[(9, 9), (11, 9), (11, 11), (9, 11)]), true, None);
+    let rev = s.revision();
+    let err = s
+        .execute(EDIT_OUTLINE_CORNERS, &json!({"drawing":d.id,"style":"round","size_nm":1_000_000,"corners":[3],"expected_revision":rev}))
+        .unwrap_err();
+    assert!(err.to_string().contains("Board Outline"));
+    assert_eq!(s.revision(), rev);
+    chamfer(&mut s, d.id, 1_000_000, &[3], false).unwrap();
+    let edited = s.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|e| e.id == d.id).unwrap();
+    assert_eq!(edited.arcs, d.arcs);
+    assert_eq!(edited.points[3..5], [pt(10, 9), pt(9, 10)]);
+}
+
+/// A remote round must not change the contact rules at the notch of an L-shaped outline.
+#[test]
+fn mixed_outline_preserves_old_contact_and_rejects_new_crossing() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let id = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 8), (8, 8), (8, 20), (0, 20)]), true, None);
+    s.execute(EDIT_OUTLINE_CORNERS, &json!({"drawing":id,"style":"round","size_nm":1_000_000,"corners":[5],"expected_revision":s.revision()}))
+        .unwrap();
+    add_drawing(&mut s, layer, &mm(&[(8, 10), (13, 10), (13, 11), (8, 11)]), true, None);
+    let rev = s.revision();
+    for dry in [true, false] {
+        let err = chamfer(&mut s, id, 6_000_000, &[3], dry).unwrap_err();
+        assert!(err.to_string().contains("another outline"), "{err}");
+    }
+    assert_eq!(s.revision(), rev);
+    // The cut ends at (8, 10), exactly where the two contours already meet.
+    chamfer(&mut s, id, 2_000_000, &[3], true).unwrap();
+    chamfer(&mut s, id, 1_000_000, &[3], false).unwrap();
+    assert_eq!(drawing_points(&s, id)[3..5], [pt(9, 8), pt(8, 9)]);
+}
+
+/// A remote arc must not prevent a straight chamfer from repairing an existing overlap.
+#[test]
+fn mixed_outline_chamfer_repairs_overlap() {
+    let mut s = configured_session();
+    let layer = outline_layer(&s);
+    let id = add_drawing(&mut s, layer, &mm(&[(0, 0), (20, 0), (20, 20), (0, 20)]), true, None);
+    s.execute(EDIT_OUTLINE_CORNERS, &json!({"drawing":id,"style":"round","size_nm":1_000_000,"corners":[0],"expected_revision":s.revision()}))
+        .unwrap();
+    add_drawing(&mut s, layer, &mm(&[(19, 1), (23, 1), (23, 3), (19, 3)]), true, None);
+    let rev = s.revision();
+    assert!(chamfer(&mut s, id, 3_000_000, &[2], false).is_err());
+    chamfer(&mut s, id, 5_000_000, &[2], true).unwrap();
+    assert_eq!(s.revision(), rev);
+    chamfer(&mut s, id, 5_000_000, &[2], false).unwrap();
+    assert_eq!(drawing_points(&s, id)[2..4], [pt(15, 0), pt(20, 5)]);
+}

@@ -17,6 +17,8 @@ mod detached;
 mod screenshot;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::exercise_diagnostic_controls;
 mod window;
 
 const SCHEMA: &str = "pcbcraft-ui/1";

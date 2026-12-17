@@ -36,7 +36,7 @@ struct Measured {
 
 /// Whether a meander segment lies on the original segment's centerline, within 1 nm. Such
 /// segments are copper the board already had, so only the bumps are checked.
-fn on_line(start: Point, end: Point, pair: &[Point]) -> bool {
+pub(super) fn on_line(start: Point, end: Point, pair: &[Point]) -> bool {
     let (dx, dy) = ((end.x_nm - start.x_nm) as f64, (end.y_nm - start.y_nm) as f64);
     let length = dx.hypot(dy);
     pair.iter().all(|p| (((p.x_nm - start.x_nm) as f64 * dy - (p.y_nm - start.y_nm) as f64 * dx) / length).abs() <= 1.)
@@ -46,7 +46,7 @@ fn on_line(start: Point, end: Point, pair: &[Point]) -> bool {
 /// track's net and itself, or three track widths when that is larger, since legs one
 /// clearance apart couple and shorten the effective delay. Returns the gap and which rule set
 /// it (`clearance_rule` or `three_widths`); a tie reports the clearance rule.
-fn default_spacing(clearance_nm: i64, width_nm: i64) -> (i64, &'static str) {
+pub(super) fn default_spacing(clearance_nm: i64, width_nm: i64) -> (i64, &'static str) {
     if 3 * width_nm > clearance_nm { (3 * width_nm, "three_widths") } else { (clearance_nm, "clearance_rule") }
 }
 
@@ -83,14 +83,15 @@ pub(super) fn approach(gap_nm: f64, what: &str) -> String {
 /// Refuse a member kind the tuner cannot reach a group target for. Net and path members are a
 /// single routed line, so one segment's meander changes the member length the report compares.
 /// A pair member is refused: meandering one side alone adds skew and only half its length to
-/// the pair's mean. The match is exhaustive on purpose: a member kind added later fails to
-/// compile here until it gets its own refusal or support.
+/// the pair's mean, so it is tuned with `pcb.tune_pair_length`, both tracks
+/// together. The match is exhaustive on purpose: a member kind added later fails to compile
+/// here until it gets its own refusal or support.
 fn check_tunable(member: &matching_groups::Member) -> Result<(), CommandError> {
     match member {
         matching_groups::Member::Net { .. } | matching_groups::Member::Path { .. } => Ok(()),
-        matching_groups::Member::Pair { .. } => {
-            Err(CommandError::InvalidParams("the member is a differential pair; tuning one side would add skew between its tracks".into()))
-        }
+        matching_groups::Member::Pair { .. } => Err(CommandError::InvalidParams(
+            "the member is a differential pair; tuning one side would add skew, so tune both tracks together with pcb.tune_pair_length".into(),
+        )),
     }
 }
 
@@ -161,13 +162,11 @@ fn tuning_baseline(project: &Project, params: &Value, track: Uuid) -> Result<Mea
 ///
 /// Checks run in this order, so the first refusal names the most basic problem: the group is
 /// unknown (`NotFound`); the member is not in it; the member's kind cannot be tuned
-/// ([`check_tunable`]); the member is not `measured`, or the track is not on its measured path
-/// (or the path is too long to confirm it), or other copper meets the track partway along so
-/// that the path may use only part of it; the group has no target (no measured reference, or an
-/// absolute group with an unmeasured member, whose longest member is not known); the member is
-/// already within the group's tolerance, or longer than the target; the track also lengthens a
-/// longer member that decides the target ([`moving_target`]). Runs before the meander
-/// parameters are checked.
+/// ([`check_tunable`]); the member is not `measured` ([`member_length`]), or the track is not on
+/// its measured path ([`on_member_path`]); the group has no target, the member is already within
+/// tolerance or longer than the target ([`group_target`]); the track also lengthens a longer
+/// member that decides the target ([`moving_target`]). Runs before the meander parameters are
+/// checked.
 fn group_baseline(project: &Project, board: BoardTarget, params: &Value, track: Uuid) -> Result<Measured, CommandError> {
     let id = matching_groups::group_id(params)?;
     let member = matching_groups::member_param(params)?;
@@ -182,9 +181,41 @@ fn group_baseline(project: &Project, board: BoardTarget, params: &Value, track: 
         return Err(CommandError::InvalidParams("The matching group includes a pair and one of its own nets. Remove one before tuning.".into()));
     }
     let measured = &lengths[&member];
-    let Some(length_nm) = measured.length_nm.filter(|_| measured.status == "measured") else {
-        return Err(CommandError::InvalidParams(format!("the member's length is {}: {}", measured.status, measured.reasons.join("; "))));
-    };
+    let length_nm = member_length(measured)?;
+    on_member_path(project, view, &BoardCopper::prepare(view)?, measured, track)?;
+    let (target_nm, tolerance_nm) = group_target(id, &report, length_nm)?;
+    if let Some(shared) = moving_target(group, &lengths, &member, length_nm, tolerance_nm, &[track]) {
+        return Err(CommandError::InvalidParams(format!(
+            "track {track} is, or may be, also on the longer member {}, which would lengthen by the same amount; tune a segment that only this member uses",
+            json!(shared)
+        )));
+    }
+    let group = json!({"group": id, "member": member, "basis": report["target"]["basis"], "tolerance_nm": tolerance_nm});
+    Ok(Measured { scope: "group_member", length_nm, target_nm, group: Some(group) })
+}
+
+/// The compared length of a member measurement, or a refusal giving its status and reasons
+/// when it is not `measured`.
+pub(super) fn member_length(measured: &route_length::MemberLength) -> Result<i64, CommandError> {
+    measured
+        .length_nm
+        .filter(|_| measured.status == "measured")
+        .ok_or_else(|| CommandError::InvalidParams(format!("the member's length is {}: {}", measured.status, measured.reasons.join("; "))))
+}
+
+/// Refuse a `track` that is not wholly on a member's measured path: it is not among the path's
+/// objects (or the object list is cut short, so that cannot be confirmed), it is on a net of the
+/// path without a registered identity, or other copper meets it partway along, so that the path
+/// may use only part of it and a bump on the rest would not lengthen it. The track is on one of
+/// the measured nets, so it forms at least one piece of exactly one of them. `copper` is the
+/// board's prepared copper, shared by a caller that checks several tracks.
+pub(super) fn on_member_path(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: &BoardCopper<'_>,
+    measured: &route_length::MemberLength,
+    track: Uuid,
+) -> Result<(), CommandError> {
     if !measured.objects.contains(&track) {
         return Err(CommandError::InvalidParams(if measured.objects_complete {
             format!("track {track} is not on the member's measured path")
@@ -192,28 +223,30 @@ fn group_baseline(project: &Project, board: BoardTarget, params: &Value, track: 
             format!("the member's measured path lists too many objects to confirm that track {track} is on it")
         }));
     }
-    // As for a pad-to-pad target: a segment other copper meets partway along can be only partly
-    // on the path, and a bump on the other part would not lengthen it. The track is on one of
-    // the measured nets, so it forms at least one piece of exactly one of them.
-    let copper = BoardCopper::prepare(view)?;
     let mut pieces = 0;
     for net in &measured.nets {
         let net = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: *net };
-        pieces += route_length::net_pieces(project, view, &copper, &net, track)?;
+        pieces += route_length::net_pieces(project, view, copper, &net, track)?;
     }
-    if pieces != 1 {
-        return Err(CommandError::InvalidParams(if pieces == 0 {
-            format!(
-                "track {track} is on a net of the member's path without a registered identity, so the tuner cannot confirm the whole segment is on the path"
-            )
-        } else {
-            format!(
-                "other copper meets track {track} partway along, so the member's path may use only part of it; tune a segment joined only at its ends"
-            )
-        }));
+    match pieces {
+        1 => Ok(()),
+        0 => Err(CommandError::InvalidParams(format!(
+            "track {track} is on a net of the member's path without a registered identity, so the tuner cannot confirm the whole segment is on the path"
+        ))),
+        _ => Err(CommandError::InvalidParams(format!(
+            "other copper meets track {track} partway along, so the member's path may use only part of it; tune a segment joined only at its ends"
+        ))),
     }
+}
+
+/// The target and tolerance of group `id` from its `report` row, for a member measured at
+/// `length_nm`. Refuses a group without a target (its reference is not measured, or an absolute
+/// group has an unmeasured member, so its longest member is not known), a member already within
+/// the tolerance of the target, and a member longer than the target by more than the tolerance,
+/// since a meander only adds length.
+pub(super) fn group_target(id: Uuid, report: &Value, length_nm: i64) -> Result<(i64, i64), CommandError> {
     let unmeasured = report["unmeasured"].as_u64().unwrap_or_default();
-    let basis = report["target"]["basis"].clone();
+    let basis = &report["target"]["basis"];
     let target_nm = match report["target"]["length_nm"].as_i64() {
         Some(_) if basis == "longest_member" && unmeasured > 0 => None,
         target => target,
@@ -240,28 +273,21 @@ fn group_baseline(project: &Project, board: BoardTarget, params: &Value, track: 
             "the member is {length_nm} nm, {deviation} nm longer than the group's {target_nm} nm target; a meander only adds length, so shorten it or tune the other members"
         )));
     }
-    if let Some(shared) = moving_target(group, &lengths, &member, length_nm, tolerance_nm, track) {
-        return Err(CommandError::InvalidParams(format!(
-            "track {track} is, or may be, also on the longer member {}, which would lengthen by the same amount; tune a segment that only this member uses",
-            json!(shared)
-        )));
-    }
-    let group = json!({"group": id, "member": member, "basis": basis, "tolerance_nm": tolerance_nm});
-    Ok(Measured { scope: "group_member", length_nm, target_nm, group: Some(group) })
+    Ok((target_nm, tolerance_nm))
 }
 
-/// A member whose own length decides the target and grows with `track`, so lengthening the track
-/// cannot bring `member` within tolerance: the reference of a relative group, or any member of an
-/// absolute group that is longer than `member` by more than the tolerance. Members can share
+/// A member whose own length decides the target and grows with any of `tracks`, so lengthening
+/// them cannot bring `member` within tolerance: the reference of a relative group, or any member
+/// of an absolute group that is longer than `member` by more than the tolerance. Members can share
 /// copper when one is a net and another a path through it. A member whose object list is cut
-/// short counts as sharing the track, since that cannot be ruled out.
-fn moving_target(
+/// short counts as sharing the tracks, since that cannot be ruled out.
+pub(super) fn moving_target(
     group: &matching_groups::MatchingGroup,
     lengths: &BTreeMap<Member, route_length::MemberLength>,
     member: &Member,
     length_nm: i64,
     tolerance_nm: i64,
-    track: Uuid,
+    tracks: &[Uuid],
 ) -> Option<Member> {
     let decides = |other: &Member| match group.tolerance {
         Tolerance::Absolute { .. } => true,
@@ -269,7 +295,8 @@ fn moving_target(
     };
     group.members.iter().copied().filter(|other| other != member && decides(other)).find(|other| {
         lengths.get(other).is_some_and(|other| {
-            other.length_nm.is_some_and(|other| other - length_nm > tolerance_nm) && (other.objects.contains(&track) || !other.objects_complete)
+            other.length_nm.is_some_and(|other| other - length_nm > tolerance_nm)
+                && (tracks.iter().any(|track| other.objects.contains(track)) || !other.objects_complete)
         })
     })
 }
@@ -286,9 +313,24 @@ pub(super) fn joins_through(object: &clearance::Object) -> bool {
 /// ambiguous. The joint is where the segment's copper meets the object now; a contact within
 /// one track width of it is the same junction, as a spur at a bump's base is.
 pub(super) fn meets_elsewhere(segment: &PadContour, bump: &PadContour, object: &clearance::Object, width_nm: i64) -> bool {
-    let joint = segment.gap_midpoint(&object.contour);
-    let contact = bump.gap_midpoint(&object.contour);
+    let joint = contact(segment, &object.contour);
+    let contact = contact(bump, &object.contour);
     ((contact.x_nm - joint.x_nm) as f64).hypot((contact.y_nm - joint.y_nm) as f64) > width_nm as f64
+}
+
+/// Where a straight track contour meets or comes nearest to `other`. A circular track is measured
+/// on its own arc, so the point moves along it with the straight contour; the plain gap midpoint
+/// would give the arc's fixed sweep midpoint for every contact.
+fn contact(straight: &PadContour, other: &PadContour) -> Point {
+    let Some(arc) = other.arc_geometry() else { return straight.gap_midpoint(other) };
+    let (x, y) = arc.center();
+    let edge = crate::board::geometry::ArcEdge {
+        center: Point { x_nm: x.round() as i64, y_nm: y.round() as i64 },
+        start: arc.start_point(),
+        end: arc.end_point(),
+        direction: arc.direction(),
+    };
+    straight.gap_midpoint_to_arc(edge)
 }
 
 /// Plan one tune against the snapshot a copper job captured, on the job's worker: resolve the
@@ -471,10 +513,12 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
 }
 
 /// Wrap a finished replacement report (`{"replace_track_path": …}`) of a planned tune in the
-/// tune's reply envelope, `{"tune_track_length": {…, "replace_track_path": …}}`.
-pub(crate) fn wrap_report(mut tune: Value, replaced: Option<Value>) -> Value {
+/// tune's reply envelope under `key`, such as `{"tune_track_length": {…, "replace_track_path": …}}`.
+pub(crate) fn wrap_report(key: &str, mut tune: Value, replaced: Option<Value>) -> Value {
     tune["replace_track_path"] = replaced.map_or(Value::Null, |mut replaced| replaced["replace_track_path"].take());
-    json!({"tune_track_length": tune})
+    let mut envelope = serde_json::Map::new();
+    envelope.insert(key.to_owned(), tune);
+    Value::Object(envelope)
 }
 
 impl Session {
