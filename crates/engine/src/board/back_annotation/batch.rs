@@ -97,7 +97,11 @@ impl Session {
                     }
                     old.display_name.clone_from(&new.display_name);
                 }
-                baseline.format = renamed.format;
+                // Only adopt the live format for copied net presentation (v4/v5).
+                // Without it, live quantities can require less than the retained history.
+                if renamed.nets.iter().any(|net| net.display_name.is_some()) {
+                    baseline.format = renamed.format;
+                }
                 Arc::make_mut(&mut next.board).baseline = Some(Arc::new(baseline));
             }
         }
