@@ -34,6 +34,11 @@ warning. Every DRC finding is an error, including one saying that part of the
 check could not run. [Waived ERC findings](../schematic/erc-waivers.md) do not
 count; the summary says how many there are.
 
+Waivers are saved in the project, in the `erc_waivers` list of `project.json`,
+so a pull request that adds one shows it in its diff. Review those lines like
+any other design change. To fail on waived findings as well, read `erc.waived`
+in the JSON report: it lists every waived finding with its `severity`.
+
 Without either option, a project without a board is checked by ERC alone, and
 the summary says so. Asking for `--drc` on such a project fails with status 1,
 alone or with `--erc`.

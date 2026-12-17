@@ -51,9 +51,11 @@ For a bus finding, add `sheet` with the sheet's UUID from the finding.
 `schematic.run_erc` leaves waived findings out of every rule's list and counts. It lists them in
 `waived`, each with its `id`, `reason` and the `finding`, and stale waivers in `stale_waivers`,
 each with its `status` and `waiver`. Both lists are omitted when empty. `pcbcraft-cli check` uses
-the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs one rule
-on its own and ignores waivers, so it still reports a waived no-connect finding. Use it when a
-decision must ignore waivers, and `schematic.run_erc` when accepted findings should not count.
+the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs only the
+no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
+decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
+hierarchy or voltage rating rules. For a count of every rule that ignores waivers, use
+`schematic.run_erc` and add the entries in `waived` to `total_findings`.
 
 A project holds up to 1000 waivers. They are
 [saved with the project](../formats/native-project-storage.md), one per line.
