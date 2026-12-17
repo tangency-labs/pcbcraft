@@ -316,12 +316,11 @@ imported area starts without one.
 
 Format 14 stores model offsets, rotations, scales, opacity and visibility.
 KiCad import retains the written model path and transform as provenance.
-Desktop and CLI import identify regular model files under the selected KiCad
-board's directory by their SHA-256 and retain relative links. The import report
-identifies model files that still need an explicit binding. References through
-KiCad's 3D model directory variable, `${KICAD_3DMODEL_DIR}` or a versioned
-`${KICAD10_3DMODEL_DIR}`, have their own report line because the import does not
-yet resolve them ([#1190](https://github.com/tangency-labs/pcbcraft/issues/1190)).
+Desktop and CLI import identify regular board-local model files by SHA-256
+and retain relative links by default. Desktop users can also
+[embed STEP files](../schematic/kicad-import.md#step-models) from the board
+folder and stock KiCad model directories as packaged footprint assets.
+Unresolved directory variables have their own line in the import report.
 The `set_footprint_assets` action edits the asset catalog, model placements
 and reference-image records together. Validation checks that every asset ID
 matches its reference type and that file locators are portable relative paths. Explicit component model selection remains on the

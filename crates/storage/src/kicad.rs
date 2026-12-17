@@ -2,6 +2,13 @@
 
 mod model_refs;
 
+/// Explicit permission to package local STEP files with the imported project.
+/// An unset directory uses the exact stock variable from the process environment.
+#[derive(Clone, Debug, Default)]
+pub struct EmbedStep {
+    pub directory: Option<std::path::PathBuf>,
+}
+
 use pcbcraft_engine::kicad_import::Imported;
 use std::{fs::File, io::Read, path::Path};
 
@@ -39,6 +46,11 @@ pub fn import_project(source: &Path, board: Option<&Path>) -> Result<Imported, S
 
 /// The desktop can supply a root schematic chosen when the same-stem companion was missing.
 pub fn import_project_with_schematic(source: &Path, board: Option<&Path>, schematic: Option<&Path>) -> Result<Imported, String> {
+    import_with_models(source, board, schematic, None)
+}
+
+/// Load a project or standalone board with optional local STEP embedding.
+pub fn import_with_models(source: &Path, board: Option<&Path>, schematic: Option<&Path>, embed: Option<&EmbedStep>) -> Result<Imported, String> {
     if is_project_file(source) {
         let read = |error: std::io::Error| format!("{}: {error}", source.display());
         const MAX_PROJECT_BYTES: u64 = 4 << 20;
@@ -58,7 +70,7 @@ pub fn import_project_with_schematic(source: &Path, board: Option<&Path>, schema
             Some(board) => Some(board),
             None => pcb.try_exists().map_err(read)?.then_some(pcb.as_path()),
         };
-        let mut imported = import_paired(schematic, board, Some(&settings))?;
+        let mut imported = import_paired(schematic, board, Some(&settings), embed)?;
         if board.is_none() {
             imported.report.note("matching KiCad board file not found");
         }
@@ -69,9 +81,9 @@ pub fn import_project_with_schematic(source: &Path, board: Option<&Path>, schema
             return Err("A standalone KiCad board does not take a companion path".into());
         }
         let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
-        return load_board(source, |text, resolve| pcbcraft_engine::kicad_import::board::import_standalone(&name, text, resolve));
+        return load_board(source, embed, |text, resolve| pcbcraft_engine::kicad_import::board::import_standalone_with_assets(&name, text, resolve));
     }
-    import_paired(source, board, None)
+    import_paired(source, board, None, embed)
 }
 
 /// Check only the selected entry-point extension; file content is validated separately.
@@ -91,11 +103,16 @@ pub fn is_board_file(path: &Path) -> bool {
 /// checked on its own ([`check_alone`](pcbcraft_engine::kicad_import::board::check_alone)) and
 /// its problems follow the schematic's in the same error, led by the board path, so one attempt
 /// names both (#1029). Any other schematic failure, such as a size limit, is returned alone.
-fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde_json::Value>) -> Result<Imported, String> {
+fn import_paired(
+    schematic: &Path,
+    board: Option<&Path>,
+    settings: Option<&serde_json::Value>,
+    embed: Option<&EmbedStep>,
+) -> Result<Imported, String> {
     let mut imported = match (convert_schematic(schematic, settings)?, board) {
         (Ok(imported), _) => imported,
         (Err(error @ pcbcraft_engine::CommandError::InvalidParams(_)), Some(board)) => {
-            let checked = load_board(board, |text, _| Ok(pcbcraft_engine::kicad_import::board::check_alone(text)));
+            let checked = load_board(board, None, |text, _| Ok(pcbcraft_engine::kicad_import::board::check_alone(text)));
             let board_part = checked.map_or_else(|error| error, |section| format!("{}: {section}", board.display()));
             return Err(format!("{error}\n{board_part}"));
         }
@@ -107,15 +124,16 @@ fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde
         }
         return Ok(imported);
     };
-    load_board(board, |text, resolve| pcbcraft_engine::kicad_import::board::import_with_model_files(imported, text, settings, resolve))
+    load_board(board, embed, |text, resolve| pcbcraft_engine::kicad_import::board::import_with_assets(imported, text, settings, resolve))
 }
 
 /// Read one bounded board source and resolve model paths relative to that source.
 fn load_board<T>(
     board: &Path,
+    embed: Option<&EmbedStep>,
     convert: impl FnOnce(
         &str,
-        &mut dyn FnMut(&str) -> Option<pcbcraft_engine::board::footprint_assets::Asset>,
+        &mut dyn FnMut(&str) -> Option<pcbcraft_engine::kicad_import::board::ModelFile>,
     ) -> Result<T, pcbcraft_engine::CommandError>,
 ) -> Result<T, String> {
     use pcbcraft_engine::kicad_import::board::MAX_TEXT_BYTES;
@@ -123,7 +141,7 @@ fn load_board<T>(
     let mut text = String::new();
     File::open(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
     let mut models = model_refs::ModelFiles::new(board);
-    convert(&text, &mut |path| models.resolve(path)).map_err(|error| format!("{}: {error}", board.display()))
+    convert(&text, &mut |path| models.lookup(path, embed)).map_err(|error| format!("{}: {error}", board.display()))
 }
 
 #[cfg(test)]
@@ -459,5 +477,57 @@ mod tests {
         for (path, bytes) in &trees[0] {
             assert!(trees[1][path] == *bytes, "{path} differs between identical imports");
         }
+    }
+
+    /// A stock reference and a local one can share geometry while keeping different poses.
+    #[test]
+    fn kicad_import_reopens_packaged_step_without_source() {
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path();
+        let board = folder.join("Board.kicad_pcb");
+        let stock = folder.join("stock");
+        std::fs::create_dir(&stock).unwrap();
+        let bytes = include_bytes!("../../geometry/tests/fixtures/step/box.step");
+        std::fs::write(stock.join("box.stp"), bytes).unwrap();
+        std::fs::write(folder.join("body.step"), bytes).unwrap();
+        std::fs::write(
+            &board,
+            r#"(kicad_pcb (version 20260206)
+           (footprint "Original:Model" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+             (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+             (model "${KICAD10_3DMODEL_DIR}/box.stp" (offset (xyz 0 0 0.25)) (scale (xyz 2 1 1)) (rotate (xyz 0 0 90)))
+             (model "${KIPRJMOD}/body.step") (model "${KICAD10_3DMODEL_DIR}/../body.step")
+             (model "body.step" (hide yes)) (model "missing.step")))"#,
+        )
+        .unwrap();
+        assert!(import_project(&board, None).unwrap().project.placed_models().is_empty());
+        let options = EmbedStep { directory: Some(stock) };
+        let schematic = folder.join("Board.kicad_sch");
+        let manifest = folder.join("Board.kicad_pro");
+        std::fs::write(&manifest, "{}").unwrap();
+        std::fs::write(
+            &schematic,
+            r#"(kicad_sch (version 20231120) (paper "A4") (lib_symbols)
+        (uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") (sheet_instances (path "/" (page "1"))))"#,
+        )
+        .unwrap();
+        let paired = import_with_models(&manifest, None, None, Some(&options)).unwrap();
+        assert_eq!(paired.project.placed_models()[0].placements.len(), 2);
+        let imported = import_with_models(&board, None, None, Some(&options)).unwrap();
+        assert_eq!(imported.report.notes().filter(|(s, _)| s.contains("without resolving")).map(|(_, n)| n).sum::<usize>(), 2);
+        let archive = encode_packed(imported.project).unwrap();
+        source.close().unwrap();
+        let project = decode_packed(&archive).unwrap().project;
+        let models = project.placed_models();
+        assert_eq!(models.len(), 1);
+        let model = &models[0];
+        model.record.validate().unwrap();
+        assert_eq!(&*model.read(&Default::default()).unwrap(), bytes);
+        assert_eq!(model.placements.len(), 2);
+        let first = model.placements[0];
+        assert_eq!(first.alignment.unwrap().offset.unwrap().z_nm, 250_000);
+        assert_eq!(first.alignment.unwrap().rotation_mdeg.unwrap().z, 90_000);
+        assert_eq!(first.scale_ppm.unwrap().x, 2_000_000);
+        assert_eq!(encode_documents(project).unwrap().keys().filter(|k| k.starts_with("assets/")).count(), 1);
     }
 }

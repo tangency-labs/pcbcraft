@@ -78,8 +78,8 @@ pub struct Row {
     /// The exact model record the package binds; omitted without a library binding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<Reference>,
-    /// Where the bytes are looked for: `embed` only for an Embed record that may be
-    /// redistributed, else `link`. Omitted unless the record is pinned.
+    /// Packaged footprint bodies and redistributable embedded library records use `embed`.
+    /// Library lookups use `link`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModelMode>,
     /// Why the state is not `bound`, when there is more to say than the state.
@@ -151,6 +151,8 @@ pub struct ModelPlacement {
     pub rotation: u16,
     pub bottom: bool,
     pub alignment: Option<Alignment>,
+    /// Per-instance scale, applied in the STEP file frame before alignment.
+    pub scale_ppm: Option<super::footprint_assets::Axes>,
 }
 
 /// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
@@ -165,9 +167,14 @@ impl ModelGroupKey {
 }
 
 impl PlacedModel {
+    /// True when rendering never needs to open an external library file.
+    pub fn is_embedded(&self) -> bool {
+        matches!(self.bytes, Bytes::Embedded(_))
+    }
+
     /// Keep these groups distinct in consumers that cache or assemble placement lists.
     pub fn group_key(&self) -> ModelGroupKey {
-        ModelGroupKey::new(&self.record, matches!(self.bytes, Bytes::Embedded(_)))
+        ModelGroupKey::new(&self.record, self.is_embedded())
     }
 
     /// Read on a worker. Embedded assets were verified on adoption and linked bytes
@@ -192,7 +199,61 @@ pub struct Job {
     canceled: Arc<AtomicBool>,
 }
 
+/// Adapt an already verified footprint payload for the shared STEP reader. This transient
+/// identity grants no library publication rights and never opens the source locator.
+fn packaged_record(asset: &super::footprint_assets::Asset, size: usize) -> ModelRecord {
+    use crate::library::parts::{Geometry, GeometryKind, MODEL_FORMAT};
+    ModelRecord {
+        format: MODEL_FORMAT.into(),
+        library: "packaged-step".into(),
+        id: format!("step-{}", &asset.sha256[..32]),
+        revision: 1,
+        name: "Packaged STEP".into(),
+        license: "NOASSERTION".into(),
+        source: super::definition::Source { kind: "footprint".into(), reference: asset.sha256.clone(), locator: asset.path.clone() },
+        redistribution: Redistribution::Unknown,
+        geometry: Geometry { kind: GeometryKind::Step, sha256: asset.sha256.clone(), size_bytes: size as u64 },
+        source_frame: None,
+    }
+}
+
 impl Project {
+    /// Group visible footprint bodies by digest while retaining each independent transform.
+    /// A native binding or explicitly selected library default takes precedence.
+    fn place_packaged(
+        &self,
+        fp: &super::definition::FootprintDefinition,
+        placement: ModelPlacement,
+        reads: &mut BTreeMap<ModelGroupKey, PlacedModel>,
+    ) -> bool {
+        let mut placed = false;
+        for body in &fp.imported_body_models {
+            use super::footprint_assets::{MediaType, Storage};
+            if body.visible == Some(false) || body.opacity_ppm == Some(0) {
+                continue;
+            }
+            let Some(asset) =
+                fp.assets.iter().find(|a| a.storage == Storage::Packaged && a.media_type == MediaType::Step && body.asset.as_ref() == Some(&a.id))
+            else {
+                continue;
+            };
+            let Some(bytes) = self.asset_payloads.get(&asset.path) else {
+                continue;
+            };
+            let record = packaged_record(asset, bytes.len());
+            placed = true;
+            let group = reads.entry(ModelGroupKey::new(&record, true)).or_insert_with(|| PlacedModel {
+                record: Arc::new(record),
+                bytes: Bytes::Embedded(bytes.clone()),
+                placements: Vec::new(),
+            });
+            let rotation_mdeg = body.rotation_mdeg.map(|r| crate::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z });
+            let alignment = Some(Alignment { offset: body.offset, rotation_mdeg });
+            group.placements.push(ModelPlacement { alignment, scale_ppm: body.scale_ppm, ..placement });
+        }
+        placed
+    }
+
     /// Shared, verified bytes for previews of a model pinned in this project.
     pub fn embedded_model_bytes(&self, record: &ModelRecord) -> Option<Arc<[u8]>> {
         self.asset_payloads
@@ -239,6 +300,14 @@ impl Project {
             };
             let part = component.and_then(|component| component.part.as_ref());
             let package = part.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
+            let placement = ModelPlacement {
+                row: rows.len(),
+                position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
+                rotation: footprint.rotation,
+                bottom: footprint.bottom,
+                alignment: None,
+                scale_ppm: None,
+            };
             let (record, alignment, embedded) = match package.and_then(|p| p.model.as_ref()) {
                 Some(ModelBinding::NoBody {}) => {
                     row.state = State::NoBody;
@@ -257,10 +326,16 @@ impl Project {
                     (record.clone(), *alignment, embedded)
                 }
                 None => {
-                    let link = footprint
-                        .key()
-                        .and_then(|k| self.board.definitions.get(&k))
-                        .and_then(|fp| super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models));
+                    let Some(fp) = footprint.key().and_then(|k| self.board.definitions.get(&k)) else {
+                        rows.push(row);
+                        continue;
+                    };
+                    let link = super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models);
+                    if link.is_none() && self.place_packaged(fp, placement, &mut reads) {
+                        row.mode = Some(ModelMode::Embed);
+                        rows.push(row);
+                        continue;
+                    }
                     let (Some(link), Some(catalog)) = (link, catalog) else {
                         rows.push(row);
                         continue;
@@ -285,13 +360,7 @@ impl Project {
                     bytes,
                     placements: Vec::new(),
                 });
-                group.placements.push(ModelPlacement {
-                    row: rows.len(),
-                    position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
-                    rotation: footprint.rotation,
-                    bottom: footprint.bottom,
-                    alignment,
-                });
+                group.placements.push(ModelPlacement { alignment, ..placement });
             };
             if embedded {
                 let path = assets::model_asset_path(&record.geometry.sha256);
@@ -393,7 +462,10 @@ impl Job {
         let Some(model) = self.pending.next() else { return true };
         let verdict = verdict(&self.catalog, &self.cache, &model);
         for placement in model.placements {
-            if let Some(row) = self.rows.get_mut(placement.row) {
+            // Multiple packaged bodies can contribute to one row. Preserve any failed read.
+            if let Some(row) = self.rows.get_mut(placement.row)
+                && matches!(row.state, State::Unbound | State::Bound)
+            {
                 row.state = verdict.state;
                 row.reason.clone_from(&verdict.reason);
             }

@@ -165,6 +165,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
             use crate::kicad_import_ui::Status;
             match status {
                 // The worker holds UI input, so `file.abandon` stops it instead; see `dialog_report`.
+                Status::Options { .. } => ("kicad_import", Some("Import KiCad"), fixed("file:import:kicad:cancel")),
                 Status::Loading => ("kicad_import", Some("Import"), None),
                 Status::Failed(_) => ("kicad_import", Some("KiCad Import Failed"), fixed("file:import:kicad:close")),
                 _ => ("kicad_import", Some("KiCad Import Report"), fixed("file:import:kicad:close")),

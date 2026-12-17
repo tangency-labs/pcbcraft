@@ -2,6 +2,7 @@
 
 use pcbcraft_engine::{
     board::footprint_assets::{Asset, MediaType, Storage, is_portable_path},
+    kicad_import::board::{MAX_STEP_BYTES, ModelFile},
     library::parts::MAX_MODEL_BYTES,
 };
 use sha2::{Digest, Sha256};
@@ -14,8 +15,7 @@ use std::{
 
 const TOTAL_HASH_BUDGET: u64 = 256 * 1024 * 1024;
 
-/// A lookup only reads regular model files within the source board's directory. Repeated
-/// footprint instances reuse the digest and the importer stores no model bytes.
+/// One bounded source context per board. Only opted-in STEP imports consult stock directories.
 pub(super) struct ModelFiles {
     folder: Option<PathBuf>,
     known: BTreeMap<String, Option<Asset>>,
@@ -26,6 +26,38 @@ impl ModelFiles {
     pub(super) fn new(board: &Path) -> Self {
         let folder = board.canonicalize().ok().and_then(|path| path.parent().map(Path::to_path_buf));
         Self { folder, known: BTreeMap::new(), remaining: TOTAL_HASH_BUDGET }
+    }
+
+    /// Never expand arbitrary environment variables or follow paths outside the selected root.
+    pub(super) fn lookup(&mut self, source: &str, embed: Option<&super::EmbedStep>) -> Option<ModelFile> {
+        let source = source.replace('\\', "/");
+        if let Some(options) = embed
+            && Path::new(&source).extension().is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"))
+        {
+            let (root, relative) = if let Some((name, relative)) = pcbcraft_engine::kicad_import::board::stock_model_path(&source) {
+                let root = options.directory.clone().or_else(|| std::env::var_os(name).map(PathBuf::from))?;
+                if !root.is_absolute() {
+                    return None;
+                }
+                (root.canonicalize().ok()?, relative)
+            } else {
+                (self.folder.clone()?, source.strip_prefix("${KIPRJMOD}/").unwrap_or(&source))
+            };
+            if relative.len() > 2048
+                || relative.split('/').any(|part| matches!(part, "" | "." | "..") || part.contains([':', '$']) || part.chars().any(char::is_control))
+            {
+                return None;
+            }
+            let (file, size) = open_model(&root, relative, self.remaining.min(MAX_STEP_BYTES as u64))?;
+            let mut data = Vec::new();
+            file.take(size + 1).read_to_end(&mut data).ok()?;
+            self.remaining = self.remaining.saturating_sub(data.len() as u64);
+            if data.len() as u64 != size || !data.trim_ascii_start().starts_with(b"ISO-10303-21;") {
+                return None;
+            }
+            return Some(ModelFile::Step(data));
+        }
+        self.resolve(&source).map(ModelFile::Reference)
     }
 
     /// Reuse the lookup result for the same portable project-relative locator.
@@ -39,6 +71,22 @@ impl ModelFiles {
     }
 }
 
+/// Check containment and size before reading any source bytes.
+fn open_model(folder: &Path, relative: &str, budget: u64) -> Option<(File, u64)> {
+    let path = folder.join(relative).canonicalize().ok()?;
+    if !path.starts_with(folder) || !path.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let limit = budget.min(MAX_MODEL_BYTES);
+    if !metadata.is_file() || !(1..=limit).contains(&metadata.len()) {
+        return None;
+    }
+
+    Some((file, metadata.len()))
+}
+
 /// Hash one supported regular file inside the board directory within the remaining byte budget.
 fn model(folder: &Path, relative: &str, budget: &mut u64) -> Option<Asset> {
     let ext = Path::new(relative).extension()?.to_str()?.to_ascii_lowercase();
@@ -48,21 +96,12 @@ fn model(folder: &Path, relative: &str, budget: &mut u64) -> Option<Asset> {
         "idf" | "emn" => MediaType::Idf,
         _ => return None,
     };
-    let path = folder.join(relative).canonicalize().ok()?;
-    if !path.starts_with(folder) || !path.is_file() {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    let limit = (*budget).min(MAX_MODEL_BYTES);
-    if !metadata.is_file() || !(1..=limit).contains(&metadata.len()) {
-        return None;
-    }
+    let (file, size) = open_model(folder, relative, *budget)?;
 
     let mut digest = Sha256::new();
     let mut bytes = [0_u8; 16 * 1024];
     let mut total = 0;
-    let mut reader = file.take(limit);
+    let mut reader = file.take(size);
     loop {
         let count = reader.read(&mut bytes).ok()?;
         if count == 0 {
@@ -72,7 +111,7 @@ fn model(folder: &Path, relative: &str, budget: &mut u64) -> Option<Asset> {
         *budget -= count as u64;
         digest.update(&bytes[..count]);
     }
-    if total != metadata.len() || reader.into_inner().read(&mut bytes[..1]).ok()? != 0 {
+    if total != size || reader.into_inner().read(&mut bytes[..1]).ok()? != 0 {
         return None;
     }
     let sha256 = format!("{:x}", digest.finalize());
@@ -83,6 +122,35 @@ fn model(folder: &Path, relative: &str, budget: &mut u64) -> Option<Asset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A supplied root authorizes only stock variables and regular, bounded STEP files below it.
+    #[test]
+    fn stock_step_lookup_stays_within_the_chosen_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("models");
+        std::fs::create_dir(&root).unwrap();
+        let board = directory.path().join("fixture.kicad_pcb");
+        std::fs::write(&board, b"board").unwrap();
+        let options = super::super::EmbedStep { directory: Some(root.clone()) };
+        let mut files = ModelFiles::new(&board);
+        let bytes = b"ISO-10303-21; fixture";
+        std::fs::write(directory.path().join("outside.step"), bytes).unwrap();
+        std::fs::write(root.join("body 1.STEP"), bytes).unwrap();
+        std::fs::write(root.join("other.step"), b"unrelated").unwrap();
+        File::create(root.join("large.step")).unwrap().set_len(MAX_STEP_BYTES as u64 + 1).unwrap();
+        let mut lookup = |name: &str| files.lookup(name, Some(&options));
+        assert!(matches!(lookup(r"${KICAD_3DMODEL_DIR}\body 1.STEP"),Some(ModelFile::Step(data)) if data==bytes));
+        for name in
+            ["${OTHER}/body 1.STEP", "${KICAD9_3DMODEL_DIR}/../outside.step", "${KICAD9_3DMODEL_DIR}/other.step", "${KICAD9_3DMODEL_DIR}/large.step"]
+        {
+            assert!(lookup(name).is_none());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(directory.path().join("outside.step"), root.join("escape.step")).unwrap();
+            assert!(lookup("${KICAD9_3DMODEL_DIR}/escape.step").is_none());
+        }
+    }
 
     #[test]
     fn model_locator_hashes_regular_project_files_and_refuses_parent_paths() {

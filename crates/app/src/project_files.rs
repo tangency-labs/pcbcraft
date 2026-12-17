@@ -92,7 +92,7 @@ pub(super) fn warn_before_leaving(unsaved: bool) {
 /// Native import either selects sources interactively or receives explicit paths from live MCP.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) enum KiCadInput {
-    Picker,
+    Picker(Option<pcbcraft_storage::kicad::EmbedStep>),
     Paths { source: std::path::PathBuf, board: Option<std::path::PathBuf> },
 }
 
@@ -652,7 +652,7 @@ impl ProjectFiles {
         let cancelled = Arc::clone(&cancel);
         let ctx = ctx.clone();
         let destination = match &input {
-            KiCadInput::Picker => None,
+            KiCadInput::Picker(_) => None,
             KiCadInput::Paths { source, .. } => Some(source.display().to_string()),
         };
         #[cfg(test)]
@@ -662,9 +662,9 @@ impl ProjectFiles {
             .spawn(move || {
                 let result = (|| {
                     use pcbcraft_storage::kicad;
-                    let (path, board, root) = match input {
-                        KiCadInput::Paths { source, board } => (source, board, None),
-                        KiCadInput::Picker => {
+                    let (path, board, root, embed) = match input {
+                        KiCadInput::Paths { source, board } => (source, board, None, None),
+                        KiCadInput::Picker(embed) => {
                             #[cfg(not(test))]
                             let pick = native::pick_kicad_source;
                             #[cfg(test)]
@@ -688,13 +688,13 @@ impl ProjectFiles {
                             } else {
                                 None
                             };
-                            (path, None, root)
+                            (path, None, root, embed)
                         }
                     };
                     if cancelled.load(Ordering::Relaxed) {
                         return Ok(Outcome::Cancelled);
                     }
-                    kicad::import_project_with_schematic(&path, board.as_deref(), root.as_deref())
+                    kicad::import_with_models(&path, board.as_deref(), root.as_deref(), embed.as_ref())
                         .map(|data| Outcome::Imported { data, standalone_board: kicad::is_board_file(&path) })
                         .map_err(|error| format!("Could not import {}: {error}", path.display()))
                 })();

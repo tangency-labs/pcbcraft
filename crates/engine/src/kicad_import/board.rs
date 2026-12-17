@@ -52,6 +52,15 @@ pub fn import_with_settings(imported: Imported, text: &str, settings: Option<&se
     import_with_model_files(imported, text, settings, &mut |_| None)
 }
 
+/// Maximum bytes per packaged footprint model, shared with the native document reader.
+pub const MAX_STEP_BYTES: usize = crate::persistence::assets::MAX_ASSET_BYTES;
+
+/// A source identity or an explicitly authorized STEP payload. Only the engine assigns package paths.
+pub enum ModelFile {
+    Reference(board::footprint_assets::Asset),
+    Step(Vec<u8>),
+}
+
 /// Import native file identities supplied by the storage caller's explicit source context.
 /// Unresolved model paths are preserved as provenance. Project text variables are
 /// supplied during schematic conversion. This stage applies the board defaults.
@@ -60,6 +69,16 @@ pub fn import_with_model_files(
     text: &str,
     settings: Option<&serde_json::Value>,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+) -> Result<Imported, CommandError> {
+    import_with_assets(imported, text, settings, &mut |path| resolve_model(path).map(ModelFile::Reference))
+}
+
+/// Import a schematic's matching board with optional packaged footprint assets.
+pub fn import_with_assets(
+    imported: Imported,
+    text: &str,
+    settings: Option<&serde_json::Value>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
 ) -> Result<Imported, CommandError> {
     convert(imported, text, settings, resolve_model, Pairing::Schematic)
 }
@@ -70,6 +89,15 @@ pub fn import_standalone(
     name: &str,
     text: &str,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+) -> Result<Imported, CommandError> {
+    import_standalone_with_assets(name, text, &mut |path| resolve_model(path).map(ModelFile::Reference))
+}
+
+/// Import a standalone board with optional packaged footprint assets.
+pub fn import_standalone_with_assets(
+    name: &str,
+    text: &str,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
 ) -> Result<Imported, CommandError> {
     let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-standalone-board", name.as_bytes(), text.as_bytes()]);
     let mut session = crate::Session::default();
@@ -85,11 +113,14 @@ pub fn import_standalone(
 /// the report counts them apart from other unresolved model files (#1190). Other variables,
 /// including `${KIPRJMOD}`, and locators without the trailing separator do not match.
 fn uses_kicad_model_directory(path: &str) -> bool {
-    let Some((variable, rest)) = path.strip_prefix("${").and_then(|path| path.split_once('}')) else {
-        return false;
-    };
-    let version = variable.strip_prefix("KICAD").and_then(|variable| variable.strip_suffix("_3DMODEL_DIR"));
-    version.is_some_and(|version| version.bytes().all(|byte| byte.is_ascii_digit())) && rest.starts_with(['/', '\\'])
+    stock_model_path(path).is_some()
+}
+
+/// Split only stock model directory variables, leaving the relative path for the host to validate.
+pub fn stock_model_path(path: &str) -> Option<(&str, &str)> {
+    let (variable, rest) = path.strip_prefix("${")?.split_once('}')?;
+    let version = variable.strip_prefix("KICAD")?.strip_suffix("_3DMODEL_DIR")?;
+    version.bytes().all(|byte| byte.is_ascii_digit()).then_some((variable, rest.strip_prefix(['/', '\\'])?))
 }
 
 /// Check a board whose schematic was refused, so the same attempt names the board's own
@@ -189,13 +220,22 @@ fn setup_seed(copper: &[String], stackup: &source::Stackup, adhesive: bool) -> V
 /// Resolve every distinct model path once, in source order, keyed by path. The sorted map is
 /// both the lookup for conversion and the deterministic seed input for the resolved metadata.
 fn resolve_models(
+    payloads: &mut crate::persistence::assets::Payloads,
     footprints: &[source::Footprint],
-    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
 ) -> BTreeMap<String, Option<board::footprint_assets::Asset>> {
     let mut models = BTreeMap::new();
     for model in footprints.iter().flat_map(|footprint| &footprint.models) {
         if !models.contains_key(&model.path) {
-            models.insert(model.path.clone(), resolve_model(&model.path));
+            let asset = resolve_model(&model.path).and_then(|file| match file {
+                ModelFile::Reference(asset) => Some(asset),
+                ModelFile::Step(bytes) => {
+                    use board::footprint_assets::{Asset, MediaType, Storage};
+                    let (path, sha256) = crate::persistence::assets::store(payloads, bytes).ok()?;
+                    Some(Asset { id: format!("step-{}", &sha256[..32]), path, sha256, storage: Storage::Packaged, media_type: MediaType::Step })
+                }
+            });
+            models.insert(model.path.clone(), asset);
         }
     }
     models
@@ -236,7 +276,7 @@ fn convert(
     mut imported: Imported,
     text: &str,
     settings: Option<&serde_json::Value>,
-    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
     pairing: Pairing,
 ) -> Result<Imported, CommandError> {
     let standalone = pairing == Pairing::Standalone;
@@ -247,7 +287,8 @@ fn convert(
     for reason in &source.refused {
         refusals.add(reason.clone());
     }
-    let models = resolve_models(&source.footprints, resolve_model);
+    let mut model_payloads = BTreeMap::new();
+    let models = resolve_models(&mut model_payloads, &source.footprints, resolve_model);
     let models_seed = serde_json::to_vec(&models).map_err(|error| CommandError::Unavailable(format!("model metadata: {error}")))?;
     let _ids = crate::id_entropy::SeededScope::new(&[
         b"kicad-board",
@@ -334,7 +375,7 @@ fn convert(
         // layers, filled silkscreen, reference images, identity or notes. Its definition and
         // placement are only added once nothing else can fail.
         let saved = decorative.then(|| {
-            let payloads = (!footprint.images.is_empty()).then(|| asset_payloads.clone());
+            let payloads = (!footprint.images.is_empty() || !footprint.models.is_empty()).then(|| asset_payloads.clone());
             (board.setup.clone(), footprint_silk.len(), payloads, next, imported.report.clone())
         });
         let mut owned = false;
@@ -394,6 +435,12 @@ fn convert(
             for source_model in &footprint.models {
                 let mut model = convert_body_model(source_model);
                 if let Some(asset) = models.get(&source_model.path).cloned().flatten() {
+                    if let Some(bytes) = model_payloads.get(&asset.path)
+                        && crate::persistence::assets::insert_validated(&mut asset_payloads, asset.path.clone(), bytes.clone()).is_err()
+                    {
+                        imported_body_models.push(model);
+                        continue;
+                    }
                     model.asset = Some(asset.id.clone());
                     if !assets.iter().any(|existing| existing == &asset) {
                         assets.push(asset);

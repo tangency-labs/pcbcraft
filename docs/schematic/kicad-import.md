@@ -15,8 +15,8 @@ and names every problem it finds, so one attempt shows what to fix (see
 
 ## Running it
 
-- **Desktop:** choose **File → Import…** or **Import…** on Home. The file
-  picker lists KiCad projects, schematics and boards. A root `.kicad_sch` imports
+- **Desktop:** choose **File → Import…** or **Import…** on Home. Select **Choose file…**
+  to open the picker, which lists KiCad projects, schematics and boards. A root `.kicad_sch` imports
   its schematic hierarchy. A `.kicad_pro` also finds its same-name board
   and imports supported board limits and default routing sizes. If the
   schematic is missing, the picker asks where to find it. A standalone
@@ -203,6 +203,31 @@ A single prepreg entry maps to one native entry without inferred stock
 thickness. Multi-sublayer dielectrics, coating details, and manufacturing
 options are reported as omissions. A detailed stack that conflicts with the
 copper layer order is refused. Missing physical dimensions stay unspecified.
+
+### STEP models
+
+On desktop, select **Embed STEP models** before choosing a project or board
+if you have permission to copy its models. The project keeps one copy of each
+distinct STEP file, so the 3D view can show the parts after you move the
+project to another computer. Leaving the box unchecked keeps the source
+references and avoids adding model bytes. The CLI and live import command
+also keep references only.
+
+The importer looks for relative paths and `${KIPRJMOD}` under the board's
+folder. For stock paths such as `${KICAD10_3DMODEL_DIR}/Package.3dshapes/Body.step`,
+enter the absolute folder containing the `.3dshapes` directories. **Use this
+folder by default** remembers the folder for future imports. You can override
+it for one import or leave it blank to use the exact environment variable
+named by the board. Only `KICAD_3DMODEL_DIR` and its numbered variants are
+recognized. Each import asks separately before it copies models.
+
+Only local `.step` and `.stp` files are embedded. Absolute model paths,
+parent traversal and links outside the selected roots remain unresolved.
+Packaged footprint assets are limited to 8 MiB per file and 24 MiB in total,
+including reference images. The report counts unresolved references, so a
+missing or oversized file does not prevent board import. The 3D reader checks
+geometry when building the scene and skips unreadable bodies. Hidden bodies
+stay hidden. Partially transparent bodies render opaque.
 
 ### Board silkscreen
 

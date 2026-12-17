@@ -70,16 +70,12 @@ impl Bodies {
     ) -> Self {
         let mut result = Self::default();
         let mut models = catalog.map_or_else(|| project.placed_models(), |catalog| project.placed_models_with_catalog(catalog));
-        let embedded = |m: &PlacedModel| {
-            m.record.redistribution == pcbcraft_engine::library::parts::Redistribution::Allowed
-                && project.model_storage().mode(&m.record.reference()) == pcbcraft_engine::part_instances::model_storage::ModelMode::Embed
-        };
         // Home automatically visits recent files. Bound import work and never resolve external assets.
         let empty;
         let catalog = match catalog {
             Some(catalog) => catalog,
             None => {
-                models.retain(embedded);
+                models.retain(PlacedModel::is_embedded);
                 if models.len() > 32 || models.iter().fold(0_u64, |sum, m| sum.saturating_add(m.record.geometry.size_bytes)) > 8 * 1024 * 1024 {
                     return result;
                 }
@@ -103,7 +99,7 @@ impl Bodies {
                 .iter()
                 .enumerate()
                 .skip(1)
-                .filter(|(_, m)| (128 * 1024..=2 * 1024 * 1024).contains(&m.record.geometry.size_bytes) && embedded(m))
+                .filter(|(_, m)| (128 * 1024..=2 * 1024 * 1024).contains(&m.record.geometry.size_bytes) && m.is_embedded())
                 .max_by_key(|(_, m)| m.record.geometry.size_bytes)
         } else {
             None
@@ -172,5 +168,33 @@ fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec
     let [x, y, z] = transform.axes.map(|[x, y, z]| Vec3::new(x, y, z));
     let [tx, ty, tz] = transform.translation_nm.map(|v| v as f64 * 1e-6);
     let origin = Vec3::new(tx, ty, tz) - center;
-    move |v| origin + x * v.x + y * v.y + z * v.z
+    let [sx, sy, sz] = p.scale_ppm.map_or([1.; 3], |s| [s.x, s.y, s.z].map(|v| f64::from(v) * 1e-6));
+    move |v| origin + x * (v.x * sx) + y * (v.y * sy) + z * (v.z * sz)
+}
+
+/// Exercise the desktop STEP reader and board placement path after the source disappears.
+#[test]
+fn kicad_import_builds_component_surfaces_offline() {
+    use pcbcraft_storage::kicad::{EmbedStep, import_with_models};
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("Board.kicad_pcb");
+    std::fs::write(source.path().join("body.step"), include_bytes!("../../../geometry/tests/fixtures/step/box.step")).unwrap();
+    std::fs::write(
+        &path,
+        r#"(kicad_pcb (version 20260206)
+        (footprint "Demo:Body" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+          (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+          (model "body.step")))"#,
+    )
+    .unwrap();
+    let project = import_with_models(&path, None, None, Some(&EmbedStep::default())).unwrap().project;
+    source.close().unwrap();
+    let stock = BoardMesh { positions_nm: vec![[0; 3], [20_000_000, 20_000_000, 1_600_000]], triangles: Vec::new() };
+    let bodies = Bodies::build(&project, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});
+    assert_eq!(bodies.skipped, 0);
+    let thumbnail = Bodies::build(&project, None, &stock, 1_600_000, None, None, |_| {});
+    assert_eq!(thumbnail.groups.len(), 1);
+    let mut triangles = 0;
+    bodies.visit(|_, _, _| triangles += 1);
+    assert!(triangles >= 12);
 }
