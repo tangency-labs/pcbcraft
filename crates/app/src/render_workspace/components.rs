@@ -31,7 +31,7 @@ impl Bodies {
     /// partial geometry behind or prevents the rest of the board from rendering.
     pub(super) fn build(project: &Project, catalog: &Catalog, stock: &BoardMesh, thickness: i64, previous: Option<&Self>) -> Self {
         let mut result = Self::default();
-        let models = project.placed_models();
+        let models = project.placed_models_with_catalog(catalog);
         if models.is_empty() {
             return result;
         }
@@ -96,16 +96,7 @@ impl Bodies {
 /// The reader has applied the source frame. Apply T · Rz · side · alignment
 /// in board/1 millimetres, then recenter exactly as for the substrate.
 fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
-    let translation_nm = p.alignment.and_then(|a| a.offset).map_or([0; 3], |o| [o.x_nm, o.y_nm, o.z_nm]);
-    let rotation = p.alignment.and_then(|a| a.rotation_mdeg).unwrap_or_default();
-    let [(sx, cx), (sy, cy), (sz, cz)] = [rotation.x, rotation.y, rotation.z].map(|v| (f64::from(v) * 0.001).to_radians().sin_cos());
-    // Columns of Rx · Ry · Rz, the images of the model's basis vectors.
-    let axes = [
-        [cy * cz, cx * sz + sx * sy * cz, sx * sz - cx * sy * cz],
-        [-cy * sz, cx * cz - sx * sy * sz, sx * cz + cx * sy * sz],
-        [sy, -sx * cy, cx * cy],
-    ];
-    let alignment = pcbcraft_geometry::Transform { axes, translation_nm };
+    let alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
     let transform = pcbcraft_board_solid::assembly::component_pose(p.position, p.rotation, p.bottom, thickness, &alignment);
     let [x, y, z] = transform.axes.map(|[x, y, z]| Vec3::new(x, y, z));
     let [tx, ty, tz] = transform.translation_nm.map(|v| v as f64 * 1e-6);

@@ -151,11 +151,21 @@ pub(crate) enum Completion {
     ModelPicked(std::path::PathBuf),
 }
 
+/// Capture the originating draft before opening the native file picker.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PackageTarget {
+    document: u64,
+    revision: u64,
+    package: Option<String>,
+}
+
 /// The Import 3D model form: a picked STEP file, its destination and the record metadata that
 /// `app.library_import_model` needs. The record stores only the file name, never the path.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub(crate) struct ModelImport {
+    package: Option<PackageTarget>,
     path: std::path::PathBuf,
     source: String,
     name: String,
@@ -196,6 +206,8 @@ pub(crate) struct Publisher {
     pub(crate) recovery: Option<Request>,
     #[cfg(not(target_arch = "wasm32"))]
     resume: Option<Box<Draft>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    package: Option<PackageTarget>,
     /// A model form whose file was picked while another dialog was open.
     #[cfg(not(target_arch = "wasm32"))]
     resume_model: Option<Box<ModelImport>>,
@@ -752,6 +764,39 @@ impl PcbApp {
         result
     }
 
+    /// The selected pane may change while picking or publishing. Only edit the captured draft.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn import_package_step(&mut self, ctx: &Context, document: u64) -> Result<(), String> {
+        let doc = self.library_editors.parts.get(&document).ok_or("Part closed.")?;
+        if doc.has_unapplied() {
+            return Err("Apply or reset the pending fields before importing a model.".into());
+        }
+        if self.writable_libraries().is_empty() {
+            return Err("Create a writable library with New → Library before importing a STEP file.".into());
+        }
+        if self.library_editors.publisher.recovery.is_some() {
+            return Err("Verify the previous publication before importing a model.".into());
+        }
+        let package = doc.package.clone().ok_or("Choose a package first.")?;
+        let target = PackageTarget { document, revision: doc.session.revision(), package: Some(package) };
+        self.pick_model_import(ctx)?;
+        self.library_editors.publisher.package = Some(target);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_footprint_step(&mut self, ctx: &Context, document: u64, revision: u64) -> Result<(), String> {
+        if self.writable_libraries().is_empty() {
+            return Err("Create a writable library with New → Library before importing a STEP file.".into());
+        }
+        if self.library_editors.publisher.recovery.is_some() {
+            return Err("Verify the previous publication before importing a model.".into());
+        }
+        self.pick_model_import(ctx)?;
+        self.library_editors.publisher.package = Some(PackageTarget { document, revision, package: None });
+        Ok(())
+    }
+
     /// Import 3D model…: pick a STEP file on the publication worker, then open the import form.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pick_model_import(&mut self, ctx: &Context) -> Result<(), String> {
@@ -806,6 +851,8 @@ impl PcbApp {
             if let Err(error) = self.import_library_model(ctx, &params) {
                 draft.error = Some(error);
                 self.dialog = Dialog::ModelImport(draft);
+            } else {
+                self.library_editors.publisher.package = draft.package;
             }
         } else if !action.close {
             self.dialog = Dialog::ModelImport(draft);
@@ -930,6 +977,7 @@ impl PcbApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.library_editors.publisher.pending = None;
+                    self.library_editors.publisher.package = None;
                     self.library_editors.notice_written = true;
                     self.library_editors.notice =
                         Some("Library publisher stopped unexpectedly. Publish again to verify the captured revision before retrying.".into());
@@ -937,6 +985,7 @@ impl PcbApp {
                 }
             };
             self.library_editors.publisher.pending = None;
+            let package = self.library_editors.publisher.package.take();
             // Like a save or export result, the publication outcome replaces a shown open error
             // (see `adopt_opened_library`); a cancelled publication writes no notice and keeps it.
             self.library_editors.notice_written = true;
@@ -946,8 +995,17 @@ impl PcbApp {
                     self.library_editors.notice = None;
                     let file = model_path_text(path.file_name());
                     let name = model_path_text(path.file_stem());
-                    let source = self.preferred_library_source().or_else(|| self.writable_libraries().into_iter().next().map(|(id, _)| id));
+                    let source = package
+                        .as_ref()
+                        .and_then(|target| match target.package {
+                            Some(_) => self.library_editors.parts.get(&target.document).and_then(|doc| doc.source.clone()),
+                            None => self.library_editors.documents.get(&target.document).and_then(|doc| doc.publish_source.clone()),
+                        })
+                        .filter(|id| self.writable_libraries().iter().any(|(source, _)| source == id))
+                        .or_else(|| self.preferred_library_source())
+                        .or_else(|| self.writable_libraries().into_iter().next().map(|(id, _)| id));
                     let draft = Box::new(ModelImport {
+                        package,
                         path,
                         source: source.unwrap_or_default(),
                         name,
@@ -1009,7 +1067,22 @@ impl PcbApp {
                             if let Capture::Drawing(prepared) = &request.prepared {
                                 self.queue_part_dependency_updates(prepared);
                             }
-                            format!("{saved}.")
+                            if let (Some(target), Capture::Model(prepared)) = (package, &request.prepared) {
+                                if let Some(package) = target.package {
+                                    let field = pcbcraft_engine::part_authoring::ReferenceField::Model { package };
+                                    match self.choose_part_reference(target.document, target.revision, &field, Some(prepared.reference())) {
+                                        Ok(()) => format!("{saved} and assigned it to the package."),
+                                        Err(error) => format!("{saved}. Package unchanged. {error} Use Browse to select the saved model."),
+                                    }
+                                } else {
+                                    match self.assign_footprint_model(target.document, target.revision, Some((prepared.reference(), None))) {
+                                        Ok(()) => format!("{saved} and assigned it to the footprint."),
+                                        Err(error) => format!("{saved}. Footprint unchanged. {error}"),
+                                    }
+                                }
+                            } else {
+                                format!("{saved}.")
+                            }
                         }
                         Err(error) => format!("{saved}. Refresh failed: {error}. The revision is saved; refresh the source without republishing."),
                     }
