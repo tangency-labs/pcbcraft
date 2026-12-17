@@ -77,8 +77,8 @@ pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_PAIR,
-    SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
+    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -385,6 +385,8 @@ enum ParamKind {
     PageLimit,
     /// Places listed at one label by page references.
     PageReferenceLimit,
+    /// How `schematic.export_pdf` colours the page.
+    PrintStyle,
     /// Serialized byte budget of one page's records.
     PageBytes,
     /// A board box `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` that selects fill islands.
@@ -394,11 +396,13 @@ enum ParamKind {
     /// The most findings and net rows one route-quality report lists.
     RouteQualityLimit,
     DrawingPoints,
+    /// The 2 to [`board::zones::reshape::MAX_LINE_POINTS`] vertices of a zone's dividing line.
+    SplitLine,
     DrawingArcs,
     BoardDrawingText,
     BoardDrawingCode,
     DrawingId,
-    /// Corner treatment style for closed outline editing (`chamfer`; extensible to future styles).
+    /// Corner treatment style for closed outline editing (`chamfer` or `round`).
     OutlineCornerStyle,
     /// Positive corner distance/size in integer nanometres.
     OutlineCornerSize,
@@ -415,12 +419,16 @@ enum ParamKind {
     CircularGuide,
     CircularRoutePrefix,
     TrackPath,
+    /// The pads, vias or track ends a bundle route starts from or ends at, one per net.
+    BundleJoints,
     PreviousRoute,
     TrackWidth,
     TrackSegmentWidths,
     TrackId,
     TrackIds,
     LayerChanges,
+    /// Centerline segments of a pair route that step sideways.
+    SidewaysSteps,
     TrackEnds,
     ArcTracks,
     ArcIds,
@@ -433,8 +441,14 @@ enum ParamKind {
     MatchingMembers,
     /// An optional matching-group reference member, or null.
     MatchingReference,
+    /// One matching-group member object, net or path.
+    MatchingMember,
+    /// One matching-group pair member object.
+    MatchingPairMember,
     /// A matching-group length tolerance; its sign and bound are checked by the command.
     MatchingTolerance,
+    /// An optional matching-group intra-pair skew limit, or null; its sign and bound are checked by the command.
+    MatchingPairSkew,
     TrackReplacements,
     ViaMoves,
     AlignMode,
@@ -442,6 +456,8 @@ enum ParamKind {
     MeanderSide,
     /// How a tuned segment's meander bumps are chosen and placed.
     MeanderLayout,
+    /// Where a differential pair's tracks converge between their pads and the coupled run.
+    PairConverge,
     FootprintPitch,
     /// Radius of a circle footprints are arranged on.
     CircleRadius,
@@ -469,6 +485,8 @@ enum ParamKind {
     SchematicGrid,
     BoardSide,
     RuleLength,
+    /// Positive distance between the edges of two tracks.
+    CopperGap,
     /// A design-check page start in the canonical finding order, from 0.
     FindingOffset,
     /// Most findings one design-check page lists, from 1 to its listing cap.
@@ -776,6 +794,7 @@ impl ParamKind {
             }
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
+            Self::PrintStyle => json!({"type":"string","enum":schematic_pdf::PrintStyle::ALL.map(|(_, name)| name)}),
             Self::PageReferenceLimit => json!({"type":"integer","minimum":page_references::LIMITS.start(),"maximum":page_references::LIMITS.end()}),
             Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
@@ -795,6 +814,7 @@ impl ParamKind {
                 schema["minItems"] = json!(1);
                 schema
             }
+            Self::SplitLine => board::drawing::geometry_schema(board::zones::reshape::MAX_LINE_POINTS),
             Self::DrawingArcs => board::drawing::arcs_schema(),
             Self::BoardDrawingText => {
                 json!({"type":"object","additionalProperties":false,"required":["content","height_nm","width_nm","rotation_mdeg","horizontal","vertical","mirrored"],"properties":{
@@ -809,7 +829,7 @@ impl ParamKind {
             }
             Self::BoardDrawingCode => board::drawing::code::schema(),
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
-            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer"]}),
+            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer","round"]}),
             Self::CircularGuide => board::circular_guide::address_schema(),
             Self::CircularRoutePrefix => {
                 let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
@@ -835,6 +855,7 @@ impl ParamKind {
             }),
             Self::TrackId => non_nil_uuid_schema(),
             Self::TrackPath => board::track::path_schema(),
+            Self::BundleJoints => board::track::bundle_route::joints_schema(),
             Self::ArcTracks => board::arc::schema(),
             Self::ArcIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::arc::MAX_ARCS,"uniqueItems":true,"items":canonical_non_nil_uuid_schema()})
@@ -844,13 +865,17 @@ impl ParamKind {
             Self::TeardropEdits => board::teardrop::schema(),
             Self::MatchingMembers => board::matching_groups::members_schema(),
             Self::MatchingReference => board::matching_groups::reference_schema(),
+            Self::MatchingMember => board::matching_groups::member_schema(),
+            Self::MatchingPairMember => board::matching_groups::pair_member_schema(),
             Self::MatchingTolerance => board::matching_groups::tolerance_schema(),
+            Self::MatchingPairSkew => board::matching_groups::pair_skew_schema(),
             Self::PreviousRoute => {
                 let mut schema = board::track::path_schema();
                 schema["minItems"] = json!(0);
                 schema
             }
             Self::LayerChanges => board::track::layer_changes_schema(),
+            Self::SidewaysSteps => board::track::sideways_steps_schema(),
             Self::ViaMoves => board::track::replacements::via_moves_schema(),
             Self::TrackReplacements => board::track::replacements::schema(),
             Self::TrackEnds => {
@@ -859,6 +884,7 @@ impl ParamKind {
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
             Self::MeanderSide => json!({"type":"string","enum":board::track::meander::Side::ALL}),
             Self::MeanderLayout => json!({"type":"string","enum":board::track::meander::Layout::ALL}),
+            Self::PairConverge => json!({"type":"string","enum":board::track::PAIR_CONVERGE}),
             Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
             Self::CircleRadius => board::transform::circle::radius_schema(),
             Self::CircleStart => board::transform::circle::angle_schema(0),
@@ -940,6 +966,7 @@ impl ParamKind {
             Self::PairName => nets::pair_name_schema(),
             Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
+            Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
             Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
             Self::FindingFingerprint => json!({"type":"string","pattern":"^[0-9a-f]{32}$"}),
@@ -1396,6 +1423,13 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::SplitLine
+                if value.as_array().is_some_and(|v| {
+                    (2..=board::zones::reshape::MAX_LINE_POINTS).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())
+                }) =>
+            {
+                Ok(())
+            }
             Self::DrawingArcs => {
                 let Some(items) = value.as_array() else {
                     return Err("must contain at most 256 circular arc edge records");
@@ -1454,6 +1488,7 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::BundleJoints if board::track::bundle_route::valid_joints(value) => Ok(()),
             Self::PreviousRoute
                 if value
                     .as_array()
@@ -1593,6 +1628,8 @@ impl ParamKind {
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
             Self::PageReferenceLimit if value.as_u64().and_then(|n| u8::try_from(n).ok()).is_some_and(|n| page_references::LIMITS.contains(&n)) => Ok(()),
             Self::PageReferenceLimit => Err("must be a whole number from 1 to 20"),
+            Self::PrintStyle if value.as_str().and_then(schematic_pdf::PrintStyle::parse).is_some() => Ok(()),
+            Self::PrintStyle => Err("must be monochrome or color"),
             Self::RouteQualityLimit if value.as_u64().is_some_and(|n| (1..=board::route_quality::MAX_LIMIT as u64).contains(&n)) => Ok(()),
             Self::RouteQualityLimit => Err("must be a whole number from 1 to 500"),
             Self::ArcTracks => {
@@ -1609,7 +1646,10 @@ impl ParamKind {
                 .map_err(|_| "must contain bounded add and remove lists with valid teardrop dimensions"),
             Self::MatchingMembers => board::matching_groups::validate_members_param(value),
             Self::MatchingReference => board::matching_groups::validate_reference_param(value),
+            Self::MatchingMember => board::matching_groups::validate_member_param(value),
+            Self::MatchingPairMember => board::matching_groups::validate_pair_member_param(value),
             Self::MatchingTolerance => board::matching_groups::validate_tolerance_param(value),
+            Self::MatchingPairSkew => board::matching_groups::validate_pair_skew_param(value),
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
                 .map_err(|_| "must contain complete zone options")
                 .and_then(|options| options.validate().map_err(|_| "zone option values are out of range")),
@@ -1771,6 +1811,8 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
+            Self::CopperGap => Err("must be a length above 0, within the board coordinate range; the tracks may not touch"),
             Self::FindingOffset if value.as_u64().is_some_and(|n| n <= board::drc::MAX_PAGE_OFFSET) => Ok(()),
             Self::FindingOffset => {
                 Err("must be an integer finding offset from 0 to 9000; read later findings with after set to the report's next cursor")
@@ -1817,6 +1859,8 @@ impl ParamKind {
             Self::MeanderSide => Err("must be left, right or both"),
             Self::MeanderLayout if value.as_str().is_some_and(|layout| board::track::meander::Layout::ALL.contains(&layout)) => Ok(()),
             Self::MeanderLayout => Err("must be spread or packed"),
+            Self::PairConverge if value.as_str().is_some_and(|at| board::track::PAIR_CONVERGE.contains(&at)) => Ok(()),
+            Self::PairConverge => Err("must be pads or pair"),
             Self::PlacementDirection if value.as_str().is_some_and(|name| board::near::DIRECTIONS.contains(&name)) => Ok(()),
             Self::PlacementDirection => Err("must be auto, left, right, above or below"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
@@ -1861,12 +1905,14 @@ impl ParamKind {
             Self::ViaArrayRadius if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::ViaArrayRadius => Err("must be a positive whole number of nanometers within the board coordinate range"),
             Self::TrackPath => Err("must contain 2–256 bounded vertices"),
+            Self::BundleJoints => Err("must list 2 to 32 different pads, vias or track ends"),
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackSegmentWidths => Err("must contain 1–255 track widths from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
+            Self::SplitLine => Err("must contain 2–64 bounded vertices"),
             Self::BoardDrawingText => {
                 serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
             }
@@ -1875,7 +1921,7 @@ impl ParamKind {
                 .map_err(|_| "must contain a code's symbology, content and module_nm, with supported settings"),
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
-            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
+            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer or round)"),
             Self::CircularRoutePrefix => {
                 if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops"].iter().any(|name| value.get(name).is_some()) {
                     return Err("must be an ordinary route prefix scoped by the outer board and revision");
@@ -1999,6 +2045,7 @@ impl ParamKind {
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
             Self::FanoutPads => board::track::fanout::validate_pads(value),
+            Self::SidewaysSteps => board::track::validate_sideways_steps(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
             Self::LabelPins => schematic::label_pins::validate_pins(value),
             Self::LabelPinStyle if serde_json::from_value::<schematic::label_pins::Kind>(value.clone()).is_ok() => Ok(()),
@@ -2191,8 +2238,9 @@ impl Command {
     /// `if`/`then`, a top-level `oneOf` of exclusive forms) are added here by command ID.
     /// Zone commands add their whole-object layer selector: exactly one of `layer` or `layers`
     /// when adding, at most one when editing.
-    /// `pcb.tune_track_length` takes either `add_length_nm` alone or `target_length_nm` with
-    /// `target` (and optional `from`/`to`).
+    /// `pcb.tune_track_length` takes `add_length_nm` alone, `target_length_nm` with `target`
+    /// (and optional `from`/`to`), or `group` with `member`. `pcb.tune_pair_length` takes
+    /// `add_length_nm` alone, `target_length_nm` alone, or `group` with `member`.
     /// `pcb.route_pair` takes both end pads or neither.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
@@ -2237,6 +2285,9 @@ impl Command {
         if self.id == board::zones::ADD_ZONE {
             schema["oneOf"] = board::zones::add_layer_selector();
         }
+        if self.id == board::zones::reshape::SPLIT_ZONE {
+            schema["oneOf"] = board::zones::reshape::split_selector();
+        }
         if self.id == board::zones::SET_ZONE {
             schema["not"] = board::zones::set_layer_selector();
         }
@@ -2277,20 +2328,37 @@ impl Command {
         if self.id == ADD_TRACKS {
             schema["if"] = json!({"required":["segment_widths_nm"]});
             schema["then"] = board::track::segment_width_arity_schema();
+            // Preparation enforces the documented loop-removal exclusion. Adding a top-level
+            // negation here would break the published contract and leak into circular prefixes.
         }
         if self.id == ROUTE_PAIR {
             // End pads fan out both tracks or neither.
             schema["dependentRequired"] = json!({"end_positive": ["end_negative"], "end_negative": ["end_positive"]});
         }
         if self.id == TUNE_TRACK_LENGTH {
-            // An added length alone, or a target length with the net (and optional pads) it measures.
+            // An added length alone, a target length with the net (and optional pads) it measures,
+            // or a matching group with the member tuned to its target.
             let measurement = ["target_length_nm", "target", "from", "to"].map(|key| json!({"required": [key]}));
+            let group = ["group", "member"].map(|key| json!({"required": [key]}));
+            let add = json!({"required": ["add_length_nm"]});
             schema["oneOf"] = json!([
-                {"required": ["add_length_nm"], "not": {"anyOf": measurement}},
-                {"required": ["target_length_nm", "target"], "not": {"required": ["add_length_nm"]}}
+                {"required": ["add_length_nm"], "not": {"anyOf": measurement.iter().chain(&group).collect::<Vec<_>>()}},
+                {"required": ["target_length_nm", "target"], "not": {"anyOf": group.iter().chain([&add]).collect::<Vec<_>>()}},
+                {"required": ["group", "member"], "not": {"anyOf": measurement.iter().chain([&add]).collect::<Vec<_>>()}}
             ]);
             // A measured span names both pads or neither.
             schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
+        }
+        if self.id == TUNE_PAIR_LENGTH {
+            // An added length, a target for the pair's mean length, or a matching group with the
+            // pair's member tuned to its target.
+            let (add, target) = (json!({"required": ["add_length_nm"]}), json!({"required": ["target_length_nm"]}));
+            let group = ["group", "member"].map(|key| json!({"required": [key]}));
+            schema["oneOf"] = json!([
+                {"required": ["add_length_nm"], "not": {"anyOf": [&target, &group[0], &group[1]]}},
+                {"required": ["target_length_nm"], "not": {"anyOf": [&group[0], &group[1], &add]}},
+                {"required": ["group", "member"], "not": {"anyOf": [&target, &add]}}
+            ]);
         }
         schema
     }
@@ -2387,7 +2455,7 @@ const MATCHING_GROUP_NAME: Param =
 const MATCHING_GROUP_MEMBERS: Param = Param {
     required: true,
     name: "members",
-    summary: "Two to 128 distinct members, each {\"kind\":\"net\",\"net\":<persistent net UUID>}",
+    summary: "Two to 128 distinct members, each {\"kind\":\"net\",\"net\":<persistent net UUID>}, {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>} or {\"kind\":\"pair\",\"pair\":<differential pair UUID>}",
     kind: ParamKind::MatchingMembers,
 };
 const MATCHING_GROUP_REFERENCE: Param = Param {
@@ -2401,6 +2469,12 @@ const MATCHING_GROUP_TOLERANCE: Param = Param {
     name: "tolerance",
     summary: "absolute: longest minus shortest member; relative_to_reference: each member against the reference; length_nm from 1 nm to 1 m",
     kind: ParamKind::MatchingTolerance,
+};
+const MATCHING_GROUP_PAIR_SKEW: Param = Param {
+    required: false,
+    name: "max_pair_skew_nm",
+    summary: "Optional largest |positive minus negative| skew each pair member may have, 1 nm to 1 m; omit or null for none",
+    kind: ParamKind::MatchingPairSkew,
 };
 const MATCHING_GROUP_DRY_RUN: Param =
     Param { required: false, name: "dry_run", summary: "Validate the same edit and report it without publishing", kind: ParamKind::Flag };
@@ -2527,6 +2601,15 @@ const SYMBOL_X: Param =
     Param { required: true, name: "x_nm", summary: "Symbol center X in nanometers, increasing right", kind: ParamKind::Coordinate };
 const SYMBOL_Y: Param =
     Param { required: true, name: "y_nm", summary: "Symbol center Y in nanometers, increasing down", kind: ParamKind::Coordinate };
+/// Placement coordinates for the commands whose reply carries `off_sheet` (see `attach_off_sheet`).
+const PLACE_X: Param = Param {
+    summary: "Symbol center X in nanometers, increasing right. Absolute: (0, 0) is not the paper corner; see page.at_nm in inspect_project",
+    ..SYMBOL_X
+};
+const PLACE_Y: Param = Param {
+    summary: "Symbol center Y in nanometers, increasing down. A placement off the paper succeeds and the reply carries off_sheet",
+    ..SYMBOL_Y
+};
 
 const HIERARCHY_OBJECT: Param =
     Param { required: true, name: "id", summary: "Sheet-symbol or label ID from inspection", kind: ParamKind::HierarchyId };
@@ -2677,7 +2760,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::movement::MOVE_ITEMS,
         title: "Move PCB items",
-        summary: "Move selected board items atomically. Can preserve direct pad, track and via contacts. On boards with circular copper, footprint selections and contact-preserving moves are refused.",
+        summary: "Move selected board items atomically. Can preserve direct pad, track and via contacts. On boards with circular tracks, contact-preserving moves are refused, and so is a footprint with a circular track end on one of its pads.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -3186,7 +3269,7 @@ const CATALOG: &[Command] = &[
         id: PLACE_RESISTOR,
         title: "Place Resistor",
         summary: "Compatibility command for the starter library's 1k resistor. Use schematic.place_symbol for new calls. Undoable.",
-        params: &[SYMBOL_X, SYMBOL_Y, EXPECTED_REVISION, AUTO_HEAL],
+        params: &[PLACE_X, PLACE_Y, EXPECTED_REVISION, AUTO_HEAL],
     },
     Command {
         id: PLACE_SYMBOL,
@@ -3210,8 +3293,8 @@ const CATALOG: &[Command] = &[
             Param { required: false, name: "unit", summary: "Unit ID; defaults to the first native unit", kind: ParamKind::LibrarySource },
             Param { required: false, name: "rotation", summary: "Counterclockwise degrees; defaults to 0", kind: ParamKind::Rotation },
             Param { required: false, name: "value", summary: "Initial editable component Value; defaults to the definition", kind: ParamKind::Text },
-            SYMBOL_X,
-            SYMBOL_Y,
+            PLACE_X,
+            PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
         ],
@@ -3245,8 +3328,8 @@ const CATALOG: &[Command] = &[
             Param { required: true, name: "component", summary: "Existing part instance ID from schematic inspection", kind: ParamKind::Text },
             Param { required: true, name: "unit", summary: "Unplaced unit ID from the pinned symbol definition", kind: ParamKind::LibrarySource },
             Param { required: false, name: "rotation", summary: "Counterclockwise degrees; defaults to 0", kind: ParamKind::Rotation },
-            SYMBOL_X,
-            SYMBOL_Y,
+            PLACE_X,
+            PLACE_Y,
             EXPECTED_REVISION,
             AUTO_HEAL,
         ],
@@ -3609,7 +3692,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: PLACE_FOOTPRINT,
         title: "Place Footprint",
-        summary: "Place a built-in footprint for a schematic component with validated terminal-to-pad mapping. Undoable.",
+        summary: "Place a built-in footprint for a schematic component with validated terminal-to-pad mapping. Refused if its pads would join two nets. Undoable.",
         params: &[
             BOARD,
             Param { required: true, name: "symbol", summary: "Placed symbol ID from project inspection", kind: ParamKind::SymbolId },
@@ -3654,19 +3737,31 @@ const CATALOG: &[Command] = &[
     Command {
         id: PLACE_ASSIGNED_FOOTPRINT,
         title: "Place Assigned Footprint",
-        summary: "Place an assigned component using only its project-pinned package and mapping. Undoable.",
+        summary: "Place an assigned component using only its project-pinned package and mapping, optionally in its final orientation and side. Refused if its pads would join two nets, the same rule as moving or rotating it. Undoable.",
         params: &[
             BOARD,
             Param { required: true, name: "component", summary: "Assigned component ID", kind: ParamKind::Text },
             Param { required: true, name: "x_nm", summary: "Footprint origin X in nanometers", kind: ParamKind::Coordinate },
             Param { required: true, name: "y_nm", summary: "Footprint origin Y in nanometers", kind: ParamKind::Coordinate },
+            Param {
+                required: false,
+                name: "rotation",
+                summary: "Counterclockwise whole degrees from 0 through 359 around the footprint center, default zero",
+                kind: ParamKind::BoardRotation,
+            },
+            Param {
+                required: false,
+                name: "side",
+                summary: "front or back; a back footprint is mirrored and uses the back copper and technical layers. Default front",
+                kind: ParamKind::BoardSide,
+            },
             EXPECTED_REVISION,
         ],
     },
     Command {
         id: PLACE_ASSIGNED_FOOTPRINTS,
         title: "Place Assigned Footprints",
-        summary: "Place a group of accepted assigned packages in a spaced grid at the given anchor. One atomic undo step; existing placements stay fixed.",
+        summary: "Place a group of accepted assigned packages in a spaced grid at the given anchor. One atomic undo step; existing placements stay fixed. Refused if the placed pads would join two nets.",
         params: &[
             BOARD,
             Param { required: true, name: "components", summary: "Unique assigned component IDs, in placement order", kind: ParamKind::PartIds },
@@ -4161,6 +4256,7 @@ const CATALOG: &[Command] = &[
     part_instances::commands::COMMANDS[1],
     part_instances::fields::COMMAND,
     part_instances::table::COMMAND,
+    board::model_states::COMMAND,
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
@@ -4217,6 +4313,71 @@ const CATALOG: &[Command] = &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "zones", required: true, summary: "Nonempty list of existing zone UUIDs", kind: ParamKind::ZoneIds },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::SPLIT_ZONE,
+        title: "Split Zone",
+        summary: "Divide one zone along a drawn line, or with `by_layer` into one zone for each of its copper layers. Every piece keeps the net and settings, and the largest piece, or the first layer, keeps the zone's ID. The reply's `zones` lists the changed and created IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
+            Param {
+                name: "line",
+                required: false,
+                summary: "2–64 points of the dividing line, from outside the zone or on its edge to outside or on its edge; give line or by_layer",
+                kind: ParamKind::SplitLine,
+            },
+            Param {
+                name: "by_layer",
+                required: false,
+                summary: "true makes one zone for each copper layer; give line or by_layer",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::MERGE_ZONES,
+        title: "Merge Zones",
+        summary: "Join touching or overlapping zones on the same net and copper layers into one outline. Zones with different settings are refused with the names of those settings unless `keep` chooses one. The reply's `zones` lists the changed and removed IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zones", required: true, summary: "Two or more zone UUIDs", kind: ParamKind::ZoneIds },
+            Param {
+                name: "keep",
+                required: false,
+                summary: "The merged zone whose ID and settings the result keeps; the first by default when the settings are equal",
+                kind: ParamKind::DrawingId,
+            },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::SUBTRACT_FROM_ZONE,
+        title: "Subtract from Zone",
+        summary: "Remove a shape from a zone's outline. A shape inside the zone becomes a cutout; one that divides the zone leaves several zones with the same net and settings, and the largest keeps the ID. The reply's `zones` lists the changed and created IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
+            Param {
+                name: "points",
+                required: true,
+                summary: "3–256 vertices of the shape to remove; closure is implicit",
+                kind: ParamKind::ZonePoints,
+            },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::COPY_ZONE,
+        title: "Copy Zone to Layers",
+        summary: "Add a zone with the same outline, net and settings on each of the given copper layers. The copies are separate zones; use pcb.set_zone with `layers` to keep one outline for several layers. The reply's `zones` lists the created IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
+            Param { name: "layers", required: true, summary: "Copper layer UUIDs that the zone is not on", kind: ParamKind::ZoneLayers },
         ],
     },
     Command {
@@ -4301,16 +4462,16 @@ const CATALOG: &[Command] = &[
     Command {
         id: EDIT_OUTLINE_CORNERS,
         title: "Edit Outline Corners",
-        summary: "Edit corners of one closed outline drawing. Applies a corner treatment (currently chamfer) to selected or all straight corners, producing ordinary straight segments in one undo step; dry_run previews vertices without changing history.",
+        summary: "Chamfer or round selected or all straight corners on a closed drawing in one undo step. Round uses tangent arcs on Board Outline. dry_run previews points and arcs.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "drawing", required: true, summary: "Drawing UUID of a closed outline chain from inspection", kind: ParamKind::DrawingId },
-            Param { name: "style", required: true, summary: "Corner treatment style (chamfer)", kind: ParamKind::OutlineCornerStyle },
+            Param { name: "style", required: true, summary: "Corner treatment style (chamfer or round)", kind: ParamKind::OutlineCornerStyle },
             Param {
                 name: "size_nm",
                 required: true,
-                summary: "Positive cut distance in integer nanometers along each adjoining edge",
+                summary: "Positive chamfer distance or round radius in nanometers",
                 kind: ParamKind::OutlineCornerSize,
             },
             Param {
@@ -4549,7 +4710,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::arc::SET_ARCS,
         title: "Store Circular Tracks",
-        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, zone refill, fabrication, arc transforms, item moves and board clipboard account for arcs. Route planning (pcb.plan_route), route rules (pcb.route_rules) and validated pcb.add_tracks account for arcs; other straight-only copper edits still refuse arc boards. One undo step; dry_run returns the full before/after lists without changes.",
+        summary: "Replace circular copper records. Stores exact records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries, DRC, zone refill, fabrication, arc transforms, item moves and board clipboard account for arcs. Other board edits also run beside arcs. Track merge, unroute, the voltage-drop context and teardrop edits refuse boards with arcs. One undo step; dry_run returns the full before/after lists without changes.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
@@ -4650,7 +4811,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_TRACKS,
         title: "Route Track",
-        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, and the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`.",
+        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`, and with `corner_radius_nm` the new arcs as `arc_ids`. Omit `corner_radius_nm` when `remove_loops` is true.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -4666,6 +4827,12 @@ const CATALOG: &[Command] = &[
                 required: true,
                 summary: "Ordered path vertices in integer nanometers; each neighbor pair becomes one segment",
                 kind: ParamKind::TrackPath,
+            },
+            Param {
+                name: "corner_radius_nm",
+                required: false,
+                summary: "Round the route's corners: centerline radius of each arc in integer nanometers. A corner without room or clearance for it gets the largest radius that fits, or stays sharp, and is listed in `reduced_corners`; omitted keeps sharp corners",
+                kind: ParamKind::CornerRadius,
             },
             Param {
                 name: "segment_widths_nm",
@@ -4869,7 +5036,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: TUNE_TRACK_LENGTH,
         title: "Tune Track Length",
-        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, or brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
+        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, or brings a matching-group member to its group's target, in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -4877,18 +5044,30 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "add_length_nm",
                 required: false,
-                summary: "Centerline length to add in integer nanometers; give this or target_length_nm",
+                summary: "Centerline length to add in integer nanometers; give exactly one of this, target_length_nm and group",
                 kind: ParamKind::RuleLength,
             },
             Param {
                 name: "target_length_nm",
                 required: false,
-                summary: "Routed length to reach in integer nanometers, for the net in target or between from and to; give this or add_length_nm",
+                summary: "Routed length to reach in integer nanometers, for the net in target or between from and to; give exactly one of this, add_length_nm and group",
                 kind: ParamKind::RuleLength,
             },
             Param { name: "target", required: false, summary: "Scoped net target whose length target_length_nm sets", kind: ParamKind::ClassTarget },
             Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },
             Param { name: "to", required: false, summary: "Pad the measured path ends at; give with from", kind: ParamKind::PadAddress },
+            Param {
+                name: "group",
+                required: false,
+                summary: "Matching group UUID whose target, as pcb.matching_group_report computes it, the member is tuned to; give with member instead of add_length_nm or target_length_nm",
+                kind: ParamKind::ClassId,
+            },
+            Param {
+                name: "member",
+                required: false,
+                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path. A pair member is refused; tune it with pcb.tune_pair_length",
+                kind: ParamKind::MatchingMember,
+            },
             Param {
                 name: "amplitude_max_nm",
                 required: true,
@@ -4946,9 +5125,97 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: TUNE_PAIR_LENGTH,
+        title: "Tune Differential Pair Length",
+        summary: "Meander both tracks of one straight differential-pair run together, keeping the pair's gap through every corner, to add a set length, bring the pair's mean length (as matching groups measure a pair member) to a target, or bring the pair's matching-group member to its group's target, in one undo step through pcb.replace_track_path. The two tracks must be parallel segments of the pair's positive and negative nets on one layer at one width, side by side; the meander is planned on their centerline and adds no skew beyond grid rounding. Refused with the board unchanged if the tracks do not form one coupled run, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge (the object named). Reports the bumps, each track's added length, the added skew and, for a target, both sides' lengths and skew before and after; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "pair", required: true, summary: "UUID of a saved differential pair from net inspection", kind: ParamKind::PairId },
+            Param {
+                name: "positive_track",
+                required: true,
+                summary: "UUID of the straight track segment of the pair's positive net to tune",
+                kind: ParamKind::TrackId,
+            },
+            Param {
+                name: "negative_track",
+                required: true,
+                summary: "UUID of the straight track segment of the pair's negative net beside it, parallel, on the same layer and at the same width",
+                kind: ParamKind::TrackId,
+            },
+            Param {
+                name: "add_length_nm",
+                required: false,
+                summary: "Length to add to each track in integer nanometers; give exactly one of this, target_length_nm and group",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "target_length_nm",
+                required: false,
+                summary: "Mean routed length of the pair's two sides to reach in integer nanometers, each side measured between its two pads; give exactly one of this, add_length_nm and group",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "group",
+                required: false,
+                summary: "Matching group UUID whose target, as pcb.matching_group_report computes it, the pair is tuned to; give with member instead of add_length_nm or target_length_nm",
+                kind: ParamKind::ClassId,
+            },
+            Param {
+                name: "member",
+                required: false,
+                summary: "The pair's member of the group, as stored: {\"kind\":\"pair\",\"pair\":<uuid>} for the same pair",
+                kind: ParamKind::MatchingPairMember,
+            },
+            Param {
+                name: "amplitude_max_nm",
+                required: true,
+                summary: "Largest bump height, pair centerline to bump centerline, in integer nanometers; a cap for the spread layout",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "amplitude_min_nm",
+                required: false,
+                summary: "Smallest bump height; omitted, and never less than, the pair's copper width (two widths plus the gap) plus spacing plus one corner cut",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "spacing_nm",
+                required: false,
+                summary: "Edge-to-edge gap between neighbouring legs of the meander, outer track to outer track; omitted uses the larger, over the pair's two nets, of the clearance rule between the net and itself and three track widths",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "chamfer_nm",
+                required: false,
+                summary: "Length of each 45-degree corner cut along the centerline's legs, 1 nm to half of the pair's copper width plus spacing; omitted uses half",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "side",
+                required: false,
+                summary: "Side bumps rise on, looking along the positive track from its start point to its end point on screen (y down): left (default), right or both alternating, starting left",
+                kind: ParamKind::MeanderSide,
+            },
+            Param {
+                name: "layout",
+                required: false,
+                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the run; packed: the fewest bumps up to amplitude_max_nm, packed in the middle",
+                kind: ParamKind::MeanderLayout,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, check and report both meandered tracks without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: ROUTE_PAIR,
         title: "Route Differential Pair",
-        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in at most two 45-degree or straight segments. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch, or either track would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths and each net's routed length as pcb.measure_routes measures it; dry_run changes nothing.",
+        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees except for straight reversals at via pairs; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in up to three 45-degree or straight segments. At each layer_changes vertex both tracks step out at 45 degrees to a through via pair placed symmetrically about the centerline, at least a via diameter plus the pair's clearance apart, and continue on the new layer. corner_radius_nm rounds those bends into concentric arcs, so the gap stays constant through them, and the steps at pads and vias into arcs of at most that radius. A segment in sideways_steps shifts the route sideways and keeps its direction, with two opposite arcs that turn less than 45 degrees when the shift is small. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch or has no room for the corner radius, a layer change turns other than straight ahead or straight back, has too little room for its via pitch or goes to a layer no via spans, or any track or via would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths, via pairs with their span and barrel length, and each net's routed length as pcb.measure_routes measures it, skew counting via barrels; dry_run changes nothing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -4992,9 +5259,109 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::PadAddress,
             },
             Param {
+                name: "corner_radius_nm",
+                required: false,
+                summary: "Round the bends of the coupled tracks: centerline radius of the inner track's arc in integer nanometers, the outer track bending about the same center; omitted keeps sharp corners",
+                kind: ParamKind::CornerRadius,
+            },
+            Param {
+                name: "sideways_steps",
+                required: false,
+                summary: "Centerline segments that shift the route sideways and keep its direction, by the index of their first point; the segment may then have any angle, and its second point is the distance ahead and sideways. early takes the step right after the first point instead of right before the second. Refused, naming the distance ahead that is needed, when the second point is too near for the corner radius",
+                kind: ParamKind::SidewaysSteps,
+            },
+            Param {
+                name: "layer_changes",
+                required: false,
+                summary: "Centerline vertices, after the first and in increasing order, where a through via pair takes both tracks to another copper layer; the centerline must run straight on or straight back through each, and a change at the last vertex ends both tracks on their vias",
+                kind: ParamKind::LayerChanges,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via pad diameter for layer changes in integer nanometers; omitted uses the net class at the start pads, else the board preference",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: false,
+                summary: "Via drill diameter for layer changes in integer nanometers, smaller than the pad; omitted uses the net class at the start pads, else the board preference",
+                kind: ParamKind::ViaDrill,
+            },
+            Param {
+                name: "start_converge",
+                required: false,
+                summary: "Where the tracks from the start pads turn towards each other: pads (a 45-degree leg next to the pads, then straight into the coupled run) or pair (straight out of the pads, then a 45-degree leg next to the coupled run). Omitted takes pads unless that comes within clearance of other copper",
+                kind: ParamKind::PairConverge,
+            },
+            Param {
+                name: "end_converge",
+                required: false,
+                summary: "As start_converge, for the fans to the end pads",
+                kind: ParamKind::PairConverge,
+            },
+            Param {
                 name: "dry_run",
                 required: false,
                 summary: "Plan, check and report both tracks without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: ROUTE_BUNDLE,
+        title: "Route Nets Side by Side",
+        summary: "Route 2 to 32 nets side by side along one centerline in one undo step, such as a memory or display bus. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; every net gets one track beside it, mitred at bends so neighbouring tracks stay gap_nm apart, and joins its start (and optional end) in at most two 45-degree or straight segments. Tracks keep the order their starts lie in across the first segment. corner_radius_nm rounds those bends into concentric arcs, so the gaps stay constant through them. Refused with the board unchanged if two nets would have to cross, two starts share a net, an end is on another net than its start, gap_nm is below the clearance between two neighbours, a bend is too tight or has no room for the corner radius, or a track would come within clearance of another, of other copper or of the board edge (named). Reports each net's lane, points, lengths and tracks; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Copper layer UUID for all tracks", kind: ParamKind::DrawingId },
+            Param {
+                name: "starts",
+                required: true,
+                summary: "Where each net's track starts, one per net: {footprint, pad}, {via} or {track, at: start or end}",
+                kind: ParamKind::BundleJoints,
+            },
+            Param {
+                name: "ends",
+                required: false,
+                summary: "Where each track ends, in the order of starts and on the same nets; omit to stop beside the centerline's last point",
+                kind: ParamKind::BundleJoints,
+            },
+            Param {
+                name: "centerline",
+                required: true,
+                summary: "Ordered vertices of the middle of the bundle in integer nanometers; segments horizontal, vertical or at 45 degrees",
+                kind: ParamKind::TrackPath,
+            },
+            Param {
+                name: "gap_nm",
+                required: true,
+                summary: "Edge-to-edge gap between neighbouring tracks in integer nanometers; at least the clearance between their nets",
+                kind: ParamKind::CopperGap,
+            },
+            Param {
+                name: "width_nm",
+                required: false,
+                summary: "Width of every track in integer nanometers; omit to use each net's preferred width",
+                kind: ParamKind::TrackWidth,
+            },
+            Param {
+                name: "corner_radius_nm",
+                required: false,
+                summary: "Round the bends: centerline radius of the innermost track's arc in integer nanometers; the other tracks turn about the same centre. The bends beside pads get at most this radius. Omit for sharp bends",
+                kind: ParamKind::CornerRadius,
+            },
+            Param {
+                name: "sideways_steps",
+                required: false,
+                summary: "Centerline segments that shift the bundle sideways and keep its direction, as for pcb.route_pair: the index of their first point, and early to take the step right after it instead of right before the second. The segment may have any angle. Refused, naming the distance ahead that is needed, when the second point is too near for the bends",
+                kind: ParamKind::SidewaysSteps,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, check and report the tracks without changing revision or history",
                 kind: ParamKind::Flag,
             },
         ],
@@ -5645,7 +6012,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::reference_check::CHECK,
         title: "Check Reference Copper",
-        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net references. Does not refill or certify terminal continuity.",
+        summary: "Compare retained zone copper under one straight track against explicit above/below layer-net references, optionally checking a minimum edge margin. Does not refill or certify terminal continuity.",
         params: &[
             Param { required: true, summary: "Physical board UUID from inspection", ..BOARD },
             Param { name: "track", required: true, summary: "Straight track UUID on the addressed board", kind: ParamKind::TrackId },
@@ -5667,6 +6034,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Coverage method; zone_fill compares retained zone copper",
                 kind: ParamKind::ReferenceCopperMethod,
+            },
+            Param {
+                name: "minimum_edge_margin_nm",
+                required: false,
+                summary: "Request-local minimum separation from the conductor edge to the united expected-net reference copper boundary",
+                kind: ParamKind::RuleLength,
             },
         ],
     },
@@ -5987,6 +6360,7 @@ const CATALOG: &[Command] = &[
     board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
+    schematic_pdf::command::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -6502,7 +6876,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::matching_groups::CREATE,
         title: "Create Matching Group",
-        summary: "Create a board length-matching group. Uses persistent nets, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
+        summary: "Create a board length-matching group. Uses persistent nets, signal paths or differential pairs, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6510,13 +6884,14 @@ const CATALOG: &[Command] = &[
             MATCHING_GROUP_MEMBERS,
             MATCHING_GROUP_REFERENCE,
             MATCHING_GROUP_TOLERANCE,
+            MATCHING_GROUP_PAIR_SKEW,
             MATCHING_GROUP_DRY_RUN,
         ],
     },
     Command {
         id: board::matching_groups::UPDATE,
         title: "Update Matching Group",
-        summary: "Update a length-matching group. Replaces its name, members, reference, and tolerance while keeping its UUID. Apply is one undo step, and dry run validates without editing.",
+        summary: "Update a length-matching group. Replaces its name, members, reference, tolerance, and pair skew limit while keeping its UUID. Apply is one undo step, and dry run validates without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6525,6 +6900,7 @@ const CATALOG: &[Command] = &[
             MATCHING_GROUP_MEMBERS,
             MATCHING_GROUP_REFERENCE,
             MATCHING_GROUP_TOLERANCE,
+            MATCHING_GROUP_PAIR_SKEW,
             MATCHING_GROUP_DRY_RUN,
         ],
     },
@@ -6546,7 +6922,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::matching_groups::report::REPORT,
         title: "Matching Group Report",
-        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member net's routed length between its two pads, the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason.",
+        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member's routed length (a net between its two pads, a path through series parts, a differential pair as the mean of its sides with its skew), the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason.",
         params: &[
             BOARD,
             Param { name: "group", kind: ParamKind::ClassId, required: false, summary: "Optional matching group UUID; omit to evaluate every group" },
@@ -6766,6 +7142,10 @@ pub struct Project {
     asset_payloads: Arc<persistence::assets::Payloads>,
     /// Link or Embed for pinned 3D model records: the project default and per-model choices.
     model_storage: Arc<part_instances::model_storage::ModelStorage>,
+    /// Embedded model asset paths the open found but did not adopt, because their bytes differ
+    /// from every embedded record that names them. Model states report these as `hash_mismatch`
+    /// until the project is opened again; nothing saves them.
+    rejected_model_assets: Arc<std::collections::BTreeSet<String>>,
     /// Disposable technical graphics, keyed to immutable board and component allocations.
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
@@ -7105,8 +7485,7 @@ impl Project {
                 sheet.connectivity = Arc::default();
             }
             next.reconcile_nets(Some(self))?;
-            Session::finalize_relations(Some(self), &mut next, revision, &board::relations::RelationInput::default(), false)?
-                .require_no_decisions()?;
+            Session::finalize_relations(Some(self), &mut next, revision, &board::relations::RelationInput::default())?.require_no_decisions()?;
         }
         Ok(next)
     }
@@ -7268,6 +7647,8 @@ pub struct Session {
     /// The revision an edit published and its warnings for models it newly pins in Embed
     /// without their bytes; never part of a document or history snapshot.
     model_notices: (u64, Vec<Value>),
+    /// STEP verdicts of model bytes by SHA-256, shared with model state jobs; derived data only.
+    model_reads: board::model_states::ReadCache,
 }
 
 impl Default for Session {
@@ -7299,6 +7680,7 @@ impl Default for Session {
             net_names_lost: Vec::new(),
             model_refusals: std::sync::Mutex::new(Vec::new()),
             model_notices: (0, Vec::new()),
+            model_reads: Default::default(),
         }
     }
 }
@@ -7600,6 +7982,7 @@ impl Session {
             | nets::SHEET_OVERVIEW
             | page_references::SET
             | page_references::LIST
+            | schematic_pdf::EXPORT_PDF
             | net_labels::bus::INSPECT
             | nets::SET_APPEARANCE
             | nets::SET_PROPERTIES
@@ -7679,6 +8062,10 @@ impl Session {
             | board::zones::ADD_ZONE
             | board::zones::SET_ZONE
             | board::zones::DELETE_ZONES
+            | board::zones::reshape::SPLIT_ZONE
+            | board::zones::reshape::MERGE_ZONES
+            | board::zones::reshape::SUBTRACT_FROM_ZONE
+            | board::zones::reshape::COPY_ZONE
             | ADD_DRAWING
             | SET_DRAWING
             | DELETE_DRAWING
@@ -7705,6 +8092,7 @@ impl Session {
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
+            | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::impedance::ESTIMATE_IMPEDANCE
@@ -7723,7 +8111,9 @@ impl Session {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | TUNE_TRACK_LENGTH
+            | TUNE_PAIR_LENGTH
             | ROUTE_PAIR
+            | ROUTE_BUNDLE
             | board::radius_route::ROUTE_RADIUS
             | board::circular_guide::ROUTE_GUIDE
             | MERGE_TRACKS
@@ -7944,6 +8334,9 @@ impl Session {
     /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
     /// An edit that leaves a named net connected but without any label or power symbol adds
     /// `net_names_lost`.
+    /// `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
+    /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
+    /// sheet they addressed; the placement is kept.
     /// Authorized symbol-field dry runs, annotation and split previews, and track dry runs return proposals or diffs without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -7961,6 +8354,7 @@ impl Session {
         self.net_names_lost.clear();
         let mut reply = self.route_execute(id, params, inspect)?;
         self.attach_net_names_lost(&mut reply);
+        self.attach_off_sheet(id, params, &mut reply);
         Ok(reply)
     }
 
@@ -8181,6 +8575,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.page_references_query(params);
         }
+        if id == schematic_pdf::EXPORT_PDF {
+            self.validate_project_command(id, params)?;
+            return self.schematic_pdf_report(params);
+        }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
             return self.sheet_overview_query(params);
@@ -8228,6 +8626,10 @@ impl Session {
         if id == board::placement_report::PLACEMENT_REPORT {
             self.validate_project_command(id, params)?;
             return self.placement_report_query(params);
+        }
+        // Returns its own report; running it through apply too would read every model twice.
+        if id == board::model_states::INSPECT_MODEL_STATES {
+            return self.inspect_model_states(params);
         }
         if id == board::route_length::MEASURE_ROUTES {
             self.validate_project_command(id, params)?;
@@ -8349,9 +8751,17 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.tune_track_length(params);
         }
+        if id == TUNE_PAIR_LENGTH {
+            self.validate_project_command(id, params)?;
+            return self.tune_pair_length(params);
+        }
         if id == ROUTE_PAIR {
             self.validate_project_command(id, params)?;
             return self.route_pair(params);
+        }
+        if id == ROUTE_BUNDLE {
+            self.validate_project_command(id, params)?;
+            return self.route_bundle(params);
         }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
@@ -8460,10 +8870,14 @@ impl Session {
     /// project inspection. Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
+    /// As in `execute`, `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
+    /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
+    /// sheet they addressed; the placement is kept.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         self.net_names_lost.clear();
         let mut reply = self.route_without_inspection(id, params)?;
         self.attach_net_names_lost(&mut reply);
+        self.attach_off_sheet(id, params, &mut reply);
         Ok(reply)
     }
 
@@ -8639,7 +9053,8 @@ impl Session {
     /// A command that advances the revision is reported to the edit observer once it has
     /// been adopted; failures, no-ops and queries are not reported. Copper commands report
     /// from their prepared publication path, which also serves direct prepared commits;
-    /// `pcb.tune_track_length` is reported once, as the `pcb.replace_track_path` it commits.
+    /// `pcb.tune_track_length` and `pcb.tune_pair_length` are reported once, as the
+    /// `pcb.replace_track_path` they commit.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
     /// A label, power symbol or selection edit that leaves a named net connected but unnamed
     /// records it for [`Self::take_net_names_lost`]; every call first clears the earlier record.
@@ -8733,7 +9148,8 @@ impl Session {
     /// and parameter checks as [`Self::apply`], and return reply fields naming what it created:
     /// `track_ids` (in path order), `via_ids` (in vertex order) and `replacement_track_ids` (new
     /// legs of replaced tracks, in replacement then leg order) for a route, `via_id` for a
-    /// standalone via, `zone_id` for a zone and `drawing_id` for a board drawing. A published
+    /// standalone via, `zone_id` for a zone, `drawing_id` for a board drawing and `zones` with the
+    /// `changed`, `created` and `removed` IDs of a reshaped zone. A published
     /// zone or drawing is reported to the edit observer; copper edits report from their commit.
     /// A refused edit changes nothing and returns its error.
     fn create_with_ids(&mut self, id: &str, params: &Value) -> Result<serde_json::Map<String, Value>, CommandError> {
@@ -8741,6 +9157,11 @@ impl Session {
         self.refuse_stale(id, params)?;
         self.validate_project_command(id, params)?;
         let (field, created) = match id {
+            _ if board::zones::reshape::handles(id) => {
+                let changes = self.reshape_zones(id, params)?;
+                self.report_committed(id, params);
+                return Ok([("zones".to_owned(), changes.report())].into_iter().collect());
+            }
             board::zones::ADD_ZONE => ("zone_id", self.edit_zone(id, params)?),
             ADD_DRAWING => ("drawing_id", self.edit_board_drawing(id, params)?),
             _ => return Ok(self.edit_tracks(id, params)?.map(|created| created.report()).unwrap_or_default()),
@@ -8861,12 +9282,10 @@ impl Session {
     /// reads package definitions with their orientation statements, the board's silkscreen
     /// settings, and placements with their references and positions), and block matching reads
     /// only accepted parts, pins, nets and baseline references, so they can run regardless
-    /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
-    /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
-    /// and status, arc transforms, explicit item moves and board clipboard support circular tracks
-    /// the same way. Route planning, route-rule contacts and `pcb.add_tracks` treat circular arcs
-    /// as fixed copper; the copper job validates the route against the exact arc geometry. All
-    /// still refuse active teardrops. Track merge and unroute refuse active
+    /// of copper geometry. On a board with circular tracks only the commands named by
+    /// [`board::arc::lacks_support`] are refused; every other command runs there, and its own checks
+    /// must see the arcs. Copper commands other than the copper edits refuse active teardrops.
+    /// Track merge and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
     /// the writer because a configured run can leave copper out. The Specctra export writes no
     /// routed copper and reports arcs and teardrops among what it leaves out, so it runs on any
@@ -8891,6 +9310,8 @@ impl Session {
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | PREVIEW_REFERENCE_RENAME
                     | board::reference_check::CHECK
+                    // Reads model bytes only, never copper, so arcs and teardrops never block it.
+                    | board::model_states::INSPECT_MODEL_STATES
                     | board::via_nets::INSPECT_VIA_CONTACTS
                     | board::circular_guide::INSPECT_GUIDES
                     | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
@@ -8900,51 +9321,7 @@ impl Session {
                     // Adds board drawings only, and refuses outlines on teardrop boards itself.
                     | board::artwork_import::IMPORT_ARTWORK
             );
-        if check_copper_geometry
-            && !matches!(
-                id,
-                board::arc::SET_ARCS
-                    | board::reference_check::CHECK
-                    | board::plane_zone::PREVIEW_PLANE_ZONE
-                    | board::plane_zone::APPLY_PLANE_ZONE
-                    | board::arc::TRANSFORM_ARCS
-                    | board::round_corners::ROUND_CORNERS
-                    | CHECK_DESIGN
-                    | REFILL_ZONES
-                    | UNFILL_ZONES
-                    | board::fill::INSPECT_FILL
-                    | board::power::TRACK_CAPACITY
-                    | board::power::VOLTAGE_DROP
-                    | board::clipboard::COPY
-                    | board::clipboard::CUT
-                    | board::clipboard::PASTE
-                    | board::clipboard::DELETE
-                    | board::movement::MOVE_ITEMS
-                    | board::route_quality::ROUTE_QUALITY
-                    | board::placement_report::PLACEMENT_REPORT
-                    | board::region::INSPECT_REGION
-                    | board::matching_objects::FIND_MATCHING
-                    | board::route_length::MEASURE_ROUTES
-                    | board::route::PLAN_ROUTE
-                    | board::class_rules::ROUTE_RULES
-                    | board::circular_guide::INSPECT_GUIDES
-                    | board::circular_guide::ROUTE_GUIDE
-                    | board::radius_route::ROUTE_RADIUS
-                    | ADD_TRACKS
-                    | ADD_VIA
-                    | ADD_VIA_ARRAY
-                    | MOVE_TRACKS
-                    | RESHAPE_TRACKS
-                    | REPLACE_TRACK_PATH
-                    | SET_TRACK_WIDTH
-                    | SET_VIA_SIZE
-                    | SET_VIA_NET
-                    | DELETE_TRACKS
-                    | board::matching_groups::report::REPORT
-                    | board::route_length::MEASURE_SIGNAL_PATH
-                    // Preparation refuses rules that could affect copper and accepts the others.
-                    | SET_RULES
-            )
+        if board::arc::lacks_support(id)
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -9001,6 +9378,10 @@ impl Session {
                 | board::zones::ADD_ZONE
                 | board::zones::SET_ZONE
                 | board::zones::DELETE_ZONES
+                | board::zones::reshape::SPLIT_ZONE
+                | board::zones::reshape::MERGE_ZONES
+                | board::zones::reshape::SUBTRACT_FROM_ZONE
+                | board::zones::reshape::COPY_ZONE
                 | ADD_DRAWING
                 | SET_DRAWING
                 | DELETE_DRAWING
@@ -9027,6 +9408,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::placement_report::PLACEMENT_REPORT
+                | board::model_states::INSPECT_MODEL_STATES
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
                 | board::impedance::ESTIMATE_IMPEDANCE
@@ -9045,7 +9427,9 @@ impl Session {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | TUNE_TRACK_LENGTH
+                | TUNE_PAIR_LENGTH
                 | ROUTE_PAIR
+                | ROUTE_BUNDLE
                 | board::radius_route::ROUTE_RADIUS
                 | board::circular_guide::ROUTE_GUIDE
                 | MERGE_TRACKS
@@ -9124,6 +9508,7 @@ impl Session {
                 | nets::SHEET_OVERVIEW
                 | page_references::SET
                 | page_references::LIST
+                | schematic_pdf::EXPORT_PDF
                 | net_labels::bus::INSPECT
                 | buses::DRAW
                 | buses::SET
@@ -9253,6 +9638,7 @@ impl Session {
                     named_graph: Arc::default(),
                     asset_payloads: Arc::default(),
                     model_storage: Arc::default(),
+                    rejected_model_assets: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     via_contacts: Arc::default(),
@@ -9314,6 +9700,9 @@ impl Session {
             page_references::SET => self.set_page_references(params)?,
             page_references::LIST => {
                 self.page_references_query(params)?;
+            }
+            schematic_pdf::EXPORT_PDF => {
+                self.schematic_pdf_report(params)?;
             }
             nets::SHEET_OVERVIEW => {
                 self.sheet_overview_query(params)?;
@@ -9484,10 +9873,7 @@ impl Session {
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
             PLACE_ASSIGNED_FOOTPRINT => self.place_assigned_footprint(params)?,
-            PLACE_ASSIGNED_FOOTPRINTS => {
-                let candidate = self.preview_footprint_placement(params)?;
-                self.change((*candidate).clone())?;
-            }
+            PLACE_ASSIGNED_FOOTPRINTS => self.place_assigned_footprints(params)?,
             PLACE_FOOTPRINT => self.place_footprint(params)?,
             board::padstack::SET_PAD_PROPERTIES => self.set_pad_properties(params)?,
             SET_FOOTPRINT_TRANSFORM => {
@@ -9537,6 +9923,9 @@ impl Session {
             SET_SILKSCREEN => self.set_silkscreen(params)?,
             board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => {
                 self.edit_zone(id, params)?;
+            }
+            _ if board::zones::reshape::handles(id) => {
+                self.reshape_zones(id, params)?;
             }
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => {
                 self.edit_board_drawing(id, params)?;
@@ -9608,6 +9997,9 @@ impl Session {
             board::placement_report::PLACEMENT_REPORT => {
                 self.placement_report_query(params)?;
             }
+            board::model_states::INSPECT_MODEL_STATES => {
+                self.inspect_model_states(params)?;
+            }
             board::route_length::MEASURE_ROUTES => {
                 self.measure_routes_query(params)?;
             }
@@ -9673,9 +10065,17 @@ impl Session {
                 self.validate_project_command(id, params)?;
                 self.tune_track_length(params)?;
             }
+            TUNE_PAIR_LENGTH => {
+                self.validate_project_command(id, params)?;
+                self.tune_pair_length(params)?;
+            }
             ROUTE_PAIR => {
                 self.validate_project_command(id, params)?;
                 self.route_pair(params)?;
+            }
+            ROUTE_BUNDLE => {
+                self.validate_project_command(id, params)?;
+                self.route_bundle(params)?;
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
@@ -10064,7 +10464,8 @@ impl Session {
     /// Place one footprint per component, pinning its exact physical definition and validating
     /// the terminal-to-pad bijection before changing state. Legacy two-pad callers retain their
     /// original encoding. Supplying both mapping forms, an incomplete mapping, or a placement
-    /// that disagrees with an existing independent assignment is refused.
+    /// that disagrees with an existing independent assignment is refused, as is a placement
+    /// whose pads would join two nets (the rule footprint moves apply).
     fn place_footprint(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -10120,7 +10521,9 @@ impl Session {
         {
             return Err(CommandError::InvalidParams("placement conflicts with the pinned assignment; use pcb.place_assigned_footprint".into()));
         }
+        let placed = std::collections::BTreeSet::from([format!("footprint-{}", footprint.id)]);
         Arc::make_mut(&mut project.board).append(footprint).map_err(|error| CommandError::InvalidParams(error.into()))?;
+        board::assignment::refuse_placement_short(&project, &placed)?;
         self.change(project)?;
         Ok(())
     }
@@ -10207,23 +10610,11 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_from_snapshot_with_contacts(
-            source,
-            revision,
-            defer_net_reconciliation,
-            relation_stage,
-            project,
-            reconcile,
-            refuse,
-            None,
-            false,
-        )
+        Self::prepare_change_from_snapshot_with_contacts(source, revision, defer_net_reconciliation, relation_stage, project, reconcile, refuse, None)
     }
 
     /// Variant of [`Self::prepare_change_from_snapshot`] that passes precomputed final copper
     /// contacts from a budgeted `CopperEditJob` into relation island checking.
-    /// `allow_unchanged_arcs` accepts other edits beside an unchanged set of circular arcs; only
-    /// a copper job whose candidate passed its arc-aware checks may set it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_change_from_snapshot_with_contacts(
         source: Option<&Arc<Project>>,
@@ -10234,17 +10625,9 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
         refuse: impl FnOnce(&board::relations::Disclosure) -> Result<(), CommandError>,
         contacts: Option<board::relations::islands::Contacts<'_>>,
-        allow_unchanged_arcs: bool,
     ) -> Result<(Project, u64), CommandError> {
         use board::relations::{RelationInput, RelationStage};
-        let (mut project, highest) = Self::prepare_core_from_snapshot_with_arc_policy(
-            source,
-            defer_net_reconciliation,
-            relation_stage,
-            project,
-            allow_unchanged_arcs,
-            reconcile,
-        )?;
+        let (mut project, highest) = Self::prepare_core_from_snapshot(source, defer_net_reconciliation, project, reconcile)?;
         let outer = relation_stage == RelationStage::Outer;
         if outer {
             let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
@@ -10254,7 +10637,6 @@ impl Session {
                 (revision + 1).max(highest),
                 &RelationInput::default(),
                 contacts,
-                allow_unchanged_arcs,
                 false,
             )?)?;
         }
@@ -10303,12 +10685,11 @@ impl Session {
         project: &mut Project,
         revision: u64,
         input: &board::relations::RelationInput,
-        allow_unchanged_arcs: bool,
     ) -> Result<board::relations::Disclosure, CommandError> {
-        Self::finalize_relations_with_contacts(previous, project, revision, input, None, allow_unchanged_arcs, false)
+        Self::finalize_relations_with_contacts(previous, project, revision, input, None, false)
     }
 
-    /// Finalize relation verification, locked-track checks, and arc/teardrop guards on a
+    /// Finalize relation verification, locked-track checks, and the teardrop guard on a
     /// prepared snapshot, optionally reusing precomputed copper-contact islands from a
     /// budgeted edit job instead of rebuilding them on the commit thread.
     pub(crate) fn finalize_relations_with_contacts(
@@ -10317,7 +10698,6 @@ impl Session {
         revision: u64,
         input: &board::relations::RelationInput,
         contacts: Option<board::relations::islands::Contacts<'_>>,
-        allow_unchanged_arcs: bool,
         allow_regeneration: bool,
     ) -> Result<board::relations::Disclosure, CommandError> {
         use board::relations;
@@ -10331,14 +10711,6 @@ impl Session {
             && let Some(previous) = previous
         {
             board::track::protect_locked(previous, project)?;
-            if !allow_unchanged_arcs
-                && !previous.board.arcs.is_empty()
-                && !Arc::ptr_eq(&previous.board, &project.board)
-                && previous.board.arcs == project.board.arcs
-                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
-            {
-                return Err(relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null));
-            }
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
@@ -10351,31 +10723,19 @@ impl Session {
         Ok(disclosure)
     }
 
-    /// Shared pre-relation preparation and reconciliation against an immutable previous snapshot,
-    /// with an explicit unchanged-arc policy. The candidate may not regenerate teardrops. Only
-    /// the already-validated arc-aware move, clipboard and route paths may allow other edits
-    /// alongside an unchanged set of arcs.
-    fn prepare_core_from_snapshot_with_arc_policy(
+    /// Shared pre-relation preparation and reconciliation against an immutable previous snapshot.
+    /// The candidate may not regenerate teardrops.
+    fn prepare_core_from_snapshot(
         previous: Option<&Arc<Project>>,
         defer_net_reconciliation: bool,
-        relation_stage: board::relations::RelationStage,
         project: Project,
-        allow_unchanged_arcs: bool,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
         #[cfg(test)]
         annotation::tests::count_work(|work| work.preparations += 1);
         #[cfg(test)]
         pin_functions::FULL_PREPARATIONS.set(pin_functions::FULL_PREPARATIONS.get() + 1);
-        Self::prepare_change_with_reconcile(
-            previous.map(Arc::as_ref),
-            defer_net_reconciliation,
-            relation_stage,
-            project,
-            allow_unchanged_arcs,
-            false,
-            reconcile,
-        )
+        Self::prepare_change_with_reconcile(previous.map(Arc::as_ref), defer_net_reconciliation, project, false, reconcile)
     }
 
     /// Validate a private candidate against its source up through net reconciliation, without
@@ -10385,32 +10745,20 @@ impl Session {
     pub(crate) fn prepare_change_before_regeneration(
         source: Option<&Project>,
         defer_net_reconciliation: bool,
-        relation_stage: board::relations::RelationStage,
         project: Project,
         allow_regeneration: bool,
     ) -> Result<(Project, u64), CommandError> {
-        Self::prepare_change_with_reconcile(
-            source,
-            defer_net_reconciliation,
-            relation_stage,
-            project,
-            false,
-            allow_regeneration,
-            Project::reconcile_nets,
-        )
+        Self::prepare_change_with_reconcile(source, defer_net_reconciliation, project, allow_regeneration, Project::reconcile_nets)
     }
 
     /// Shared preparation up through the command's net reconciliation rule.
     fn prepare_change_with_reconcile(
         source: Option<&Project>,
         defer_net_reconciliation: bool,
-        relation_stage: board::relations::RelationStage,
         mut project: Project,
-        allow_unchanged_arcs: bool,
         allow_regeneration: bool,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
-        use board::relations::{self, RelationStage};
         phase_timing::timed("pin_bounds", || {
             if !source.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
                 for (index, sheet) in project.sheets.iter().enumerate() {
@@ -10437,18 +10785,6 @@ impl Session {
                 Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
             }
             board::track::protect_locked(previous, &project)?;
-            if !allow_unchanged_arcs
-                && !previous.board.arcs.is_empty()
-                && !Arc::ptr_eq(&previous.board, &project.board)
-                && previous.board.arcs == project.board.arcs
-                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
-            {
-                return Err(if relation_stage == RelationStage::Outer && (previous.board.relations.is_some() || project.board.relations.is_some()) {
-                    relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null)
-                } else {
-                    CommandError::Unavailable(board::arc::UNSUPPORTED.into())
-                });
-            }
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
@@ -10552,18 +10888,7 @@ impl Session {
     /// Stage 1 has no placement outputs. Reconcile native state, finalize reference rows, and
     /// check the exact candidate before any edit or approval can publish it.
     fn prepare_with(&self, project: Project, input: &board::relations::RelationInput) -> Result<board::relations::Prepared, CommandError> {
-        self.prepare_with_arc_policy(project, input, false)
-    }
-
-    /// Reconcile native state, finalize reference rows, and check the exact candidate with an
-    /// explicit unchanged-arc policy for already-validated move and clipboard paths.
-    fn prepare_with_arc_policy(
-        &self,
-        project: Project,
-        input: &board::relations::RelationInput,
-        allow_unchanged_arcs: bool,
-    ) -> Result<board::relations::Prepared, CommandError> {
-        self.prepare_with_arc_policy_and_reconcile(project, input, allow_unchanged_arcs, Project::reconcile_nets)
+        self.prepare_with_reconcile(project, input, Project::reconcile_nets)
     }
 
     /// Variant of [`Self::prepare_with`] that runs a caller-supplied net reconciliation step
@@ -10574,39 +10899,18 @@ impl Session {
         input: &board::relations::RelationInput,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<board::relations::Prepared, CommandError> {
-        self.prepare_with_arc_policy_and_reconcile(project, input, false, reconcile)
-    }
-
-    /// Shared preparation with both an unchanged-arc policy and a caller-supplied net
-    /// reconciliation step.
-    fn prepare_with_arc_policy_and_reconcile(
-        &self,
-        project: Project,
-        input: &board::relations::RelationInput,
-        allow_unchanged_arcs: bool,
-        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
-    ) -> Result<board::relations::Prepared, CommandError> {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
         let (mut project, highest) = phase_timing::timed("core", || {
-            Self::prepare_core_from_snapshot_with_arc_policy(
-                self.project.as_ref(),
-                self.defer_net_reconciliation,
-                self.relation_stage,
-                project,
-                allow_unchanged_arcs,
-                reconcile,
-            )
+            Self::prepare_core_from_snapshot(self.project.as_ref(), self.defer_net_reconciliation, project, reconcile)
         })?;
         self.embed_new_model_pins(&mut project);
         let previous = self.project.as_deref().filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if outer {
-            phase_timing::timed("relations", || {
-                Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input, allow_unchanged_arcs)
-            })?
+            phase_timing::timed("relations", || Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input))?
         } else {
             relations::Disclosure::default()
         };
@@ -10628,8 +10932,8 @@ impl Session {
         Ok(relations::Prepared { snapshot: project, highest, digest, disclosure })
     }
 
-    /// The compatibility guard still rejects all other board changes when it cannot revalidate
-    /// existing arc or teardrop geometry. Reference intent, the dimension follow setting and
+    /// The teardrop guard rejects all other board changes, because it cannot revalidate
+    /// existing teardrop geometry. Reference intent, the dimension follow setting and
     /// parallel run limits do not affect physical copper, so compare the complete candidate with
     /// only those fields temporarily restored to their old values. Saving a first limit also
     /// writes board defaults; they count as unchanged while they equal the built-in ones.
@@ -10678,7 +10982,7 @@ impl Session {
     /// A preview's private session captures one prepared candidate; ordinary callers publish
     /// without acquiring or accepting approval.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
-        self.change_with_options(project, [], false)
+        self.change_with_native_poses(project, [])
     }
 
     /// Prepare a candidate with caller-supplied anchor relocations without publishing it.
@@ -10730,43 +11034,19 @@ impl Session {
         Ok(())
     }
 
-    /// Carry validated native pose selections (including unchanged align anchors) to
-    /// review only. Direct and Raw commands retain the ordinary preparation path.
+    /// Shared publication and preview capture. Carry validated native pose selections (including
+    /// unchanged align anchors) to review only. Direct and Raw commands retain the ordinary
+    /// preparation path.
     fn change_with_native_poses(&mut self, project: Project, poses: impl IntoIterator<Item = u64>) -> Result<(), CommandError> {
-        self.change_with_options(project, poses, false)
-    }
-
-    /// Publish a clipboard candidate that has already validated arc geometry and its effects.
-    /// Unrelated callers still use `change` and reject edits alongside unchanged arcs.
-    fn change_with_checked_arcs(&mut self, project: Project) -> Result<(), CommandError> {
-        self.change_with_options(project, [], true)
-    }
-
-    /// Publish a move candidate that has already validated arc geometry and carries explicit
-    /// native pose selections to relation review when present.
-    fn change_with_checked_arcs_and_poses(&mut self, project: Project, poses: impl IntoIterator<Item = u64>) -> Result<(), CommandError> {
-        self.change_with_options(project, poses, true)
-    }
-
-    /// Shared publication / preview capture path supporting optional native pose selections and
-    /// validated unchanged-arc edits.
-    fn change_with_options(
-        &mut self,
-        project: Project,
-        poses: impl IntoIterator<Item = u64>,
-        allow_unchanged_arcs: bool,
-    ) -> Result<(), CommandError> {
         if let Some((mut input, prior)) = self.relation_capture.take() {
             if prior.is_some() {
                 return Err(CommandError::InvalidParams("preview intent attempted more than one publication".into()));
             }
             input.explicit_poses.extend(poses);
-            let prepared = self.prepare_with_arc_policy(project, &input, allow_unchanged_arcs)?;
+            let prepared = self.prepare_with(project, &input)?;
             self.relation_capture = Some((input, Some(prepared)));
         } else {
-            let prepared = phase_timing::timed("prepare", || {
-                self.prepare_with_arc_policy(project, &board::relations::RelationInput::default(), allow_unchanged_arcs)
-            })?;
+            let prepared = phase_timing::timed("prepare", || self.prepare_with(project, &board::relations::RelationInput::default()))?;
             prepared.disclosure.require_no_decisions()?;
             phase_timing::timed("publish", || self.publish(prepared));
         }
@@ -10935,9 +11215,9 @@ pub fn is_document_preview(id: &str, params: &Value) -> bool {
 }
 
 /// Whether a command's reply names the objects it created: `pcb.add_tracks`, `pcb.add_via`,
-/// `pcb.add_zone` and `pcb.add_drawing`.
+/// `pcb.add_zone`, `pcb.add_drawing` and the commands that split, merge, cut and copy zones.
 fn returns_created_ids(id: &str) -> bool {
-    matches!(id, ADD_TRACKS | ADD_VIA | board::zones::ADD_ZONE | ADD_DRAWING)
+    matches!(id, ADD_TRACKS | ADD_VIA | board::zones::ADD_ZONE | ADD_DRAWING) || board::zones::reshape::handles(id)
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:
