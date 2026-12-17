@@ -431,7 +431,7 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
     let clearance = units::edit_label(350_001, h.state().preferences.units);
     h.get_by_label(&format!("Priority 19 · Solid connection · Clearance: {clearance}"));
     let width = units::edit_label(pcbcraft_engine::board::zones::DEFAULT_MIN_WIDTH_NM, h.state().preferences.units);
-    h.get_by_label(&format!("Minimum width: {width}"));
+    h.get_by_label(&format!("Minimum copper width: {width}"));
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     replace_option(&mut h, "priority", "Priority", "1001");

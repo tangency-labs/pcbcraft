@@ -146,13 +146,16 @@ A pad that one spoke reaches still joins the zone, and DRC reports it as
 gets no copper from the zone, and its airwire stays. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
-**Minimum width** in zone Properties (`min_width_nm`, 0.15 mm in a new zone) removes
+**Minimum copper width** in zone Properties (`min_width_nm`, 0.15 mm in a new zone) removes
 every part of the fill narrower than that width. Each island is shrunk by half
-the width, grown back by the same distance and clipped to the island, so copper
-never moves toward an obstacle. Necks, slivers and spikes narrower than the
-width disappear, which also removes the narrow strips and near-folded corners
-that fabrication export refuses (see below). A removed neck can split an island
-in two; an island with no part that wide is removed with reason
+the width and grown back by the same distance. For complex islands, the
+engine checks the offset curves against the original boundaries and verifies
+that the result stays within the island. If those checks are inconclusive,
+it uses the general offset calculation and clips the result to the island.
+Necks, slivers and spikes narrower than the width disappear, which also removes
+the narrow strips and near-folded corners that fabrication export refuses
+(see below). A removed neck can split an island in two. An island with no
+part that wide is removed with reason
 `minimum_width`. Convex corners of the fill become arcs of half the width;
 wider copper and inside corners are unchanged. Thermal spokes narrower than the
 minimum width are removed as well, so keep the spoke width at least as large.
@@ -248,11 +251,18 @@ first attempt that succeeds. The fill is reported unavailable when both retries
 fail, when the kernel refuses to grow a cut, or when a retry fails with a
 different error; that error is reported with the original refusal.
 
-Native calculation uses the bounded snapshot worker pool. Browser fill and
-analytic zone checking use disposable same-build Web Workers, with cancellation,
-a 30-second timeout and no foreground geometry fallback. Worker failure leaves
-fill unavailable until another edit or explicit refill. These bounds do not
-promise a maximum duration for an individual native kernel operation.
+Native calculation uses the bounded snapshot worker pool. Independent work
+on equal-priority zones, clearance expansions and thermal spokes can run
+concurrently in a shared pool of up to 32 workers, limited by the logical CPUs
+available to the process. The engine collects results in fill order before
+processing lower priorities. If the pool is unavailable, it runs the same
+operations sequentially.
+
+Browser fill and analytic zone checking use disposable same-build Web Workers,
+with cancellation, a 30-second timeout and no foreground geometry fallback.
+Worker failure leaves fill unavailable until another edit or explicit refill.
+These bounds do not promise a maximum duration for an individual native kernel
+operation.
 
 ## Fabrication output
 
@@ -304,7 +314,7 @@ lie on the problem.
 DRC checks Gerber conversion for every retained island in the placement
 origin's frame and reports refusals as `zone_fabrication` findings. An export
 setup that specifies a different origin can shift rounding at half-nanometre
-ties. While the zone's **Minimum width** is 0, both the refusal and the finding
+ties. While the zone's **Minimum copper width** is 0, both the refusal and the finding
 suggest setting it, which removes such strips and corners from the fill.
 Changing the zone or moving nearby copper can remove them too. Processing may move
 each coordinate by 0.5 µm and must still leave 1 µm between edges that do not

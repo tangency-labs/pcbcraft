@@ -251,6 +251,11 @@ fn read_resolved<T>(
     decode_packed(&bytes).map(|packed| (packed.project, None))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod power_cut_guest;
+#[cfg(test)]
+mod power_loss;
+
 #[cfg(test)]
 mod tests {
     use super::*;

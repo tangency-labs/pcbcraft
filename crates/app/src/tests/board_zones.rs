@@ -893,19 +893,19 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     let revision = h.state().session.revision();
     let width = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.min_width_nm;
     assert_eq!(width(&h), 150_000);
-    h.get_by_role_and_label(Role::CheckBox, "Minimum width").scroll_to_me();
+    h.get_by_role_and_label(Role::CheckBox, "Minimum copper width").scroll_to_me();
     h.run();
     for (step, expected) in [(1, 0), (2, 150_000)] {
-        h.get_by_role_and_label(Role::CheckBox, "Minimum width").click();
+        h.get_by_role_and_label(Role::CheckBox, "Minimum copper width").click();
         h.run();
         assert_eq!(h.state().session.revision(), revision + step);
         assert_eq!(width(&h), expected);
     }
-    h.get_by_role_and_label(Role::TextInput, "Minimum width").scroll_to_me();
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").scroll_to_me();
     h.run();
-    h.get_by_role_and_label(Role::TextInput, "Minimum width").click();
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").click();
     h.run();
-    h.get_by_role_and_label(Role::TextInput, "Minimum width").type_text("0.2 mm");
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.2 mm");
     h.run();
     h.key_press(Key::Enter);
     h.run();
@@ -914,9 +914,9 @@ fn zone_minimum_width_enables_edits_and_undoes() {
     assert_eq!(h.state().session.revision(), revision + 3);
     let warning = pcbcraft_engine::board::zones::SettingWarning::MinWidthExceedsSpokeWidth.message();
     assert!(h.query_by_label(warning).is_none(), "0.2 mm keeps the 0.3 mm spokes");
-    h.get_by_role_and_label(Role::TextInput, "Minimum width").click();
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").click();
     h.run();
-    h.get_by_role_and_label(Role::TextInput, "Minimum width").type_text("0.4 mm");
+    h.get_by_role_and_label(Role::TextInput, "Minimum copper width").type_text("0.4 mm");
     h.run();
     h.key_press(Key::Enter);
     h.run();

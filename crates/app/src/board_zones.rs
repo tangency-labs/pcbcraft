@@ -437,6 +437,8 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
     pending || waiting
 }
 
+const MINIMUM_COPPER_WIDTH: &str = "Minimum copper width";
+
 /// Clear transient input when the generator first opens or chooses a different layer.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
@@ -449,7 +451,7 @@ pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
         ("Thermal gap", "thermal_gap"),
         ("Spoke width", "spoke_width"),
         ("Unconnected island area limit", "unconnected_island_area_limit"),
-        ("Minimum width", "minimum_width"),
+        (MINIMUM_COPPER_WIDTH, "minimum_width"),
     ] {
         discard_zone_length(ui, (label, &format!("{handle}:{suffix}")));
     }
@@ -463,18 +465,18 @@ fn minimum_width(ui: &mut egui::Ui, handle: &str, width_nm: &mut i64, unit: pcbc
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     let key = format!("{handle}:minimum_width");
     let mut enabled = *width_nm != 0;
-    let toggle = controls::checkbox(ui, &mut enabled, "Minimum width");
+    let toggle = controls::checkbox(ui, &mut enabled, MINIMUM_COPPER_WIDTH)
+        .on_hover_text("Removes copper strips narrower than this width from the pour. Removing a narrow connection can leave an isolated island.");
     automation::publish(ui, &toggle, format!("{handle}:minimum_width_enabled"));
     if !enabled {
         if *width_nm != 0 {
-            discard_zone_length(ui, ("Minimum width", &key));
+            discard_zone_length(ui, (MINIMUM_COPPER_WIDTH, &key));
         }
         *width_nm = 0;
         return false;
     }
     let current = if *width_nm == 0 { DEFAULT_MIN_WIDTH_NM } else { *width_nm };
-    ui.label("Minimum width");
-    let (next, waiting) = zone_length(ui, ("Minimum width", &key), current, unit, source);
+    let (next, waiting) = zone_length(ui, (MINIMUM_COPPER_WIDTH, &key), current, unit, source);
     *width_nm = next.unwrap_or(current);
     waiting
 }

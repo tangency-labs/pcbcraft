@@ -157,7 +157,7 @@
     ]
   },
   "zones": [
-    {"id":"baa1ee87-be23-4020-91a0-b203d26d87c0","layers":["9c91fe9a-e975-499e-a688-c35c9a3fd8f9","de44fb46-377d-4de8-ae39-05e55a9213cd"],"net":"c236cade-583f-49b2-90d5-a4535998b759","points":[{"x_nm":-20000000,"y_nm":-13000000},{"x_nm":20000000,"y_nm":-13000000},{"x_nm":20000000,"y_nm":13000000},{"x_nm":-20000000,"y_nm":13000000}],"options":{"priority":0,"thermal_gap_nm":300000,"spoke_width_nm":300000,"connection":"solid","min_island_area_nm2":0,"remove_unconnected_islands":true,"min_width_nm":200000}}
+    {"id":"baa1ee87-be23-4020-91a0-b203d26d87c0","layers":["9c91fe9a-e975-499e-a688-c35c9a3fd8f9","de44fb46-377d-4de8-ae39-05e55a9213cd"],"net":"c236cade-583f-49b2-90d5-a4535998b759","points":[{"x_nm":-21500000,"y_nm":-14500000},{"x_nm":21500000,"y_nm":-14500000},{"x_nm":21500000,"y_nm":14500000},{"x_nm":-21500000,"y_nm":14500000}],"options":{"priority":0,"thermal_gap_nm":300000,"spoke_width_nm":300000,"connection":"solid","min_island_area_nm2":0,"remove_unconnected_islands":true,"min_width_nm":200000}}
   ],
   "tracks": [
     {"id":"049366fc-b416-4406-9f61-2885350ed60c","layer":"de44fb46-377d-4de8-ae39-05e55a9213cd","width_nm":350000,"start":{"x_nm":-2800000,"y_nm":7800000},"end":{"x_nm":-8400000,"y_nm":2200000}}
@@ -736,10 +736,10 @@
     {"id":240,"component":35,"definition":"sm04b-srss-tb","definition_revision":1,"library":"sensor-demo","mapping":{"1":"1","2":"2","3":"3","4":"4"},"unconnected_pads":["MP1","MP2"],"x_nm":-17950000,"y_nm":-6500000,"rotation":270}
 
     ,
-    {"id":242,"component":8,"definition":"header-1x05-254","definition_revision":1,"library":"sensor-demo","mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5"},"x_nm":-13000000,"y_nm":11000000,"rotation":90}
+    {"id":242,"component":8,"definition":"header-1x05-254","definition_revision":1,"library":"sensor-demo","mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5"},"x_nm":-13000000,"y_nm":11000000,"rotation":90,"reference_offset":{"x_nm":2000000,"y_nm":8000000},"reference_text":{"rotation":270}}
 
     ,
-    {"id":244,"component":10,"definition":"mini-swd","definition_revision":1,"library":"sensor-demo","mapping":{"1":"1","10":"10","2":"2","3":"3","4":"4","5":"5","6":"6","7":"7","8":"8","9":"9"},"x_nm":5000000,"y_nm":-9500000}
+    {"id":244,"component":10,"definition":"mini-swd","definition_revision":1,"library":"sensor-demo","mapping":{"1":"1","10":"10","2":"2","3":"3","4":"4","5":"5","6":"6","7":"7","8":"8","9":"9"},"x_nm":5000000,"y_nm":-9500000,"reference_offset":{"x_nm":5000000,"y_nm":4000000},"reference_text":{"rotation":0}}
 
     ,
     {"id":245,"component":37,"definition":"resistor-0603","definition_revision":4,"library":"basic-components","mapping":{"1":"1","2":"2"},"x_nm":11000000,"y_nm":2500000}
