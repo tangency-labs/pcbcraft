@@ -894,3 +894,22 @@ fn kernel_error(error: solidcore::SolidError) -> GeometryError {
 
 #[cfg(test)]
 mod tests;
+
+/// Tangency points and center for a sketch round at the origin, in nanometers.
+/// The shared SolidCraft sketch construction works in millimeters. Return offsets
+/// so board translation never affects the precision of a small radius.
+pub fn corner_round(previous: [i64; 2], next: [i64; 2], radius_nm: i64) -> Option<[[i64; 2]; 3]> {
+    use cad_values::Vec3;
+    let mm = |[x, y]: [i64; 2]| Vec3::new(x as f64 / 1e6, y as f64 / 1e6, 0.);
+    let (a, b) = (mm(previous), mm(next));
+    let r = radius_nm as f64 / 1e6;
+    let ([start, _, end], trim) = cad_geom::constraint::values::corner_round(Vec3::new(0., 0., 0.), a, b, r).ok()?;
+    let length = a.x.hypot(a.y);
+    if trim >= length || trim >= b.x.hypot(b.y) {
+        return None;
+    }
+    // The center is one radius along the inward normal at the first tangent.
+    let k = (a.x * b.y - a.y * b.x).signum() * r / length;
+    let center = Vec3::new(start.x - a.y * k, start.y + a.x * k, 0.);
+    Some([start, center, end].map(|v| [(v.x * 1e6).round() as i64, (v.y * 1e6).round() as i64]))
+}

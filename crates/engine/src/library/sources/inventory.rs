@@ -25,6 +25,35 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    /// A temporary lookup for editing a project copy. The session and publication
+    /// catalog never acquire these sources. Keep normal conflict quarantine.
+    pub fn draft_catalog(&self, registered: &Catalog) -> Catalog {
+        let mut catalog = registered.clone();
+        let mut groups = BTreeMap::<String, Vec<Item>>::new();
+        for entry in self.entries() {
+            groups.entry(entry.item.key.library.clone()).or_default().push(entry.item.clone());
+        }
+        for (library, items) in groups {
+            catalog.sources.insert(
+                format!("project:{library}"),
+                Arc::new(super::NativeSource {
+                    name: self.library_name(&library).to_owned(),
+                    library,
+                    items,
+                    license: String::new(),
+                    assertions: Vec::new(),
+                    problems: Vec::new(),
+                    rejected: Vec::new(),
+                    documents: Default::default(),
+                    reference_images: Default::default(),
+                    model_reader: None,
+                }),
+            );
+        }
+        catalog.rebuild_conflicts();
+        catalog
+    }
+
     /// Collect the same dependency closure as native Save, including unselected packages and
     /// accepted board history. Unreferenced definition-cache entries are deliberately excluded.
     pub fn from_project(project: &Project) -> Result<Self, String> {

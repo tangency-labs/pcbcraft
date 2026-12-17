@@ -1888,6 +1888,11 @@ fn a_eco_compat_exact_base_command_contracts() {
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            // Final pose is optional for single assigned placement (#841).
+            crate::PLACE_ASSIGNED_FOOTPRINT => {
+                assert_eq!(props.remove("rotation"), Some(json!({"type":"integer","minimum":0,"maximum":359})));
+                assert_eq!(props.remove("side"), Some(json!({"type":"string","enum":["front","back"]})));
+            }
             // Composed pin-number column list and optional separator (#916).
             crate::library::sources::PREVIEW_PIN_TABLE => {
                 let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
@@ -1915,6 +1920,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             board::track::ADD_TRACKS => {
                 assert!(props.remove("remove_loops").is_some());
+                // The optional corner radius of a new route (#910).
+                assert_eq!(props.remove("corner_radius_nm"), Some(json!({"type": "integer", "minimum": 1, "maximum": 100_000_000})));
                 assert!(props.remove("dry_run").is_some());
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
@@ -1922,6 +1929,12 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
                 assert!(props.remove("dry_run").is_some());
+            }
+            // The placement catalog now includes both larger bundled chip capacitors.
+            crate::PLACE_FOOTPRINT => {
+                let definitions = props["definition"]["enum"].as_array_mut().unwrap();
+                assert_eq!(definitions.pop(), Some(json!("capacitor-1206")));
+                assert_eq!(definitions.pop(), Some(json!("capacitor-0805")));
             }
             // Optional report paging (#276), drill-spacing (#906) and solder mask sliver (#1217)
             // inputs; every other check field is unchanged.

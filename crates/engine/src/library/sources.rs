@@ -47,7 +47,7 @@ pub const LIST: &str = "library.list_sources";
 pub const SEARCH: &str = "library.search";
 /// Inspect later loaded revisions without changing project pins or history.
 pub const AVAILABLE_REVISIONS: &str = "library.available_revisions";
-/// Review selected instances' non-geometric updates without editing the project.
+/// Review selected instances' updates that keep every connection, without editing the project.
 pub const PREVIEW_ADOPTION: &str = "library.preview_adoption";
 /// Advance selected instances' immutable pins in one revision-checked edit.
 pub const APPLY_ADOPTION: &str = "library.apply_adoption";
@@ -287,13 +287,13 @@ pub(crate) const COMMANDS: [Command; 22] = [
     Command {
         id: PREVIEW_ADOPTION,
         title: "Preview library adoption",
-        summary: "Review name and default-value changes for selected instances; no project edit.",
+        summary: "Review drawing, name and default-value changes for selected instances; changed connections are refused. No project edit.",
         params: &[ADOPTION_INSTANCES, crate::EXPECTED_REVISION],
     },
     Command {
         id: APPLY_ADOPTION,
         title: "Apply library adoption",
-        summary: "Adopt the selected text-only updates in one project transaction.",
+        summary: "Adopt the reviewed updates in one project transaction.",
         params: &[
             ADOPTION_INSTANCES,
             crate::EXPECTED_REVISION,
@@ -1316,6 +1316,16 @@ impl Catalog {
                 reference_images: BTreeMap::new(),
                 model_reader: None,
             });
+            let source = if super::bundled_files::MODELS.iter().any(|(library, _, _)| *library == id) {
+                source.with_model_reader(move |record| {
+                    super::bundled_model_bytes(record)
+                        .filter(|_| record.library == id)
+                        .map(|bytes| bytes.to_vec())
+                        .ok_or_else(|| "Model is not bundled with this library.".to_owned())
+                })
+            } else {
+                source
+            };
             // Embedded registrations are bounded by this repository's delivery adapter.
             let source_id = format!("bundled-{id}");
             catalog.builtin.insert(source_id.clone());

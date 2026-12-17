@@ -56,6 +56,8 @@ pub enum ToolIcon {
     Rectangle,
     /// Chamfered outline corner glyph (two straight edges joined by a bevel).
     Chamfer,
+    /// Tangent round between sketch lines.
+    Fillet,
     Circle,
     Subsheet,
     Power,
@@ -100,6 +102,8 @@ pub enum ToolIcon {
     Via,
     Zone,
     Pair,
+    /// Several nets routed side by side.
+    TrackGroup,
     Tune,
     Align,
     Drc,
@@ -1979,6 +1983,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         | ToolIcon::Rectangle
         | ToolIcon::Circle
         | ToolIcon::Chamfer
+        | ToolIcon::Fillet
         | ToolIcon::Delete
         | ToolIcon::Fit
         | ToolIcon::ZoomIn
@@ -2043,6 +2048,14 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         ToolIcon::Pair => {
             line(&[(8.0, 42.0), (24.0, 42.0), (40.0, 26.0), (56.0, 26.0)], stroke(4.0, ink));
             line(&[(8.0, 52.0), (28.0, 52.0), (44.0, 36.0), (56.0, 36.0)], stroke(4.0, accent));
+        }
+        ToolIcon::TrackGroup => {
+            for (lane, ink) in [(0.0, ink), (10.0, accent), (20.0, ink)] {
+                line(
+                    &[(8.0, 34.0 + lane), (20.0 + lane * 0.4, 34.0 + lane), (36.0 + lane * 0.4, 18.0 + lane), (56.0, 18.0 + lane)],
+                    stroke(4.0, ink),
+                );
+            }
         }
         ToolIcon::Tune => {
             line(
