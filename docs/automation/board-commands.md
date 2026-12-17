@@ -245,7 +245,9 @@ The rules, in this order, are:
   declared net voltages, for the part categories that have a
   [rating rule](../schematic/voltage-ratings.md). `findings` lists the parts over
   their limit, `not_checked` the parts that could not be compared, each with a
-  `reason`. Unchecked parts do not count as findings or as passes.
+  `reason`. Unchecked parts do not count as findings or as passes. A part over its
+  limit with a pair of nets that could not be compared is in both lists (or in
+  `waived` and `not_checked`).
 
 Two runs on one revision return identical bytes.
 
