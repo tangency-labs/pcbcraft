@@ -8,7 +8,7 @@ use std::{
     io::Write,
     path::PathBuf,
     sync::{
-        OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
@@ -24,7 +24,42 @@ const TRACE: usize = 5;
 
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
+#[cfg(test)]
+#[cfg(unix)]
+pub(crate) fn preview_validity() -> impl Fn() -> bool {
+    let permit = LOGGER.get().unwrap().review_permit().unwrap();
+    move || permit.valid()
+}
+
+/// Connection startup must never wait for disk I/O on the UI thread.
+pub(crate) fn revoke_pending_clear() -> std::io::Result<()> {
+    LOGGER.get().map_or(Ok(()), Logger::revoke_pending_clear)
+}
+
+#[derive(Debug)]
+struct ClearPermit {
+    epoch: u64,
+    scope: Arc<Mutex<u64>>,
+}
+
+impl ClearPermit {
+    fn valid(&self) -> bool {
+        self.scope.try_lock().is_ok_and(|current| *current == self.epoch)
+    }
+
+    /// Hold through every destructive operation, including interrupted-session cleanup.
+    fn begin(&self) -> std::io::Result<std::sync::MutexGuard<'_, u64>> {
+        let mut current = self.scope.lock().map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        if *current != self.epoch {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        *current = current.wrapping_add(1);
+        Ok(current)
+    }
+}
+
 struct Logger {
+    clear_epoch: Arc<Mutex<u64>>,
     tx: SyncSender<Message>,
     path: Option<PathBuf>,
     stderr: AtomicUsize,
@@ -38,10 +73,16 @@ struct Logger {
     backend: OnceLock<&'static str>,
 }
 
+enum Review {
+    Session,
+    All,
+    Clear { expected: String, permit: ClearPermit },
+}
+
 enum Message {
     Event(u128, usize, String),
     Settings(usize, usize),
-    Review { clear: bool, reply: SyncSender<Result<String, &'static str>> },
+    Review { action: Review, reply: SyncSender<Result<String, &'static str>> },
     Shutdown(SyncSender<()>),
 }
 
@@ -93,6 +134,7 @@ pub fn start(storage: Option<PathBuf>, stderr: Option<Level>, file: Option<Level
         start: Instant::now(),
         beat: 0.into(),
         focused: false.into(),
+        clear_epoch: Arc::default(),
         backend: OnceLock::new(),
     };
     let worker = logger.tx.clone();
@@ -154,6 +196,20 @@ fn now() -> u128 {
 }
 
 impl Logger {
+    fn revoke_pending_clear(&self) -> std::io::Result<()> {
+        let mut current = self
+            .clear_epoch
+            .try_lock()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::ResourceBusy, "Local logs are being cleared. Try connecting again shortly."))?;
+        *current = current.wrapping_add(1);
+        Ok(())
+    }
+
+    fn review_permit(&self) -> Option<ClearPermit> {
+        let epoch = *self.clear_epoch.try_lock().ok()?;
+        Some(ClearPermit { epoch, scope: Arc::clone(&self.clear_epoch) })
+    }
+
     fn begin_pass(&self, focused: bool) -> UiPass<'_> {
         self.focused.store(focused, Ordering::Relaxed);
         self.beat.store(self.start.elapsed().as_millis() as u64 + 1, Ordering::Release);
@@ -294,13 +350,16 @@ impl<'a, W: Write> Output<'a, W> {
                     self.configure(stderr, file, false);
                     self.log.applying.store(false, Ordering::Release);
                 }
-                Ok(Message::Review { clear, reply }) => {
+                Ok(Message::Review { action, reply }) => {
                     let result = match (&mut self.disk, &self.log.path) {
-                        (Some(disk), _) => disk.review(clear),
-                        (_, Some(path)) => files::review_closed(path, clear),
+                        (Some(disk), _) => disk.review(action, &self.session),
+                        (_, Some(path)) => files::review_closed(path, action, &self.session),
                         _ => Err(std::io::ErrorKind::NotFound.into()),
                     };
-                    let _ = reply.send(result.map_err(|_| "Could not access local logs. Check permissions and other running windows."));
+                    let _ = reply.send(result.map_err(|e| match e.kind() {
+                        std::io::ErrorKind::InvalidInput => "Logs or access changed. Review again before clearing.",
+                        _ => "Could not access local logs. Check permissions and other running windows.",
+                    }));
                 }
                 Ok(Message::Shutdown(done)) => {
                     self.write(now(), INFO, "session.shutdown");

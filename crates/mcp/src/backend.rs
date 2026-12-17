@@ -841,6 +841,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::STRAIGHTEN_TRACKS
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
+                | pcbcraft_engine::TUNE_PAIR_LENGTH
                 | pcbcraft_engine::ROUTE_PAIR
                 | pcbcraft_engine::ROUTE_BUNDLE
                 | pcbcraft_engine::board::radius_route::ROUTE_RADIUS

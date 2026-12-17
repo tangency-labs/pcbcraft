@@ -12,6 +12,7 @@ fn test_logger(path: PathBuf) -> Logger {
         start: Instant::now(),
         beat: 0.into(),
         focused: false.into(),
+        clear_epoch: Arc::default(),
         backend: OnceLock::new(),
     }
 }
@@ -28,7 +29,7 @@ fn independent_levels_and_identical_lines() {
     out.write(3, TRACE, "console_only");
     out.configure(TRACE, DEBUG, false);
     out.write(4, DEBUG, "both_debug");
-    let text = out.disk.as_mut().unwrap().review(false).unwrap();
+    let text = out.disk.as_mut().unwrap().review(Review::All, "test").unwrap();
     let console = String::from_utf8(out.console).unwrap();
     assert!(text.contains("file_only") && !console.contains("file_only"));
     assert!(console.contains("console_only") && !text.contains("console_only"));
@@ -49,7 +50,7 @@ fn rotation_interruption_review_and_clear() {
         for i in 0..12 {
             disk.append(&format!("1 INFO session=1-1 {} event={i}\n", "x".repeat(60 * 1024))).unwrap();
         }
-        let text = disk.review(false).unwrap();
+        let text = disk.review(Review::All, "test").unwrap();
         assert!(text.contains("event=11") && !text.contains("event=0\n") && text.len() <= 256 * 1024);
         // Drop without a shutdown record.
     }
@@ -57,13 +58,18 @@ fn rotation_interruption_review_and_clear() {
     {
         let mut out = Output::new(&log, WARN, INFO, Vec::new());
         out.configure(WARN, INFO, true);
-        let text = out.disk.as_mut().unwrap().review(false).unwrap();
+        let text = out.disk.as_mut().unwrap().review(Review::All, "test").unwrap();
         assert!(text.contains("event=11") && text.contains("session.interrupted previous=1-1 cause=unknown"));
         out.configure(WARN, 0, false);
     }
-    assert!(files::review_closed(path, false).unwrap().contains("event=11"));
-    assert!(files::review_closed(path, true).unwrap().is_empty());
-    assert!(files::review_closed(path, false).unwrap().is_empty());
+    assert!(files::review_closed(path, Review::All, "test").unwrap().contains("event=11"));
+    let reviewed = files::review_closed(path, Review::All, "test").unwrap();
+    assert!(
+        files::review_closed(path, Review::Clear { expected: reviewed, permit: test_logger(path.into()).review_permit().unwrap() }, "test")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(files::review_closed(path, Review::All, "test").unwrap().is_empty());
     assert!(files::Log::open(path, "3-3").unwrap().1.is_none());
 }
 
@@ -114,7 +120,7 @@ fn rollover_retries_cleanup_without_replacing_the_complete_archive() {
     std::fs::write(path.join("desktop.log"), tail).unwrap();
     std::fs::write(path.join("rollover.pending"), "").unwrap();
     let (mut disk, _) = files::Log::open(path, "2-2").unwrap();
-    assert_eq!(disk.review(false).unwrap(), complete);
+    assert_eq!(disk.review(Review::All, "test").unwrap(), complete);
     assert!(!path.join("rollover.pending").exists());
 }
 
@@ -143,4 +149,106 @@ fn queued_file_settings_take_effect_after_an_older_write_fails() {
         assert_eq!(output.file, level);
         assert!(!log.failed.load(Ordering::Relaxed));
     }
+}
+
+/// The previous archive can coexist with both segments before rollover cleanup starts.
+#[test]
+fn closed_review_does_not_repeat_a_published_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let first = "1 INFO session=1-1 older\n";
+    let last = "2 INFO session=1-1 current\n";
+    let combined = format!("{first}{last}");
+    std::fs::write(path.join("previous.log"), &combined).unwrap();
+    std::fs::write(path.join("desktop.1.log"), first).unwrap();
+    std::fs::write(path.join("desktop.log"), last).unwrap();
+    assert_eq!(files::review_closed(path, Review::All, "2-2").unwrap(), combined);
+    assert_eq!(files::review_closed(path, Review::Session, "1-1").unwrap(), combined);
+    assert_eq!(std::fs::read_to_string(path.join("desktop.log")).unwrap(), last);
+}
+
+/// A later writer can acquire and release the directory before a queued clear runs.
+#[test]
+fn delayed_clear_preserves_another_sessions_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let (mut first, _) = files::Log::open(path, "1-1").unwrap();
+    first.append("1 INFO session=1-1 first\n").unwrap();
+    first.finish().unwrap();
+    drop(first);
+    let snapshot = files::review_closed(path, Review::All, "1-1").unwrap();
+    assert!(files::review_closed(path, Review::Session, "2-2").unwrap().is_empty());
+    let (mut second, _) = files::Log::open(path, "2-2").unwrap();
+    let line = "2 INFO session=2-2 second\n";
+    second.append(line).unwrap();
+    assert_eq!(second.review(Review::Session, "2-2").unwrap(), line);
+    second.finish().unwrap();
+    drop(second);
+    assert_eq!(files::review_closed(path, Review::Session, "1-1").unwrap(), snapshot);
+    let stale =
+        files::review_closed(path, Review::Clear { expected: snapshot.clone(), permit: test_logger(path.into()).review_permit().unwrap() }, "1-1")
+            .unwrap_err();
+    assert_eq!(stale.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(files::review_closed(path, Review::All, "1-1").unwrap(), format!("{snapshot}{line}"));
+    assert_eq!(files::review_closed(path, Review::Session, "2-2").unwrap(), line);
+}
+
+#[test]
+fn connection_revokes_delayed_clear_even_when_history_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let log = test_logger(path.into());
+    let snapshot = "1 INFO session=1-1 retained\n";
+    std::fs::write(path.join("desktop.log"), snapshot).unwrap();
+    let queued = Review::Clear { expected: snapshot.into(), permit: log.review_permit().unwrap() };
+    log.revoke_pending_clear().unwrap();
+    let error = files::review_closed(path, queued, "1-1").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(files::review_closed(path, Review::All, "1-1").unwrap(), snapshot);
+    files::review_closed(path, Review::Clear { expected: snapshot.into(), permit: log.review_permit().unwrap() }, "1-1").unwrap();
+    assert!(files::review_closed(path, Review::All, "1-1").unwrap().is_empty());
+}
+
+#[test]
+fn connection_cannot_open_during_deletion_or_reuse_an_old_preview() {
+    let log = test_logger(PathBuf::new());
+    let preview = log.review_permit().unwrap();
+    log.revoke_pending_clear().unwrap();
+    assert!(!preview.valid());
+    assert!(preview.begin().is_err());
+
+    let refreshed = log.review_permit().unwrap();
+    let deletion = refreshed.begin().unwrap();
+    assert_eq!(log.revoke_pending_clear().unwrap_err().kind(), std::io::ErrorKind::ResourceBusy);
+    assert!(log.review_permit().is_none());
+    drop(deletion);
+    log.revoke_pending_clear().unwrap();
+    assert!(!refreshed.valid());
+}
+
+#[test]
+fn partial_segments_keep_sessions_separate_during_review_and_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let previous = "1 INFO session=A partial";
+    let older = "2 INFO session=B partial";
+    let current = "3 INFO session=C event\n";
+    let review = |id| files::review_closed(path, Review::Session, id).unwrap();
+    std::fs::write(path.join("previous.log"), previous).unwrap();
+    std::fs::write(path.join("desktop.1.log"), older).unwrap();
+    std::fs::write(path.join("desktop.log"), current).unwrap();
+    assert_eq!(review("A"), format!("{previous}\n"));
+    assert_eq!(review("B"), format!("{older}\n"));
+    assert_eq!(review("C"), current);
+
+    let repaired = format!("{older}\n{current}");
+    for archive in [format!("{older}{current}"), repaired.clone()] {
+        std::fs::write(path.join("previous.log"), archive).unwrap();
+        assert_eq!(files::review_closed(path, Review::All, "D").unwrap(), repaired);
+        assert_eq!(review("B"), format!("{older}\n"));
+        assert_eq!(review("C"), current);
+    }
+    let (mut disk, _) = files::Log::open(path, "D").unwrap();
+    assert_eq!(disk.review(Review::Session, "B").unwrap(), format!("{older}\n"));
+    assert_eq!(disk.review(Review::Session, "C").unwrap(), current);
 }

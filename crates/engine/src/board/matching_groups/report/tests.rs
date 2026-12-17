@@ -903,6 +903,32 @@ fn tuning_toward_a_group_checks_the_member_before_the_target() {
     assert_eq!(session.revision(), revision + 1, "only the second route changed the board");
 }
 
+/// `pcb.tune_track_length` refuses a pair member with the board unchanged and points at the pair
+/// tuner: meandering one side alone would add skew and only half its length to the pair's mean.
+#[test]
+fn tuning_one_track_toward_a_pair_member_is_refused() {
+    let (mut session, nets) = pad_nets(3);
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 3_000_000);
+    route(&mut session, &nets[2], 4_500_000);
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    let pair_member = json!({"kind":"pair","pair":pair});
+    let reply = session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"CSI","members":[{"kind":"net","net":nets[2].net},pair_member],
+            "tolerance":{"kind":"absolute","length_nm":100_000}}),
+        )
+        .unwrap();
+    let group = reply["matching_group"]["id"].clone();
+    let track = tracks_above(&session, nets[0].ends[0].y_nm)[0];
+    let revision = session.revision();
+    let error = tune_to_group(&mut session, track, &group, pair_member).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams, "{error}");
+    assert!(error.to_string().contains("pcb.tune_pair_length"), "{error}");
+    assert_eq!(session.revision(), revision, "a refusal changes nothing");
+}
+
 /// Adding paths chooses their series chains without reading copper, whatever the number of paths;
 /// the report is what prepares it, and it finds the same chains.
 #[test]
