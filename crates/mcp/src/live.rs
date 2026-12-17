@@ -420,6 +420,70 @@ fn timing_member_bytes(value: &Value, has_other_members: bool) -> usize {
     b"\"_timing\":".len().saturating_add(value_bytes).saturating_add(usize::from(has_other_members))
 }
 
+/// Encode a successful live edit that carries a full project inspection. The socket
+/// worker uses the resulting bytes directly, so a normal reply is serialized once.
+/// Takes the response when returning Some, leaving other replies untouched.
+/// Command-specific pre-publication refusals and standalone reads stay on their own paths.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn inspected_edit_frame(method: &str, command: Option<&str>, response: &mut Value) -> Option<io::Result<Vec<u8>>> {
+    let id = command?;
+    let result = response.get("result")?;
+    if method != "engine.execute"
+        || !result["revision"].is_u64()
+        || result.get("project").is_none()
+        || result.get("footprint_catalog").is_none()
+        || result["dry_run"] == true
+        || pcbcraft_engine::is_read_command(id)
+        || is_window_command(id)
+    {
+        return None;
+    }
+    Some(encode_edit_frame(response.take(), MAX_REPLY_BYTES))
+}
+
+/// Budget the final envelope, including escaped strings and all warnings. As in
+/// Remote::request_timed, only the opt-in timing member has a separate allowance.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_edit_frame(mut response: Value, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(&response)?;
+    if bytes.len() <= limit {
+        return Ok(bytes);
+    }
+    let extra = response.get(WIRE_TIMING_KEY).map_or(0, |timing| timing_member_bytes(timing, true)).min(TIMING_ENVELOPE_OVERHEAD);
+    let budget = limit.saturating_add(extra);
+    if bytes.len() <= budget {
+        return Ok(bytes);
+    }
+    // Remove only Session::inspect's fields. Preserve every command's own reports
+    // and identifiers without replaying the edit or rebuilding the inspection.
+    if let Some(fields) = response["result"].as_object_mut() {
+        for key in ["project", "footprint_catalog", "scope", "can_undo", "can_redo", "board_update_preview"] {
+            fields.remove(key);
+        }
+        fields.insert("inspection_omitted".into(), true.into());
+    }
+    bytes.clear();
+    serde_json::to_writer(&mut bytes, &response)?;
+    if bytes.len() > budget
+        && let Some(envelope) = response.as_object_mut()
+        && envelope.remove("warnings").is_some()
+    {
+        // Prefer the command report to unrelated editor notices if both cannot fit.
+        response["result"]["warnings_omitted"] = true.into();
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &response)?;
+    }
+    if bytes.len() > budget {
+        // Even the report alone is too large. Never imply the committed edit failed.
+        let revision = response["result"]["revision"].take();
+        response["result"] = json!({"revision":revision,"inspection_omitted":true,"report_omitted":true});
+
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &response)?;
+    }
+    Ok(bytes)
+}
+
 /// Read a credential file as UTF-8 text for the native credential loaders. At most
 /// [`MAX_CREDENTIAL_FILE`] bytes are read before parsing: a larger file is refused as too large,
 /// and an unreadable or non-UTF-8 file is refused with the I/O error and its path.
@@ -1110,6 +1174,64 @@ fn bounded_netlist_reply(result: Value, too_large: &str) -> Result<Value, Failur
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Count escaping and warnings in the exact wire frame. Inline timing has a separate
+    /// allowance, so turning it on must never change which inspection fits.
+    #[test]
+    fn edit_frame_boundary_preserves_reports_and_warnings() {
+        let original = json!({"result":{"revision":7,"project":{"text":"é\n\"".repeat(256)},
+            "footprint_catalog":[1],"scope":"edit","can_undo":true,"can_redo":false,"board_update_preview":{},
+            "track_ids":["track"],"via_ids":["via"],"net_names_lost":["gnd"]},"warnings":["warning"]});
+        let bytes = serde_json::to_vec(&original).unwrap().len();
+        for timed in [false, true] {
+            let mut reply = original.clone();
+            if timed {
+                reply[WIRE_TIMING_KEY] = json!({"execute_ns":123});
+            }
+            assert_eq!(encode_edit_frame(reply.clone(), bytes).unwrap(), serde_json::to_vec(&reply).unwrap());
+            let encoded = encode_edit_frame(reply.clone(), bytes - 1).unwrap();
+            let compact: Value = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(
+                compact["result"],
+                json!({"revision":7,"track_ids":["track"],"via_ids":["via"],"net_names_lost":["gnd"],"inspection_omitted":true})
+            );
+            assert_eq!(compact["warnings"], reply["warnings"]);
+            assert_eq!(compact.get(WIRE_TIMING_KEY), reply.get(WIRE_TIMING_KEY));
+        }
+    }
+
+    /// A report too large even without the inspection must still acknowledge publication.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn oversized_edit_report_still_acknowledges_revision() {
+        let mut reply = json!({"result":{"revision":42,"project":{},"footprint_catalog":[],"track_ids":["id"]},"warnings":["x".repeat(512)]});
+        let bytes = encode_edit_frame(reply.clone(), 256).unwrap();
+        let compact: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(compact["result"]["track_ids"], json!(["id"]));
+        assert_eq!(compact["result"]["warnings_omitted"], true);
+        reply["result"]["report"] = "y".repeat(512).into();
+        let bytes = encode_edit_frame(reply, 256).unwrap();
+        assert!(bytes.len() <= 256);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["result"],
+            json!({"revision":42,"inspection_omitted":true,"report_omitted":true})
+        );
+    }
+
+    /// Standalone reads, dry runs and compact replies do not go through the edit fallback.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_inspected_edits_use_compact_fallback() {
+        let mut reply = json!({"result":{"revision":7,"project":{},"footprint_catalog":[]}});
+        let edit = Some(pcbcraft_engine::ADD_TRACKS);
+        assert!(inspected_edit_frame("project.inspect", edit, &mut reply).is_none());
+        assert!(inspected_edit_frame("engine.execute", Some(pcbcraft_engine::CHECK_DESIGN), &mut reply).is_none());
+        reply["result"]["dry_run"] = true.into();
+        assert!(inspected_edit_frame("engine.execute", edit, &mut reply).is_none());
+        let mut compact = json!({"result":{"revision":7}});
+        assert!(inspected_edit_frame("engine.execute", edit, &mut compact).is_none());
+    }
 
     /// Live exports fit at the escaped reply limit and refuse one byte beyond it.
     #[test]

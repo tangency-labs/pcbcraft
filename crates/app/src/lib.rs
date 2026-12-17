@@ -91,6 +91,8 @@ mod live_editor;
 mod manufacturing;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_cache;
 mod native_part_properties;
 mod native_sources;
 #[cfg(not(target_arch = "wasm32"))]

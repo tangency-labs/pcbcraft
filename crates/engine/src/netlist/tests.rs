@@ -591,3 +591,36 @@ fn shared_terminal_wired_on_two_units_stays_on_one_net() {
     assert_eq!(findings, Vec::<Value>::new());
     validate(&serde_json::from_str(&netlist.to_text().unwrap()).unwrap());
 }
+
+/// A replacement port joins the free end and interior, but misses one nanometer beyond the end.
+#[test]
+fn replaced_port_connects_existing_child_wire_in_export() {
+    for offset in [0, 2_000_000, -1] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let parent = s.project().unwrap().sheet_target();
+        apply(&mut s, CREATE_CHILD, json!({"name":"Power","x_nm":0,"y_nm":0}));
+        let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+        for sheet in [parent, child] {
+            apply(&mut s, PLACE_RESISTOR, json!({"sheet":sheet.id(),"x_nm":10_000_000,"y_nm":0}));
+        }
+        let view = s.project().unwrap().for_sheet(child).unwrap();
+        let pin = view.symbols()[0].terminals()[0];
+        let y = view.terminal_position(pin).unwrap().y_nm;
+        apply(&mut s, DRAW_WIRE, json!({"sheet":child.id(),"from":pin.inspect(),"to":{"x_nm":0,"y_nm":y},"bends":[],"auto_heal":false}));
+        let params = json!({"sheet":child.id(),"name":"SIGNAL","direction":"input","x_nm":offset,"y_nm":y});
+        apply(&mut s, ADD_LABEL, params.clone());
+        let old = s.project().unwrap().for_sheet(child).unwrap().labels[0].id;
+        apply(&mut s, crate::hierarchy::DELETE_LABEL, json!({"sheet":child.id(),"id":format!("label-{old}")}));
+        apply(&mut s, ADD_LABEL, params);
+        let view = s.project().unwrap().for_sheet(child).unwrap();
+        assert_eq!(view.wires().len(), 1);
+        let port = view.labels[0].id;
+        let from = terminal(&s, parent, &last_symbol(&s, parent), "1");
+        wire(&mut s, parent, from, WireEndpoint::SheetPin(port));
+        let export = s.export_netlist().unwrap().0;
+        let data: Netlist = serde_json::from_str(&export.contents).unwrap();
+        let signal = data.nets.iter().find(|net| net.names == ["SIGNAL"]).unwrap();
+        assert_eq!(signal.terminals.len(), if offset < 0 { 1 } else { 2 }, "offset {offset}");
+    }
+}
