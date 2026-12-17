@@ -8,7 +8,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN = "6ebf930e57638b7fc6b53d6da2dc590fc2ed7a80"
-PREVIEW = "a818911fc819b1f97e0d08de11fa6621be6dfb45"
+PREVIEW = "90aadac1a075b174cb2039db64464f49f268ba8a"
 
 
 def prepare(source, output):
@@ -31,6 +31,7 @@ debug = 0
     root = (ROOT / "Cargo.toml").read_text()
     manifest += root[root.index("[profile.ci]"):root.index("[patch.crates-io]")]
     guest = ROOT / "tools/embedding-probe/dock-guest/main.rs"
+    exporter = ROOT / "tools/embedding-probe/dock-preview/export-reference.rs"
     manifest += f"""
 [package]
 name = "pcbcraft-dock-guest"
@@ -42,7 +43,14 @@ publish = false
 name = "pcbcraft-dock-guest"
 path = {json.dumps(str(guest))}
 
+[[bin]]
+name = "export-reference-joined"
+path = {json.dumps(str(exporter))}
+
 [dependencies]
+pcbcraft-geometry = {{ path = {json.dumps(str(ROOT / 'crates/geometry'))} }}
+pcbcraft-board-solid = {{ path = {json.dumps(str(ROOT / 'crates/board-solid'))} }}
+pcbcraft-storage = {{ path = {json.dumps(str(ROOT / 'crates/storage'))} }}
 craft-dock = {{ path = {json.dumps(str(source / 'crates/craft-dock'))} }}
 pcbcraft-app = {{ path = {json.dumps(str(ROOT / 'crates/app'))}, features = ["experimental-host-pane"] }}
 pcbcraft-engine = {{ path = {json.dumps(str(ROOT / 'crates/engine'))} }}
@@ -51,6 +59,8 @@ serde_json = "1"
 eframe = {{ version = "=0.37.0", default-features = false, features = ["default_fonts", "persistence", "wgpu", "x11", "wayland"] }}
 egui = "=0.37.0"
 """
+    for name in ("solidcore-ops", "solidcore-record", "solidcore-step"):
+        manifest += next(line for line in root.splitlines() if line.startswith(name + " = ")) + "\n"
     (output / "Cargo.toml").write_text(manifest)
     if not (output / "Cargo.lock").exists():
         shutil.copyfile(ROOT / "Cargo.lock", output / "Cargo.lock")

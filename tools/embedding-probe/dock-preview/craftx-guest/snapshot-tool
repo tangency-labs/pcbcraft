@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "${PCBCRAFT_PREVIEW_BIN_DIR:?}/examples/parametric_outline" "$@" --allow-nominal

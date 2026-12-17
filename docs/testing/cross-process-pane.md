@@ -107,24 +107,38 @@ both-theme captures and the ordinary-editor replay with its baseline mapping.
 
 ## Craft Dock
 
-The separate `pcbcraft-dock-guest` target uses SolidCraft's desktop
-`craft-dock` runner at `6ebf930e57638b7fc6b53d6da2dc590fc2ed7a80`.
-Build it from this checkout with a matching local SolidCraft source tree and
-a new on-disk build directory.
+The [SolidCraft preview](https://github.com/travle1/solidcraft/tree/travle1/pcbcraft-dock-preview)
+adds Electronics alongside Model and keeps Simulation available for FieldCraft.
+Use host commit `90aadac1a075b174cb2039db64464f49f268ba8a`. It builds on
+the desktop `craft-dock` runner at `6ebf930e57638b7fc6b53d6da2dc590fc2ed7a80`.
+PCBcraft runs in a separate process and owns the editing session. Its isolated
+guest build also produces the visual exporter used by the CraftX relay.
+
+Use a Linux desktop with X11 or XWayland, Vulkan, Python 3.11 or newer and
+both projects' Rust toolchains and native build dependencies. From an empty
+directory on disk, build the two checkouts into a shared target directory.
 
 ```sh
-python3 -B scripts/dock-guest.py /path/to/solidcraft /path/to/guest-build
+git clone --single-branch --branch travle1/pcbcraft-dock-preview https://github.com/travle1/solidcraft.git solidcraft-dock
+git clone --single-branch --branch travle1/craft-embed-integration https://github.com/tangency-labs/pcbcraft.git pcbcraft-dock
+cd pcbcraft-dock
+export CARGO_TARGET_DIR="$PWD/target"
+(cd ../solidcraft-dock && cargo build --locked --profile ci -p solidcraft --no-default-features --features solidcore)
+cargo build --locked --profile ci -p pcbcraft-cli --bin pcbcraft-cli -p pcbcraft-board-solid --example parametric_outline
+python3 -B scripts/dock-guest.py ../solidcraft-dock "$CARGO_TARGET_DIR/dock-guest"
+python3 -B tools/embedding-probe/dock-preview/run.py "$CARGO_TARGET_DIR/ci" --check
+python3 -B tools/embedding-probe/dock-preview/run.py "$CARGO_TARGET_DIR/ci"
 ```
 
-Cargo writes the binary under `guest-build/target/ci` unless
-`CARGO_TARGET_DIR` overrides that directory. The preview requires a host
-with the experimental Electronics view. The upstream Simulation workspace
-expects FieldCraft. The PCBcraft guest refuses a standalone launch.
+The check drives a visible window and exits. The last command opens a fresh
+Sensor node sample with Model and Electronics side by side. Move a header or
+edit a track in PCB Layout and watch the model after committing the edit.
+Use **Undock PCBcraft** and **Dock PCBcraft** in the SolidCraft ribbon to
+move the same editor between windows. Closing the host ends the demo. Each
+run prints the directory containing its disposable project files and log.
 
-The host chooses `board` or `schematic` through tool sets and sends
-`pcb.dimension.reference` or `pcb.dimension.driving` through the commands
-channel. Undocking moves the same canvas into a native window. The host's
-**Dock PCBcraft** button returns it. The guest opens a disposable Sensor node
-session. Its optional snapshot publisher supplies the local CraftX relay
-independently of docking. Host document saving, shared custom keymaps,
-imported themes, and web docking are outside this experiment.
+The host selects board or schematic tools and sends dimension commands to the
+guest. The separate CraftX relay updates the mechanical preview from PCBcraft
+snapshots. Component shapes are illustrative. Reverse mechanical edits, host
+document saving, shared custom keymaps, imported themes and web docking are
+outside this experiment.
