@@ -1,9 +1,10 @@
 //! Native source loading shared by desktop and command-line KiCad import.
 
+mod model_dirs;
 mod model_refs;
 
 /// Explicit permission to package local STEP files with the imported project.
-/// An unset directory uses the exact stock variable from the process environment.
+/// An unset stock directory uses KiCad preferences, then the matching environment variable.
 #[derive(Clone, Debug, Default)]
 pub struct EmbedStep {
     pub directory: Option<std::path::PathBuf>,

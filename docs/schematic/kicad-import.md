@@ -214,12 +214,18 @@ references and avoids adding model bytes. The CLI and live import command
 also keep references only.
 
 The importer looks for relative paths and `${KIPRJMOD}` under the board's
-folder. For stock paths such as `${KICAD10_3DMODEL_DIR}/Package.3dshapes/Body.step`,
-enter the absolute folder containing the `.3dshapes` directories. **Use this
-folder by default** remembers the folder for future imports. You can override
-it for one import or leave it blank to use the exact environment variable
-named by the board. Only `KICAD_3DMODEL_DIR` and its numbered variants are
-recognized. Each import asks separately before it copies models.
+folder. Leave **Stock KiCad 3D model folder** blank to discover the paths
+saved in KiCad’s versioned `kicad_common.json` preferences. PCBcraft reads
+absolute paths in `environment.vars` whose names end in `_3DMODEL_DIR`,
+including custom names such as `TEAM_3DMODEL_DIR`. For each name, the newest
+numbered configuration that defines it takes precedence. If a stock variable
+such as `KICAD9_3DMODEL_DIR` or `KICAD_3DMODEL_DIR` has no saved mapping,
+PCBcraft checks the matching process environment variable.
+
+To override all stock paths for one import, enter the absolute folder
+containing the `.3dshapes` directories. **Use this folder by default** saves
+that choice. Custom variables still use their own folders, and each import
+asks separately before copying models.
 
 Only local `.step` and `.stp` files are embedded. Absolute model paths,
 parent traversal and links outside the selected roots remain unresolved.

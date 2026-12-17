@@ -19,13 +19,14 @@ const TOTAL_HASH_BUDGET: u64 = 256 * 1024 * 1024;
 pub(super) struct ModelFiles {
     folder: Option<PathBuf>,
     known: BTreeMap<String, Option<Asset>>,
+    directories: Option<BTreeMap<String, PathBuf>>,
     remaining: u64,
 }
 
 impl ModelFiles {
     pub(super) fn new(board: &Path) -> Self {
         let folder = board.canonicalize().ok().and_then(|path| path.parent().map(Path::to_path_buf));
-        Self { folder, known: BTreeMap::new(), remaining: TOTAL_HASH_BUDGET }
+        Self { folder, directories: None, known: BTreeMap::new(), remaining: TOTAL_HASH_BUDGET }
     }
 
     /// Never expand arbitrary environment variables or follow paths outside the selected root.
@@ -34,14 +35,23 @@ impl ModelFiles {
         if let Some(options) = embed
             && Path::new(&source).extension().is_some_and(|e| e.eq_ignore_ascii_case("step") || e.eq_ignore_ascii_case("stp"))
         {
-            let (root, relative) = if let Some((name, relative)) = pcbcraft_engine::kicad_import::board::stock_model_path(&source) {
-                let root = options.directory.clone().or_else(|| std::env::var_os(name).map(PathBuf::from))?;
+            let (root, relative) = if let Some(relative) = source.strip_prefix("${KIPRJMOD}/") {
+                (self.folder.clone()?, relative)
+            } else if let Some((name, relative)) = source.strip_prefix("${").and_then(|s| s.split_once("}/")) {
+                let stock = pcbcraft_engine::kicad_import::board::stock_model_path(&source).is_some();
+                let root = options
+                    .directory
+                    .as_ref()
+                    .filter(|_| stock)
+                    .cloned()
+                    .or_else(|| self.directories.get_or_insert_with(super::model_dirs::discover).get(name).cloned())
+                    .or_else(|| if stock { std::env::var_os(name).map(PathBuf::from) } else { None })?;
                 if !root.is_absolute() {
                     return None;
                 }
                 (root.canonicalize().ok()?, relative)
             } else {
-                (self.folder.clone()?, source.strip_prefix("${KIPRJMOD}/").unwrap_or(&source))
+                (self.folder.clone()?, &*source)
             };
             if relative.len() > 2048
                 || relative.split('/').any(|part| matches!(part, "" | "." | "..") || part.contains([':', '$']) || part.chars().any(char::is_control))
@@ -122,6 +132,44 @@ fn model(folder: &Path, relative: &str, budget: &mut u64) -> Option<Asset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A board can mix stock and private directories without granting arbitrary variable access.
+    #[test]
+    fn configured_model_dirs_are_scoped_and_overridable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let board = root.join("demo.kicad_pcb");
+        std::fs::write(&board, b"fixture").unwrap();
+        for version in ["9.0", "10.0", "10.99"] {
+            std::fs::create_dir(root.join(version)).unwrap();
+        }
+        let old = root.join("9.0");
+        let new = root.join("10.0");
+        let save = |folder: &Path, vars: serde_json::Value| {
+            std::fs::write(folder.join("kicad_common.json"), serde_json::json!({"environment":{"vars":vars}}).to_string()).unwrap()
+        };
+        save(&old, serde_json::json!({"KICAD9_3DMODEL_DIR":old,"TEAM_3DMODEL_DIR":old,"OTHER":old}));
+        save(&new, serde_json::json!({"KICAD9_3DMODEL_DIR":new,"BAD_3DMODEL_DIR":"relative"}));
+        std::fs::write(root.join("10.99/kicad_common.json"), b"broken").unwrap();
+        for (path, tag) in [(&old, "custom"), (&new, "stock")] {
+            std::fs::write(path.join("part.step"), format!("ISO-10303-21; {tag}")).unwrap();
+        }
+        let mut files = ModelFiles::new(&board);
+        let stock = "${KICAD9_3DMODEL_DIR}/part.step";
+        assert!(files.lookup(stock, None).is_none());
+        assert!(files.directories.is_none());
+        let dirs = super::super::model_dirs::read(root);
+        assert_eq!(dirs.len(), 2);
+        files.directories = Some(dirs);
+        let mut lookup = |name: &str, directory| match files.lookup(name, Some(&super::super::EmbedStep { directory })) {
+            Some(ModelFile::Step(data)) => String::from_utf8(data).unwrap(),
+            _ => String::new(),
+        };
+        assert_eq!(lookup(stock, None), "ISO-10303-21; stock");
+        assert_eq!(lookup(stock, Some(old.clone())), "ISO-10303-21; custom");
+        assert_eq!(lookup("${TEAM_3DMODEL_DIR}/part.step", Some(new)), "ISO-10303-21; custom");
+        assert!(lookup("${OTHER}/part.step", Some(old)).is_empty());
+    }
 
     /// A supplied root authorizes only stock variables and regular, bounded STEP files below it.
     #[test]

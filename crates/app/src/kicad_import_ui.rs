@@ -37,8 +37,8 @@ impl PcbApp {
             let mut valid = true;
             if embed {
                 ui.label("Only include models you have permission to copy.");
-                let label = ui.label("KiCad 3D model folder");
-                controls::text_with_hint(ui, &mut directory, "Use KiCad environment variables").labelled_by(label.id);
+                let label = ui.label("Stock KiCad 3D model folder");
+                controls::text_with_hint(ui, &mut directory, "Use KiCad settings or environment variables").labelled_by(label.id);
                 valid = directory.trim().is_empty() || std::path::Path::new(directory.trim()).is_absolute();
                 if !valid {
                     ui.label(shell::error("Enter an absolute folder path."));
