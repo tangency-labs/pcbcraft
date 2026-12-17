@@ -86,7 +86,9 @@ No SolidCraft brand assets, icons or dependency pin changes were imported.
 
 ## Planar copper intersections
 
-PCBcraft uses the segment intersection and spatial index APIs of [Cavalier Contours 0.9.0](https://github.com/jbuckmccready/cavalier_contours) (MIT OR Apache-2.0) to intersect straight lines and circular arcs. PCBcraft owns the material classification, contour assembly and SolidCore fallback in its geometry adapter.
+PCBcraft uses the segment intersection, spatial index and parallel offset APIs of [Cavalier Contours 0.9.0](https://github.com/jbuckmccready/cavalier_contours) (MIT OR Apache-2.0) to intersect and offset straight lines and circular arcs. PCBcraft owns the material classification, contour assembly and SolidCore fallback in its geometry adapter.
+
+Native copper fills use [Rayon 1.12.0](https://github.com/rayon-rs/rayon) (MIT OR Apache-2.0) to share a bounded worker pool across independent geometry calculations.
 
 ## Mouse drag navigation
 
