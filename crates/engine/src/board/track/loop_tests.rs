@@ -4779,7 +4779,11 @@ fn rounded_split_tail_new_contact_with_external_copper_cancels_removal() {
         });
         loops::INDEXED_TAILS.set(0);
         let mut job = s.prepare_copper_edit(ADD_TRACKS, &params).unwrap();
-        while !job.step(1) {}
+        let mut polls = 1;
+        while !job.step(1) {
+            polls += 1;
+        }
+        assert!(polls > 1, "indexed cleanup must yield at budget one (shift_y={shift_y})");
         assert_eq!(loops::INDEXED_TAILS.get(), baseline_tails, "indexed tail count at shift_y={shift_y}");
         let prepared = job.take_result().unwrap().unwrap();
         let report = prepared.loop_removal().unwrap().report(board(&s), false);
