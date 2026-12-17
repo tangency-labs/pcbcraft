@@ -17,18 +17,20 @@ use serde_json::{Value, json};
 use std::io::Read as _;
 use uuid::Uuid;
 
-const LITE: Uuid = Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0001);
+pub(super) const LITE: Uuid = Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0001);
 const LCSC: &str = "8d1e3a2c-0000-4000-8000-0000000000c5";
 
 /// A schematic-only project ("Sensor") with three resistors and no board: R1 and R2 are 10k on
 /// 0402 from Yageo with an LCSC number, R3 is 4k7 with no package.
-struct Schematic {
-    s: Session,
+pub(super) struct Schematic {
+    pub(super) s: Session,
     /// Component IDs of R1, R2, R3.
-    parts: [String; 3],
+    pub(super) parts: [String; 3],
 }
 
-fn schematic() -> Schematic {
+/// Build the project [`Schematic`] describes through commands, with its components' IDs in
+/// placement order.
+pub(super) fn schematic() -> Schematic {
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"Sensor"})).unwrap();
     assert!(s.project().unwrap().board_target().is_none());
@@ -263,6 +265,15 @@ fn categories_group_by_prefix_with_catch_all_and_live_update() {
     let r_grouped = grouped.categories.iter().find(|c| c.category == "R").unwrap();
     assert_eq!(r_grouped.row_count, 3, "R1,R2 + R3 + R99");
     assert_eq!(r_grouped.quantity, 4);
+
+    // A comma inside a single designator isn't a second part, even in grouped mode.
+    apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":r99,"reference":"R99,C1"}));
+    for grouped in [false, true] {
+        let view = s.bom_view(&json!({"grouped":grouped})).unwrap();
+        let resistors = view.categories.iter().find(|c| c.category == "R").unwrap();
+        assert_eq!(resistors.quantity, 4);
+        assert!(resistors.rows.iter().any(|&index| view.rows[index][0] == "R99,C1"));
+    }
 }
 
 /// Numeric custom fields such as Cost compute exact per-category subtotals and grand totals
@@ -346,5 +357,70 @@ fn decimal_parser_handles_edge_cases_and_bounds() {
     assert_eq!(ok("€0.10").as_deref(), Some("€0.10"));
     for bad in ["", "   ", "0402", "0603", "10k", "C25744", "1%", "1.", ".", "$", "TBD", "0.1234567890", "1234567890123456789"] {
         assert_eq!(parse_decimal(bad), None, "{bad} must not parse");
+    }
+}
+
+/// R1 with two ranked alternates: the table and every exported file list its three part numbers
+/// in order, after the first choice. Reordering the alternates changes the BOM and nothing on the
+/// board, and the board's assembly BOM still matches the schematic BOM.
+#[test]
+fn ranked_alternates_follow_the_first_choice_in_the_bom_and_its_files() {
+    let mut f = valued();
+    let r1 = component_of(&f.s, &f.symbols[2]);
+    let first = json!({"manufacturer":{"name":"Manufacturer","value":"Yageo"},"manufacturer_part_number":{"name":"MPN","value":"RC0402FR-0710KL"}});
+    let vishay = json!({"manufacturer":"Vishay","mpn":"CRCW040210K0FKED","note":"same size"});
+    let panasonic = json!({"manufacturer":"Panasonic","mpn":"ERJ-2RKF1002X"});
+    apply(&mut f.s, "part.set_fields", json!({"edits":[{"component":r1,"fields":first,"alternates":[vishay,panasonic]}]}));
+    let board = |s: &Session| {
+        let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+        saved.into_iter().filter(|(path, _)| path.ends_with("board.json")).collect::<Vec<_>>()
+    };
+    let placed = board(&f.s);
+    assert!(!placed.is_empty(), "the fixture has a board");
+
+    let reply = bom(&mut f.s, json!({})).unwrap();
+    let alternates =
+        ["Alternate 1 Manufacturer", "Alternate 1 MPN", "Alternate 1 Note", "Alternate 2 Manufacturer", "Alternate 2 MPN", "Alternate 2 Note"];
+    let header: Vec<_> = BOM_HEADER.split(',').collect();
+    let expected: Vec<&str> = header[..5].iter().copied().chain(alternates).chain(header[5..].iter().copied()).collect();
+    assert_eq!(reply["columns"], json!(expected));
+    let row = |reply: &Value| texts(&reply["rows"]).into_iter().find(|row| row[row.len() - 2] == r1).unwrap();
+    assert_eq!(row(&reply)[3..11], ["Yageo", "RC0402FR-0710KL", "Vishay", "CRCW040210K0FKED", "same size", "Panasonic", "ERJ-2RKF1002X", ""]);
+    let in_order = |text: &str, numbers: [&str; 3]| {
+        let at: Vec<_> = numbers.iter().map(|number| text.find(number).unwrap_or_else(|| panic!("{number} not in {text}"))).collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{numbers:?} out of order in {text}");
+    };
+    let numbers = ["RC0402FR-0710KL", "CRCW040210K0FKED", "ERJ-2RKF1002X"];
+    for format in ["csv", "tsv", "html"] {
+        for grouped in [false, true] {
+            in_order(export(&mut f.s, json!({"format":format,"grouped":grouped})).unwrap()["contents"].as_str().unwrap(), numbers);
+        }
+    }
+    let workbook = export(&mut f.s, json!({"format":"xlsx"})).unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(workbook["contents"].as_str().unwrap()).unwrap();
+    let mut strings = String::new();
+    zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap().by_name("xl/sharedStrings.xml").unwrap().read_to_string(&mut strings).unwrap();
+    in_order(&strings, numbers);
+    let assembly = f.s.execute(EXPORT_ASSEMBLY, &json!({})).unwrap()["assembly"].clone();
+    assert_eq!(export(&mut f.s, json!({"format":"csv"})).unwrap()["contents"], file(&assembly, "-BOM.csv"));
+
+    apply(&mut f.s, "part.set_fields", json!({"edits":[{"component":r1,"alternates":[panasonic,vishay]}]}));
+    let reordered = bom(&mut f.s, json!({})).unwrap();
+    assert_eq!(reordered["columns"], reply["columns"]);
+    assert_eq!(row(&reordered)[3..11], ["Yageo", "RC0402FR-0710KL", "Panasonic", "ERJ-2RKF1002X", "", "Vishay", "CRCW040210K0FKED", "same size"]);
+    in_order(
+        export(&mut f.s, json!({"format":"csv"})).unwrap()["contents"].as_str().unwrap(),
+        ["RC0402FR-0710KL", "ERJ-2RKF1002X", "CRCW040210K0FKED"],
+    );
+    assert_eq!(board(&f.s), placed, "reordering alternates leaves the board as it was");
+    f.s.execute(EXPORT_ASSEMBLY, &json!({})).unwrap();
+
+    let mut fields = first;
+    fields[COST] = json!({"name":"Cost","value":"0.12"});
+    apply(&mut f.s, "part.set_fields", json!({"edits":[{"component":r1,"fields":fields,"alternates":[panasonic,vishay]}]}));
+    for grouped in [false, true] {
+        let view = f.s.bom_view(&json!({"grouped":grouped})).unwrap();
+        assert!(view.columns.iter().any(|column| column == alternates[0]));
+        assert_eq!(view.totals.fields["Cost"].value, "0.12");
     }
 }

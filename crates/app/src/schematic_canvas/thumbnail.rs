@@ -78,7 +78,8 @@ impl Thumbnail {
             wires.push(path);
         }
         let ends = wires::junction_ends(project);
-        let junctions = project.junctions().filter(|(id, _)| ends.get(id).is_some_and(|ends| *ends >= 3)).map(|(_, at)| grid_pos(at)).collect();
+        let junctions =
+            project.junctions().filter(|(id, _)| ends.get(id).is_some_and(|(count, _)| *count >= 3)).map(|(_, at)| grid_pos(at)).collect();
         let attached = crate::net_labels::attached(project);
         let mut net_labels = Vec::new();
         for label in project.net_labels() {
@@ -129,6 +130,7 @@ impl Thumbnail {
     /// Fit saved geometry and paper in the card using the resolved personal appearance, like
     /// the canvas. Canvas labels follow
     /// the existing zoom threshold; library strokes, rotations and wire corners use the same data.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn paint(&self, painter: &Painter, rect: Rect, appearance: pcbcraft_chrome::paper::Appearance) {
         self.paint_frame(painter, rect, appearance, self.bounds, &[], false);
     }
@@ -195,8 +197,8 @@ impl Thumbnail {
     }
 
     /// Paint the part of the drawing inside `frame`, in grid steps, fitted to `rect`.
-    /// Junction dots scale with the drawing. Net labels follow the canvas zoom threshold for
-    /// label text, so a card that fits a whole sheet stays free of unreadable names; with
+    /// Junction dots are sized relative to the fixed preview wire stroke. Net labels follow the
+    /// canvas zoom threshold for label text so a whole-sheet card stays free of unreadable names. With
     /// `markers`, a label below that threshold is drawn as a small diamond on its anchor.
     fn paint_frame(
         &self,
@@ -276,7 +278,7 @@ impl Thumbnail {
             ));
         }
         // Dots go on top so a junction on an emphasized route stays visible.
-        let dot = (theme::SCHEMATIC_JUNCTION_RADIUS * step / theme::SCHEMATIC_GRID_SPACING).max(theme::SCHEMATIC_PREVIEW_STROKE);
+        let dot = theme::SCHEMATIC_PREVIEW_STROKE * theme::SCHEMATIC_JUNCTION_RADIUS_RATIO;
         for at in &self.junctions {
             painter.circle_filled(screen(*at), dot, t.schematic_wire);
         }

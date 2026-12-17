@@ -274,13 +274,55 @@ of a rule area is exempt from its placement restriction. Courtyards with
 unsupported geometry use the same conservative bounds as courtyard overlap
 checking.
 
+### Allow the nets of some pads
+
+`allow_pad_nets` lists pads of the same footprint whose nets may use the area:
+
+```json
+{
+  "id": "shield",
+  "name": "Shield",
+  "boundary": [...],
+  "layers": [{"side": "mounting"}],
+  "disallow": ["tracks", "pours"],
+  "allow_pad_nets": ["S1", "S2"]
+}
+```
+
+On each placement the pads resolve to the nets they are on, so one connector
+footprint works on boards with different net names. Tracks, vias, pads and
+pours on those nets may enter; everything else stays out.
+
+- A pad without a net allows nothing. Copper without a net, or copper that joins
+  two nets, stays out.
+- Route planning, added copper, zone refill and the design check use the same
+  match. A refused track or via and a design check finding name the pads.
+- A route that has no net yet stays out of the area in the route preview, even
+  when its target is an allowed pad. Start at the pad instead.
+- The exception covers every copper restriction of its area. To let tracks through but
+  keep vias out, use two overlapping areas and leave `allow_pad_nets` off the one
+  that forbids vias.
+- It does not change a `footprints` restriction. An area that forbids only
+  footprints cannot have it.
+
+A footprint with such an area uses
+[`pcbcraft-footprint/24`](../schemas/footprint-v24.schema.json): format 22 plus
+`allow_pad_nets`, with [filled silkscreen](footprint-schema.md#filled-silkscreen-artwork)
+optional. Its editable draft uses `pcbcraft-library-item/17`. Other footprints
+keep their format and bytes. KiCad keepouts have no such exception, so an
+imported area starts without one.
+
 ## Reference assets
 
 Format 14 stores model offsets, rotations, scales, opacity and visibility.
 KiCad import retains the written model path and transform as provenance.
-Desktop and CLI import identify regular model files under the selected KiCad
-board's directory by their SHA-256 and retain relative links. The import report
-identifies model files that still need an explicit binding.
+Desktop and CLI import identify regular board-local and stock KiCad model
+files by SHA-256 and retain links by default. Stock assets use the project
+library’s content address, with the original variable in `source_path` and
+the expected size in the project library document. Desktop users can also
+[embed STEP files](../schematic/kicad-import.md#step-models) from the board
+folder and stock KiCad model directories as packaged footprint assets.
+Unresolved directory variables have their own line in the import report.
 The `set_footprint_assets` action edits the asset catalog, model placements
 and reference-image records together. Validation checks that every asset ID
 matches its reference type and that file locators are portable relative paths. Explicit component model selection remains on the

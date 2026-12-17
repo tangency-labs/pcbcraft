@@ -729,7 +729,7 @@ fn preview_resolved(text: &str, resolved: Delimiter, has_header: bool, mapping_o
     }
 
     let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let parsed = parse_records(cleaned, resolved.byte());
+    let parsed = parse_records(cleaned, resolved.byte(), MAX_ROWS);
     let mut findings = Vec::new();
     if let Some(line) = parsed.unclosed_quote_line {
         findings.push(Finding {
@@ -1395,22 +1395,26 @@ fn detect_delimiter(text: &str) -> Delimiter {
     choose_delimiter(&tab, &comma, &semi)
 }
 
-struct ParsedRecord {
-    line_number: usize,
-    fields: Vec<String>,
+/// One record of a delimited text and the 1-based line it starts on.
+pub(crate) struct ParsedRecord {
+    pub(crate) line_number: usize,
+    pub(crate) fields: Vec<String>,
 }
 
-struct ParsedTable {
-    records: Vec<ParsedRecord>,
-    unclosed_quote_line: Option<usize>,
+/// The records of a delimited text and where it is malformed, if it is.
+pub(crate) struct ParsedTable {
+    pub(crate) records: Vec<ParsedRecord>,
+    pub(crate) unclosed_quote_line: Option<usize>,
     /// First line where non-whitespace data follows a quoted field's closing quote.
-    data_after_quote_line: Option<usize>,
-    truncated: bool,
+    pub(crate) data_after_quote_line: Option<usize>,
+    pub(crate) truncated: bool,
 }
 
 /// Parse RFC 4180 delimited records with `""` escape handling and 1-based line tracking.
 /// Blank lines are skipped, but an explicitly quoted empty field still forms a record.
-fn parse_records(text: &str, separator: u8) -> ParsedTable {
+/// Records past `max_rows` data rows (after one header) are not read, which sets `truncated`;
+/// blank lines at the end don't count as records.
+pub(crate) fn parse_records(text: &str, separator: u8, max_rows: usize) -> ParsedTable {
     let bytes = text.as_bytes();
     let mut records = Vec::new();
     let mut fields = Vec::new();
@@ -1476,8 +1480,8 @@ fn parse_records(text: &str, separator: u8) -> ParsedTable {
             quote_closed = false;
             line_number = line_number.saturating_add(1);
             record_start_line = line_number;
-            if records.len() > MAX_ROWS {
-                if bytes.get(index..).is_some_and(|rest| rest.iter().any(|b| !b.is_ascii_whitespace())) {
+            if records.len() > max_rows {
+                if bytes.get(index..).is_some_and(|rest| rest.iter().any(|b| !b.is_ascii_whitespace() || *b == separator)) {
                     truncated = true;
                 }
                 break;
@@ -1505,6 +1509,13 @@ fn parse_records(text: &str, separator: u8) -> ParsedTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A last record of empty cells is past the row limit too, while blank lines are not.
+    #[test]
+    fn empty_cells_past_the_row_limit_count_as_a_record() {
+        assert!(parse_records("a\tb\n1\t2\n\t\n", b'\t', 1).truncated);
+        assert!(!parse_records("a\tb\n1\t2\n\n  \n", b'\t', 1).truncated);
+    }
     use crate::{Session, library::sources};
 
     /// Done test: a synthetic 256-pin CSV with 2 duplicate pin numbers previews 256 rows and 2

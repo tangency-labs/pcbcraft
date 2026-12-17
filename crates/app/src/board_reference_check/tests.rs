@@ -45,7 +45,7 @@ fn two_tracks() -> (Harness<'static, crate::PcbApp>, BoardTarget, [Selection; 2]
     card.manual_net = ManualReferenceNet::choose(app.session.project().unwrap().board_view(target).unwrap(), net);
     assert!(card.manual_net.is_some());
     h.run();
-    let submitted = Submission { selection: selections[0], choice: Choice::Manual { layer, net, side: Side::Above } };
+    let submitted = Submission { selection: selections[0], choice: Choice::Manual { layer, net, side: Side::Above }, minimum_edge_margin_nm: None };
     (h, target, selections, submitted)
 }
 
@@ -324,10 +324,11 @@ fn wrong_net_ranges_keep_exact_locator_and_zone_identity() {
                 findings: bounds.map(|bounds_nm| Finding { kind: FindingKind::WrongNet { net: zone.net, zone: zone.id }, bounds_nm }).to_vec(),
                 matching: vec![],
                 evidence_truncated: false,
+                edge_margin: None,
             },
         },
     };
-    let mut row_h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &row, &|_| "GND".into(), focus), None);
+    let mut row_h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &row, units::Unit::Mm, &|_| "GND".into(), focus), None);
     row_h.run();
     row_h.get_by_label("Reveal GND zone · range 2 of 2").click();
     row_h.run();
@@ -348,6 +349,7 @@ fn reference_component_summary_requires_complete_comparable_witnesses() {
                 findings: vec![],
                 matching: vec![MatchingComponent { zone: Uuid::from_u128(layer + 3), component, bounds_nm: [0., 0., 1., 1.] }],
                 evidence_truncated: false,
+                edge_margin: None,
             },
         },
     };
@@ -366,4 +368,221 @@ fn reference_component_summary_requires_complete_comparable_witnesses() {
     rows[1] = below(IslandComponent::Copper(1));
     rows[1].evidence = Evidence::Pending { reason: "fill pending".into() };
     assert_eq!(shared_zone_component(&rows), None);
+}
+
+/// Edge-margin findings render their measured/minimum summary and expose a clickable locator.
+#[test]
+fn edge_margin_finding_renders_summary_and_locator() {
+    let h = crate::tests::fill_harness();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let layer = board.zones()[0].layers[0];
+    let bounds = [2_600_000., 5_875_000., 2_850_000., 6_225_000.];
+    let row = ResultRow {
+        side: Side::Below,
+        reference: ReferenceTarget { layer, net: Uuid::from_u128(1) },
+        evidence: Evidence::Evaluated {
+            geometry: Coverage {
+                method: Method::ProjectedTrackCapsuleZoneFill,
+                state: CoverageState::Covered,
+                projected_bounds_nm: [2_600_000., 5_875_000., 18_400_000., 6_125_000.],
+                findings: vec![Finding {
+                    kind: FindingKind::InsufficientEdgeMargin {
+                        measured_nm: 100_000,
+                        minimum_nm: 200_000,
+                        centerline_offset_nm: 0,
+                        centerline_point: Point { x_nm: 2_725_000, y_nm: 6_000_000 },
+                        boundary_point: Point { x_nm: 2_725_000, y_nm: 6_225_000 },
+                    },
+                    bounds_nm: bounds,
+                }],
+                matching: vec![],
+                evidence_truncated: false,
+                edge_margin: Some(EdgeMargin::BelowMinimum {
+                    minimum_nm: 200_000,
+                    measured_nm: 100_000,
+                    centerline_offset_nm: 0,
+                    centerline_point: Point { x_nm: 2_725_000, y_nm: 6_000_000 },
+                    boundary_point: Point { x_nm: 2_725_000, y_nm: 6_225_000 },
+                }),
+            },
+        },
+    };
+    let mut row_h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &row, units::Unit::Mm, &|_| "GND".into(), focus), None);
+    row_h.run();
+    row_h.get_by_label("Edge margin 0.1 mm is below 0.2 mm minimum.");
+    row_h.get_by_label("Show edge-margin site (0.1 mm < 0.2 mm)").click();
+    row_h.run();
+    assert_eq!(*row_h.state(), Some(Location { bounds_nm: bounds, layer, zone: None, marker: Marker::Finding }));
+
+    let second_bounds = [13_800_000., 5_675_000., 14_200_000., 5_735_000.];
+    let multi = ResultRow {
+        side: Side::Below,
+        reference: ReferenceTarget { layer, net: Uuid::from_u128(1) },
+        evidence: Evidence::Evaluated {
+            geometry: Coverage {
+                method: Method::ProjectedTrackCapsuleZoneFill,
+                state: CoverageState::Covered,
+                projected_bounds_nm: [2_600_000., 5_875_000., 18_400_000., 6_125_000.],
+                findings: vec![
+                    Finding {
+                        kind: FindingKind::InsufficientEdgeMargin {
+                            measured_nm: 100_000,
+                            minimum_nm: 200_000,
+                            centerline_offset_nm: 3_275_000,
+                            centerline_point: Point { x_nm: 6_000_000, y_nm: 6_000_000 },
+                            boundary_point: Point { x_nm: 6_000_000, y_nm: 6_225_000 },
+                        },
+                        bounds_nm: bounds,
+                    },
+                    Finding {
+                        kind: FindingKind::InsufficientEdgeMargin {
+                            measured_nm: 140_000,
+                            minimum_nm: 200_000,
+                            centerline_offset_nm: 11_275_000,
+                            centerline_point: Point { x_nm: 14_000_000, y_nm: 6_000_000 },
+                            boundary_point: Point { x_nm: 14_000_000, y_nm: 5_735_000 },
+                        },
+                        bounds_nm: second_bounds,
+                    },
+                ],
+                matching: vec![],
+                evidence_truncated: false,
+                edge_margin: Some(EdgeMargin::BelowMinimum {
+                    minimum_nm: 200_000,
+                    measured_nm: 100_000,
+                    centerline_offset_nm: 3_275_000,
+                    centerline_point: Point { x_nm: 6_000_000, y_nm: 6_000_000 },
+                    boundary_point: Point { x_nm: 6_000_000, y_nm: 6_225_000 },
+                }),
+            },
+        },
+    };
+    let mut multi_h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &multi, units::Unit::Mm, &|_| "GND".into(), focus), None);
+    multi_h.run();
+    multi_h.get_by_label("Show edge-margin site 1 of 2 (0.1 mm < 0.2 mm)");
+    multi_h.get_by_label("Show edge-margin site 2 of 2 (0.14 mm < 0.2 mm)").click();
+    multi_h.run();
+    assert_eq!(*multi_h.state(), Some(Location { bounds_nm: second_bounds, layer, zone: None, marker: Marker::Finding }));
+}
+
+/// Switching display units preserves the physical minimum edge margin across mm -> mil -> mm
+/// round trips (so a bare draft cannot silently shrink and flip fail to pass), while leaving
+/// blank and partly edited/invalid drafts intact.
+#[test]
+fn edge_margin_display_unit_switch_preserves_physical_value_and_partly_edited_draft() {
+    let (mut h, _, _, _) = two_tracks();
+    h.state_mut().preferences.units = units::Unit::Mm;
+    h.run();
+    // Bare value entered in mm keeps its physical value when switching to mil and back.
+    h.state_mut().views.active.board.reference_check.edge_margin_text = "0.2".into();
+    h.run();
+    assert_eq!(h.state().views.active.board.reference_check.parsed_edge_margin(), Ok(Some(200_000)));
+    h.state_mut().preferences.units = units::Unit::Mil;
+    h.run();
+    assert_eq!(h.state().views.active.board.reference_check.edge_margin_text, "7.87402 mil");
+    assert_eq!(h.state().views.active.board.reference_check.parsed_edge_margin(), Ok(Some(200_000)));
+    h.state_mut().preferences.units = units::Unit::Mm;
+    h.run();
+    assert_eq!(h.state().views.active.board.reference_check.edge_margin_text, "0.2 mm");
+    assert_eq!(h.state().views.active.board.reference_check.parsed_edge_margin(), Ok(Some(200_000)));
+    // Submitting after a unit switch sends the preserved 2 mm (2_000_000 nm) minimum instead
+    // of reinterpreting a bare "2" as 2 mil (50_800 nm), and switching back keeps the report current.
+    h.state_mut().views.active.board.reference_check.edge_margin_text = "2".into();
+    h.run();
+    h.state_mut().preferences.units = units::Unit::Mil;
+    h.run();
+    assert_eq!(h.state().views.active.board.reference_check.edge_margin_text, "78.74016 mil");
+    assert_eq!(h.state().views.active.board.reference_check.parsed_edge_margin(), Ok(Some(2_000_000)));
+    h.get_by_label("Check reference copper").click();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        h.step();
+        if matches!(h.state().views.active.board.reference_check.check, Some(Check::Published { .. })) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "reference check did not finish");
+        std::thread::yield_now();
+    }
+    h.run();
+    let Some(Check::Published { submitted, report, .. }) = &h.state().views.active.board.reference_check.check else {
+        panic!("expected published edge-margin report");
+    };
+    assert_eq!(submitted.minimum_edge_margin_nm, Some(2_000_000));
+    let Evidence::Evaluated { geometry } = &report.references[0].evidence else { panic!("expected evaluated row") };
+    assert!(matches!(geometry.edge_margin, Some(EdgeMargin::BelowMinimum { minimum_nm: 2_000_000, .. })), "{:?}", geometry.edge_margin);
+    h.state_mut().preferences.units = units::Unit::Mm;
+    h.run();
+    assert_eq!(h.state().views.active.board.reference_check.edge_margin_text, "2 mm");
+    assert_eq!(h.state().views.active.board.reference_check.parsed_edge_margin(), Ok(Some(2_000_000)));
+    assert!(
+        h.query_by_label("Selection or reference choice changed. Check again before using the result.").is_none(),
+        "unit switch should preserve physical minimum without invalidating the published report"
+    );
+    // Blank and partly edited / invalid drafts stay untouched across mm -> mil -> mm switches.
+    for draft in ["", "0.2 m", ".", "-0.2", "1000"] {
+        h.state_mut().views.active.board.reference_check.edge_margin_text = draft.into();
+        h.run();
+        h.state_mut().preferences.units = units::Unit::Mil;
+        h.run();
+        let card = &h.state().views.active.board.reference_check;
+        assert_eq!(card.edge_margin_text, draft);
+        assert_eq!(card.parsed_edge_margin().is_err(), !draft.is_empty());
+        h.state_mut().preferences.units = units::Unit::Mm;
+        h.run();
+        assert_eq!(h.state().views.active.board.reference_check.edge_margin_text, draft);
+    }
+}
+
+/// Below-minimum summary and locator labels stay distinguishable when coarse display rounding
+/// would otherwise format measured_nm and minimum_nm identically (e.g. 99_999 vs 100_000 nm).
+#[test]
+fn edge_margin_below_minimum_labels_stay_distinguishable_when_rounded_equal() {
+    let h = crate::tests::fill_harness();
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let layer = board.zones()[0].layers[0];
+    let bounds = [2_600_000., 5_875_000., 2_850_000., 6_225_000.];
+    let row = ResultRow {
+        side: Side::Below,
+        reference: ReferenceTarget { layer, net: Uuid::from_u128(1) },
+        evidence: Evidence::Evaluated {
+            geometry: Coverage {
+                method: Method::ProjectedTrackCapsuleZoneFill,
+                state: CoverageState::Covered,
+                projected_bounds_nm: [2_600_000., 5_875_000., 18_400_000., 6_125_000.],
+                findings: vec![Finding {
+                    kind: FindingKind::InsufficientEdgeMargin {
+                        measured_nm: 99_999,
+                        minimum_nm: 100_000,
+                        centerline_offset_nm: 0,
+                        centerline_point: Point { x_nm: 2_725_000, y_nm: 6_000_000 },
+                        boundary_point: Point { x_nm: 2_725_000, y_nm: 6_225_000 },
+                    },
+                    bounds_nm: bounds,
+                }],
+                matching: vec![],
+                evidence_truncated: false,
+                edge_margin: Some(EdgeMargin::BelowMinimum {
+                    minimum_nm: 100_000,
+                    measured_nm: 99_999,
+                    centerline_offset_nm: 0,
+                    centerline_point: Point { x_nm: 2_725_000, y_nm: 6_000_000 },
+                    boundary_point: Point { x_nm: 2_725_000, y_nm: 6_225_000 },
+                }),
+            },
+        },
+    };
+    let mut mm_h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &row, units::Unit::Mm, &|_| "GND".into(), focus), None);
+    mm_h.run();
+    mm_h.get_by_label("Edge margin 0.099999 mm is below 0.1 mm minimum.");
+    mm_h.get_by_label("Show edge-margin site (0.099999 mm < 0.1 mm)").click();
+    mm_h.run();
+    assert_eq!(*mm_h.state(), Some(Location { bounds_nm: bounds, layer, zone: None, marker: Marker::Finding }));
+    let mut mil_h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &row, units::Unit::Mil, &|_| "GND".into(), focus), None);
+    mil_h.run();
+    mil_h.get_by_label("Edge margin 3.93697 mil is below 3.93701 mil minimum.");
+    mil_h.get_by_label("Show edge-margin site (3.93697 mil < 3.93701 mil)").click();
+    mil_h.run();
+    assert_eq!(*mil_h.state(), Some(Location { bounds_nm: bounds, layer, zone: None, marker: Marker::Finding }));
+    assert_eq!(below_minimum_labels(0, 1, units::Unit::Mm), ("0 mm".into(), "0.000001 mm".into()));
+    assert_eq!(below_minimum_labels(100_000, 200_000, units::Unit::Mm), ("0.1 mm".into(), "0.2 mm".into()));
 }
