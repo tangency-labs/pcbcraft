@@ -39,9 +39,9 @@
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/mcp-live-edits-still.webp" /><img src="docs/media/readme/mcp-live-edits.webp" width="100%" alt="An MCP client edits the dual LED example in a schematic and PCB split: it highlights the COL_B net, changes the C2 value and moves J2 and J1 while their tracks follow." /></picture>
+  <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/mcp-live-edits-still.webp" /><img src="docs/media/readme/mcp-live-edits.webp" width="100%" alt="A live MCP client works on the Sensor node example in a PCB layout and 3D render split: it highlights the +3V3 net, orbits the populated board with its USB-C connector, flips both views to the underside, adds a QR code and a line of text on the back silkscreen, runs DRC with no findings and switches the render to ray tracing." /></picture>
   <br />
-  <sub>An MCP client edits the bundled dual LED example in the open editor. Each command shows on the canvas at once.</sub>
+  <sub>An MCP client works on the bundled Sensor node example in the open editor. Its edits appear in the layout and the 3D render at once; each view command moves the pane it names.</sub>
 </p>
 
 ## Download
@@ -66,20 +66,20 @@ Privacy on macOS 11 and 12).
 
 <table>
   <tr>
-    <td width="50%"><a href="docs/quickstart.md"><img src="docs/book/images/led-flasher-schematic.png" alt="The dual LED transistor flasher in the schematic editor." /></a><br /><sub>Schematic editor with the dual LED flasher. <a href="docs/quickstart.md">Quickstart</a></sub></td>
+    <td width="50%"><a href="docs/quickstart.md"><img src="docs/book/images/sensor-node-schematic.png" alt="The Sensor node schematic in the schematic editor: USB-C input, ESD protection, regulator, STM32 microcontroller, BME280 sensor, LEDs and headers." /></a><br /><sub>Schematic editor with the Sensor node example. <a href="docs/quickstart.md">Quickstart</a></sub></td>
     <td width="50%"><a href="docs/pcb-layout-workflow.md#bring-the-schematic-onto-the-board"><img src="docs/book/images/update-pcb.png" alt="Update PCB from Schematic dialog with its list of changes." /></a><br /><sub>Review schematic changes before they reach the board. <a href="docs/pcb-layout-workflow.md#bring-the-schematic-onto-the-board">Layout guide</a></sub></td>
   </tr>
   <tr>
-    <td><a href="docs/pcb-layout-workflow.md#draw-the-outline-and-route-copper"><img src="docs/book/images/route-preview.png" alt="Track tool active with a route preview and one unrouted connection." /></a><br /><sub>Track tool with a live route preview. <a href="docs/pcb-layout-workflow.md#draw-the-outline-and-route-copper">Routing</a></sub></td>
-    <td><a href="docs/pcb-layout-workflow.md#check-the-board"><img src="docs/book/images/drc-unrouted.png" alt="DRC panel reporting one unconnected item on the dual LED board." /></a><br /><sub>DRC marks an unrouted connection on the board. <a href="docs/pcb-layout-workflow.md#check-the-board">Checks</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#draw-the-outline-and-route-copper"><img src="docs/book/images/sensor-node-route-preview.png" alt="Track tool on the Sensor node routing PA2 from header J3 toward the STM32, with a 45-degree route preview and its unrouted connection." /></a><br /><sub>Track tool with a live route preview. <a href="docs/pcb-layout-workflow.md#draw-the-outline-and-route-copper">Routing</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#check-the-board"><img src="docs/book/images/sensor-node-drc.png" alt="DRC panel reporting the unrouted PA2 connection on the Sensor node board." /></a><br /><sub>DRC marks an unrouted connection on the board. <a href="docs/pcb-layout-workflow.md#check-the-board">Checks</a></sub></td>
   </tr>
   <tr>
-    <td><a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files"><img src="docs/book/images/manufacturing-review.png" alt="Manufacturing workspace reviewing a verified fabrication ZIP with layer toggles and drill tools." /></a><br /><sub>Review an exported Gerber and drill ZIP. <a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files">Fabrication output</a></sub></td>
-    <td><a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d"><img src="docs/book/images/board-3d-bga-finished.png" alt="3D render of a multilayer BGA board with connectors." /></a><br /><sub>3D render workspace on a 10-layer BGA example. <a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d">3D preview</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files"><img src="docs/book/images/sensor-node-manufacturing.png" alt="Manufacturing workspace reviewing the Sensor node fabrication ZIP: top copper with its ground pour, mask openings and silkscreen, beside layer toggles and drill tools." /></a><br /><sub>Review an exported Gerber and drill ZIP. <a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files">Fabrication output</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d"><img src="docs/book/images/sensor-node-3d.png" alt="Ray-traced 3D render of the populated Sensor node example, with its USB-C connector facing the camera." /></a><br /><sub>3D render workspace with the populated, ray-traced Sensor node. <a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d">3D preview</a></sub></td>
   </tr>
   <tr>
-    <td><a href="docs/libraries/library-workspace.md"><img src="docs/book/images/parts-library.png" alt="Parts Library searching the built-in source for resistor 0603 with a footprint preview." /></a><br /><sub>Parts Library search with footprint preview. <a href="docs/libraries/library-workspace.md">Libraries</a></sub></td>
-    <td><a href="docs/libraries/properties-and-library-editors.md#authoring-basics"><img src="docs/book/images/footprint-editor.png" alt="Footprint Editor with an editable copy of the Resistor 0603 footprint." /></a><br /><sub>Footprint Editor on a copy of Resistor 0603. <a href="docs/libraries/properties-and-library-editors.md#authoring-basics">Library editors</a></sub></td>
+    <td><a href="docs/libraries/library-workspace.md"><img src="docs/book/images/sensor-node-parts-library.png" alt="Parts Library listing the Sensor node's generic parts with the references that use them; the selected USB-C part previews its symbol, its USB4105 footprint and its STEP model seated on the footprint pads." /></a><br /><sub>Parts Library: a part's symbol, footprint and 3D model together. <a href="docs/libraries/library-workspace.md">Libraries</a></sub></td>
+    <td><a href="docs/libraries/properties-and-library-editors.md#authoring-basics"><img src="docs/book/images/usb4105-footprint-editor.png" alt="Footprint Editor with an editable copy of the USB4105 USB-C footprint, its pads listed in the Browser." /></a><br /><sub>Footprint Editor on a copy of the USB4105 USB-C footprint. <a href="docs/libraries/properties-and-library-editors.md#authoring-basics">Library editors</a></sub></td>
   </tr>
 </table>
 
@@ -148,8 +148,10 @@ take turns.
 ### An agent edits through MCP
 
 The header animation shows a live MCP client driving the open editor: `view.highlight_net`,
-`schematic.set_symbol_fields` and `pcb.set_footprint_transform`. Its edits run through the
-editor's commands and share the undo history with your own. See [AI assistants and MCP](#ai-assistants-and-mcp) to connect one.
+`ui.drag` to orbit the 3D render, `view.set_board_flipped` and `view.set_render_orientation`,
+`pcb.add_drawing` for a silkscreen QR code and text, `pcb.check_design`, and `app.board_image`
+for GPU ray tracing. Its edits run through the editor's commands and share the undo history
+with your own. See [AI assistants and MCP](#ai-assistants-and-mcp) to connect one.
 
 ## How it fits together
 
