@@ -429,6 +429,7 @@ impl PcbApp {
     /// sheet input, preferring the source, then the active view, then another open schematic.
     /// The report stays visible even with no sheet input. Navigation focuses the target host; nothing here
     /// edits the document except the explicit Remove marker action, an ordinary revision-checked edit.
+    /// Waived findings and stale waivers are counted apart; "No problems found." needs none of them.
     pub(super) fn no_connect_dialog(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>) {
         let input = self
             .views
@@ -500,7 +501,12 @@ impl PcbApp {
                         ui.label(format!("Voltage ratings: {within} within limit · {over} over · {not_checked} not checked"));
                     }
                     let buses = ran.bus().filter(|buses| buses.total_findings > 0);
-                    if ran.total_findings == 0 && total_markers == 0 && not_checked == 0 {
+                    // Accepted findings and waivers that no longer apply are not "no problems".
+                    let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
+                    if waived + stale > 0 {
+                        ui.label(format!("Waived: {waived} · Stale waivers: {stale}"));
+                    }
+                    if ran.total_findings + total_markers + not_checked + waived + stale == 0 {
                         ui.label("No problems found.");
                     }
                     if let Some(buses) = buses {

@@ -99,6 +99,8 @@ pub struct Report {
     /// How many of `total_findings` are errors, counted past the detailed list. Not serialized.
     #[serde(skip)]
     pub total_errors: usize,
+    /// Parts that could not be compared, and parts over their limit that have a pair of nets that
+    /// could not be compared. Such a part is counted here and in the findings, or in the waived list.
     pub not_checked: Vec<NotChecked>,
     pub total_not_checked: usize,
     pub truncated: bool,
@@ -215,17 +217,21 @@ fn is_voltage(field: &FieldType) -> bool {
 }
 
 /// A compared part: its rating, limit and highest voltage in quanta, and the nets it is between.
+#[derive(Debug)]
 struct Comparison {
     rating: i128,
     limit: i128,
     applied: i128,
     over: bool,
     nets: [usize; 2],
+    /// The first pair of nets whose voltage is unknown, with the reason, for a part that is over
+    /// its limit anyway. The part is then both a finding and not checked.
+    unknown: Option<(Reason, Vec<usize>)>,
 }
 
 /// Compare one part. `nets` are its different connected nets with their chains. A voltage over the
-/// limit is reported even when others are unknown; otherwise the first unknown one leaves the part
-/// unchecked.
+/// limit is reported even when others are unknown, and keeps the first unknown pair in
+/// [`Comparison::unknown`]; otherwise the first unknown pair leaves the part unchecked.
 fn compare(rating: i128, percent: u8, nets: &[(usize, &Chain)]) -> Result<Comparison, (Reason, Vec<usize>)> {
     let out_of_range = || (Reason::OutOfRange, Vec::new());
     let allowed = rating.checked_mul(percent.into()).ok_or_else(out_of_range)?;
@@ -243,7 +249,7 @@ fn compare(rating: i128, percent: u8, nets: &[(usize, &Chain)]) -> Result<Compar
     let over = applied.checked_mul(100).ok_or_else(out_of_range)? > allowed;
     match unknown {
         Some(unknown) if !over => Err(unknown),
-        _ => Ok(Comparison { rating, limit: allowed / 100, applied, over, nets: between }),
+        unknown => Ok(Comparison { rating, limit: allowed / 100, applied, over, nets: between, unknown }),
     }
 }
 
@@ -254,7 +260,8 @@ pub fn check(project: &Project, revision: u64) -> Report {
 }
 
 /// The same check, leaving out the findings `screen` covers. A covered part is neither over nor
-/// within its limit.
+/// within its limit. A part over its limit with a pair of nets it could not compare is also listed
+/// as not checked, whether or not a waiver covers its finding.
 pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
     let mut report = Report {
         project: project.id(),
@@ -313,8 +320,11 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
                 Some(rating) => quanta(rating).ok_or((Reason::OutOfRange, Vec::new())).and_then(|rating| compare(rating, rule.percent, &nets)),
             }
         };
-        match result {
-            Ok(comparison) if !comparison.over => report.total_within_limit += 1,
+        let unknown = match result {
+            Ok(comparison) if !comparison.over => {
+                report.total_within_limit += 1;
+                None
+            }
             Ok(comparison) => {
                 let error = comparison.applied > comparison.rating;
                 let found = || finding(project, part, rule, &comparison, error, comparison.nets.map(|net| graph.net_name(net)));
@@ -322,30 +332,25 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
                     let Finding { rating_volts, limit_volts, applied_volts, .. } = found();
                     vec![rule.field.clone(), rating_volts, limit_volts, applied_volts]
                 };
-                if screen.covers(&finding_key(part), None, circuit, || waivers::Finding::VoltageRating(found())) {
-                    continue;
+                if !screen.covers(&finding_key(part), None, circuit, || waivers::Finding::VoltageRating(found())) {
+                    report.total_findings += 1;
+                    report.total_errors += usize::from(error);
+                    if report.findings.len() < MAX_LISTED {
+                        report.findings.push(found());
+                    }
                 }
-                report.total_findings += 1;
-                report.total_errors += usize::from(error);
-                if report.findings.len() < MAX_LISTED {
-                    report.findings.push(found());
-                }
+                // A waiver accepts the compared voltage, not the pairs that could not be compared.
+                comparison.unknown
             }
-            Err((reason, nets)) => {
-                report.total_not_checked += 1;
-                if report.not_checked.len() < MAX_LISTED {
-                    let nets: Vec<String> = nets.into_iter().map(|net| graph.net_name(net)).collect();
-                    let message = explain(part.reference(), reason, &rule.field, &nets);
-                    let appearances = appearances(project, part.ordinal);
-                    report.not_checked.push(NotChecked {
-                        part: part.id(),
-                        reference: part.reference().to_owned(),
-                        reason,
-                        nets,
-                        message,
-                        appearances,
-                    });
-                }
+            Err(unknown) => Some(unknown),
+        };
+        if let Some((reason, nets)) = unknown {
+            report.total_not_checked += 1;
+            if report.not_checked.len() < MAX_LISTED {
+                let nets: Vec<String> = nets.into_iter().map(|net| graph.net_name(net)).collect();
+                let message = explain(part.reference(), reason, &rule.field, &nets);
+                let appearances = appearances(project, part.ordinal);
+                report.not_checked.push(NotChecked { part: part.id(), reference: part.reference().to_owned(), reason, nets, message, appearances });
             }
         }
     }
