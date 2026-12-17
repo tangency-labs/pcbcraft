@@ -43,14 +43,16 @@ fn native_press(key: Key, modifiers: Modifiers) -> Event {
         }
     }
 
-    let (code, logical) = match key {
-        Key::C => (KeyCode::KeyC, WinitKey::Character("c".into())),
-        Key::X => (KeyCode::KeyX, WinitKey::Character("x".into())),
-        Key::V => (KeyCode::KeyV, WinitKey::Character("v".into())),
-        Key::Backspace => (KeyCode::Backspace, WinitKey::Named(NamedKey::Backspace)),
-        Key::Delete => (KeyCode::Delete, WinitKey::Named(NamedKey::Delete)),
-        _ => unreachable!(),
-    };
+    let (_, code, logical) = [
+        (Key::C, KeyCode::KeyC, WinitKey::Character("c".into())),
+        (Key::X, KeyCode::KeyX, WinitKey::Character("x".into())),
+        (Key::V, KeyCode::KeyV, WinitKey::Character("v".into())),
+        (Key::Backspace, KeyCode::Backspace, WinitKey::Named(NamedKey::Backspace)),
+        (Key::Delete, KeyCode::Delete, WinitKey::Named(NamedKey::Delete)),
+    ]
+    .into_iter()
+    .find(|(candidate, _, _)| *candidate == key)
+    .expect("native press requires a clipboard or deletion test key");
     let mut state = egui_winit::State::new(Context::default(), egui::ViewportId::ROOT, &NoDisplay, None, None, None);
     state.set_test_clipboard(None, None);
     state.set_modifiers_for_testing(modifiers);
