@@ -575,7 +575,10 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
     let mut removed = Vec::new();
     for island in material.islands() {
         check_cancel(canceled)?;
-        if let Some(opened) = island.try_open_island(radius) {
+        let direct = island.try_open_island(radius, || is_canceled(canceled));
+        // A stopped offset must never enter the general geometry fallback.
+        check_cancel(canceled)?;
+        if let Some(opened) = direct {
             kept.extend(opened.islands());
             continue;
         }
@@ -753,7 +756,7 @@ pub(in crate::board) fn compute_cancellable(
     // contribute finished islands. Publish a bounded batch in canonical order
     // before moving on, retaining one progress callback per authored zone.
     for priority in zones.chunk_by(|a, b| a.options.priority == b.options.priority) {
-        for group in priority.chunks(batch::LIMIT) {
+        for group in batch::zone_groups(priority) {
             let results = batch::ordered(group, |&zone| {
                 check_cancel(canceled)?;
                 if view.project().zone_net_state(zone.net) != "active" {
@@ -901,7 +904,12 @@ fn join_contacts(members: &[Vec<usize>], island_of: impl Fn(usize) -> usize, fil
 
 /// Cancellation is an unavailable result, never a successfully empty pour.
 fn check_cancel(canceled: Option<&AtomicBool>) -> Result<(), String> {
-    if canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) { Err("Zone fill canceled.".into()) } else { Ok(()) }
+    if is_canceled(canceled) { Err("Zone fill canceled.".into()) } else { Ok(()) }
+}
+
+/// A worker's cancellation flag stays set for the rest of the job.
+fn is_canceled(canceled: Option<&AtomicBool>) -> bool {
+    canceled.is_some_and(|flag| flag.load(Ordering::Acquire))
 }
 
 #[cfg(test)]

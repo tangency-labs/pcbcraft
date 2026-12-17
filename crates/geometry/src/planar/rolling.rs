@@ -15,11 +15,19 @@ const MAX_EDGES: usize = 4_096;
 
 /// Build a candidate offset in millimetres, retrying once at a binary scale
 /// if decimal rounding prevents assembly. The caller must validate the result.
-fn offset(source: &Regions, distance_mm: f64) -> Option<Regions> {
+fn offset(source: &Regions, distance_mm: f64, canceled: &impl Fn() -> bool) -> Option<Regions> {
     // Decimal scaling can round near-tangent joins into duplicate vertices.
     // Retry a refused contour with exact binary scaling before falling back.
     // Both candidates still require the same independent offset checks.
-    scaled_offset(source, distance_mm, 1_000.).or_else(|| scaled_offset(source, distance_mm, 1_024.))
+    for scale in [1_000., 1_024.] {
+        if canceled() {
+            return None;
+        }
+        if let Some(result) = scaled_offset(source, distance_mm, scale) {
+            return Some(result);
+        }
+    }
+    None
 }
 
 /// Offset closed line and arc contours at a common scale. Refuse unsupported
@@ -74,7 +82,9 @@ fn scaled_offset(source: &Regions, distance_mm: f64, scale: f64) -> Option<Regio
 impl Regions {
     /// Try a round minimum-width opening on one island. A refusal, including an
     /// apparently vanished core, leaves the decision to the general offsetter.
-    pub fn try_open_island(&self, radius_nm: i64) -> Option<Self> {
+    /// The cancellation predicate must stay true once set. It is checked before
+    /// each offset, including retries. Check it again before using a fallback.
+    pub fn try_open_island(&self, radius_nm: i64, canceled: impl Fn() -> bool) -> Option<Self> {
         let [stock] = self.regions.as_slice() else { return None };
         if !(1..=pcbcraft_units::MAX_LENGTH_NM).contains(&radius_nm)
             || !(MIN_EDGES..=MAX_EDGES).contains(&stock.loops().map(|l| l.segs.len()).sum::<usize>())
@@ -82,20 +92,20 @@ impl Regions {
             return None;
         }
         kernel::check_operand_health(self).ok()?;
-        guard("analytic island opening", || Ok(self.open_checked(radius_nm as f64 / NM_PER_MM as f64))).ok().flatten()
+        guard("analytic island opening", || Ok(self.open_checked(radius_nm as f64 / NM_PER_MM as f64, &canceled))).ok().flatten()
     }
 
     /// Check both passes against their generating edges and reject ambiguous
     /// containment or a lost clearance hole so the general kernel can retry.
-    fn open_checked(&self, r: f64) -> Option<Self> {
-        let core = offset(self, -r)?;
+    fn open_checked(&self, r: f64, canceled: &impl Fn() -> bool) -> Option<Self> {
+        let core = offset(self, -r, canceled)?;
         self.check_offset(&core, r)?;
         for island in &core.regions {
             if !self.contains_mm(bounds::first_point(&island.outer)?)? {
                 return None;
             }
         }
-        let opened = offset(&core, r)?;
+        let opened = offset(&core, r, canceled)?;
         core.check_offset(&opened, r)?;
         for island in &core.regions {
             if !opened.contains_mm(bounds::first_point(&island.outer)?)? {
@@ -150,9 +160,9 @@ mod tests {
     use super::*;
     #[test]
     fn direct_opening_declines_an_empty_or_collapsed_core() {
-        assert!(Regions::default().try_open_island(125_000).is_none());
+        assert!(Regions::default().try_open_island(125_000, || false).is_none());
         let strip = Regions::polygon(&[[0, 0], [3_000_000, 0], [3_000_000, 50_000], [0, 50_000]]).unwrap();
-        assert!(strip.open_checked(0.125).is_none());
+        assert!(strip.open_checked(0.125, &|| false).is_none());
     }
 
     #[test]
@@ -166,7 +176,10 @@ mod tests {
             })
             .collect();
         let stock = plane.subtract_independent_enclosed(&holes).unwrap().unwrap();
-        let opened = stock.try_open_island(124_999).expect("dense plane uses the direct opening");
+        // A cancellation after successful erosion must prevent growth.
+        let checked = std::cell::Cell::new(false);
+        assert!(stock.try_open_island(124_999, || checked.replace(true)).is_none());
+        let opened = stock.try_open_island(124_999, || false).expect("dense plane uses the direct opening");
         assert_eq!(opened.region_count(), 1);
         assert_eq!(opened.regions[0].holes.len(), 6);
         assert_eq!(opened.contains([1_000_000, 1_000_000]).unwrap(), Some(false));
@@ -182,8 +195,12 @@ mod tests {
         let plane = Regions::polygon(&[[0, 1_380_000], [120_000_000, 1_380_000], [120_000_000, 60_000_000], [0, 60_000_000]]).unwrap();
         let holes: Vec<_> = (0..30).map(|i| Regions::circle([5_000_000 + i * 1_200_000, 2_000_000], 840_004).unwrap()).collect();
         let stock = plane.subtract_independent_enclosed(&holes).unwrap().unwrap();
+        // The decimal erosion refuses this tangent join. Stop before the
+        // binary retry even though it would otherwise produce a valid core.
+        let checked = std::cell::Cell::new(false);
+        assert!(offset(&stock, -0.099999, &|| checked.replace(true)).is_none());
         for radius in [99_998, 99_999, 100_000] {
-            let opened = stock.try_open_island(radius).expect("checked opening at and around tangency");
+            let opened = stock.try_open_island(radius, || false).expect("checked opening at and around tangency");
             assert_eq!(opened.region_count(), 1);
             for i in 0..30 {
                 assert_eq!(opened.contains([5_000_000 + i * 1_200_000, 2_000_000]).unwrap(), Some(false));
@@ -198,7 +215,7 @@ mod tests {
             (0..36).map(|i| Regions::circle([1_000_000 + (i % 6) * 800_000, 1_000_000 + (i / 6) * 800_000], 600_000).unwrap()).collect();
         let stock = plane.subtract_independent_enclosed(&holes).unwrap().unwrap();
         for (width, expected) in [(190_000, 1), (200_000, 1), (250_000, 26)] {
-            let opened = stock.try_open_island(width / 2 - 1).expect("direct grid opening");
+            let opened = stock.try_open_island(width / 2 - 1, || false).expect("direct grid opening");
             assert_eq!(opened.region_count(), expected);
             assert_eq!(opened.contains([1_400_000, 1_000_000]).unwrap(), Some(expected == 1));
         }
@@ -224,7 +241,7 @@ mod tests {
                 [0, 2_000_000],
             ])
             .unwrap();
-            let opened = stock.open_checked(0.124999).unwrap();
+            let opened = stock.open_checked(0.124999, &|| false).unwrap();
             assert_eq!(opened.region_count(), expected);
             assert_eq!(opened.contains([2_500_000, 1_000_000]).unwrap(), Some(expected == 1));
         }
