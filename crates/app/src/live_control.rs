@@ -537,11 +537,7 @@ fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    CheckKind::from_request(body).is_some()
-        || is_neutral_fabrication(body)
-        || is_copper_job(body)
-        || is_package_completion(body)
-        || is_pair_job(body)
+    CheckKind::from_request(body).is_some() || is_neutral_fabrication(body) || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
 }
 
 impl std::fmt::Debug for LiveControl {
