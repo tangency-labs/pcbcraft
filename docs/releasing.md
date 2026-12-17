@@ -2,14 +2,14 @@
 
 PCBcraft shares SolidCraft’s release versioning scheme. The workspace version is
 set in `[workspace.package].version` in the root `Cargo.toml` and recorded for
-the workspace packages in `Cargo.lock`. A release of version `0.2.0` uses the
-tag `v0.2.0`, the title **PCBcraft v0.2.0**, and versioned assets such as
-`pcbcraft-0.2.0-windows-x64.zip`. The editor’s app bar, About dialog, and CLI use
+the workspace packages in `Cargo.lock`. A release of version `0.3.0` uses the
+tag `v0.3.0`, the title **PCBcraft v0.3.0**, and versioned assets such as
+`pcbcraft-0.3.0-windows-x64.zip`. The editor’s app bar, About dialog, and CLI use
 the same version. About also shows the full source commit for packaged builds
 and builds from a Git checkout. Arch checkout builds use the version as the
 base for `pkgver()`, with a Git revision suffix for development builds.
 
-The current [0.2.0 preparation record](releases/0.2.0.md) tracks the candidate notes
+The current [0.3.0 preparation record](releases/0.3.0.md) tracks the candidate notes
 and qualification evidence.
 
 Linux RPM and DEB packages install the desktop entry, application icons and
@@ -42,14 +42,12 @@ one versioned release entry point, and CI does not stage releases.
   `cargo update --workspace --offline` and verify that the lockfile diff reflects
   the intended workspace version changes. Update the initial `pkgver` in
   `PKGBUILD` to match, with underscores in place of any hyphens for Arch.
-  A release candidate can use a workspace version such as `0.2.0-rc.1`.
-- The first stable release is planned as `0.2.0`. Record the exact reviewed
-  commit and confirm it is the revision to qualify.
+  A release candidate can use a workspace version such as `0.3.0-rc.1`.
+- Record the reviewed commit and confirm it is the revision to qualify.
 
 ## Build and review the draft
 
-Create `release` from the reviewed commit for the first release. For a later
-minor release, advance it to the reviewed development changes. For a patch,
+For a minor release, advance `release` to the reviewed development changes. For a patch,
 merge the reviewed fixes and version update into `release`. Use the normal
 review process to reconcile any divergence.
 

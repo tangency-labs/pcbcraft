@@ -2,14 +2,21 @@
 
 ## Unreleased
 
-- Define and review differential pairs in the schematic and PCB Rules dialogs or through MCP. Member net changes flag pairs for review. [#486](https://github.com/tangency-labs/pcbcraft/pull/486)
-- Supported native track and via edits regenerate straight-via teardrops. Deleting or detaching an attachment removes its teardrop in the same Undo step. [#491](https://github.com/tangency-labs/pcbcraft/pull/491)
-- The engine and MCP support reference-only dimensions anchored to board and footprint features. Edits that would lose or remap a reference require review. [#506](https://github.com/tangency-labs/pcbcraft/pull/506)
-- **Analyze → ERC** and MCP share one schematic electrical rules report, starting with the no-connect rule. [#529](https://github.com/tangency-labs/pcbcraft/pull/529)
-- The Footprint Editor can set assembly label position, rotation, and size. New exports use footprint format 21, which also supports windowed paste and assembly orientation. Published and pinned revisions retain their bytes. [#583](https://github.com/tangency-labs/pcbcraft/pull/583)
-- Headless MCP can save an edited project as a new folder or archive with `file.save_as`. [#820](https://github.com/tangency-labs/pcbcraft/pull/820)
-- **Parts Library → New → Library** creates the library directly in the selected empty folder. [#819](https://github.com/tangency-labs/pcbcraft/pull/819)
-- Release packages have stable download names so the README can link to the latest desktop builds. [#1025](https://github.com/tangency-labs/pcbcraft/pull/1025)
+### 0.3.0 highlights
+
+- Run DC, AC and transient analyses in the desktop [Simulation workspace](docs/schematic/simulation.md). Save probes and analysis settings with the project.
+- Draw schematic buses and entries, follow page references across sheets and run electrical checks from Analyze. Deleting a symbol now keeps its wires by default.
+- Route differential pairs and groups of nets, round track corners and check matched lengths. Connected tracks follow via drags, and you can hide individual nets’ airwires in each view.
+- Edit board outlines and corner radii on the canvas, import SVG or DXF geometry and use driving dimensions to keep footprints spaced as you move them.
+- Import and align STEP models in the desktop Parts Library. Projects can embed model files for offline use, and the bundled examples include 3D components.
+- Compare bills of materials, review alternate parts and save assembly variants with field overrides and substitute parts.
+- Generate assembly drawings and IPC-D-356A test netlists. Check exported Gerber and drill connectivity against the schematic in Manufacturing.
+- Start from a project template and compare a board with an earlier copy. Desktop recovery now handles edits too large for a single journal entry.
+- Run ERC, DRC and output recipes from the command line. The desktop editor and bundled CLI now share the engine across Linux, Windows and macOS.
+
+**Compatibility.** Projects saved with newer features may require 0.3.0 or later to reopen.
+Keep a copy before upgrading if you still use 0.2.0. The [command API](docs/automation/command-api.md)
+has moved from version 1 to 4. Clients that pin the version should review the current command schemas before updating.
 
 ## 0.2.0 · 2026-12-05
 
