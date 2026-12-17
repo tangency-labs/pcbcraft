@@ -1,4 +1,4 @@
-//! Placing a QR code from the Draw tab and editing it in Properties.
+//! Placing a QR code from the Draw tab’s Silkscreen group and editing it in Properties.
 
 use super::*;
 use egui::Event;
@@ -45,7 +45,7 @@ fn retype(h: &mut Harness<'_, PcbApp>, role: egui::accesskit::Role, label: &str,
 
 /// Open the form, fill in the text and hand the code to the canvas.
 fn prepare(h: &mut Harness<'_, PcbApp>, text: &str) {
-    click(h, "Place a QR code on silkscreen");
+    click_ribbon(h, "Place a QR code on silkscreen", "Silkscreen", "QR code");
     assert!(matches!(h.state().dialog, Dialog::Code(_)));
     retype(h, egui::accesskit::Role::MultilineTextInput, "Text", text);
     click(h, "Place");
@@ -116,7 +116,7 @@ fn a_crossing_box_inside_a_code_selects_it() {
 fn escape_cancels_and_empty_text_is_not_placed() {
     let mut h = board();
     let revision = h.state().session.revision();
-    click(&mut h, "Place a QR code on silkscreen");
+    click_ribbon(&mut h, "Place a QR code on silkscreen", "Silkscreen", "QR code");
     click(&mut h, "Place");
     assert!(matches!(h.state().dialog, Dialog::Code(_)), "Place is disabled without text");
     click(&mut h, "Cancel");
