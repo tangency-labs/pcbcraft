@@ -111,9 +111,7 @@ fn ratsnest_tree_and_changed_route_samples() {
         if index >= 4 {
             samples.push(elapsed);
             let at = h.state().views.active.camera.screen(tip, rect);
-            if airwires(&h).iter().any(|[a, b]| {
-                (a.distance(at) < 1.5 && b.distance(to) < 1.5) || (b.distance(at) < 1.5 && a.distance(to) < 1.5)
-            }) {
+            if airwires(&h).iter().any(|[a, b]| (a.distance(at) < 1.5 && b.distance(to) < 1.5) || (b.distance(at) < 1.5 && a.distance(to) < 1.5)) {
                 live += 1;
             }
         }
