@@ -183,6 +183,41 @@ fn the_frame_resolves_through_the_variant_and_labels_keep_net_names() {
     }
 }
 
+/// A power symbol whose Value refers to a part names its net, so a variant prints the authored
+/// value there, as on a net label, while the part's own Value field prints the variant's value.
+#[test]
+fn a_power_symbol_keeps_its_authored_net_name_in_a_variant() {
+    use crate::{CREATE_VARIANT, PLACE_SYMBOL, SET_VARIANT_OVERRIDES, library::sources::symbol_digest, schematic_pdf::tests::text_runs};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Power stage"})).unwrap();
+    let apply = |s: &mut Session, command: &str, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+    };
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let (part, reference) = s.project().unwrap().components().next().map(|part| (part.id(), part.reference().to_owned())).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    let gnd = s.libraries().latest_symbol("power", "gnd").unwrap();
+    let digest = symbol_digest(&gnd).unwrap();
+    let name = format!("${{{reference}:VALUE}}");
+    apply(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"sheet":sheet.id(),"library":"power","definition":"gnd","definition_revision":gnd.revision(),
+            "definition_digest":digest,"value":name,"x_nm":20_320_000,"y_nm":20_320_000}),
+    );
+    let variant = uuid::Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0005);
+    apply(&mut s, CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
+    apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":variant,"overrides":{part.clone():{"value":"4.7k"}}}));
+    let net = s.project().unwrap().resolved_net_name(&name).into_owned();
+    assert!(!net.contains("${") && net != "4.7k", "{net}");
+    let bytes = pdf(&mut s, json!({"variant":variant})).1;
+    let objects = objects(&bytes);
+    let lite: Vec<String> = text_runs(&objects, kids(&objects)[0]).into_iter().map(|(text, _)| text).collect();
+    assert!(lite.iter().any(|line| line.trim() == net), "the marker prints the authored net name {net}: {lite:?}");
+    assert!(lite.iter().filter(|line| line.trim() == "4.7k").count() <= 1, "only the resistor prints the variant value: {lite:?}");
+}
+
 /// The build note prints a variant name as typed, even one that would read as text markup.
 #[test]
 fn the_build_note_prints_the_variant_name_as_typed() {

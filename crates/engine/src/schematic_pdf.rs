@@ -154,8 +154,8 @@ fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccur
 /// export keeps the editor frame values and draws no links.
 ///
 /// With a variant, the frame, symbol fields and text notes resolve part references through that
-/// build's part values. Label and sheet pin names are net names, so they stay those of the authored
-/// project, as do wiring, page references and links.
+/// build's part values. Label and sheet pin names and power marker fields are net names, so they
+/// stay those of the authored project, as do wiring, page references and links.
 fn draw_page(
     sheet: &Project,
     output_page: Option<(usize, usize)>,
@@ -425,8 +425,9 @@ fn draw_shapes(page: &mut Drawing, symbol: &SymbolPlacement, shapes: Vec<Shape>,
 /// Draw the selected unit of a placed symbol in its authored pose, then its instance fields.
 ///
 /// With a `variant` the fields show its values, and references in them resolve through
-/// `resolver`, the sheet with that build's part values. A part the build does not fit is crossed
-/// out; the result says whether this one was.
+/// `resolver`, the sheet with that build's part values. A power marker's fields name its net, so
+/// they resolve through the authored `sheet`, as net labels do. A part the build does not fit is
+/// crossed out; the result says whether this one was.
 fn draw_symbol(
     sheet: &Project,
     resolver: &Project,
@@ -444,12 +445,13 @@ fn draw_symbol(
     let reference = symbol.display_reference(part.reference());
     let value = part.display_value();
     let fields = [("reference", "Reference", reference.as_str()), ("value", "Value", value.as_ref())];
+    let names = if symbol.definition.power_terminal().is_some() { sheet } else { resolver };
     for (i, (id, name, value)) in
         fields.into_iter().chain(part.metadata.fields.iter().map(|(id, f)| (id.as_str(), f.name.as_str(), f.value.as_str()))).enumerate()
     {
         let default = Layout { visible: i < 2, ..Layout::default() };
         let layout = symbol.field_layout.get(id).unwrap_or(&default);
-        let Some(shown) = crate::schematic::fields::shown_text(Some(resolver), symbol, layout, name, value) else { continue };
+        let Some(shown) = crate::schematic::fields::shown_text(Some(names), symbol, layout, name, value) else { continue };
         let (anchor, align) = match layout.offset {
             Some(offset) => (posed(symbol, offset), layout.align),
             // As on the canvas, a quarter-turned body keeps Reference and Value beside it,

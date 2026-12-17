@@ -90,8 +90,8 @@ parts with **Do not populate**. A variant prints the values and fields it
 overrides or takes from a substituted part, and its name stands on every page.
 References to a part, such as `${VALUE}` or `${R1:VALUE}`, show the printed
 build's values too: in fields, text notes and the frame. Label and sheet pin
-names are net names, so they print as the authored project resolves them in
-every build. The variant name in the note prints as typed, not as formatted
+names and power symbol fields are net names, so they print as the authored
+project resolves them in every build. The variant name in the note prints as typed, not as formatted
 text.
 
 ## Print styles
