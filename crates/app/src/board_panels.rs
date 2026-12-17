@@ -514,7 +514,7 @@ impl PcbApp {
                 self.repaint_editors(ui.ctx());
             }
             Some(crate::net_inspector::BoardAction::RatsnestClass(change)) => {
-                self.message = state.ratsnest_classes.apply(change).err();
+                self.message = state.ratsnest_classes.apply_live(change, target.net_classes()).err();
                 self.repaint_editors(ui.ctx());
             }
             Some(crate::net_inspector::BoardAction::RatsnestClassColor(class)) => {

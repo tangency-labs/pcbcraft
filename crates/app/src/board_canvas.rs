@@ -1894,7 +1894,8 @@ fn ratsnest_target(
 }
 
 /// Offer hide or show, show-only and show-all for one net, with stable live handles under
-/// `canvas_menu:{view}:board:ratsnest:*`. Returns the chosen change; the caller applies it.
+/// `canvas_menu:{view}:board:ratsnest:*`. If a class filter blocks the net, explain why
+/// and offer only the global reset. Returns the chosen change; the caller applies it.
 fn ratsnest_menu(
     ui: &mut Ui,
     view: crate::ViewId,

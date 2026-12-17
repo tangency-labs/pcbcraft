@@ -634,6 +634,10 @@ fn net_class_ratsnest_color_visibility_ui_commands_and_persistence() {
     assert_eq!(airwires_with_color(&h, Some(red)), [projected(&h, na_points)], "only NA is painted in Signal red");
     assert_eq!(airwires(&h), [projected(&h, nb_points)], "only NB uses the default colour");
 
+    // The inspector must reclaim deleted visibility entries even before a reload.
+    for i in 1..=crate::editor_view::MAX_RATSNEST_CLASSES {
+        h.state_mut().views.active.board.ratsnest_classes.apply(crate::editor_view::RatsnestClassChange::Hide(Uuid::from_u128(i as u128))).unwrap();
+    }
     // Hide GND class via the Net Inspector eye toggle.
     h.get_by_label("Show ratsnest for class GND").click();
     h.run();
@@ -1003,6 +1007,22 @@ fn ratsnest_class_filters_net_inspector_all_and_deleted_class_cleanup() {
     assert_eq!(settings.class_color(signal_class), Some(red));
     assert_eq!(settings.class_color(gnd_class), Some(egui::Color32::BLUE));
     assert!(settings.hides_class(gnd_class));
+
+    // Reclaim stale entries in show-only mode too, preserving the existing class and colours.
+    use crate::editor_view::RatsnestClassChange;
+    let settings = &mut h.state_mut().views.active.board.ratsnest_classes;
+    settings.apply(RatsnestClassChange::Only(signal_class)).unwrap();
+    for i in 1..crate::editor_view::MAX_RATSNEST_CLASSES {
+        settings.apply(RatsnestClassChange::Show(Uuid::from_u128(i as u128))).unwrap();
+    }
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":view_id,"action":"show","class":gnd_class})).unwrap();
+    let settings = &h.state().views.active.board.ratsnest_classes;
+    assert!(settings.only());
+    assert_eq!(settings.classes(), &std::collections::BTreeSet::from([signal_class, gnd_class]));
+    assert_eq!(settings.class_color(signal_class), Some(red));
+    assert_eq!(settings.class_color(gnd_class), Some(egui::Color32::BLUE));
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_class", &json!({"view":view_id,"action":"hide","class":gnd_class})).unwrap();
+    h.run();
     let at = nets.iter().find(|row| row.0 == nb).unwrap().2;
     let screen = h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
     super::tool_modes::right_click(&mut h, screen);
@@ -1303,8 +1323,8 @@ fn move_preview_bridges_two_tracks_with_unmapped_footprint_pad() {
     };
 
     // Route two separated tracks of NA leaving a 0.30 mm gap around the bridge target pad centre
-    // when R5 is dragged to the 5 mm grid point `(5_000_000, y)`.
-    let bridge_fp_pos = Point { x_nm: 5_000_000, y_nm: r1_pad2.y_nm };
+    // when R5 is dragged 20 steps along the default 10 mil grid.
+    let bridge_fp_pos = Point { x_nm: 5_080_000, y_nm: r1_pad2.y_nm };
     let bridge_pad_x = bridge_fp_pos.x_nm + r5_pad2_dx;
     let y = r1_pad2.y_nm;
     for (a, b) in [(r1_pad2.x_nm, bridge_pad_x - 150_000), (bridge_pad_x + 150_000, r2_pad2.x_nm)] {
@@ -1328,11 +1348,7 @@ fn move_preview_bridges_two_tracks_with_unmapped_footprint_pad() {
     assert!(h.state().views.active.board.draft.is_some());
     h.hover_at(to_screen(&h, bridge_fp_pos));
     h.run();
-    // Ensure exact pose even if viewport pixel rounding nudged the grid snap.
-    if let Some(draft) = h.state_mut().views.active.board.draft.as_mut() {
-        draft.position = bridge_fp_pos;
-    }
-    h.run();
+    assert_eq!(h.state().views.active.board.draft.as_ref().unwrap().position, bridge_fp_pos);
     assert!(airwires(&h).is_empty(), "bridging two NA tracks with an unmapped pad must hide the NA airwire live");
     h.key_press(Key::Escape);
     h.run();

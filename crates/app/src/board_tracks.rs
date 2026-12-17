@@ -3160,10 +3160,9 @@ pub(super) fn paint_draft(
     if let Some(draft) = &state.draft {
         let route = draft.displayed_route(&state.planning, state.width_nm);
         let layers = route.layers();
-        let rounded = state
-            .corner_radius
-            .requested()
-            .map(|_| state.rounded(&route.path, &layers, route.widths.as_deref(), 250_000. / f64::from(width_px(camera, rect, 1_000_000).max(0.001))));
+        let rounded = state.corner_radius.requested().map(|_| {
+            state.rounded(&route.path, &layers, route.widths.as_deref(), 250_000. / f64::from(width_px(camera, rect, 1_000_000).max(0.001)))
+        });
         let lines = rounded.as_ref().map(|rounded| {
             move |part: std::ops::Range<usize>| -> Vec<(usize, Vec<Pos2>)> {
                 let screen = |line: Vec<Point>| line.into_iter().map(|at| camera.screen(at, rect)).collect();

@@ -193,7 +193,7 @@ impl PcbApp {
                 return Err("Unknown net class in this project".into());
             }
         }
-        view.board.ratsnest_classes.apply(change)
+        view.board.ratsnest_classes.apply_live(change, board.net_classes())
     }
 
     /// Fit the addressed view to the project on its next paint, clear of every visible card.
