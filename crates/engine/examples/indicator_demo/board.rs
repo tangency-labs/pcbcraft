@@ -53,7 +53,10 @@ pub(super) fn build(demo: &mut Demo) -> Result<(), Box<dyn Error>> {
     let board = project.boards().find(|board| board.target == target).ok_or("missing board")?;
     let edge =
         board.layers().into_iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).ok_or("missing outline layer")?.id;
-    session.apply(pcbcraft_engine::ADD_DRAWING,&json!({"layer":edge,"points":[{"x_nm":-20_000_000,"y_nm":-15_000_000},{"x_nm":20_000_000,"y_nm":-15_000_000},{"x_nm":20_000_000,"y_nm":15_000_000},{"x_nm":-20_000_000,"y_nm":15_000_000}],"closed":true,"expected_revision":session.revision()}))?;
+    // Cut 2 mm from each corner of the 40 × 30 mm outline.
+    let points = [(-20, -13), (-18, -15), (18, -15), (20, -13), (20, 13), (18, 15), (-18, 15), (-20, 13)]
+        .map(|(x, y)| json!({"x_nm": x * 1_000_000, "y_nm": y * 1_000_000}));
+    session.apply(pcbcraft_engine::ADD_DRAWING, &json!({"layer":edge,"points":points,"closed":true,"expected_revision":session.revision()}))?;
     session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"board":target.board,"expected_revision":session.revision()}))?;
     Ok(())
 }

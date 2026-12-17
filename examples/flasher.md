@@ -1,7 +1,7 @@
 # Dual LED flasher
 
 This example is a complete two-transistor astable circuit with 14 physical
-components, eight named nets and a routed 40 × 30 mm, two-layer board. Both
+components, eight named nets and a routed 40 × 30 mm two-layer board with 2 mm chamfers. Both
 transistors participate in the cross-coupled timing network. Supply decoupling,
 a power header and a collector probe header give the circuit useful connection
 points, with no deliberately floating terminals.

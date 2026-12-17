@@ -41,6 +41,9 @@ impl Demo {
             }
             self.session.apply("schematic.place_part",&json!({"library":models::LIBRARY,"definition":id,"definition_revision":1,
                 "definition_digest":part_digest(definition),"package":"default","x_nm":x*GRID_NM,"y_nm":y*GRID_NM,"expected_revision":self.session.revision()}))?;
+            if let Some(notice) = self.session.model_notices().first() {
+                return Err(format!("{reference} ({id}): {}", notice["message"]).into());
+            }
         }
         let symbol = self.session.project().and_then(|p| p.symbols().last()).ok_or("placed symbol missing")?.id();
         self.session
@@ -132,7 +135,8 @@ pub(crate) fn publish(
     if report["total"].as_u64() != Some(0) {
         return Err(format!("demo board failed its design check: {report}").into());
     }
-    let documents = encode_documents(project)?;
+    let documents = encode_documents(std::sync::Arc::clone(&project))?;
+    models::verify_embedded(&project, &documents)?;
     let archive = encode_deflated_packed_documents(documents.clone())?;
     fs::create_dir(&destination).map_err(|error| format!("cannot create {}: {error}", destination.display()))?;
     let publish = || -> Result<(), Box<dyn Error>> {

@@ -153,7 +153,7 @@ fn sensor_packages_preserve_manufacturer_pin_numbers_and_original_lands() {
                 continue;
             }
             let expected = if project.reference(symbol) == "J1" {
-                ["A4", "A6", "A7", "A5", "B5", "A1", "B8", "A8"][terminal.number().parse::<usize>().unwrap() - 1]
+                ["A4", "A6", "A7", "A5", "B5", "A1", "A8", "B8"][terminal.number().parse::<usize>().unwrap() - 1]
             } else if project.reference(symbol).starts_with('D') {
                 if terminal.number() == "1" { "2" } else { "1" }
             } else {
@@ -182,7 +182,7 @@ fn sensor_packages_preserve_manufacturer_pin_numbers_and_original_lands() {
     // Both plug orientations must reach the same signal and supply terminals.
     let usb = board.footprints().find(|f| f.reference == "J1").unwrap();
     for (pin, lands) in
-        [("1", "A4 A9"), ("2", "A6 B6"), ("3", "A7 B7"), ("4", "A5"), ("5", "B5"), ("6", "A1 A12 S1 S2 S3 S4"), ("7", "B8"), ("8", "A8")]
+        [("1", "A4 A9"), ("2", "A6 B6"), ("3", "A7 B7"), ("4", "A5"), ("5", "B5"), ("6", "A1 A12 S1 S2 S3 S4"), ("7", "A8"), ("8", "B8")]
     {
         for land in lands.split_whitespace() {
             let pad = pcbcraft_engine::board::Pad::parse(&usb.id, land).unwrap().on_board(project.board_target().unwrap().board);

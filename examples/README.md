@@ -7,7 +7,7 @@ through U4 to the MCU, then follow SDA and SCL to the sensor. Each local
 ground symbol joins the same GND net, which uses copper pours on both layers.
 
 Home also offers the [two-transistor LED flasher](flasher.md) and
-[STM32 LED Controller](stm32-led-controller.pc), a routed STM32 controller with three LEDs.
+[STM32 LED Controller](stm32-led-controller.pc), a 30 × 19 mm board with three LEDs and a 2 mm radius at each corner.
 Open any of the three demos in **3D render** on desktop to see the populated board.
 Each project embeds its [STEP models](../ATTRIBUTION.md#example-project-component-models)
 so the components appear offline. Sensor node uses simplified bodies for the USB-C connector,

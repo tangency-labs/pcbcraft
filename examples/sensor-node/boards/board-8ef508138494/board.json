@@ -67,7 +67,7 @@
       ,
       "6":{"library":"sensor-demo","definition":"usblc6","revision":1,"reference":"U4","value":"USBLC6-2SC6","terminals":["1","2","3","4","5","6"],"package":{"library":"sensor-demo","definition":"sot23-6","revision":1,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"}}}
       ,
-      "7":{"library":"sensor-demo","definition":"usb4105","revision":1,"reference":"J1","value":"USB-C","terminals":["1","2","3","4","5","6","7","8"],"package":{"library":"sensor-demo","definition":"usb4105","revision":1,"mapping":{"1":["A4","A9"],"2":["A6","B6"],"3":["A7","B7"],"4":"A5","5":"B5","6":["A1","A12","S1","S2","S3","S4"],"7":"B8","8":"A8"}}}
+      "7":{"library":"sensor-demo","definition":"usb4105","revision":1,"reference":"J1","value":"USB-C","terminals":["1","2","3","4","5","6","7","8"],"package":{"library":"sensor-demo","definition":"usb4105","revision":1,"mapping":{"1":["A4","A9"],"2":["A6","B6"],"3":["A7","B7"],"4":"A5","5":"B5","6":["A1","A12","S1","S2","S3","S4"],"7":"A8","8":"B8"}}}
       ,
       "8":{"library":"sensor-demo","definition":"gpio","revision":1,"reference":"J3","value":"GPIO","terminals":["1","2","3","4","5"],"package":{"library":"sensor-demo","definition":"header-1x05-254","revision":1,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5"}}}
       ,
@@ -661,7 +661,7 @@
     {"component":6,"library":"sensor-demo","definition":"sot23-6","definition_revision":1,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"}}
 
     ,
-    {"component":7,"library":"sensor-demo","definition":"usb4105","definition_revision":1,"mapping":{"1":["A4","A9"],"2":["A6","B6"],"3":["A7","B7"],"4":"A5","5":"B5","6":["A1","A12","S1","S2","S3","S4"],"7":"B8","8":"A8"}}
+    {"component":7,"library":"sensor-demo","definition":"usb4105","definition_revision":1,"mapping":{"1":["A4","A9"],"2":["A6","B6"],"3":["A7","B7"],"4":"A5","5":"B5","6":["A1","A12","S1","S2","S3","S4"],"7":"A8","8":"B8"}}
 
     ,
     {"component":8,"library":"sensor-demo","definition":"header-1x05-254","definition_revision":1,"mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5"}}
@@ -730,7 +730,7 @@
     {"id":238,"component":6,"definition":"sot23-6","definition_revision":1,"library":"sensor-demo","mapping":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6"},"x_nm":8300000,"y_nm":-1600000}
 
     ,
-    {"id":239,"component":7,"definition":"usb4105","definition_revision":1,"library":"sensor-demo","mapping":{"1":["A4","A9"],"2":["A6","B6"],"3":["A7","B7"],"4":"A5","5":"B5","6":["A1","A12","S1","S2","S3","S4"],"7":"B8","8":"A8"},"x_nm":13645000,"y_nm":-1600000}
+    {"id":239,"component":7,"definition":"usb4105","definition_revision":1,"library":"sensor-demo","mapping":{"1":["A4","A9"],"2":["A6","B6"],"3":["A7","B7"],"4":"A5","5":"B5","6":["A1","A12","S1","S2","S3","S4"],"7":"A8","8":"B8"},"x_nm":13645000,"y_nm":-1600000}
 
     ,
     {"id":240,"component":35,"definition":"sm04b-srss-tb","definition_revision":1,"library":"sensor-demo","mapping":{"1":"1","2":"2","3":"3","4":"4"},"unconnected_pads":["MP1","MP2"],"x_nm":-17950000,"y_nm":-6500000,"rotation":270}
