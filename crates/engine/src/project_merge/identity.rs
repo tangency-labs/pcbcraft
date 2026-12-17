@@ -113,6 +113,9 @@ impl Renumber {
         }
         match value {
             Value::Object(fields) if key == "local_nets" => self.fields(fields),
+            // A `{library, id, revision}` reference pins a library item, whose `id` is a library
+            // name even when it reads like `symbol-12`.
+            Value::Object(fields) if is_library_reference(fields) => Ok(()),
             Value::Object(fields) => {
                 if OBJECT_MAPS.contains(&key) {
                     *fields = self.renamed(fields);
@@ -178,4 +181,10 @@ impl Renumber {
         let number = number.parse().ok().filter(|number| self.moves(*number) && PREFIXES.contains(&prefix))?;
         Some(format!("{prefix}-{}", number + self.shift))
     }
+}
+
+/// Whether `fields` is exactly a pinned library reference `{library, id, revision}`, such as a
+/// part's category. Its `id` names a library item, never a project object.
+fn is_library_reference(fields: &Map<String, Value>) -> bool {
+    fields.len() == 3 && ["library", "id", "revision"].iter().all(|key| fields.contains_key(*key))
 }

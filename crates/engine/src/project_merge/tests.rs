@@ -313,7 +313,7 @@ fn renumbering_moves_references_and_refuses_unknown_numbers() {
 fn renumbering_moves_part_instances_and_keeps_library_names() {
     let new = Renumber { after: 10, last: 20, shift: 5 };
     let group = "7d4c0a52-1f5e-4c55-9a40-2c1f5c6f2a11";
-    let part = json!({"definition":{"library":"lib","id":"symbol-13","revision":1},"manufacturer":{"library":"lib","id":"text-14","revision":1}});
+    let part = json!({"definition":{"library":"lib","id":"symbol-13","revision":1},"manufacturer":{"library":"lib","id":"text-14","revision":1},"category":{"library":"lib","id":"component-15","revision":1}});
     let mut document = json!({
         "components":[{"id":12,"library":"lib","definition":"symbol-12","definition_revision":1,"part":part}],
         "memberships":[{"part_instance":12,"group":group}],
