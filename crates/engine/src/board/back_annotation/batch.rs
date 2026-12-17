@@ -51,7 +51,7 @@ impl Session {
                 }
                 changes.push(json!({"kind":"reference","part_instance":part.id(),"footprint":format!("footprint-{}",fp.id),
                     "symbols":symbols[&owner],"before":part.reference(),"after":reference}));
-                Arc::make_mut(&mut next.components).get_mut(&owner).expect("resolved owner").reference = reference;
+                Arc::make_mut(&mut next.components).get_mut(&owner).ok_or_else(|| CommandError::NotFound(part.id()))?.reference = reference;
             }
         }
         let mut before = BTreeSet::new();

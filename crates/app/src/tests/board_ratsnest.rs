@@ -603,3 +603,46 @@ fn placement_preview_respects_net_name_visibility() {
     h.run();
     assert_eq!(pad_labels(&h), visible);
 }
+
+/// Compare a real Properties review, cancellation and Apply with the live MCP path.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_batch_properties_and_mcp_accept_the_same_proposal() {
+    let mut h = board(false);
+    let app = h.state_mut();
+    app.browser.open = false;
+    let symbol = app.session.project().unwrap().symbols()[0].id();
+    app.run(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R9","expected_revision":app.session.revision()}));
+    let before = app.session.snapshot().unwrap();
+    let target = before.board_target().unwrap();
+    let footprint = before.board_view(target).unwrap().footprint_ids().next().unwrap();
+    app.views.select_board_reference(footprint, &app.session, app.preferences.selection_follow);
+    h.run();
+    click(&mut h, "Renumber by position…");
+    h.get_by_label("R9 → R1");
+    click(&mut h, "Cancel renumbering");
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    click(&mut h, "Renumber by position…");
+    click(&mut h, "Apply renumbering");
+    let gui = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert_ne!(gui, encode_documents(before.clone()).unwrap());
+    h.state_mut().run("edit.undo", &json!({}));
+    let ctx = egui::Context::default();
+    let revision = h.state().session.revision();
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let request =
+        |command: &str, params: serde_json::Value| json!({"method":"engine.execute","params":{"command":command,"params":params,"inspect":false}});
+    let preview = pcbcraft_mcp::live::call_editor(
+        &mut editor,
+        &request(pcbcraft_engine::PREVIEW_REFERENCE_RENUMBER, json!({"board":target.board,"expected_revision":revision})),
+    )
+    .unwrap();
+    let review = &preview["back_annotation_preview"];
+    assert_eq!(review["changes"][0]["before"], "R9");
+    pcbcraft_mcp::live::call_editor(
+        &mut editor,
+        &request(pcbcraft_engine::APPLY_REFERENCE_RENAME, json!({"board":target.board,"expected_revision":revision,"token":review["token"]})),
+    )
+    .unwrap();
+    assert_eq!(gui, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
+}
