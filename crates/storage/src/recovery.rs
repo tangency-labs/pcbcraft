@@ -436,6 +436,8 @@ mod faults {
     /// What a switch makes fail.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Fault {
+        /// Force a changed edit to exceed its journal frame budget.
+        Oversize,
         /// A publish, before its rename.
         Publish,
         /// The folder flush after a rename.
@@ -807,23 +809,24 @@ impl EditJournal {
     /// snapshot. If rebasing fails after a successful append, that edit remains in either the old
     /// journal or the new snapshot, depending on the publication stage, and the error is returned.
     pub fn append(&mut self, edit: &CommittedEdit, documents: Documents) -> Result<(), String> {
-        self.append_with_frame_limit(edit, documents, MAX_FRAME_BYTES)
+        self.append_with_frame_limit(edit, documents, MAX_FRAME_BYTES).map(drop)
     }
 
-    /// Tests can exercise the exact payload boundary with small, valid projects.
-    fn append_with_frame_limit(&mut self, edit: &CommittedEdit, documents: Documents, limit: usize) -> Result<(), String> {
+    /// Return true only when this edit published a complete snapshot.
+    fn append_with_frame_limit(&mut self, edit: &CommittedEdit, documents: Documents, limit: usize) -> Result<bool, String> {
         let Some(file) = self.file.as_mut() else {
-            return self.rebase(documents);
+            return self.rebase(documents).map(|()| true);
         };
         let sha256 = documents_sha256(&documents);
         if sha256 == self.sha256 {
-            return Ok(());
+            return Ok(false);
         }
+        #[cfg(test)]
+        let limit = if faults::fails(&self.dir, faults::Fault::Oversize) { 0 } else { limit };
         let Some(payload) = encode_record(edit, &self.documents, &self.sha256, &documents, &sha256, limit)? else {
-            // No record was written. Even a failure before the snapshot rename must make
-            // the next notification retry a full snapshot, not append to the old journal.
-            self.file = None;
-            return self.rebase(documents);
+            // Nothing reached the journal. Rebase keeps the locked pair usable until
+            // the snapshot rename, then closes the old journal even on a flush error.
+            return self.rebase(documents).map(|()| true);
         };
         let bytes = frame(&payload)?;
         drop(payload);
@@ -854,9 +857,9 @@ impl EditJournal {
         self.documents = documents;
         self.sha256 = sha256;
         if self.journal_bytes > self.rebase_after {
-            return self.rebase(self.documents.clone()).map_err(|e| format!("The recovery snapshot could not be renewed: {e}"));
+            return self.rebase(self.documents.clone()).map(|()| true).map_err(|e| format!("The recovery snapshot could not be renewed: {e}"));
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1634,7 +1637,7 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
             Ok(item) => item,
             Err(stop) => break stop,
         };
-        let full = matches!(&message, Message::Opened(_) | Message::Snapshot(_) | Message::Compacted { .. });
+        // A committed edit can also publish a full snapshot and repair an earlier fault.
         let result = match message {
             Message::Sync(reply) => {
                 let _ = reply.send(error.take().map_or(Ok(()), Err));
@@ -1652,7 +1655,7 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
             }
             Message::Compacted { project, fallbacks } => match encode_snapshot(project) {
                 Ok((documents, packed)) => {
-                    let result = write_snapshot(&mut journal, dir, id, documents, &packed);
+                    let result = write_snapshot(&mut journal, dir, id, documents, &packed).map(|()| true);
                     if result.is_err()
                         && let Some(journal) = &mut journal
                     {
@@ -1673,7 +1676,7 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
             // the last state written; the journal closes itself after a failed write.
             Message::Committed(edit) if journal.as_ref().is_none_or(|journal| journal.file.is_none()) => {
                 match encode_snapshot(edit.project.clone()) {
-                    Ok((documents, packed)) => write_snapshot(&mut journal, dir, id, documents, &packed),
+                    Ok((documents, packed)) => write_snapshot(&mut journal, dir, id, documents, &packed).map(|()| true),
                     Err(encode_error) => {
                         let _ = record_fallback(&mut journal, dir, id, fallbacks, false);
                         Err(encode_error)
@@ -1688,7 +1691,7 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
                 }
             },
             Message::Snapshot(project) => encode_documents(project).and_then(|documents| match journal.as_mut() {
-                Some(journal) => journal.snapshot(documents).map(drop),
+                Some(journal) => journal.snapshot(documents).map(|_| true),
                 None => write(&mut journal, dir, id, None, documents),
             }),
         };
@@ -1699,8 +1702,8 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
                 error.get_or_insert_with(|| message.clone());
                 pending.fault = Some(RecordingFault { removed: journal.as_ref().is_some_and(|journal| journal.removed), message });
             }
-            Ok(()) if full => pending.fault = None,
-            Ok(()) => {}
+            Ok(true) => pending.fault = None,
+            Ok(false) => {}
         }
         let changed = pending.fault != before;
         drop(pending);
@@ -1735,7 +1738,7 @@ fn record_fallback(journal: &mut Option<EditJournal>, dir: &Path, id: &str, fall
                 Err(_) => continue,
             },
             Message::Committed(edit) => match encode_documents(edit.project.clone()) {
-                Ok(documents) => write(journal, dir, id, Some(&edit), documents),
+                Ok(documents) => write(journal, dir, id, Some(&edit), documents).map(drop),
                 Err(_) => continue,
             },
             Message::Snapshot(project) => match journal.as_mut() {
@@ -1772,13 +1775,13 @@ fn write_snapshot(journal: &mut Option<EditJournal>, dir: &Path, id: &str, docum
 }
 
 /// Record `documents` as the result of `edit`, or as a new snapshot when there is no edit. The
-/// first state creates the entry, so it becomes the snapshot whatever produced it.
-fn write(journal: &mut Option<EditJournal>, dir: &Path, id: &str, edit: Option<&CommittedEdit>, documents: Documents) -> Result<(), String> {
+/// first state creates the entry, so it becomes the snapshot whatever produced it. Return true for a snapshot.
+fn write(journal: &mut Option<EditJournal>, dir: &Path, id: &str, edit: Option<&CommittedEdit>, documents: Documents) -> Result<bool, String> {
     match (journal.as_mut(), edit) {
-        (Some(journal), Some(edit)) => journal.append(edit, documents),
-        (Some(journal), None) => journal.rebase(documents),
+        (Some(journal), Some(edit)) => journal.append_with_frame_limit(edit, documents, MAX_FRAME_BYTES),
+        (Some(journal), None) => journal.rebase(documents).map(|()| true),
         // The lock is kept even if this first snapshot fails; the next state tries again.
-        (None, _) => journal.insert(EditJournal::lock(dir, id, true)?).rebase(documents),
+        (None, _) => journal.insert(EditJournal::lock(dir, id, true)?).rebase(documents).map(|()| true),
     }
 }
 

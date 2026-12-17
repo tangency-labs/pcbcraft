@@ -845,26 +845,54 @@ fn a_single_oversized_edit_is_recoverable_before_and_after_the_next_edit() {
     }
 }
 
-/// If the changed documents alone exceed the frame budget and publication fails, keep
-/// the old pair readable and retry a snapshot even when the next edit returns to that state.
+/// A failed staging attempt leaves the last flushed pair available for a smaller delta.
 #[test]
-fn failed_oversized_edit_snapshot_preserves_previous_recovery_and_retries() {
+fn failed_oversized_snapshot_keeps_the_append_path() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut journal, states) = journal_with(dir.path(), 1);
-    let undo = CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 3, project: decode_documents(&states[0]).unwrap() };
+    let (mut journal, states) = journal_with(dir.path(), 2);
+    let undo = CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 4, project: decode_documents(&states[0]).unwrap() };
     faults::arm(dir.path(), Fault::Publish, 1);
     assert_eq!(journal.append_with_frame_limit(&undo, states[0].clone(), 4).unwrap_err(), "The recovery file could not be staged.");
-    assert!(journal.file.is_none());
-    let recovered = recover(dir.path(), "entry").unwrap();
-    assert_eq!(recovered.documents, states[1]);
-    assert_eq!(recovered.commands.len(), 1);
+    assert_eq!(recover(dir.path(), "entry").unwrap().documents, states[2]);
 
-    let redo = CommittedEdit { command: "edit.redo".into(), params: json!({}), revision: 4, project: decode_documents(&states[1]).unwrap() };
+    let redo = CommittedEdit { command: "edit.redo".into(), params: json!({}), revision: 5, project: decode_documents(&states[1]).unwrap() };
     journal.append(&redo, states[1].clone()).unwrap();
     let recovered = recover(dir.path(), "entry").unwrap();
     assert_eq!(recovered.documents, states[1]);
-    assert!(recovered.commands.is_empty());
+    assert_eq!(recovered.commands.len(), 3);
     assert_eq!(recovered.stop, None);
+}
+
+/// A no-op cannot repair the warning. A successful oversized retry clears the live
+/// fault while sync still reports the earlier failed publication once.
+#[test]
+fn committed_snapshot_repairs_the_live_fault() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = JournalRecorder::start(dir.path().to_path_buf(), "entry".to_owned()).unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Before"})).unwrap();
+    let base = session.snapshot().unwrap();
+    recorder.opened(base.clone());
+    recorder.sync().unwrap();
+    session.apply("project.rename", &json!({"name":"After"})).unwrap();
+    let edit =
+        || CommittedEdit { command: "project.rename".into(), params: json!({"name":"After"}), revision: 2, project: session.snapshot().unwrap() };
+    faults::arm(dir.path(), Fault::Oversize, 1);
+    faults::arm(dir.path(), Fault::Publish, 1);
+    recorder.committed(edit());
+    assert!(recorder.sync().is_err());
+    assert!(recorder.fault().is_some());
+    recorder.committed(CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 3, project: base });
+    recorder.sync().unwrap();
+    assert!(recorder.fault().is_some());
+    faults::arm(dir.path(), Fault::Oversize, 1);
+    recorder.committed(edit());
+    recorder.sync().unwrap();
+    assert!(recorder.fault().is_none());
+    recorder.finish().unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.project.name, "After");
+    assert!(recovered.commands.is_empty());
 }
 
 /// The journal has a size limit: the edit that takes it past the limit becomes a new snapshot
@@ -1609,6 +1637,8 @@ fn a_failed_first_flush_is_reported_and_later_edits_are_recovered() {
         let second = EditJournal::create(dir.path(), "entry", Documents::new()).unwrap_err();
         assert_eq!(second, "Recovery entry `entry` is in use by another session.", "flush {nth}");
         session.apply("project.rename", &json!({"name":"Recreated"})).unwrap();
+        recorder.sync().unwrap();
+        assert!(recorder.fault().is_none(), "the closed journal was successfully replaced");
         session.apply("project.rename", &json!({"name":"After"})).unwrap();
         session.observe_edits(None);
         Arc::into_inner(recorder).unwrap().finish().unwrap();
