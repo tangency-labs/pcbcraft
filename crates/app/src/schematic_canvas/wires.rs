@@ -389,6 +389,17 @@ pub(crate) fn surface_underlay(ink: Stroke, paper: pcbcraft_chrome::paper::Appea
     matches_any_surface(ink.color, paper).then(|| Stroke::new(width, outline))
 }
 
+/// Keep hatch ink legible across the page boundary, including custom paper colours.
+pub(crate) fn hatched_route(painter: &Painter, points: &[Pos2], ink: Stroke, paper: pcbcraft_chrome::paper::Appearance) {
+    if points.len() < 2 {
+        return;
+    }
+    if let Some(halo) = surface_underlay(ink, paper) {
+        painter.add(egui::Shape::line(points.to_vec(), halo));
+    }
+    pcbcraft_chrome::preview_style::hatched_polyline(painter, points, false, ink.width, ink.color);
+}
+
 /// Paint a model-space polyline with the emphasis underlay and ink from [`emphasis_strokes`].
 fn paint_emphasized(painter: &Painter, rect: Rect, camera: &Camera, points: Vec<Point>, color: Color32, width: f32) {
     let [(outline_width, outline_color), (ink_width, ink_color)] = emphasis_strokes(color, width);
@@ -490,7 +501,7 @@ pub(super) fn paint(
         let route = pcbcraft_engine::wire::wire_path(wire, from, to);
         if hatch_unconfirmed_previews && preview_wires.contains(&wire.id()) {
             let screen_pts: Vec<Pos2> = route.into_iter().map(|pt| camera.screen(pt, rect)).collect();
-            pcbcraft_chrome::preview_style::hatched_polyline(painter, &screen_pts, false, width, color);
+            hatched_route(painter, &screen_pts, Stroke::new(width, color), paper);
             continue;
         }
         // A routed wire can cross the page edge; match against every resolved surface so no
@@ -607,7 +618,7 @@ pub(super) fn paint_selected_leg(
     let width = wire_width(camera, appearance);
     if hatch {
         let screen_pts: Vec<Pos2> = points.into_iter().map(|point| camera.screen(point, rect)).collect();
-        pcbcraft_chrome::preview_style::hatched_polyline(painter, &screen_pts, false, width, Tokens::drawing().accent);
+        hatched_route(painter, &screen_pts, Stroke::new(width, Tokens::drawing().accent), paper);
         return;
     }
     paint_active(painter, rect, camera, points, Stroke::new(width, wire_color(appearance)), Tokens::drawing().accent, paper);
@@ -769,11 +780,12 @@ pub(super) fn pick(
     draft: &Draft,
     auto_heal: bool,
     revision: u64,
+    paper: pcbcraft_chrome::paper::Appearance,
     hatch_unconfirmed_previews: bool,
 ) -> Option<(Anchor, bool)> {
     let clicked = response.clicked_by(PointerButton::Primary);
     let pointer = if clicked { response.interact_pointer_pos() } else { response.hover_pos() };
-    let target = preview(painter, rect, project, camera, start, draft, pointer, auto_heal, revision, hatch_unconfirmed_previews);
+    let target = preview(painter, rect, project, camera, start, draft, pointer, auto_heal, revision, paper, hatch_unconfirmed_previews);
     if response.hovered()
         && let Some(pointer) = pointer
     {
@@ -812,6 +824,7 @@ pub(super) fn preview(
     pointer: Option<Pos2>,
     auto_heal: bool,
     revision: u64,
+    paper: pcbcraft_chrome::paper::Appearance,
     hatch_unconfirmed_previews: bool,
 ) -> Option<Anchor> {
     let tokens = Tokens::drawing();
@@ -842,7 +855,7 @@ pub(super) fn preview(
             }
             if tail.len() >= 2 {
                 let screen_pts: Vec<Pos2> = tail.iter().map(|pt| camera.screen(*pt, rect)).collect();
-                pcbcraft_chrome::preview_style::hatched_polyline(painter, &screen_pts, false, theme::SCHEMATIC_SYMBOL_STROKE, preview_color);
+                hatched_route(painter, &screen_pts, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, preview_color), paper);
             }
         } else {
             paint_emphasized(painter, rect, camera, path, preview_color, theme::SCHEMATIC_SYMBOL_STROKE);

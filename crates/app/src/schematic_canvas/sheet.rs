@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 /// an inline editor, and the active tool's pending object. Positions are sheet points unless
 /// noted.
 pub(super) struct Overlay<'a> {
+    pub preview_field: Option<&'a fields::Drag>,
     pub tool: Option<&'a Tool>,
     /// A symbol drawn at another position while it is moved.
     pub moved: Option<&'a (SymbolPlacement, Point)>,
@@ -139,7 +140,7 @@ impl Sheet<'_> {
                 );
             }
         }
-        fields::paint(painter, project, camera, rect, selected, overlay.highlighted, overlay.editing, overlay.sources, text);
+        fields::paint(painter, project, camera, rect, selected, overlay.highlighted, overlay.editing, overlay.sources, overlay.preview_field, text);
     }
 
     /// Paint what lies over the symbols: no-connect marks, net labels, notes, sheet symbols and
@@ -194,6 +195,7 @@ impl Sheet<'_> {
         let (selection, wires) = (Selection::default(), BTreeSet::new());
         let sources = crate::circuit_flow::source_labels(self.project, None);
         let overlay = Overlay {
+            preview_field: None,
             tool: None,
             moved: None,
             moves_wires: false,

@@ -909,6 +909,9 @@ pub(super) fn show(
     if route.consumed {
         crate::board_tracks::prepare_preview(&response, camera, project, &mut state.tracks, state.active_layer.as_deref());
     }
+    if hatch_unconfirmed_previews {
+        state.tracks.prepare_first_shove(ui.ctx());
+    }
     let net_colors = palette.zip(connectivity.as_deref()).map(|(palette, connectivity)| crate::board_appearance::NetColors { palette, connectivity });
     let focus =
         connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), out.net_probe.unwrap_or(highlighted_net)));

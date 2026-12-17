@@ -3,10 +3,10 @@
 //! and live MCP clients do; the canvas only previews, picks and routes keys.
 use crate::{
     PcbApp, ViewInput, Workspace,
-    schematic_canvas::{Camera, Click, Tool, surface_underlay},
+    schematic_canvas::{Camera, Click, Tool, hatched_route, surface_underlay},
 };
 use egui::{Key, Modifiers, Painter, Pos2, Rect, Response, Stroke, Ui};
-use pcbcraft_chrome::{Tokens, preview_style, theme};
+use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     Project,
     buses::{self as engine, Direction},
@@ -140,6 +140,29 @@ fn extend_capped(points: &mut Vec<Point>, at: Point) -> bool {
     points.len() >= engine::MAX_POINTS
 }
 
+/// Split the actual click candidate at the end of retained copper-free bus ink.
+/// Its final fixed segment can shrink, disappear, or grow past the last click.
+fn draft_parts(points: &[Point], to: Point) -> (Vec<Point>, Vec<Point>) {
+    let mut path = points.to_vec();
+    extend_capped(&mut path, to);
+    let common = points.iter().zip(&path).take_while(|(a, b)| a == b).count();
+    let mut fixed = path[..common].to_vec();
+    let mut tail = path[common.saturating_sub(1)..].to_vec();
+    if let (Some(&start), Some(&old), Some(&new)) = (fixed.last(), points.get(common), path.get(common)) {
+        let between = |a: Point, b: Point, p: Point| {
+            (a.x_nm.min(b.x_nm)..=a.x_nm.max(b.x_nm)).contains(&p.x_nm) && (a.y_nm.min(b.y_nm)..=a.y_nm.max(b.y_nm)).contains(&p.y_nm)
+        };
+        if between(start, old, new) {
+            fixed.push(new);
+            tail.remove(0);
+        } else if between(start, new, old) {
+            fixed.push(old);
+            tail[0] = old;
+        }
+    }
+    (fixed, tail)
+}
+
 /// Paint buses heavy, entries as plain diagonal strokes, open bus and entry ends as small
 /// squares, a moved item at its pointer offset and the active tool's preview. Ink matching the
 /// canvas, the paper or the surround of `paper` gets the same contrasting underlay as a wire, so
@@ -184,7 +207,7 @@ pub(crate) fn paint(
         let item = Item::Bus(bus.id);
         let points: Vec<_> = bus.points.iter().map(|&p| screen(shift(item, p))).collect();
         if moved(item) {
-            preview_style::hatched_polyline(painter, &points, false, heavy, color(item));
+            hatched_route(painter, &points, Stroke::new(heavy, color(item)), paper);
         } else {
             line(points, Stroke::new(heavy, color(item)));
         }
@@ -194,7 +217,7 @@ pub(crate) fn paint(
         let (a, b) = (shift(item, entry.at), shift(item, entry.wire_end()));
         let ends = [screen(a), screen(b)];
         if moved(item) {
-            preview_style::hatched_segment(painter, ends, theme::SCHEMATIC_SYMBOL_STROKE, color(item));
+            hatched_route(painter, &ends, Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color(item)), paper);
         } else {
             line(ends.to_vec(), Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color(item)));
         }
@@ -211,14 +234,12 @@ pub(crate) fn paint(
     }
     match (tool, pointer) {
         (Some(Tool::Bus { points, .. }), Some(to)) if !points.is_empty() && hatch => {
-            // The points already clicked stay solid identically to OFF; the leg the next click adds is hatched.
-            if points.len() >= 2 {
-                painter.add(egui::Shape::line(points.iter().copied().map(screen).collect(), Stroke::new(heavy, tokens.accent)));
+            let (fixed, tail) = draft_parts(points, to);
+            if fixed.len() >= 2 {
+                line(fixed.into_iter().map(screen).collect(), Stroke::new(heavy, tokens.accent));
             }
-            let mut tail = points[points.len() - 1..].to_vec();
-            extend(&mut tail, to);
             let tail: Vec<_> = tail.into_iter().map(screen).collect();
-            preview_style::hatched_polyline(painter, &tail, false, heavy, tokens.accent);
+            hatched_route(painter, &tail, Stroke::new(heavy, tokens.accent), paper);
         }
         (Some(Tool::Bus { points, .. }), Some(to)) if !points.is_empty() => {
             let mut chain = points.clone();
@@ -226,7 +247,12 @@ pub(crate) fn paint(
             painter.add(egui::Shape::line(chain.into_iter().map(screen).collect(), Stroke::new(heavy, tokens.accent)));
         }
         (Some(Tool::BusEntry { direction, .. }), Some(at)) if hatch => {
-            preview_style::hatched_segment(painter, [screen(at), screen(entry_end(at, *direction))], theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent);
+            hatched_route(
+                painter,
+                &[screen(at), screen(entry_end(at, *direction))],
+                Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent),
+                paper,
+            );
         }
         (Some(Tool::BusEntry { direction, .. }), Some(at)) => {
             painter.line_segment([screen(at), screen(entry_end(at, *direction))], Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent));
@@ -599,6 +625,23 @@ mod tests {
         assert!(cued.len() == 4 && cued[0] > bus && cued[1] == bus && cued[2] > entry && cued[3] == entry, "{cued:?}");
     }
 
+    #[test]
+    fn bus_preview_respects_retraces_and_the_last_slot() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let fixed = [p(0, 0), p(10, 0)];
+        for end in [p(0, 0), p(5, 0), p(10, 0)] {
+            let (solid, tail) = draft_parts(&fixed, end);
+            assert_eq!(solid.last(), Some(&end));
+            assert!(tail.len() < 2);
+        }
+        assert_eq!(draft_parts(&fixed, p(20, 0)).1, [p(10, 0), p(20, 0)]);
+        let chain: Vec<_> = (0..engine::MAX_POINTS as i64 - 1).map(|i| p((i + 1) / 2, i / 2)).collect();
+        let last = *chain.last().unwrap();
+        let (solid, tail) = draft_parts(&chain, p(last.x_nm + 2, last.y_nm + 2));
+        assert_eq!(solid, chain);
+        assert_eq!(tail, [last, p(last.x_nm + 2, last.y_nm)]);
+    }
+
     /// The nearer pick wins, so a bus under the pointer beats an entry farther away, and an
     /// entry wins an exact tie.
     #[test]
@@ -640,7 +683,7 @@ mod tests {
                 .iter()
                 .filter_map(|shape| match shape {
                     egui::Shape::LineSegment { points, stroke }
-                        if stroke.color == tokens.accent && (stroke.width - preview_style::HATCH_STROKE_WIDTH).abs() < 0.01 =>
+                        if stroke.color == tokens.accent && (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01 =>
                     {
                         Some(points[0].lerp(points[1], 0.5))
                     }

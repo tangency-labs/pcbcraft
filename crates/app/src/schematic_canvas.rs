@@ -26,7 +26,7 @@ struct SymbolChoices {
 mod tests;
 
 pub(crate) use crate::canvas_camera::Camera;
-pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag, surface_underlay};
+pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag, hatched_route, surface_underlay};
 
 use crate::{canvas_camera::pointer_release, preferences::Navigation};
 use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -650,6 +650,10 @@ pub(crate) fn show(
     let sheet = sheet::Sheet { painter: &painter, project, camera, rect, display, appearances: &appearances };
     let overlay = sheet::Overlay {
         tool: tool.as_ref(),
+        preview_field: match &tool {
+            Some(Tool::Field { drag, .. }) if field_preview.is_some() && display.hatch_unconfirmed_previews => Some(drag),
+            _ => None,
+        },
         moved: moved.as_ref(),
         moves_wires,
         preview_selection,
@@ -785,7 +789,19 @@ pub(crate) fn show(
             }
         }
         if let Some(Tool::Wire { start, .. }) = tool {
-            wires::preview(&painter, rect, project, camera, start, draft, anchor, auto_heal, revision, display.hatch_unconfirmed_previews);
+            wires::preview(
+                &painter,
+                rect,
+                project,
+                camera,
+                start,
+                draft,
+                anchor,
+                auto_heal,
+                revision,
+                display.appearance,
+                display.hatch_unconfirmed_previews,
+            );
             if matches!(action, Some(ToolAction::Cancel)) {
                 return Some(Click::CancelWire);
             }
@@ -1525,10 +1541,20 @@ pub(crate) fn show(
             display.hatch_unconfirmed_previews,
         )
         .map(Click::Place),
-        Tool::Wire { start, .. } => {
-            wires::pick(&painter, rect, &response, project, camera, start, draft, auto_heal, revision, display.hatch_unconfirmed_previews)
-                .map(|(anchor, finish)| Click::WirePoint(anchor, finish))
-        }
+        Tool::Wire { start, .. } => wires::pick(
+            &painter,
+            rect,
+            &response,
+            project,
+            camera,
+            start,
+            draft,
+            auto_heal,
+            revision,
+            display.appearance,
+            display.hatch_unconfirmed_previews,
+        )
+        .map(|(anchor, finish)| Click::WirePoint(anchor, finish)),
         Tool::NoConnect { .. }
         | Tool::Field { .. }
         | Tool::NetLabel { .. }

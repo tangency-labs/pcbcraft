@@ -593,6 +593,16 @@ impl State {
             && !self.planning.committing()
             && self.draft.as_ref().is_none_or(|draft| draft.points.len() <= 1)
     }
+    fn first_only(&self, ctx: &egui::Context) -> bool {
+        ctx.input(|input| input.modifiers.shift) || self.next_section_hovered || self.next_section_menu_hovered
+    }
+
+    pub(super) fn prepare_first_shove(&mut self, ctx: &egui::Context) {
+        if self.first_only(ctx) && self.draft.is_some() && self.planning.probe_first() {
+            ctx.request_repaint();
+        }
+    }
+
     /// The visible gesture owns both its replacement tracks and moved via centers. A final
     /// route keeps its captured displacements until its single copper edit is published.
     pub(super) fn displacements(&self) -> (&[Replacement], &[ViaMove]) {
@@ -2455,6 +2465,32 @@ fn visible_arc_ranges(center: Pos2, radius: f64, start: f64, sweep: f64, rect: R
         .collect()
 }
 
+/// Paint the full-only landing underneath the immediate landing when one obstacle
+/// moves twice. Compare geometry as well as identity, including the fixed prefix.
+fn shove_ink<'a, T: Eq>(
+    full: &'a [T],
+    immediate: &'a [T],
+    fixed: &[T],
+    id: impl Fn(&T) -> Uuid,
+    hatch: bool,
+) -> std::collections::BTreeMap<Uuid, Vec<(&'a T, pcbcraft_chrome::board::PreviewState)>> {
+    use pcbcraft_chrome::board::PreviewState;
+    use std::collections::BTreeMap;
+    let fixed: BTreeMap<_, _> = fixed.iter().map(|v| (id(v), v)).collect();
+    let mut out: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for v in immediate {
+        let ink = PreviewState::commit(hatch && fixed.get(&id(v)).copied() != Some(v));
+        out.insert(id(v), vec![(v, ink)]);
+    }
+    for v in full {
+        let variants = out.entry(id(v)).or_default();
+        if variants.last().is_none_or(|(current, _)| *current != v) {
+            variants.insert(0, (v, PreviewState::DeferredDimmed));
+        }
+    }
+    out
+}
+
 /// Sample visible parts only. The native contact and clearance queries use the exact circle.
 /// `state` picks the preview style: `CommitHatched` paints the sampled pieces as one hatched
 /// band each (an arc the next click places), `DeferredDimmed` paints them at deferred opacity,
@@ -2630,7 +2666,10 @@ pub(super) fn paint(
     // Paint the proposed path through publication, including any bends between fixed ends.
     let dragged: std::collections::BTreeMap<_, _> = state.displayed_drag_paths().iter().map(|r| (r.track, r)).collect();
     let (replacements, visible_moves) = state.displacements();
-    let replacements: std::collections::BTreeMap<_, _> = replacements.iter().map(|r| (r.track, r)).collect();
+    let draft = state.draft.as_ref().filter(|_| hatch_unconfirmed_previews && !drag_active);
+    let (immediate, immediate_vias) =
+        draft.map_or((replacements, visible_moves), |draft| state.planning.immediate(draft, state.width_nm, state.first_only(ui.ctx())));
+    let replacements = shove_ink(replacements, immediate, draft.map_or(&[], |d| d.replacements.as_slice()), |r| r.track, hatch_unconfirmed_previews);
     let working = |id: &Uuid, selected| dragged.contains_key(id) || dragged.is_empty() && selected || replacements.contains_key(id);
     // Selected and dragged tracks keep rising above ordinary copper, so they join the active pass.
     let upper = |layer: Uuid, selected: bool, stroke: &Result<&Track, &ArcTrack>| {
@@ -2695,13 +2734,14 @@ pub(super) fn paint(
                 guides.push(egui::Shape::line_segment(ends, edit_stroke(width)));
             }
         };
-        if let Some(replacement) = replacements.get(&track.id) {
-            let preview_state = pcbcraft_chrome::board::PreviewState::commit(hatch_unconfirmed_previews);
-            for leg in replacement.points.windows(2) {
-                let ends = [camera.screen(leg[0], rect), camera.screen(leg[1], rect)];
-                labels.cover_track(ends, width);
-                guide_leg(ends);
-                pcbcraft_chrome::board::track_with_state(&painter, ends, width, color, false, true, preview_state);
+        if let Some(variants) = replacements.get(&track.id) {
+            for &(replacement, preview_state) in variants {
+                for leg in replacement.points.windows(2) {
+                    let ends = [camera.screen(leg[0], rect), camera.screen(leg[1], rect)];
+                    labels.cover_track(ends, width);
+                    guide_leg(ends);
+                    pcbcraft_chrome::board::track_with_state(&painter, ends, width, color, false, true, preview_state);
+                }
             }
             continue;
         }
@@ -2710,6 +2750,7 @@ pub(super) fn paint(
         let fallback = preserved.get(&track.id).copied().unwrap_or([moved(original.start, selected), moved(original.end, selected)]);
         let points = attached.map_or(fallback.as_slice(), |path| &path.points);
         let is_preview = attached.is_some()
+            || fallback != [track.start, track.end]
             || (shift.is_some() && selected)
             || carried_match.is_some()
             || (preview_selection && selected)
@@ -2777,17 +2818,25 @@ pub(super) fn paint(
         }
     }
     let drag_via_contacts: BTreeSet<_> = drag_ends.into_iter().flat_map(|ends| ends.values().flatten()).map(|at| (at.x_nm, at.y_nm)).collect();
-    let centers: std::collections::BTreeMap<_, _> = visible_moves.iter().map(|m| (m.via, m.at)).collect();
+    let centers = shove_ink(visible_moves, immediate_vias, draft.map_or(&[], |d| d.via_moves.as_slice()), |m| m.via, hatch_unconfirmed_previews);
     for item in view.vias() {
         let selected = state.selected.contains(&item.id);
-        let displaced = centers.get(&item.id);
-        let center = displaced.copied().unwrap_or_else(|| moved(item.at, selected));
+        let variants = centers.get(&item.id);
+        let displaced = variants.and_then(|moves| moves.last());
+        let center = displaced.map_or_else(|| moved(item.at, selected), |(m, _)| m.at);
         let dimmed = drag_active && displaced.is_none() && !drag_via_contacts.contains(&(center.x_nm, center.y_nm));
         let emphasized = if drag_active { dimmed.then_some(false) } else { focus.map(|focus| focus.contains_copper(&item.id)) };
         let screen = camera.screen(center, rect);
         let radius = width_px(camera, rect, item.diameter_nm) / 2.;
         let drill = width_px(camera, rect, item.drill_nm) / 2.;
         labels.cover_disc(screen, radius);
+        if let Some(moves) = variants {
+            for &(movement, ink) in moves.iter().take(moves.len() - 1) {
+                let at = camera.screen(movement.at, rect);
+                labels.cover_disc(at, radius);
+                pcbcraft_chrome::board::via_with_state(&painter, at, radius, drill, selected, true, emphasized, ink);
+            }
+        }
         let is_preview_via =
             displaced.is_some() || (shift.is_some() && selected) || (preview_selection && selected) || preview_tracks.contains(&item.id);
         pcbcraft_chrome::board::via_with_state(
@@ -2798,7 +2847,7 @@ pub(super) fn paint(
             selected,
             displaced.is_some(),
             emphasized,
-            pcbcraft_chrome::board::PreviewState::commit(hatch_unconfirmed_previews && is_preview_via),
+            displaced.map_or(pcbcraft_chrome::board::PreviewState::commit(hatch_unconfirmed_previews && is_preview_via), |(_, ink)| *ink),
         );
         let visible = view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()));
         if visible && let Some(name) = names.and_then(|names| names.get(&item.id)) {
@@ -3083,7 +3132,15 @@ fn paint_draft_groups(
             }
         } else {
             for index in segments {
-                pcbcraft_chrome::board::track_with_state(p, [path[index], path[index + 1]], width_at(index), color_of(layers[index]), false, preview, state);
+                pcbcraft_chrome::board::track_with_state(
+                    p,
+                    [path[index], path[index + 1]],
+                    width_at(index),
+                    color_of(layers[index]),
+                    false,
+                    preview,
+                    state,
+                );
             }
         }
         for &index in vias {
@@ -3191,7 +3248,7 @@ pub(super) fn paint_draft(
         let clearance = width_px(camera, rect, draft.clearance_nm);
         let via_width = width_px(camera, rect, state.via_diameter_nm);
         let via_drill = width_px(camera, rect, state.via_drill_nm);
-        let dim_tail = painter.ctx().input(|input| input.modifiers.shift) || state.next_section_hovered || state.next_section_menu_hovered;
+        let dim_tail = state.first_only(painter.ctx());
         let lines = lines.as_ref().map(|lines| lines as &RoundedLines);
         paint_draft_groups(
             painter,

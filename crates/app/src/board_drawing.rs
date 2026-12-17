@@ -521,6 +521,15 @@ pub(super) fn edge_choices(
         .map(|drawing| drawing.id)
 }
 
+/// The closure hit is screen-space and takes priority over the snapped cursor.
+fn next_edge(points: &[Point], at: Point, distance_to_start: f32, split: bool) -> Option<(Point, bool)> {
+    if !split && points.len() >= 3 && distance_to_start <= 8. {
+        Some((points[0], true))
+    } else {
+        (points.len() < 256 && points.last() != Some(&at)).then_some((at, false))
+    }
+}
+
 /// Construct a rectangle from two clicked opposite corners, preserving arbitrary draw direction.
 fn rectangle(a: Point, b: Point) -> Option<Vec<Point>> {
     (a.x_nm != b.x_nm && a.y_nm != b.y_nm).then(|| vec![a, Point { x_nm: b.x_nm, y_nm: a.y_nm }, b, Point { x_nm: a.x_nm, y_nm: b.y_nm }])
@@ -776,11 +785,15 @@ pub(super) fn interact(
                         }
                     }
                 } else {
-                    let close = !matches!(state.reshape, Some((_, Reshape::Split)))
-                        && draft.points.len() >= 3
-                        && camera.screen(draft.points[0], rect).distance(pointer) <= 8.;
-                    if !close && draft.points.last() != Some(&at) && draft.points.len() < 256 {
-                        draft.points.push(at);
+                    let edge = next_edge(
+                        &draft.points,
+                        at,
+                        camera.screen(draft.points[0], rect).distance(pointer),
+                        matches!(state.reshape, Some((_, Reshape::Split))),
+                    );
+                    let close = matches!(edge, Some((_, true)));
+                    if let Some((end, false)) = edge {
+                        draft.points.push(end);
                     }
                     if (close || response.double_clicked()) && draft.points.len() >= 2 {
                         out.command = create_path(
@@ -950,9 +963,24 @@ pub(super) fn paint_arc(
     rect: Rect,
     stroke: egui::Stroke,
 ) {
+    paint_arc_ink(p, arc, camera, rect, stroke, false);
+}
+
+fn paint_arc_ink(
+    p: &egui::Painter,
+    arc: &pcbcraft_engine::board::arc::geometry::ArcGeometry,
+    camera: &Camera,
+    rect: Rect,
+    stroke: egui::Stroke,
+    hatch: bool,
+) {
     let tolerance = 0.25 * pcbcraft_engine::schematic::GRID_NM as f64 / f64::from(camera.unit_step());
-    let points = arc.display_points(tolerance).into_iter().map(|pt| camera.screen(pt, rect)).collect();
-    p.add(egui::Shape::line(points, stroke));
+    let points: Vec<_> = arc.display_points(tolerance).into_iter().map(|pt| camera.screen(pt, rect)).collect();
+    if hatch {
+        pcbcraft_chrome::preview_style::hatched_polyline(p, &points, false, stroke.width, stroke.color);
+    } else {
+        p.add(egui::Shape::line(points, stroke));
+    }
 }
 
 /// Paint only visible layer graphics and disposable previews; selected vertices are handles,
@@ -1061,7 +1089,14 @@ pub(super) fn paint(
         if let Some(arc) = drawing.single_arc() {
             let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
             let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
-            paint_arc(painter, &arc, camera, rect, egui::Stroke::new((drawing.stroke_nm.unwrap_or_default() as f32 * scale).max(1.), color));
+            paint_arc_ink(
+                painter,
+                &arc,
+                camera,
+                rect,
+                egui::Stroke::new((drawing.stroke_nm.unwrap_or_default() as f32 * scale).max(1.), color),
+                drawing_preview,
+            );
             continue;
         }
         if !drawing.arcs.is_empty() {
@@ -1071,13 +1106,15 @@ pub(super) fn paint(
             for i in 0..drawing.points.len() - usize::from(!drawing.closed) {
                 if let Ok(j) = drawing.arcs.binary_search_by_key(&i, |a| a.edge) {
                     if let Ok(arc) = drawing.arc_geometry(&drawing.arcs[j]) {
-                        paint_arc(painter, &arc, camera, rect, stroke);
+                        paint_arc_ink(painter, &arc, camera, rect, stroke, drawing_preview);
                     }
                 } else {
-                    painter.line_segment(
-                        [camera.screen(drawing.points[i], rect), camera.screen(drawing.points[(i + 1) % drawing.points.len()], rect)],
-                        stroke,
-                    );
+                    let ends = [camera.screen(drawing.points[i], rect), camera.screen(drawing.points[(i + 1) % drawing.points.len()], rect)];
+                    if drawing_preview {
+                        pcbcraft_chrome::preview_style::hatched_segment(painter, ends, stroke.width, color);
+                    } else {
+                        painter.line_segment(ends, stroke);
+                    }
                 }
             }
             if selected {
@@ -1181,7 +1218,7 @@ pub(super) fn paint(
                 if let Some((end, direction)) = crate::board_outline_dimensions::solver::arc(center, start, at)
                     && let Ok(arc) = pcbcraft_engine::board::arc::geometry::ArcGeometry::from_stroke(center, start, end, direction, 100_000)
                 {
-                    paint_arc(painter, &arc, camera, rect, stroke);
+                    paint_arc_ink(painter, &arc, camera, rect, stroke, hatch_unconfirmed_previews);
                 }
             } else {
                 painter.line_segment([camera.screen(center, rect), camera.screen(at, rect)], stroke);
@@ -1190,11 +1227,15 @@ pub(super) fn paint(
         } else if state.tool == Some(Tool::Circle) {
             let center = camera.screen(draft.points[0], rect);
             let rim = camera.screen(at, rect);
-            painter.circle_stroke(center, center.distance(rim), egui::Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().selection));
+            if hatch_unconfirmed_previews {
+                pcbcraft_chrome::preview_style::hatched_ring(painter, center, center.distance(rim), 1.5, color);
+            } else {
+                painter.circle_stroke(center, center.distance(rim), egui::Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().selection));
+            }
             pcbcraft_chrome::board::drawing_target(painter, center);
         } else if hatch_unconfirmed_previews {
             if state.tool == Some(Tool::Rectangle) {
-                let points = rectangle(draft.points[0], at).unwrap_or_else(|| vec![draft.points[0], at]);
+                let points = rectangle(draft.points[0], at).unwrap_or_default();
                 let screen: Vec<_> = points.iter().map(|point| camera.screen(*point, rect)).collect();
                 pcbcraft_chrome::board::drawing_with_state(painter, screen, true, stroke, false, true, color, PreviewState::CommitHatched);
             } else {
@@ -1204,8 +1245,19 @@ pub(super) fn paint(
                     let fixed: Vec<_> = draft.points.iter().map(|point| camera.screen(*point, rect)).collect();
                     pcbcraft_chrome::board::drawing_with_state(painter, fixed, false, stroke, false, true, color, PreviewState::Solid);
                 }
-                if let Some(&last) = draft.points.last() {
-                    let tail = vec![camera.screen(last, rect), camera.screen(at, rect)];
+                if let Some(&last) = draft.points.last()
+                    && let Some((end, close)) = next_edge(
+                        &draft.points,
+                        at,
+                        camera.screen(draft.points[0], rect).distance(pointer),
+                        matches!(state.reshape, Some((_, Reshape::Split))),
+                    )
+                    && (!close
+                        || state.zone
+                        || draft.points.len() < pcbcraft_engine::board::track::MAX_PATH_POINTS
+                        || !layers.iter().any(|l| l.id.to_string() == draft.layer && l.purpose == LayerPurpose::Copper))
+                {
+                    let tail = vec![camera.screen(last, rect), camera.screen(end, rect)];
                     pcbcraft_chrome::board::drawing_with_state(painter, tail, false, stroke, false, true, color, PreviewState::CommitHatched);
                 }
             }
@@ -1238,6 +1290,16 @@ mod tests {
     use super::*;
     use crate::tests::{click, click_canvas_at, harness};
     use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn closure_uses_the_first_vertex_even_at_capacity() {
+        let points: Vec<_> = (0..256).map(|x_nm| Point { x_nm, y_nm: 0 }).collect();
+        let at = Point { x_nm: 0, y_nm: 1 };
+        assert_eq!(next_edge(&points, at, 7., false), Some((points[0], true)));
+        assert_eq!(next_edge(&points, at, 9., false), None);
+        assert_eq!(next_edge(&points, at, 7., true), None);
+        assert_eq!(next_edge(&points[..255], at, 9., false), Some((at, false)));
+    }
 
     /// Two accepted nets share separate pads on each resistor, so crossing the first part's
     /// pads exercises a real engine refusal without a stale revision or invalid layer.
