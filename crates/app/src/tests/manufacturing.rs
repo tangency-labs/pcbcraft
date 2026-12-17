@@ -172,6 +172,10 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     click(&mut h, "PCB Layout");
     click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
     assert!(matches!(h.state().dialog, Dialog::OutputSetup(_)));
+    let option = "Replace Gerber net names";
+    assert_eq!(h.get_by_label(option).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    click(&mut h, option);
+    assert_eq!(h.get_by_label(option).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     click(&mut h, "Cancel");
     assert_eq!(h.state().session.revision(), revision);
     assert!(h.state().fabrication_exports.captured.is_none());
@@ -179,6 +183,7 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     click(&mut h, "Choose workspace");
     click(&mut h, "Open Manufacturing beside current view");
     click_ribbon(&mut h, "Configure fabrication outputs", "Package", "Output Setup");
+    assert_eq!(h.get_by_label(option).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
     // Skip the only output requiring a closed board outline on this fixture.
     click(&mut h, "Clear layers");
     assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled(), "drill-only is a valid selection");
