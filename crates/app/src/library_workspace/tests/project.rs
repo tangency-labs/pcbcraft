@@ -55,7 +55,13 @@ fn project_tree_browses_pins_without_mutating_or_requiring_a_source() {
         if width < 1050. {
             click(&mut h, "Browser");
         }
-        click(&mut h, "Project Generic parts in Native Parts Demo");
+        if width < 1050. {
+            click(&mut h, "Project Generic parts in Native Parts Demo");
+        } else {
+            click(&mut h, "Project library Native Parts Demo");
+            assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+        }
+        h.get_by_label("Project copy");
         click(&mut h, "Project Generic part parts-demo/resistor r1");
         if width < 1050. {
             click(&mut h, "Preview");
@@ -180,4 +186,59 @@ fn project_inventory_cache_tracks_snapshot_identity() {
     assert!(placed.entries().next().is_some());
     h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
     assert!(h.state().project_library_inventory().unwrap().entries().next().is_none());
+}
+
+/// A project copy uses its own pins without installing a session-wide source.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn right_click_copies_the_clicked_project_part_with_embedded_dependencies() {
+    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+        let mut h = fixture(1800.);
+        let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
+        let app = h.state_mut();
+        app.preferences.theme = theme;
+        app.session.open_snapshot(project.clone());
+        let state = app.views.active.library.as_mut().unwrap();
+        state.project = Some(project.id());
+        state.source = None;
+        state.kind = kind_index(Kind::Part);
+        state.query = "bme280".into();
+        h.run();
+        h.get_by_label("Project Generic part pcbcraft-demos/bme280 r1").click_secondary();
+        h.run();
+        h.query_all_by_label("Edit copy").last().unwrap().click();
+        h.run();
+        let app = h.state();
+        let id = app.views.active.library.as_ref().unwrap().part_document.unwrap();
+        let doc = &app.library_editors.parts[&id];
+        let catalog = app.draft_catalog(doc.project).unwrap();
+        let (model, footprint, _) = doc.preview_binding().unwrap();
+        assert_eq!(model.id, "bme280");
+        assert!(catalog.footprint(&footprint.library, &footprint.id, footprint.revision).is_some());
+        let key = Key { library: model.library, kind: Kind::Model, id: model.id, revision: model.revision };
+        let record = catalog.item(&key).unwrap().model().unwrap();
+        assert!(project.embedded_model_bytes(&record).is_some());
+        assert!(catalog.search("bme280", Some(Kind::Model)).iter().any(|(_, item)| item.key == key));
+        assert!(app.session.libraries().item(&key).is_err());
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn builtin_footprint_context_menu_opens_model_on_copy() {
+    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+        let mut h = fixture(1800.);
+        let ctx = h.ctx.clone();
+        let view = h.state().views.active.id().0;
+        h.state_mut().preferences.theme = theme;
+        h.state_mut()
+            .run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"bundled-basic-components","type":2,"query":"0603"}))
+            .unwrap();
+        h.run();
+        h.get_by_label("Footprint basic-components/resistor-0603 r4").click_secondary();
+        h.run();
+        click(&mut h, "3D model on copy…");
+        h.run();
+        assert!(matches!(h.state().dialog, Dialog::FootprintModel(_)), "{:?}", h.state().message);
+    }
 }
