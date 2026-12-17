@@ -112,6 +112,30 @@ fn matching_channels_take_the_layout_of_the_first() {
     assert_eq!(session.snapshot().unwrap().board, before.board);
 }
 
+/// A part outside the copied blocks that live driving dimensions tie to a moved part moves with
+/// it, and the report lists it in `followed` as well as in `moved`, also in a dry run.
+#[test]
+fn parts_that_dimensions_move_are_listed() {
+    use crate::board::relations::{
+        commands::{ADD, EDIT, FEATURES},
+        tests::run as relate,
+    };
+    let (mut session, ids, items) = channels(3);
+    let origin = |session: &mut Session, id: &str| {
+        let features = relate(session, FEATURES, json!({"fp":id})).unwrap()["features"].clone();
+        features.as_array().unwrap().iter().map(|item| item["reference"].clone()).find(|reference| reference["tag"] == "fp.origin").unwrap()
+    };
+    // The parts stand in a row, so only the horizontal distance is a measure to keep.
+    let refs = [origin(&mut session, &ids[4]), origin(&mut session, &ids[7])];
+    let id = relate(&mut session, ADD, json!({"relation":{"kind":"horizontal","refs":refs}})).unwrap()["id"].clone();
+    relate(&mut session, EDIT, json!({"id":id,"edit":{"driving":true}})).unwrap();
+    let params = json!({"items":items,"targets":[{"parts":pairs(&ids, 1)}],"anchor":ids[0],"dry_run":true});
+    let report = run(&mut session, COPY_BLOCK_LAYOUT, params).unwrap()["block_layout"].clone();
+    assert_eq!((&report["followed"]["count"], &report["followed"]["footprints"][0]["footprint"]), (&json!(1), &json!(ids[7])), "{report:#}");
+    assert!(report["followed"]["footprints"][0]["reference"].as_str().is_some_and(|name| !name.is_empty()));
+    assert!(report["moved"]["footprints"].as_array().unwrap().contains(&json!(ids[7])));
+}
+
 /// A part left out of the pairs stays where it is and is listed. Copper of the node it leaves is
 /// still copied, as the other parts give that net a counterpart; copper on no paired net is not.
 #[test]
