@@ -282,6 +282,7 @@ pub struct CopperEditJob {
     relation_groups: Option<Vec<Vec<usize>>>,
     unroute: Option<unroute::Planner>,
     stitch: Option<crate::board::stitch::region::Planner>,
+    browser_fill: bool,
     merge: Option<merge::Planner>,
     fanout: Option<fanout::Planning>,
     merge_report_budget: usize,
@@ -492,6 +493,7 @@ impl Session {
             relation_groups: None,
             unroute: None,
             stitch: None,
+            browser_fill: cfg!(all(target_arch = "wasm32", target_os = "unknown")),
             merge: None,
             fanout: None,
             merge_report_budget: MERGE_REPORT_MAX_BYTES,
@@ -780,9 +782,15 @@ impl CopperEditJob {
     pub fn accept_browser_fill(&mut self, response: &str) -> Result<(), String> {
         self.stitch.as_mut().ok_or_else(|| "No isolated copper edit fill work was requested.".to_owned())?.accept_browser_fill(response)
     }
+    /// Select the fill driver before the first step. Synchronous dispatch has no worker host.
+    pub(crate) fn with_browser_fill(mut self, enabled: bool) -> Self {
+        debug_assert!(self.stitch.is_none());
+        self.browser_fill = enabled;
+        self
+    }
     /// Whether this copper edit uses isolated browser fill workers before completing.
     pub fn uses_browser_fill(&self) -> bool {
-        self.command == crate::STITCH_ZONES
+        self.browser_fill && self.command == crate::STITCH_ZONES
     }
     /// Report work progress without treating partial validation as a valid candidate.
     pub fn progress(&self) -> Progress {
@@ -1390,7 +1398,13 @@ impl CopperEditJob {
             let source = &self.context.source;
             let canceled = self.canceled.clone();
             let planner = self.stitch.get_or_insert_with(|| {
-                crate::board::stitch::region::Planner::new(source.snapshot.clone(), source.target(), self.params.clone(), canceled)
+                crate::board::stitch::region::Planner::with_browser_isolation(
+                    source.snapshot.clone(),
+                    source.target(),
+                    self.params.clone(),
+                    canceled,
+                    self.browser_fill,
+                )
             });
             let result = planner.step(budget);
             self.work = planner.completed();

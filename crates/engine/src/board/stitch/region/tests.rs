@@ -469,7 +469,7 @@ fn prepared_stitch_is_private_and_bound_to_its_opening() {
     assert!(matches!(read_only.execute(STITCH_ZONES, &ro_params), Err(CommandError::OutOfScope { .. })));
     assert!(matches!(read_only.prepare_copper_edit(STITCH_ZONES, &ro_params), Err(CommandError::OutOfScope { .. })));
 
-    let mut job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap();
+    let mut job = s.synchronous_stitch_job(&params).unwrap();
     assert!(!job.step(1));
     assert!(Arc::ptr_eq(&source, &s.snapshot().unwrap()));
     while !job.step(16) {}
@@ -494,7 +494,11 @@ fn full_stitch_path_steps_incrementally_reports_progress_and_cancels() {
     let params =
         json!({"zones":zones,"board":view(&s).target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(9)});
 
-    let mut job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap();
+    let job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap();
+    assert_eq!(job.uses_browser_fill(), cfg!(all(target_arch = "wasm32", target_os = "unknown")));
+    // The synchronous driver must finish without servicing any worker, including on the web.
+    let mut job = s.synchronous_stitch_job(&params).unwrap();
+    assert!(!job.uses_browser_fill());
     assert_eq!(job.progress().stage, "Planning zone stitching");
     let mut steps = 0usize;
     let mut max_completed = 0usize;
@@ -525,27 +529,27 @@ fn full_stitch_path_steps_incrementally_reports_progress_and_cancels() {
 #[test]
 fn browser_worker_isolation_matches_native_stitching() {
     let (mut s, zones, _) = two_zone_fixture();
-    let snapshot = s.snapshot().unwrap();
-    let target = view(&s).target;
     let params =
-        Arc::new(json!({"zones":zones,"board":target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(11)}));
-    let mut planner = Planner::with_browser_isolation(snapshot, target, params, Arc::new(AtomicBool::new(false)), true);
+        json!({"zones":zones,"board":view(&s).target.board,"expected_revision":s.revision(),"pitch_nm":2_000_000,"group":Uuid::from_u128(11)});
+    let mut job = s.prepare_copper_edit(STITCH_ZONES, &params).unwrap().with_browser_fill(true);
+    assert!(job.uses_browser_fill());
     let mut worker_round_trips = 0usize;
-    let prepared = loop {
-        if let Some(done) = planner.step(16) {
-            break done.unwrap();
-        }
-        if let Some(request) = planner.browser_fill_request() {
-            let payload = request.unwrap();
-            let response = worker::execute(&payload);
-            planner.accept_browser_fill(&response).unwrap();
+    let mut steps = 0;
+    while !job.step(16) {
+        steps += 1;
+        assert!(steps < 100_000);
+        if let Some(request) = job.browser_fill_request() {
+            let response = worker::execute(&request.unwrap());
+            job.accept_browser_fill(&response).unwrap();
             worker_round_trips += 1;
         }
-    };
+    }
+    let prepared = job.take_result().unwrap().unwrap();
     assert!(worker_round_trips >= 2, "expected baseline + candidate isolated fill workers, got {worker_round_trips}");
-    let native = stitch(&mut s, zones, json!({"group":Uuid::from_u128(11)})).unwrap();
-    assert_eq!(prepared.1["stitching"]["placed"], native["stitching"]["placed"]);
-    assert_eq!(prepared.1["stitching"]["skipped"], native["stitching"]["skipped"]);
+    let native = stitch(&mut s, zones, json!({"group":Uuid::from_u128(11),"dry_run":true})).unwrap();
+    let report = s.commit_copper_edit_with_report(prepared).unwrap().1.unwrap();
+    assert_eq!(report["stitching"]["placed"], native["stitching"]["placed"]);
+    assert_eq!(report["stitching"]["skipped"], native["stitching"]["skipped"]);
 }
 
 /// The overlap grid keeps the whole via disk inside every filled zone island, including around holes.

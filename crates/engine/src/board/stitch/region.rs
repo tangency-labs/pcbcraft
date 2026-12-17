@@ -13,7 +13,7 @@ use crate::{
     board::{
         drc::{CheckJob, Kind, Report, Rules},
         fill::{Fill, Problem, ZoneFill, compute_incremental, diagnostics_for_fill_incremental, worker},
-        track::Via,
+        track::{Via, preparation::CopperEditJob},
         view::BoardTarget,
         work::yield_unit,
     },
@@ -294,8 +294,8 @@ struct PendingBrowserFill {
 
 type BrowserChannel = Arc<Mutex<Option<PendingBrowserFill>>>;
 
-/// Obtain `(fill, diagnostics)` either via an isolated browser worker (on `wasm32` / worker
-/// tests) or via incremental, cancellable native fill computation.
+/// Obtain `(fill, diagnostics)` via an isolated browser worker or incremental, cancellable
+/// in-process fill computation.
 async fn compute_fill_and_diagnostics(
     snapshot: &Arc<Project>,
     target: BoardTarget,
@@ -396,12 +396,17 @@ fn flagged_vias(report: &Report, placed: &BTreeMap<Uuid, Via>) -> BTreeMap<Uuid,
 }
 
 impl Session {
+    fn synchronous_stitch_job(&self, params: &Value) -> Result<CopperEditJob, CommandError> {
+        // Synchronous dispatch cannot service a browser worker, even when compiled for the web.
+        Ok(self.prepare_copper_edit(STITCH_ZONES, params)?.with_browser_fill(false))
+    }
+
     /// Place stitching vias in the overlap of the addressed same-net zones in one undo step,
     /// or report them without editing when `dry_run` is true. Sites whose via would take part
     /// in any design-check finding are skipped with the finding's rule. A request that places
     /// nothing leaves the revision and history alone.
     pub(crate) fn stitch_zones(&mut self, params: &Value) -> Result<Value, CommandError> {
-        let mut job = self.prepare_copper_edit(STITCH_ZONES, params)?;
+        let mut job = self.synchronous_stitch_job(params)?;
         while !job.step(128) {}
         let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Stitch planning returned no candidate".into()))?;
         self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Stitch planning returned no report".into()))
@@ -420,13 +425,7 @@ pub(crate) struct Planner {
 }
 
 impl Planner {
-    /// Capture immutable inputs and shared host cancellation. On `wasm32`, planar zone fills
-    /// are routed through the host's isolated browser worker rather than the UI thread.
-    pub(crate) fn new(project: Arc<Project>, target: BoardTarget, params: Arc<Value>, canceled: Arc<AtomicBool>) -> Self {
-        Self::with_browser_isolation(project, target, params, canceled, cfg!(target_arch = "wasm32"))
-    }
-
-    /// Construct a planner with explicit browser-worker isolation (used by `wasm32` and tests).
+    /// Isolate planar fills only when the driver can service browser worker requests.
     pub(crate) fn with_browser_isolation(
         project: Arc<Project>,
         target: BoardTarget,
