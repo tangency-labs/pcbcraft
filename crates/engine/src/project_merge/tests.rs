@@ -128,11 +128,23 @@ fn both_copies_add_a_connected_part_and_a_track() {
         assert!(references(&project).iter().any(|name| name == "R50") && references(&project).iter().any(|name| name == "R60"));
         let view = project.boards().next().unwrap();
         assert_eq!((view.footprints().count(), view.tracks().len()), (4 + extra as usize, 2));
+        // Each new footprint belongs to the part with its reference.
         for footprint in view.footprints() {
-            assert!(!footprint.reference.to_string().is_empty(), "{}", footprint.id);
+            let component: u64 = footprint.component.strip_prefix("component-").and_then(|id| id.parse().ok()).unwrap();
+            assert_eq!(project.components[&component].reference(), footprint.reference, "{}", footprint.id);
         }
+        // The shared net holds exactly R1 pin 2 and pin 1 of R2, R50 and R60.
+        let terminal = |reference: &str, terminal: &str| {
+            let component = project.components.iter().find(|(_, part)| part.reference() == reference).map(|(id, _)| *id).unwrap();
+            update::TerminalKey { component, terminal: terminal.into() }
+        };
+        let mut expected = vec![terminal("R1", "2"), terminal("R2", "1"), terminal("R50", "1"), terminal("R60", "1")];
+        expected.sort();
         let baseline = project.board.baseline.as_ref().unwrap();
-        assert!(baseline.nets.iter().any(|net| net.terminals.len() == 4), "{:?}", baseline.nets);
+        let shared = baseline.nets.iter().find(|net| net.terminals.contains(&expected[0])).unwrap();
+        let mut terminals = shared.terminals.clone();
+        terminals.sort();
+        assert_eq!(terminals, expected, "{:?}", baseline.nets);
         let proposed = Baseline::proposed(&project, &Baseline::current_choices(&project), baseline.source.clone()).unwrap();
         assert!(update::preview(baseline, &proposed).unwrap().is_noop());
         // The next object gets a number neither copy used.
