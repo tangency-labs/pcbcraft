@@ -124,3 +124,22 @@ fn selected_parts_limit_the_nets() {
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!((h.state().session.revision(), marked(&h)), (revision, 0));
 }
+
+/// A first Save adopts the project's new name in a new snapshot at the same revision. The name
+/// can merge nets, so the shown proposal is computed again from that snapshot.
+#[test]
+fn a_saved_name_refreshes_the_proposal() {
+    let mut h = open_board();
+    open_form(&mut h);
+    let revision = h.state().session.revision();
+    let before = h.state().session.snapshot().unwrap();
+    let Dialog::TestPoints(edit) = &h.state().dialog else { panic!("the form is open") };
+    assert!(edit.previewed(&before));
+    let renamed = std::sync::Arc::new(before.renamed("Merged").unwrap());
+    assert!(h.state_mut().session.adopt_saved_name(&before, &renamed));
+    h.run();
+    assert_eq!(h.state().session.revision(), revision);
+    let after = h.state().session.snapshot().unwrap();
+    let Dialog::TestPoints(edit) = &h.state().dialog else { panic!("the form is open") };
+    assert!(edit.previewed(&after) && !edit.previewed(&before));
+}

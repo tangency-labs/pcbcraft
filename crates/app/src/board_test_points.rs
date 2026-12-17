@@ -9,12 +9,12 @@ use pcbcraft_chrome::{
     units::{self, Unit},
 };
 use pcbcraft_engine::{
-    CHOOSE_TEST_POINTS,
+    CHOOSE_TEST_POINTS, Project,
     board::{test_points::choose::MAX_PER_NET, view::BoardTarget},
     schematic::{GRID_NM, Point},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// Shown in place of the result once the view shows another board.
 const GONE: &str = "The view no longer shows this board. Cancel and open Choose Test Points again.";
@@ -75,8 +75,10 @@ pub(super) struct Edit {
     per_net: String,
     /// The text of each field in [`LENGTHS`].
     lengths: [String; LENGTHS.len()],
-    /// The revision and request the result is for.
-    key: Option<(u64, Value)>,
+    /// The revision, project snapshot and request the result is for. A first Save adopts the
+    /// project's new name in a new snapshot at the same revision, and the name can change which
+    /// nets the engine merges, so the snapshot is compared too.
+    key: Option<(u64, Option<Arc<Project>>, Value)>,
     result: Result<Choice, String>,
 }
 
@@ -116,6 +118,12 @@ impl Edit {
         Ok(params)
     }
 
+    /// Whether the shown result was computed from `snapshot`.
+    #[cfg(test)]
+    pub(crate) fn previewed(&self, snapshot: &Arc<Project>) -> bool {
+        self.key.as_ref().is_some_and(|(_, shown, _)| same_snapshot(shown, &Some(snapshot.clone())))
+    }
+
     /// Whether the last dry run adds any point.
     fn can_mark(&self) -> bool {
         self.result.as_ref().is_ok_and(|choice| !choice.added.is_empty())
@@ -133,6 +141,15 @@ impl Edit {
             let radius = (land_nm as f32 * camera.unit_step() / GRID_NM as f32 / 2.).max(3.) + 2.;
             painter.circle_stroke(camera.screen(at, rect), radius, Stroke::new(2., color));
         }
+    }
+}
+
+/// Whether two snapshots are the same shared value, not merely equal.
+fn same_snapshot(a: &Option<Arc<Project>>, b: &Option<Arc<Project>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -212,10 +229,11 @@ impl PcbApp {
         }));
     }
 
-    /// Dry-run the request again when a field or the project changed, and return whether it was.
-    /// Never changes the project or its history.
+    /// Dry-run the request again when a field, the revision or the session's project snapshot
+    /// changed, and return whether it was. Never changes the project or its history.
     fn refresh_test_points(&mut self, edit: &mut Edit) -> bool {
         let revision = self.session.revision();
+        let snapshot = self.session.snapshot();
         let request = match edit.request() {
             Ok(request) => request,
             Err(error) => {
@@ -224,14 +242,14 @@ impl PcbApp {
                 return changed;
             }
         };
-        if edit.key.as_ref().is_some_and(|key| *key == (revision, request.clone())) {
+        if edit.key.as_ref().is_some_and(|(at, shown, asked)| *at == revision && same_snapshot(shown, &snapshot) && *asked == request) {
             return false;
         }
         let mut params = request.clone();
         params["dry_run"] = json!(true);
         params["expected_revision"] = json!(revision);
         edit.result = self.session.execute(CHOOSE_TEST_POINTS, &params).map(|reply| choice(&reply)).map_err(|error| error.to_string());
-        edit.key = Some((revision, request));
+        edit.key = Some((revision, snapshot, request));
         true
     }
 
@@ -272,7 +290,7 @@ impl PcbApp {
         if submit
             && current
             && edit.can_mark()
-            && let Some((revision, mut params)) = edit.key.clone()
+            && let Some((revision, _, mut params)) = edit.key.clone()
         {
             params["expected_revision"] = json!(revision);
             match self.run_project_command(CHOOSE_TEST_POINTS, &params, None) {
