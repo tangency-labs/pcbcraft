@@ -1,0 +1,160 @@
+{
+  "format": "pcbcraft-footprint/1",
+  "library": "sensor-demo",
+  "id": "sot23-6",
+  "revision": 1,
+  "name": "SOT23-6",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "https://www.st.com/resource/en/datasheet/usblc6-2.pdf",
+    "locator": "SOT23-6L package, 0.95 mm pitch, 2.6 mm row spacing"
+  },
+  "pads": [
+    {
+      "number": "1",
+      "center": {
+        "x_nm": -1300000,
+        "y_nm": -950000
+      },
+      "width_nm": 1100000,
+      "height_nm": 600000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 150000
+    },
+    {
+      "number": "2",
+      "center": {
+        "x_nm": -1300000,
+        "y_nm": 0
+      },
+      "width_nm": 1100000,
+      "height_nm": 600000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 150000
+    },
+    {
+      "number": "3",
+      "center": {
+        "x_nm": -1300000,
+        "y_nm": 950000
+      },
+      "width_nm": 1100000,
+      "height_nm": 600000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 150000
+    },
+    {
+      "number": "4",
+      "center": {
+        "x_nm": 1300000,
+        "y_nm": 950000
+      },
+      "width_nm": 1100000,
+      "height_nm": 600000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 150000
+    },
+    {
+      "number": "5",
+      "center": {
+        "x_nm": 1300000,
+        "y_nm": 0
+      },
+      "width_nm": 1100000,
+      "height_nm": 600000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 150000
+    },
+    {
+      "number": "6",
+      "center": {
+        "x_nm": 1300000,
+        "y_nm": -950000
+      },
+      "width_nm": 1100000,
+      "height_nm": 600000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    }
+  ],
+  "graphics": [
+    {
+      "purpose": "fabrication",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 0
+      },
+      "width_nm": 1600000,
+      "height_nm": 2900000,
+      "rotation": 0
+    },
+    {
+      "purpose": "courtyard",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 0
+      },
+      "width_nm": 4200000,
+      "height_nm": 3660000,
+      "rotation": 0
+    }
+  ],
+  "reference": "pcbcraft-technical-1",
+  "silkscreen": [
+    {
+      "points": [
+        {
+          "x_nm": -800000,
+          "y_nm": -1580000
+        },
+        {
+          "x_nm": 800000,
+          "y_nm": -1580000
+        }
+      ],
+      "closed": false
+    },
+    {
+      "points": [
+        {
+          "x_nm": -800000,
+          "y_nm": 1580000
+        },
+        {
+          "x_nm": 800000,
+          "y_nm": 1580000
+        }
+      ],
+      "closed": false
+    },
+    {
+      "points": [
+        {
+          "x_nm": -2750000,
+          "y_nm": -1250000
+        },
+        {
+          "x_nm": -2250000,
+          "y_nm": -950000
+        },
+        {
+          "x_nm": -2750000,
+          "y_nm": -650000
+        }
+      ],
+      "closed": true
+    }
+  ]
+}

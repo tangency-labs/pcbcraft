@@ -1,9 +1,8 @@
 //! View-only warnings over drawing bounds, excluding pins, instance fields and wire connections.
+//! The body and grouping rule is the engine's `schematic::overlaps`, shared with
+//! `schematic.check_overlaps`; only drawing text glyph extents are measured here.
 use super::*;
-use std::collections::BTreeMap;
-
-const CELL: f32 = 16.;
-const MAX_CELLS: i64 = 256;
+use pcbcraft_engine::schematic::overlaps::{self as rule, Extent};
 
 #[derive(Clone, Debug)]
 struct Cached {
@@ -20,13 +19,11 @@ pub(crate) struct Cache {
     cached: Option<Cached>,
 }
 
+/// Symbol IDs beside the engine's overlap index over their bodies, in the same order.
 #[derive(Debug)]
 pub(super) struct Index {
-    entries: Vec<(String, Rect)>,
-    cells: BTreeMap<(i32, i32), Vec<usize>>,
-    large: Vec<usize>,
-    overlaps: Vec<usize>,
-    groups: Vec<Vec<usize>>,
+    ids: Vec<String>,
+    index: rule::Index,
 }
 
 impl Cache {
@@ -43,7 +40,7 @@ impl Cache {
         {
             return cache.index.clone();
         }
-        let entries = project
+        let entries: Vec<_> = project
             .symbols()
             .iter()
             .filter_map(|symbol| {
@@ -51,22 +48,24 @@ impl Cache {
                     .map(|bounds| (symbol.id(), bounds))
             })
             .collect();
-        let index = Arc::new(Index::new(entries));
+        // A zoom or scale change that leaves every body unchanged, as for drawings without
+        // native text, keeps the grouped index instead of rebuilding it.
+        let index = match &self.cached {
+            Some(cache) if cache.revision == revision && cache.index.matches(&entries) => cache.index.clone(),
+            _ => Arc::new(Index::new(entries)),
+        };
         self.cached = Some(Cached { project: project.clone(), revision, step, pixels_per_point: painter.pixels_per_point(), index: index.clone() });
         index
     }
 }
 
-/// Convert drawing-only bounds to world grid units. Thin native strokes get a small extent;
-/// an empty drawing has no body to warn about. Native text stays upright after rotation and
-/// uses the rendered galley's full ink extent at this zoom. Fields and pin leads are excluded.
-fn bounds(painter: &Painter, unit: &pcbcraft_engine::schematic::SymbolUnit, turns: u8, mirrored: bool, at: Point, step: f32) -> Option<Rect> {
-    let drawing = drawing_bounds(unit);
-    if !drawing.is_finite() {
-        return None;
-    }
-    let padding = vec2((0.05 - drawing.width()).max(0.) / 2., (0.05 - drawing.height()).max(0.) / 2.);
-    let mut drawing = turn_rect(drawing.expand2(padding), turns, mirrored);
+/// The engine's drawing body for a unit at `at` (see [`rule::drawing_extent`]), grown by the
+/// rendered ink of its native drawing text at this zoom. Native text stays upright after
+/// rotation; its glyph extent needs the painter's font metrics, which the engine lacks, and is
+/// rounded outward to whole nanometers. Fields and pin leads are excluded; an empty drawing has
+/// no body to warn about.
+fn bounds(painter: &Painter, unit: &pcbcraft_engine::schematic::SymbolUnit, turns: u8, mirrored: bool, at: Point, step: f32) -> Option<Extent> {
+    let mut drawing = rule::drawing_extent(unit, turns, mirrored)?;
     if let Some(font) = drawing_text_font(step) {
         for shape in &unit.drawing {
             if let Shape::Text(anchor, text, align) = shape {
@@ -75,76 +74,38 @@ fn bounds(painter: &Painter, unit: &pcbcraft_engine::schematic::SymbolUnit, turn
                 let galley = pcbcraft_chrome::canvas_text::layout_no_wrap(painter, text.clone(), font.clone(), egui::Color32::WHITE);
                 let origin = text_anchor(*align, turns, mirrored).anchor_size(pos2(x * step, y * step), galley.size()).min;
                 let ink = galley.mesh_bounds.translate(origin.to_vec2());
-                drawing = drawing.union(Rect::from_min_max(ink.min / step, ink.max / step));
+                drawing = drawing.union(extent(Rect::from_min_max(ink.min / step, ink.max / step)));
             }
         }
     }
-    Some(drawing.translate(vec2(at.x_nm as f32 / GRID, at.y_nm as f32 / GRID)))
+    Some(drawing.translate(at))
 }
 
-/// Bound the cell expansion for large custom drawings; oversized bounds use the fallback list.
-fn cells(bounds: Rect) -> Option<(i32, i32, i32, i32)> {
-    let (left, top, right, bottom) = (
-        (bounds.left() / CELL).floor() as i32,
-        (bounds.top() / CELL).floor() as i32,
-        (bounds.right() / CELL).floor() as i32,
-        (bounds.bottom() / CELL).floor() as i32,
-    );
-    (i64::from(right) - i64::from(left) + 1)
-        .checked_mul(i64::from(bottom) - i64::from(top) + 1)
-        .is_some_and(|count| count <= MAX_CELLS)
-        .then_some((left, top, right, bottom))
+/// A rectangle in grid steps as whole nanometers, rounded outward so it never shrinks.
+fn extent(rect: Rect) -> Extent {
+    let nm = |value: f32, round: fn(f64) -> f64| round(f64::from(value) * f64::from(GRID)) as i64;
+    Extent {
+        min: Point { x_nm: nm(rect.min.x, f64::floor), y_nm: nm(rect.min.y, f64::floor) },
+        max: Point { x_nm: nm(rect.max.x, f64::ceil), y_nm: nm(rect.max.y, f64::ceil) },
+    }
+}
+
+/// An engine extent in grid steps, for painting.
+fn grid_rect(extent: Extent) -> Rect {
+    Rect::from_min_max(grid_pos(extent.min), grid_pos(extent.max))
 }
 
 impl Index {
-    /// Index drawing bounds once, then retain only whether each body has another intersecting
-    /// body. Dense stacks stop at their first neighbor rather than enumerating every pair.
-    fn new(entries: Vec<(String, Rect)>) -> Self {
-        let mut index = Self { entries, cells: BTreeMap::new(), large: Vec::new(), overlaps: Vec::new(), groups: Vec::new() };
-        for (i, (_, bounds)) in index.entries.iter().enumerate() {
-            if let Some((left, top, right, bottom)) = cells(*bounds) {
-                for x in left..=right {
-                    for y in top..=bottom {
-                        index.cells.entry((x, y)).or_default().push(i);
-                    }
-                }
-            } else {
-                index.large.push(i);
-            }
-        }
-        let mut parents: Vec<_> = (0..index.entries.len()).collect();
-        for (i, (_, bounds)) in index.entries.iter().enumerate() {
-            if let Some(other) = index.neighbor(*bounds, Some(i)) {
-                let a = root(&mut parents, i);
-                let b = root(&mut parents, other);
-                parents[a] = b;
-                index.overlaps.push(i);
-            }
-        }
-        let mut groups = BTreeMap::<usize, Vec<usize>>::new();
-        for &i in &index.overlaps {
-            groups.entry(root(&mut parents, i)).or_default().push(i);
-        }
-        index.groups = groups.into_values().collect();
-        index
+    /// Whether this index was built from exactly these symbol IDs and bodies, in this order.
+    fn matches(&self, entries: &[(String, Extent)]) -> bool {
+        self.ids.len() == entries.len()
+            && self.ids.iter().zip(self.index.extents()).zip(entries).all(|((id, extent), (other_id, other))| id == other_id && extent == other)
     }
 
-    /// Find an actual positive-area bounds intersection, excluding self and edge-only contact.
-    fn any(&self, bounds: Rect, except: Option<usize>) -> bool {
-        self.neighbor(bounds, except).is_some()
-    }
-
-    /// Retain one intersecting witness per body, keeping dense-stack work bounded.
-    fn neighbor(&self, bounds: Rect, except: Option<usize>) -> Option<usize> {
-        let intersects = |i: usize| Some(i) != except && self.entries[i].1.intersect(bounds).is_positive();
-        let Some((left, top, right, bottom)) = cells(bounds) else {
-            return (0..self.entries.len()).find(|&i| intersects(i));
-        };
-        self.large.iter().copied().find(|&i| intersects(i)).or_else(|| {
-            (left..=right).find_map(|x| {
-                (top..=bottom).find_map(|y| self.cells.get(&(x, y)).and_then(|candidates| candidates.iter().copied().find(|&i| intersects(i))))
-            })
-        })
+    /// Group bodies by the engine's overlap rule, keeping their symbol IDs for badges and tips.
+    fn new(entries: Vec<(String, Extent)>) -> Self {
+        let (ids, extents) = entries.into_iter().unzip();
+        Self { ids, index: rule::Index::new(extents) }
     }
 
     /// Paint one small shared warning badge per witness group, leaving symbol ink unobscured.
@@ -154,15 +115,15 @@ impl Index {
             return;
         }
         let origin = camera.screen(Point { x_nm: 0, y_nm: 0 }, canvas);
-        for group in &self.groups {
-            let world = group.iter().fold(Rect::NOTHING, |bounds, &i| bounds.union(self.entries[i].1));
+        for group in self.index.groups() {
+            let world = group.iter().fold(Rect::NOTHING, |bounds, &i| bounds.union(grid_rect(self.index.extents()[i])));
             let rect = Rect::from_min_max(origin + world.min.to_vec2() * camera.unit_step(), origin + world.max.to_vec2() * camera.unit_step());
             if !rect.intersects(canvas) {
                 continue;
             }
             let response = pcbcraft_chrome::canvas_warning::badge(
                 ui,
-                id.with(("overlap", &self.entries[group[0]].0)),
+                id.with(("overlap", &self.ids[group[0]])),
                 rect.right_top() + vec2(6., -9.),
                 canvas,
                 &group.len().to_string(),
@@ -173,7 +134,7 @@ impl Index {
                     .iter()
                     .take(8)
                     .filter_map(|&i| {
-                        let symbol = project.symbols().iter().find(|symbol| symbol.id() == self.entries[i].0)?;
+                        let symbol = project.symbols().iter().find(|symbol| symbol.id() == self.ids[i])?;
                         Some(symbol.display_reference(&project.reference(symbol)))
                     })
                     .collect();
@@ -198,7 +159,7 @@ impl Index {
         mirrored: bool,
         at: Point,
     ) {
-        if bounds(ui.painter(), unit, turns, mirrored, at, camera.unit_step()).is_some_and(|bounds| self.any(bounds, None)) {
+        if bounds(ui.painter(), unit, turns, mirrored, at, camera.unit_step()).is_some_and(|bounds| self.index.overlaps_any(bounds)) {
             pcbcraft_chrome::canvas_warning::badge(
                 ui,
                 ui.scope_id().with("overlap_preview"),
@@ -208,16 +169,6 @@ impl Index {
             );
         }
     }
-}
-
-/// Compress witness links so stacked symbols share a count without enumerating every pair.
-fn root(parents: &mut [usize], mut i: usize) -> usize {
-    while parents[i] != i {
-        let next = parents[parents[i]];
-        parents[i] = next;
-        i = next;
-    }
-    i
 }
 
 #[cfg(test)]

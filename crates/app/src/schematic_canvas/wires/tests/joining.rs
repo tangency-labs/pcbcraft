@@ -191,7 +191,10 @@ fn join_tooltip_counts_pins_on_other_sheets() {
     s.apply(PLACE_RESISTOR, &json!({"sheet":other.id(),"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let symbol = s.project().unwrap().for_sheet(other).unwrap().symbols()[0].clone();
     let (pin, at) = symbol.terminals().into_iter().zip(symbol.pins()).next().unwrap();
-    let end = Point { x_nm: at.x_nm + 10 * GRID_NM, y_nm: at.y_nm };
+    // Lead away from the resistor's other pin: a wire drawn through it would connect it too.
+    let far = symbol.pins()[1];
+    let away = |from: i64, to: i64| (from - to).signum() * 10 * GRID_NM;
+    let end = Point { x_nm: at.x_nm + away(at.x_nm, far.x_nm), y_nm: at.y_nm + away(at.y_nm, far.y_nm) };
     s.apply(DRAW_WIRE, &json!({"sheet":other.id(),"from":pin.inspect(),"to":end,"bends":[],"expected_revision":s.revision()})).unwrap();
     label(s, other.id().to_string(), end);
     h.run();
