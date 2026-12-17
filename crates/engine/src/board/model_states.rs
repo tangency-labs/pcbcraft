@@ -78,8 +78,7 @@ pub struct Row {
     /// The exact model record the package binds; omitted without a library binding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<Reference>,
-    /// Packaged footprint bodies and redistributable embedded library records use `embed`.
-    /// Library lookups use `link`.
+    /// Storage mode of the library binding, omitted for unbound placements.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModelMode>,
     /// Why the state is not `bound`, when there is more to say than the state.
@@ -265,12 +264,12 @@ impl Project {
     /// Resolve the board's package bindings once per exact record. Missing records
     /// and unavailable embedded assets have no geometry to draw.
     pub fn placed_models(&self) -> Vec<PlacedModel> {
-        self.model_rows(None).1
+        self.model_rows(None, true).1
     }
 
     /// Include linked footprint defaults when a library catalog is available.
     pub fn placed_models_with_catalog(&self, catalog: &Catalog) -> Vec<PlacedModel> {
-        self.model_rows(Some(catalog)).1
+        self.model_rows(Some(catalog), true).1
     }
 
     /// Remember embedded model assets an open found with bytes that differ from the record.
@@ -281,7 +280,7 @@ impl Project {
     /// Classify each placed footprint as far as the snapshot can: every state except those that
     /// need bytes read. Returns the rows and, for each pinned record whose bytes must be read,
     /// where they come from and the rows that wait for it.
-    fn model_rows(&self, catalog: Option<&Catalog>) -> (Vec<Row>, Vec<PlacedModel>) {
+    fn model_rows(&self, catalog: Option<&Catalog>, include_packaged: bool) -> (Vec<Row>, Vec<PlacedModel>) {
         let mut rows = Vec::new();
         let mut reads: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
         for footprint in self.board.footprints() {
@@ -331,7 +330,7 @@ impl Project {
                         continue;
                     };
                     let link = super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models);
-                    if link.is_none() && self.place_packaged(fp, placement, &mut reads) {
+                    if include_packaged && link.is_none() && self.place_packaged(fp, placement, &mut reads) {
                         row.mode = Some(ModelMode::Embed);
                         rows.push(row);
                         continue;
@@ -407,7 +406,7 @@ impl Session {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
         let target = snapshot.resolve_board(params["board"].as_str())?;
         let effective = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?.effective_rules();
-        let (rows, pending) = snapshot.model_rows(Some(self.libraries()));
+        let (rows, pending) = snapshot.model_rows(Some(self.libraries()), false);
         let total = pending.len();
         Ok(Job {
             source: Source {
@@ -462,10 +461,7 @@ impl Job {
         let Some(model) = self.pending.next() else { return true };
         let verdict = verdict(&self.catalog, &self.cache, &model);
         for placement in model.placements {
-            // Multiple packaged bodies can contribute to one row. Preserve any failed read.
-            if let Some(row) = self.rows.get_mut(placement.row)
-                && matches!(row.state, State::Unbound | State::Bound)
-            {
+            if let Some(row) = self.rows.get_mut(placement.row) {
                 row.state = verdict.state;
                 row.reason.clone_from(&verdict.reason);
             }

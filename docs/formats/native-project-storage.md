@@ -372,8 +372,12 @@ offline with them. The project default and a mode for single models are saved in
   reserved `${` prefix, which selects project/73, a sheet has a saved Simulation setup,
   which selects project/74, or a net class has thermal settings, which selects project/75.
   Project/72 requires the field. Projects in formats /73–/75 accept it when present. All of
-  these formats require it for embedded
-  `assets/<sha256>.step` files.
+  these formats require it for embedded library records.
+- **Imported footprint bodies.** Desktop KiCad import can package STEP bytes at
+  the same content address without changing library storage preferences. In
+  the absence of model storage, a matching packaged STEP asset referenced by
+  a footprint body is required for each such file. A missing or corrupt model
+  leaves the footprint usable without its 3D geometry.
 - **What Embed copies.** A pinned record is embedded when its mode is Embed, its
   record says `redistribution: allowed`, and its bytes match the record's size and
   SHA-256. The bytes come from the project itself or an installed library folder's
@@ -1174,7 +1178,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/76` or `/78`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
-| `assets/<sha256>.step` | Exact STEP bytes (accepted with model storage in `project.json` format `pcbcraft-project/72`–`/76` or `/78`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
+| `assets/<sha256>.step` | Exact STEP bytes (for a packaged footprint body or with model storage in `project.json` format `pcbcraft-project/72`–`/76` or `/78`) | Embedded geometry. See [3D model storage](#3d-model-storage) |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's

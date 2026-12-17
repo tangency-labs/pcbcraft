@@ -4209,7 +4209,12 @@ impl PcbApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 project_files::Update::Template(project) => self.open_template_form(project),
                 #[cfg(not(target_arch = "wasm32"))]
-                project_files::Update::Imported { report, standalone_board } => self.finish_kicad_import(report, standalone_board),
+                project_files::Update::Imported { report, standalone_board, remember_directory } => {
+                    if let Some(directory) = remember_directory {
+                        self.preferences.kicad_step_directory = directory;
+                    }
+                    self.finish_kicad_import(report, standalone_board)
+                }
                 project_files::Update::Error(error) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if matches!(self.dialog, Dialog::KiCadImport(kicad_import_ui::Status::Loading)) {

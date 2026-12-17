@@ -60,10 +60,8 @@ impl PcbApp {
         }
         let path = directory.trim();
         let options = embed.then(|| pcbcraft_storage::kicad::EmbedStep { directory: (!path.is_empty()).then(|| path.into()) });
-        if let Err(error) = self.begin_kicad_import(KiCadInput::Picker(options), ctx) {
+        if let Err(error) = self.begin_kicad_import(KiCadInput::Picker(options, (embed && remember).then(|| path.to_owned())), ctx) {
             self.dialog = Dialog::KiCadImport(Status::Failed(error));
-        } else if embed && remember {
-            self.preferences.kicad_step_directory = path.to_owned();
         }
     }
 

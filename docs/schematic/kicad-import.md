@@ -224,16 +224,22 @@ PCBcraft checks the matching process environment variable.
 
 To override all stock paths for one import, enter the absolute folder
 containing the `.3dshapes` directories. **Use this folder by default** saves
-that choice. Custom variables still use their own folders, and each import
-asks separately before copying models.
+that choice after a successful import. Custom variables still use their own
+folders, and each import asks separately before copying models.
 
 Only local `.step` and `.stp` files are embedded. Absolute model paths,
-parent traversal and links outside the selected roots remain unresolved.
-Packaged footprint assets are limited to 8 MiB per file and 24 MiB in total,
-including reference images. The report counts unresolved references, so a
-missing or oversized file does not prevent board import. The 3D reader checks
-geometry when building the scene and skips unreadable bodies. Hidden bodies
-stay hidden. Partially transparent bodies render opaque.
+parent traversal and symbolic links below the selected roots remain unresolved.
+Each imported STEP file is limited to 8 MiB. Embedded models share a 256 MiB
+project budget separate from reference images. An import also reads at most
+256 MiB of source models, including files on omitted footprints. The report
+counts missing or oversized files as unresolved and continues importing the
+board. The 3D preview fits missing edge curves within the model’s tolerance
+when possible and skips unreadable bodies. Hidden bodies stay hidden, while
+partially transparent bodies render opaque.
+
+Saved projects keep the original references. If a packaged STEP file goes
+missing or fails its hash check, the board still opens without that model.
+Older builds may reject projects saved with embedded footprint models.
 
 ### Board silkscreen
 

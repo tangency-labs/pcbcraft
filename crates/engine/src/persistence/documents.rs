@@ -1099,11 +1099,6 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (false, None) => Default::default(),
         (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
     };
-    if !storage_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
-        return Err(format!(
-            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} with model storage."
-        ));
-    }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
         (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
@@ -2781,10 +2776,32 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.schematic_packages).definitions = std::mem::take(&mut Arc::make_mut(&mut project_data.board).definitions);
     }
     project_data.numeric_id_high_water = numeric_id_high_water;
-    // A model asset is adopted only when an embedded pinned record verifies it; any other model
+    // A pinned model or a packaged footprint body must verify each model asset; any other model
     // asset never blocks the open and is left out of the next save.
-    let embedded =
+    let mut embedded =
         crate::part_instances::model_storage::embedded_assets(&model_storage, selections.values().flat_map(|part| part.resolved.models.values()));
+    let parts = selections.values().chain(assembly_variants.iter().flat_map(|variant| variant.substitutions.values()));
+    for definition in project_data
+        .board
+        .definitions
+        .values()
+        .chain(project_data.schematic_packages.definitions.values())
+        .chain(parts.flat_map(|part| part.resolved.footprints.values()))
+    {
+        for path in super::assets::footprint_steps(definition) {
+            if let Some(bytes) = documents.get(path) {
+                embedded.insert((path.clone(), bytes.len()));
+            }
+        }
+    }
+    if !storage_format
+        && let Some(path) =
+            documents.keys().find(|path| super::assets::is_model_asset_path(path) && !embedded.contains(&((*path).clone(), documents[*path].len())))
+    {
+        return Err(format!(
+            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} with model storage."
+        ));
+    }
     let payloads: super::assets::Payloads = documents
         .iter()
         .filter(|(path, bytes)| {
@@ -3383,6 +3400,8 @@ struct ProjectHeaderFacts {
 /// downloads can yield between frames, without constructing a legacy monolithic document.
 pub struct DocumentsEncoder {
     project: Arc<Project>,
+    /// Only bodies in definitions actually written may keep an imported model alive.
+    footprint_steps: BTreeSet<String>,
     /// The model assets embedded records verify, found when the asset phase starts.
     embedded_models: Option<BTreeSet<(String, usize)>>,
     documents: Documents,
@@ -3441,6 +3460,7 @@ impl DocumentsEncoder {
         let use_compact_memberships = project.prefer_compact_part_groups && !project.part_group_memberships.is_empty();
         Self {
             project,
+            footprint_steps: BTreeSet::new(),
             embedded_models: None,
             documents: Documents::new(),
             bytes: Vec::new(),
@@ -3834,7 +3854,7 @@ impl DocumentsEncoder {
                     let p = &self.project;
                     if let Some((index, ordinal)) = next_substitute(p.assembly_variants(), self.substitute_cursor) {
                         let selection = &p.assembly_variants()[index].substitutions[&ordinal];
-                        if self.dependency_encoding.step(selection, &p.asset_payloads, &mut self.documents)? {
+                        if self.dependency_encoding.step(selection, &p.asset_payloads, &mut self.documents, &mut self.footprint_steps)? {
                             let symbol = selection.resolved.symbol.as_ref().ok_or("substituted part without a pinned symbol during save")?;
                             collect_definition(
                                 &mut self.definitions,
@@ -3929,7 +3949,7 @@ impl DocumentsEncoder {
                 35 => {
                     let part =
                         self.project.components.get(&self.cursor).and_then(|component| component.part.as_ref()).ok_or("missing part during save")?;
-                    if self.dependency_encoding.step(part, &self.project.asset_payloads, &mut self.documents)? {
+                    if self.dependency_encoding.step(part, &self.project.asset_payloads, &mut self.documents, &mut self.footprint_steps)? {
                         self.phase = 1;
                     }
                 }
@@ -4317,6 +4337,7 @@ impl DocumentsEncoder {
                 11 => {
                     if let Some(((library, id, revision), definition)) = self.footprint_definitions.pop_first() {
                         super::assets::check_references(&definition, &self.project.asset_payloads)?;
+                        self.footprint_steps.extend(super::assets::footprint_steps(&definition).cloned());
                         crate::part_instances::storage::insert(
                             &mut self.documents,
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
@@ -4339,8 +4360,11 @@ impl DocumentsEncoder {
                         |path| assets.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
                     );
                     if let Some((path, bytes)) = next {
-                        // Model bytes are saved only while an embedded record verifies them.
-                        if !super::assets::is_model_asset_path(path) || embedded.contains(&(path.clone(), bytes.len())) {
+                        // Only retained body references and embedded records carry STEP bytes.
+                        if !super::assets::is_model_asset_path(path)
+                            || self.footprint_steps.contains(path)
+                            || embedded.contains(&(path.clone(), bytes.len()))
+                        {
                             self.documents.insert(path.clone(), bytes.to_vec());
                         }
                         self.document_cursor = Some(path.clone());

@@ -280,14 +280,16 @@ fn desktop_locates_a_missing_project_schematic() {
     let mut h = harness();
     let ctx = h.ctx.clone();
     h.state_mut().files.kicad_import_source = Some(manifest.clone());
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None), &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some("chosen".into())), &ctx).unwrap();
     finish_file(&mut h);
     assert_eq!(h.state().files.inspect(&h.state().session)["last"]["status"], "cancelled");
 
+    assert!(h.state().preferences.kicad_step_directory.is_empty());
     h.state_mut().files.kicad_import_source = Some(manifest);
     h.state_mut().files.kicad_import_schematic = Some(schematic);
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None), &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, Some("chosen".into())), &ctx).unwrap();
     finish_file(&mut h);
+    assert_eq!(h.state().preferences.kicad_step_directory, "chosen");
     assert_eq!(h.state().session.project().unwrap().name, "Divider");
     assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))));
 }
@@ -302,7 +304,7 @@ fn canceling_the_picker_or_refusing_board_keeps_the_open_project() {
     new_project(&mut h);
     let before = h.state().session.snapshot().unwrap();
     let ctx = h.ctx.clone();
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None), &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Picker(None, None), &ctx).unwrap();
     finish_file(&mut h);
     assert_eq!(h.state().files.inspect(&h.state().session)["last"]["status"], "cancelled");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));

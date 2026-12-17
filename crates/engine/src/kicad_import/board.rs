@@ -52,8 +52,11 @@ pub fn import_with_settings(imported: Imported, text: &str, settings: Option<&se
     import_with_model_files(imported, text, settings, &mut |_| None)
 }
 
-/// Maximum bytes per packaged footprint model, shared with the native document reader.
+/// Keep individual STEP imports within the footprint import budget.
 pub const MAX_STEP_BYTES: usize = crate::persistence::assets::MAX_ASSET_BYTES;
+
+/// Bound source reads during one import, including models on omitted footprints.
+pub const MAX_MODEL_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 
 /// A source identity or an explicitly authorized STEP payload. Only the engine assigns package paths.
 pub enum ModelFile {
@@ -224,6 +227,8 @@ fn resolve_models(
     footprints: &[source::Footprint],
     resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
 ) -> BTreeMap<String, Option<board::footprint_assets::Asset>> {
+    // Bound untrusted resolver output separately from the retained project budget.
+    let mut remaining = MAX_MODEL_SOURCE_BYTES;
     let mut models = BTreeMap::new();
     for model in footprints.iter().flat_map(|footprint| &footprint.models) {
         if !models.contains_key(&model.path) {
@@ -231,7 +236,16 @@ fn resolve_models(
                 ModelFile::Reference(asset) => Some(asset),
                 ModelFile::Step(bytes) => {
                     use board::footprint_assets::{Asset, MediaType, Storage};
-                    let (path, sha256) = crate::persistence::assets::store(payloads, bytes).ok()?;
+                    use sha2::{Digest, Sha256};
+                    if bytes.is_empty() || bytes.len() > MAX_STEP_BYTES {
+                        return None;
+                    }
+                    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+                    let path = crate::persistence::assets::model_asset_path(&sha256);
+                    if let std::collections::btree_map::Entry::Vacant(slot) = payloads.entry(path.clone()) {
+                        remaining = remaining.checked_sub(bytes.len())?;
+                        slot.insert(bytes.into());
+                    }
                     Some(Asset { id: format!("step-{}", &sha256[..32]), path, sha256, storage: Storage::Packaged, media_type: MediaType::Step })
                 }
             });
@@ -435,12 +449,6 @@ fn convert(
             for source_model in &footprint.models {
                 let mut model = convert_body_model(source_model);
                 if let Some(asset) = models.get(&source_model.path).cloned().flatten() {
-                    if let Some(bytes) = model_payloads.get(&asset.path)
-                        && crate::persistence::assets::insert_validated(&mut asset_payloads, asset.path.clone(), bytes.clone()).is_err()
-                    {
-                        imported_body_models.push(model);
-                        continue;
-                    }
                     model.asset = Some(asset.id.clone());
                     if !assets.iter().any(|existing| existing == &asset) {
                         assets.push(asset);
@@ -489,16 +497,6 @@ fn convert(
                 assembly_label: None,
                 courtyard_required: false,
             };
-            if !diagnostic_only {
-                let unresolved = definition.imported_body_models.iter().filter(|model| model.asset.is_none());
-                let (directory, other): (Vec<_>, Vec<_>) =
-                    unresolved.partition(|model| model.source_path.as_deref().is_some_and(uses_kicad_model_directory));
-                imported.report.add(
-                    "footprint model references through a KiCad 3D model directory variable retained without resolving model files",
-                    directory.len(),
-                );
-                imported.report.add("footprint model references retained without resolving model files", other.len());
-            }
             let mut mapping = BTreeMap::<String, Vec<String>>::new();
             let mut unconnected = Vec::new();
             let mut used: BTreeSet<_> = footprint.pads.iter().filter_map(|pad| PinNumber::new(&pad.number).map(|_| pad.number.clone())).collect();
@@ -791,6 +789,28 @@ fn convert(
                     footprint.reference
                 ));
                 return Ok(());
+            }
+            definition.assets.retain(|asset| {
+                let Some(bytes) = model_payloads.get(&asset.path) else { return true };
+                if crate::persistence::assets::insert_model(&mut asset_payloads, &asset.sha256, bytes.clone()).is_ok() {
+                    return true;
+                }
+                for body in &mut definition.imported_body_models {
+                    if body.asset.as_ref() == Some(&asset.id) {
+                        body.asset = None;
+                    }
+                }
+                false
+            });
+            if !diagnostic_only {
+                let unresolved = definition.imported_body_models.iter().filter(|model| model.asset.is_none());
+                let (directory, other): (Vec<_>, Vec<_>) =
+                    unresolved.partition(|model| model.source_path.as_deref().is_some_and(uses_kicad_model_directory));
+                imported.report.add(
+                    "footprint model references through a KiCad 3D model directory variable retained without resolving model files",
+                    directory.len(),
+                );
+                imported.report.add("footprint model references retained without resolving model files", other.len());
             }
             // A visible source Reference is the footprint's default print, so a library fork keeps
             // "Generate silkscreen reference". Its offset centres the default-style preview on the
@@ -2439,6 +2459,51 @@ mod tests {
         for (before, after) in original.iter().zip(&edited) {
             assert_ne!(before.0, after.0, "a changed board must not reuse the library pin {before:?}");
         }
+    }
+
+    #[test]
+    fn packaged_models_follow_retained_footprints_without_binding_a_library_part() {
+        use crate::persistence::{decode_documents, encode_documents};
+        let source = r#"(kicad_pcb (version 20260206)
+            (footprint "Demo:Empty" (layer "F.Cu") (at 5 5) (attr board_only) (property "Reference" "H1")
+                (model "1.step") (model "2.step") (model "3.step"))
+            (footprint "Demo:Body" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H2")
+              (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+              (model "4.step")))"#;
+        let project = import_standalone_with_assets("Body", source, &mut |path| {
+            let bytes = if path == "4.step" { b"ISO-10303-21; body".to_vec() } else { vec![path.as_bytes()[0]; MAX_STEP_BYTES] };
+            Some(ModelFile::Step(bytes))
+        })
+        .unwrap()
+        .project;
+        assert_eq!(project.asset_payloads.len(), 1);
+        assert_eq!(project.placed_models().len(), 1);
+        let mut session = crate::Session::default();
+        session.open_snapshot(project.clone());
+        let report = session.inspect_model_states(&json!({})).unwrap();
+        assert_eq!(report["model_states"]["footprints"][0]["state"], "unbound");
+        for mode in ["embed", "link"] {
+            session.apply("project.set_model_storage", &json!({"expected_revision":session.revision(),"default":mode})).unwrap();
+            assert_eq!(session.snapshot().unwrap().placed_models().len(), 1);
+        }
+        let path = project.asset_payloads.keys().next().unwrap().clone();
+        let mut docs = encode_documents(project.clone()).unwrap();
+        assert!(docs.contains_key(&path));
+        docs.insert(path.clone(), b"altered".to_vec());
+        for _ in 0..2 {
+            let recovered = decode_documents(&docs).unwrap();
+            assert_eq!(recovered.board.footprints().len(), 1);
+            assert!(recovered.placed_models().is_empty());
+            assert!(!encode_documents(recovered).unwrap().contains_key(&path));
+            docs.remove(&path);
+        }
+        let mut orphan = (*project).clone();
+        Arc::make_mut(&mut orphan.board).definitions.values_mut().for_each(|fp| {
+            let fp = Arc::make_mut(fp);
+            fp.imported_body_models.clear();
+            fp.assets.clear();
+        });
+        assert!(!encode_documents(Arc::new(orphan)).unwrap().contains_key(&path));
     }
 
     /// Review of #896: same source text, different resolved model bytes must not reuse the

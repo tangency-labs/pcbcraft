@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const TOTAL_HASH_BUDGET: u64 = 256 * 1024 * 1024;
+const TOTAL_HASH_BUDGET: u64 = pcbcraft_engine::kicad_import::board::MAX_MODEL_SOURCE_BYTES as u64;
 
 /// One bounded source context per board. Only opted-in STEP imports consult stock directories.
 pub(super) struct ModelFiles {
@@ -83,11 +83,13 @@ impl ModelFiles {
 
 /// Check containment and size before reading any source bytes.
 fn open_model(folder: &Path, relative: &str, budget: u64) -> Option<(File, u64)> {
-    let path = folder.join(relative).canonicalize().ok()?;
-    if !path.starts_with(folder) || !path.is_file() {
-        return None;
+    let mut directory = crate::bound::Directory::open(folder).ok()?;
+    let mut parts = relative.split('/');
+    let name = parts.next_back()?;
+    for part in parts {
+        directory = directory.child(part, false).ok()??;
     }
-    let file = File::open(path).ok()?;
+    let file = directory.open_file(name).ok()??;
     let metadata = file.metadata().ok()?;
     let limit = budget.min(MAX_MODEL_BYTES);
     if !metadata.is_file() || !(1..=limit).contains(&metadata.len()) {
@@ -197,6 +199,11 @@ mod tests {
         {
             std::os::unix::fs::symlink(directory.path().join("outside.step"), root.join("escape.step")).unwrap();
             assert!(lookup("${KICAD9_3DMODEL_DIR}/escape.step").is_none());
+            std::fs::create_dir(root.join("nested")).unwrap();
+            std::fs::write(root.join("nested/body.step"), bytes).unwrap();
+            std::os::unix::fs::symlink(root.join("nested"), root.join("alias")).unwrap();
+            assert!(lookup("${KICAD9_3DMODEL_DIR}/alias/body.step").is_none());
+            assert!(lookup("${KICAD9_3DMODEL_DIR}/nested/body.step").is_some());
         }
     }
 
