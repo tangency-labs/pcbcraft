@@ -246,7 +246,7 @@ impl Session {
         let project = self.open_project()?;
         if !project.supports_pin_function_storage() {
             return Err(CommandError::InvalidParams(
-                "ERC waivers require current project storage. Save the project to adopt it, then try again.".into(),
+                "ERC waivers require current project storage. Save the project to adopt it, then try again. A browser download does not change the open project, so open the downloaded copy before trying again.".into(),
             ));
         }
         let mut screen = Screen { probe: Some(&finding), ..Screen::default() };
