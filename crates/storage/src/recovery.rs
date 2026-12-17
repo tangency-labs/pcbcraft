@@ -61,7 +61,7 @@ const REMOVED_ENTRY: &str = "The recovery journal was removed; start a new recov
 pub const DIR_VARIABLE: &str = "PCBCRAFT_RECOVERY_DIR";
 /// Version recorded for every command until the catalog versions commands individually.
 const COMMAND_VERSION: u32 = 1;
-/// A frame holds at most a whole project's documents plus the command and its parameters.
+/// Larger edits, including embedded models outside the document budget, need a snapshot.
 const MAX_FRAME_BYTES: usize = MAX_DOCUMENTS_BYTES + 16 * 1024 * 1024;
 const MAX_ID_LEN: usize = 64;
 /// A journal is replaced by a new snapshot once it holds more than this many times the bytes of
@@ -305,9 +305,21 @@ fn read_frame_bounded(reader: &mut impl Read, max_bytes: usize) -> Result<Option
 }
 
 /// Encode an edit as metadata followed by the bytes of each written document. Documents equal
-/// in `before` and `after` are left out.
-fn encode_record(edit: &CommittedEdit, before: &Documents, before_sha256: &str, after: &Documents, after_sha256: &str) -> Result<Vec<u8>, String> {
+/// in `before` and `after` are left out. Return `None` if the payload needs a snapshot,
+/// before copying potentially large model assets into a buffer the reader would reject.
+fn encode_record(
+    edit: &CommittedEdit,
+    before: &Documents,
+    before_sha256: &str,
+    after: &Documents,
+    after_sha256: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, String> {
     let changed: Vec<(&String, &Vec<u8>)> = after.iter().filter(|(path, bytes)| before.get(*path) != Some(*bytes)).collect();
+    let data_len = changed.iter().fold(4usize, |len, (_, bytes)| len.saturating_add(bytes.len()));
+    if data_len > limit {
+        return Ok(None);
+    }
     let mut params = edit.params.clone();
     // Review authority is session-local and already spent. Recovery replays documents, not commands.
     let spent_token = match edit.command.as_str() {
@@ -329,14 +341,17 @@ fn encode_record(edit: &CommittedEdit, before: &Documents, before_sha256: &str, 
         removed: before.keys().filter(|path| !after.contains_key(*path)).cloned().collect(),
     };
     let meta = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+    if meta.len() > limit - data_len {
+        return Ok(None);
+    }
     let meta_length = u32::try_from(meta.len()).map_err(|_| "Recovery record exceeds its size limit.".to_owned())?;
-    let mut payload = Vec::with_capacity(4 + meta.len() + changed.iter().map(|(_, bytes)| bytes.len()).sum::<usize>());
+    let mut payload = Vec::with_capacity(data_len + meta.len());
     payload.extend_from_slice(&meta_length.to_le_bytes());
     payload.extend_from_slice(&meta);
     for (_, bytes) in changed {
         payload.extend_from_slice(bytes);
     }
-    Ok(payload)
+    Ok(Some(payload))
 }
 
 /// Paths and bytes of the documents a record writes, in record order.
@@ -517,9 +532,9 @@ pub struct EditJournal {
     id: String,
     /// Kept open and locked; released when the journal is dropped or the process ends.
     _lock: File,
-    /// The journal, open for appending. `None` before the first snapshot, after an append
-    /// failed part-way or the journal was removed, and after a rebase failed once something was
-    /// renamed into place; the next edit then starts a new snapshot instead of appending.
+    /// The journal, open for appending. `None` while a snapshot is required, including after
+    /// an oversized record, a partial write or a partially published rebase. Entry removal
+    /// also closes the journal and prevents reuse.
     file: Option<File>,
     /// A removed entry may have lost its lock path too; never reuse it after detecting removal.
     removed: bool,
@@ -784,6 +799,7 @@ impl EditJournal {
     }
 
     /// Record that `edit` produced `documents`, and flush the record to disk before returning.
+    /// If one record exceeds the frame limit, publish its result directly as a snapshot.
     /// After a failed append or post-write verification error, the journal is closed so the next
     /// call starts a new snapshot rather than appending past it. Detected removal disables the
     /// entry, since its lock path may have been removed too. An edit that changed no document is
@@ -791,6 +807,11 @@ impl EditJournal {
     /// snapshot. If rebasing fails after a successful append, that edit remains in either the old
     /// journal or the new snapshot, depending on the publication stage, and the error is returned.
     pub fn append(&mut self, edit: &CommittedEdit, documents: Documents) -> Result<(), String> {
+        self.append_with_frame_limit(edit, documents, MAX_FRAME_BYTES)
+    }
+
+    /// Tests can exercise the exact payload boundary with small, valid projects.
+    fn append_with_frame_limit(&mut self, edit: &CommittedEdit, documents: Documents, limit: usize) -> Result<(), String> {
         let Some(file) = self.file.as_mut() else {
             return self.rebase(documents);
         };
@@ -798,7 +819,14 @@ impl EditJournal {
         if sha256 == self.sha256 {
             return Ok(());
         }
-        let bytes = frame(&encode_record(edit, &self.documents, &self.sha256, &documents, &sha256)?)?;
+        let Some(payload) = encode_record(edit, &self.documents, &self.sha256, &documents, &sha256, limit)? else {
+            // No record was written. Even a failure before the snapshot rename must make
+            // the next notification retry a full snapshot, not append to the old journal.
+            self.file = None;
+            return self.rebase(documents);
+        };
+        let bytes = frame(&payload)?;
+        drop(payload);
         if let Err(error) = write_record(&self.dir, file, &bytes) {
             // The journal may now end in a torn record; close it so nothing is appended past it.
             self.file = None;

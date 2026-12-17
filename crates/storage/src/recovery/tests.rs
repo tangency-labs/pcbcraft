@@ -598,8 +598,12 @@ fn a_record_from_another_state_stops_replay() {
     let (mut journal, states) = journal_with(dir.path(), 2);
     let edit =
         CommittedEdit { command: "project.rename".to_owned(), params: json!({}), revision: 99, project: decode_documents(&states[0]).unwrap() };
-    let foreign =
-        frame(&encode_record(&edit, &states[0], &documents_sha256(&states[0]), &states[1], &documents_sha256(&states[1])).unwrap()).unwrap();
+    let foreign = frame(
+        &encode_record(&edit, &states[0], &documents_sha256(&states[0]), &states[1], &documents_sha256(&states[1]), MAX_FRAME_BYTES)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let file = journal.file.as_mut().unwrap();
     file.seek(SeekFrom::End(0)).unwrap();
     file.write_all(&foreign).unwrap();
@@ -814,6 +818,53 @@ fn limited_journal(dir: &Path, limit: u64) -> (Session, EditJournal) {
 /// The size of the entry's journal file.
 fn journal_len(dir: &Path) -> u64 {
     fs::metadata(entry_file(dir, "entry", "journal")).unwrap().len()
+}
+
+/// At the exact frame limit an edit stays in the journal. One byte less must snapshot
+/// the edit immediately, including when only the metadata pushes it over the limit.
+#[test]
+fn a_single_oversized_edit_is_recoverable_before_and_after_the_next_edit() {
+    for fits in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut journal, states) = journal_with(dir.path(), 2);
+        let undo = CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 4, project: decode_documents(&states[1]).unwrap() };
+        let payload = encode_record(&undo, &states[2], &journal.sha256, &states[1], &documents_sha256(&states[1]), MAX_FRAME_BYTES).unwrap().unwrap();
+        let limit = if fits { payload.len() } else { payload.len() - 1 };
+        journal.append_with_frame_limit(&undo, states[1].clone(), limit).unwrap();
+        let recovered = recover(dir.path(), "entry").unwrap();
+        assert_eq!(recovered.documents, states[1]);
+        assert_eq!(recovered.commands.len(), if fits { 3 } else { 0 });
+        assert_eq!(recovered.stop, None);
+
+        let redo = CommittedEdit { command: "edit.redo".into(), params: json!({}), revision: 5, project: decode_documents(&states[2]).unwrap() };
+        journal.append(&redo, states[2].clone()).unwrap();
+        let recovered = recover(dir.path(), "entry").unwrap();
+        assert_eq!(recovered.documents, states[2]);
+        assert_eq!(recovered.commands.len(), if fits { 4 } else { 1 });
+        assert_eq!(recovered.stop, None);
+    }
+}
+
+/// If the changed documents alone exceed the frame budget and publication fails, keep
+/// the old pair readable and retry a snapshot even when the next edit returns to that state.
+#[test]
+fn failed_oversized_edit_snapshot_preserves_previous_recovery_and_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut journal, states) = journal_with(dir.path(), 1);
+    let undo = CommittedEdit { command: "edit.undo".into(), params: json!({}), revision: 3, project: decode_documents(&states[0]).unwrap() };
+    faults::arm(dir.path(), Fault::Publish, 1);
+    assert_eq!(journal.append_with_frame_limit(&undo, states[0].clone(), 4).unwrap_err(), "The recovery file could not be staged.");
+    assert!(journal.file.is_none());
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert_eq!(recovered.commands.len(), 1);
+
+    let redo = CommittedEdit { command: "edit.redo".into(), params: json!({}), revision: 4, project: decode_documents(&states[1]).unwrap() };
+    journal.append(&redo, states[1].clone()).unwrap();
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.documents, states[1]);
+    assert!(recovered.commands.is_empty());
+    assert_eq!(recovered.stop, None);
 }
 
 /// The journal has a size limit: the edit that takes it past the limit becomes a new snapshot
