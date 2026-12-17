@@ -601,3 +601,44 @@ fn a_simulation_setup_and_class_thermal_settings_are_merged() {
     assert_eq!(project.simulation_setup().map(|setup| setup.playback_speed), Some(2.0));
     assert!(project.net_classes().has_thermal());
 }
+
+/// One copy accepts another package for R1; the other changes R1's value and accepts an
+/// unrelated part. Only the first copy changed the accepted package, so the merge takes it with
+/// the new value, and the board has accepted the merged schematic. Two different package choices
+/// are still a conflict.
+#[test]
+fn accepted_packages_are_compared_without_copied_fields() {
+    let base = base();
+    let session = open(&base);
+    let (symbol, component) = (session.project().unwrap().symbols()[0].id(), session.project().unwrap().symbols[0].component);
+    let package = |name: &'static str| {
+        edited(&base, move |session| {
+            let other = crate::board::definition::basic_components(name).unwrap();
+            apply(
+                session,
+                ASSIGN_FOOTPRINT,
+                json!({"component":format!("component-{component}"),"library":other.library,"definition":other.id,
+                    "definition_revision":other.revision,"mapping":{"1":"1","2":"2"}}),
+            );
+            update_board(session);
+        })
+    };
+    let ours = package("resistor-0603");
+    let theirs = edited(&base, |session| {
+        apply(session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"2k"}));
+        let part = resistor(session, 4);
+        rename(session, &part, "R60");
+        update_board(session);
+    });
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    let project = decode_documents(&merged.documents).unwrap();
+    let expected = crate::board::definition::basic_components("resistor-0603").unwrap();
+    assert_eq!(project.board.assignments[&component].key(), expected.key());
+    assert_eq!(project.components().find(|part| part.reference() == "R1").unwrap().value(), "2k");
+    let baseline = project.board.baseline.as_ref().unwrap();
+    let proposed = Baseline::proposed(&project, &Baseline::current_choices(&project), baseline.source.clone()).unwrap();
+    assert!(update::preview(baseline, &proposed).unwrap().is_noop());
+
+    let found = conflicts(merge(&base, &ours, &package("resistor-0805"), None));
+    assert!(found.iter().any(|line| line.starts_with("The accepted package of R1")), "{found:?}");
+}

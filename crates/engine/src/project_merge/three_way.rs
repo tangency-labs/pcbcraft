@@ -193,6 +193,10 @@ impl Merger {
     }
 
     /// Combine the parts of two accepted states by component. Nets are rebuilt by the caller.
+    /// Each part's accepted package, or its absence, is merged against the base: a part only one
+    /// copy changed takes that copy's row, and two different changes are a conflict. Other
+    /// copied fields, such as the value, are not compared, because accepting copies them from the
+    /// merged schematic.
     fn baseline(&mut self, base: Option<&Value>, ours: &Map<String, Value>, theirs: &Map<String, Value>) -> Value {
         let empty = Map::new();
         let parts = |state: Option<&Value>| state.and_then(|state| state.get("components")?.as_object()).cloned().unwrap_or_default();
@@ -203,10 +207,19 @@ impl Merger {
         let components = keys.into_iter().filter_map(|key| {
             let name = format!("The accepted package of {}", self.part(key.parse().unwrap_or_default()));
             let package = |part: Option<&Value>| part.and_then(|part| part.get("package")).cloned();
-            let (ours, theirs) = (left.get(key), right.get(key));
-            // Reference, value and the other copied fields come from the schematic again.
-            let value =
-                if package(ours) == package(theirs) && ours.is_some() { ours.cloned() } else { self.unit(&name, before.get(key), ours, theirs) };
+            let (base, ours, theirs) = (before.get(key), left.get(key), right.get(key));
+            // Reference, value and the other copied fields come from the schematic again, so only
+            // the accepted package, or the part's presence, is compared with the base.
+            let choice = |part: Option<&Value>| part.map(|part| package(Some(part)));
+            let (old, mine, other) = (choice(base), choice(ours), choice(theirs));
+            let value = if mine == other || other == old {
+                ours.cloned()
+            } else if mine == old {
+                theirs.cloned()
+            } else {
+                self.report(Conflict { object: name, cause: cause(ours.is_none(), theirs.is_none(), Vec::new()) });
+                self.settled(ours, theirs).cloned()
+            };
             value.map(|value| (key.clone(), value))
         });
         let components: Map<String, Value> = components.collect();
