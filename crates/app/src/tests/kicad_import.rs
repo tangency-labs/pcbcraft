@@ -315,6 +315,22 @@ fn canceling_the_picker_or_refusing_board_keeps_the_open_project() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+#[test]
+fn automatic_model_folder_keeps_the_import_dialog_compact() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    h.state_mut().preferences.kicad_step_directory.clear();
+    h.state_mut().pick_kicad_source();
+    h.run();
+    let rect = shell::dialog_rect(&h.ctx, "kicad_import").unwrap();
+    click_handle(&mut h, "file:import:kicad:embed");
+    h.run();
+    assert_eq!(shell::dialog_rect(&h.ctx, "kicad_import"), Some(rect));
+    assert_handle(&mut h, "file:import:kicad:browse");
+    click_handle(&mut h, "file:import:kicad:cancel");
+    assert!(h.state().preferences.kicad_step_directory.is_empty());
+}
+
 /// Remember a folder independently from permission to copy models.
 #[test]
 fn desktop_embeds_step_only_for_the_selected_import() {
@@ -352,6 +368,7 @@ fn desktop_embeds_step_only_for_the_selected_import() {
         assert_eq!(shell::dialog_rect(&h.ctx, "kicad_import"), Some(rect));
         assert_eq!(position(&mut h), before);
     }
+    assert_handle(&mut h, "file:import:kicad:browse");
     click_handle(&mut h, "file:import:kicad:choose");
     finish_file(&mut h);
     assert_eq!(h.state().session.project().unwrap().placed_models().len(), 1);

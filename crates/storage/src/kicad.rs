@@ -2,6 +2,7 @@
 
 mod model_dirs;
 mod model_refs;
+pub use model_dirs::configured_model_directories;
 
 /// Explicit permission to package local STEP files with the imported project.
 /// An unset stock directory uses KiCad preferences, then the matching environment variable.

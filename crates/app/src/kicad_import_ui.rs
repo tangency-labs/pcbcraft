@@ -1,5 +1,6 @@
 //! The desktop KiCad import action and its worker progress and results.
 
+mod folders;
 use crate::{Dialog, PcbApp, project_files::KiCadInput, shell, unsaved};
 use pcbcraft_chrome::controls;
 use pcbcraft_engine::kicad_import::Report;
@@ -10,7 +11,7 @@ pub(crate) const CLOSE_REPORT: &str = "file.close_import_report";
 
 #[derive(Debug)]
 pub(super) enum Status {
-    Options { embed: bool, directory: String, remember: bool },
+    Options { embed: bool, directory: String, remember: bool, folders: Box<folders::Folders> },
     Loading,
     Imported(Report),
     Failed(String),
@@ -24,12 +25,17 @@ impl PcbApp {
 
     /// Ask for fresh consent before the native picker, even with a saved directory.
     pub(super) fn pick_kicad_source(&mut self) {
-        self.dialog =
-            Dialog::KiCadImport(Status::Options { embed: false, directory: self.preferences.kicad_step_directory.clone(), remember: false });
+        self.dialog = Dialog::KiCadImport(Status::Options {
+            embed: false,
+            directory: self.preferences.kicad_step_directory.clone(),
+            remember: false,
+            folders: Box::default(),
+        });
     }
 
     /// Only the folder can persist. A blank override restores environment-based resolution.
-    fn kicad_options(&mut self, ctx: &egui::Context, mut embed: bool, mut directory: String, mut remember: bool) {
+    fn kicad_options(&mut self, ctx: &egui::Context, mut embed: bool, mut directory: String, mut remember: bool, mut folders: Box<folders::Folders>) {
+        folders.poll(&mut directory);
         let mut choose = false;
         let mut cancel = false;
         let dismissed = shell::dialog_width(ctx, "kicad_import", "Import KiCad", 460., |ui| {
@@ -41,13 +47,8 @@ impl PcbApp {
             );
             ui.add_space(t.space_8);
             let valid = ui
-                .add_enabled_ui(embed, |ui| {
-                    let label = ui.label("KiCad 3D model folder path (optional)");
-                    controls::text_with_hint(ui, &mut directory, "Leave blank to find models automatically").labelled_by(label.id);
-                    let valid = directory.trim().is_empty() || std::path::Path::new(directory.trim()).is_absolute();
-                    if !valid {
-                        ui.label(shell::error("Enter a full folder path or leave it blank."));
-                    }
+                .add_enabled_ui(embed && !folders.picking(), |ui| {
+                    let valid = folders.field(ui, &mut directory, embed);
                     controls::named_checkbox(ui, &mut remember, "Use this folder by default", "file:import:kicad:remember");
                     valid
                 })
@@ -55,7 +56,7 @@ impl PcbApp {
             ui.add_space(t.space_8);
             ui.separator();
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), t.control_height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let pick = ui.add_enabled(!embed || valid, controls::action("Choose file…", true));
+                let pick = ui.add_enabled(!folders.picking() && (!embed || valid), controls::action("Choose file…", true));
                 let dismiss = ui.add(controls::action("Cancel", false));
                 pcbcraft_chrome::automation::publish(ui, &pick, "file:import:kicad:choose");
                 pcbcraft_chrome::automation::publish(ui, &dismiss, "file:import:kicad:cancel");
@@ -67,7 +68,7 @@ impl PcbApp {
             return;
         }
         if !choose {
-            self.dialog = Dialog::KiCadImport(Status::Options { embed, directory, remember });
+            self.dialog = Dialog::KiCadImport(Status::Options { embed, directory, remember, folders });
             return;
         }
         let path = directory.trim();
@@ -123,7 +124,7 @@ impl PcbApp {
         let mut clicked = false;
         let loading = matches!(status, Status::Loading);
         let title = match status {
-            Status::Options { embed, directory, remember } => return self.kicad_options(ctx, embed, directory, remember),
+            Status::Options { embed, directory, remember, folders } => return self.kicad_options(ctx, embed, directory, remember, folders),
             Status::Loading => "Import",
             Status::Imported(_) => "KiCad Import Report",
             Status::Failed(_) => "KiCad Import Failed",

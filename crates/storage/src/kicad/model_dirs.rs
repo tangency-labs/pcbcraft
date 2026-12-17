@@ -64,3 +64,22 @@ fn settings(path: &Path) -> Option<serde_json::Value> {
     }
     serde_json::from_slice(&data).ok()
 }
+
+/// Preview automatic mappings without opening any model directory. The board determines
+/// which of these names actually apply when the user picks a file.
+pub fn configured_model_directories() -> BTreeMap<String, PathBuf> {
+    let mut paths = discover();
+    for (name, value) in std::env::vars_os() {
+        let Ok(name) = name.into_string() else { continue };
+        if name.ends_with("_3DMODEL_DIR")
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && pcbcraft_engine::kicad_import::board::stock_model_path(&format!("${{{name}}}/model.step")).is_some()
+        {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                paths.entry(name).or_insert(path);
+            }
+        }
+    }
+    paths
+}
