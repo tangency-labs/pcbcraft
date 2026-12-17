@@ -87,7 +87,7 @@
   and angle in degrees in Properties. Apply polar moves its anchor from the saved
   placement origin or board zero. Zero degrees points along +X; 90° points along +Y.
   The footprint keeps its rotation and side. Cancel polar discards both inputs.
-- In the PCB Browser, type a reference (`U1`) or reference and pad (`U1-6`) in
+- In PCB Properties, type a reference (`U1`) or reference and pad (`U1-6`) in
   Go to part or pin and press Enter. `view.go_to_part_or_pin` takes `view` and `query`
   for the same read-only navigation. Enable Pads in Selection Filters for pin inspection;
   hidden or filtered pads aren't selected.

@@ -36,10 +36,8 @@ impl PcbApp {
         let mut setup_open = false;
         let (mut show_all, mut isolate) = (false, false);
         let mut pick = None;
-        let mut search = None;
         let (browser, collapse) = if self.browser.open {
             workspace::floating_card_with_id(ui, host.with("browser"), "Browser", browser_area, state.browser_collapsed, |ui| {
-                search = crate::precision::search(ui, view_id);
                 pick = self.browser.tree(
                     ui,
                     project.clone(),
@@ -146,6 +144,7 @@ impl PcbApp {
         // The ratsnest for this revision, through the same per-input cache the canvas reads.
         let unrouted = state.ratsnest(target, input).map(|ratsnest| ratsnest.lines.len());
         let mut copper_edit: Option<(&'static str, serde_json::Value)> = None;
+        let mut search = None;
         let mut reference_action = None;
         let mut reference_pick = None;
         let mut net_rules = false;
@@ -194,6 +193,7 @@ impl PcbApp {
                         .inner;
                     return;
                 }
+                search = crate::precision::search(ui, view_id);
                 let selected: Vec<_> = target.footprints_for_ids(&state.selection).collect();
                 egui::Grid::new("board_properties").num_columns(2).show(ui, |ui| match selected.as_slice() {
                     [footprint] => {

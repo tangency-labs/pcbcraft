@@ -119,7 +119,7 @@ fn polar_move_from_placement_origin_is_one_saved_edit() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
-/// Browser text entry and window commands share selection and framing, never document edits.
+/// Properties text entry and window commands share selection and framing, never document edits.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn go_to_part_or_pin_is_read_only() {
@@ -129,7 +129,7 @@ fn go_to_part_or_pin_is_read_only() {
     };
     let mut h = routable();
     let view = h.state().views.active.id();
-    h.state_mut().browser.open = true;
+    h.state_mut().browser.open = false;
     h.state_mut().set_selection_filters(view, &json!({"pads":true})).unwrap();
     h.run();
     let project = h.state().session.snapshot().unwrap();
