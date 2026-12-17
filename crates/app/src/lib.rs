@@ -91,6 +91,8 @@ mod live_editor;
 mod manufacturing;
 #[cfg(not(target_arch = "wasm32"))]
 mod model_preview;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_cache;
 mod native_part_properties;
 mod native_sources;
 #[cfg(not(target_arch = "wasm32"))]
@@ -116,6 +118,8 @@ mod placement_filters;
 mod preferences;
 mod project_browser;
 mod project_files;
+#[cfg(not(target_arch = "wasm32"))]
+mod project_template;
 mod project_thumbnail;
 #[cfg(not(target_arch = "wasm32"))]
 mod project_versions;
@@ -125,6 +129,7 @@ mod recent_projects;
 #[cfg(not(target_arch = "wasm32"))]
 mod recovery_offer;
 mod render_workspace;
+mod schematic_pdf_export;
 #[cfg(not(target_arch = "wasm32"))]
 pub use render_workspace::snapshot as board_snapshot;
 mod requirement_input;
@@ -183,6 +188,8 @@ const PREFERENCES_KEY: &str = "pcbcraft.preferences";
 const RECENT_PROJECTS_KEY: &str = "pcbcraft.recent_projects";
 #[cfg(not(target_arch = "wasm32"))]
 const OPEN_PROJECT_DIRECTORY_KEY: &str = "pcbcraft.open_project_directory";
+#[cfg(not(target_arch = "wasm32"))]
+const TEMPLATE_DIRECTORY_KEY: &str = "pcbcraft.template_directory";
 /// App bar width below which the Help menu gives way, leaving About and Connect AI assistants
 /// to the Home page.
 const COMPACT_APP_BAR: f32 = 380.0;
@@ -363,6 +370,9 @@ enum Dialog {
     NoConnects(Box<no_connect::Inspection>),
     #[cfg(not(target_arch = "wasm32"))]
     KiCadImport(kicad_import_ui::Status),
+    /// Name and title block values of a new project started from a template.
+    #[cfg(not(target_arch = "wasm32"))]
+    Template(Box<project_template::Edit>),
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
     /// The project's named assembly variants and the parts each one fits.
@@ -430,6 +440,8 @@ enum Dialog {
     /// Disposable layer/stackup edits retain their originating board and revision.
     BoardSetup(Box<board_setup::Edit>),
     OutputSetup(Box<output_setup::Draft>),
+    /// Sheets and print colours of a schematic PDF.
+    SchematicPdf(Box<schematic_pdf_export::Edit>),
     BoardProperties(Box<board_properties::Edit>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
@@ -444,6 +456,8 @@ enum Dialog {
     LibraryProperties(u64, ViewId),
     LibraryArray(Box<library_editors::editing::ArrayDraft>),
     LibraryCourtyard(Box<library_editors::courtyard::CourtyardDraft>),
+    #[cfg(not(target_arch = "wasm32"))]
+    FootprintModel(Box<library_editors::footprint_model::Draft>),
     LibraryLandPattern(Box<library_editors::land_pattern::Draft>),
     LibraryPinRemap(Box<library_editors::remap::Draft>),
     LibraryPinTable(Box<library_editors::pin_table::Draft>),
@@ -578,6 +592,8 @@ pub struct PcbApp {
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    home_open_path: Option<String>,
     /// Project previews for Home's bundled example cards, prepared when Home is first drawn.
     example_previews: example_projects::ExamplePreviews,
     /// The project path the desktop command line asked to open, spent on the first drawn
@@ -776,6 +792,8 @@ impl PcbApp {
         Self {
             library_sources: native_sources::Sources::restore(cc.storage.and_then(|s| s.get_string(native_sources::STORAGE_KEY))),
             home: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            home_open_path: None,
             properties_open: true,
             arrangements: arrangements::Arrangements::from_storage(cc.storage.and_then(|storage| storage.get_string(arrangements::STORAGE_KEY))),
             preferences,
@@ -801,6 +819,7 @@ impl PcbApp {
             files: project_files::ProjectFiles::with_desktop_history(
                 cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref(),
                 cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
+                cc.storage.and_then(|storage| storage.get_string(TEMPLATE_DIRECTORY_KEY)),
             ),
             #[cfg(not(target_arch = "wasm32"))]
             recovery: recovery_offer::Startup::start((!cfg!(test)).then(pcbcraft_storage::recovery::default_dir).flatten(), &cc.egui_ctx),
@@ -1267,6 +1286,9 @@ impl PcbApp {
                 self.message = self.show_versions(ui.ctx()).err();
             }
         }
+        if MenuItem::new("Export Schematic PDF…").named("file:export_schematic_pdf").enabled(self.can_export_schematic_pdf()).show(ui) {
+            self.open_schematic_pdf();
+        }
 
         menu::separator(ui);
         if MenuItem::new("Close Project").named("file:close_project").enabled(self.can_close_document()).show(ui) {
@@ -1548,6 +1570,7 @@ impl PcbApp {
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
+            Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -3386,9 +3409,13 @@ impl PcbApp {
                 self.start_route_pair();
             }
             if !self.views.active.board.editing_footprint() {
-                if self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS) {
+                let remove = self.keymap.consume(ctx, keymap::BOARD_REMOVE_POURS);
+                let pour = !remove && self.keymap.consume(ctx, keymap::BOARD_POUR_COPPER);
+                // Pours change the current board, which the earlier one would hide.
+                let hidden = board_clipboard::shows_earlier(&self.views.active.board);
+                if remove && !hidden {
                     self.unfill_zones(ctx);
-                } else if self.keymap.consume(ctx, keymap::BOARD_POUR_COPPER) {
+                } else if pour && !hidden {
                     self.refill_zones(ctx);
                 }
             }
@@ -3728,6 +3755,8 @@ impl PcbApp {
             Dialog::ExternalPasteOptions(draft) => self.external_paste_options_dialog(ctx, draft),
             Dialog::LibraryArray(draft) => self.library_array_dialog(ctx, draft),
             Dialog::LibraryCourtyard(draft) => self.library_courtyard_dialog(ctx, draft),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::FootprintModel(draft) => self.footprint_model_dialog(ctx, draft),
             Dialog::LibraryLandPattern(draft) => self.library_land_pattern_dialog(ctx, draft),
             Dialog::LibraryPinRemap(draft) => self.library_pin_remap_dialog(ctx, draft),
             Dialog::LibraryPinTable(draft) => self.library_pin_table_dialog(ctx, draft),
@@ -3746,10 +3775,13 @@ impl PcbApp {
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Template(edit) => self.template_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
+            Dialog::SchematicPdf(edit) => self.schematic_pdf_dialog(ctx, edit),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
@@ -3866,6 +3898,8 @@ impl PcbApp {
                 }
             }
             Dialog::Report(mut draft) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                draft.diagnostics.set_live(self.live_control.is_some() || self.assistant.connected());
                 if issue_report::show(ctx, &mut draft) == issue_report::Outcome::Open {
                     self.dialog = Dialog::Report(draft);
                 }
@@ -4154,12 +4188,16 @@ impl PcbApp {
         self.report_startup_open(update.as_ref());
         if let Some(update) = update {
             match update {
-                update @ (project_files::Update::Opened | project_files::Update::OpenedExample) => {
+                update @ (project_files::Update::Opened | project_files::Update::OpenedExample | project_files::Update::Started) => {
                     self.views.bind_opened_project(&self.session);
                     for view in self.views.all_mut() {
                         view.fit_opened_project();
                     }
                     self.home = false;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.home_open_path = None;
+                    }
                     // A report draft is discarded only by its own Close or Escape; its generated
                     // details now describe the opened project.
                     let details = self.report_details();
@@ -4170,11 +4208,12 @@ impl PcbApp {
                     }
                     self.message = None;
                     // An example copy has no file yet; say how to keep it instead of where it came from.
-                    self.file_notice = Some(if matches!(update, project_files::Update::OpenedExample) {
-                        example_projects::notice().to_owned()
-                    } else {
-                        self.files.open_notice()
-                    });
+                    self.file_notice = match update {
+                        project_files::Update::OpenedExample => Some(example_projects::notice().to_owned()),
+                        // Like New Project, which says nothing either.
+                        project_files::Update::Started => None,
+                        _ => Some(self.files.open_notice()),
+                    };
                 }
                 project_files::Update::Message(text) => {
                     // On desktop this outcome is a completed save, not a picker cancel.
@@ -4185,13 +4224,19 @@ impl PcbApp {
                     self.file_notice = Some(text);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
+                project_files::Update::Template(project) => self.open_template_form(project),
+                #[cfg(not(target_arch = "wasm32"))]
                 project_files::Update::Imported { report, standalone_board } => self.finish_kicad_import(report, standalone_board),
                 project_files::Update::Error(error) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if matches!(self.dialog, Dialog::KiCadImport(kicad_import_ui::Status::Loading)) {
                         self.dialog = Dialog::KiCadImport(kicad_import_ui::Status::Failed(error.clone()));
                     }
-                    self.message = Some(error);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let shown = self.refuse_template(&error);
+                    #[cfg(target_arch = "wasm32")]
+                    let shown = false;
+                    self.message = (!shown).then_some(error);
                 }
             }
             self.repaint_editors(ctx);
@@ -4628,6 +4673,9 @@ impl eframe::App for PcbApp {
             storage.set_string(RECENT_PROJECTS_KEY, self.files.recent.to_text());
             if let Some(directory) = self.files.open_picker_directory.as_deref().and_then(std::path::Path::to_str) {
                 storage.set_string(OPEN_PROJECT_DIRECTORY_KEY, directory.to_owned());
+            }
+            if let Some(directory) = self.files.template_directory.as_deref().and_then(std::path::Path::to_str) {
+                storage.set_string(TEMPLATE_DIRECTORY_KEY, directory.to_owned());
             }
             storage.set_string(ASSISTANT_SETTINGS_KEY, self.assistant.settings_text());
             storage.set_string(ASSISTANT_LAYOUT_KEY, self.assistant.layout_setting());

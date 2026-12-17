@@ -396,7 +396,9 @@ impl PcbApp {
         let project = self.session.project();
         let enabled = project.and_then(|project| project.board_target()).is_some();
         let board = project.and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)));
-        let can_pour = !self.views.active.board.editing_footprint() && board.is_some_and(|board| !board.zones().is_empty());
+        let can_pour = !self.views.active.board.editing_footprint()
+            && !crate::board_clipboard::shows_earlier(&self.views.active.board)
+            && board.is_some_and(|board| !board.zones().is_empty());
         let fill_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_POUR_COPPER);
         let unfill_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_REMOVE_POURS);
         let tools = [
@@ -1611,6 +1613,8 @@ impl PcbApp {
                     // Only this tool's accepted creation renews its chosen net; unrelated edits
                     // leave the captured authority stale and cancel before another point starts.
                     self.views.active.board.zones.zone_source = self.views.active.input(&self.session);
+                } else if self.views.active.board.zones.reshape().is_some() {
+                    self.views.active.board.zones.cancel();
                 }
             }
             if let Some(mut edit) = pick.drawing_edit

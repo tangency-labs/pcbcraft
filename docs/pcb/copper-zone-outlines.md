@@ -25,6 +25,8 @@ to shift that side parallel to its original direction. Drag inside the selected
 zone or press M and click a destination to move the whole outline. Right-click
 a selected edge and choose **Add vertex**, or right-click a corner and choose
 **Remove vertex**. The outline must keep at least three vertices.
+To divide, cut, join or copy whole zones, see
+[Splitting, merging and copying](#splitting-merging-and-copying).
 
 While drawing or moving a corner, a guide shows horizontal or vertical alignment
 when the pointer is close to an adjacent corner's coordinate. Hold Alt to bypass
@@ -62,7 +64,33 @@ worked out from that layer's own copper, keepouts and zones. A zone always keeps
 at least one layer; clearing the last one is ignored. A new zone starts on the
 active layer. The outline is drawn on the first of its layers, in stack order,
 that is not hidden, and the zone is hidden only when all its layers are hidden.
-Splitting a multi-layer zone into separate zones per layer is not available yet.
+**Split zone by layer** in the canvas menu turns it into one zone for each layer.
+
+### Splitting, merging and copying
+
+Right-click a selected zone for these edits. Each one is a single undo step, and
+the resulting zones keep the net and settings of the zone they came from.
+
+- **Split zone**: draw a line across the zone, then double-click or press Enter.
+  Start and end the line outside the zone or on its edge; it can bend in between.
+  Cutouts are divided too.
+- **Subtract shape from zone**: draw the shape to remove, then click its first
+  corner or press Enter. A shape inside the zone becomes a cutout. A shape that
+  cuts through the zone leaves several zones.
+- **Split zone by layer**: for a zone on several copper layers, make one zone
+  with the same outline for each layer.
+- **Copy zone to layer**: add a zone with the same outline, net and settings on
+  another copper layer.
+- **Merge zones**: with two or more zones selected, join them into one outline.
+  They must touch along an edge or overlap, and be on the same net and the same
+  copper layers. If their settings differ, the menu lists the choices, such as
+  **Keep priority 3**, and the merged zone gets the chosen zone's settings.
+
+When a zone is divided, its largest piece keeps its identity. Pieces of a split
+zone lie edge to edge on the same net. Run DRC afterwards to check that the
+filled copper still connects the way you want.
+The outlines are stored in whole nanometres, so a corner made on a slanted edge
+can lie up to 1 nm beside that edge.
 
 The stored net UUID follows the existing registry's anchored continuation after
 a split. When an edit merges the zone's net into a fresh identity, or an
@@ -318,6 +346,22 @@ UUIDs in `zones`. All three take `expected_revision` and an optional explicit
 `board` target, and run through the same GUI, live and headless MCP transaction
 path. Unknown/foreign targets, malformed geometry and stale requests leave the
 snapshot and history unchanged.
+
+Four more commands change whole outlines, with the same `expected_revision` and
+optional `board`:
+
+| Command | Parameters |
+| --- | --- |
+| `pcb.split_zone` | `zone`, and either `line` (2–64 points) or `by_layer: true` |
+| `pcb.subtract_from_zone` | `zone` and `points`, the corners of the shape to remove |
+| `pcb.copy_zone` | `zone` and `layers`, the copper layers to add a copy on |
+| `pcb.merge_zones` | `zones`, and `keep` when their settings differ |
+
+Each reply has `zones` with the `changed`, `created` and `removed` zone UUIDs.
+`keep` names the merged zone whose identity and settings stay; without it the
+first zone in the list is kept, and zones with different settings are refused
+with the names of those settings. A line or shape that does not divide or
+overlap the zone, or a shape that covers all of it, is also refused.
 
 Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),

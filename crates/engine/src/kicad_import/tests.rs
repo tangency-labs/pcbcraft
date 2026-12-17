@@ -1888,13 +1888,15 @@ fn existing_fixtures_import_byte_identical() {
     }
     let recorded = std::fs::read_to_string(record).unwrap_or_default();
     // `notes-kicad10.kicad_sch` was re-recorded when imported notes kept their line breaks
-    // (#897), and the paired board lines when board IDs got stable seeds (#1110), so code
+    // (#897), and the paired board lines when board IDs got stable seeds (#1110), and the
+    // `zone-keepout.kicad_pcb` pair when a zone's minimum width was imported (#855), so code
     // before #1029 no longer reproduces those digests.
     assert_eq!(
         recorded, found,
         "record the reference with PCBCRAFT_BLESS_IMPORT_DIGESTS=1 on the code before #1029, \
          except notes-kicad10.kicad_sch, which is recorded on the code after #897's multi-line notes, \
-         and the paired board lines, recorded on the code after #1110's stable board IDs"
+         and the paired board lines, recorded on the code after #1110's stable board IDs \
+         (zone-keepout.kicad_pcb after #855's imported minimum width)"
     );
 }
 

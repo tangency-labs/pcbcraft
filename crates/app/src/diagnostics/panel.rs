@@ -1,5 +1,5 @@
 //! Review a snapshot, so the bytes copied or exported stay fixed while events arrive.
-use super::{Duration, LEVELS, LOGGER, Logger, Message, Ordering, mpsc};
+use super::{ClearPermit, Duration, LEVELS, LOGGER, Logger, Message, Ordering, Review, mpsc};
 use pcbcraft_chrome::{automation, controls};
 
 const PREFIX: &str = crate::dialog_target!("report_issue", "diagnostics");
@@ -8,8 +8,10 @@ const PREFIX: &str = crate::dialog_target!("report_issue", "diagnostics");
 pub(crate) struct Panel {
     pending: Option<mpsc::Receiver<Result<String, &'static str>>>,
     text: String,
+    permit: Option<ClearPermit>,
     notice: Option<&'static str>,
     confirm: bool,
+    live: bool,
 }
 
 /// Publish both the trigger and visible choices independently of the display text.
@@ -27,9 +29,20 @@ fn threshold(ui: &mut egui::Ui, id: &str, label: &str, value: &mut usize) {
 }
 
 impl Panel {
+    /// Discard the old preview, queued reply and confirmation before changing which
+    /// sessions may be displayed, copied or exported, even if the panel is collapsed.
+    pub(crate) fn set_live(&mut self, live: bool) {
+        if self.live != live {
+            *self = Self { live, ..Self::default() };
+        }
+    }
+
     /// Return the reviewed text only on a local export action. Logging is opt-in each run.
     fn content(&mut self, ui: &mut egui::Ui, log: &Logger, can_save: bool) -> Option<String> {
         let mut export = None;
+        if self.permit.as_ref().is_some_and(|permit| !permit.valid()) {
+            *self = Self { live: self.live, notice: Some("Access changed. Review the logs again."), ..Self::default() };
+        }
         let applying = log.applying.load(Ordering::Acquire);
         let mut stderr = log.stderr.load(Ordering::Relaxed);
         let mut file = log.file.load(Ordering::Relaxed);
@@ -56,6 +69,9 @@ impl Panel {
         }
         if let Some(path) = &log.path {
             ui.label(path.join("desktop.log").display().to_string());
+        }
+        if self.live {
+            ui.label("Only this session is visible while live MCP is enabled or the Assistant is connected. Disable live MCP and disconnect the Assistant to review or clear history.");
         }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
@@ -90,7 +106,8 @@ impl Panel {
                 }
                 controls::named_button(ui, true, "Delete local logs", format!("{PREFIX}:confirm_clear")).clicked()
             } else {
-                if controls::named_button(ui, ready, "Clear…", format!("{PREFIX}:clear")).clicked() {
+                if controls::named_button(ui, ready && self.permit.is_some() && !self.text.is_empty(), "Clear…", format!("{PREFIX}:clear")).clicked()
+                {
                     self.confirm = true;
                 }
                 false
@@ -98,7 +115,18 @@ impl Panel {
             if review || clear {
                 self.confirm = false;
                 let (reply, rx) = mpsc::sync_channel(1);
-                if log.tx.try_send(Message::Review { clear, reply }).is_ok() {
+                let action = if self.live {
+                    Review::Session
+                } else if clear {
+                    let Some(permit) = self.permit.take() else { return };
+                    Review::Clear { expected: self.text.clone(), permit }
+                } else {
+                    // Bind authorization to this review, including time spent in the queue.
+                    self.text.clear();
+                    self.permit = log.review_permit();
+                    Review::All
+                };
+                if log.tx.try_send(Message::Review { action, reply }).is_ok() {
                     self.pending = Some(rx);
                     self.notice = None;
                     ui.ctx().request_repaint();
@@ -128,4 +156,14 @@ impl Panel {
         let log = LOGGER.get()?;
         controls::named_collapsing(ui, "diagnostics", "Local diagnostics", false, None, PREFIX.into(), |ui| self.content(ui, log, can_save)).flatten()
     }
+}
+
+/// A connection opened during a review must neither retain nor reload the old preview.
+#[test]
+fn live_scope_invalidates_pending_history_and_confirmation() {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let mut panel = Panel { pending: Some(rx), text: "older session".into(), confirm: true, ..Panel::default() };
+    panel.set_live(true);
+    assert!(panel.text.is_empty() && !panel.confirm && panel.pending.is_none());
+    assert!(tx.try_send(Ok("late history".into())).is_err());
 }

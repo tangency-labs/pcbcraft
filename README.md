@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tangency-labs/pcbcraft/actions/workflows/ci.yml"><img src="https://github.com/tangency-labs/pcbcraft/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI" /></a>
+  <a href="https://github.com/tangency-labs/pcbcraft/actions/workflows/ci.yml?query=branch%3Amain+event%3Apush"><img src="https://raw.githubusercontent.com/tangency-labs/pcbcraft/ci-badge/ci.svg" alt="CI on main" /></a>
   <a href="https://github.com/tangency-labs/pcbcraft/releases/latest"><img src="https://img.shields.io/github/v/release/tangency-labs/pcbcraft?label=release" alt="Latest release" /></a>
   <a href="https://github.com/tangency-labs/pcbcraft/releases"><img src="https://img.shields.io/github/downloads/tangency-labs/pcbcraft/total?label=downloads" alt="Downloads" /></a>
   <a href="https://github.com/tangency-labs/pcbcraft/milestone/1"><img src="https://img.shields.io/badge/status-early_development-d97706" alt="Status: early development" /></a>

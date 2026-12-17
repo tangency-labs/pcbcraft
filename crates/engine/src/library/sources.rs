@@ -1316,6 +1316,16 @@ impl Catalog {
                 reference_images: BTreeMap::new(),
                 model_reader: None,
             });
+            let source = if super::bundled_files::MODELS.iter().any(|(library, _, _)| *library == id) {
+                source.with_model_reader(move |record| {
+                    super::bundled_model_bytes(record)
+                        .filter(|_| record.library == id)
+                        .map(|bytes| bytes.to_vec())
+                        .ok_or_else(|| "Model is not bundled with this library.".to_owned())
+                })
+            } else {
+                source
+            };
             // Embedded registrations are bounded by this repository's delivery adapter.
             let source_id = format!("bundled-{id}");
             catalog.builtin.insert(source_id.clone());
