@@ -35518,7 +35518,7 @@
             "type": "string"
           },
           "type": {
-            "maximum": 4,
+            "maximum": 5,
             "minimum": 0,
             "multipleOf": 1,
             "type": "integer"

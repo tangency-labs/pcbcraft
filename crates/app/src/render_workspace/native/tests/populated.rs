@@ -126,8 +126,17 @@ fn missing_link_drops_cached_models() {
 
 /// The bundled board must supply its own model bytes to both views in a fresh session.
 #[test]
-fn stm32_led_controller_renders_embedded_colors_offline() {
-    let project = crate::example_projects::find("stm32-led-controller").unwrap().decode().unwrap();
+fn demos_render_embedded_colors_offline() {
+    for example in &crate::example_projects::EXAMPLES {
+        check_embedded_colors(example.id);
+    }
+}
+
+fn check_embedded_colors(id: &str) {
+    let project = crate::example_projects::find(id).unwrap().decode().unwrap();
+    let placements = project.placed_models().iter().map(|model| model.placements.len()).sum::<usize>();
+    assert_eq!(placements, project.boards().next().unwrap().footprints().count(), "{id}");
+    assert!(placements > 0);
     let request = Request {
         view: ViewId(0),
         target: project.board_target().unwrap(),
@@ -139,7 +148,35 @@ fn stm32_led_controller_renders_embedded_colors_offline() {
         visibility: Visibility::ALL,
     };
     let input = SceneInput { project, catalog: Session::default().model_catalog(), bodies: None, fill: None, colors: Arc::default() };
-    let mesh = build(&input, request, &mut None).unwrap();
+    // Use a new in-memory scene cache for each pass, sharing only the on-disk triangles.
+    let dir = tempfile::tempdir().unwrap();
+    let fresh = || {
+        let board = input.project.board_view(request.target).unwrap();
+        let mut cache = gpu::PreviewCache::new(&input.project, board, request.revision).unwrap();
+        cache.meshes = Some(crate::render_workspace::components::MeshCache(dir.path().to_owned()));
+        Some(cache)
+    };
+    let started = Instant::now();
+    let mut frames = Vec::new();
+    let mesh = build_progressive(
+        &input,
+        request,
+        &mut fresh(),
+        Some(&mut |frame| {
+            assert!(frame.bodies.is_none());
+            frames.push((started.elapsed(), frame.scene.tris.len()));
+        }),
+    )
+    .unwrap();
+    let cold = started.elapsed();
+    assert!(!frames.is_empty());
+    assert!(frames[0].1 > 0 && frames[0].1 < mesh.scene.tris.len());
+    assert!(frames.windows(2).all(|pair| pair[0].1 <= pair[1].1));
+    let started = Instant::now();
+    let reopened = build(&input, request, &mut fresh()).unwrap();
+    eprintln!("{id} intermediate {frames:?}, complete {cold:?}, reopened {:?}", started.elapsed());
+    assert_eq!(mesh.scene.tris, reopened.scene.tris);
+    assert_eq!(mesh.scene.palette.entries(), reopened.scene.palette.entries());
     assert_eq!(mesh.bodies.as_ref().unwrap().skipped, 0);
     let trace =
         raytrace::build_scene(&input.project, request, None, &input.colors, mesh.bodies.as_deref(), &solidcraft_render::job::CancelToken::default())

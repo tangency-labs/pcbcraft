@@ -246,6 +246,8 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::LibraryPinTable(draft) => ("library_pin_table", Some("Pin table preview"), owned(draft.dismiss_target())),
         Dialog::LibraryPinList(_) => ("library_pin_list", Some("Pin table"), fixed("library_pin_list:cancel")),
         Dialog::LibrarySimulationModel(_) => ("library_simulation_model", Some("Simulation model"), fixed("library_simulation_model:cancel")),
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::FootprintModel(_) => ("footprint_model", Some("Footprint 3D model"), owned("footprint_model:cancel".to_owned())),
         Dialog::LibraryLandPattern(draft) => ("library_land_pattern", Some("Check land pattern deviation"), owned(draft.dismiss_target())),
         Dialog::LibraryPublish(_) => ("library_publish", None, fixed("library_publish:cancel")),
         Dialog::PartReference(_) => ("part_reference", None, fixed("part_reference_picker:cancel")),
@@ -442,9 +444,12 @@ mod tests {
             | Dialog::LibraryPublish(_)
             | Dialog::PartReference(_) => Checked::Source,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::DeleteLibraryItem(_) | Dialog::Template(_) | Dialog::BrowseRenderBoard(_) | Dialog::Agent { .. } | Dialog::ModelImport(_) => {
-                Checked::Source
-            }
+            Dialog::DeleteLibraryItem(_)
+            | Dialog::Template(_)
+            | Dialog::BrowseRenderBoard(_)
+            | Dialog::Agent { .. }
+            | Dialog::FootprintModel(_)
+            | Dialog::ModelImport(_) => Checked::Source,
         }
     }
 

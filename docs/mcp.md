@@ -148,6 +148,18 @@ When you start the bridge yourself, with `--connect` or `--connection-file`, pas
 `--wait 630` too: with a shorter wait, a long design check can end in `no_reply` before the
 editor answers.
 
+If a successful live edit would exceed the 16 MiB reply limit because of the
+project inspection, the editor returns the revision and command results
+(including created IDs) with `inspection_omitted: true`. **Do not repeat the
+edit.** Use `pcb.inspect_region` or `schematic.inspect_sheet` to check the
+affected area. Pass `inspect: false` up front to skip building the inspection.
+
+If the remaining reply is still too large, the editor drops warnings first
+(`warnings_omitted: true`). If the command report alone cannot fit, it returns
+the revision with `inspection_omitted: true` and `report_omitted: true`.
+Commands that check the limit before applying an edit can still refuse it
+with `cap_exceeded`.
+
 The editor also answers while its window is minimized, hidden or fully covered, when it
 paints nothing. `ui.*` commands need a painted window, so they are refused at once as
 `unavailable` with `details.blocker` set to `window_not_visible`; show the window and retry.
