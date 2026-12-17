@@ -1255,6 +1255,38 @@ fn an_erc_finding_is_waived_with_a_reason_and_restored() {
     h.get_by_label("Spare pin");
 }
 
+/// A save that renames the project changes the net name of a `${PROJECTNAME}` label without a new
+/// revision and drops the check. An open Waive form is then refused instead of binding its reason
+/// to a circuit that was not reviewed.
+#[test]
+fn a_waiver_is_refused_after_a_save_changes_net_names() {
+    let mut h = marked_editor();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let label =
+        json!({"sheet":sheet,"name":"${PROJECTNAME}","style":"local","x_nm":0,"y_nm":40_000_000,"expected_revision":h.state().session.revision()});
+    h.state_mut().run(pcbcraft_engine::net_labels::ADD, &label);
+    assert_eq!(h.state().message, None);
+    h.run();
+    open_erc(&mut h);
+    let key = h.state().session.erc_report().unwrap().0.no_connect().unwrap().findings[0].key.clone();
+    live_click(&mut h, &format!("dialog:no_connect_check:waive:{key}"));
+    h.event(egui::Event::Text("Spare pin".into()));
+    h.run();
+
+    let revision = h.state().session.revision();
+    let original = h.state().session.snapshot().unwrap();
+    let saved = Arc::new(original.renamed("Saved copy").unwrap());
+    assert!(h.state_mut().session.adopt_saved_name(&original, &saved));
+    assert!(h.state().session.erc_report().is_none(), "the renamed label drops the check");
+    live_click(&mut h, "dialog:waive_erc_finding:waive");
+    assert!(h.query_by_label_contains("The check results changed since this finding was listed").is_some());
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(h.state().session.project().unwrap().erc_waivers().is_empty());
+}
+
 /// Showing the dialog before any run says "Not run" and offers Run again.
 #[test]
 fn erc_dialog_not_run_state_offers_run_again() {

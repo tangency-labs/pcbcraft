@@ -9,6 +9,10 @@ result means that nothing new was found.
 1. Choose **Analyze → ERC**.
 2. Choose **Waive…** under the finding and enter the reason. The check runs again.
 
+If a save changes net names while the form is open, for example a label that uses
+`${PROJECTNAME}` after the project takes its file name, **Waive** asks you to run the check again
+instead of accepting the finding.
+
 Waived findings stay at the end of the list with their reasons. **Remove waiver** counts a finding
 again. Each is one Undo step.
 
@@ -57,6 +61,10 @@ waived, and the part stays listed as not checked for the nets that could not.
 ```
 
 For a bus finding, add `sheet` with the sheet's UUID from the finding.
+
+The waiver records the circuit as it is when the command runs. A save can change net names that use
+project variables without a new revision, so run the check again after a save before waiving a
+finding listed earlier.
 
 `schematic.run_erc` leaves waived findings out of every rule's list and counts. It lists them in
 `waived`, each with its `id`, `reason` and the `finding`, and stale waivers in `stale_waivers`,

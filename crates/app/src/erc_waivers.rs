@@ -4,7 +4,7 @@
 use crate::{Dialog, PcbApp, dialog_target, editor_view::ViewInput, no_connect::Inspection};
 use pcbcraft_chrome::{controls, properties, shell};
 use pcbcraft_engine::erc::{
-    Report,
+    Report, Status,
     waivers::{FindingId, WAIVE},
 };
 use serde_json::json;
@@ -36,6 +36,9 @@ impl Draft {
 impl PcbApp {
     /// Render the form. Waive stores the waiver in one Undo step and runs the check again. Cancel
     /// and closing go back to the ERC dialog without a change; a refusal stays in the form.
+    /// Waive is refused unless the session still holds a current check of the revision the finding
+    /// came from. A save can change resolved net names without a new revision and then drops that
+    /// check, so the reason is never bound to a circuit the person did not review.
     pub(super) fn waive_erc_dialog(&mut self, ctx: &egui::Context, mut draft: Box<Draft>) {
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "waive_erc_finding", "Waive Finding", 440.0, |ui| {
@@ -59,7 +62,10 @@ impl PcbApp {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(draft.source)));
             return;
         }
-        if submit {
+        let reviewed = self.session.erc_report().is_some_and(|(report, status)| status == Status::Current && report.revision == draft.revision);
+        if submit && !reviewed {
+            draft.error = Some("The check results changed since this finding was listed. Cancel and run the check again.".into());
+        } else if submit {
             let params = json!({"finding":draft.finding,"reason":draft.reason,"expected_revision":draft.revision});
             match self.run_project_command(WAIVE, &params, None) {
                 None => {
