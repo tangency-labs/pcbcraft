@@ -3805,10 +3805,7 @@ const CATALOG: &[Command] = &[
         id: PREVIEW_REFERENCE_RENUMBER,
         title: "Preview Board Renumbering",
         summary: "Preview renumbering by board position. Review the changes and pass the returned token to Apply at this revision.",
-        params: &[
-            Param { required: true, name: "board", summary: "UUID of the physical board", kind: ParamKind::BoardId },
-            EXPECTED_REVISION,
-        ],
+        params: &[Param { required: true, name: "board", summary: "UUID of the physical board", kind: ParamKind::BoardId }, EXPECTED_REVISION],
     },
     Command {
         id: APPLY_REFERENCE_RENAME,
