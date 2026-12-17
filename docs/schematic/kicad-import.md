@@ -260,8 +260,13 @@ vias, pads, or footprints, the import report names the additional
 restrictions it could not preserve. Inspect imported rule areas through the
 board's `pour_keepouts` field in `project.inspect`.
 
-The import carries authored intent. Cached KiCad fill, minimum fill thickness
-and outline smoothing are reported when omitted. When every imported zone layer
+A zone's minimum fill thickness becomes its
+[**Minimum copper width**](../pcb/copper-zone-outlines.md), so the pour drops the same thin
+necks and slivers. A value outside 0.01–10 mm, or one that is not a single
+non-negative length, is reported and left out; the zone itself is still imported.
+
+The import carries authored intent. Cached KiCad fill and outline smoothing are
+reported when omitted. When every imported zone layer
 has a usable cached polygon and the board fits the verification limits, the
 importer recalculates a temporary native pour with PCBcraft's own
 [fill rules](../pcb/copper-zone-outlines.md). It compares each island’s contacts with pads, vias, and both straight and
