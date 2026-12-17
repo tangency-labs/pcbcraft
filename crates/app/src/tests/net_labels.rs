@@ -6,6 +6,7 @@ use pcbcraft_engine::{
 };
 
 mod connected_drag;
+mod vector_bus;
 
 /// Exercise the real editor with room for labels; panel state changes only test presentation.
 fn editor(width: f32) -> Harness<'static, PcbApp> {
@@ -406,7 +407,7 @@ fn live_commands_inspection_names_and_stale_form() {
     );
     assert!(result.is_ok(), "{result:?}");
     h.run();
-    click(&mut h, "Toggle Net Inspector");
+    toggle_net_inspector(&mut h);
     h.get_by_label("+3V3");
     let label = h.state().session.project().unwrap().net_labels()[0].clone();
     let p = at(&h, label.at);
@@ -479,4 +480,35 @@ fn power_placement_reaches_pins_between_grid_points() {
     assert_eq!(project.symbols()[1].position, point);
     let index = project.connectivity().net_index_for(pin).unwrap();
     assert_eq!(project.connectivity().net_name(index), "GND");
+}
+
+/// Deleting the last label of a wired net shows the engine's warning in the status bar, without
+/// a dialog, and the next edit (here Undo) hides it.
+#[test]
+fn deleting_the_last_label_warns_in_the_status_bar() {
+    let mut h = editor(1400.);
+    for x in [0, 20 * pcbcraft_engine::schematic::GRID_NM] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":revision}));
+    }
+    let pins: Vec<_> = h.state().session.project().unwrap().symbols().iter().map(|symbol| symbol.terminals()[0]).collect();
+    for pin in &pins {
+        let at = h.state().session.project().unwrap().terminal_position(*pin).unwrap();
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD, &json!({"name":"VIN","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::CONNECT_PINS, &json!({"from":pins[0].inspect(),"to":pins[1].inspect(),"expected_revision":revision}));
+    let labels: Vec<_> = h.state().session.project().unwrap().net_labels().iter().map(|label| label.object_id()).collect();
+    for id in &labels {
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::DELETE, &json!({"id":id,"expected_revision":revision}));
+        h.run();
+        assert!(h.state().message.is_none());
+    }
+    assert!(h.query_by_label_contains("Net VIN no longer has a label or power symbol").is_some());
+    assert!(matches!(h.state().dialog, Dialog::None));
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(h.query_by_label_contains("no longer has a label").is_none());
 }

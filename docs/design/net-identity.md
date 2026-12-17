@@ -98,7 +98,7 @@ use a surviving fallback in that continuation when available. If none survives,
 choose a new primary from that continuation using the canonical creation rule;
 record it and at most three new fallbacks in the same transaction. Do not require
 a historical fallback to exist before retaining an otherwise unique continuation.
-If several meaningful branches remain without a unique anchored continuation,
+If several meaningful branches remain without a unique anchored or named continuation,
 expose the ambiguity. Any user
 resolution becomes stored state rather than being repeated on reopen.
 
@@ -108,6 +108,13 @@ matching groups and other relationship constraints on the continuation as well
 as new branches. Preserve a relationship only when its type-specific continuity
 check proves that its intended endpoints and partner still agree; otherwise
 retain it as pending review. The numeric/UUID survivor alone is never evidence.
+
+A net's name is not part of its identity record. Authored names come from its
+labels, hierarchical labels and power symbols, so deleting the last of them
+leaves the continuation with its generated name. Removing a label anchor is an
+ordinary anchor loss: the unique continuation keeps the ID under the rule above.
+Edits that leave a named net unnamed report it as `net_names_lost`; see
+[removing the last label](../schematic/net-labels.md#removing-the-last-label).
 
 ## Ordinary edits and disconnected terminals
 
@@ -150,8 +157,16 @@ When a net splits into several meaningful networks, the branch containing its
 surviving primary anchor retains the old ID. Other branches receive fresh IDs
 and lineage to the source net. If there is only one meaningful continuation,
 it retains the ID even when the primary anchor is among the detached bare
-terminals. If several branches remain and no persisted anchor establishes a
-unique continuation, record that ambiguity instead of choosing the largest
+terminals. If the primary anchor is lost and several branches remain, the one
+branch that still carries the net's authored name (its surviving same-name
+labels, ports or power symbols) retains the ID, before any fallback is
+consulted: fallbacks are not refreshed when labels join, so a lone fallback can
+be the pin that left with the deleted label. Deleting the primary label of a pin
+that stays wired to other parts therefore leaves the ID on the other same-name
+labels, and wiring that pin back later is a continuation, not a merge. When the
+name does not pick one branch, the one branch holding the surviving fallbacks
+retains the ID. If no persisted anchor or name establishes a unique
+continuation, record that ambiguity instead of choosing the largest
 branch or a UUID/traversal-order winner. Inspection must show which endpoint
 memberships continued or moved to each new identity.
 
@@ -167,13 +182,28 @@ group, require type-specific reconciliation. Unknown constraint types cannot
 be copied automatically. The implementation rule contract must specify and test inheritance
 per property; no implementation may blanket-copy every binding or discard it.
 
-A merge receives a fresh ID with lineage to its sources. Equal/shareable class
+Wholly joining one or more unnamed networks (none of which splits across multiple
+results) without authored net intent, class bindings, appearance overrides or
+external pair, ambiguity, voltage or board references into a single named net
+whose chosen continuation is the resulting network retains that named net's
+persistent ID and retires the absorbed records as merged into it. Otherwise,
+a merge receives a fresh ID with lineage to its sources. Equal/shareable class
 bindings reconcile without a user task, and unclassified connectivity does not
 by itself conflict with an existing class. Conflicting explicit classes or
 non-combinable constraints remain unresolved, with their source assignments
 retained. Many-to-many topology changes use the same anchor and property rules
 on the affected subgraph. IDs retired by an actual merge are never reassigned
 to another net.
+
+Board references follow lineage, not names. In the transaction that retires an
+identity with exactly one successor (a merge, or an explicit ambiguity resolution
+retiring a provisional branch), zones and explicit via assignments in the same
+project and scope move to that successor, or to the active end of a chain of
+single successors. Locked vias keep their saved assignment. Undo restores the previous targets with the registry. An
+ambiguous identity, a removal without successors and identities retired by an
+earlier edit keep their references; their findings name the source UUID and any
+current candidates or recorded successors. Differential pairs keep their exact
+member UUIDs, as the [registry storage contract](../formats/net-registry-storage.md#differential-pair-records) describes.
 
 ## Ownership transfer reconciliation
 
