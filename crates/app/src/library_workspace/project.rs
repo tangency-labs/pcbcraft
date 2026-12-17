@@ -413,7 +413,12 @@ impl PcbApp {
                         self.project_collection_name(&inventory, inventory.project_collection(&item.key.library), loaded),
                         format!("r{}", item.key.revision),
                         entry.used_by.iter().cloned().collect::<Vec<_>>().join(", "),
-                        self.project_source_status(&inventory, item).into(),
+                        // The part definition is pinned even when its original source is offline.
+                        // Keep the exact source status in Preview and for live clients.
+                        match (item.key.kind, self.project_source_status(&inventory, item)) {
+                            (Kind::Part, "Source unavailable") => "Project copy".into(),
+                            (_, status) => status.into(),
+                        },
                     ],
                     selected: state.selected.as_ref() == Some(&item.key),
                     branch: None,

@@ -61,6 +61,7 @@ fn project_tree_browses_pins_without_mutating_or_requiring_a_source() {
             click(&mut h, "Project library Native Parts Demo");
             assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
         }
+        h.get_by_label("Project copy");
         click(&mut h, "Project Generic part parts-demo/resistor r1");
         if width < 1050. {
             click(&mut h, "Preview");
