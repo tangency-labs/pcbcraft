@@ -126,6 +126,11 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
     if fill.is_some_and(|f| f.child("smoothing").is_some() || f.child("radius").is_some()) {
         omissions.push("outline smoothing left out");
     }
+    // An unusable minimum thickness leaves out that setting only, not the whole zone.
+    let min_width_nm = dimension(Some(node), "min_thickness").unwrap_or_else(|_| {
+        omissions.push("unreadable minimum fill thickness left out");
+        None
+    });
     let cached_fill = cached_fill(node, fill, budget);
     Ok(Zone {
         label,
@@ -138,7 +143,7 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         clearance_nm: dimension(pads, "clearance")?,
         thermal_gap_nm: dimension(fill, "thermal_gap")?,
         spoke_width_nm: dimension(fill, "thermal_bridge_width")?,
-        min_width_nm: dimension(Some(node), "min_thickness")?,
+        min_width_nm,
         connection,
         remove_unconnected_islands,
         min_unconnected_island_area_nm2,

@@ -612,6 +612,8 @@ fn show_review(ui: &mut Ui, review: &PlaneZoneReview, unit: units::Unit) {
     ui.label(format!("Priority {} · {connection} connection · Clearance: {clearance}", settings.priority));
     ui.label(format!("Thermal gap: {} · Spoke width: {}", exact(settings.thermal_gap_nm), exact(settings.spoke_width_nm)));
     ui.label(if settings.remove_unconnected_islands { "Unconnected islands: Remove" } else { "Unconnected islands: Keep" });
+    // The pour removes copper narrower than this, so Create never commits a width the operator was not shown.
+    ui.label(if settings.min_width_nm > 0 { format!("Minimum width: {}", exact(settings.min_width_nm)) } else { "Minimum width: Off".to_owned() });
     if settings.min_island_area_nm2 > 0 {
         ui.label(format!("Minimum island area: {} nm²", settings.min_island_area_nm2));
     }
