@@ -2894,7 +2894,6 @@ mod tests {
         let imported = import(super::super::import(SCHEMATIC, "Thermal zones").unwrap(), &source).unwrap();
         for (label, reason) in [
             ("Thermal plane", "cached KiCad fill left out"),
-            ("Thermal plane", "minimum fill thickness left out"),
             ("Track keepout", "keepout rules are unsupported"),
             ("missing", "no matching schematic net"),
         ] {
@@ -2915,9 +2914,37 @@ mod tests {
         assert_eq!(first.options.clearance_nm, Some(250_000));
         assert_eq!(first.options.thermal_gap_nm, 300_000);
         assert_eq!(first.options.spoke_width_nm, 400_000);
+        assert_eq!(first.options.min_width_nm, 150_000);
         assert!(first.options.remove_unconnected_islands);
         assert_eq!(first.options.connection, board::zones::Connection::Thermal);
         assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
+    }
+
+    /// A minimum fill thickness becomes the zone's minimum width. Zero and an absent value leave it
+    /// off, and one outside the native range or unreadable is reported instead of dropping the zone.
+    #[test]
+    fn imported_zones_keep_the_minimum_fill_thickness() {
+        for (record, width, reported) in [
+            ("", 0, false),
+            ("(min_thickness 0)", 0, false),
+            ("(min_thickness 0.25)", 250_000, false),
+            ("(min_thickness 0.001)", 0, true),
+            ("(min_thickness 11)", 0, true),
+            ("(min_thickness -0.2)", 0, true),
+            ("(min_thickness 0.2 0.3)", 0, true),
+        ] {
+            let source = format!(
+                r#"{}{OUTLINE}
+                (zone (net "joined") (layer "F.Cu") (name "Ground") {record}
+                  (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.4))
+                  (polygon (pts (xy 7 8) (xy 23 8) (xy 23 14) (xy 7 14)))))"#,
+                ROUTED_BOARD.strip_suffix(')').unwrap()
+            );
+            let imported = import(super::super::import(SCHEMATIC, "Minimum fill").unwrap(), &source).unwrap();
+            assert_eq!(imported.report.notes().any(|(note, _)| note.contains("minimum fill thickness")), reported, "{record}");
+            let [zone] = &imported.project.board.zones[..] else { panic!("expected one imported zone") };
+            assert_eq!(zone.options.min_width_nm, width, "{record}");
+        }
     }
 
     /// An omitted island policy drops disconnected copper just like explicit mode zero. Mode 2
