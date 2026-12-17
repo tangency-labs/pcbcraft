@@ -2134,6 +2134,8 @@ impl Command {
     /// `target` (and optional `from`/`to`).
     /// `pcb.route_pair` takes both end pads or neither.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
+    /// `comment.add` takes `sheet` or `board` but not both, and needs `at` without an object or
+    /// for a net.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
         let included = || self.params.iter().filter(|p| Some(p.name) != omit);
         let mut params: Map<String, Value> = included()
@@ -2220,6 +2222,11 @@ impl Command {
         if self.id == ROUTE_PAIR {
             // End pads fan out both tracks or neither.
             schema["dependentRequired"] = json!({"end_positive": ["end_negative"], "end_negative": ["end_positive"]});
+        }
+        if self.id == review_comments::ADD {
+            schema["not"] = review_comments::add_place_exclusion();
+            schema["if"] = review_comments::add_needs_at();
+            schema["then"] = json!({"required": ["at"]});
         }
         if self.id == TUNE_TRACK_LENGTH {
             // An added length alone, or a target length with the net (and optional pads) it measures.

@@ -64,7 +64,7 @@ pub(crate) const COMMANDS: [Command; 5] = [
             Param {
                 name: "object",
                 required: false,
-                summary: "Object the comment follows. Sheets have symbols, pins and nets; boards have footprints, pads, tracks, arcs, vias, zones and nets",
+                summary: "Object the comment follows. Sheets have symbols, pins and nets; boards have footprints, pads, tracks, arcs, vias, zones and nets. A net is named by its persistent UUID; a board-local net without one takes a comment on its copper or a spot instead",
                 kind: ParamKind::CommentObject,
             },
             Param {
@@ -101,7 +101,7 @@ pub(crate) const COMMANDS: [Command; 5] = [
     Command {
         id: LIST,
         title: "List Review Comments",
-        summary: "List review comments, oldest first, with their replies and where each object is now or that it no longer exists.",
+        summary: "List review comments, oldest first (in ID order within the same second), with their replies and where each object is now or that it no longer exists.",
         params: &[Param {
             name: "resolved",
             required: false,
@@ -151,6 +151,27 @@ impl PinAddress {
     /// The pin as commands address it, or `None` for a malformed ID.
     fn terminal(&self) -> Option<Terminal> {
         Terminal::parse(&json!(self))
+    }
+}
+
+/// Move the comments on pins that package completion renumbered: each comment on a terminal in
+/// `terminals` follows it to the terminal it became. The saved position stays, and other
+/// comments are untouched; `comments` is cloned only when one of them moves.
+pub(crate) fn follow_terminals(comments: &mut Arc<Comments>, terminals: &BTreeMap<Terminal, Terminal>) {
+    let moved = |comment: &Comment| match &comment.anchor.object {
+        Some(Object::Pin(pin)) => pin.terminal().and_then(|from| terminals.get(&from)).copied(),
+        _ => None,
+    };
+    let moves: Vec<(Uuid, Terminal)> = comments.values().filter_map(|comment| Some((comment.id, moved(comment)?))).collect();
+    if moves.is_empty() {
+        return;
+    }
+    let comments = Arc::make_mut(comments);
+    for (id, to) in moves {
+        let Ok(pin) = serde_json::from_value::<PinAddress>(to.inspect()) else { continue };
+        if let Some(comment) = comments.get_mut(&id) {
+            Arc::make_mut(comment).anchor.object = Some(Object::Pin(pin));
+        }
     }
 }
 
@@ -345,6 +366,18 @@ impl Object {
     }
 }
 
+/// The part of `comment.add`'s schema that refuses `sheet` and `board` together, as the handler
+/// does. Either alone, or neither for a one-sheet project, is accepted.
+pub(crate) fn add_place_exclusion() -> Value {
+    json!({"required": ["sheet", "board"]})
+}
+
+/// The condition under which `comment.add` needs `at`: no `object`, or a net, whose position the
+/// handler cannot infer. Other objects take their own position when `at` is left out.
+pub(crate) fn add_needs_at() -> Value {
+    json!({"not": {"required": ["object"], "properties": {"object": {"not": {"required": ["net"]}}}}})
+}
+
 /// Text must say something and stay within the limit. Line breaks and tabs are kept.
 pub(crate) fn check_text(text: &str) -> Result<(), &'static str> {
     if text.trim().is_empty() || text.chars().count() > MAX_TEXT || text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\t')) {
@@ -353,9 +386,12 @@ pub(crate) fn check_text(text: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// An author's name is one line without surrounding spaces.
+/// An author's name is one line without surrounding spaces: control characters and the Unicode
+/// line and paragraph separators (U+2028, U+2029) are refused, spaces inside are kept. Commands
+/// and saved documents use the same rule.
 pub(crate) fn check_author(author: &str) -> Result<(), &'static str> {
-    if author.is_empty() || author.trim() != author || author.chars().count() > MAX_AUTHOR || author.chars().any(char::is_control) {
+    let breaks_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if author.is_empty() || author.trim() != author || author.chars().count() > MAX_AUTHOR || author.chars().any(breaks_line) {
         return Err("must be a name of 1 to 100 characters on one line, without spaces around it");
     }
     Ok(())
@@ -627,7 +663,8 @@ impl Session {
         Ok(json!({"comment":comment,"revision":self.revision()}))
     }
 
-    /// List the comments that match the filter, oldest first.
+    /// List the comments that match the filter, oldest first. Comments written in the same second
+    /// follow in ID order, so the order stays the same after the project is reopened.
     fn list_comments(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let wanted = params["resolved"].as_bool();

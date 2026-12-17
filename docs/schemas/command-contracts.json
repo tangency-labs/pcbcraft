@@ -95,6 +95,28 @@
     "comment.add": {
       "params": {
         "additionalProperties": false,
+        "if": {
+          "not": {
+            "properties": {
+              "object": {
+                "not": {
+                  "required": [
+                    "net"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "object"
+            ]
+          }
+        },
+        "not": {
+          "required": [
+            "sheet",
+            "board"
+          ]
+        },
         "properties": {
           "at": {
             "additionalProperties": false,
@@ -299,6 +321,11 @@
           "author",
           "expected_revision"
         ],
+        "then": {
+          "required": [
+            "at"
+          ]
+        },
         "type": "object"
       }
     },

@@ -956,7 +956,12 @@ struct BoardDocument {
     footprints: Vec<Footprint>,
 }
 
-/// Accept only paths owned by this format. Pinned item identities must match their files on decode.
+/// Whether `path` has the shape of a document this format can hold: the entry point and fixed
+/// documents, board, instance, variant and asset paths, `sheets/<uuid>.json`,
+/// `comments/<uuid>.json` and pinned library files. Only the shape is checked: a recognized path
+/// does not mean the project uses or owns it, and the UUID or library identity in the name is
+/// matched against the document's contents only on decode. The folder scanner leaves other files
+/// directly in `variants/` and `comments/` alone as the user's own.
 pub fn is_document_path(path: &str) -> bool {
     if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH | SIMULATION_SETUP_PATH)
         || layout::is_board_path(path)
