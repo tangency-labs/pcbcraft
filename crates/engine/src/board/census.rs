@@ -1,5 +1,6 @@
-//! Read-only board census: object counts by kind, layer, net and lock state, with canonical
-//! SHA-256 content digests per kind so callers can prove existing board objects stayed unchanged.
+//! Read-only counts and SHA-256 digests of footprint, track, via, drawing and zone records.
+//! These compare authored records, not poured copper or the entire board. Pour keepouts, board
+//! setup and stackup, rules, outline, local nets and via-protection defaults are not hashed.
 
 use super::{
     Footprint,
@@ -65,8 +66,7 @@ pub struct LockedCounts {
     pub total: usize,
 }
 
-/// Lowercase hex SHA-256 digest of the canonical sorted records of each authored kind.
-/// Any geometry, property or lock change alters the digest even when counts stay equal.
+/// Lowercase hex SHA-256 digests of the five listed kinds, sorted by object ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct KindDigests {
     pub footprints: String,
@@ -130,12 +130,12 @@ impl Session {
 }
 
 impl BoardView<'_> {
-    /// Count footprints, pads, tracks, vias, drawings and zones by kind, layer, net and lock
-    /// state, and compute canonical SHA-256 digests over sorted records of each kind.
+    /// Count objects in the applicable buckets and hash the records listed in [`KindDigests`].
+    /// Track and via nets use routed copper and pads only, independent of background fill.
     /// Refuses boards with circular arc tracks or via teardrops rather than silently omitting them.
     pub fn census(self, revision: u64) -> Result<Census, CommandError> {
         self.require_linear_copper().map_err(CommandError::Unavailable)?;
-        let (_, copper_nets) = self.copper_with_nets().map_err(CommandError::Unavailable)?;
+        let copper_nets = self.routed_copper_presentation().map_err(CommandError::Unavailable)?.names;
         let copper_layers: Vec<Uuid> = self
             .setup()
             .map(|setup| setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect())
@@ -406,6 +406,7 @@ fn digest_drawings(drawings: &[Drawing]) -> Result<String, CommandError> {
         }
         hash_json(&mut hasher, &drawing.arcs)?;
         hash_json(&mut hasher, &drawing.text)?;
+        hash_json(&mut hasher, &drawing.code)?;
     }
     Ok(finalize_hex(hasher))
 }

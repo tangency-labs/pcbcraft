@@ -6091,7 +6091,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::census::CENSUS,
         title: "Board Census",
-        summary: "Count board objects and SHA-256 digests by kind. Groups footprints, pads, tracks, vias, drawings and zones by layer, net and lock state without editing.",
+        summary: "Count board objects without editing. Reports SHA-256 digests of footprints, tracks, vias, drawings and zones, plus pad counts. Layer counts exclude footprints, net counts exclude footprints and drawings, and lock counts cover footprints, tracks and vias.",
         params: &[BOARD],
     },
     Command {
