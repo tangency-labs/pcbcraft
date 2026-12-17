@@ -1646,9 +1646,11 @@ fn net_under(
     connectivity: &crate::board_appearance::Connectivity,
 ) -> Option<usize> {
     let at = camera.unsnapped(pointer, rect);
+    // Match pad picking, starting with the last painted footprint and land.
     footprints
         .iter()
-        .flat_map(|footprint| &footprint.pads)
+        .rev()
+        .flat_map(|footprint| footprint.pads.iter().rev())
         .find(|pad| pad.net_membership.is_some() && visible_pad_land(pad, colors).is_some_and(|(land, _)| land.contains_point(at)))
         .and_then(|pad| pad.net_membership)
         .or_else(|| {

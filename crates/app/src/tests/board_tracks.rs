@@ -7662,6 +7662,18 @@ fn anchored_pad_to_via_drag_publishes_displayed_bends() {
             .points;
         assert!(path.len() >= 3);
         assert_eq!((path.first(), path.last()), (Some(&pad), Some(&via)));
+        if policy == DragPolicy::Stop {
+            let selection = pcbcraft_chrome::canvas_scheme::active().selection;
+            for leg in path.windows(2) {
+                let ends = [at(&h, leg[0]), at(&h, leg[1])];
+                assert!(
+                    h.output().shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::LineSegment { points, stroke } if stroke.color == selection && points == &ends
+                    )),
+                    "missing editing guide for {leg:?}"
+                );
+            }
+        }
         let legs = path.clone();
         assert_eq!(h.state().session.revision(), revision);
         if held {
@@ -9888,6 +9900,39 @@ fn overlapping_footprints_follow_active_side() {
         assert!(h.state().views.active.board.selection.contains(&ids[expected]), "{name}: {:?}", h.state().views.active.board.selection);
         h.key_press(Key::Escape);
         h.run();
+    }
+}
+
+/// Flipping the second resistor puts its opposite terminal under the first.
+#[test]
+fn backtick_probes_the_active_side_of_overlapping_pads() {
+    let mut h = routable_two_nets();
+    let ids: Vec<_> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.id).collect();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":ids[1],"x_nm":0,"y_nm":0,"rotation":0,"side":"back","expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    let pad = |index: usize| {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let part = board.footprints().find(|f| f.id == ids[index]).unwrap();
+        let left = part.pads.iter().min_by_key(|p| p.center.x_nm).unwrap();
+        (left.center, left.net.clone().unwrap())
+    };
+    let (point, top) = pad(0);
+    let (other, bottom) = pad(1);
+    assert_eq!(point, other);
+    assert_ne!(top, bottom);
+    for (layer, expected) in [("Top", top), ("Bottom", bottom)] {
+        let id = layer_named(&h, layer);
+        h.state_mut().views.active.board.set_layer(&id, true, None);
+        h.run();
+        h.hover_at(at(&h, point));
+        h.run();
+        h.key_press(Key::Backtick);
+        h.run();
+        assert_eq!(highlighted_net(&h), Some(expected.as_str()), "{layer}");
     }
 }
 

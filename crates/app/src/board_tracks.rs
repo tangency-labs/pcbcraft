@@ -2651,11 +2651,17 @@ pub(super) fn paint(
                 continue;
             }
         };
+        let width = width_px(camera, rect, track.width_nm);
+        let mut guide_leg = |ends| {
+            if selected || attached.is_some() {
+                guides.push(egui::Shape::line_segment(ends, edit_stroke(width)));
+            }
+        };
         if let Some(replacement) = replacements.get(&track.id) {
             for leg in replacement.points.windows(2) {
                 let ends = [camera.screen(leg[0], rect), camera.screen(leg[1], rect)];
-                let width = width_px(camera, rect, track.width_nm);
                 labels.cover_track(ends, width);
+                guide_leg(ends);
                 pcbcraft_chrome::board::track(&painter, ends, width, color, false, true);
             }
             continue;
@@ -2663,14 +2669,11 @@ pub(super) fn paint(
         let original = carried.iter().find(|t| t.id == track.id).unwrap_or(track);
         let fallback = preserved.get(&track.id).copied().unwrap_or([moved(original.start, selected), moved(original.end, selected)]);
         let points = attached.map_or(fallback.as_slice(), |path| &path.points);
-        let width = width_px(camera, rect, track.width_nm);
         for leg in points.windows(2) {
             let ends = [camera.screen(leg[0], rect), camera.screen(leg[1], rect)];
             labels.cover_track(ends, width);
             segment(color, leg[0], leg[1], track.width_nm, selected, emphasized);
-            if selected || attached.is_some() {
-                guides.push(egui::Shape::line_segment(ends, edit_stroke(width)));
-            }
+            guide_leg(ends);
             if let Some(name) = names.and_then(|names| names.get(&track.id)) {
                 labels.track(ends, width, name, ink, dimmed || faded);
             }
