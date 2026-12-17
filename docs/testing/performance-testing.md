@@ -811,8 +811,8 @@ artifact bytes:
 
 ```sh
 cargo build --locked --release -p pcbcraft-app --features performance-harness --example board_perf
-gzip -dc tools/performance/fixtures/schematic-limits-v1.json.gz > /tmp/schematic-limits-v1.json
-target/release/examples/board_perf erc /tmp/schematic-limits-v1.json /tmp/native-env.json 20 /tmp/erc-schematic-limits.json
+gzip -dc tools/performance/fixtures/schematic-limits-v1.json.gz > schematic-limits-v1.json
+target/release/examples/board_perf erc schematic-limits-v1.json native-env.json 20 erc-schematic-limits.json
 ```
 
 `erc.run_cold` times the first `erc::run` after `decode_packed`, and
