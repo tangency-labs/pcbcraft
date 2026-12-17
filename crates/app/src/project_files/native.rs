@@ -149,6 +149,17 @@ pub(super) fn pick_project_file(directory: Option<&Path>) -> Option<PathBuf> {
     dialog.pick_file()
 }
 
+/// Open the native picker for the project a new one starts from.
+#[cfg(not(test))]
+pub(super) fn pick_template_file(directory: Option<&Path>) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("New from Template").add_filter("PCBCraft project", &["pc", "json", "zip"]);
+    match directory {
+        Some(path) => dialog.set_directory(path),
+        None => dialog,
+    }
+    .pick_file()
+}
+
 /// Choose one interchange entry point. The file type determines the import scope.
 #[cfg(not(test))]
 pub(super) fn pick_kicad_source() -> Option<PathBuf> {

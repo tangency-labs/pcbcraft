@@ -283,6 +283,9 @@ fn paint_reference_location(
 /// selects them and hands the group to the group move; when a tied part is not visible it stays
 /// the ordinary drag, whose native move keeps the dimensions where it can. A tied part that the
 /// selection filters leave out as locked refuses the drag with that part named.
+/// A choice in the zone menu that edits the board is returned in [`Interaction::zone_edit`] for the
+/// owner to run. One that draws a shape first starts in `state` at once, held to the board
+/// revision the menu was opened on and the layer active then; it returns no command until drawn.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
@@ -586,6 +589,8 @@ pub(super) fn show(
         state.move_requested,
         filters.zones,
     );
+    let drawing_enabled =
+        enabled && state.draft.is_none() && state.box_drag.is_none() && !footprint_drag && !route.consumed && !zone.consumed && !state.tracks.busy();
     let edge = crate::board_drawing::interact(
         ui,
         &response,
@@ -596,7 +601,7 @@ pub(super) fn show(
         state.active_layer.as_deref(),
         &state.hidden_layers,
         source,
-        enabled && state.draft.is_none() && state.box_drag.is_none() && !footprint_drag && !route.consumed && !zone.consumed && !state.tracks.busy(),
+        drawing_enabled,
         state.move_requested,
         filters.graphics,
     );
@@ -623,7 +628,7 @@ pub(super) fn show(
         properties,
         inspection: inspection_pick.map(|pad| (pad, modifiers)),
         extend_inspection: extend_selection,
-        error: source.zip(route.error),
+        error: source.zip(route.error.or(edge.error)),
         clears_notice: source.zip(route.clears_notice),
         drawing_edit: edge.command,
         zone_edit: zone.command,
@@ -973,19 +978,8 @@ pub(super) fn show(
         );
         crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
     }
-    crate::board_drawing::paint(
-        &context,
-        rect,
-        camera,
-        project,
-        &mut state.zones,
-        state.tracks.width_nm,
-        &state.hidden_layers,
-        appearance,
-        palette,
-        None,
-    );
-    crate::board_drawing::paint(
+    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
+    let dimensioned = crate::board_drawing::paint(
         &context,
         rect,
         camera,
@@ -995,7 +989,6 @@ pub(super) fn show(
         &state.hidden_layers,
         appearance,
         None,
-        Some(unit),
     );
     if let Some(preview) = outline_preview {
         crate::board_outline_corners::paint_canvas_preview(&p, rect, camera, preview);
@@ -1274,6 +1267,21 @@ pub(super) fn show(
                 }
                 pcbcraft_chrome::menu::separator(ui);
             }
+            if filters.zones
+                && let Some(action) = crate::board_zones::menu(ui, project, &state.zones, &state.hidden_layers, source, unit)
+            {
+                match action {
+                    crate::board_zones::MenuAction::Run(command) => {
+                        out.zone_edit = Some(*command);
+                        out.vertex_menu_edit = true;
+                    }
+                    crate::board_zones::MenuAction::Draw(zone, reshape) => {
+                        let layer = state.active_layer.clone();
+                        state.zones.start_reshape(zone, reshape, source, layer);
+                    }
+                }
+                return;
+            }
             let matching = state.matching_menu.as_ref().is_some_and(|(owner, _)| *owner == source);
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());
@@ -1307,6 +1315,18 @@ pub(super) fn show(
                 Err(error) => out.error = Some((source, error)),
             }
         }
+    }
+    if let Some(drawing) = dimensioned {
+        let editable = drawing_enabled
+            && filters.graphics
+            && !overlays.read_only
+            && state.drawing.source().is_none()
+            && out.drawing_edit.is_none()
+            && state.drawing.tool.is_none()
+            && outline_preview.is_none();
+        state.drawing.dimensions.show(ui, &response, camera, project, &drawing, unit, source.filter(|_| editable), edge.handle, &mut out);
+    } else {
+        state.drawing.dimensions = Default::default();
     }
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {
         response.on_hover_cursor(egui::CursorIcon::Grabbing);

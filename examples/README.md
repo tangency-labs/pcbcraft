@@ -3,12 +3,17 @@
 The primary demo is a small 3.3 V controller board with an ATtiny402, a TMP102
 I²C temperature sensor, two status LEDs, an expansion header and a UPDI header.
 It has 15 physical components and ten nets on a 45 × 30 mm, two-layer board.
-The [two-transistor LED flasher](flasher.md) remains available as a second demo.
+Home also offers the [two-transistor LED flasher](flasher.md) and
+[STM32 LED Controller](stm32-led-controller.pc), a routed STM32 controller with three LEDs.
+Open STM32 LED Controller in **3D render** on desktop to see its 15 components.
+The project embeds [six STEP models](../ATTRIBUTION.md#stm32-led-controller-component-models),
+so it works offline. The models illustrate package shapes and colors. Verify
+fit and polarity against the manufacturer drawings before using them in a design.
 
 Open [`sensor-node/project.json`](sensor-node/project.json) on desktop, or upload
 [`sensor-node.pc`](sensor-node.pc) in the browser. Both forms carry exact native
 symbol and footprint copies, so they open offline. Save a copy before editing.
-Both demos are also built into the app: choose them under **Example projects**
+All three demos are built into the app. Choose them under **Example projects**
 on Home to open a fresh, unsaved copy that the first Save stores elsewhere.
 
 | References | Role | Package |

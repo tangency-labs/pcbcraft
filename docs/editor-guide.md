@@ -37,6 +37,22 @@ edit, the usual unsaved-changes question applies. The copy has no location: the 
 browser, **Download Project…** saves it as a `.pc`), and the bundled example is
 never changed. Opening the same example again starts from the original.
 
+## New project from a template
+
+Any saved project can be a template. On desktop, choose **New from Template…** on Home and pick its
+`project.json` or `.pc` file. Enter a name for the new project and the **Revision**, **Date**,
+**Company** and **Drawn by** shown in the title block, then choose **Create**. Company and Drawn by
+start as in the template; the other two start empty.
+
+The new project has the template's sheets, parts, board, rules, net classes and output recipes, and
+its own project ID. It is not linked to the template, whose files are only read. Its references to
+its own nets and board use the new ID, while text such as a parameter value that records the
+template's project ID is copied as written. Like any new project it has no location until the first
+**Save**.
+
+The file picker starts in the folder the last template came from, so a team can keep its templates
+together in one folder, for example in Git.
+
 ## Net labels and power symbols
 
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
@@ -140,6 +156,11 @@ moves to the main window if its original window closes. A click outside the form
 keeps it; **Close** or Escape discards it. A project open that finishes while the form is open keeps the
 draft and updates the generated details, and a held project action such as a delayed close waits until the
 form is closed. Neither action changes the open project.
+
+On desktop, expand **Local diagnostics** in the report form and set **Log file** to **INFO** before
+reproducing an issue. **Review / refresh** loads recent events, including the previous logged session.
+You can copy, export or clear the local logs. They stay separate from the report draft.
+See [desktop diagnostic logs](mcp.md#desktop-diagnostic-logs) for launch settings and retention.
 
 The **Search commands** control at the right end of the ribbon, **File → Search
 Commands…** or, on the desktop, **Ctrl+K** (also in the Parts Library and the definition editors)
@@ -1168,13 +1189,15 @@ Board drawings also support exact circular-arc edges (such as rounded corners or
 two-arc circular cut-outs), authored through MCP or command calls. DRC measures
 edge clearance against the circular arcs, not their chords. For containment it
 uses the same sweeps and closes quantized joins with a radial step of at most
-1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
-currently displays, hit-tests and fits curved drawings using their straight
-chords and moves them as whole shapes, preserving and translating their arc
-centers. Fabrication export refuses curved drawings on any layer. Exact and
-display 3D substrate generation refuse curved **Board Outline** drawings only;
-curved artwork elsewhere does not block a valid straight substrate, and 3D
-solder-mask and silkscreen surfaces render curved strokes along their circular arcs.
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas displays and picks standalone circular arcs
+and circles along their curves. Compound paths with arcs still use straight
+chords on the canvas. Moving a curved drawing translates its arc centers.
+The 3D viewer samples curved board outlines for the substrate and clips mask
+and silkscreen to the same profile. A circle inside a larger outline leaves
+a through cutout. Boards that combine footprint-owned outline paths and
+curved board outlines still require a straight profile. Exact STEP substrate
+generation refuses curved board outlines, and fabrication export refuses
+curved drawings on any layer.
 Copper zone fill is unavailable with a curved closed **Board Outline**, including
 curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
@@ -1188,17 +1211,16 @@ remain cut-outs.
 Board Outline is also available without a copper setup. Fit and layer visibility
 include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
-cut-out edge like the outer board edge. To bevel corners on an outer contour or
-cut-out, use **Draw → Corners → Chamfer**, **Properties → Chamfer corners…**, or
-right-click a selected corner or edge. Each chosen corner is replaced by a straight
-segment at the entered distance in the board's display units (remembered locally
-for the next use), with live preview before commit and one undo step; invalid
-distances, overlapping chamfers on one edge, non-straight corners and open chains
-are refused without editing the board. To size an outline numerically, select it: the
-canvas shows its width, height and edge lengths, and **Properties** edits them
-and each corner position, one undo step per entry. Edits that would make the
-outline cross itself or another outline are refused, keeping the last accepted
-outline.
+cut-out edge like the outer board edge. To edit a closed outer contour
+or cutout, choose **Draw → Corners → Round** or **Chamfer**. You can also
+right-click a corner to edit just that join. Round fits a tangent arc of the
+entered radius between two straight edges. Chamfer cuts back both edges by
+the entered distance. Preview the selected corners before applying them in
+one undo step. Leave some straight length between adjacent edits.
+
+Click a rounded corner and edit its radius on the canvas to move both tangent
+points along the adjoining edges. The board stores the resulting arc. Curved
+outlines currently prevent fabrication export and whole-board pours.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1588,10 +1610,12 @@ Use the Footprint Editor's **Courtyard** controls for courtyard outlines.
 Open `project.json`, its project folder, or a `.pc` archive from **File → Open…**.
 On desktop, `pcbcraft <path>` opens one such target as the app starts, including
 through a symlink to a project folder or archive; a failed
-open reports in the status bar and leaves Home usable. `pcbcraft` takes no
-options and at most one path, and a usage error exits before the window opens.
+open reports in the status bar and leaves Home usable. Use `pcbcraft --help` to see the launch
+options. For example, `pcbcraft --log-level debug --log-file info board.pc` opens one project
+with [desktop diagnostics](mcp.md#desktop-diagnostic-logs). Invalid options or multiple
+project paths cause the launcher to exit before opening a window.
 Quote paths containing spaces, for example `pcbcraft "C:\boards\my board\project.json"`
-on Windows. Startup errors also go to stderr when a handle is available. Windows
+on Windows. The desktop logs startup failures to stderr by default and keeps the full error in the app. Windows
 release builds use the GUI subsystem and do not attach to the launching console;
 redirect stderr with `2>startup-error.txt` to capture diagnostics. A failed open
 still appears in the status bar.
@@ -1603,6 +1627,11 @@ board and saved symbol documents. **Save** keeps the opened form, and
 Commit the folder to Git; use the archive to share the complete project.
 
 [![Save Project As offers Project folder and Packed project (.pc).](book/images/save-as.png)](book/images/save-as.png)
+
+**File → Export Schematic PDF…** saves a [PDF](manufacturing/schematic-pdf.md)
+in black and white or colour. To export one sheet from a multi-sheet project,
+open it in the Schematic workspace first, then choose it under **Sheets**.
+From PCB Layout, the dialog omits **Sheets** and exports all sheets.
 
 To archive an open working folder to a compressed `.pc`, use
 **File → Archive Project Folder…**. Choose a path outside the working folder.

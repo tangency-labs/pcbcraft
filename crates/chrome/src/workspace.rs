@@ -56,6 +56,8 @@ pub enum ToolIcon {
     Rectangle,
     /// Chamfered outline corner glyph (two straight edges joined by a bevel).
     Chamfer,
+    /// Tangent round between sketch lines.
+    Fillet,
     Circle,
     Subsheet,
     Power,
@@ -1981,6 +1983,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         | ToolIcon::Rectangle
         | ToolIcon::Circle
         | ToolIcon::Chamfer
+        | ToolIcon::Fillet
         | ToolIcon::Delete
         | ToolIcon::Fit
         | ToolIcon::ZoomIn
