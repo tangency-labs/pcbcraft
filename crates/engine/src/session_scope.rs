@@ -101,6 +101,7 @@ pub fn is_read_command(id: &str) -> bool {
             | INSPECT_LAYER_GROUPS
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::census::CENSUS
             | board::circular_guide::INSPECT_GUIDES
             | board::replication::MATCH_BLOCK_TARGETS
             | board::region::INSPECT_REGION
@@ -110,6 +111,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::placement_report::PLACEMENT_REPORT
+            | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::impedance::ESTIMATE_IMPEDANCE
@@ -138,6 +140,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::intent::INSPECT
             | nets::SHEET_OVERVIEW
             | crate::page_references::LIST
+            | crate::schematic_pdf::EXPORT_PDF
             | crate::net_labels::bus::INSPECT
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET

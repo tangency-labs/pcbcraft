@@ -4,6 +4,8 @@ mod arcs;
 use std::io::Cursor;
 
 mod catalog_cache;
+#[cfg(not(target_arch = "wasm32"))]
+mod census;
 mod command_api;
 mod compact_list;
 #[cfg(not(target_arch = "wasm32"))]

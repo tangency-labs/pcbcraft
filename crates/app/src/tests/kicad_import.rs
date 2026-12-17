@@ -29,7 +29,7 @@ fn assert_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
 }
 
 /// Resolve a live handle to its displayed position and send the ordinary pointer click.
-fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
+pub(super) fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     let ctx = h.ctx.clone();
     let point = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":handle})).unwrap();
     let at = egui::pos2(point["x"].as_f64().unwrap() as f32, point["y"].as_f64().unwrap() as f32);

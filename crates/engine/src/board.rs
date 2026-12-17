@@ -13,6 +13,7 @@ pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub(crate) mod back_annotation;
+pub mod census;
 pub mod circular_guide;
 pub mod class_rules;
 pub mod class_thermal;
@@ -51,6 +52,7 @@ std::thread_local! {
 pub mod matching_groups;
 pub mod matching_objects;
 pub mod materials;
+pub mod model_states;
 pub mod movement;
 pub mod near;
 pub mod orientation;

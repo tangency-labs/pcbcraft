@@ -94,8 +94,8 @@ A standalone board keeps its footprint placements, outline, copper layers, pad
 net assignments, tracks, arcs and supported vias. The project has an empty
 schematic. Board nets remain assigned even when copper is physically disconnected,
 and the native project reopens offline. Standalone copper zones are listed in
-the conversion report. Boards with circular tracks currently open in a view-only
-PCB canvas.
+the conversion report. Circular tracks can be edited after import, within the
+[limits for boards with arcs](../pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout).
 
 The board importer resolves solder-mask and paste clearances from the pad,
 footprint and board setup, in that order. For board formats older than
@@ -184,8 +184,7 @@ an unsupported via span or an arc that cannot be represented within native
 precision stops the import with the routing record's address.
 
 Open the imported board in PCB Layout to inspect its tracks and vias, toggle
-layers, and use Fit. If the board contains circular tracks, the canvas supports
-navigation and display while picking and editing remain disabled.
+layers, and use Fit. Circular tracks can be picked and edited too.
 
 Board-level Edge.Cuts lines, rectangles, polygons, arcs, and circles become
 closed drawings on Board Outline. The importer joins paths at their written
@@ -261,8 +260,13 @@ vias, pads, or footprints, the import report names the additional
 restrictions it could not preserve. Inspect imported rule areas through the
 board's `pour_keepouts` field in `project.inspect`.
 
-The import carries authored intent. Cached KiCad fill, minimum fill thickness
-and outline smoothing are reported when omitted. When every imported zone layer
+A zone's minimum fill thickness becomes its
+[**Minimum copper width**](../pcb/copper-zone-outlines.md), so the pour drops the same thin
+necks and slivers. A value outside 0.01–10 mm, or one that is not a single
+non-negative length, is reported and left out; the zone itself is still imported.
+
+The import carries authored intent. Cached KiCad fill and outline smoothing are
+reported when omitted. When every imported zone layer
 has a usable cached polygon and the board fits the verification limits, the
 importer recalculates a temporary native pour with PCBcraft's own
 [fill rules](../pcb/copper-zone-outlines.md). It compares each island’s contacts with pads, vias, and both straight and

@@ -733,6 +733,7 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     let unfilled = view(&session).ratsnest().unwrap().lines.len();
     assert!(view(&session).filled_zones().is_none());
     let before = rows(&session);
+    let census = session.snapshot_census(board).unwrap();
     assert!(on_net(&session).contains(&via(joined)));
     assert!(!on_net(&session).contains(&via(retired)));
 
@@ -745,4 +746,6 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     assert_eq!(session.revision(), revision);
     assert!(on_net(&session).contains(&via(joined)));
     assert_eq!(rows(&session), before);
+    assert!(census.is_current(&session));
+    assert_eq!(session.snapshot_census(board).unwrap().census, census.census);
 }
