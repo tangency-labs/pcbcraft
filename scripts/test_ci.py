@@ -182,6 +182,8 @@ class NightlyPublicationTests(unittest.TestCase):
                 packages = root / "packages" / f"pcbcraft-nightly-built-{platform}"
                 packages.mkdir(parents=True)
                 paths = [packages / f"pcbcraft-0.1.1-{platform}.{extension}" for extension in extensions]
+                suffix = "zip" if platform == "windows-x64" else "tar.gz"
+                paths.append(packages / f"pcbcraft-0.1.1-{platform}-cli.{suffix}")
                 for path in paths:
                     path.write_text("fixture", encoding="utf-8")
                 (packages / "SHA256SUMS.txt").write_bytes(
@@ -226,6 +228,8 @@ class NightlyPublicationTests(unittest.TestCase):
         upload, move, edit = calls[-3:]
         self.assertEqual(upload[:3], ["release", "upload", "nightly"])
         self.assertTrue(any(name.endswith("-linux-x86_64.AppImage") for name in upload))
+        for suffix in ("linux-x86_64-cli.tar.gz", "macos-aarch64-cli.tar.gz", "windows-x64-cli.zip"):
+            self.assertTrue(any(name.endswith(suffix) for name in upload))
         self.assertEqual(move, ["api", "--method", "PATCH", "repos/tangency-labs/pcbcraft/git/refs/tags/nightly",
                                 "-f", "sha=built", "-F", "force=false"])
         self.assertEqual(edit[:3], ["release", "edit", "nightly"])

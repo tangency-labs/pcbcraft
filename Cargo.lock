@@ -3908,6 +3908,7 @@ version = "0.2.0"
 dependencies = [
  "eframe",
  "pcbcraft-app",
+ "pcbcraft-cli",
  "winit",
 ]
 
@@ -4019,6 +4020,10 @@ dependencies = [
  "serde_json",
  "tempfile",
 ]
+
+[[package]]
+name = "pcbcraft-cli-bundle"
+version = "0.2.0"
 
 [[package]]
 name = "pcbcraft-engine"

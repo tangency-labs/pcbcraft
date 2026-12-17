@@ -84,7 +84,7 @@ echo "==> PCBCraft $VERSION for macOS ($ARCH), identity: $IDENTITY, notarize: $N
 if [ "$SKIP_BUILD" = 0 ]; then
   args=()
   for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
-  (cd "$ROOT" && cargo build --release --locked -p pcbcraft -p pcbcraft-cli "${args[@]}")
+  (cd "$ROOT" && cargo build --release --locked -p pcbcraft -p pcbcraft-cli-bundle "${args[@]}")
 fi
 
 if [ "$BUILD_ONLY" = 1 ]; then
@@ -94,10 +94,11 @@ fi
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
-for bin in pcbcraft pcbcraft-cli; do
+for bin in pcbcraft pcbcraft-cli-bundle; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
   lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  strip -x "$WORK/bin/$bin"
   lipo -info "$WORK/bin/$bin"
   for arch in "${WANT[@]}"; do lipo "$WORK/bin/$bin" -verify_arch "$arch"; done
 done
@@ -144,7 +145,7 @@ hdiutil_retry() {
 echo "==> assembling $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/Licenses"
 cp "$WORK/bin/pcbcraft" "$APP/Contents/MacOS/PCBCraft"
-cp "$WORK/bin/pcbcraft-cli" "$APP/Contents/MacOS/pcbcraft-cli"
+cp "$WORK/bin/pcbcraft-cli-bundle" "$APP/Contents/MacOS/pcbcraft-cli"
 copy_docs "$APP/Contents/Resources/Licenses"
 
 sed -e "s/@APP_ID@/$APP_ID/g" -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
