@@ -1,10 +1,10 @@
 //! Generic and orderable part documents live inside the existing Parts Library workspace.
-mod form;
+pub(crate) mod form;
 pub(crate) mod picker;
 pub(crate) mod pin_map;
 mod publishing;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_pin_map;
 use crate::{Dialog, PcbApp};
@@ -118,7 +118,9 @@ pub(crate) struct Document {
     pub(crate) session: Session,
     pub(crate) source: Option<String>,
     pub(crate) pending: BTreeMap<String, String>,
-    package: Option<String>,
+    pub(crate) package: Option<String>,
+    pub(crate) project: Option<uuid::Uuid>,
+    focus_package: bool,
     selected_pad: Option<String>,
     /// Read-only navigation: selected package and terminal, independent of a pending remap.
     pin_map_selection: Option<(String, String)>,
@@ -141,6 +143,8 @@ impl Document {
             source,
             pending: BTreeMap::new(),
             package,
+            project: None,
+            focus_package: false,
             selected_pad: None,
             pin_map_selection: None,
             pin_map_input: PinMapEdit::default(),
@@ -200,7 +204,8 @@ impl PcbApp {
         if !copy && !state.source_id().is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source)) {
             return Err("This library is read-only; use Edit copy.".into());
         }
-        let record = if state.project_id().is_some() {
+        let project = state.project_id();
+        let record = if project.is_some() {
             let inventory = self.project_library_inventory()?;
             let item = inventory.item(&key).ok_or("Pinned part is unavailable.")?;
             if let Some(p) = item.part() {
@@ -223,6 +228,9 @@ impl PcbApp {
         let record = if copy { record.copy()? } else { record };
         let source = self.preferred_library_source();
         let id = self.library_editors.open_part(record, !copy, source)?;
+        if let Some(doc) = self.library_editors.parts.get_mut(&id) {
+            doc.project = project;
+        }
         self.place_part_document(ctx, id)
     }
     /// Set the status notice for showing the already open part or orderable `id` instead of
@@ -371,8 +379,11 @@ impl PcbApp {
                 self.replace_part_document(document()?, revision()?, record)?;
             }
             "app.part_pin_map" => {
-                let doc = self.library_editors.parts.get_mut(&document()?).ok_or("Unknown part document.")?;
-                doc.pin_map_action(revision()?, self.session.libraries(), pin_map::Action::from_params(params)?)?;
+                let id = document()?;
+                let draft = self.draft_catalog(self.library_editors.parts.get(&id).and_then(|doc| doc.project));
+                let doc = self.library_editors.parts.get_mut(&id).ok_or("Unknown part document.")?;
+                let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
+                doc.pin_map_action(revision()?, catalog, pin_map::Action::from_params(params)?)?;
                 doc.error = None;
             }
             "app.part_reference" => {
@@ -520,4 +531,61 @@ fn panel_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         ui.set_width(ui.available_width());
         add(ui);
     });
+}
+
+impl PcbApp {
+    /// Open the exact generic part where writable, otherwise start an independent copy.
+    /// Publishing either draft leaves the placed project's pins and routing untouched.
+    pub(crate) fn edit_placed_package(&mut self, ctx: &egui::Context, component: &str) -> Result<(), String> {
+        let selection = self
+            .session
+            .project()
+            .and_then(|project| project.components().find(|part| part.id() == component))
+            .and_then(|part| part.part.clone())
+            .ok_or("This component has no generic part. Assign a part with a footprint package first.")?;
+        let package = selection.package.ok_or("Choose a package in Part selection first.")?;
+        let part = selection.resolved.definition.clone();
+        let key = Key { library: part.library.clone(), id: part.id.clone(), revision: part.revision, kind: Kind::Part };
+        let catalog = self.session.libraries();
+        if catalog.conflicting(&key) {
+            return Err("Resolve the conflicting part revision before editing.".into());
+        }
+        let writable = self
+            .writable_libraries()
+            .into_iter()
+            .find(|(source, _)| catalog.source_items(source).iter().any(|item| item.key == key && item.part().as_ref() == Some(&part)));
+        let record = Record::Part((*part).clone());
+        let (id, copy) = if let Some((source, _)) = writable {
+            if let Some(id) = self.library_editors.open_part_with(&record) {
+                self.note_switch_to_open_part(id, &record)?;
+                (id, false)
+            } else {
+                (self.library_editors.open_part(record, true, Some(source))?, false)
+            }
+        } else {
+            let source = self.preferred_library_source();
+            (self.library_editors.open_part(record.copy()?, false, source)?, true)
+        };
+        let doc = self.library_editors.parts.get_mut(&id).ok_or("Part closed.")?;
+        if !matches!(doc.session.record(),Record::Part(part) if part.packages.contains_key(&package)) {
+            return Err("The open part draft no longer has this package.".into());
+        }
+        doc.package = Some(package);
+        doc.selected_pad = None;
+        doc.focus_package = true;
+        doc.project = self.session.project().map(|p| p.id());
+        self.place_part_document(ctx, id)?;
+        if let Some(state) = self.views.active.library.as_mut() {
+            state.expand_preview();
+        }
+        self.library_editors.notice = Some(
+            if copy {
+                "Editing a copy. Publishing it leaves the placed part unchanged."
+            } else {
+                "Editing the library part. Publishing a revision leaves the placed part unchanged."
+            }
+            .into(),
+        );
+        Ok(())
+    }
 }

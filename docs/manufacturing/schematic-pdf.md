@@ -1,11 +1,39 @@
-# Schematic PDF writer
+# Schematic PDF
+
+Choose **File → Export Schematic PDF…** to export all sheets. To export
+one sheet from a multi-sheet project, open it in the Schematic workspace
+first, then select its name under **Sheets** in the export dialog. From
+PCB Layout, the dialog omits **Sheets** and exports every sheet.
+
+**Print in** selects black and white or colour. The save dialog opens in
+the project folder. The browser downloads the PDF directly.
+
+## Command
+
+`schematic.export_pdf` draws the same PDF without editing the project.
+
+| Parameter | Meaning |
+| --- | --- |
+| `sheet` | Only this sheet UUID. Absent exports every sheet. |
+| `style` | `monochrome`, the default, or `color`. |
+
+`execute` returns `file` with the suggested `name` (`<project>-Schematic.pdf`,
+or `<project>-<sheet>.pdf` for one sheet), `encoding` (`base64`) and `contents`,
+and the number of `pages`. The caller writes the file. The command also runs in
+a `--read-only` session. It is refused when a sheet has no paper.
+
+Live MCP replies are limited to 16 MiB, including base64 encoding and the
+reply envelope. If the command returns `cap_exceeded`, export one sheet at
+a time with `sheet` or save the PDF from the desktop export dialog.
+
+## Engine API
 
 `pcbcraft_engine::schematic_pdf::export` takes an immutable `Project` and an
 explicit `SheetTarget` and returns a one-page PDF 1.4 document as bytes.
 `pcbcraft_engine::schematic_pdf::export_project` takes the same immutable
-project and returns a PDF with one page per sheet occurrence. Both are engine
-APIs, not File menu actions or MCP commands. The caller decides whether and
-where to write the bytes. Export does not change the native project format.
+project and returns a PDF with one page per sheet occurrence. The caller decides
+whether and where to write the bytes. Export does not change the native project
+format.
 
 ## Page order and bookmarks
 

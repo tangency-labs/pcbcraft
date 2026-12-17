@@ -28,12 +28,15 @@
 ### Available
 
 - The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
-  shows the board substrate, cutouts and round through holes with a navigable camera.
+  shows the board substrate, cutouts, round through holes, copper, solder mask, silkscreen and
+  placed parts from their pinned STEP models with a navigable camera and GPU ray tracing.
 
 - [Single-layer zone outlines](../pcb/copper-zone-outlines.md) with net selection/promotion,
   polygon/rectangle creation, edge resizing, vertex insertion/removal, axis alignment, boundary
   hatching, modifier/box/mixed selection and atomic Delete, Properties, layer/filter visibility,
   shared commands and undo/save/reopen.
+- [Split, subtract from, merge and copy zones](../pcb/copper-zone-outlines.md#splitting-merging-and-copying)
+  from the canvas menu or shared commands, keeping net and settings.
 - Cancellable derived copper pours and personal net colors shared by zones, connected tracks and SMD
   pads across layers.
 - Closer initial empty-board drawing scale with independent saved navigation.
@@ -74,6 +77,9 @@
   A via-in-pad design check and a board-default control are not included yet.
 - Box, U and click select tracks and vias in lighter copper colors matching pads. Picking favors
   active-layer tracks, and Shift+Space cycles through overlapping visible objects.
+- With top or bottom copper active, clicks on overlapping footprints favor the active side.
+  Fixed silkscreen and courtyard outlines on the opposite side appear beneath active copper.
+  A thin centerline keeps selected and dragged tracks visible where they cross pads.
 - [Arrow nudges](../pcb/board-keyboard-shortcuts.md#selection-and-editing-keys) use the
   board grid, support fine/coarse steps and undo a held key as one action. They carry track
   neighbors where possible and refuse to break direct pad, track or via contacts or move locked
@@ -150,18 +156,27 @@
   sections outside the validated scope are `unsupported`, never extrapolated. A band decision
   needs an explicit error bound. See [Impedance estimate](../pcb/impedance.md).
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
-  or reaches a net or pad-to-pad target, in one undo step, refusing bumps that would break
-  clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).
+  or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break
+  clearance. No canvas tool yet. See [Length tuning](../pcb/length-tuning.md).
+- `pcb.tune_pair_length` meanders both tracks of a straight differential-pair run together,
+  keeping the gap and adding no skew, to add a length or reach a mean-length or matching-group
+  target, in one undo step. See [Length tuning](../pcb/length-tuning.md#differential-pairs).
 - `pcb.route_pair` routes both tracks of a saved differential pair along a 45° centerline at a
   constant gap, with fan-in from the start pads and optional fan-out to end pads, in one undo
-  step. Pads off the pair's nets, a gap below the nets' clearance, too-tight bends and copper
-  within clearance are refused. No canvas tool, vias or automatic path search yet. See
-  [Differential pairs](../pcb/route-planning.md#differential-pairs).
+  step, with bends as arcs about one centre when a corner radius is given, changing layers through symmetric through-via pairs at `layer_changes` vertices with
+  lengths and skew that count the via barrels when the stackup gives their thickness. Pads off the pair's nets, a gap below the nets'
+  clearance, too-tight bends, via pairs without room for their pitch and copper within clearance
+  are refused. **Route › Pair** (6) drives it from the canvas: start on a pair pad, click
+  where the pair joins (/ chooses where the tracks converge), click centerline vertices, press V for a via pair, and finish on the far pads, with a live dry-run
+  preview. No blind or buried via pairs or automatic path search yet. See
+  [Differential pairs](../pcb/route-planning.md#differential-pairs) and
+  [Interactive pair routing](../pcb/route-planning.md#interactive-pair-routing).
 - `pcb.route_bundle` routes 2 to 32 nets side by side along a 45° centerline at a constant gap,
   from pads, vias or track ends and optionally out to matching ends, in one undo step. Orders
-  that would cross, too-tight bends and copper within clearance are refused. No canvas tool or
-  layer changes yet. See
-  [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
+  that would cross, too-tight bends and copper within clearance are refused. Bends can be
+  arcs about one centre, and a segment can step sideways. **Route › Track group** (Shift+X) drives it
+  from the canvas: pick the pads, click centerline vertices and finish on the far pads. No layer
+  changes yet. See [Several nets side by side](../pcb/route-planning.md#several-nets-side-by-side).
 - `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
   distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
   layer and via pairs that hop to another layer and back, each with object IDs and a location.
@@ -388,8 +403,7 @@ selection and editing, including Drag Track, remain enabled beside arcs, and the
 click and box selection, move, rotate, delete, clipboard, snapping and
 width/layer in Properties. Other board edits work beside arcs too, including
 footprint moves, zones, graphics, rules, board setup and Update PCB. A footprint cannot move
-while an arc ends on one of its pads. Track merging, unrouting, differential pair
-routing, the voltage-drop context and teardrops still refuse boards containing arcs.
+while an arc ends on one of its pads. Track merging, unrouting, the voltage-drop context and teardrops still refuse boards containing arcs.
 [Straight via teardrop intents](../pcb/teardrop-records.md) use a shared
 revision-checked add/remove command with dry-run, per-site rule reports, one
 undo step and native save/reopen. Shared native track and via edits regenerate or
@@ -414,12 +428,13 @@ commands. It survives undo, save/reopen and first-board creation without storing
 a second connectivity graph. [Differential pair records](../formats/net-registry-storage.md#differential-pair-records)
 retain explicit positive and negative net UUIDs and stored review intent.
 [Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
-edit and remove them, with one Undo per change. Pairs do not affect routing yet.
+edit and remove them, with one Undo per change. Route › Pair and `pcb.route_pair` route both nets of a saved pair along the path you give; they do not search for one.
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
-persistent nets, or of signal paths through series parts, with an optional reference member and an absolute or reference-relative
+persistent nets, signal paths through series parts or differential pairs, with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
 named refusals. They are saved in `board.json`. Groups of nets leave the format unchanged;
-a group with a signal path needs `pcbcraft-board/89`, which earlier versions refuse to open.
+a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a pair skew
+limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
 member's length, the target, the deviation and pass/fail, with unmeasurable members
 named. DRC and the router do not use them yet.

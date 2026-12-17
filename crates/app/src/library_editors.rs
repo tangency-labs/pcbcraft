@@ -8,6 +8,8 @@ pub(super) mod editing;
 mod export_tests;
 mod form;
 pub(super) use form::parse_mdeg;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod footprint_model;
 mod io;
 pub(super) mod land_pattern;
 pub(super) mod pin_list;
@@ -81,6 +83,8 @@ struct Document {
     drawing_fill: pcbcraft_engine::library_graphics::Fill,
     array_requested: bool,
     courtyard_requested: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    model_requested: Option<bool>,
     land_pattern_requested: bool,
     details_requested: bool,
     show_courtyard: bool,
@@ -417,6 +421,8 @@ impl Editors {
                 drawing_fill: Default::default(),
                 array_requested: false,
                 courtyard_requested: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                model_requested: None,
                 land_pattern_requested: false,
                 details_requested: false,
                 show_courtyard: true,
@@ -726,6 +732,10 @@ impl Document {
             self.courtyard_summary_section(ui);
             ui.add_space(pcbcraft_chrome::Tokens::get().space_8);
             self.land_pattern_summary_section(ui, &scope);
+            #[cfg(not(target_arch = "wasm32"))]
+            if !expanded {
+                self.model_section(ui, &scope);
+            }
             ui.add_space(pcbcraft_chrome::Tokens::get().space_4);
         }
         let (mut apply, mut reset) = (false, false);
