@@ -323,8 +323,10 @@ fn via_table_parses_and_sorts_by_utilization_and_current() {
     let by_current = sorted_vias(&rows, ViaSort::Current);
     assert_eq!(by_current[0].object, large_id);
     assert_eq!(by_current[1].object, small_id);
-    // Reversed utilization bounds are rejected.
-    assert!(ViaRow::parse(wire(small_id, 300_000, "1.6", "1.452", "2.094", 1.2, 0.8, ViaStatus::Exceeded)).is_err());
+    // The optimistic run can have higher utilization. Only the display orders the ratios.
+    let row = ViaRow::parse(wire(small_id, 300_000, "1.6", "1.452", "2.094", 1.2, 0.8, ViaStatus::Straddles)).unwrap();
+    assert_eq!((row.util_low, row.util_high), (0.8, 1.2));
+    assert!(ViaRow::parse(wire(small_id, 300_000, "1.6", "1.452", "2.094", 1.2, -0.8, ViaStatus::Straddles)).is_err());
 }
 
 /// The Voltage Drop card renders the Via current table for a parallel via array,

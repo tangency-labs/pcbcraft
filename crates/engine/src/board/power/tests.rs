@@ -12,6 +12,45 @@ fn close(actual: f64, expected: f64) -> bool {
     (actual - expected).abs() <= expected.abs() * TOLERANCE
 }
 
+/// Exercise the report independently of the solver: a branch can carry more
+/// current relative to capacity in the thick-plating run than in the thin one.
+#[test]
+fn via_utilization_keeps_the_plating_run_in_rows_and_findings() {
+    use voltage_drop::graph::{EdgeKind, GraphEdge, RoutedGraph};
+
+    let object = Uuid::from_u128(1);
+    let graph = RoutedGraph {
+        node_count: 2,
+        edges: vec![GraphEdge {
+            from: 0,
+            to: 1,
+            pessimistic_ohm: 0.002,
+            optimistic_ohm: 0.001,
+            object,
+            kind: EdgeKind::ViaBarrel,
+            layer: Uuid::from_u128(2),
+            barrel_to: Some(Uuid::from_u128(3)),
+        }],
+        pads: BTreeMap::new(),
+        via_drills_nm: BTreeMap::from([(object, 300_000)]),
+        refusals: vec![],
+        reasons: vec![],
+    };
+    let voltage_drop::BarrelCapacity::Range { pessimistic_a, optimistic_a } = voltage_drop::via_barrel_capacity_bounds_a(300_000, 10.0) else {
+        panic!("expected a feasible barrel");
+    };
+    let flow = |amps| voltage_drop::Flow { edge_currents_a: vec![amps], load_drops_v: vec![] };
+    for (ratio, status) in [(0.8, "straddles"), (1.1, "exceeded")] {
+        let (rows, findings) = build_via_current_table(&graph, &flow(pessimistic_a * ratio), &flow(optimistic_a * 1.5), 10.0);
+        assert_eq!(rows[0]["status"], status);
+        let utilization = &rows[0]["utilization"];
+        assert!(close(utilization["optimistic"].as_f64().unwrap(), 1.5));
+        assert!(close(utilization["pessimistic"].as_f64().unwrap(), ratio));
+        assert_eq!(&findings[0]["detail"]["utilization"], utilization);
+        assert!(findings[0]["message"].as_str().unwrap().contains("150% of optimistic"));
+    }
+}
+
 /// A 0.5 mm wide, 35 µm thick outer trace at a 10 K rise carries about
 /// 1.447 A: area ≈ 27.125 mil², 10^0.44 ≈ 2.7542, 27.125^0.725 ≈ 10.945.
 #[test]

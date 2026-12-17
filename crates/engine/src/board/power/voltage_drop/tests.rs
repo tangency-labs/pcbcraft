@@ -205,5 +205,13 @@ fn solve_network_handles_zero_ohm_series_and_refuses_parallel_shorts() {
     assert!((flow.load_drops_v[0] - 2.0).abs() < 1e-12);
 
     let parallel_zero = [net_edge(0, 1, 0.0, true), net_edge(0, 1, 0.0, true)];
-    assert_eq!(solve_network(2, &parallel_zero, 0, &[load(1, 1.0)]).unwrap_err(), FlowError::ParallelPaths);
+    assert_eq!(solve_network(2, &parallel_zero, 0, &[load(1, 1.0)]).unwrap_err(), FlowError::DegenerateNetwork);
+}
+
+#[test]
+fn invalid_resistance_is_not_a_parallel_copper_loop() {
+    for resistance in [-1.0, f64::NAN, f64::INFINITY] {
+        let edges = [net_edge(0, 1, resistance, true)];
+        assert_eq!(solve_network(2, &edges, 0, &[load(1, 1.0)]).unwrap_err(), FlowError::DegenerateNetwork);
+    }
 }

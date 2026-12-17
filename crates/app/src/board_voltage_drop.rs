@@ -394,10 +394,11 @@ impl ViaRow {
     fn parse(wire: ViaWire) -> Result<Self, String> {
         let (current_low_a, current_high_a) = wire.current_a.ordered()?;
         let capacity_a = wire.capacity_a.range()?;
-        let (util_low, util_high) = (wire.utilization.optimistic, wire.utilization.pessimistic);
-        if !util_low.is_finite() || !util_high.is_finite() || util_low < 0. || util_high < util_low {
+        let FloatBounds { optimistic, pessimistic } = wire.utilization;
+        if !optimistic.is_finite() || !pessimistic.is_finite() || optimistic < 0. || pessimistic < 0. {
             return Err("Invalid via utilization bounds.".into());
         }
+        let (util_low, util_high) = (optimistic.min(pessimistic), optimistic.max(pessimistic));
         let (share_low, share_high) = match wire.share {
             Some(share) => {
                 if !share.optimistic.is_finite() || !share.pessimistic.is_finite() || share.optimistic < 0. || share.pessimistic < 0. {
@@ -964,14 +965,16 @@ fn results(
         });
         let exceeded = report.vias.iter().filter(|row| row.status == ViaStatus::Exceeded).count();
         let straddles = report.vias.iter().filter(|row| row.status == ViaStatus::Straddles).count();
+        let listed = report.vias.len();
+        if exceeded > 0 {
+            ui.label(shell::error(format!("{listed} listed via(s) · {exceeded} over barrel limit")));
+        } else if straddles > 0 {
+            ui.label(shell::dim(format!("{listed} listed via(s) · {straddles} straddle plating limit")));
+        } else {
+            ui.label(shell::dim(format!("{listed} listed via(s) · within barrel limits")));
+        }
         if report.vias_omitted > 0 {
             ui.label(shell::dim(format!("{} vias not listed.", report.vias_omitted)));
-        } else if exceeded > 0 {
-            ui.label(shell::error(format!("{} via(s) · {} over barrel limit", report.vias.len(), exceeded)));
-        } else if straddles > 0 {
-            ui.label(shell::dim(format!("{} via(s) · {} straddle plating limit", report.vias.len(), straddles)));
-        } else {
-            ui.label(shell::dim(format!("{} via(s) · within barrel limits", report.vias.len())));
         }
         let ordered = sorted_vias(&report.vias, *via_sort);
         let via_scope = format!("{scope}:vias");

@@ -64,7 +64,8 @@ against the IPC-2221 external-layer ampacity relationship
 `I = 0.048 · ΔT^0.44 · A_mil^0.725` over its annular copper cross-section
 `A = π · t · (d − t)` across the same 20–35 µm plating range, reporting
 `within`, `straddles`, or `exceeded` status and emitting a `via_current` finding
-when the current exceeds the barrel's pessimistic (20 µm) capacity. Drills at or
+when either plating run's current exceeds its own barrel capacity. One run over
+its limit means `straddles`; both over means `exceeded`. Drills at or
 below twice the plating ceiling cannot carry the published range without
 plugging and report an unsupported barrel instead of a guessed one; the plating
 range follows published fabrication norms such as the
@@ -79,11 +80,12 @@ bounds, reporting each via's current share of its parallel transition in the
 `vias` table sorted worst-utilization-first. The model's boundaries are explicit,
 never silent:
 
-- **Same-layer parallel copper paths** — two parallel routes on the same layer,
-  shallow fan-outs that overlap, collinear tracks overlapping over a length, or
-  arcs overlapping along one circle — share current in a way that requires a
-  full planar mesh, and the net reports `unsupported` with that reason. Parallel
-  layer-change vias whose non-via copper forms a forest are solved.
+- **Copper loops without via barrels** are `unsupported`. These include
+  parallel routes on one layer and tracks on different layers joined by
+  through-hole pads. Overlapping fan-outs, collinear tracks that overlap over a
+  length and arcs overlapping along one circle can also create parallel paths.
+  Parallel layer-change vias are solved when removing the via barrels leaves
+  no copper loops in the source's connected component.
 - **Zone copper** joins as an ideal equipotential node through the fill's
   contact lists; fill the zones before analyzing — authored zones without a
   current fill are named as a reason rather than reported as unreachable pads.

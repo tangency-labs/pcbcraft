@@ -628,7 +628,15 @@ impl Session {
                 }
                 Err(voltage_drop::FlowError::ParallelPaths) => (
                     "unsupported",
-                    Some(vec!["parallel copper paths on the same layer share current and cannot be split".to_owned()]),
+                    Some(vec!["parallel copper paths form a loop without via barrels that the solver cannot split".to_owned()]),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                Err(voltage_drop::FlowError::DegenerateNetwork) => (
+                    "unsupported",
+                    Some(vec!["the resistive network is invalid or degenerate; branch currents cannot be determined".to_owned()]),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -800,7 +808,8 @@ fn build_via_current_table(
         share: Option<(f64, f64)>,
         cap_pess: f64,
         cap_opt: f64,
-        util_low: f64,
+        u_opt: f64,
+        u_pess: f64,
         util_high: f64,
         status: &'static str,
     }
@@ -843,7 +852,8 @@ fn build_via_current_table(
             share,
             cap_pess,
             cap_opt,
-            util_low,
+            u_opt,
+            u_pess,
             util_high,
             status,
         });
@@ -862,26 +872,16 @@ fn build_via_current_table(
             None => Value::Null,
         };
         if rec.util_high > 1.0 {
-            let message = if rec.status == "exceeded" {
-                format!(
-                    "Via {} carries {:.3} A ({:.0}% of optimistic {:.3} A barrel limit at {:.0} K rise).",
-                    rec.id,
-                    rec.i_opt,
-                    rec.util_low * 100.0,
-                    rec.cap_opt,
-                    rise_k,
-                )
+            let (bound, current, capacity, utilization) = if rec.u_opt > 1.0 {
+                ("optimistic", rec.i_opt, rec.cap_opt, rec.u_opt)
             } else {
-                format!(
-                    "Via {} carries {:.3} A, straddling its {:.3}–{:.3} A barrel limit at {:.0} K rise ({:.0}% of pessimistic limit).",
-                    rec.id,
-                    rec.i_pess,
-                    rec.cap_pess,
-                    rec.cap_opt,
-                    rise_k,
-                    rec.util_high * 100.0,
-                )
+                ("pessimistic", rec.i_pess, rec.cap_pess, rec.u_pess)
             };
+            let message = format!(
+                "Via {} carries {current:.3} A ({:.0}% of {bound} {capacity:.3} A barrel limit at {rise_k:.0} K rise).",
+                rec.id,
+                utilization * 100.0,
+            );
             findings.push(json!({
                 "kind": "via_current",
                 "message": message,
@@ -892,7 +892,7 @@ fn build_via_current_table(
                     "parallel_vias": rec.parallel_vias,
                     "current_a": {"optimistic": rec.i_opt, "pessimistic": rec.i_pess},
                     "capacity_a": {"pessimistic": rec.cap_pess, "optimistic": rec.cap_opt},
-                    "utilization": {"optimistic": rec.util_low, "pessimistic": rec.util_high},
+                    "utilization": {"optimistic": rec.u_opt, "pessimistic": rec.u_pess},
                     "share": share_json
                 }
             }));
@@ -913,8 +913,8 @@ fn build_via_current_table(
                 "optimistic": {"value": format!("{}", rec.cap_opt), "unit": "A"}
             },
             "utilization": {
-                "optimistic": rec.util_low,
-                "pessimistic": rec.util_high
+                "optimistic": rec.u_opt,
+                "pessimistic": rec.u_pess
             },
             "status": rec.status
         }));
