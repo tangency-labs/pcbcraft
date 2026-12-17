@@ -145,3 +145,50 @@ fn a_long_build_note_keeps_clear_of_the_title_block() {
     assert!(lines.iter().all(|line| (line[0] - lines[0][0]).abs() < 1e-3), "{lines:?}");
     assert!(lines[0][1] > lines[1][1] && lines[1][1] > lines[2][1], "the last line is lowest: {lines:?}");
 }
+
+/// A net label name and the sheet Title that refer to a part print the variant's value, as the
+/// part's own Value field does, so one reference never prints two values on a page.
+#[test]
+fn labels_and_the_frame_resolve_through_the_variant() {
+    use crate::{CREATE_VARIANT, SET_VARIANT_OVERRIDES, schematic_pdf::tests::text_runs};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Power stage"})).unwrap();
+    let apply = |s: &mut Session, command: &str, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(command, &params).unwrap();
+    };
+    apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    let (part, reference) = s.project().unwrap().components().next().map(|part| (part.id(), part.reference().to_owned())).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    apply(&mut s, crate::sheets::page::SET_PAGE, json!({"sheet":sheet.id(),"paper":"a4","orientation":"landscape"}));
+    apply(&mut s, crate::net_labels::ADD, json!({"name":format!("N_${{{reference}:VALUE}}"),"style":"local","x_nm":0,"y_nm":20_320_000}));
+    apply(&mut s, crate::parameters::SET, json!({"scope":"sheet","sheet":sheet.id(),"name":"Title","value":format!("Load ${{{reference}:VALUE}}")}));
+    let variant = uuid::Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0004);
+    apply(&mut s, CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
+    apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":variant,"overrides":{part.clone():{"value":"4.7k"}}}));
+    let texts = |s: &mut Session, params: Value| -> Vec<String> {
+        let bytes = pdf(s, params).1;
+        let objects = objects(&bytes);
+        text_runs(&objects, kids(&objects)[0]).into_iter().map(|(text, _)| text).collect()
+    };
+    let (plain, lite) = (texts(&mut s, json!({})), texts(&mut s, json!({"variant":variant})));
+    for shown in ["N_4.7k", "Load 4.7k"] {
+        assert!(lite.iter().any(|line| line.contains(shown)), "{shown}: {lite:?}");
+        assert!(!plain.iter().any(|line| line.contains(shown)), "{shown}: {plain:?}");
+    }
+}
+
+/// The build note prints a variant name as typed, even one that would read as text markup.
+#[test]
+fn the_build_note_prints_the_variant_name_as_typed() {
+    use crate::{CREATE_VARIANT, schematic_pdf::tests::text_runs};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Power stage"})).unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let variant = uuid::Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0005);
+    s.apply(CREATE_VARIANT, &json!({"variant":variant,"name":"_{}","expected_revision":s.revision()})).unwrap();
+    let bytes = pdf(&mut s, json!({"variant":variant})).1;
+    let objects = objects(&bytes);
+    let runs = text_runs(&objects, kids(&objects)[0]);
+    assert!(runs.iter().any(|(text, _)| text == "Variant: _{}."), "{runs:?}");
+}

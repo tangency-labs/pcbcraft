@@ -88,8 +88,9 @@ A part that the printed build does not fit is crossed out, and a note in the
 lower left corner of its sheet says what the cross means. In Base these are the
 parts with **Do not populate**. A variant prints the values and fields it
 overrides or takes from a substituted part, and its name stands on every page.
-Field and text references to a part, such as `${VALUE}` or `${R1:VALUE}`, show
-the printed build's values too.
+References to a part, such as `${VALUE}` or `${R1:VALUE}`, show the printed
+build's values too: in fields, text notes, label and sheet pin names, and the
+frame. The variant name in the note prints as typed, not as formatted text.
 
 ## Print styles
 

@@ -152,6 +152,10 @@ fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccur
 /// Render the saved paper, frame and geometry with print colours. Project export supplies its
 /// occurrence's one-based page number and page count, and resolved link targets; addressed
 /// export keeps the editor frame values and draws no links.
+///
+/// With a variant, every text that can refer to a part (frame, symbol fields, label and pin names,
+/// text notes) resolves through that build's part values. Wiring, page references and links stay
+/// those of the authored sheet.
 fn draw_page(
     sheet: &Project,
     output_page: Option<(usize, usize)>,
@@ -160,9 +164,12 @@ fn draw_page(
 ) -> Result<pdf::Page, PdfError> {
     let style = print.style;
     let paper = sheet.page().ok_or(PdfError::MissingPaper)?;
+    // Text that refers to a part resolves to the printed build's values.
+    let applied = print.variant.map(|variant| variant.applied(sheet)).transpose().map_err(|_| PdfError::UnusableVariant)?;
+    let resolver = applied.as_ref().unwrap_or(sheet);
     let frame = match output_page {
-        Some((page, pages)) => paper.frame(&|text| sheet.resolve_text_for_output_page(sheet.sheet_target(), text, page, pages)),
-        None => sheet.frame().ok_or(PdfError::MissingPaper)?,
+        Some((page, pages)) => paper.frame(&|text| resolver.resolve_text_for_output_page(sheet.sheet_target(), text, page, pages)),
+        None => resolver.frame().ok_or(PdfError::MissingPaper)?,
     };
     let mut page = Drawing::new(paper);
     for line in frame.lines {
@@ -190,9 +197,6 @@ fn draw_page(
     if style == PrintStyle::Color {
         page.pdf.set_ink(SYMBOL_INK);
     }
-    // Text that refers to a part resolves to the printed build's values.
-    let applied = print.variant.map(|variant| variant.applied(sheet)).transpose().map_err(|_| PdfError::UnusableVariant)?;
-    let resolver = applied.as_ref().unwrap_or(sheet);
     let mut crossed = false;
     for symbol in sheet.symbols() {
         crossed |= draw_symbol(sheet, resolver, &mut page, symbol, print.variant)?;
@@ -200,7 +204,7 @@ fn draw_page(
     if style == PrintStyle::Color {
         page.pdf.set_ink(LABEL_INK);
     }
-    draw_labels(sheet, &mut page, nav)?;
+    draw_labels(sheet, resolver, &mut page, nav)?;
     draw_texts(resolver, &mut page)?;
     draw_build(&mut page, paper, print, crossed)?;
     Ok(page.pdf)
@@ -295,6 +299,11 @@ impl Drawing {
                 .fold((i64::MAX, i64::MIN), |(lo, hi), p| (lo.min(p.x_nm), hi.max(p.x_nm)));
             return Ok(if left <= right { right - left } else { 0 });
         }
+        self.literal_text_width(height, text)
+    }
+
+    /// Measure `text` as printed characters, without reading markup in it.
+    fn literal_text_width(&mut self, height: i64, text: &str) -> Result<i64, PdfError> {
         Ok((self.pdf.text_width(pt(height), text)? / PT_PER_NM).ceil() as i64)
     }
 
@@ -314,6 +323,12 @@ impl Drawing {
             let logical: String = pcbcraft_text::runs(text).iter().map(|run| run.text).collect();
             return self.pdf.searchable_text(self.point(at), pt(height), f64::from(degrees).to_radians(), align, &logical);
         }
+        self.literal_text(at, height, degrees, align, text)
+    }
+
+    /// Write `text` as printed characters, as [`Self::text`] without reading markup, for generated
+    /// text such as names that must print as typed.
+    fn literal_text(&mut self, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
         self.pdf.text(self.point(at), pt(height), f64::from(degrees).to_radians(), align, text)
     }
 
@@ -475,7 +490,8 @@ fn draw_symbol(
 ///
 /// The note keeps left of the frame's title block when that reaches its height, or else of the
 /// border. It wraps at spaces, its last line lowest, and prints smaller when a line still does not
-/// fit, as a long variant name without spaces might.
+/// fit, as a long variant name without spaces might. The note prints as typed: markup characters in
+/// a variant name are not read as formatting.
 fn draw_build(page: &mut Drawing, paper: Page, print: Print, crossed: bool) -> Result<(), PdfError> {
     let variant = print.variant.map(|variant| format!("Variant: {}.", variant.name));
     let cross = crossed.then(|| "Crossed-out parts are not fitted.".to_owned());
@@ -495,7 +511,7 @@ fn draw_build(page: &mut Drawing, paper: Page, print: Print, crossed: bool) -> R
     for word in note.split(' ') {
         if let Some(last) = lines.last_mut() {
             let joined = format!("{last} {word}");
-            if page.text_width(LABEL_NM, &joined)? <= width {
+            if page.literal_text_width(LABEL_NM, &joined)? <= width {
                 *last = joined;
                 continue;
             }
@@ -504,12 +520,12 @@ fn draw_build(page: &mut Drawing, paper: Page, print: Print, crossed: bool) -> R
     }
     let mut widest = 0;
     for line in &lines {
-        widest = widest.max(page.text_width(LABEL_NM, line)?);
+        widest = widest.max(page.literal_text_width(LABEL_NM, line)?);
     }
     let height = if widest > width { (LABEL_NM as i128 * width as i128 / widest as i128) as i64 } else { LABEL_NM };
     let spacing = height * 3 / 2;
     for (row, line) in lines.iter().rev().enumerate() {
-        page.text(Point { x_nm: left, y_nm: bottom - row as i64 * spacing }, height, 0, TextAlign::Start, line)?;
+        page.literal_text(Point { x_nm: left, y_nm: bottom - row as i64 * spacing }, height, 0, TextAlign::Start, line)?;
     }
     Ok(())
 }
@@ -587,7 +603,10 @@ fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, knock
 /// attach only resolved destinations; hidden global label text does not remove the drawn
 /// linkable symbol. Page references follow the labels and pins when the project shows them,
 /// with the export's own page numbers in a project export.
-fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Navigation, usize)>) -> Result<(), PdfError> {
+///
+/// Names that refer to a part resolve through `names`, the sheet with the printed build's part
+/// values, while geometry, page references and links come from `sheet`.
+fn draw_labels(sheet: &Project, names: &Project, page: &mut Drawing, nav: Option<(&navigation::Navigation, usize)>) -> Result<(), PdfError> {
     let browser = sheet.page_reference_settings().filter(|_| nav.is_none()).map(|_| sheet.page_references());
     let references = nav.and_then(|(nav, _)| nav.references.as_ref()).or(browser.as_deref());
     let references = references.zip(sheet.page_reference_settings().map(|settings| settings.limit));
@@ -622,9 +641,9 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
             page.path([pose(7 * unit, 4 * unit), pose(13 * unit, -4 * unit)], STROKE_NM, false, Fill::None);
         }
         let shown = if layout.show_name {
-            format!("Net name: {}", sheet.resolved_net_name(&label.name))
+            format!("Net name: {}", names.resolved_net_name(&label.name))
         } else {
-            sheet.resolved_net_name(&label.name).into_owned()
+            names.resolved_net_name(&label.name).into_owned()
         };
         let at = if global {
             let h = layout.height_nm.max(LABEL_NM);
@@ -657,9 +676,9 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
         let (dx, align) = if label.direction.right() { (GRID_NM / 2, TextAlign::Start) } else { (-GRID_NM / 2, TextAlign::End) };
         let wing = GRID_NM / 4;
         page.path([add(label.at, dx, -wing), label.at, add(label.at, dx, wing)], STROKE_NM, false, Fill::None);
-        page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &sheet.resolved_net_name(&label.name))?;
+        page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &names.resolved_net_name(&label.name))?;
         // Cover the marker and the name on whichever side the direction puts it.
-        let width = page.text_width(LABEL_NM, &sheet.resolved_net_name(&label.name))?;
+        let width = page.text_width(LABEL_NM, &names.resolved_net_name(&label.name))?;
         let end = dx + dx / 2 + dx.signum() * width;
         if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::Label(label.id))) {
             page.link(add(label.at, 0, -LABEL_NM), add(label.at, end, LABEL_NM), destination);
@@ -686,7 +705,7 @@ fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Na
                 PinEdge::Bottom => (0, -GRID_NM, along, -LABEL_NM),
             };
             page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
-            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.resolved_sheet_pin_name(block, &pin.label.name))?;
+            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &names.resolved_sheet_pin_name(block, &pin.label.name))?;
             let (offset, degrees, align) = crate::page_references::beside_pin(pin.edge);
             refer(page, WireEndpoint::SheetPin(pin.label.id), add(pin.at, offset.x_nm, offset.y_nm), (degrees, align))?;
         }
