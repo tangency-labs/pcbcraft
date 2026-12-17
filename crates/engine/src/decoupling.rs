@@ -269,10 +269,10 @@ pub(crate) fn ties_schema() -> Value {
             "max_distance_nm":{"type":["integer","null"],"minimum":1,"maximum":MAX_CENTER_NM}}}})
 }
 
-/// Accept a nonempty list in the shape of [`ties_schema`]; [`Session::edit_decoupling`] checks the
-/// components and pins.
+/// Accept a list of 1 to [`MAX_TIES`] objects. [`Session::edit_decoupling`] reads each row against
+/// [`ties_schema`] and checks its components and pins, so a refusal names the row.
 pub(crate) fn valid_ties(value: &Value) -> bool {
-    value.as_array().is_some_and(|rows| (1..=MAX_TIES).contains(&rows.len())) && Vec::<Request>::deserialize(value).is_ok()
+    value.as_array().is_some_and(|rows| (1..=MAX_TIES).contains(&rows.len()) && rows.iter().all(Value::is_object))
 }
 
 /// One end of a measured tie.
@@ -499,7 +499,8 @@ impl<'a> BoardView<'a> {
             let name = &row.capacitor_reference;
             let mut push = |kind, message, at, items| found.push(Violation { kind, message, at, items, nets: Vec::new() });
             let own = || vec![footprint.id.clone()];
-            if !row.missing_pins.is_empty() {
+            // A part that is not placed yet gives no finding, also for its missing pins.
+            if !row.missing_pins.is_empty() && !matches!(row.state, State::NotPlaced) {
                 let (noun, part) = (if row.missing_pins.len() == 1 { "pin" } else { "pins" }, row.part_reference.as_deref().unwrap_or_default());
                 let message = format!("{name} is tied to {noun} {} of {part}, which the part does not have", row.missing_pins.join(", "));
                 push(Kind::DecouplingUnavailable, message, footprint.position, own());
@@ -569,8 +570,9 @@ impl Project {
 
 impl Session {
     /// Apply [`EDIT`]: removals first, then the new ties, then the default limit. The whole request
-    /// is refused, naming the row, when a component is unknown, a pin does not exist on the part,
-    /// a capacitor is listed twice or a removed one has no tie. An unchanged result and a dry run add
+    /// is refused, naming the row, when a row is malformed, a component is unknown, a pin is
+    /// listed twice or does not exist on the part, a distance is out of range, a capacitor is
+    /// listed twice or a removed one has no tie. An unchanged result and a dry run add
     /// no history. A change to a project opened from older storage adopts current storage in the
     /// same undo step, as placing a current symbol does.
     pub(crate) fn edit_decoupling(&mut self, params: &Value) -> Result<Value, CommandError> {
@@ -594,19 +596,30 @@ impl Session {
             }
             next.remove(part.ordinal).ok_or_else(|| invalid(format!("{key}: {} has no decoupling tie", part.reference())))?;
         }
-        let requests = params.get("ties").map(Vec::<Request>::deserialize).transpose().map_err(|error| invalid(format!("ties: {error}")))?;
-        for (index, request) in requests.into_iter().flatten().enumerate() {
+        let rows = params.get("ties").map(|rows| rows.as_array().ok_or_else(|| invalid("ties: give a list of ties".into()))).transpose()?;
+        for (index, row) in rows.into_iter().flatten().enumerate() {
             let key = format!("ties[{index}]");
+            // Each row is read and checked on its own so a refusal names it.
+            let request = Request::deserialize(row).map_err(|error| invalid(format!("{key}: {error}")))?;
             let (capacitor, part) = (component(&key, &request.capacitor)?, component(&key, &request.part)?);
             if !seen.insert(capacitor.ordinal) {
                 return Err(invalid(format!("{key}: {} is listed twice", capacitor.reference())));
             }
+            if request.pins.is_empty() || request.pins.len() > MAX_PINS || !request.pins.iter().all(|pin| valid_pin(pin)) {
+                return Err(invalid(format!("{key}: name 1 to {MAX_PINS} pin numbers")));
+            }
+            let mut listed = BTreeSet::new();
+            if let Some(pin) = request.pins.iter().find(|pin| !listed.insert(pin.as_str())) {
+                return Err(invalid(format!("{key}: pin {pin} is listed twice")));
+            }
             if let Some(pin) = request.pins.iter().find(|pin| part.definition.pin_index(pin).is_none()) {
                 return Err(invalid(format!("{key}: {} has no pin {pin}", part.reference())));
             }
+            if request.max_distance_nm.is_some_and(|limit| !(1..=MAX_CENTER_NM).contains(&limit)) {
+                return Err(invalid(format!("{key}: a decoupling distance is from 1 to {MAX_CENTER_NM} nm")));
+            }
             let mut pins = request.pins;
             pins.sort();
-            pins.dedup();
             next.set(Tie { capacitor: capacitor.ordinal, part: part.ordinal, pins, max_distance_nm: request.max_distance_nm });
         }
         if let Some(limit) = params.get("default_max_distance_nm") {
