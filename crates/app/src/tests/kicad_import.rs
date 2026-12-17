@@ -345,6 +345,30 @@ fn desktop_embeds_step_only_for_the_selected_import() {
           (model "${KICAD10_3DMODEL_DIR}/body.step")))"#,
     )
     .unwrap();
+    // Use the same stock override without opting in to copying.
+    let mut linked = harness();
+    linked.state_mut().automation.observing = true;
+    linked.state_mut().preferences.kicad_step_directory = source.path().display().to_string();
+    linked.state_mut().files.kicad_import_source = Some(board.clone());
+    linked.state_mut().pick_kicad_source();
+    linked.run();
+    assert_handle(&mut linked, "file:import:kicad:browse");
+    click_handle(&mut linked, "file:import:kicad:choose");
+    finish_file(&mut linked);
+    let inventory = linked.state().project_library_inventory().unwrap();
+    let entry = inventory.entries().find(|entry| entry.item.model().is_some()).unwrap();
+    assert!(linked.state().session.project().unwrap().linked_step_bytes(&entry.item.model().unwrap()).is_some());
+    let project = linked.state().session.snapshot().unwrap();
+    assert!(!project.placed_models()[0].is_embedded());
+    let output = source.path().join("Linked.pc");
+    std::fs::write(&output, pcbcraft_engine::persistence::encode_packed(project).unwrap()).unwrap();
+    let mut reopened = harness();
+    let ctx = reopened.ctx.clone();
+    let revision = reopened.state().session.revision();
+    reopened.state_mut().files.model_directory = source.path().display().to_string();
+    reopened.state_mut().files.open_startup_path(output, revision, &ctx).unwrap();
+    finish_file(&mut reopened);
+    assert_eq!(reopened.state().session.project().unwrap().placed_models().len(), 1);
     let mut h = harness();
     h.state_mut().automation.observing = true;
     h.state_mut().preferences.kicad_step_directory = source.path().display().to_string();

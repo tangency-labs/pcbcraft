@@ -57,7 +57,7 @@ impl Folders {
         self.picker = None;
     }
 
-    pub(super) fn field(&mut self, ui: &mut egui::Ui, directory: &mut String, embed: bool) -> bool {
+    pub(super) fn field(&mut self, ui: &mut egui::Ui, directory: &mut String) -> bool {
         let t = pcbcraft_chrome::Tokens::get();
         let label = ui.label("KiCad 3D model folder path (optional)");
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), t.control_height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -78,7 +78,7 @@ impl Folders {
         let error = self.error;
         let mut message = " ";
         let mut detail = "";
-        if embed && directory.trim().is_empty() {
+        if directory.trim().is_empty() {
             (message, detail) = self.automatic(ui.ctx());
         }
         let line = if !valid {

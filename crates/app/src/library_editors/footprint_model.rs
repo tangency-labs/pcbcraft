@@ -106,10 +106,21 @@ impl PcbApp {
         default_step::replace(&mut assets, &mut imported_body_models, record.as_ref().map(|(r, a)| (r.as_ref(), *a)))?;
         if local && let Some((record, _)) = record {
             let asset = assets.last_mut().ok_or("Missing STEP asset.")?;
-            asset.path = format!("assets/{}.step", record.geometry.sha256);
-            asset.storage = pcbcraft_engine::board::footprint_assets::Storage::Packaged;
             let body = imported_body_models.last_mut().ok_or("Missing STEP body.")?;
-            body.source_path = Some(record.name.clone());
+            let project = self.session.project().ok_or("Project closed.")?;
+            if project.embedded_model_bytes(&record).is_some() {
+                asset.path = format!("assets/{}.step", record.geometry.sha256);
+                asset.storage = pcbcraft_engine::board::footprint_assets::Storage::Packaged;
+                body.source_path = Some(record.name.clone());
+            } else {
+                // Preserve the external binding even when the source is temporarily offline.
+                let source = project
+                    .linked_step_sources()
+                    .into_iter()
+                    .find(|(_, hash, _)| hash == &asset.sha256)
+                    .ok_or("No linked STEP source for this model.")?;
+                body.source_path = Some(source.0);
+            }
             if let Some(r) = &mut body.rotation_mdeg {
                 (r.x, r.y, r.z) = (inverse(r.x), inverse(r.y), inverse(r.z));
             }
@@ -214,8 +225,8 @@ fn project_binding(fp: &FootprintDefinition, inv: &sources::inventory::Inventory
     {
         return Err("This model has appearance settings that the chooser cannot preserve.".into());
     }
-    let asset = fp.assets.iter().find(|a| Some(&a.id) == body.asset.as_ref()).ok_or("Footprint model has no embedded file.")?;
-    let model = inv.entries().filter_map(|e| e.item.model()).find(|m| m.geometry.sha256 == asset.sha256).ok_or("Embedded model unavailable.")?;
+    let asset = fp.assets.iter().find(|a| Some(&a.id) == body.asset.as_ref()).ok_or("Footprint model has no file binding.")?;
+    let model = inv.entries().filter_map(|e| e.item.model()).find(|m| m.geometry.sha256 == asset.sha256).ok_or("Project model unavailable.")?;
     let rotation_mdeg =
         body.rotation_mdeg.map(|r| pcbcraft_engine::library::parts::RotationMdeg { x: inverse(r.x), y: inverse(r.y), z: inverse(r.z) });
     Ok((label(&model.reference()), Some(Alignment { offset: body.offset, rotation_mdeg })))

@@ -42,13 +42,15 @@ impl PcbApp {
             let t = pcbcraft_chrome::Tokens::get();
             controls::named_checkbox(ui, &mut embed, "Embed STEP models", "file:import:kicad:embed");
             ui.label(
-                egui::RichText::new("Embedding reads configured folders, including network shares. Only include models you have permission to copy.")
-                    .color(t.text_dim),
+                egui::RichText::new(
+                    "Models stay linked unless embedded. Configured folders may include network shares. Only embed models you may copy.",
+                )
+                .color(t.text_dim),
             );
             ui.add_space(t.space_8);
             let valid = ui
-                .add_enabled_ui(embed && !folders.picking(), |ui| {
-                    let valid = folders.field(ui, &mut directory, embed);
+                .add_enabled_ui(!folders.picking(), |ui| {
+                    let valid = folders.field(ui, &mut directory);
                     controls::named_checkbox(ui, &mut remember, "Use this folder by default", "file:import:kicad:remember");
                     valid
                 })
@@ -56,7 +58,7 @@ impl PcbApp {
             ui.add_space(t.space_8);
             ui.separator();
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), t.control_height), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let pick = ui.add_enabled(!folders.picking() && (!embed || valid), controls::action("Choose file…", true));
+                let pick = ui.add_enabled(!folders.picking() && valid, controls::action("Choose file…", true));
                 let dismiss = ui.add(controls::action("Cancel", false));
                 pcbcraft_chrome::automation::publish(ui, &pick, "file:import:kicad:choose");
                 pcbcraft_chrome::automation::publish(ui, &dismiss, "file:import:kicad:cancel");
@@ -72,8 +74,8 @@ impl PcbApp {
             return;
         }
         let path = directory.trim();
-        let options = embed.then(|| pcbcraft_storage::kicad::EmbedStep { directory: (!path.is_empty()).then(|| path.into()) });
-        if let Err(error) = self.begin_kicad_import(KiCadInput::Picker(options, (embed && remember).then(|| path.to_owned())), ctx) {
+        let options = Some(pcbcraft_storage::kicad::ModelOptions { embed, directory: (!path.is_empty()).then(|| path.into()) });
+        if let Err(error) = self.begin_kicad_import(KiCadInput::Picker(options, remember.then(|| path.to_owned())), ctx) {
             self.dialog = Dialog::KiCadImport(Status::Failed(error));
         }
     }

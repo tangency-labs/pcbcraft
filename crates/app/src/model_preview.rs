@@ -347,7 +347,7 @@ impl PcbApp {
     ) -> Result<Input, String> {
         if let Some(id) = project {
             let snapshot = self.session.project().filter(|p| p.id() == id).ok_or("Project changed.")?;
-            if let Some(bytes) = snapshot.embedded_model_bytes(&record) {
+            if let Some(bytes) = snapshot.embedded_model_bytes(&record).or_else(|| snapshot.linked_step_bytes(&record)) {
                 return Ok(Input { source: format!("project:{id}"), root: PathBuf::new(), embedded: Some(bytes), key, record, package });
             }
         }

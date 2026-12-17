@@ -1780,6 +1780,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         board: Arc::default(),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        linked_steps: Arc::default(),
         model_storage: Arc::default(),
         rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),

@@ -131,6 +131,8 @@ impl ReadCache {
 enum Bytes {
     /// Verified embedded bytes the project carries.
     Embedded(Arc<[u8]>),
+    /// Verified for this session and omitted from saves.
+    Linked(Arc<[u8]>),
     /// Whatever an installed library supplies, verified when the job reads it.
     Library,
 }
@@ -182,7 +184,7 @@ impl PlacedModel {
     /// are verified against this exact record every time they are requested.
     pub fn read(&self, catalog: &Catalog) -> Result<Arc<[u8]>, ModelAssetError> {
         match &self.bytes {
-            Bytes::Embedded(bytes) => Ok(Arc::clone(bytes)),
+            Bytes::Embedded(bytes) | Bytes::Linked(bytes) => Ok(Arc::clone(bytes)),
             Bytes::Library => catalog.verified_model_asset(&self.record),
         }
     }
@@ -202,18 +204,18 @@ pub struct Job {
 
 /// Adapt an already verified footprint payload for the shared STEP reader. This transient
 /// identity grants no library publication rights and never opens the source locator.
-pub(crate) fn packaged_record(asset: &super::footprint_assets::Asset, size: usize) -> ModelRecord {
+pub(crate) fn imported_record(asset: &super::footprint_assets::Asset, size: u64) -> ModelRecord {
     use crate::library::parts::{Geometry, GeometryKind, MODEL_FORMAT};
     ModelRecord {
         format: MODEL_FORMAT.into(),
-        library: "packaged-step".into(),
+        library: if asset.storage == super::footprint_assets::Storage::Packaged { "packaged-step" } else { "linked-step" }.into(),
         id: format!("step-{}", &asset.sha256[..32]),
         revision: 1,
-        name: "Packaged STEP".into(),
+        name: "Imported STEP".into(),
         license: "NOASSERTION".into(),
         source: super::definition::Source { kind: "footprint".into(), reference: asset.sha256.clone(), locator: asset.path.clone() },
         redistribution: Redistribution::Unknown,
-        geometry: Geometry { kind: GeometryKind::Step, sha256: asset.sha256.clone(), size_bytes: size as u64 },
+        geometry: Geometry { kind: GeometryKind::Step, sha256: asset.sha256.clone(), size_bytes: size },
         source_frame: None,
     }
 }
@@ -221,31 +223,26 @@ pub(crate) fn packaged_record(asset: &super::footprint_assets::Asset, size: usiz
 impl Project {
     /// Group visible footprint bodies by digest while retaining each independent transform.
     /// A native binding or explicitly selected library default takes precedence.
-    fn place_packaged(
+    fn place_imported(
         &self,
         fp: &super::definition::FootprintDefinition,
         placement: ModelPlacement,
         reads: &mut BTreeMap<ModelGroupKey, PlacedModel>,
-    ) -> bool {
-        let mut placed = false;
+    ) -> Option<ModelMode> {
+        let mut placed = None;
         for body in &fp.imported_body_models {
             use super::footprint_assets::{MediaType, Storage};
             if body.visible == Some(false) || body.opacity_ppm == Some(0) {
                 continue;
             }
-            let Some(asset) =
-                fp.assets.iter().find(|a| a.storage == Storage::Packaged && a.media_type == MediaType::Step && body.asset.as_ref() == Some(&a.id))
-            else {
-                continue;
-            };
-            let Some(bytes) = self.asset_payloads.get(&asset.path) else {
-                continue;
-            };
-            let record = packaged_record(asset, bytes.len());
-            placed = true;
-            let group = reads.entry(ModelGroupKey::new(&record, true)).or_insert_with(|| PlacedModel {
+            let Some(asset) = fp.assets.iter().find(|a| a.media_type == MediaType::Step && body.asset.as_ref() == Some(&a.id)) else { continue };
+            let embedded = asset.storage == Storage::Packaged;
+            let Some(bytes) = (if embedded { self.asset_payloads.get(&asset.path) } else { self.linked_steps.get(&asset.sha256) }) else { continue };
+            let record = imported_record(asset, bytes.len() as u64);
+            placed = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
+            let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
                 record: Arc::new(record),
-                bytes: Bytes::Embedded(bytes.clone()),
+                bytes: if embedded { Bytes::Embedded(bytes.clone()) } else { Bytes::Linked(bytes.clone()) },
                 placements: Vec::new(),
             });
             let rotation_mdeg = body.rotation_mdeg.map(|r| crate::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z });
@@ -253,6 +250,11 @@ impl Project {
             group.placements.push(ModelPlacement { alignment, kicad_rotation: true, scale_ppm: body.scale_ppm, ..placement });
         }
         placed
+    }
+
+    /// External geometry verified for this session is never part of the saved archive.
+    pub fn linked_step_bytes(&self, record: &ModelRecord) -> Option<Arc<[u8]>> {
+        self.linked_steps.get(&record.geometry.sha256).filter(|bytes| bytes.len() as u64 == record.geometry.size_bytes).cloned()
     }
 
     /// Shared, verified bytes for previews of a model pinned in this project.
@@ -333,8 +335,11 @@ impl Project {
                         continue;
                     };
                     let link = super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models);
-                    if include_packaged && link.is_none() && self.place_packaged(fp, placement, &mut reads) {
-                        row.mode = Some(ModelMode::Embed);
+                    if include_packaged
+                        && link.is_none()
+                        && let Some(mode) = self.place_imported(fp, placement, &mut reads)
+                    {
+                        row.mode = Some(mode);
                         rows.push(row);
                         continue;
                     }

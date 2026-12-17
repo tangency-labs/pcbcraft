@@ -183,7 +183,9 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 /// Interrupted folder saves recover under the writer lock before any documents are adopted.
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
     let (project, _) = read_project_with(path, |root| Ok((load(root)?, ())))?;
-    pcbcraft_engine::persistence::prepare_opened(project)
+    let mut project = pcbcraft_engine::persistence::prepare_opened(project)?;
+    kicad::restore_links(&mut project, path, None);
+    Ok(project)
 }
 
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing

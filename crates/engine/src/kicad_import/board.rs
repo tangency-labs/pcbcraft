@@ -803,6 +803,14 @@ fn convert(
                 false
             });
             if !diagnostic_only {
+                imported.report.add(
+                    "footprint models resolved through a KiCad 3D model directory",
+                    definition
+                        .imported_body_models
+                        .iter()
+                        .filter(|body| body.asset.is_some() && body.source_path.as_deref().is_some_and(uses_kicad_model_directory))
+                        .count(),
+                );
                 let unresolved = definition.imported_body_models.iter().filter(|model| model.asset.is_none());
                 let (directory, other): (Vec<_>, Vec<_>) =
                     unresolved.partition(|model| model.source_path.as_deref().is_some_and(uses_kicad_model_directory));

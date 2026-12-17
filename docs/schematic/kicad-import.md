@@ -207,7 +207,7 @@ copper layer order is refused. Missing physical dimensions stay unspecified.
 ### Project library
 
 **Project → KiCad import** groups symbols, footprints, generic parts,
-orderable parts and embedded 3D models by type. For each assigned component,
+orderable parts and linked or embedded 3D models by type. For each assigned component,
 the generic part links the symbol, package and pin map. When the imported
 fields identify both a manufacturer and a part number, an orderable part
 links that purchasing information to the generic part and package. An
@@ -222,8 +222,8 @@ does not change the purchasing fields on placed components.
 
 With **KiCad import** selected, new symbols, footprints and generic parts
 also save to the project. **Edit copy** starts a separate draft for reuse in
-another library. A footprint with one embedded STEP body can switch to another
-embedded model. The chooser leaves multi-body models and unsupported
+another library. A footprint with one STEP body can switch to another
+project model. The chooser leaves multi-body models and unsupported
 appearance settings intact by refusing the edit.
 
 Identical symbols and footprints share a row listing their references under
@@ -237,14 +237,23 @@ if you have permission to copy its models. The project keeps one copy of each
 distinct STEP file, so the 3D view can show the parts after you move the
 project to another computer. Leaving the box unchecked keeps the source
 references and avoids adding model bytes. The CLI and live import command
-also keep references only.
+also link models. PCBcraft records each resolved file’s SHA-256, byte count
+and media type. The import report counts resolved stock references separately.
+
+When you reopen the project, PCBcraft checks linked STEP files against
+their saved identities. It skips missing or changed files and keeps their
+library entries. For relative links, keep the model folders beside the
+archive or inside the native project folder. Stock links use the remembered
+folder or the current machine’s KiCad settings. A one-time override lasts
+only for that import. Home thumbnails use embedded models only.
 
 The importer looks for relative paths and `${KIPRJMOD}` under the board's
 folder. Select **Browse…** or enter an absolute path to override the stock model folder.
 Leave **KiCad 3D model folder path (optional)** blank to discover the paths
 saved in KiCad’s versioned `kicad_common.json` preferences. PCBcraft reads
 absolute paths in `environment.vars` whose names end in `_3DMODEL_DIR`,
-including custom names such as `TEAM_3DMODEL_DIR`. For each name, the newest
+including custom names such as `TEAM_3DMODEL_DIR` only when embedding.
+For each name, the newest
 numbered configuration that defines it takes precedence. If a stock variable
 such as `KICAD9_3DMODEL_DIR` or `KICAD_3DMODEL_DIR` has no saved mapping,
 PCBcraft checks the matching process environment variable.
@@ -260,13 +269,13 @@ parent traversal and symbolic links below the selected roots remain unresolved.
 This also applies to reference-only imports, even for links pointing inside
 the folder. Use a direct path to the file instead.
 
-Open **Project → 3D models** in the library browser to preview embedded
+Open **Project → KiCad import → 3D models** to preview linked or embedded
 files and see which footprints use them. The project lists identical files
 once, while each placement retains its own scale, rotation and offset.
 In the import report, **Expand** makes room for longer entries and
 **Copy report** includes all entries, even those outside the visible area.
 
-Each imported STEP file is limited to 8 MiB. Embedded models share a 256 MiB
+STEP rendering and embedding are limited to 8 MiB per file. Embedded models share a 256 MiB
 project budget separate from reference images. An import also reads at most
 256 MiB of source models, including files on omitted footprints. The report
 counts missing or oversized files as unresolved and continues importing the
@@ -276,7 +285,7 @@ partially transparent bodies render opaque.
 
 Saved projects keep the original references. If a packaged STEP file goes
 missing or fails its hash check, the board still opens without that model.
-Older builds may reject projects saved with embedded footprint models.
+Older builds may reject projects saved with linked or embedded footprint models.
 
 ### Board silkscreen
 

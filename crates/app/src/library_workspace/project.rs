@@ -31,6 +31,12 @@ impl PcbApp {
         {
             return "Embedded";
         }
+        if let Some(model) = item.model()
+            && let Some(project) = self.session.project()
+            && project.linked_model_size(&model.geometry.sha256).is_some()
+        {
+            return if project.linked_step_bytes(&model).is_some() { "Linked" } else { "Linked file missing or changed" };
+        }
         inventory.status(item, self.session.libraries())
     }
     /// Run the shared query only on request; hide stale results after document or catalog changes.

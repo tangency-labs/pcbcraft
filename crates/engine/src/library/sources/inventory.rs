@@ -130,11 +130,20 @@ impl Inventory {
         let retained = project.local_library.footprints().map(|fp| (fp, &unused));
         for (fp, used_by) in pinned.chain(retained) {
             let fp = fp?;
-            for asset in crate::persistence::assets::footprint_models(&fp) {
-                let Some(bytes) = project.asset_payload(&asset.path) else { continue };
+            for asset in &fp.assets {
+                use crate::board::footprint_assets::{MediaType, Storage};
+                if asset.media_type != MediaType::Step || !fp.imported_body_models.iter().any(|b| b.asset.as_ref() == Some(&asset.id)) {
+                    continue;
+                }
+                let Some(size) = (match asset.storage {
+                    Storage::Packaged => project.asset_payload(&asset.path).map(|b| b.len() as u64),
+                    Storage::LibraryRelative => project.linked_model_size(&asset.sha256),
+                }) else {
+                    continue;
+                };
                 // Aliases of one file share a row and all their reference designators.
                 let (_, refs) = records.entry(asset.sha256.clone()).or_insert_with(|| {
-                    let mut record = crate::board::model_states::packaged_record(asset, bytes.len());
+                    let mut record = crate::board::model_states::imported_record(asset, size);
                     record.library.clone_from(&library);
                     if let Some(name) = fp
                         .imported_body_models

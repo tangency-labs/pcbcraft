@@ -184,7 +184,7 @@ fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec
 /// Exercise the desktop STEP reader and board placement path after the source disappears.
 #[test]
 fn kicad_import_builds_component_surfaces_offline() {
-    use pcbcraft_storage::kicad::{EmbedStep, import_with_models};
+    use pcbcraft_storage::kicad::{ModelOptions, import_with_models};
     let source = tempfile::tempdir().unwrap();
     let path = source.path().join("Board.kicad_pcb");
     std::fs::write(source.path().join("body.step"), include_bytes!("../../../geometry/tests/fixtures/step/box.step")).unwrap();
@@ -196,7 +196,8 @@ fn kicad_import_builds_component_surfaces_offline() {
           (model "body.step" (rotate (xyz -90 0 0)))))"#,
     )
     .unwrap();
-    let project = import_with_models(&path, None, None, Some(&EmbedStep::default())).unwrap().project;
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
+    let linked = import_with_models(&path, None, None, None).unwrap().project;
     source.close().unwrap();
     let mut placement = project.placed_models()[0].placements[0];
     let zero = Vec3::new(0., 0., 0.);
@@ -213,6 +214,9 @@ fn kicad_import_builds_component_surfaces_offline() {
     assert_eq!(bodies.skipped, 0);
     let thumbnail = Bodies::build(&project, None, &stock, 1_600_000, None, None, |_| {});
     assert_eq!(thumbnail.groups.len(), 1);
+    let external = Bodies::build(&linked, Some(&Catalog::default()), &stock, 1_600_000, None, None, |_| {});
+    assert_eq!(external.groups.len(), 1);
+    assert!(Bodies::build(&linked, None, &stock, 1_600_000, None, None, |_| {}).groups.is_empty());
     let mut triangles = 0;
     bodies.visit(|_, _, _| triangles += 1);
     assert!(triangles >= 12);
@@ -220,7 +224,7 @@ fn kicad_import_builds_component_surfaces_offline() {
 
 #[test]
 fn kicad_back_connector_pins_follow_the_drill_row() {
-    use pcbcraft_storage::kicad::{EmbedStep, import_with_models};
+    use pcbcraft_storage::kicad::{ModelOptions, import_with_models};
     let source = tempfile::tempdir().unwrap();
     let path = source.path().join("Connector.kicad_pcb");
     std::fs::write(source.path().join("body.step"), include_bytes!("../../../geometry/tests/fixtures/step/box.step")).unwrap();
@@ -233,7 +237,7 @@ fn kicad_back_connector_pins_follow_the_drill_row() {
           (model "body.step" (offset (xyz 0.5 0 0)))))"#,
     )
     .unwrap();
-    let project = import_with_models(&path, None, None, Some(&EmbedStep::default())).unwrap().project;
+    let project = import_with_models(&path, None, None, Some(&ModelOptions { embed: true, directory: None })).unwrap().project;
     let placement = project.placed_models()[0].placements[0];
     let transform = pose(placement, 1_600_000, Vec3::new(0., 0., 0.));
     for x in [0., 2.5] {

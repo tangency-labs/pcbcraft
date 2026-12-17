@@ -3,11 +3,13 @@
 mod model_dirs;
 mod model_refs;
 pub use model_dirs::configured_model_directories;
+pub use model_refs::restore_links;
 
-/// Explicit permission to package local STEP files with the imported project.
+/// Link external files by default. Only explicit embedding copies STEP bytes.
 /// An unset stock directory uses KiCad preferences, then the matching environment variable.
 #[derive(Clone, Debug, Default)]
-pub struct EmbedStep {
+pub struct ModelOptions {
+    pub embed: bool,
     pub directory: Option<std::path::PathBuf>,
 }
 
@@ -52,7 +54,7 @@ pub fn import_project_with_schematic(source: &Path, board: Option<&Path>, schema
 }
 
 /// Load a project or standalone board with optional local STEP embedding.
-pub fn import_with_models(source: &Path, board: Option<&Path>, schematic: Option<&Path>, embed: Option<&EmbedStep>) -> Result<Imported, String> {
+pub fn import_with_models(source: &Path, board: Option<&Path>, schematic: Option<&Path>, embed: Option<&ModelOptions>) -> Result<Imported, String> {
     if is_project_file(source) {
         let read = |error: std::io::Error| format!("{}: {error}", source.display());
         const MAX_PROJECT_BYTES: u64 = 4 << 20;
@@ -109,12 +111,12 @@ fn import_paired(
     schematic: &Path,
     board: Option<&Path>,
     settings: Option<&serde_json::Value>,
-    embed: Option<&EmbedStep>,
+    embed: Option<&ModelOptions>,
 ) -> Result<Imported, String> {
     let mut imported = match (convert_schematic(schematic, settings)?, board) {
         (Ok(imported), _) => imported,
         (Err(error @ pcbcraft_engine::CommandError::InvalidParams(_)), Some(board)) => {
-            let checked = load_board(board, None, |text, _| Ok(pcbcraft_engine::kicad_import::board::check_alone(text)));
+            let checked = read_board(board).map(|text| pcbcraft_engine::kicad_import::board::check_alone(&text));
             let board_part = checked.map_or_else(|error| error, |section| format!("{}: {section}", board.display()));
             return Err(format!("{error}\n{board_part}"));
         }
@@ -130,20 +132,28 @@ fn import_paired(
 }
 
 /// Read one bounded board source and resolve model paths relative to that source.
-fn load_board<T>(
+fn load_board(
     board: &Path,
-    embed: Option<&EmbedStep>,
+    embed: Option<&ModelOptions>,
     convert: impl FnOnce(
         &str,
         &mut dyn FnMut(&str) -> Option<pcbcraft_engine::kicad_import::board::ModelFile>,
-    ) -> Result<T, pcbcraft_engine::CommandError>,
-) -> Result<T, String> {
+    ) -> Result<Imported, pcbcraft_engine::CommandError>,
+) -> Result<Imported, String> {
+    let text = read_board(board)?;
+    let mut models = model_refs::ModelFiles::new(board);
+    let mut imported = convert(&text, &mut |path| models.lookup(path, embed)).map_err(|error| format!("{}: {error}", board.display()))?;
+    models.attach(&mut imported.project);
+    Ok(imported)
+}
+
+/// A diagnostic-only board check never looks up model files.
+fn read_board(board: &Path) -> Result<String, String> {
     use pcbcraft_engine::kicad_import::board::MAX_TEXT_BYTES;
     let read = |error: std::io::Error| format!("{}: {error}", board.display());
     let mut text = String::new();
     File::open(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
-    let mut models = model_refs::ModelFiles::new(board);
-    convert(&text, &mut |path| models.lookup(path, embed)).map_err(|error| format!("{}: {error}", board.display()))
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -481,7 +491,54 @@ mod tests {
         }
     }
 
-    /// A stock reference and a local one can share geometry while keeping different poses.
+    /// Reopening must reject a same-size replacement without losing the link.
+    #[test]
+    fn stock_links_verify_before_rendering_and_never_enter_the_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let stock = temp.path().join("private-stock-root");
+        std::fs::create_dir(&stock).unwrap();
+        let bytes = include_bytes!("../../geometry/tests/fixtures/step/box.step");
+        let model = stock.join("body 1.step");
+        std::fs::write(&model, bytes).unwrap();
+        let board = temp.path().join("Board.kicad_pcb");
+        std::fs::write(
+            &board,
+            r#"(kicad_pcb (version 20260206)
+          (footprint "Test:Model" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+            (model "${KICAD10_3DMODEL_DIR}/body 1.step") (model "${KICAD10_3DMODEL_DIR}/missing.step")))"#,
+        )
+        .unwrap();
+        let options = ModelOptions { embed: false, directory: Some(stock.clone()) };
+        let imported = import_with_models(&board, None, None, Some(&options)).unwrap();
+        assert!(imported.report.notes().any(|(note, n)| note.contains("resolved through a KiCad") && n == 1));
+        assert!(imported.report.notes().any(|(note, n)| note.contains("without resolving") && n == 1));
+        let placed = imported.project.placed_models();
+        assert_eq!(placed.len(), 1);
+        let record = &placed[0].record;
+        assert!(!placed[0].is_embedded());
+        assert!(imported.project.embedded_model_bytes(record).is_none());
+        assert_eq!(record.geometry.size_bytes, bytes.len() as u64);
+        assert_eq!(record.geometry.sha256, format!("{:x}", Sha256::digest(bytes)));
+        let docs = encode_documents(imported.project.clone()).unwrap();
+        assert!(docs.iter().all(|(key, v)| !key.ends_with(".step") && !String::from_utf8_lossy(v).contains("private-stock-root")));
+        let archive = encode_packed(imported.project).unwrap();
+        let reopen = || {
+            let mut project = decode_packed(&archive).unwrap().project;
+            assert!(project.placed_models().is_empty());
+            restore_links(&mut project, &board, Some(&stock));
+            assert_eq!(encode_packed(project.clone()).unwrap(), archive);
+            project
+        };
+        assert_eq!(&*reopen().placed_models()[0].read(&Default::default()).unwrap(), bytes);
+        let mut changed = bytes.to_vec();
+        *changed.last_mut().unwrap() ^= 1;
+        std::fs::write(&model, changed).unwrap();
+        assert!(reopen().placed_models().is_empty());
+        std::fs::remove_file(&model).unwrap();
+        assert_eq!(reopen().linked_model_size(&record.geometry.sha256), Some(bytes.len() as u64));
+    }
+
     #[test]
     fn kicad_import_reopens_packaged_step_without_source() {
         let source = tempfile::tempdir().unwrap();
@@ -502,8 +559,8 @@ mod tests {
              (model "body.step" (hide yes)) (model "missing.step")))"#,
         )
         .unwrap();
-        assert!(import_project(&board, None).unwrap().project.placed_models().is_empty());
-        let options = EmbedStep { directory: Some(stock) };
+        assert_eq!(import_project(&board, None).unwrap().project.placed_models()[0].placements.len(), 1);
+        let options = ModelOptions { embed: true, directory: Some(stock) };
         let schematic = folder.join("Board.kicad_sch");
         let manifest = folder.join("Board.kicad_pro");
         std::fs::write(&manifest, "{}").unwrap();

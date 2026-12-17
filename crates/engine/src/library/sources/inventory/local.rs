@@ -16,12 +16,15 @@ struct Revision {
 pub(crate) struct LocalLibrary {
     format: String,
     items: Vec<Revision>,
+    /// Byte counts keyed by digest for external footprint assets. Locators stay on the bodies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    linked_sizes: BTreeMap<String, u64>,
 }
 
 impl LocalLibrary {
     const FORMAT: &'static str = "pcbcraft-project-library/1";
     pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.items.is_empty() && self.linked_sizes.is_empty()
     }
     /// Retain packaged geometry even when no placed component uses the edited revision.
     pub(crate) fn footprints(&self) -> impl Iterator<Item = Result<Arc<FootprintDefinition>, String>> + '_ {
@@ -30,7 +33,7 @@ impl LocalLibrary {
 
     /// Supply project revisions to the existing review workflow without registering a source.
     pub(crate) fn updates<'a>(&self, catalog: &'a Catalog) -> Result<std::borrow::Cow<'a, Catalog>, String> {
-        if self.is_empty() {
+        if self.items.is_empty() {
             return Ok(std::borrow::Cow::Borrowed(catalog));
         }
         let mut inventory = Inventory::default();
@@ -43,7 +46,16 @@ impl LocalLibrary {
     }
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         let records: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        if records.format != Self::FORMAT || records.is_empty() || records.items.len() > 65536 {
+        if records.format != Self::FORMAT
+            || records.is_empty()
+            || records.items.len() > 65536
+            || records.linked_sizes.len() > 65536
+            || records.linked_sizes.iter().any(|(digest, size)| {
+                digest.len() != 64
+                    || !digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    || !(1..=crate::library::parts::MAX_MODEL_BYTES).contains(size)
+            })
+        {
             return Err("Invalid project library format or size.".into());
         }
         Ok(records)
@@ -59,7 +71,7 @@ impl Inventory {
     }
 
     fn insert_local(&mut self, local: &LocalLibrary) -> Result<(), String> {
-        if local.is_empty() {
+        if local.items.is_empty() {
             return Ok(());
         }
         let mut seen = BTreeSet::new();
@@ -92,7 +104,7 @@ impl Inventory {
     }
 
     pub(super) fn load_local(&mut self, local: &LocalLibrary) -> Result<(), String> {
-        if local.is_empty() {
+        if local.items.is_empty() {
             return Ok(());
         }
         self.insert_local(local)?;
@@ -151,7 +163,7 @@ impl crate::Session {
         let local = Arc::make_mut(&mut project.local_library);
         // Snapshot the imported closure once. Later removal or revision adoption can
         // release the last placement pin without orphaning a locally authored part.
-        if local.is_empty() {
+        if local.items.is_empty() {
             local.items.extend(
                 inventory
                     .entries
@@ -167,5 +179,73 @@ impl crate::Session {
         crate::persistence::decode_documents(&documents)?;
         self.publish(prepared);
         Ok(key)
+    }
+}
+
+impl Project {
+    /// Pin sizes for references actually retained by the importer. A skipped footprint
+    /// must not leave a model behind. Keep geometry in a separate, disposable cache.
+    pub fn pin_imported_models(&mut self, mut sizes: BTreeMap<String, u64>) {
+        if sizes.is_empty() {
+            return;
+        }
+        let mut kept = BTreeMap::new();
+        for asset in self.board.definitions.values().flat_map(|fp| &fp.assets) {
+            if asset.storage == crate::board::footprint_assets::Storage::LibraryRelative
+                && let Some(size) = sizes.remove(&asset.sha256)
+            {
+                kept.insert(asset.sha256.clone(), size);
+            }
+        }
+        if !kept.is_empty() {
+            let local = Arc::make_mut(&mut self.local_library);
+            local.format = LocalLibrary::FORMAT.into();
+            local.linked_sizes = kept;
+        }
+    }
+
+    /// Return explicit STEP bindings only. Provenance on an unresolved body grants no access.
+    pub fn linked_step_sources(&self) -> BTreeSet<(String, String, u64)> {
+        use crate::board::footprint_assets::{MediaType, Storage};
+        let mut sources = BTreeSet::new();
+        if self.local_library.linked_sizes.is_empty() {
+            return sources;
+        }
+        let mut collect = |fp: &FootprintDefinition| {
+            for body in &fp.imported_body_models {
+                if let (Some(id), Some(source)) = (&body.asset, &body.source_path)
+                    && let Some(asset) =
+                        fp.assets.iter().find(|a| a.id == *id && a.media_type == MediaType::Step && a.storage == Storage::LibraryRelative)
+                    && let Some(size) = self.linked_model_size(&asset.sha256)
+                {
+                    sources.insert((source.clone(), asset.sha256.clone(), size));
+                }
+            }
+        };
+        for fp in self.board.definitions.values() {
+            collect(fp);
+        }
+        for fp in self.local_library.footprints().flatten() {
+            collect(&fp);
+        }
+        sources
+    }
+
+    /// The expected size remains available when a model directory is offline.
+    pub fn linked_model_size(&self, digest: &str) -> Option<u64> {
+        self.local_library.linked_sizes.get(digest).copied()
+    }
+
+    /// Adopt only bytes matching a pinned external identity, never as a package payload.
+    pub fn cache_linked_step(&mut self, digest: &str, bytes: Arc<[u8]>) -> bool {
+        use sha2::{Digest, Sha256};
+        if self.linked_model_size(digest) == Some(bytes.len() as u64)
+            && bytes.trim_ascii_start().starts_with(b"ISO-10303-21;")
+            && format!("{:x}", Sha256::digest(&bytes)) == digest
+        {
+            Arc::make_mut(&mut self.linked_steps).insert(digest.into(), bytes);
+            return true;
+        }
+        false
     }
 }

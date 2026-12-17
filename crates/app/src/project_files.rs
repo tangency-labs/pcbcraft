@@ -92,7 +92,7 @@ pub(super) fn warn_before_leaving(unsaved: bool) {
 /// Native import either selects sources interactively or receives explicit paths from live MCP.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) enum KiCadInput {
-    Picker(Option<pcbcraft_storage::kicad::EmbedStep>, Option<String>),
+    Picker(Option<pcbcraft_storage::kicad::ModelOptions>, Option<String>),
     Paths { source: std::path::PathBuf, board: Option<std::path::PathBuf> },
 }
 
@@ -107,6 +107,8 @@ pub(super) enum Template {
 
 #[derive(Debug, Default)]
 pub(super) struct ProjectFiles {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) model_directory: String,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) recent: crate::recent_projects::RecentProjects,
     #[cfg(not(target_arch = "wasm32"))]
@@ -403,6 +405,7 @@ impl ProjectFiles {
         }
         let (send, receiver) = mpsc::channel();
         let destination = Some(path.display().to_string());
+        let directory = self.model_directory.clone();
         let ctx = ctx.clone();
         std::thread::Builder::new()
             .name("pcbcraft-open-recent".to_owned())
@@ -415,7 +418,8 @@ impl ProjectFiles {
                     }
                     None => native::load(&path).map_err(|error| format!("Could not open {}: {error}", path.display())),
                 }
-                .map(Outcome::Opened);
+                .map(Outcome::Opened)
+                .map(|out| out.with_links(&directory));
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
@@ -493,6 +497,7 @@ impl ProjectFiles {
         {
             let active = self.project_directory(session).map(std::path::Path::to_owned);
             let remembered = self.open_picker_directory.clone();
+            let directory = self.model_directory.clone();
             #[cfg(test)]
             let picked = self.open_project_source.take();
             std::thread::Builder::new()
@@ -502,7 +507,7 @@ impl ProjectFiles {
                     let pick = native::pick_project_file;
                     #[cfg(test)]
                     let pick = |_: Option<&std::path::Path>| picked;
-                    let _ = send.send(native::open([active.as_deref(), remembered.as_deref()], pick));
+                    let _ = send.send(native::open([active.as_deref(), remembered.as_deref()], pick).map(|out| out.with_links(&directory)));
                     ctx.request_repaint();
                 })
                 .map_err(|error| format!("Could not start opening the project: {error}"))?;
@@ -1009,6 +1014,19 @@ impl ProjectFiles {
         }
         self.last = Some(finished);
         update
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Outcome {
+    /// Resolve external geometry on the file worker, after opening the native project.
+    fn with_links(mut self, directory: &str) -> Self {
+        if let Self::Opened(saved) = &mut self {
+            let root = std::path::Path::new(directory);
+            let snapshot = saved.opened.as_mut().unwrap_or(&mut saved.snapshot);
+            pcbcraft_storage::kicad::restore_links(snapshot, saved.target.path(), root.is_absolute().then_some(root));
+        }
+        self
     }
 }
 
