@@ -600,7 +600,11 @@ impl Session {
         let rows = params.get("ties").map(|rows| rows.as_array().ok_or_else(|| invalid("ties: give a list of ties".into()))).transpose()?;
         for (index, row) in rows.into_iter().flatten().enumerate() {
             let key = format!("ties[{index}]");
-            // Each row is read and checked on its own so a refusal names it.
+            // Each row is read and checked on its own so a refusal names it. Serde would also read a
+            // four-item array as the fields in order, which the schema does not allow.
+            if !row.is_object() {
+                return Err(invalid(format!("{key}: give a tie object")));
+            }
             let request = Request::deserialize(row).map_err(|error| invalid(format!("{key}: {error}")))?;
             let (capacitor, part) = (component(&key, &request.capacitor)?, component(&key, &request.part)?);
             if !seen.insert(capacitor.ordinal) {
