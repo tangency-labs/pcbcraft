@@ -46,9 +46,8 @@ selection and view do not change the document, and the same board gives the same
 
 The command is refused, and returns no file, when the board has no closed Board
 Outline, when no part is placed, when `notes_layer` is not a User layer of the board, when the
-variant has entries that no longer fit the project, or when the board's parts differ from the
-schematic as they do for the BOM: a part removed from the schematic or kept off the board, or
-given a different package or pad map, that Update PCB has not applied yet. Until then the drawing
+variant has entries that no longer fit the project, or when a placed part was removed from the
+schematic or kept off the board and Update PCB has not removed it yet. Until then the drawing
 could show that part neither as fitted nor as left out.
 
 ## Not yet available

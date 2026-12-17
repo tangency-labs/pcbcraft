@@ -237,13 +237,12 @@ impl BoardView<'_> {
         if parts.is_empty() {
             return Err(CommandError::Unavailable("Place a part on the board before generating an assembly drawing.".into()));
         }
-        // The same check as the BOM: a part removed in the schematic, or given another package or
-        // pad map, would be drawn as neither fitted nor left out until Update PCB settles it.
-        let pending = super::pending_parts(self.project());
-        if !pending.is_empty() {
+        let removed: Vec<_> =
+            self.footprints().filter(|footprint| footprint.pending_removal).map(|footprint| footprint.reference.into_owned()).collect();
+        if !removed.is_empty() {
             return Err(CommandError::Unavailable(format!(
-                "The board does not match the schematic: {}. Apply Update PCB, then generate the assembly drawing again.",
-                pending.join("; ")
+                "The board does not match the schematic: {} removed from the schematic or kept off the board. Apply Update PCB, then generate the assembly drawing again.",
+                removed.join(", ")
             )));
         }
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
