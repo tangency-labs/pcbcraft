@@ -263,6 +263,35 @@ fn delete_over_the_earlier_board_leaves_the_current_one_alone() {
     assert_eq!(tracks(&h).len(), before.len() - 1, "Delete works again on the current board");
 }
 
+/// The pour buttons and keys wait too: pours would change the current board out of sight.
+#[test]
+fn pours_wait_for_the_current_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let poured = |h: &App| {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().zone_fill_enabled()
+    };
+    let fill = "Fill zone outlines with copper";
+    assert!(crate::tests::ribbon_enabled(&mut h, fill, "Board", "Pour copper"));
+    let before = poured(&h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    assert!(!crate::tests::ribbon_enabled(&mut h, fill, "Board", "Pour copper"));
+    assert!(!crate::tests::ribbon_enabled(&mut h, "Remove poured copper and keep zone outlines", "Board", "Remove pours"));
+    h.key_press(egui::Key::B);
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::B);
+    h.run();
+    assert_eq!(poured(&h), before);
+    h.state_mut().views.active.board.compare.shown = Shown::Current;
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::None), "no pour was kept for later");
+    assert!(crate::tests::ribbon_enabled(&mut h, fill, "Board", "Pour copper"));
+}
+
 /// Saved teardrops stop the canvas of a board that can be edited, but not this view of one.
 #[test]
 fn an_earlier_board_with_teardrops_is_drawn() {

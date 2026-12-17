@@ -330,23 +330,36 @@ impl PcbApp {
                                     property(ui, "Layer", &layer_name);
                                     property(ui, "Chain", if drawing.closed { "Closed" } else { "Open" });
                                     property(ui, "Vertices", &drawing.points.len().to_string());
+                                    if !can_open {
+                                        ui.disable();
+                                    }
+                                    copper_edit = properties::line_width(ui, &drawing, unit, view_id, revision, state.tracks.width_nm);
                                     if drawing.closed && drawing.arcs.is_empty() {
-                                        // The dimension rows come last, so disabling here leaves the read-only rows above as they are.
-                                        if !can_open {
-                                            ui.disable();
-                                        }
-                                        copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision);
+                                        copper_edit = properties::outline_dimensions(ui, &drawing, unit, view_id, revision).or(copper_edit.take());
                                     }
                                 });
                             });
-                        ui.add_space(6.0);
-                        let button =
-                            pcbcraft_chrome::controls::named_button(ui, can_open, "Chamfer corners…", format!("outline_corners:{}:open", view_id.0));
-                        if button.clicked()
-                            && let Some(source) = input
-                        {
-                            outline_corners_pick = Some(crate::board_outline_corners::OpenRequest { source, drawing: id, corners: None });
+                        if pcbcraft_engine::board::drawing::corners::eligible_corners(&drawing).is_empty() {
+                            return;
                         }
+                        ui.add_space(6.0);
+                        use pcbcraft_engine::board::drawing::CornerStyle;
+                        ui.horizontal_wrapped(|ui| {
+                            for (style, label, key) in
+                                [(CornerStyle::Chamfer, "Chamfer corners…", "open"), (CornerStyle::Round, "Round corners…", "round")]
+                            {
+                                if style == CornerStyle::Round && !crate::board_outline_corners::can_round(target, &drawing) {
+                                    continue;
+                                }
+                                if pcbcraft_chrome::controls::named_button(ui, can_open, label, format!("outline_corners:{}:{key}", view_id.0))
+                                    .clicked()
+                                    && let Some(source) = input
+                                {
+                                    outline_corners_pick =
+                                        Some(crate::board_outline_corners::OpenRequest { style, source, drawing: id, corners: None });
+                                }
+                            }
+                        });
                         return;
                     }
                     if state.zones.selected.is_some() {

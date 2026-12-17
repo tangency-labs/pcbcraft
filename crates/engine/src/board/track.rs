@@ -96,6 +96,8 @@ pub use replace_path::REPLACE_TRACK_PATH;
 pub mod meander;
 mod tune;
 pub use tune::TUNE_TRACK_LENGTH;
+mod tune_pair;
+pub use tune_pair::TUNE_PAIR_LENGTH;
 mod pair_route;
 pub use pair_route::{BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead};
 pub(crate) use pair_route::{sideways_steps_schema, validate_sideways_steps};
