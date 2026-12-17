@@ -428,5 +428,7 @@ height stands in for a missing model in a mechanical output.
    orbit/pan/zoom/Fit, and a recoverable missing/unreadable state. See the
    [library preview controls](../libraries/library-workspace.md#how-to-import-a-3d-model).
 
-Placed component models in the board 3D view, STEP export and `board/1` follow
-from these. Library preview does not require project pinning or Link/Embed.
+7. The [desktop board view](../pcb/board-3d-view.md#component-models) renders
+   placed components from pinned package bindings using Link or Embed.
+   Library preview remains independent of project pinning. Project-driven
+   STEP assembly export and `board/1` integration are separate work.

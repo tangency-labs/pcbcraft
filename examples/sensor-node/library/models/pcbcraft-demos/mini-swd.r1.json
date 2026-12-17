@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "pcbcraft-demos",
+  "id": "mini-swd",
+  "revision": 1,
+  "name": "Mini SWD 2×5",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft Sensor Node",
+    "locator": "Simplified colored package for visualization"
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "e13f8d2069553c78330abe3ca9ad0bf1d9c6236a5d2f564ebe0f40b2c766d15f",
+    "size_bytes": 212972
+  }
+}
