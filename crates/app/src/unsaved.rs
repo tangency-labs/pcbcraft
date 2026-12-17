@@ -194,7 +194,7 @@ impl PcbApp {
             Then::Open => self.pick_project_file(ctx),
             Then::OpenExample(id) => self.begin_example_open(id, ctx),
             #[cfg(not(target_arch = "wasm32"))]
-            Then::ImportKiCad => self.pick_kicad_source(ctx),
+            Then::ImportKiCad => self.pick_kicad_source(),
             #[cfg(not(target_arch = "wasm32"))]
             Then::NewFromTemplate => self.pick_template(ctx),
             #[cfg(not(target_arch = "wasm32"))]
