@@ -387,7 +387,10 @@ impl Findings {
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
             return;
         }
-        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), self.total);
+        // Bridges arrive in item/discovery order across both faces. Their ordinal is
+        // therefore sufficient at equal coordinates, even for thousands of exposed items.
+        let items = if violation.kind == Kind::SolderMaskBridge { Vec::new() } else { violation.items.clone() };
+        let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, items, self.total);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;

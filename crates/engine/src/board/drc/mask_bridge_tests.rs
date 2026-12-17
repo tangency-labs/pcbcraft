@@ -201,6 +201,79 @@ fn merged_pad_mask_openings_flag_bridge_while_positive_dam_passes() {
     assert_eq!(overlap[0].nets.len(), 2);
 }
 
+fn strip(owner: usize, from: Point, to: Point, radius: f64) -> silkscreen::Shape {
+    silkscreen::Shape { item: Arc::from(Uuid::from_u128(owner as u128).to_string()), owner, contour: Contour::capsule(from, to, radius) }
+}
+
+fn check_openings(s: &Session, front: Vec<silkscreen::Shape>, page: Page, budget: usize) -> Report {
+    let board = view(s);
+    let geometry = BoardGeometry::new(board);
+    let mut found = Findings::new(page);
+    let openings = silkscreen::Openings { faces: [front, Vec::new()], incomplete: Vec::new() };
+    let mut check = mask_bridge::Check::new(board, openings, &geometry, None, &mut found);
+    while !check.step(board, &geometry, None, budget, &mut found) {}
+    found.finish(board, board.effective_rules(), None)
+}
+
+#[test]
+fn mask_contact_below_one_nm_matches_on_linear_and_packed_queries() {
+    let s = resistors_board(2, 2, 4 * MM, false);
+    let a = pad_info(&s, 0, 0).2;
+    let b = pad_info(&s, 1, 0).2;
+    let mid = midpoint(a, b);
+    for (radius, expected) in [(300_000.5, 1), (300_000.0, 0)] {
+        for count in [2, 128] {
+            for budget in [1, 4096] {
+                let mut front = vec![
+                    strip(0, a, Point { x_nm: mid.x_nm - 300_000, ..mid }, 300_000.0),
+                    strip(1, Point { x_nm: mid.x_nm + 300_001, ..mid }, b, radius),
+                ];
+                for owner in 2..count {
+                    let p = Point { x_nm: owner as i64 * MM, y_nm: 10 * MM };
+                    front.push(strip(owner, p, p, 10.0));
+                }
+                let report = check_openings(&s, front, Page::default(), budget);
+                assert_eq!(report.total, expected, "{radius} {count} {budget}");
+                assert!(report.violations.iter().all(|v| v.kind == Kind::SolderMaskBridge));
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_bridge_query_visits_one_box_per_unit_and_pages_past_large_item_sets() {
+    let s = resistors_board(4, 2, 4 * MM, false);
+    let board = view(&s);
+    let geometry = BoardGeometry::new(board);
+    let pad = |i| pad_info(&s, i, 0).2;
+    let [a, b, c, d] = [pad(0), pad(1), pad(2), pad(3)];
+    let shapes = || {
+        let mut front: Vec<_> = (1..=320).map(|owner| strip(owner, a, b, 100_000.0)).collect();
+        front.push(strip(0, c, d, 100_000.0));
+        front
+    };
+    let openings = silkscreen::Openings { faces: [shapes(), Vec::new()], incomplete: Vec::new() };
+    let mut found = Findings::default();
+    let mut check = mask_bridge::Check::new(board, openings, &geometry, None, &mut found);
+    for visits in 1..=128 {
+        assert!(!check.step(board, &geometry, None, 1, &mut found));
+        assert_eq!(check.opening_query_visits(), visits);
+    }
+    while !check.step(board, &geometry, None, 1, &mut found) {}
+    let full = found.finish(board, board.effective_rules(), None);
+    assert_eq!(full.total, 2);
+    assert!(full.violations[0].items.len() >= 320);
+    let first = check_openings(&s, shapes(), Page { limit: 1, ..Page::default() }, 4096);
+    assert_eq!(first.violations, full.violations[..1]);
+    let params = json!({"after":first.next,"limit":1,"fingerprint":first.fingerprint});
+    assert!(params["after"].as_str().unwrap().len() <= MAX_CURSOR_LEN);
+    let second = check_openings(&s, shapes(), Page::from_params(&params).unwrap(), 7);
+    assert_eq!(second.violations, full.violations[1..]);
+    assert_eq!(second.offset, 1);
+    assert_eq!(second.stale, Some(false));
+    assert!(second.next.is_none());
+}
+
 /// Transitive chains of touching openings and three-net bridges report one component finding
 /// listing every involved net and opening.
 #[test]

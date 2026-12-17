@@ -1485,7 +1485,7 @@ fn share_layers(a: &[Uuid], b: &[Uuid]) -> bool {
 }
 
 /// Inclusive expanded AABB comparison. False positives are allowed; final predicates decide.
-fn near_bounds(a: [f64; 4], b: [f64; 4], clearance: f64) -> bool {
+pub(super) fn near_bounds(a: [f64; 4], b: [f64; 4], clearance: f64) -> bool {
     a[0] <= b[2] + clearance && b[0] <= a[2] + clearance && a[1] <= b[3] + clearance && b[1] <= a[3] + clearance
 }
 

@@ -1,22 +1,21 @@
 //! Check whether one solder-mask opening, or merged openings on the same face, exposes copper of
 //! two or more different nets.
 
-use super::{BoardView, Contour, Findings, Kind, Point, ShortNet, Violation, midpoint, silkscreen};
+use super::{BoardView, Contour, Findings, Kind, Point, ShortNet, Violation, mask::TOUCH_NM, midpoint, silkscreen};
 use crate::board::{
     arc::geometry::CONTACT_TOLERANCE_NM,
-    clearance::{BoardGeometry, ObjectKind, index::Tree},
+    clearance::{BoardGeometry, ObjectKind, index::Tree, near_bounds},
     fabrication::aperture_copper_faces,
     fill::Fill,
     update::TerminalKey,
 };
+use geo_index::rtree::RTreeIndex;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::Arc,
 };
 use uuid::Uuid;
-
-/// Candidate indices scanned per work unit when opening a spatial-tree query.
-const CANDIDATES_PER_UNIT: usize = 64;
 
 /// One plotted solder-mask opening contour on a single board face.
 struct Opening {
@@ -92,10 +91,62 @@ impl Dsu {
     }
 }
 
-/// One spatial candidate list being walked across bounded steps.
+/// Depth-first query, retaining only the remaining siblings at each level. As in
+/// clearance::index, packed ranges use coordinate offsets, not box numbers.
 struct CandidateCursor {
-    candidates: Vec<usize>,
-    offset: usize,
+    stack: Vec<Range<usize>>,
+    #[cfg(test)]
+    visits: usize,
+}
+
+impl CandidateCursor {
+    fn new(tree: &Tree) -> Self {
+        let range = match tree {
+            Tree::Linear(items) => 0..items.len(),
+            Tree::Packed(tree) => tree.boxes().len() - 4..tree.boxes().len(),
+        };
+        Self {
+            stack: std::iter::once(range).collect(),
+            #[cfg(test)]
+            visits: 0,
+        }
+    }
+
+    /// Charge one unit even for a rejected box, an internal node or an empty tree.
+    fn visit(&mut self, tree: &Tree, bounds: [f64; 4], clearance: f64, remaining: &mut usize) -> Option<usize> {
+        *remaining -= 1;
+        #[cfg(test)]
+        {
+            self.visits += 1;
+        }
+        let range = self.stack.last_mut()?;
+        let pos = range.start;
+        range.start += match tree {
+            Tree::Linear(_) => 1,
+            Tree::Packed(_) => 4,
+        };
+        if Range::is_empty(range) {
+            self.stack.pop();
+        }
+        match tree {
+            Tree::Linear(items) => near_bounds(bounds, *items.get(pos)?, clearance).then_some(pos),
+            Tree::Packed(tree) => {
+                let boxes = tree.boxes();
+                let item = [boxes[pos], boxes[pos + 1], boxes[pos + 2], boxes[pos + 3]];
+                if !near_bounds(bounds, item, clearance) {
+                    return None;
+                }
+                let index = tree.indices().get(pos / 4);
+                if pos < tree.num_items() as usize * 4 {
+                    return Some(index);
+                }
+                let levels = tree.level_bounds();
+                let end = levels[levels.partition_point(|&end| end <= index)];
+                self.stack.push(index..end.min(index + usize::from(tree.node_size()) * 4));
+                None
+            }
+        }
+    }
 }
 
 /// Net exposure recorded for one merged opening component.
@@ -265,9 +316,15 @@ impl FaceCheck {
     }
 }
 
+/// Order components across both faces by complete item set, then original discovery.
+/// Moving the sets rather than copying them keeps one copy until emission. At equal
+/// marker coordinates the emission ordinal now encodes the full canonical tie order.
+type Pending = BTreeMap<(BTreeSet<Arc<str>>, usize), (usize, Component)>;
+
 /// Resumable solder-mask bridge check shared by synchronous DRC and [`super::CheckJob`].
 pub(super) struct Check {
     faces: [FaceCheck; 2],
+    pending: Pending,
     active: usize,
     total: usize,
     done: usize,
@@ -293,6 +350,7 @@ impl Check {
         if copper == [None; 2] {
             return Self {
                 faces: [FaceCheck::empty(0, front_openings), FaceCheck::empty(1, back_openings)],
+                pending: Pending::default(),
                 active: 2,
                 total: 0,
                 done: 0,
@@ -310,7 +368,7 @@ impl Check {
             FaceCheck::new(1, copper[1], back_openings, geometry, fill, intent.as_ref()),
         ];
         let total = faces.iter().map(FaceCheck::total_work).sum();
-        Self { faces, active: 0, total, done: 0, intent, incomplete }
+        Self { faces, pending: Pending::default(), active: 0, total, done: 0, intent, incomplete }
     }
 
     /// Release the captured openings and unresolved-opening reasons intact once the bridge pass
@@ -320,6 +378,14 @@ impl Check {
         let faces =
             [front.openings.into_iter().map(|opening| opening.shape).collect(), back.openings.into_iter().map(|opening| opening.shape).collect()];
         silkscreen::Openings { faces, incomplete: self.incomplete }
+    }
+
+    #[cfg(test)]
+    pub(super) fn opening_query_visits(&self) -> usize {
+        match &self.faces[0].stage {
+            Stage::MergeOpenings { cursor: Some(cursor), .. } => cursor.visits,
+            _ => 0,
+        }
     }
 
     /// Progress denominator for [`super::CheckJob::progress`].
@@ -348,32 +414,21 @@ impl Check {
                         continue;
                     }
                     let current = *index;
-                    let active_cursor = match cursor.as_mut() {
-                        Some(active) => active,
-                        None => {
-                            let candidates = face.opening_tree.candidates(face.openings[current].contour().bounds(), CONTACT_TOLERANCE_NM);
-                            let cost = candidates.len().div_ceil(CANDIDATES_PER_UNIT).max(1);
-                            remaining = remaining.saturating_sub(cost);
-                            cursor.insert(CandidateCursor { candidates, offset: 0 })
-                        }
-                    };
-                    let take = remaining.min(active_cursor.candidates.len() - active_cursor.offset);
-                    let slice = active_cursor.offset..active_cursor.offset + take;
-                    active_cursor.offset += take;
-                    remaining -= take;
+                    let active_cursor = cursor.get_or_insert_with(|| CandidateCursor::new(&face.opening_tree));
+                    let contour = face.openings[current].contour();
                     let mut unmeasurable = false;
-                    for pos in slice {
-                        let other = active_cursor.candidates[pos];
-                        if other <= current || face.dsu.find(current) == face.dsu.find(other) {
-                            continue;
-                        }
-                        match contours_touch(face.openings[current].contour(), face.openings[other].contour()) {
-                            Ok(true) => face.dsu.union(current, other),
-                            Ok(false) => {}
-                            Err(()) => unmeasurable = true,
+                    if let Some(other) = active_cursor.visit(&face.opening_tree, contour.bounds(), TOUCH_NM, &mut remaining)
+                        && other > current
+                        && face.dsu.find(current) != face.dsu.find(other)
+                    {
+                        let gap = contour.gap(face.openings[other].contour());
+                        if gap == f64::MIN_POSITIVE {
+                            unmeasurable = true;
+                        } else if gap < TOUCH_NM {
+                            face.dsu.union(current, other);
                         }
                     }
-                    let finished = active_cursor.offset >= active_cursor.candidates.len();
+                    let finished = active_cursor.stack.is_empty();
                     if unmeasurable {
                         FaceCheck::record_unmeasurable(&mut face.reported_unmeasurable, &face.openings, current, found);
                     }
@@ -393,23 +448,12 @@ impl Check {
                         continue;
                     }
                     let current = *index;
-                    let active_cursor = match cursor.as_mut() {
-                        Some(active) => active,
-                        None => {
-                            let candidates = face.copper_tree.candidates(face.openings[current].contour().bounds(), CONTACT_TOLERANCE_NM);
-                            let cost = candidates.len().div_ceil(CANDIDATES_PER_UNIT).max(1);
-                            remaining = remaining.saturating_sub(cost);
-                            cursor.insert(CandidateCursor { candidates, offset: 0 })
-                        }
-                    };
-                    let take = remaining.min(active_cursor.candidates.len() - active_cursor.offset);
-                    let slice = active_cursor.offset..active_cursor.offset + take;
-                    active_cursor.offset += take;
-                    remaining -= take;
-                    let root = face.dsu.find(current);
+                    let active_cursor = cursor.get_or_insert_with(|| CandidateCursor::new(&face.copper_tree));
+                    let contour = face.openings[current].contour();
                     let mut unmeasurable = false;
-                    for pos in slice {
-                        let entry = &face.copper[active_cursor.candidates[pos]];
+                    if let Some(pos) = active_cursor.visit(&face.copper_tree, contour.bounds(), CONTACT_TOLERANCE_NM, &mut remaining) {
+                        let root = face.dsu.find(current);
+                        let entry = &face.copper[pos];
                         let item = &geometry.items[entry.geom_index];
                         match contours_touch(face.openings[current].contour(), &item.contour) {
                             Ok(true) => {
@@ -422,7 +466,7 @@ impl Check {
                             Err(()) => unmeasurable = true,
                         }
                     }
-                    let finished = active_cursor.offset >= active_cursor.candidates.len();
+                    let finished = active_cursor.stack.is_empty();
                     if unmeasurable {
                         FaceCheck::record_unmeasurable(&mut face.reported_unmeasurable, &face.openings, current, found);
                     }
@@ -442,23 +486,12 @@ impl Check {
                         continue;
                     }
                     let current = *index;
-                    let active_cursor = match cursor.as_mut() {
-                        Some(active) => active,
-                        None => {
-                            let candidates = face.zone_tree.candidates(face.openings[current].contour().bounds(), CONTACT_TOLERANCE_NM);
-                            let cost = candidates.len().div_ceil(CANDIDATES_PER_UNIT).max(1);
-                            remaining = remaining.saturating_sub(cost);
-                            cursor.insert(CandidateCursor { candidates, offset: 0 })
-                        }
-                    };
-                    let take = remaining.min(active_cursor.candidates.len() - active_cursor.offset);
-                    let slice = active_cursor.offset..active_cursor.offset + take;
-                    active_cursor.offset += take;
-                    remaining -= take;
-                    let root = face.dsu.find(current);
+                    let active_cursor = cursor.get_or_insert_with(|| CandidateCursor::new(&face.zone_tree));
+                    let contour = face.openings[current].contour();
                     let mut unmeasurable = false;
-                    for pos in slice {
-                        let entry = &face.zones[active_cursor.candidates[pos]];
+                    if let Some(pos) = active_cursor.visit(&face.zone_tree, contour.bounds(), CONTACT_TOLERANCE_NM, &mut remaining) {
+                        let root = face.dsu.find(current);
+                        let entry = &face.zones[pos];
                         let island = &fill.zones[entry.zone_index].islands[entry.island_index];
                         match face.openings[current].contour().gap_to_region(&island.region) {
                             Ok(gap) if gap <= CONTACT_TOLERANCE_NM => {
@@ -470,7 +503,7 @@ impl Check {
                             Err(_) => unmeasurable = true,
                         }
                     }
-                    let finished = active_cursor.offset >= active_cursor.candidates.len();
+                    let finished = active_cursor.stack.is_empty();
                     if unmeasurable {
                         FaceCheck::record_unmeasurable(&mut face.reported_unmeasurable, &face.openings, current, found);
                     }
@@ -506,12 +539,12 @@ impl Check {
                     let end = *offset + take;
                     let side = face.side;
                     for &root in &roots[*offset..end] {
-                        let Some(component) = face.components.remove(&root) else { continue };
+                        let Some(mut component) = face.components.remove(&root) else { continue };
                         if component.nets.len() < 2 || component.is_authorized_net_tie() {
                             continue;
                         }
-                        let intent = self.intent.get_or_insert_with(|| view.project().board_intent_memberships());
-                        found.push(bridge_violation(view, intent, side, component));
+                        let key = (std::mem::take(&mut component.items), self.pending.len());
+                        self.pending.insert(key, (side, component));
                     }
                     *offset = end;
                     remaining -= take;
@@ -527,7 +560,17 @@ impl Check {
         while self.active < self.faces.len() && matches!(self.faces[self.active].stage, Stage::Done) {
             self.active += 1;
         }
-        self.active >= self.faces.len()
+        if self.active < self.faces.len() {
+            return false;
+        }
+        while remaining > 0 {
+            let Some(((items, _), (side, mut component))) = self.pending.pop_first() else { break };
+            component.items = items;
+            let intent = self.intent.get_or_insert_with(|| view.project().board_intent_memberships());
+            found.push(bridge_violation(view, intent, side, component));
+            remaining -= 1;
+        }
+        self.pending.is_empty()
     }
 }
 
