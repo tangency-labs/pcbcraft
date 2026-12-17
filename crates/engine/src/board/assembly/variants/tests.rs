@@ -1722,3 +1722,44 @@ mod substitution {
         assert!(error.contains(&wrong_path) && error.contains("missing or mismatched packaged footprint asset"), "{error}");
     }
 }
+
+#[test]
+fn colliding_variant_exports_use_distinct_consistent_names() {
+    let mut s = valued().s;
+    create(&mut s, LITE, "Rev A");
+    create(&mut s, FULL, "Rev.A");
+    let mut seen = std::collections::BTreeSet::new();
+    for id in [LITE, FULL] {
+        let files = names(&export(&mut s, json!(id)).unwrap());
+        let stem = files[0].strip_suffix("-BOM.csv").unwrap();
+        assert!(seen.insert(stem.to_ascii_lowercase()), "duplicate export stem {stem}");
+        let project = s.project().unwrap();
+        let variant = project.assembly_variants().iter().find(|v| v.id == id).unwrap();
+        assert_eq!(super::super::archive_name(project, Some(variant)), format!("{stem}-assembly.zip"));
+        let archive = s.export_assembly_archive(&json!({"variant":id})).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes())).unwrap();
+        for name in &files {
+            assert!(zip.by_name(name).is_ok(), "{name}");
+        }
+        assert_eq!(files[1], format!("{stem}-BOM_Grouped.csv"));
+        assert_eq!(files[2], format!("{stem}-Placement.csv"));
+        let params = json!({"variant":id,"format":"csv"});
+        assert_eq!(s.execute(crate::EXPORT_BOM, &params).unwrap()["file"]["name"], files[0]);
+        assert_eq!(s.execute(crate::COMPARE_BOM, &params).unwrap()["file"]["name"], format!("{stem}-BOM_Changes.csv"));
+    }
+}
+
+#[test]
+fn fallback_names_and_shared_short_ids_remain_distinct() {
+    let mut s = valued().s;
+    let other = Uuid::from_u128(LITE.as_u128() + (1 << 96));
+    create(&mut s, LITE, "日本語");
+    create(&mut s, other, "BOARD");
+    create(&mut s, FULL, "Lite build");
+    let first = names(&export(&mut s, json!(LITE)).unwrap());
+    let second = names(&export(&mut s, json!(other)).unwrap());
+    assert_ne!(first[0].to_ascii_lowercase(), second[0].to_ascii_lowercase());
+    assert!(names(&export(&mut s, json!(FULL)).unwrap())[0].ends_with("-Lite_build-BOM.csv"));
+    apply(&mut s, DELETE_VARIANT, json!({"variant":other}));
+    assert!(names(&export(&mut s, json!(LITE)).unwrap())[0].ends_with("-board-BOM.csv"));
+}

@@ -440,6 +440,54 @@ impl Coverage {
     }
 }
 
+fn project_library_case(coverage: &mut Coverage) {
+    use engine::library::sources::inventory::Inventory;
+
+    const SAVE: &str = "library.save_project_item";
+    let project = engine::kicad_import::import(
+        r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#,
+        "Parity",
+    )
+    .unwrap()
+    .project;
+    let inventory = Inventory::for_browser(&project).unwrap();
+    let original = &inventory.entries().next().unwrap().item;
+    let mut draft = engine::authoring::Item::edit_symbol(&original.symbol().unwrap()).unwrap();
+    draft.name = "Edited resistor".into();
+    let mut expected = original.key.clone();
+    expected.revision += 1;
+    let mut session = Session::default();
+    session.open_snapshot(project.clone());
+    let mut pair = Pair::open(&session);
+    let before = pair.inspect();
+    let params = json!({"expected_revision":before["revision"], "draft":{
+        "owner":project.id(), "base":original.key, "kind":"symbol", "body":draft.native().unwrap()
+    }});
+    // Project inspection shows the placed symbol, which stays pinned to its original revision.
+    // Check the new library revision in both snapshots instead.
+    let check_saved = |pair: &Pair, name: Option<&str>| {
+        for snapshot in [pair.headless.project().unwrap(), pair.live.0.snapshot().unwrap()] {
+            let items = Inventory::for_browser(&snapshot).unwrap();
+            assert_eq!(items.item(&expected).map(|item| item.name.as_str()), name);
+        }
+    };
+    let reply = pair.same_reply("engine.execute", json!({"command":SAVE,"params":params,"inspect":false}));
+    let after = pair.inspect();
+    assert_eq!(reply, json!({"revision":after["revision"],"key":expected}));
+    assert_eq!(after["revision"], before["revision"].as_u64().unwrap() + 1);
+    assert_eq!(after["project"], before["project"]);
+    assert_eq!(after["can_undo"], true);
+    check_saved(&pair, Some(&draft.name));
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone["can_undo"], false);
+    assert_eq!(undone["project"], before["project"]);
+    check_saved(&pair, None);
+    assert!(coverage.0.insert(SAVE));
+}
+
 /// Use a wired pair and a separate resistor for clipboard cases that don't allocate wire ends.
 fn schematic_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
@@ -537,6 +585,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.check_no_connects", Read, json!({})),
             ("schematic.copy", Payload("clipboard"), json!({"items":symbols,"expected_revision":null})),
             ("schematic.cut", Cut, json!({"items":symbols,"expected_revision":null})),
+            ("schematic.export_pdf", Payload("file"), json!({})),
             ("schematic.delete_bus", Edit, json!({"id":bus,"expected_revision":null})),
             ("schematic.delete_bus_entry", Edit, json!({"id":entry,"expected_revision":null})),
             ("schematic.delete_items", CaptureEdit, json!({"items":symbols,"expected_revision":null})),
@@ -1162,8 +1211,15 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("no synthetic ambiguous net lineage prepared", &["nets.resolve_ambiguity"]),
-    ("no authored zone in the board fixture", &["pcb.delete_zones", "pcb.set_zone"]),
+    (
+        "no authored zone in the board fixture",
+        &["pcb.copy_zone", "pcb.delete_zones", "pcb.merge_zones", "pcb.set_zone", "pcb.split_zone", "pcb.subtract_from_zone"],
+    ),
     ("no authored differential pair in the board fixture; crates/mcp/src/tests.rs compares a pair route over both dispatchers", &["pcb.route_pair"]),
+    (
+        "no authored differential pair in the board fixture; crates/app/src/live_control.rs deferred_tune_pair_length_previews_and_applies_like_the_direct_command checks live preview and apply parity on a routed pair",
+        &["pcb.tune_pair_length"],
+    ),
     (
         "no board fixture with two routable nets on separate pads; crates/app/src/live_control.rs checks that bundle routes run on the copper worker",
         &["pcb.route_bundle"],
@@ -1283,6 +1339,7 @@ fn command_parity_catalog_and_successful_cases() {
     assert!(uncovered.iter().all(|id| !is_window_command(id)), "window command in the project catalog");
     let mut coverage = Coverage::default();
     schematic_cases(&mut coverage);
+    project_library_case(&mut coverage);
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);

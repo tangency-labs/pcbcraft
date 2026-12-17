@@ -32,6 +32,8 @@ pub(super) fn fixture() -> (PcbApp, tempfile::TempDir, Vec<Input>) {
     let inputs = records
         .into_iter()
         .map(|record| Input {
+            embedded: None,
+            package: None,
             source: "preview-source".into(),
             root: root.clone(),
             key: source.items().iter().find(|item| item.model().as_deref() == Some(record.as_ref())).unwrap().key.clone(),
@@ -237,4 +239,107 @@ fn geometry_respects_units_assembly_placements_and_source_frame() {
     assert_eq!([mesh.bounds.min.x, mesh.bounds.min.y, mesh.bounds.min.z], [-4.0, -8.0, 5.5]);
     assert_eq!([mesh.bounds.max.x, mesh.bounds.max.y, mesh.bounds.max.z], [26.0, 2.0, 25.5]);
     assert!(geometry::build(b"not STEP", &record).is_err());
+}
+
+/// A translated model moves relative to the fixed copper, using board-space units.
+#[test]
+fn aligned_preview_keeps_mounting_pads_at_the_origin() {
+    let (app, _temp, inputs) = fixture();
+    let footprint = app.session.libraries().footprint("basic-components", "header-1x02-254", 3).unwrap();
+    let package = PackagePreview {
+        footprint,
+        alignment: Some(pcbcraft_engine::library::parts::Alignment {
+            offset: Some(pcbcraft_engine::library::parts::PointNm { x_nm: 50_000_000, y_nm: 0, z_nm: 2_000_000 }),
+            rotation_mdeg: None,
+        }),
+    };
+    let record = &inputs[0].record;
+    let model = geometry::build(BOX, record).unwrap();
+    let result = geometry::package_mesh(&geometry::Body::read(BOX, record.clone()).unwrap(), &package).unwrap();
+    assert!(result.triangles > model.triangles);
+    assert!(result.bounds.min.x < 0.);
+    assert!((result.bounds.min.z + 0.445).abs() < 1e-6);
+    assert!((result.bounds.max.x - model.bounds.max.x - 50.).abs() < 1e-6);
+    assert!((result.bounds.max.z - model.bounds.max.z - 2.).abs() < 1e-6);
+}
+
+#[test]
+fn project_package_previews_embedded_step_without_a_folder_library() {
+    let mut app = PcbApp::default();
+    let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
+    let component = project.components().find(|c| c.part.as_ref().is_some_and(|p| p.resolved.definition.id == "bme280")).unwrap().id();
+    app.session.open_snapshot(project);
+    app.edit_placed_package(&egui::Context::default(), &component).unwrap();
+    let mut h = harness(app);
+    h.step();
+    settle(&mut h, "ready");
+    assert_eq!(inspect(&h)["selected"]["id"], "bme280");
+    assert!(inspect(&h)["triangles"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn bundled_chip_models_have_verified_renderable_step_bodies() {
+    let catalog = pcbcraft_engine::library::sources::Catalog::bundled();
+    for kind in ["resistor", "capacitor"] {
+        for size in ["0402", "0603", "0805", "1206"] {
+            let id = format!("chip-{kind}-{size}");
+            let model = catalog
+                .source_items("bundled-basic-components")
+                .iter()
+                .filter_map(|i| i.model())
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            let bytes = catalog.model_asset(&model).unwrap();
+            assert!(geometry::build(&bytes, &model).unwrap().triangles >= 36);
+        }
+    }
+}
+
+#[test]
+fn browse_generic_package_and_bundled_model_without_source_folders() {
+    let mut app = PcbApp::default();
+    app.session.open_snapshot(crate::example_projects::find("sensor-node").unwrap().decode().unwrap());
+    app.place_library_workspace(&egui::Context::default(), pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    let mut h = harness(app);
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    for (params, expected) in [
+        (json!({"view":view,"scope":"project","library":"pcbcraft-demos","type":3,"item":"lp5907"}), "sot-23-5"),
+        (json!({"view":view,"source":"bundled-basic-components","type":5,"item":"chip-resistor-0603"}), "chip-resistor-0603"),
+    ] {
+        h.state_mut().run_window_command(&ctx, "app.library_browse", &params).unwrap();
+        h.step();
+        settle(&mut h, "ready");
+        assert_eq!(inspect(&h)["selected"]["id"], expected);
+    }
+}
+
+/// Closing or replacing the project keeps a part draft usable without borrowing another project's assets.
+#[test]
+fn package_draft_uses_installed_model_after_project_close_or_replacement() {
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    let part = app
+        .session
+        .libraries()
+        .source_items("bundled-basic-components")
+        .iter()
+        .find(|item| item.key.id == "smd-resistor-0603")
+        .unwrap()
+        .part()
+        .unwrap();
+    let record = pcbcraft_engine::part_authoring::Record::Part((*part).clone());
+    let id = app.library_editors.open_part(record, true, None).unwrap();
+    let doc = app.library_editors.parts.get_mut(&id).unwrap();
+    doc.project = Some(app.session.project().unwrap().id());
+    doc.package = Some("0603".into());
+    app.session.close_project();
+    app.place_part_document(&egui::Context::default(), id).unwrap();
+    let view = app.views.active.id();
+    let input = app.model_preview_input(view).unwrap();
+    assert_eq!(input.source, "bundled-basic-components");
+    assert_eq!(input.record.id, "chip-resistor-0603");
+    assert!(input.package.is_some());
+    app.session.apply("project.new", &json!({})).unwrap();
+    assert_eq!(app.model_preview_input(view).unwrap().source, input.source);
 }

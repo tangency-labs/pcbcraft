@@ -583,10 +583,9 @@ fn too_many_parallel_corner_pairs_are_refused() {
     assert!(pairs(&split, 0, 9).unwrap().is_empty());
 }
 
-/// What is left of a segment too short to keep counts once in the length its arc replaces, and
-/// in the pair's skew.
+/// A positive straight remainder is kept and does not count as length replaced by the arc.
 #[test]
-fn a_dropped_segment_rest_counts_in_the_replaced_length() {
+fn a_preserved_segment_rest_does_not_count_as_replaced_length() {
     let (mut s, layer, positive, negative) = paired();
     via(&mut s, p(-40., -18.), Some(positive));
     via(&mut s, p(-48., -29.5), Some(negative));
@@ -595,10 +594,10 @@ fn a_dropped_segment_rest_counts_in_the_replaced_length() {
     let both: Vec<Uuid> = outer.iter().chain(&inner).copied().collect();
     let reply = run(&mut s, ROUND_CORNERS, json!({"tracks": both, "radius_nm": MM, "dry_run": true})).unwrap();
     let report = &reply["round_track_corners"];
-    assert_eq!(report["removed"].as_array().unwrap().len(), 1);
+    assert_eq!(report["removed"].as_array().unwrap().len(), 0);
     let row = report["corners"].as_array().unwrap().iter().find(|row| row["at"] == json!(p(-40., -30.))).unwrap();
-    assert_eq!(row["replaced_length_nm"], 3_000_001);
-    assert_eq!(report["pairs"][0]["bends"][0]["sharp_skew_nm"], 1_000_001);
+    assert_eq!(row["replaced_length_nm"], 3_000_000);
+    assert_eq!(report["pairs"][0]["bends"][0]["sharp_skew_nm"], 1_000_000);
 }
 
 /// An arc that would enter a footprint area forbidding tracks, which both segments pass, is

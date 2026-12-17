@@ -841,6 +841,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
+                | pcbcraft_engine::TUNE_PAIR_LENGTH
                 | pcbcraft_engine::ROUTE_PAIR
                 | pcbcraft_engine::ROUTE_BUNDLE
                 | pcbcraft_engine::board::radius_route::ROUTE_RADIUS
@@ -859,6 +860,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::AVAILABLE_REVISIONS
                 | pcbcraft_engine::library::sources::PREVIEW_ADOPTION
                 | pcbcraft_engine::library::sources::APPLY_ADOPTION
+                | pcbcraft_engine::library::sources::SAVE_PROJECT_ITEM
                 | pcbcraft_engine::library::sources::WHERE_USED
                 | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
                 | pcbcraft_engine::library::sources::lifecycle::ADOPT

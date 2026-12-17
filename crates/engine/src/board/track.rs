@@ -96,10 +96,13 @@ pub use replace_path::REPLACE_TRACK_PATH;
 pub mod meander;
 mod tune;
 pub use tune::TUNE_TRACK_LENGTH;
+mod tune_pair;
+pub use tune_pair::TUNE_PAIR_LENGTH;
 mod pair_route;
-pub use pair_route::ROUTE_PAIR;
+pub use pair_route::{BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SidewaysStep, pair_centerline, pair_for_membership, run_direction, step_ahead};
+pub(crate) use pair_route::{sideways_steps_schema, validate_sideways_steps};
 pub mod bundle_route;
-pub use bundle_route::ROUTE_BUNDLE;
+pub use bundle_route::{ROUTE_BUNDLE, bundle_span_nm};
 pub mod replacements;
 pub(in crate::board) use profile_connectivity::profile_pad_connections;
 /// A directly dragged segment retains its source UUID, layer and width.
@@ -406,7 +409,7 @@ pub struct CopperPresentation {
     pub net_gaps: BTreeMap<Uuid, NetGap>,
     /// Intent membership index behind each routed object's entry in `names`, so a caller can
     /// look up the persistent net of the same island without re-resolving it.
-    pub(crate) routed_members: BTreeMap<Uuid, usize>,
+    pub routed_members: BTreeMap<Uuid, usize>,
     /// The membership table that indexed `routed_members` when it was the accepted persistent
     /// memberships; `None` when board intent was empty and indices are raw net indices.
     pub(crate) accepted_intent: Option<super::via_nets::Memberships>,
@@ -2057,22 +2060,23 @@ impl Session {
 
     /// Run `pcb.add_tracks` through the shared copper-preparation pipeline and return its
     /// loop-removal diff (and revision), plus the created track and via IDs when published.
-    /// On a dry run, nothing changes and undo is untouched.
+    /// On a dry run, nothing changes and undo is untouched; a route with a corner radius still
+    /// lists its `reduced_corners`.
     pub(crate) fn add_tracks_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
         let mut job = self.prepare_copper_edit(ADD_TRACKS, params)?;
         while !job.step(usize::MAX) {}
-        let mut prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
         let board = prepared.source().target().board;
         let dry_run = prepared.dry_run();
         let report = prepared.loop_removal().map(|report| report.report(board, dry_run));
-        let created = prepared.take_created();
+        let created = prepared.created_report();
         self.commit_copper_edit(prepared)?;
         let mut result = match report {
             Some(report) => json!({"revision": self.revision(), "loop_removal": report}),
             None => json!({"revision": self.revision()}),
         };
         if let (Some(created), Some(fields)) = (created, result.as_object_mut()) {
-            fields.extend(created.report());
+            fields.extend(created);
         }
         Ok(result)
     }
@@ -2089,12 +2093,15 @@ pub(crate) struct CreatedCopper {
     tracks: Vec<Uuid>,
     vias: Vec<Uuid>,
     replacement_tracks: Vec<Uuid>,
+    /// What a requested corner radius did to the route.
+    corners: Option<super::round_corners::route::RouteCorners>,
 }
 
 impl CreatedCopper {
     /// Reply fields for the creating command: `track_ids`, `via_ids` and
     /// `replacement_track_ids` (each possibly empty) for a route, or `via_id` for a standalone
-    /// via.
+    /// via. A route with a corner radius adds `arc_ids` and `reduced_corners`, the corners that
+    /// got a smaller radius than the requested one, 0 for a sharp one.
     pub(crate) fn report(&self) -> serde_json::Map<String, Value> {
         let mut fields = serde_json::Map::new();
         if self.command == ADD_VIA {
@@ -2105,8 +2112,20 @@ impl CreatedCopper {
             fields.insert("track_ids".into(), json!(self.tracks));
             fields.insert("via_ids".into(), json!(self.vias));
             fields.insert("replacement_track_ids".into(), json!(self.replacement_tracks));
+            if let Some(corners) = &self.corners {
+                fields.insert("arc_ids".into(), json!(corners.arcs.iter().map(|(arc, _)| arc).collect::<Vec<_>>()));
+            }
+            if let Some(reduced) = self.reduced_corners() {
+                fields.insert("reduced_corners".into(), reduced);
+            }
         }
         fields
+    }
+
+    /// The `reduced_corners` of the reply, or `None` for a route without a corner radius.
+    fn reduced_corners(&self) -> Option<Value> {
+        let corners = self.corners.as_ref()?;
+        Some(corners.reduced.iter().map(|(vertex, at, radius_nm)| json!({"vertex": vertex, "at": at, "radius_nm": radius_nm})).collect())
     }
 }
 
