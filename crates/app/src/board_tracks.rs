@@ -2464,6 +2464,19 @@ fn paint_arc(
     color: egui::Color32,
     labels: &mut pcbcraft_chrome::board::TrackLabels,
 ) {
+    paint_arc_with_guide(painter, camera, rect, arc, color, labels, None);
+}
+
+/// Keep the editing guide aligned with the same clipped arc that was painted.
+fn paint_arc_with_guide(
+    painter: &egui::Painter,
+    camera: &Camera,
+    rect: Rect,
+    arc: &ArcTrack,
+    color: egui::Color32,
+    labels: &mut pcbcraft_chrome::board::TrackLabels,
+    mut guides: Option<&mut Vec<egui::Shape>>,
+) {
     const MAX_PIECES: usize = 256;
     let Ok(geometry) = ArcGeometry::from_track(arc) else { return };
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
@@ -2508,11 +2521,19 @@ fn paint_arc(
         for leg in points.windows(2) {
             labels.cover_track([leg[0], leg[1]], width);
         }
+        if let Some(guides) = guides.as_deref_mut() {
+            guides.push(egui::Shape::line(points.clone(), edit_stroke(width)));
+        }
         painter.add(egui::Shape::line(points, egui::Stroke::new(width, color)));
     }
     for endpoint in [start, end].into_iter().filter(|&point| visible.contains(point)) {
         painter.circle_filled(endpoint, width / 2., color);
     }
+}
+
+/// Keep a narrow centerline visible across pads without hiding the pad outline.
+fn edit_stroke(width: f32) -> egui::Stroke {
+    egui::Stroke::new((width * 0.25).clamp(1., 2.), pcbcraft_chrome::canvas_scheme::active().selection)
 }
 
 /// One half of the track paint order relative to the view's active layer.
@@ -2557,6 +2578,7 @@ pub(super) fn paint(
     dim_inactive: bool,
     pass: Pass,
     labels: &mut pcbcraft_chrome::board::TrackLabels,
+    guides: &mut Vec<egui::Shape>,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
     let drag_active = drag_ends.is_some();
@@ -2625,7 +2647,7 @@ pub(super) fn paint(
                     pcbcraft_chrome::board::copper_emphasis(color, emphasized)
                 };
                 let shifted = shift.filter(|_| selected).and_then(|(dx, dy)| arc.translated(dx, dy).ok());
-                paint_arc(&painter, camera, rect, shifted.as_ref().unwrap_or(arc), ink, labels);
+                paint_arc_with_guide(&painter, camera, rect, shifted.as_ref().unwrap_or(arc), ink, labels, selected.then_some(&mut *guides));
                 continue;
             }
         };
@@ -2646,6 +2668,9 @@ pub(super) fn paint(
             let ends = [camera.screen(leg[0], rect), camera.screen(leg[1], rect)];
             labels.cover_track(ends, width);
             segment(color, leg[0], leg[1], track.width_nm, selected, emphasized);
+            if selected || attached.is_some() {
+                guides.push(egui::Shape::line_segment(ends, edit_stroke(width)));
+            }
             if let Some(name) = names.and_then(|names| names.get(&track.id)) {
                 labels.track(ends, width, name, ink, dimmed || faded);
             }

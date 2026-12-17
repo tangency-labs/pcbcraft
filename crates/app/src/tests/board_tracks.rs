@@ -9845,3 +9845,78 @@ fn circular_hover_does_not_advance_after_property_publication() {
     h.state_mut().start_route();
     assert!(h.state().views.active.board.tracks.fixed_route_points().is_none());
 }
+
+/// A later placement on the opposite face must not steal clicks through a BGA body.
+#[test]
+fn overlapping_footprints_follow_active_side() {
+    let mut h = routable();
+    let ids: Vec<_> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.id).collect();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":ids[1],"x_nm":0,"y_nm":0,"rotation":0,"side":"back","expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    for (name, expected) in [("Top", 0), ("Bottom", 1), ("Top", 0)] {
+        let layer = layer_named(&h, name);
+        h.state_mut().views.active.board.set_layer(&layer, true, None);
+        h.run();
+        let center = at(&h, Point { x_nm: 0, y_nm: 0 });
+        click_canvas_at(&mut h, center);
+        assert!(h.state().views.active.board.selection.contains(&ids[expected]), "{name}: {:?}", h.state().views.active.board.selection);
+        h.key_press(Key::Escape);
+        h.run();
+    }
+}
+
+/// Editing copper keeps a visual path through the pad without changing normal copper order.
+#[test]
+fn selected_track_guide_crosses_pad() {
+    let mut h = routable();
+    let from = airwires(&h)[0].from.position;
+    let to = Point { x_nm: from.x_nm + 2_540_000, y_nm: from.y_nm };
+    let id = add_track(&mut h, from, to);
+    let scheme = pcbcraft_chrome::canvas_scheme::active();
+    let guide = |h: &Harness<'_, PcbApp>| {
+        let pad = at(h, from);
+        h.output().shapes.iter().position(|s|matches!(&s.shape, egui::Shape::LineSegment{points,stroke} if stroke.color == scheme.selection && points[0].distance(pad)<0.001 && points[1].distance(at(h,to))<0.001))
+    };
+    assert!(guide(&h).is_none());
+    h.state_mut().views.active.board.tracks.selected.insert(id);
+    h.run();
+    let pad = at(&h, from);
+    let land = h
+        .output()
+        .shapes
+        .iter()
+        .position(
+            |s| matches!(&s.shape,egui::Shape::Path(path) if path.fill==scheme.copper_front && egui::Rect::from_points(&path.points).contains(pad)),
+        )
+        .unwrap();
+    assert!(guide(&h).unwrap() > land);
+}
+
+/// A bottom track crossing a front silkscreen stroke must remain visible above it.
+#[test]
+fn opposite_silk_precedes_active_track() {
+    let mut h = routable();
+    let bottom = layer_named(&h, "Bottom");
+    let revision = h.state().session.revision();
+    let path = [Point { x_nm: 0, y_nm: -1_270_000 }, Point { x_nm: 0, y_nm: 1_270_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":250_000,"points":path,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.state_mut().views.active.board.set_layer(&bottom, true, None);
+    h.run();
+    let order = |from: Point, to: Point| {
+        let ends = [at(&h, from), at(&h, to)];
+        h.output()
+            .shapes
+            .iter()
+            .position(
+                |s| matches!(&s.shape,egui::Shape::LineSegment{points,..} if points[0].distance(ends[0])<0.01 && points[1].distance(ends[1])<0.01),
+            )
+            .unwrap()
+    };
+    let silk = order(Point { x_nm: -400_000, y_nm: 650_000 }, Point { x_nm: 400_000, y_nm: 650_000 });
+    assert!(silk < order(path[0], path[1]));
+}
