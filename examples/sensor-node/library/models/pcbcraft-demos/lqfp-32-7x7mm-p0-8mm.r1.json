@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "pcbcraft-demos",
+  "id": "lqfp-32-7x7mm-p0-8mm",
+  "revision": 1,
+  "name": "LQFP-32_7x7mm_P0.8mm",
+  "license": "CC-BY-SA-4.0 WITH KiCad library exception",
+  "source": {
+    "kind": "external",
+    "reference": "https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_QFP.3dshapes/LQFP-32_7x7mm_P0.8mm.step",
+    "locator": "KiCad 3D library 10.0.0, unmodified model. See file header."
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "be0e412f1c66fee70039b0e109e0cc7c823161dda97593718afa97569bc61ce3",
+    "size_bytes": 422757
+  }
+}

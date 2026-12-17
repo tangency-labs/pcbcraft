@@ -67,11 +67,16 @@ pub(crate) struct Read {
 }
 
 /// No STEP text can be read: always `kernel_unavailable`.
-pub(crate) fn read(_text: &str) -> Result<Read> {
+pub(crate) fn read(_text: &str, _preview: bool) -> Result<Read> {
     Err(unavailable("STEP read"))
 }
 
 /// No kernel to crash: always `kernel_unavailable`.
 pub(crate) fn crash_test() -> Result<()> {
     Err(unavailable("crash test"))
+}
+
+/// A kernel-free build cannot construct a body to tessellate.
+pub(crate) fn colored_mesh(body: &KernelBody, _chord_nm: i64) -> Result<crate::substrate::ColoredMesh> {
+    match *body {}
 }
