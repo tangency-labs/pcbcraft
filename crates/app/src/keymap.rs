@@ -76,6 +76,8 @@ pub const SCHEMATIC_LEAVE_SHEET: &str = "schematic.leave_sheet";
 pub const BOARD_ROUTE: &str = "board.route";
 /// Start Route › Pair, which routes both tracks of a differential pair together.
 pub const BOARD_ROUTE_PAIR: &str = "board.route_pair";
+/// Start Route › Track group, which routes several nets side by side.
+pub const BOARD_ROUTE_GROUP: &str = "board.route_group";
 pub const BOARD_VIA: &str = "board.via";
 pub const BOARD_MEASURE: &str = "board.measure";
 pub const BOARD_POUR_COPPER: &str = "board.pour_copper";
@@ -90,6 +92,12 @@ pub const BOARD_ROTATE_CW: &str = "board.rotate_cw";
 pub const BOARD_FLIP: &str = "board.flip";
 pub const BOARD_SELECT_CONNECTED: &str = "board.select_connected";
 pub const BOARD_DRAG_TRACK: &str = "board.drag_track";
+/// Switch between an angle and a step sideways while routing a differential pair.
+pub const BOARD_ROUTE_OFFSET: &str = "board.route_offset";
+/// Make the corner radius larger while routing.
+pub const BOARD_RADIUS_UP: &str = "board.corner_radius_up";
+/// Make the corner radius smaller while routing; below half the track width the corners are sharp.
+pub const BOARD_RADIUS_DOWN: &str = "board.corner_radius_down";
 /// Switch between 45° and 90° corners while routing.
 pub const BOARD_ROUTE_CORNERS: &str = "board.route_corners";
 pub const BOARD_VIEW_PRESET_ALL: &str = "board.view_preset_all";
@@ -361,6 +369,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     // Board
     spec(BOARD_ROUTE, "Board", "Route track", &["X"], Scope::Board),
     spec(BOARD_ROUTE_PAIR, "Board", "Route differential pair", &["6"], Scope::Board),
+    spec(BOARD_ROUTE_GROUP, "Board", "Route track group", &["Shift+X"], Scope::Board),
     spec(BOARD_VIA, "Board", "Place via", &["Ctrl+Shift+X"], Scope::Board),
     spec(BOARD_MEASURE, "Board", "Measure distance", &["Ctrl+Shift+M"], Scope::Board),
     spec(BOARD_POUR_COPPER, "Board", "Pour copper", &["B"], Scope::Board),
@@ -375,6 +384,9 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_FLIP, "Board", "Flip", &["F"], Scope::Board),
     spec(BOARD_SELECT_CONNECTED, "Board", "Select connected copper", &["U"], Scope::Board),
     spec(BOARD_DRAG_TRACK, "Board", "Drag track segment", &["D"], Scope::Board),
+    spec(BOARD_ROUTE_OFFSET, "Board", "Turn or step sideways while routing", &["O"], Scope::Board),
+    spec(BOARD_RADIUS_UP, "Board", "Larger corner radius while routing", &["Period"], Scope::Board),
+    spec(BOARD_RADIUS_DOWN, "Board", "Smaller corner radius while routing", &["Comma"], Scope::Board),
     spec(BOARD_ROUTE_CORNERS, "Board", "Switch 45° and 90° corners while routing", &["Ctrl+Slash"], Scope::Board),
     spec(BOARD_VIEW_PRESET_ALL, "Board", "View preset: all layers", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_TOP, "Board", "View preset: top side", &[], Scope::Board),
@@ -750,15 +762,27 @@ impl Keymap {
             };
             keymap.set_keys(spec, keys);
         }
-        // A saved binding predating Route Pair owns 6. Leave Pair available in the ribbon.
-        if !keymap.custom.contains_key(BOARD_ROUTE_PAIR)
-            && SHORTCUTS.iter().any(|spec| {
-                scopes_clash(spec.scope, Scope::Board) && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| key == "6"))
-            })
-        {
-            keymap.custom.insert(BOARD_ROUTE_PAIR.to_owned(), Vec::new());
+        // Saved shortcuts take priority over newly introduced routing defaults.
+        let mut suppressed = Vec::new();
+        for id in [BOARD_ROUTE_PAIR, BOARD_ROUTE_GROUP, BOARD_ROUTE_OFFSET, BOARD_RADIUS_UP, BOARD_RADIUS_DOWN, BOARD_ROUTE_CORNERS] {
+            let defaults = keymap.keys(id);
+            if !keymap.custom.contains_key(id)
+                && SHORTCUTS.iter().any(|spec| {
+                    scopes_clash(spec.scope, Scope::Board)
+                        && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| defaults.contains(key)))
+                })
+            {
+                suppressed.push(id);
+                keymap.custom.insert(id.to_owned(), Vec::new());
+            }
         }
         keymap.drop_conflicting_overrides();
+        for id in suppressed {
+            keymap.custom.remove(id);
+            if keymap.first_conflict().is_some() {
+                keymap.custom.insert(id.to_owned(), Vec::new());
+            }
+        }
         keymap
     }
 
@@ -2905,6 +2929,11 @@ mod tests {
         assert_eq!(loaded.keys(BOARD_MOVE), ["6"]);
         assert_eq!(loaded.keys(SCHEMATIC_MOVE), ["End"]);
         assert!(loaded.keys(BOARD_ROUTE_PAIR).is_empty());
+        let group = Keymap::load(&json!({"board.move":"Shift+X"}));
+        assert_eq!(group.keys("board.move"), ["Shift+X"]);
+        assert!(group.keys(BOARD_ROUTE_GROUP).is_empty());
+        let restored = Keymap::load(&json!({"board.move":["Shift+X","X"]}));
+        assert_eq!(restored.keys(BOARD_ROUTE_GROUP), ["Shift+X"]);
         assert_eq!(Keymap::default().keys(BOARD_ROUTE_PAIR), ["6"]);
     }
 

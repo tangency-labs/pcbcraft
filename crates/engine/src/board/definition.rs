@@ -69,7 +69,7 @@ pub(crate) const FORMATS: [&str; 14] = [
     PAD_NET_AREA_FORMAT,
 ];
 const MAX_MECHANICAL_HOLES: usize = 128;
-pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
+pub(crate) const BASIC_COMPONENT_IDS: [&str; 20] = [
     "resistor-0402",
     "resistor-0603",
     "capacitor-0402",
@@ -88,8 +88,10 @@ pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "header-1x06-254",
     "header-1x08-254",
     "header-2x03-254",
+    "capacitor-0805",
+    "capacitor-1206",
 ];
-const BASIC_COMPONENTS: [&str; 18] = [
+const BASIC_COMPONENTS: [&str; BASIC_COMPONENT_IDS.len()] = [
     include_str!("../../../../libraries/basic-components/footprints/resistor-0402.json"),
     include_str!("../../../../libraries/basic-components/footprints/resistor-0603.json"),
     include_str!("../../../../libraries/basic-components/footprints/capacitor-0402.json"),
@@ -108,6 +110,8 @@ const BASIC_COMPONENTS: [&str; 18] = [
     include_str!("../../../../libraries/basic-components/footprints/header-1x06-254.json"),
     include_str!("../../../../libraries/basic-components/footprints/header-1x08-254.json"),
     include_str!("../../../../libraries/basic-components/footprints/header-2x03-254.json"),
+    include_str!("../../../../libraries/basic-components/footprints/capacitor-0805.json"),
+    include_str!("../../../../libraries/basic-components/footprints/capacitor-1206.json"),
 ];
 
 /// A physical land relative to its footprint origin. Surface lands bind to the component

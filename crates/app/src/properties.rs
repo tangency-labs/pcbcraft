@@ -87,6 +87,7 @@ enum Tab {
 enum LibraryAction {
     EditCopy,
     EditLibrary,
+    PackageModel,
     Sources,
 }
 
@@ -652,6 +653,19 @@ impl PcbApp {
                     chrome::group(ui, "Library actions", |ui| {
                         let pending = "Apply or cancel pending property changes before opening library actions.";
                         let refusal = if can_choose { library_refusal.as_deref() } else { Some(pending) };
+                        if !crate::IN_BROWSER
+                            && project
+                                .as_deref()
+                                .and_then(|p| p.component(p.symbol(&edit.symbol)?))
+                                .and_then(|c| c.part.as_ref())
+                                .is_some_and(|p| p.package.is_some())
+                            && pcbcraft_chrome::controls::named_button(ui, can_choose, "Edit package 3D model…", format!("{scope}:package_model"))
+                                .on_disabled_hover_text(pending)
+                                .on_hover_text("Open the generic part in Parts Library. Read-only parts open as copies.")
+                                .clicked()
+                        {
+                            library_action = Some(LibraryAction::PackageModel);
+                        }
                         if crate::library_editors::placed::properties_button(ui, pcbcraft_engine::authoring::Kind::Symbol, &scope, refusal) {
                             library_action = Some(LibraryAction::EditLibrary);
                         }
@@ -720,6 +734,12 @@ impl PcbApp {
                     LibraryAction::EditCopy => {
                         self.select(pcbcraft_engine::selection::Selection::one_symbol(edit.symbol.clone()));
                         if let Err(error) = self.fork_library_selection(pcbcraft_engine::authoring::Kind::Symbol) {
+                            edit.refuse(error);
+                            self.dialog = Dialog::EditFields(Box::new(edit));
+                        }
+                    }
+                    LibraryAction::PackageModel => {
+                        if let Err(error) = self.edit_placed_package(ctx, &edit.component) {
                             edit.refuse(error);
                             self.dialog = Dialog::EditFields(Box::new(edit));
                         }
