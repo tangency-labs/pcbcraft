@@ -1955,7 +1955,7 @@ impl ParamKind {
             Self::LogicalPartTerminal => Err("must be a logical {part, terminal} address"),
             Self::PinFunction if value.is_null() || value.as_str().is_some_and(pin_functions::valid_name) => Ok(()),
             Self::DecouplingTies if decoupling::valid_ties(value) => Ok(()),
-            Self::DecouplingTies => Err("must contain decoupling ties, each with a capacitor, a part and its pins"),
+            Self::DecouplingTies => Err("must be a list of 1 to 4096 decoupling ties"),
             Self::DecouplingLimit if value.is_null() || value.as_i64().is_some_and(|limit| (1..=schematic::MAX_CENTER_NM).contains(&limit)) => Ok(()),
             Self::DecouplingLimit => Err("must be a distance from 1 nm within the coordinate range, or null"),
             Self::PinFunction => Err("must be a trimmed pin function name or null"),
