@@ -10,8 +10,9 @@
 - Edit board outlines and corner radii on the canvas, import SVG or DXF geometry and use driving dimensions to keep footprints spaced as you move them.
 - Set rotation and board side in `pcb.place_assigned_footprint`. The command rejects placements that would short different nets.
 - Dense copper pours refill faster and respond sooner to cancellation.
-- Import KiCad project revision variables and multiline silkscreen labels. Reimporting a board alongside the same schematic preserves its generated board ID across small layout edits.
-- Import and align STEP models in the desktop Parts Library. Projects can embed model files for offline use, and the bundled examples include 3D components.
+- KiCad imports now show progress and diagnostics, preserve multiline silkscreen labels and recognize project revision variables. Small board edits retain the generated board ID on reimport with the same schematic.
+- KiCad board and project imports link STEP files by default. Choose **Embed STEP models** on desktop to keep a copy with the project for offline use.
+- Align STEP models to footprints and packages in the desktop Parts Library. The bundled examples include 3D components.
 - Compare bills of materials, review alternate parts and save assembly variants with field overrides and substitute parts.
 - Generate assembly drawings and IPC-D-356A test netlists. Check exported Gerber and drill connectivity against the schematic in Manufacturing.
 - Start from a project template and compare a board with an earlier copy. Desktop recovery now handles edits too large for a single journal entry.
