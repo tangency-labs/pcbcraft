@@ -1,0 +1,483 @@
+use super::*;
+use crate::authoring::{
+    Action, EXACT_SYMBOL_FORMAT, Item, Kind, MULTI_UNIT_FORMAT, PIN_FUNCTION_FORMAT, Primitive, SHARED_CONTACT_FORMAT, Session as Editor,
+    pin_table::{Delimiter, preview},
+};
+use std::collections::BTreeMap;
+
+const SIDES: [&str; 4] = ["left", "right", "top", "bottom"];
+
+/// A synthetic table of `units` units; each unit carries `per_side[i]` pins on side `SIDES[i]`.
+fn table(units: usize, per_side: [usize; 4]) -> String {
+    let mut csv = String::from("Number,Name,Type,Unit,Side\n");
+    let mut number = 0;
+    for unit in 1..=units {
+        for (side, count) in SIDES.iter().zip(per_side) {
+            for _ in 0..count {
+                number += 1;
+                let etype = match number % 4 {
+                    0 => "power_in",
+                    1 => "input",
+                    2 => "output",
+                    _ => "I/O",
+                };
+                csv.push_str(&format!("{number},SIG_{number}/ALT,{etype},bank-{unit},{side}\n"));
+            }
+        }
+    }
+    csv
+}
+
+/// The validated pins of a synthetic table, through the same preview and staging path the
+/// dialog uses.
+fn planned(csv: &str) -> Vec<PlannedPin> {
+    let result = preview(csv, Delimiter::Comma, true, None);
+    assert!(result.can_accept(), "{:?}", result.findings);
+    result.into_import_plan(0).unwrap().pins
+}
+
+/// Pins and body rectangle of one unit drawing.
+fn unit_parts(objects: &BTreeMap<u64, Primitive>) -> (Vec<&Primitive>, (Point, Point)) {
+    let pins: Vec<_> = objects.values().filter(|object| matches!(object, Primitive::Pin { .. })).collect();
+    let bodies: Vec<_> = objects
+        .values()
+        .filter_map(|object| match object {
+            Primitive::Rectangle { min, max } => Some((*min, *max)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bodies.len(), 1);
+    (pins, bodies[0])
+}
+
+/// An accepted 256-pin table creates 4 units of 64 pins in one undo step, with every
+/// pin on its stated side, pointing into its unit's body, and with its stated electrical type.
+#[test]
+fn accepted_256_pin_table_creates_4_units_of_64_pins_on_stated_sides_and_types() {
+    let pins = planned(&table(4, [16, 16, 16, 16]));
+    assert_eq!(pins.len(), 256);
+    let by_number: BTreeMap<_, _> = pins.iter().map(|pin| (pin.number.clone(), pin.clone())).collect();
+
+    let original = Item::new(Kind::Symbol).unwrap();
+    let mut editor = Editor::new(original.clone(), false).unwrap();
+    let revision = editor.execute(editor.revision(), Action::GenerateFromPinTable { pins: pins.clone() }).unwrap();
+    let item = editor.snapshot();
+
+    assert_eq!(item.unit, "bank-1");
+    assert_eq!(item.format, MULTI_UNIT_FORMAT);
+    assert_eq!(item.unit_order, ["bank-1", "bank-2", "bank-3", "bank-4"]);
+    let drawings: Vec<_> = std::iter::once((&item.unit, &item.objects)).chain(item.other_units.iter()).collect();
+    assert_eq!(drawings.len(), 4);
+    for (unit, objects) in drawings {
+        let (unit_pins, (min, max)) = unit_parts(objects);
+        assert_eq!(unit_pins.len(), 64, "{unit}");
+        let mut per_side = BTreeMap::new();
+        for pin in unit_pins {
+            let Primitive::Pin { number, name, electrical_type, alternates, at, appearance } = pin else {
+                panic!("expected pin primitive");
+            };
+            assert!(alternates.is_empty());
+            let stated = &by_number[number];
+            assert_eq!(&stated.unit, unit);
+            assert_eq!(*electrical_type, stated.electrical_type);
+            assert_eq!(name, &stated.name);
+            let appearance = appearance.as_ref().unwrap();
+            let end = appearance.end(*at);
+            assert_eq!(appearance.orientation, stated.side.lead_orientation());
+            // The connection point lies outside the body on the stated side and the lead ends on it.
+            let on_side = match stated.side {
+                PinSide::Left => at.x_nm < min.x_nm && end.x_nm == min.x_nm && (min.y_nm..=max.y_nm).contains(&at.y_nm),
+                PinSide::Right => at.x_nm > max.x_nm && end.x_nm == max.x_nm && (min.y_nm..=max.y_nm).contains(&at.y_nm),
+                PinSide::Top => at.y_nm < min.y_nm && end.y_nm == min.y_nm && (min.x_nm..=max.x_nm).contains(&at.x_nm),
+                PinSide::Bottom => at.y_nm > max.y_nm && end.y_nm == max.y_nm && (min.x_nm..=max.x_nm).contains(&at.x_nm),
+            };
+            assert!(on_side, "pin {number} is not on its {:?} side", stated.side);
+            assert_eq!(at.x_nm % GRID_NM, 0);
+            assert_eq!(at.y_nm % GRID_NM, 0);
+            assert!(at.x_nm.abs() <= MAX_PIN_OFFSET_NM && at.y_nm.abs() <= MAX_PIN_OFFSET_NM);
+            *per_side.entry(stated.side).or_insert(0) += 1;
+        }
+        assert_eq!(per_side.values().copied().collect::<Vec<_>>(), [16, 16, 16, 16]);
+    }
+
+    // The native symbol reads back with 4 units and every terminal once; save and reopen keep it.
+    let symbol = item.symbol().unwrap();
+    assert_eq!(symbol.units.len(), 4);
+    assert!(symbol.units.iter().all(|unit| unit.pins().len() == 64));
+    assert_eq!(Item::decode(&item.encode().unwrap()).unwrap().native().unwrap(), item.native().unwrap());
+
+    // One undo step restores the starting symbol exactly.
+    editor.execute(revision, Action::Undo).unwrap();
+    assert_eq!(editor.snapshot().native().unwrap(), original.native().unwrap());
+    assert!(!editor.can_undo());
+}
+
+/// A small unit uses the 2.54 mm pitch and leads; a single-unit table keeps a single-unit symbol.
+#[test]
+fn small_unit_uses_standard_pitch_and_single_unit_symbol() {
+    let pins = planned(&table(1, [3, 2, 1, 0]));
+    let units = layout_units(&pins).unwrap();
+    assert_eq!(units.len(), 1);
+    let unit = &units[0];
+    assert!(unit.pins.iter().all(|pin| pin.appearance.length_nm == 2 * GRID_NM));
+    let left: Vec<_> = unit.pins.iter().filter(|pin| pin.side == PinSide::Left).map(|pin| pin.at.y_nm).collect();
+    assert_eq!(left, [-2 * GRID_NM, 0, 2 * GRID_NM]);
+    assert_eq!(unit.pins.iter().map(|pin| pin.number.as_str()).collect::<Vec<_>>(), ["1", "2", "3", "4", "5", "6"]);
+
+    let mut editor = Editor::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    editor.execute(editor.revision(), Action::GenerateFromPinTable { pins }).unwrap();
+    let item = editor.snapshot();
+    assert_eq!(item.unit, "bank-1");
+    assert!(item.other_units.is_empty());
+    assert!(item.unit_order.is_empty());
+    assert_eq!(item.symbol().unwrap().units.len(), 1);
+}
+
+/// Rebuilding multiple units preserves the editor format and the corresponding native format
+/// of symbols already using alternate functions, exact graphics, or shared contacts.
+#[test]
+fn generation_preserves_existing_symbol_formats() {
+    for (format, native_format) in [
+        (PIN_FUNCTION_FORMAT, crate::library::SYMBOL_FORMAT_V5),
+        (EXACT_SYMBOL_FORMAT, crate::library::SYMBOL_FORMAT_V6),
+        (SHARED_CONTACT_FORMAT, crate::library::SYMBOL_FORMAT_V7),
+    ] {
+        let mut original = Item::new(Kind::Symbol).unwrap();
+        original.format = format.into();
+        let mut editor = Editor::new(original, false).unwrap();
+        let pins = planned(&table(2, [1, 1, 0, 0]));
+        editor.execute(editor.revision(), Action::GenerateFromPinTable { pins }).unwrap();
+        let generated = editor.snapshot();
+        assert_eq!(generated.format, format);
+        assert_eq!(generated.native().unwrap()["format"], native_format);
+        assert_eq!(generated.symbol().unwrap().units.len(), 2);
+    }
+}
+
+/// Capacity per side: 17 pins fit beside occupied neighbouring sides and 18 don't; a lone pair
+/// of opposite sides holds 21 pins and refuses 22. The refusal names the unit and side.
+#[test]
+fn side_capacity_accepts_the_last_fitting_count_and_refuses_the_next() {
+    assert!(layout_units(&planned(&table(1, [17, 17, 17, 17]))).is_ok());
+    let crowded = layout_units(&planned(&table(1, [18, 1, 1, 1]))).unwrap_err();
+    assert!(crowded.contains("Unit 'bank-1' has 18 pins on its left side"), "{crowded}");
+
+    assert!(layout_units(&planned(&table(1, [21, 21, 0, 0]))).is_ok());
+    assert!(layout_units(&planned(&table(1, [0, 0, 21, 0]))).is_ok());
+    let lone = layout_units(&planned(&table(1, [0, 22, 0, 0]))).unwrap_err();
+    assert!(lone.contains("22 pins on its right side"), "{lone}");
+
+    // The preview reports the same refusal before anything is staged or generated.
+    let result = preview(&table(1, [18, 1, 1, 1]), Delimiter::Comma, true, None);
+    assert!(result.can_accept());
+    assert_eq!(result.generation_error(), Some(crowded));
+    let reply = result.to_json();
+    assert_eq!(reply["can_generate"], false);
+    assert!(reply["generation_error"].as_str().is_some_and(|text| text.contains("18 pins")));
+    let fitting = preview(&table(1, [17, 17, 17, 17]), Delimiter::Comma, true, None).to_json();
+    assert_eq!(fitting["can_generate"], true);
+    assert_eq!(fitting["generation_error"], serde_json::Value::Null);
+}
+
+/// Refused generation leaves the document, its revision and its history unchanged.
+#[test]
+fn refused_generation_is_atomic() {
+    let mut editor = Editor::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    let before = editor.snapshot();
+    let start = editor.revision();
+    let pins = planned(&table(1, [2, 0, 0, 0]));
+
+    let mut duplicate = pins.clone();
+    duplicate[1].number = duplicate[0].number.clone();
+    let mut bad_unit = pins.clone();
+    bad_unit[0].unit = "Bank 1".into();
+    let mut long_name = pins.clone();
+    long_name[0].name = Some("N".repeat(MAX_PIN_NAME_CHARS + 1));
+    let mut many_units = Vec::new();
+    for unit in 0..=MAX_UNITS {
+        let mut pin = pins[0].clone();
+        pin.number = format!("{}", unit + 1);
+        pin.unit = format!("u{unit}");
+        many_units.push(pin);
+    }
+    for (pins, expected) in [
+        (Vec::new(), "at least one pin"),
+        (duplicate, "appears more than once"),
+        (bad_unit, "must be 1 to 64 lowercase"),
+        (long_name, "name must be 1 to 32"),
+        (many_units, "at most 32 units"),
+        (planned(&table(1, [0, 0, 0, 22])), "22 pins on its bottom side"),
+    ] {
+        let error = editor.execute(start, Action::GenerateFromPinTable { pins }).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(editor.revision(), start);
+        assert_eq!(editor.snapshot(), before);
+        assert!(!editor.can_undo());
+    }
+
+    let mut footprint = Editor::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let footprint_start = footprint.revision();
+    let error = footprint.execute(footprint_start, Action::GenerateFromPinTable { pins }).unwrap_err();
+    assert!(error.contains("requires a symbol document"), "{error}");
+    assert_eq!(footprint.revision(), footprint_start);
+}
+
+/// The action travels as JSON the same way from the dialog and from live commands.
+#[test]
+fn generate_action_round_trips_as_json() {
+    let pins = planned(&table(2, [1, 1, 0, 0]));
+    let value = serde_json::to_value(Action::GenerateFromPinTable { pins: pins.clone() }).unwrap();
+    assert_eq!(value["operation"], "generate_from_pin_table");
+    assert_eq!(value["pins"][0]["side"], "left");
+    let Action::GenerateFromPinTable { pins: decoded } = serde_json::from_value(value).unwrap() else { panic!("generate action expected") };
+    assert_eq!(decoded, pins);
+}
+
+/// Live wire commands must send each pin as an object with known fields and valid enums.
+#[test]
+fn generate_action_rejects_malformed_pin_json() {
+    let valid =
+        r#"{"operation":"generate_from_pin_table","pins":[{"number":"1","name":"VCC","electrical_type":"power_in","unit":"main","side":"left"}]}"#;
+    let Action::GenerateFromPinTable { pins } = serde_json::from_str::<Action>(valid).unwrap() else { panic!("generate action expected") };
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].number, "1");
+
+    for (label, raw, expected) in [
+        (
+            "unknown field",
+            r#"{"operation":"generate_from_pin_table","pins":[{"number":"1","name":"VCC","electrical_type":"power_in","unit":"main","side":"left","extra":1}]}"#,
+            "unknown field",
+        ),
+        ("positional array", r#"{"operation":"generate_from_pin_table","pins":[["1","VCC","power_in","main","left"]]}"#, "planned pin object"),
+        (
+            "duplicate key",
+            r#"{"operation":"generate_from_pin_table","pins":[{"number":"1","number":"2","name":"VCC","electrical_type":"power_in","unit":"main","side":"left"}]}"#,
+            "duplicate field",
+        ),
+        (
+            "invalid side",
+            r#"{"operation":"generate_from_pin_table","pins":[{"number":"1","name":"VCC","electrical_type":"power_in","unit":"main","side":"diagonal"}]}"#,
+            "unknown variant",
+        ),
+        (
+            "invalid electrical_type",
+            r#"{"operation":"generate_from_pin_table","pins":[{"number":"1","name":"VCC","electrical_type":"magic","unit":"main","side":"left"}]}"#,
+            "unknown variant",
+        ),
+        (
+            "missing required field",
+            r#"{"operation":"generate_from_pin_table","pins":[{"number":"1","name":"VCC","electrical_type":"power_in","side":"left"}]}"#,
+            "missing field",
+        ),
+    ] {
+        let error = serde_json::from_str::<Action>(raw).unwrap_err().to_string();
+        assert!(error.contains(expected), "{label}: {error}");
+    }
+}
+
+/// The JSON of one generated unit drawing, as the headless draft states it: its pins in object
+/// order without their side, and its body rectangle.
+fn drawing_json(objects: &BTreeMap<u64, Primitive>) -> (Vec<serde_json::Value>, serde_json::Value) {
+    let (pins, (min, max)) = unit_parts(objects);
+    let pins = pins
+        .into_iter()
+        .map(|pin| {
+            let Primitive::Pin { number, name, electrical_type, at, appearance, .. } = pin else {
+                panic!("expected pin primitive");
+            };
+            serde_json::json!({"number": number, "name": name, "electrical_type": electrical_type, "at": at, "appearance": appearance})
+        })
+        .collect();
+    (pins, serde_json::json!({"min": min, "max": max}))
+}
+
+/// Headless `library.generate_symbol_from_pin_table` lays out a 256-pin, 4-unit table as 4 units
+/// of 64 pins, equal to the units the editor's Generate symbol creates from the same table, and
+/// changes no session state.
+#[test]
+fn headless_command_drafts_the_same_4_units_of_64_pins_as_generate_symbol() {
+    use crate::{Session, library::sources};
+    let csv = table(4, [16, 16, 16, 16]);
+    let mut session = Session::default();
+    let before = session.inspect();
+    let reply = session.execute(sources::GENERATE_SYMBOL_FROM_PIN_TABLE, &serde_json::json!({"text": csv})).unwrap();
+    assert_eq!(session.inspect(), before);
+    assert_eq!(reply["findings"], serde_json::json!([]));
+    assert_eq!((reply["pin_count"].as_u64(), reply["unit_count"].as_u64()), (Some(256), Some(4)));
+    assert_eq!((reply["created"].as_bool(), reply["saved"].as_bool()), (Some(false), Some(false)));
+    let draft = &reply["draft"];
+    assert_eq!(draft["default_unit"], "bank-1");
+    assert_eq!(draft["unit_order"], serde_json::json!(["bank-1", "bank-2", "bank-3", "bank-4"]));
+    let units = draft["units"].as_array().unwrap();
+    assert_eq!(units.len(), 4);
+    assert!(units.iter().all(|unit| unit["pins"].as_array().map(Vec::len) == Some(64)));
+
+    // The same layout function, through the dialog's preview and staging path.
+    let pins = planned(&csv);
+    assert_eq!(draft["units"], serde_json::to_value(layout_units(&pins).unwrap()).unwrap());
+
+    // The units the editor's Generate symbol action creates: same pins, positions, leads and bodies.
+    let returned = Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+    let mut original = Item::new(Kind::Symbol).unwrap();
+    original.id.clone_from(&returned.id);
+    let mut editor = Editor::new(original, false).unwrap();
+    editor.execute(editor.revision(), Action::GenerateFromPinTable { pins: pins.clone() }).unwrap();
+    let item = editor.snapshot();
+    assert_eq!(returned.native().unwrap(), item.native().unwrap());
+    assert_eq!(serde_json::json!(item.unit_order), draft["unit_order"]);
+    let by_number: BTreeMap<_, _> = pins.iter().map(|pin| (pin.number.as_str(), pin.side)).collect();
+    let drawings: Vec<_> = std::iter::once((&item.unit, &item.objects)).chain(item.other_units.iter()).collect();
+    for ((unit, objects), drafted) in drawings.into_iter().zip(units) {
+        assert_eq!(drafted["unit"], serde_json::json!(unit));
+        let (editor_pins, body) = drawing_json(objects);
+        assert_eq!(serde_json::json!({"min": drafted["body_min"], "max": drafted["body_max"]}), body, "{unit}");
+        let drafted_pins: Vec<_> = drafted["pins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pin| {
+                let number = pin["number"].as_str().unwrap();
+                assert_eq!(pin["side"], serde_json::json!(by_number[number]), "pin {number}");
+                let mut pin = pin.clone();
+                pin.as_object_mut().unwrap().remove("side");
+                pin
+            })
+            .collect();
+        assert_eq!(drafted_pins, editor_pins, "{unit}");
+        // 16 pins on every side need the densest layout: a 1.27 mm pitch and 1.27 mm leads.
+        assert_eq!(drafted["pin_pitch_nm"], GRID_NM);
+        assert_eq!(drafted["lead_length_nm"], GRID_NM);
+        assert!(drafted_pins.iter().all(|pin| pin["appearance"]["length_nm"] == drafted["lead_length_nm"]));
+    }
+}
+
+/// A table with 32 pins on each side of one unit is refused by the headless command with the
+/// same message as the editor, naming the unit and the side; nothing changes.
+#[test]
+fn headless_command_refuses_32_pins_per_side_naming_the_unit_and_side() {
+    use crate::{Session, library::sources};
+    let csv = table(1, [32, 32, 32, 32]);
+    let expected = layout_units(&planned(&csv)).unwrap_err();
+    assert!(expected.contains("Unit 'bank-1' has 32 pins on its bottom side"), "{expected}");
+    let mut session = Session::default();
+    let before = session.inspect();
+    let error = session.execute(sources::GENERATE_SYMBOL_FROM_PIN_TABLE, &serde_json::json!({"text": csv})).unwrap_err();
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(preview(&csv, Delimiter::Auto, true, None).generation_error(), Some(expected));
+    assert_eq!(session.inspect(), before);
+}
+
+/// A table with findings answers with the same findings as the preview command and no draft.
+#[test]
+fn headless_command_returns_findings_and_no_draft() {
+    use crate::{Session, library::sources};
+    let csv = "Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n1,GND,power_in,main,bottom\n2,SDA,magic,main,left\n";
+    let mut session = Session::default();
+    let before = session.inspect();
+    let params = serde_json::json!({"text": csv});
+    let reply = session.execute(sources::GENERATE_SYMBOL_FROM_PIN_TABLE, &params).unwrap();
+    let previewed = session.execute(sources::PREVIEW_PIN_TABLE, &params).unwrap();
+    assert_eq!(reply["draft"], serde_json::Value::Null);
+    assert_eq!(reply["item"], serde_json::Value::Null);
+    assert!(reply["findings"].as_array().is_some_and(|findings| findings.len() >= 2), "{reply}");
+    assert_eq!(reply["findings"], previewed["findings"]);
+    assert_eq!((reply["pin_count"].as_u64(), reply["unit_count"].as_u64()), (Some(0), Some(0)));
+    assert_eq!(session.inspect(), before);
+
+    // An empty table carries the preview's empty-table finding, so it has no draft either.
+    let empty = session.execute(sources::GENERATE_SYMBOL_FROM_PIN_TABLE, &serde_json::json!({"text": ""})).unwrap();
+    assert_eq!(empty["draft"], serde_json::Value::Null);
+    assert_eq!(empty["item"], serde_json::Value::Null);
+    assert_eq!(empty["findings"].as_array().map(Vec::len), Some(1), "{empty}");
+    assert_eq!(session.inspect(), before);
+}
+
+/// Multi-unit tables with composed pin numbers like `A1` and `B1` preview, draft headlessly,
+/// keep predictable table order along each side, and round-trip through symbol generation,
+/// encode/decode, native symbol export, and one Undo step.
+#[test]
+fn composed_pin_numbers_round_trip_across_units_in_table_order() {
+    use crate::{
+        Session,
+        authoring::pin_table::{ColumnMapping, NumberMapping},
+        library::sources,
+    };
+
+    let tsv = concat!(
+        "Conn\tPin\tName\tType\tUnit\tSide\n",
+        "A\t1\tCLK\tinput\tbank-a\tleft\n",
+        "A\t2\tDATA\tbidirectional\tbank-a\tleft\n",
+        "A\t3\tVDD\tpower_in\tbank-a\ttop\n",
+        "A\t4\tGND\tpower_in\tbank-a\ttop\n",
+        "B\t1\tTX\toutput\tbank-b\tright\n",
+        "B\t2\tRX\tinput\tbank-b\tright\n",
+        "B\t3\tEN\tinput\tbank-b\tbottom\n",
+        "B\t4\tRST\tinput\tbank-b\tbottom\n",
+    );
+    let params = serde_json::json!({
+        "text": tsv,
+        "has_header": true,
+        "mapping": {"number": [0, 1], "name": 2, "electrical_type": 3, "unit": 4, "side": 5}
+    });
+
+    let mut session = Session::default();
+    let before = session.inspect();
+    let previewed = session.execute(sources::PREVIEW_PIN_TABLE, &params).unwrap();
+    assert_eq!(previewed["can_accept"], true, "{previewed}");
+    assert_eq!(previewed["can_generate"], true, "{previewed}");
+    assert_eq!(previewed["guessed_columns"], serde_json::json!({}));
+    assert_eq!(previewed["rows"][0]["number"], "A1");
+    assert_eq!(previewed["rows"][4]["number"], "B1");
+
+    let reply = session.execute(sources::GENERATE_SYMBOL_FROM_PIN_TABLE, &params).unwrap();
+    assert_eq!(session.inspect(), before);
+    assert_eq!(reply["findings"], serde_json::json!([]));
+    assert_eq!(reply["guessed_columns"], serde_json::json!({}));
+    assert_eq!(reply["mapping"]["number"], serde_json::json!([0, 1]));
+    assert_eq!((reply["pin_count"].as_u64(), reply["unit_count"].as_u64()), (Some(8), Some(2)));
+    assert_eq!((reply["created"].as_bool(), reply["saved"].as_bool()), (Some(false), Some(false)));
+    assert_eq!(reply["draft"]["unit_order"], serde_json::json!(["bank-a", "bank-b"]));
+
+    // Pins on each side keep table order: top-to-bottom on left/right, left-to-right on top/bottom.
+    let units = reply["draft"]["units"].as_array().unwrap();
+    let bank_a = units[0]["pins"].as_array().unwrap();
+    assert_eq!(bank_a.iter().map(|p| p["number"].as_str().unwrap()).collect::<Vec<_>>(), ["A1", "A2", "A3", "A4"]);
+    assert!(bank_a[0]["at"]["y_nm"].as_i64().unwrap() < bank_a[1]["at"]["y_nm"].as_i64().unwrap());
+    assert!(bank_a[2]["at"]["x_nm"].as_i64().unwrap() < bank_a[3]["at"]["x_nm"].as_i64().unwrap());
+
+    let bank_b = units[1]["pins"].as_array().unwrap();
+    assert_eq!(bank_b.iter().map(|p| p["number"].as_str().unwrap()).collect::<Vec<_>>(), ["B1", "B2", "B3", "B4"]);
+    assert!(bank_b[0]["at"]["y_nm"].as_i64().unwrap() < bank_b[1]["at"]["y_nm"].as_i64().unwrap());
+    assert!(bank_b[2]["at"]["x_nm"].as_i64().unwrap() < bank_b[3]["at"]["x_nm"].as_i64().unwrap());
+
+    // Stage through the same preview, apply as one undo step, encode/decode and export native symbol.
+    let mapping = ColumnMapping {
+        number: Some(NumberMapping::Composed(vec![0, 1])),
+        number_separator: None,
+        name: Some(2),
+        electrical_type: Some(3),
+        unit: Some(4),
+        side: Some(5),
+    };
+    let pins = preview(tsv, Delimiter::Auto, true, Some(mapping)).into_import_plan(0).unwrap().pins;
+    assert_eq!(reply["draft"]["units"], serde_json::to_value(layout_units(&pins).unwrap()).unwrap());
+
+    let returned = Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+    let mut original = Item::new(Kind::Symbol).unwrap();
+    original.id.clone_from(&returned.id);
+    let mut editor = Editor::new(original.clone(), false).unwrap();
+    let revision = editor.execute(editor.revision(), Action::GenerateFromPinTable { pins }).unwrap();
+    let item = editor.snapshot();
+    assert_eq!(returned.native().unwrap(), item.native().unwrap());
+    let reopened = Item::decode(&returned.encode().unwrap()).unwrap();
+    assert_eq!(reopened.native().unwrap(), item.native().unwrap());
+    let symbol = reopened.symbol().unwrap();
+    assert_eq!(symbol.units.len(), 2);
+    assert_eq!(symbol.units[0].pins().iter().map(|pin| pin.number.as_str()).collect::<Vec<_>>(), ["A1", "A2", "A3", "A4"]);
+    assert_eq!(symbol.units[1].pins().iter().map(|pin| pin.number.as_str()).collect::<Vec<_>>(), ["B1", "B2", "B3", "B4"]);
+
+    editor.execute(revision, Action::Undo).unwrap();
+    assert_eq!(editor.snapshot().native().unwrap(), original.native().unwrap());
+    assert!(!editor.can_undo());
+}
