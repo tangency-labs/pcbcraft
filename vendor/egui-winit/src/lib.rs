@@ -1712,6 +1712,9 @@ pub fn process_viewport_commands(
     }
 }
 
+/// Apply one viewport command to the native window, update viewport information,
+/// or queue an action for the integration to handle. `TitlebarButtonsHidden`
+/// changes the titlebar buttons on macOS and has no effect on other platforms.
 fn process_viewport_command(
     egui_ctx: &egui::Context,
     window: &Window,
@@ -1835,6 +1838,15 @@ fn process_viewport_command(
                 // don't request the undecorated-window drop shadow in fullscreen (#8399)
                 window.set_undecorated_shadow(!v && window.fullscreen().is_none());
             }
+        }
+        ViewportCommand::TitlebarButtonsHidden(hidden) => {
+            #[cfg(target_os = "macos")]
+            {
+                use winit::platform::macos::WindowExtMacOS as _;
+                window.set_titlebar_buttons_hidden(hidden);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = hidden;
         }
         ViewportCommand::WindowLevel(l) => window.set_window_level(match l {
             egui::viewport::WindowLevel::AlwaysOnBottom => WindowLevel::AlwaysOnBottom,
