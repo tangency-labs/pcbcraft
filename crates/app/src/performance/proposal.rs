@@ -9,7 +9,7 @@ use pcbcraft_engine::{
         setup::{LayerPurpose, Side},
         track::{DEFAULT_VIA_DIAMETER_NM, DEFAULT_VIA_DRILL_NM, DEFAULT_WIDTH_NM, Track, Via},
     },
-    nets::{ClassTarget, NetAddress},
+    nets::NetAddress,
     persistence::encode_documents,
 };
 use std::sync::Arc;
@@ -70,11 +70,7 @@ pub(super) fn measure(artifact: &Artifact, iterations: usize, samples: &mut BTre
     let class = author.project().and_then(|p| p.net_classes().definitions.first()).ok_or("missing class")?.id;
     fixture::apply(&mut author, "nets.set_classes", json!({"target":net,"classes":[class]}))?;
     let assigned = author.snapshot().ok_or("missing classified reference")?;
-    let view = assigned.board_view(board).ok_or("missing classified board")?;
-    let Some(ClassTarget::Persistent { project, scope, net }) = view.net_class_target_for_copper(name).map_err(|e| e.to_string())? else {
-        return Err("route net was not promoted".into());
-    };
-    let address = NetAddress { project, scope, net };
+    let address = assigned.resolve_net_target(&net).map_err(|e| e.to_string())?.ok_or("missing class assignment")?.address;
     let a = Point { x_nm: start.x_nm, y_nm: -3_000_000 };
     let b = Point { x_nm: start.x_nm + 500_000, y_nm: -3_500_000 };
     let c = Point { x_nm: end.x_nm - 500_000, y_nm: -3_500_000 };
