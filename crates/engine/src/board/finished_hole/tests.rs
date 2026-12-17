@@ -22,6 +22,10 @@ fn saved(definition: &mut FootprintDefinition) -> Result<Vec<u8>, String> {
     write_saved(definition)
 }
 
+/// For a 1 mm hole, a one-sided tolerance, a minus of 999 999 nm and press-fit on a plated hole
+/// are accepted. An empty record, press-fit on a non-plated hole, zero both ways, a negative or
+/// over-1 mm limit and a minus that reaches the hole are refused with their reasons, and so is a
+/// record on a pad without a hole.
 #[test]
 fn a_record_needs_something_to_say_and_a_hole_it_fits() {
     let diameter = 1_000_000;
