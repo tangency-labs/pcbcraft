@@ -168,10 +168,11 @@ pub(crate) fn ties_schema() -> Value {
             "max_distance_nm":{"type":["integer","null"],"minimum":1,"maximum":MAX_CENTER_NM}}}})
 }
 
-/// Accept a list of 1 to [`MAX_TIES`] objects. [`Session::edit_decoupling`] reads each row against
-/// [`ties_schema`] and checks its components and pins, so a refusal names the row.
+/// Accept a list of 1 to [`MAX_TIES`] rows of any shape. [`Session::edit_decoupling`] reads each
+/// row against [`ties_schema`] and checks its components and pins, so a refusal, including one for
+/// a row that is not an object, names the row.
 pub(crate) fn valid_ties(value: &Value) -> bool {
-    value.as_array().is_some_and(|rows| (1..=MAX_TIES).contains(&rows.len()) && rows.iter().all(Value::is_object))
+    value.as_array().is_some_and(|rows| (1..=MAX_TIES).contains(&rows.len()))
 }
 
 /// One end of a measured tie.

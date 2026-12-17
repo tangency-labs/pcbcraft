@@ -106,6 +106,7 @@ fn edits_are_atomic() {
         (json!({"ties":[tie, {"capacitor":ids[2],"part":ids[1],"pins":["1","1"]}]}), "ties[1]: pin 1 is listed twice"),
         (json!({"ties":[tie, {"capacitor":ids[2],"part":ids[1],"pins":["1"],"max_distance_nm":0}]}), "ties[1]: a decoupling distance"),
         (json!({"ties":[tie, {"capacitor":ids[2],"part":ids[1],"pins":[7]}]}), "ties[1]: "),
+        (json!({"ties":[tie, null]}), "ties[1]: "),
     ] {
         let error = apply(&mut session, EDIT, params).unwrap_err().to_string();
         assert!(error.contains(message), "{error}");
