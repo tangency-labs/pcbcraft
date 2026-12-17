@@ -558,14 +558,17 @@ impl PcbApp {
     fn start_bom_export(&mut self, ctx: &egui::Context, build: &str, profile: &str) -> Result<(), String> {
         let board = self.bom_board().ok_or("Create a board before exporting the placement file.")?;
         let project = self.session.project().ok_or("Open a project first.")?;
-        let variant = project.assembly_variants().iter().find(|variant| variant.id.to_string() == build).map(|variant| variant.name.clone());
-        let mut params = json!({"board": board.board, "variant": variant.as_ref().map(|_| build)});
+        let variant = if build.is_empty() {
+            None
+        } else {
+            Some(project.assembly_variants().iter().find(|variant| variant.id.to_string() == build).ok_or("The selected build no longer exists.")?)
+        };
+        let name = archive_name(project, variant);
+        let mut params = json!({"board": board.board, "variant": variant.map(|variant| variant.id)});
         if !profile.is_empty() {
             params["assembly_profile"] = json!(profile);
         }
         let archive = self.session.export_assembly_archive(&params).map_err(|error| error.to_string())?;
-        let project = self.session.project().map(|project| project.name.clone()).unwrap_or_default();
-        let name = archive_name(&project, variant.as_deref());
         let source = board_outputs::Source { board, opening: self.session.history_root_revision(), kind: board_outputs::Kind::Assembly };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
