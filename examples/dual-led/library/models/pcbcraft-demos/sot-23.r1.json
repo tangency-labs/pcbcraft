@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "pcbcraft-demos",
+  "id": "sot-23",
+  "revision": 1,
+  "name": "SOT-23",
+  "license": "CC-BY-SA-4.0 WITH KiCad library exception",
+  "source": {
+    "kind": "external",
+    "reference": "https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_TO_SOT_SMD.3dshapes/SOT-23.step",
+    "locator": "KiCad 3D library 10.0.0, unmodified model. See file header."
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "dd5d1711204e1d8d26cd11490923bd84340820baa69538c385a4300ec2539bc0",
+    "size_bytes": 60296
+  }
+}

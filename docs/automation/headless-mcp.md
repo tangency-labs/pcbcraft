@@ -24,6 +24,9 @@ undo step as creation; inspection reports authored zone records and current net
 identity state. These commands do not create conductive fill. `pcb.add_zone`
 adds the new zone's UUID to its result as `zone_id`; `pcb.set_zone` and
 `pcb.delete_zones` take that ID.
+`pcb.split_zone`, `pcb.subtract_from_zone`, `pcb.merge_zones` and `pcb.copy_zone`
+change whole outlines and list the `changed`, `created` and `removed` zone UUIDs
+under `zones` in their result.
 
 `pcb.inspect_zone_fill` reports the current fill without starting a pour. With
 `geometry: true` it also returns each zone's filled copper as outer loops and
@@ -134,13 +137,14 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 `hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
-`zone_fabrication`, `silkscreen_clearance` and `mask_sliver` (only when the optional
-[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set). A
+`zone_fabrication`, `silkscreen_clearance`, `mask_sliver` (only when the optional
+[minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set) and `parallel_run`
+(only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)). A
 `silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints
 but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported from KiCad,
-say). `short` and `unconnected` findings also carry `nets`: each
+say). `short`, `unconnected` and `parallel_run` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
 and its message names the net, such as "Unrouted connection on net GND". When the net has no
@@ -185,6 +189,11 @@ across sheets (`global_label`, `power_symbol`, `hierarchical_label`, `sheet_pin`
 the nets that reach that sheet; an unknown sheet is `not_found`. Results are kept
 with `inspect: false`. See [hierarchical sheets](../schematic/hierarchical-sheets.md).
 
+`project.page_references` lists, for each global label, hierarchical label and
+sheet pin, the pages and frame zones where its signal appears on other sheets.
+`project.set_page_references` shows or hides them beside the labels. See
+[page references](../schematic/page-references.md).
+
 `pcb.export_netlist` takes `board` and `dry_run` and returns the same shape for
 one board: `<project name>-<board name>-netlist.json`, format `pcbcraft-netlist/2` with `basis: accepted`, the
 components, packages, terminal pads and nets the board accepted at its last
@@ -226,6 +235,10 @@ it. `project.boards[].vias[]` report `protection` and `effective_protection`, an
 `project.boards[].via_protection.default` the default. See
 [via protection](../pcb/via-protection.md).
 
+`pcb.find_matching_objects` lists the tracks, arcs, vias or footprints that share chosen
+properties with one `object`, without changing anything. See
+[Select objects that match](../pcb/select-matching.md#from-an-agent).
+
 `pcb.merge_tracks` takes an explicit `board`, `expected_revision` and `tracks` (unique
 UUIDs) and merges the listed unlocked segments that share a layer and width and lie on
 one line: a segment that lies wholly within another (a stacked duplicate, or a shorter
@@ -258,7 +271,7 @@ footprints unchanged. A group no via carries is `not_found`. Locked vias refuse 
 group change and a removal that would delete them. `project.boards[].vias[]` reports
 `stitch_group` when a via has one. Copies and pastes leave the group behind, and
 `pcb.cut` refuses a selection with a grouped via; use `pcb.move_items`. Both
-commands return `unavailable` while the board stores arcs or teardrops.
+commands return `unavailable` while the board stores teardrops.
 Through live MCP the whole request travels in the editor's first 64 KiB frame,
 which holds about 1,600 via UUIDs; a longer `vias` list fails with
 `connection_failed` before the editor receives it, and no via changes. To group a
@@ -267,7 +280,7 @@ splitting the list into several live requests makes each one its own undo step.
 
 `pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
 When `remove_loops` is true, routing a new path that closes a cycle with existing
-copper on the same island removes the redundant old segments (and redundant
+copper on the same island removes the redundant old segments, straight and circular (and redundant
 internal vias, plus any authored teardrops attached to removed copper) in the
 same undo step while keeping pad connectivity and copper outside the cycle
 unchanged. A ring that already had two old paths before the route keeps both and
@@ -288,7 +301,7 @@ island keeps all its old copper and still lists the reasons above. Overly dense 
 the loop-removal contact or expansion bound are refused with `cap_exceeded`
 without mutating the board.
 When `remove_loops` or `dry_run` is true, the response is `revision` plus
-`loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`,
+`loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`, `removed_arcs`,
 `removed_vias`, `removed_teardrops`, `kept_narrower`, `kept_locked`, `changed`,
 `dry_run`), plus `track_ids`, `via_ids` and `replacement_track_ids` when
 published. Previewing loop removals requires both `dry_run: true` and
@@ -296,7 +309,9 @@ published. Previewing loop removals requires both `dry_run: true` and
 planning removals); with `dry_run` true, revision and history stay unchanged and
 nothing is published. When either `remove_loops` or `dry_run` is true, callers
 must omit `replacements` and `via_moves` completely, including empty arrays,
-because loop removal would treat displaced copper as old copper.
+because loop removal would treat displaced copper as old copper. `remove_loops: true`
+cannot be combined with `corner_radius_nm` either, because loop removal does not
+follow arcs.
 
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a
@@ -311,8 +326,8 @@ and `width_nm` default to the run's own; a run of mixed widths needs `width_nm`.
 candidate removes the run first and then checks the new path as `pcb.add_tracks`
 does: copper that would join two different nets, or enter a footprint rule area that
 forbids tracks on that layer, is refused, and so is a locked segment in the run. Each
-refusal names the problem and leaves the board, revision and history unchanged. A
-board with arc tracks is refused with `unavailable`, as for other copper edits. The
+refusal names the problem and leaves the board, revision and history unchanged. On a
+board with arc tracks the new path is checked against the arcs too. The
 new path must also keep every contact the run had: each pad, other track or via
 that the run's copper touches must still touch the new path, on its layer and at
 its width, by the same contact test the connectivity uses. A narrower `width_nm` or
@@ -351,7 +366,8 @@ found, the layer and a contact point; `details` stays empty when the join cannot
 traced to one touch or lies in a very large copper island; see
 [the error codes](command-api.md#error-codes)). A route is also refused when a
 new track or via enters a footprint rule area that forbids it on that layer; the error
-names the area and its footprint, such as `(owner footprint-27)`. Only copper the new route
+names the area and its footprint, such as `(owner footprint-27)`. An area can
+[allow the nets of some pads](../libraries/footprint-schema-v14.md#allow-the-nets-of-some-pads). Only copper the new route
 touches is checked, so a short left by an earlier edit does not block unrelated routes.
 Copper connects where it overlaps on a shared layer, a via joins the copper it overlaps
 on every layer, and the board ratsnest drops airwires between terminals already joined
@@ -386,6 +402,12 @@ hides the others and cancels unfinished drawing in that view.
 `view.set_dim_inactive_layers` takes `view` and `dim` and uses the same handler as
 **Layers → Dim inactive layers**. It fades copper off the active layer in that view
 only, without changing project revision or undo; `inspect_editor` reports the choice in `board.dim_inactive_layers`.
+`view.apply_preset` takes `view` and `preset`, a built-in or saved
+[view preset](../pcb/view-presets.md)'s name in any letter case, and uses the same handler as
+**Layers → View presets**. `view.save_preset` takes `view`, `name` and optional `replace`,
+`view.rename_preset` takes `preset` and `name`, and `view.delete_preset` takes `preset`.
+Presets are the person's settings, so these change no project data, revision or undo;
+`inspect_editor` lists the names in `view_presets.built_in` and `view_presets.saved`.
 `view.set_relation_visibility` takes `view` and `dimensions`, `relations` or both, and
 uses the same handler as **View → Display → Show dimensions / Show relations**. It shows
 or hides the board's [placement dimensions](../pcb/placement-dimensions.md#on-the-canvas)
@@ -545,9 +567,23 @@ failures, such as a missing parent folder elsewhere, return `unavailable`. The
 opened project is never written, and `file.save` keeps writing to the opened
 project, not to the copy.
 
+To see what changed on the board since an earlier version, compare it with
+another saved copy of the project:
+
+```json
+{"command":"file.compare_board","params":{"path":"/absolute/path/earlier-copy"}}
+```
+
+The copy is only read. The session's unsaved edits are part of the comparison,
+which lists added, removed and changed objects with their old and new values
+([what is compared](../pcb/board-object-diff.md)). `limit` takes 0 to 256 changes, 256 by
+default, and `counts` is complete either way. A copy that cannot be opened returns
+`unavailable`; a project without this board returns `invalid_params`.
+
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
-`describe_command` and `describe_commands` list `file.save` and `file.save_as`
-with the session's scope; a `--read-only` session refuses both with `out_of_scope`.
+`describe_command` and `describe_commands` list `file.save`, `file.save_as` and
+`file.compare_board` with the session's scope; a `--read-only` session refuses all
+three with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -576,8 +612,8 @@ Queries, data exports and transient previews remain available, including
 session, `pcb.export_fabrication` pours a missing zone fill in memory, as
 `pcb.check_design` does, so an unpoured board exports without `pcb.refill_zones`
 ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). Project edits,
-Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return
-`out_of_scope` without changing the snapshot or writing a file. Startup does
+Undo/Redo, Cut, library-source changes, `file.save`, `file.save_as` and
+`file.compare_board` return `out_of_scope` without changing the snapshot or writing a file. Startup does
 not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
@@ -669,10 +705,17 @@ such as a pin leaving the sheet or wire healing failing, do not depend on the fl
 change the arrangement instead. See
 [align and distribute symbols](../schematic/align-distribute.md#through-mcp).
 
+`schematic.label_pins` labels many pins of one symbol in one step; see
+[label pins](../schematic/label-pins.md).
+
+`schematic.place_fields` moves overlapping reference and value text to a clear spot; see
+[place symbol fields](../schematic/place-fields.md).
+
 Library authoring actions now include atomic `replace_many`, `resize_rectangle`
 (resize one rectangle; attached symbol pins follow unless `shape_only`), `edit_pins` (symbol
 pins of any unit changed, added and deleted in one step, numbers unchanged), group `transform`,
-`duplicate`, typed-primitives `paste` and rectangular `array`, alongside the
+`duplicate`, typed-primitives `paste`, rectangular `array` and `circular_array` of
+footprint pads, alongside the
 existing insert/replace/delete/history operations. They all require the current
 library document revision. Array row/column vectors and transform pivot/offset
 use integer-nanometre `Point` objects; copies allocate unused terminal/pad
@@ -743,7 +786,12 @@ Other commands that take `items` still require `symbols` and `wires`.
 `board` and the current `expected_revision`. Packages use pinned definitions and
 mappings; initial spacing follows their resolved geometry. Existing placements
 stay fixed, and the entire group is one undo step. Duplicate/unknown, already
-placed, excluded or pending assignments refuse the whole command. The native
+placed, excluded or pending assignments refuse the whole command, as does a group
+whose new pads would join two nets through existing copper or each other (the
+rule `pcb.set_footprint_transform` applies to moves). To place one part in its
+final pose, `pcb.place_assigned_footprint` takes `component`, `x_nm`/`y_nm`,
+optional whole-degree `rotation` and `side` (`front` or `back`) with the same
+short check, in one undo step. The native
 Update PCB cursor handoff commits through this same command. Inspect and describe
 the command before supplying IDs or coordinates; spacing is not a DRC result.
 
@@ -774,3 +822,48 @@ and connected MCP sessions do not expose the store. See the
 [storage and failure rules][recovery].
 
 [recovery]: ../formats/native-project-storage.md#opening-abandoned-work
+
+## Pictures
+
+`schematic.render_sheet` returns a PNG of one schematic sheet as MCP image
+content, drawn by the editor's own painters: the same symbols, text, wires, labels
+and frame, without a grid or selection. It works in `--read-only` mode and never
+changes the project. All parameters are optional:
+
+| Parameter | Meaning |
+| --- | --- |
+| `sheet` | Sheet UUID. Required when the project has several sheets. |
+| `region` | `{"min": {"x_nm", "y_nm"}, "max": {"x_nm", "y_nm"}}` in sheet coordinates, y downward, at most 1000 mm from the origin. The whole sheet by default. |
+| `theme` | `light` (default) or `dark`. |
+| `width`, `height` | 1 to 4096 pixels, 1600 × 1131 by default. |
+
+The result also gives the `region` the image covers. It is larger than the
+requested one when the proportions differ. To convert a pixel to sheet
+coordinates, scale it between the corners of that `region`.
+
+Like the editor, the picture leaves out references, values and other component
+text at small scales. `component_text` is then `false`: request a region or a
+larger image to read them. The default size shows this text on an A4 sheet.
+
+`pcb.render_layout` does the same for the 2D PCB layout: copper, zone fills,
+silkscreen, drawings, net names, airwires and dimensions. It takes `region`,
+`theme`, `width` and `height` as above, with the whole board and 1600 × 1200 pixels
+by default, and:
+
+| Parameter | Meaning |
+| --- | --- |
+| `board` | Board UUID. Required when the project has several boards. |
+| `layers` | UUIDs of the layers to show. By default all except fabrication and courtyard, as in a new board view. |
+| `side` | `top` (default) or `bottom`. From the bottom, x runs from right to left. |
+
+The shown copper layer nearest to the viewer is drawn in front; the result names
+it as `active_layer` and lists the shown `layers`. Zones are filled for the
+picture when the session has no current fill, and `copper_pours` says whether the
+fills are shown: `none` (no zones), `filled`, `hidden` (no shown layer has a filled
+zone), `removed` or `unavailable` (the fill failed, or a zone's net no longer
+exists). `region` always holds board coordinates, so for the bottom side the left
+edge of the image is `region.max.x_nm`.
+
+Personal settings, such as a custom paper colour or layer colours, are not used.
+For a board picture in 3D see [`pcb.render_snapshot`](../pcb/board-3d-view.md), and for the
+live editor window [`ui.screenshot`](ui-automation.md).

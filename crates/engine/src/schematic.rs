@@ -7,10 +7,13 @@ mod designator_tests;
 pub(crate) mod wiring;
 
 pub mod align;
+mod connections;
 pub mod fields;
+pub mod label_pins;
 pub mod net_changes;
 pub mod overlaps;
 pub mod pins;
+pub mod place_fields;
 pub mod sheet_inspect;
 pub mod source;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
@@ -118,6 +121,30 @@ pub enum TextAlign {
     Middle,
     /// The text ends at the anchor.
     End,
+}
+
+impl TextAlign {
+    /// Swap the leading and trailing edges; a centered anchor stays.
+    pub(crate) fn reversed(self) -> Self {
+        match self {
+            Self::Start => Self::End,
+            Self::End => Self::Start,
+            Self::Middle => Self::Middle,
+        }
+    }
+
+    /// How a symbol's [`Shape::Text`] sits on its anchor once the symbol is mirrored and turned.
+    /// The text stays upright: a mirror or a half turn swaps start and end, so a label inside a
+    /// body edge stays inside, and the two together cancel out. A quarter turn centers it,
+    /// mirrored or not.
+    #[must_use]
+    pub fn in_pose(self, turns: u8, mirrored: bool) -> Self {
+        match (turns % 4, mirrored) {
+            (1 | 3, _) => Self::Middle,
+            (0, true) | (2, false) => self.reversed(),
+            _ => self,
+        }
+    }
 }
 
 /// An alternate logical function uses the existing pin electrical-type vocabulary.
@@ -387,6 +414,9 @@ pub struct PartInstance {
     pub part: Option<crate::part_instances::Selection>,
     /// Sparse authored terminal intent; captured pin types expose later incompatible edits.
     pub no_connects: std::collections::BTreeMap<String, ElectricalType>,
+    /// Ranked alternate manufacturer parts after the first choice in the Manufacturer and MPN
+    /// fields. They add BOM columns only; the symbol, footprint and other outputs never read them.
+    pub alternates: Vec<crate::part_instances::alternates::Alternate>,
 }
 
 impl PartInstance {
@@ -438,6 +468,9 @@ impl PartInstance {
         }
         if !self.no_connects.is_empty() {
             value["no_connects"] = json!(crate::no_connect::write_intents(&self.no_connects));
+        }
+        if !self.alternates.is_empty() {
+            value["alternates"] = json!(self.alternates);
         }
         value
     }

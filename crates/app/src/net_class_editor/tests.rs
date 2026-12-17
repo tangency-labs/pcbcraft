@@ -654,7 +654,7 @@ fn working_voltage_page_distinguishes_resolved_owner_from_removal() {
         symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
         ..Default::default()
     };
-    app.run(DELETE_ITEMS, &json!({"items":items,"expected_revision":app.session.revision()}));
+    app.run(DELETE_ITEMS, &json!({"items":items,"keep_wires":false,"expected_revision":app.session.revision()}));
     app.run(nets::PROMOTE, &json!({"anchor":pins[2],"expected_revision":app.session.revision()}));
     let project = app.session.project().unwrap();
     let symbol = project.symbols().iter().find(|part| part.id() == pins[2]["symbol"].as_str().unwrap()).unwrap();

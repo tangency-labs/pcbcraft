@@ -56,6 +56,8 @@ pub enum ToolIcon {
     Rectangle,
     /// Chamfered outline corner glyph (two straight edges joined by a bevel).
     Chamfer,
+    /// Tangent round between sketch lines.
+    Fillet,
     Circle,
     Subsheet,
     Power,
@@ -100,6 +102,8 @@ pub enum ToolIcon {
     Via,
     Zone,
     Pair,
+    /// Several nets routed side by side.
+    TrackGroup,
     Tune,
     Align,
     Drc,
@@ -795,7 +799,7 @@ fn picker_rows(ui: &mut Ui, workspaces: Workspaces<'_>, width: f32, height: f32,
     picked
 }
 
-/// Draw one workspace row, as SolidCraft's picker does: an accent bar, the icon tile, the title
+/// Draw one workspace row with an accent bar on the current workspace, the icon tile, the title
 /// with its Current or Planned badge, the description, and the tabs for available workspaces.
 /// Planned rows are dimmed, only respond to hover, and report themselves disabled. Available
 /// rows reserve separate hit targets for in-card split/window icons; those never activate the row.
@@ -820,8 +824,10 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
     if available && (response.hovered() || response.has_focus()) {
         painter.rect_stroke(rect.shrink(0.5), t.control_radius, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
     }
-    let bar = Rect::from_min_max(rect.min + vec2(t.space_2, t.space_6 + 1.0), pos2(rect.left() + t.space_6, rect.bottom() - t.space_6 - 1.0));
-    painter.rect_filled(bar, t.radius_sm / 2, accent);
+    if entry.current {
+        let bar = Rect::from_min_max(rect.min + vec2(t.space_2, t.space_6 + 1.0), pos2(rect.left() + t.space_6, rect.bottom() - t.space_6 - 1.0));
+        painter.rect_filled(bar, t.radius_sm / 2, accent);
+    }
     let side = t.space_24 + t.space_16 + t.space_4;
     let tile = Rect::from_center_size(pos2(rect.left() + 40.0, rect.center().y), vec2(side, side));
     painter.rect_filled(tile, t.radius_md, if available { soft } else { t.panel_header });
@@ -856,9 +862,9 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
     }
     let mut actions = Vec::new();
     if available {
-        for (index, (placement, icon, label)) in [
-            (Placement::Beside, ToolIcon::SplitView, format!("Open {} beside current view", entry.title)),
-            (Placement::Window, ToolIcon::EditorWindow, format!("Open {} in new window", entry.title)),
+        for (index, (placement, label)) in [
+            (Placement::Beside, format!("Open {} beside current view", entry.title)),
+            (Placement::Window, format!("Open {} in new window", entry.title)),
         ]
         .into_iter()
         .take(action_count)
@@ -873,7 +879,7 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
             if action.hovered() || action.has_focus() {
                 painter.rect_filled(target, t.control_radius, t.hover);
             }
-            paint_icon(&painter, icon, target.center(), t.space_16, t, true);
+            paint_placement(&painter, target, placement, t, action.hovered() || action.has_focus());
             egui::Tooltip::for_enabled(&action).gap(t.space_24 + t.space_8).show(|ui| {
                 ui.label(&label);
             });
@@ -881,6 +887,36 @@ fn workspace_row(ui: &mut Ui, entry: &Workspace<'_>, width: f32, native: bool) -
         }
     }
     (response, actions)
+}
+
+/// The shared external-link glyph does not distinguish a new window from a link.
+/// In both picker icons the accent marks where the new view will appear.
+fn paint_placement(p: &egui::Painter, target: Rect, placement: Placement, t: Tokens, hot: bool) {
+    let center = target.center();
+    let ink = if hot { t.text } else { t.text_dim.lerp_to_gamma(t.text, 0.45) };
+    let accent = t.accent.lerp_to_gamma(t.text, if hot { 0.35 } else { 0.16 });
+    let frame = |rect, color| {
+        p.rect_stroke(rect, 2, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+    };
+    match placement {
+        Placement::Beside => {
+            let window = Rect::from_center_size(center, vec2(18., 14.));
+            let (_, right) = window.shrink(1.).split_left_right_at_x(center.x);
+            p.rect_filled(right, 1, t.panel.lerp_to_gamma(accent, if hot { 0.8 } else { 0.6 }));
+            frame(window, ink);
+            p.vline(center.x, window.y_range().shrink(1.), Stroke::new(1.5, ink));
+        }
+        Placement::Window => {
+            let window = Rect::from_center_size(center, vec2(13., 11.));
+            frame(window.translate(vec2(-2.5, -2.5)), ink);
+            let front = window.translate(vec2(2.5, 2.5));
+            p.rect_filled(front.expand(1.), 3, if hot { t.hover } else { t.panel });
+            p.rect_filled(front, 2, t.panel.lerp_to_gamma(accent, if hot { 0.38 } else { 0.22 }));
+            frame(front, accent);
+            p.hline(front.x_range().shrink(1.), front.top() + 3.5, Stroke::new(1., accent));
+        }
+        Placement::Here => {}
+    }
 }
 
 /// Draw one ribbon tab as PCBcraft Next does, a quiet button, with the selected one marked as in
@@ -1425,6 +1461,28 @@ pub fn sheet_heading(p: &egui::Painter, canvas: Rect, browser: Rect, title: &str
     canvas_heading(p, canvas, browser, Rect::NOTHING, title, count, [t.text, t.text_dim], Some(backing));
 }
 
+/// A full-width notice strip above an editor canvas, saying what the open document is and
+/// where saving it goes: `icon` and wrapped body text on the theme's soft accent, so it stands
+/// apart from the panel rows around it. It takes no input and shows for as long as its owner
+/// draws it. The shared toolkit offers only timed, floating notices, so this composes its
+/// icon renderer and theme tokens instead.
+pub fn info_strip(ui: &mut egui::Ui, icon: ToolIcon, text: &str) -> egui::Response {
+    let t = Tokens::get();
+    let size = 16.0;
+    egui::Frame::new()
+        .fill(t.accent_soft)
+        .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+                paint_icon(ui.painter(), icon, rect.center(), size, t, true);
+                ui.add(egui::Label::new(egui::RichText::new(text).color(t.text)).wrap());
+            });
+        })
+        .response
+}
+
 /// Keep document labels clear of edge panels, using the displayed workspace's canvas ink.
 /// With `backing`, each text gets a rounded patch of that colour first, so grid marks and
 /// drawing beneath never run through it; pass the canvas fill the ink was chosen for.
@@ -1768,7 +1826,7 @@ fn card(ctx: &egui::Context, inset: f32) -> Frame {
 /// workspaces (`available` false) keep their colours at about a third of their strength, as
 /// PCBcraft Next fades them. Geometry follows the 64-unit artwork: SolidCraft's schematic
 /// sheet and render sphere, and PCBcraft Next's original board and simulation glyphs.
-fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, center: Pos2, size: f32, t: Tokens, available: bool) {
+pub(crate) fn paint_workspace_glyph(p: &egui::Painter, icon: WorkspaceIcon, center: Pos2, size: f32, t: Tokens, available: bool) {
     let fade = |color: Color32| if available { color } else { color.gamma_multiply(0.35) };
     let [ink, face_1, face_2, face_3, active_1, active_2, active_3] =
         [t.icon_ink, t.icon_face_1, t.icon_face_2, t.icon_face_3, t.icon_active_1, t.icon_active_2, t.icon_active_3].map(fade);
@@ -1925,6 +1983,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         | ToolIcon::Rectangle
         | ToolIcon::Circle
         | ToolIcon::Chamfer
+        | ToolIcon::Fillet
         | ToolIcon::Delete
         | ToolIcon::Fit
         | ToolIcon::ZoomIn
@@ -1989,6 +2048,14 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         ToolIcon::Pair => {
             line(&[(8.0, 42.0), (24.0, 42.0), (40.0, 26.0), (56.0, 26.0)], stroke(4.0, ink));
             line(&[(8.0, 52.0), (28.0, 52.0), (44.0, 36.0), (56.0, 36.0)], stroke(4.0, accent));
+        }
+        ToolIcon::TrackGroup => {
+            for (lane, ink) in [(0.0, ink), (10.0, accent), (20.0, ink)] {
+                line(
+                    &[(8.0, 34.0 + lane), (20.0 + lane * 0.4, 34.0 + lane), (36.0 + lane * 0.4, 18.0 + lane), (56.0, 18.0 + lane)],
+                    stroke(4.0, ink),
+                );
+            }
         }
         ToolIcon::Tune => {
             line(

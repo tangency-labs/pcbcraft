@@ -18,7 +18,7 @@
   workspace picker, with Draw/Library/View ribbons, mixed splits, detach/dock/native windows,
   per-pane navigation/selection and primitive properties, integrated pin leads/labels/styles, oval
   and alphanumeric pads, editable curves/text and technical layers, generated footprint references
-  with editable default offsets, group transforms, numbered duplication/arrays, internal clipboard,
+  with editable default offsets, group transforms, numbered duplication and row/column or circular pad arrays, internal clipboard,
   native validation, separate undo, draft-save/open/export, desktop native-folder publication with
   stable item identities and immutable revisions.
 - Generic/orderable part documents inside Parts Library with exact symbol/package references,
@@ -56,6 +56,9 @@
   [embeds](../formats/native-project-storage.md#3d-model-storage) the exact STEP bytes from
   the library folder, for the whole project or one model at a time. A STEP file can be
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
+  `pcb.inspect_model_states` reports the
+  [model state](../design/3d-model-records.md#model-states) of each placed footprint
+  through MCP, reading the bytes and running the STEP reader off the editor thread.
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
@@ -168,14 +171,14 @@ loaded native revisions, including through live/headless MCP with `inspect: fals
 It preserves project pins and history, reports missing/conflicting/unresolved
 sources explicitly, and makes no compatibility or adoption decision; see
 [query available revisions](../libraries/native-library-sources.md#query-available-revisions).
-Reviewed [adoption](../libraries/native-library-sources.md#adopt-non-geometric-revisions)
-moves chosen instances to a newer symbol or generic-part revision whose changes
-are limited to names and default values, through `library.preview_adoption` and
-`library.apply_adoption` or the Parts Library review, as one undoable edit.
+Reviewed [adoption](../libraries/native-library-sources.md#adopt-compatible-revisions)
+moves chosen instances to a newer revision as one undoable edit: a plain symbol may
+change its drawing, name and default value while every connection stays the same, and a
+generic part may change its name. Use `library.preview_adoption` and
+`library.apply_adoption` or the Parts Library review.
 [Preview footprint pad changes](../libraries/native-library-sources.md#preview-footprint-pad-changes)
-reports altered pads and lost contact for straight track ends and through vias
-on one placed instance. It does not check standalone circular track ends or edit
-the project. A separate [reviewed Apply command](../libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
+reports altered pads and lost contact for straight and circular track ends and
+through vias on one placed instance. It does not edit the project. A separate [reviewed Apply command](../libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
 requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
 The shared read-only `library.check` command reports repeated footprint pad
