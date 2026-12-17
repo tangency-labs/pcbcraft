@@ -823,7 +823,7 @@ fn package_form(
         part.packages.get(package).is_some_and(|package| matches!(package.model, Some(ModelBinding::Library { .. })))
     });
     let Some(package) = part.packages.get_mut(&chosen) else {
-        return (doc.pin_map_input != Default::default() && controls::button(ui, "Cancel remap").clicked()).then_some(pin_map::Action::Cancel);
+        return pin_map::cancel_button(ui, doc);
     };
     let scope = format!("{scope}:package:{chosen}");
     let footprint = reference_name(catalog, Some(&package.footprint), Kind::Footprint);
@@ -845,15 +845,9 @@ fn package_form(
     model_form(ui, &scope, &chosen, package, catalog, browse, &mut doc.pending, applied, &mut doc.error, import_step);
     let footprint = catalog.footprint(&package.footprint.library, &package.footprint.id, package.footprint.revision);
     let symbol = part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision));
-    let map = || {
-        symbol
-            .as_ref()
-            .zip(footprint.as_ref())
-            .ok_or_else(|| "Select an available symbol and footprint.".to_owned())
-            .and_then(|(symbol, footprint)| package.pin_map(symbol, footprint))
+    let (Some(footprint), Some(symbol)) = (footprint, symbol) else {
+        return pin_map::cancel_button(ui, doc);
     };
-    let action = pin_map::form(ui, doc, &chosen, map, catalog.generation());
-    let (Some(footprint), Some(symbol)) = (footprint, symbol) else { return action };
     properties::section(ui, "Pin mapping");
     if name_edited {
         doc.package_map_cache = None;
@@ -862,6 +856,12 @@ fn package_form(
     let cache = match doc.package_map_cache.take() {
         Some(cache) if cache.matches(session_revision, &chosen, &symbol, &footprint) => cache,
         _ => PackageMapCache::build(session_revision, &chosen, &symbol, &footprint, package),
+    };
+    // Keep the first assignment controls visible while the map is still being built.
+    let action = if cache.review.is_clean() {
+        pin_map::form(ui, doc, &chosen, || package.pin_map(&symbol, &footprint), catalog.generation())
+    } else {
+        pin_map::cancel_button(ui, doc)
     };
     if !cache.review.is_clean() {
         let summary =

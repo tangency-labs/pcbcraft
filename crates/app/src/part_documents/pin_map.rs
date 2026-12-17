@@ -109,6 +109,11 @@ impl Action {
     }
 }
 
+/// A pending review can still be cancelled after losing the package or one of its drawings.
+pub(super) fn cancel_button(ui: &mut egui::Ui, doc: &Document) -> Option<Action> {
+    (doc.pin_map_input != PinMapEdit::default() && controls::button(ui, "Cancel remap").clicked()).then_some(Action::Cancel)
+}
+
 /// Render the bounded terminal view and a keyboard-accessible review form within the existing scroller.
 /// The form returns intent rather than changing the part while rendering the other form fields.
 pub(super) fn form(
@@ -124,9 +129,7 @@ pub(super) fn form(
             Ok(map) => map,
             Err(error) => {
                 ui.label(format!("Complete the pad assignments below before remapping: {error}"));
-                if doc.pin_map_input != PinMapEdit::default() && controls::button(ui, "Cancel remap").clicked() {
-                    action = Some(Action::Cancel);
-                }
+                action = cancel_button(ui, doc);
                 return;
             }
         };
@@ -199,9 +202,7 @@ pub(super) fn form(
                 }
             }
         }
-        if doc.pin_map_input != PinMapEdit::default() && controls::button(ui, "Cancel remap").clicked() {
-            action = Some(Action::Cancel);
-        }
+        action = cancel_button(ui, doc).or(action.take());
     });
     action
 }
