@@ -126,8 +126,17 @@ fn missing_link_drops_cached_models() {
 
 /// The bundled board must supply its own model bytes to both views in a fresh session.
 #[test]
-fn stm32_led_controller_renders_embedded_colors_offline() {
-    let project = crate::example_projects::find("stm32-led-controller").unwrap().decode().unwrap();
+fn demos_render_embedded_colors_offline() {
+    for example in &crate::example_projects::EXAMPLES {
+        check_embedded_colors(example.id);
+    }
+}
+
+fn check_embedded_colors(id: &str) {
+    let project = crate::example_projects::find(id).unwrap().decode().unwrap();
+    let placements = project.placed_models().iter().map(|model| model.placements.len()).sum::<usize>();
+    assert_eq!(placements, project.boards().next().unwrap().footprints().count(), "{id}");
+    assert!(placements > 0);
     let request = Request {
         view: ViewId(0),
         target: project.board_target().unwrap(),

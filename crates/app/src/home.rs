@@ -205,17 +205,12 @@ impl PcbApp {
         home::section(ui, "Example projects", |ui| {
             home::grid(ui, "example_projects", examples.len(), |ui, index, width| {
                 let Some(example) = examples.get(index) else { return };
-                let preview = self.example_previews.preview(example.id);
-                let state = match preview {
-                    Some(Some(preview)) if preview.is_empty() => home::PreviewState::Empty,
-                    Some(Some(_)) => home::PreviewState::Ready,
-                    Some(None) => home::PreviewState::Unavailable,
-                    None => home::PreviewState::Loading,
-                };
+                let preview = self.example_previews.preview(index);
+                let state = if preview.is_some() { home::PreviewState::Ready } else { home::PreviewState::Unavailable };
                 let card = home::ExampleCard { title: example.title, description: example.description, enabled: !self.files.busy(), preview: state };
                 let picked = home::example_card(ui, &example.target(), width, card, |painter, rect| {
-                    if let Some(Some(preview)) = preview {
-                        preview.paint(painter, rect, self.preferences.paper());
+                    if let Some(texture) = preview {
+                        crate::project_thumbnail::paint_texture(painter, rect, texture);
                     }
                 });
                 if picked.clicked() {
