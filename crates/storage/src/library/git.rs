@@ -1,7 +1,17 @@
 //! Read Git objects in a disposable bare repository. Never check out a work tree,
 //! run filters, or open an existing cache as a repository.
 use super::*;
-use pcbcraft_engine::library::sources::GitOrigin;
+use pcbcraft_engine::library::sources::{GitOrigin, Key};
+use process_wrap::std::CommandWrap;
+
+type History = Vec<(Key, String)>;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Cached {
+    documents: Documents,
+    history: History,
+}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -41,17 +51,11 @@ fn safe_path(path: &str) -> bool {
 impl Selection {
     /// Keep transport options and embedded authentication out of saved metadata.
     pub fn validate(&self) -> Result<(), String> {
-        let https = self.origin.strip_prefix("https://").and_then(|url| url.split_once('/')).is_some_and(|(host, path)| {
-            !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) && safe_path(path)
-        });
-        if !(https || Path::new(&self.origin).is_absolute() && !self.origin.starts_with("//"))
-            || self.origin.contains(['@', '?', '#', '\n', '\r', '\0'])
-            || self.origin.len() > 1024
+        if !GitOrigin::valid_location(&self.origin, &self.folder)
+            || !(self.origin.starts_with("https://") || Path::new(&self.origin).is_absolute())
             || self.reference.len() > 256
             || !safe_path(&self.reference)
             || !(self.reference.starts_with("refs/heads/") || self.reference.starts_with("refs/tags/"))
-            || self.folder.len() > 512
-            || !(self.folder.is_empty() || safe_path(&self.folder))
         {
             return Err("Use a credential-free HTTPS URL or absolute path, refs/heads/name or refs/tags/name and an optional relative folder".into());
         }
@@ -66,8 +70,12 @@ fn oid(id: &str) -> bool {
 impl Snapshot {
     /// Verify the entire cached document map before decoding any records.
     pub fn reopen(&self, cache: &Path) -> Result<NativeSource, String> {
+        self.read_cache(cache).map(|(source, _)| source)
+    }
+
+    fn read_cache(&self, cache: &Path) -> Result<(NativeSource, History), String> {
         self.selection.validate()?;
-        if !oid(&self.digest) || !oid(&self.commit) || !oid(&self.object) {
+        if self.digest.len() != 64 || !oid(&self.digest) || !oid(&self.commit) || !oid(&self.object) {
             return Err("Invalid Git registration".into());
         }
         let path = cache.join(&self.digest);
@@ -83,12 +91,16 @@ impl Snapshot {
         if bytes.len() > MAX_SOURCE_BYTES * 2 || format!("{:x}", Sha256::digest(&bytes)) != self.digest {
             return Err("Git cache has local edits; refusing refresh".into());
         }
-        self.decode(&bytes)
+        let cached: Cached = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let source = self.decode(&cached.documents)?;
+        if cached.history.len() > MAX_FILES || source.git_history(cached.history.clone())? != cached.history {
+            return Err("Invalid Git revision history".into());
+        }
+        Ok((source, cached.history))
     }
 
-    fn decode(&self, bytes: &[u8]) -> Result<NativeSource, String> {
-        let documents: Documents = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let mut source = NativeSource::load(&documents)?;
+    fn decode(&self, documents: &Documents) -> Result<NativeSource, String> {
+        let mut source = NativeSource::load(documents)?;
         if let Some(problem) = source.problems().first() {
             return Err(problem.clone());
         }
@@ -96,7 +108,7 @@ impl Snapshot {
             origin: self.selection.origin.clone(),
             commit: self.commit.clone(),
             folder: self.selection.folder.clone(),
-            snapshot_sha256: self.digest.clone(),
+            snapshot_sha256: format!("{:x}", Sha256::digest(serde_json::to_vec(documents).map_err(|e| e.to_string())?)),
         });
         Ok(source)
     }
@@ -143,7 +155,8 @@ impl Fetch<'_> {
     fn run(&self, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
         self.checkpoint()?;
         let mut output = tempfile::tempfile_in(self.root).map_err(|e| e.to_string())?;
-        let mut child = Command::new("git")
+        let mut command = Command::new("git");
+        command
             .current_dir(self.root)
             .env_remove("GIT_DIR")
             .env_remove("GIT_COMMON_DIR")
@@ -159,27 +172,8 @@ impl Fetch<'_> {
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .stdout(output.try_clone().map_err(|e| e.to_string())?)
-            .spawn()
-            .map_err(|_| "Cannot start Git")?;
-        loop {
-            if let Err(error) = self
-                .checkpoint()
-                .and_then(|()| if args.first() == Some(&"fetch") { self.check_pack() } else { Ok(()) })
-                .and_then(|()| if output.metadata().is_ok_and(|m| m.len() <= limit as u64) { Ok(()) } else { Err("Git output exceeds limit".into()) })
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error);
-            }
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                if !status.success() {
-                    return Err("Git operation failed; check authentication, network, selection and branch history".into());
-                }
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+            .stdout(output.try_clone().map_err(|e| e.to_string())?);
+        self.supervise(command, args.first() == Some(&"fetch"), &output, limit)?;
         use std::io::Seek;
         output.rewind().map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();
@@ -188,6 +182,40 @@ impl Fetch<'_> {
             return Err("Git output exceeds limit".into());
         }
         Ok(bytes)
+    }
+
+    fn supervise(&self, command: Command, fetching: bool, output: &fs::File, limit: usize) -> Result<(), String> {
+        let mut group = CommandWrap::from(command);
+        #[cfg(unix)]
+        group.wrap(process_wrap::std::ProcessGroup::leader());
+        #[cfg(windows)]
+        group.wrap(process_wrap::std::JobObject);
+        let mut child = group.spawn().map_err(|_| "Cannot start Git")?;
+        loop {
+            let result = self
+                .checkpoint()
+                .and_then(|()| if fetching { self.check_pack() } else { Ok(()) })
+                .and_then(|()| if output.metadata().is_ok_and(|m| m.len() <= limit as u64) { Ok(()) } else { Err("Git output exceeds limit".into()) })
+                .and_then(|()| child.try_wait().map_err(|e| e.to_string()));
+            match result {
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Ok(Some(status)) => {
+                    // A Unix leader can exit before its helpers; finish the group too.
+                    #[cfg(unix)]
+                    let _ = child.start_kill();
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err("Git operation failed; check authentication, network, selection and branch history".into())
+                    };
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            }
+        }
     }
 
     fn resolve(&self, name: &str) -> Result<String, String> {
@@ -210,7 +238,7 @@ pub fn fetch(
 ) -> Result<(NativeSource, Snapshot), String> {
     selection.validate()?;
     progress("Checking Git cache");
-    let old = previous.map(|s| s.reopen(cache)).transpose()?;
+    let old = previous.map(|s| s.read_cache(cache)).transpose()?;
     fs::create_dir_all(cache).map_err(|e| e.to_string())?;
     let tmp = tempfile::tempdir_in(cache).map_err(|e| e.to_string())?;
     let git = Fetch { root: tmp.path(), cancel, start: Instant::now() };
@@ -271,15 +299,22 @@ pub fn fetch(
         }
         docs.insert(path.to_owned(), String::from_utf8(bytes).map_err(|_| "Invalid UTF-8 record")?);
     }
-    let bytes = serde_json::to_vec(&docs).map_err(|e| e.to_string())?;
+    let mut snapshot = Snapshot { selection, commit, object, digest: String::new() };
+    let source = snapshot.decode(&docs)?;
+    let history = if let Some((old, history)) = old {
+        if old.library() != source.library() {
+            return Err("Git library identity changed".into());
+        }
+        history
+    } else {
+        Vec::new()
+    };
+    let cached = Cached { documents: docs, history: source.git_history(history)? };
+    let bytes = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_SOURCE_BYTES * 2 {
         return Err("Git snapshot exceeds cache limit".into());
     }
-    let snapshot = Snapshot { selection, commit, object, digest: format!("{:x}", Sha256::digest(&bytes)) };
-    let source = snapshot.decode(&bytes)?;
-    if let Some(old) = old {
-        source.check_git_refresh(&old)?;
-    }
+    snapshot.digest = format!("{:x}", Sha256::digest(&bytes));
     git.checkpoint()?;
     let mut file = tempfile::NamedTempFile::new_in(cache).map_err(|e| e.to_string())?;
     file.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -294,4 +329,27 @@ pub fn fetch(
     }
     git.checkpoint()?;
     Ok((source, snapshot))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn cancellation_closes_blocked_helpers_before_worker_reuse() -> std::io::Result<()> {
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+    let root = tempfile::tempdir()?;
+    let output = tempfile::tempfile_in(root.path())?;
+    let cancel = AtomicBool::new(false);
+    let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
+    let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut command = Command::new("sh");
+    command.args(["-c", "(printf x; exec sleep 30) & wait"]).stdout(OwnedFd::from(writer));
+    std::thread::scope(|scope| -> std::io::Result<()> {
+        let worker = scope.spawn(|| git.supervise(command, false, &output, 1024));
+        reader.read_exact(&mut [0])?;
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(worker.join(), Ok(Err(error)) if error.contains("cancelled")));
+        // The helper inherits the socket; killing just its parent would time out here.
+        assert_eq!(reader.read(&mut [0])?, 0);
+        Ok(())
+    })
 }

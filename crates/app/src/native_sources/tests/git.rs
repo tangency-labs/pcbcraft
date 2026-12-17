@@ -93,6 +93,26 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
         assert!(pin["path"].as_str().unwrap().ends_with(".json"));
         assert_eq!(pin["definition_sha256"].as_str().unwrap().len(), 64);
     }
+    for (field, value) in [
+        ("/repository/origin", "https://user@example.invalid/demo"),
+        ("/repository/commit", "HEAD"),
+        ("/repository/folder", "../native"),
+        ("/repository/snapshot_sha256", "invalid"),
+        ("/definition_sha256", &"0".repeat(64)[..]),
+        ("/path", "symbols/unrelated.json"),
+        ("/key/id", "unrelated"),
+    ] {
+        let mut altered = local.clone();
+        *altered["git_pins"][0].pointer_mut(field).unwrap() = json!(value);
+        let mut bad = saved.clone();
+        bad.insert("library/project-items.json".into(), serde_json::to_vec(&altered).unwrap());
+        assert!(decode_documents(&bad).is_err(), "accepted {field}");
+    }
+    let mut duplicate = local.clone();
+    duplicate["git_pins"].as_array_mut().unwrap().push(pins[0].clone());
+    let mut bad = saved.clone();
+    bad.insert("library/project-items.json".into(), serde_json::to_vec(&duplicate).unwrap());
+    assert!(decode_documents(&bad).is_err());
     let part = remote.join("native/parts/resistor.json");
     let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&part).unwrap()).unwrap();
     record["name"] = json!("Second resistor");
@@ -108,6 +128,12 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
     assert_eq!(current.commit, two);
     session.install_library_source("git-demo", Arc::new(second)).unwrap();
     assert_eq!(session.libraries().search("Second resistor", Some(Kind::Part)).len(), 1);
+    // Simulate restart from the personal locator alone. Revision one was omitted from two.
+    let restored = serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+    record["revision"] = json!(1);
+    fs::write(&part, record.to_string()).unwrap();
+    revision(&remote, Some(&two));
+    assert!(acquire(selection.clone(), Some(&restored)).unwrap_err().contains("Conflicting"));
     record["revision"] = json!(3);
     record["packages"]["0603"]["mapping"]["1"] = json!(["missing"]);
     fs::write(&part, record.to_string()).unwrap();
@@ -137,6 +163,58 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
     assert_eq!(fs::read_to_string(edited).unwrap(), "local edit");
     assert!(Selection { origin: "https://user@example.invalid/repo".into(), ..selection.clone() }.validate().is_err());
     assert!(Selection { reference: "HEAD".into(), ..selection }.validate().is_err());
+}
+
+#[test]
+fn offline_restore_retries_dependent_after_refreshed_symbol_provider() {
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    fs::create_dir(&remote).unwrap();
+    git(&remote, &["init", "--quiet", "--template="], "");
+    for (path, text) in [
+        ("provider/library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("provider/symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("dependent/library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("dependent/footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("dependent/categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("dependent/parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+    ] {
+        let path = remote.join("native").join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    revision(&remote, None);
+    let acquire = |name: &str, last| {
+        let selection =
+            Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: format!("native/{name}") };
+        fetch(&cache, selection, last, &AtomicBool::new(false), |_| {}).unwrap().1
+    };
+    let provider = acquire("provider", None);
+    let dependent = acquire("dependent", None);
+    let refreshed = acquire("provider", Some(&provider));
+    fs::remove_dir_all(remote).unwrap();
+    let mut manager = Sources::default();
+    for (name, snapshot) in [("dependent", dependent), ("provider", refreshed)] {
+        manager.registered.push(Registration {
+            source: name.into(),
+            path: format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap()),
+            name: name.into(),
+            writable: false,
+        });
+    }
+    let mut manager = Sources::restore(Some(manager.storage_text()));
+    manager.git.test_cache = Some(cache);
+    let mut app = PcbApp::default();
+    let ctx = egui::Context::default();
+    let start = std::time::Instant::now();
+    while manager.job.is_some() || !manager.pending.is_empty() {
+        assert!(start.elapsed().as_secs() < 10);
+        manager.poll(&mut app.session, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(manager.statuses["dependent"], "Available");
+    assert_eq!(app.session.libraries().search("Generic resistor", Some(Kind::Part)).len(), 1);
 }
 
 /// The last good catalog survives a transport error and cancellation after the

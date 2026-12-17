@@ -11,6 +11,8 @@ pub(crate) const PREFIX: &str = "git-snapshot:";
 #[derive(Default, Debug)]
 pub(crate) struct State {
     form: Option<Selection>,
+    #[cfg(test)]
+    pub(super) test_cache: Option<std::path::PathBuf>,
     pub(super) active: Option<Arc<Progress>>,
 }
 
@@ -24,9 +26,19 @@ fn cache() -> Result<std::path::PathBuf, String> {
     crate::native_cache::directory().map(|p| p.join("git-libraries")).ok_or_else(|| "No personal cache directory".into())
 }
 
-pub(super) fn reopen(text: &str) -> LoadResult {
+impl State {
+    pub(super) fn cache_root(&self) -> Result<std::path::PathBuf, String> {
+        #[cfg(test)]
+        if let Some(path) = &self.test_cache {
+            return Ok(path.clone());
+        }
+        cache()
+    }
+}
+
+pub(super) fn reopen(text: &str, root: Result<std::path::PathBuf, String>) -> LoadResult {
     let snapshot: Snapshot = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    Ok(Some((Arc::new(snapshot.reopen(&cache()?)?), Some(format!("{PREFIX}{text}")), false)))
+    Ok(Some((Arc::new(snapshot.reopen(&root?)?), Some(format!("{PREFIX}{text}")), false)))
 }
 
 impl Sources {

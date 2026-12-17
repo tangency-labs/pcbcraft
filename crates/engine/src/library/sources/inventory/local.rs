@@ -33,6 +33,40 @@ struct GitPin {
     repository: super::super::GitOrigin,
     path: String,
     definition_sha256: String,
+    provenance_sha256: String,
+}
+
+impl GitPin {
+    // Native filenames are not derived from IDs. Bind the actual record path to the pin
+    // so even a different, syntactically valid filename cannot silently replace it.
+    fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let value = json!([self.key, self.repository, self.path, self.definition_sha256]);
+        format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+    }
+
+    fn valid(&self) -> bool {
+        let repo = &self.repository;
+        let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        let directory = match self.key.kind {
+            Kind::Symbol => "symbols",
+            Kind::Footprint => "footprints",
+            Kind::Category => "categories",
+            Kind::Part => "parts",
+            Kind::ManufacturerPart => "manufacturer-parts",
+            Kind::Model => "models",
+        };
+        super::super::GitOrigin::valid_location(&repo.origin, &repo.folder)
+            && matches!(repo.commit.len(), 40 | 64)
+            && hex(&repo.commit)
+            && repo.snapshot_sha256.len() == 64
+            && hex(&repo.snapshot_sha256)
+            && self.definition_sha256.len() == 64
+            && hex(&self.definition_sha256)
+            && super::super::is_document_path(&self.path)
+            && self.path.split_once('/').is_some_and(|(dir, _)| dir == directory)
+            && self.provenance_sha256 == self.fingerprint()
+    }
 }
 
 impl Catalog {
@@ -64,10 +98,15 @@ impl Catalog {
                 continue;
             }
             let item = &source.items[*index];
-            pins.insert(
-                key.clone(),
-                GitPin { key: key.clone(), repository: repository.clone(), path: item.file.clone(), definition_sha256: format!("{:x}", item.digest) },
-            );
+            let mut pin = GitPin {
+                key: key.clone(),
+                repository: repository.clone(),
+                path: item.file.clone(),
+                definition_sha256: format!("{:x}", entry.item.digest),
+                provenance_sha256: String::new(),
+            };
+            pin.provenance_sha256 = pin.fingerprint();
+            pins.insert(key.clone(), pin);
         }
         let pins: Vec<_> = pins.into_values().collect();
         if next.local_library.git_pins != pins {
@@ -100,7 +139,10 @@ impl LocalLibrary {
     }
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         let records: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let mut seen = BTreeSet::new();
         if records.format != Self::FORMAT
+            || records.git_pins.len() > 65536
+            || records.git_pins.iter().any(|pin| !seen.insert(&pin.key) || !pin.valid())
             || records.is_empty()
             || records.items.len() > 65536
             || records.linked_sizes.len() > 65536
@@ -164,6 +206,9 @@ impl Inventory {
     }
 
     pub(super) fn load_local(&mut self, local: &LocalLibrary) -> Result<(), String> {
+        if local.git_pins.iter().any(|pin| self.item_digest(&pin.key).as_ref() != Some(&pin.definition_sha256)) {
+            return Err("Git provenance does not match the project definition.".into());
+        }
         if local.items.is_empty() {
             return Ok(());
         }

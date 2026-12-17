@@ -711,6 +711,7 @@ pub struct NativeSource {
 }
 /// Portable repository coordinates. Transport state stays in the personal registration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitOrigin {
     /// Credential-free repository address.
     pub origin: String,
@@ -722,22 +723,46 @@ pub struct GitOrigin {
     pub snapshot_sha256: String,
 }
 
+impl GitOrigin {
+    /// Validate portable coordinates both when connecting and when reading project pins.
+    pub fn valid_location(origin: &str, folder: &str) -> bool {
+        let safe = |path: &str| {
+            path.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+        };
+        let https = origin
+            .strip_prefix("https://")
+            .and_then(|url| url.split_once('/'))
+            .is_some_and(|(host, path)| !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)) && safe(path));
+        let local = origin.starts_with('/') && !origin.starts_with("//")
+            || (origin.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && matches!(origin.as_bytes().get(1..3), Some(b":\\" | b":/")));
+        origin.len() <= 1024
+            && !origin.contains(['@', '?', '#'])
+            && !origin.chars().any(char::is_control)
+            && (https || local)
+            && folder.len() <= 512
+            && (folder.is_empty() || safe(folder))
+    }
+}
+
 impl NativeSource {
     /// Attach verified acquisition coordinates without changing definition equality.
     pub fn set_git_origin(&mut self, git: GitOrigin) {
         self.git = Some(git);
     }
 
-    /// A refresh must neither switch libraries nor rewrite a previously published revision.
-    pub fn check_git_refresh(&self, previous: &Self) -> Result<(), String> {
-        if self.library != previous.library {
-            return Err("Git library identity changed".into());
+    /// Extend the registration's immutable history, including revisions absent from this tree.
+    pub fn git_history(&self, previous: Vec<(Key, String)>) -> Result<Vec<(Key, String)>, String> {
+        let mut history: BTreeMap<_, _> = previous.into_iter().collect();
+        for item in &self.items {
+            let digest = format!("{:x}", item.digest);
+            if history.entry(item.key.clone()).or_insert_with(|| digest.clone()) != &digest {
+                return Err("Conflicting Git revision; publish a new revision".into());
+            }
+            if history.len() > MAX_FILES {
+                return Err("Git revision history limit reached".into());
+            }
         }
-        let old: BTreeMap<_, _> = previous.items.iter().map(|item| (&item.key, item.digest)).collect();
-        if self.items.iter().any(|item| old.get(&item.key).is_some_and(|digest| *digest != item.digest)) {
-            return Err("Conflicting Git revision; publish a new revision".into());
-        }
-        Ok(())
+        Ok(history.into_iter().collect())
     }
 
     /// Stable manifest identity, including for sources with no valid item documents.
