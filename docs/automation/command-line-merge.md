@@ -65,6 +65,9 @@ side's part keeps it and the other part gets the next free number.
 | 2 | Usage error |
 | 3 | Conflicts; nothing written |
 
+The status follows what happened to `OUTPUT`. A merge that wrote it exits with 0, and one stopped
+by conflicts with 3, even when the notes or the list cannot be shown.
+
 ## Use it from Git
 
 Git can call the command for `.pc` packages. Set the driver once on each computer, with
