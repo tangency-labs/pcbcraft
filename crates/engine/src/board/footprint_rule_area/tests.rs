@@ -262,7 +262,7 @@ fn an_exception_needs_pads_and_a_copper_restriction() {
     assert_eq!(super::pad_nets_text(&["1", "2", "3", "4", "5", "6"].map(String::from)).unwrap(), "the nets of pads 1, 2, 3, 4 and 2 more");
 }
 
-/// Only format 24 holds an exception, and it needs one. A footprint without one keeps format 22.
+/// Without castellated pads an exception selects format 24. A footprint without one keeps format 22.
 #[test]
 fn an_exception_needs_and_keeps_format_24() {
     use crate::board::definition::{CURRENT_FORMAT, read_saved, write_format, write_saved};

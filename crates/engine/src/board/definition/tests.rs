@@ -1805,17 +1805,8 @@ fn reference_preview_warns_without_trimming_the_ink() {
 }
 
 /// Build a 10-hole module footprint through shared authoring commands: ten 0.8 mm circular
-/// plated through-hole pads on a 1.27 mm pitch along `x = 0`, plus an optional interior SMD
-/// pad to verify that non-castellated sibling pads keep normal outline checks.
-fn castellated_module_item(castellated: bool, extra_pad_x_nm: Option<i64>) -> crate::authoring::Item {
-    module_item_with_lands(castellated, extra_pad_x_nm, None)
-}
-
-fn module_item_with_lands(
-    castellated: bool,
-    extra_pad_x_nm: Option<i64>,
-    first_opposite_land: Option<crate::board::padstack::LandGeometry>,
-) -> crate::authoring::Item {
+/// plated through-hole pads on a 1.27 mm pitch along `x = 0`.
+fn castellated_module_item(castellated: bool) -> crate::authoring::Item {
     use crate::authoring::{Action, Item, Kind, Primitive};
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
     editor.execute(editor.revision(), Action::Delete { objects: vec![1, 2] }).unwrap();
@@ -1832,30 +1823,10 @@ fn module_item_with_lands(
             drill_nm: Some(800_000),
             plated_slot: None,
             machining: Vec::new(),
-            opposite_copper: if index == 0 { first_opposite_land.clone() } else { None },
-            pad_stack: None,
-            process: None,
-            castellated,
-        };
-        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
-    }
-    if let Some(x_nm) = extra_pad_x_nm {
-        let pad = RectPad {
-            number: "11".into(),
-            center: Point { x_nm, y_nm: 6_000_000 },
-            width_nm: 800_000,
-            height_nm: 800_000,
-            rotation: 0,
-            shape: PadShape::Rectangle,
-            copper: CopperBinding::ComponentSide,
-            corner_radius_nm: 0,
-            drill_nm: None,
-            plated_slot: None,
-            machining: Vec::new(),
             opposite_copper: None,
             pad_stack: None,
             process: None,
-            castellated: false,
+            castellated,
         };
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
     }
@@ -1872,10 +1843,7 @@ fn design_check_job_report(s: &Session, params: &Value) -> crate::board::drc::Re
 /// Place a footprint built through shared commands onto a configured board with a closed
 /// 20 mm x 20 mm rectangular outline whose left edge lies on `x = 0`.
 fn place_castellated_board(item: &crate::authoring::Item, x_nm: i64) -> Session {
-    place_castellated_board_at(item, x_nm, 0)
-}
-
-fn place_castellated_board_at(item: &crate::authoring::Item, x_nm: i64, y_nm: i64) -> Session {
+    let y_nm = 0;
     let definition = item.footprint().unwrap();
     let mut s = session();
     let manifest =
@@ -1924,12 +1892,12 @@ fn place_castellated_board_at(item: &crate::authoring::Item, x_nm: i64, y_nm: i6
 /// Intent alone cannot waive ordinary DRC or authorize fabrication marking.
 #[test]
 fn castellated_role_keeps_ordinary_outline_checks_and_drill_hits() {
-    let item = castellated_module_item(true, None);
+    let item = castellated_module_item(true);
     assert_eq!(item.format(), "pcbcraft-library-item/18");
     assert_eq!(item.export_native().unwrap()["format"], CASTELLATED_FORMAT);
     for x in [0, 400_001, -400_000, 2_000_000] {
         let flagged = place_castellated_board(&item, x);
-        let ordinary = place_castellated_board(&castellated_module_item(false, None), x);
+        let ordinary = place_castellated_board(&castellated_module_item(false), x);
         let report = flagged.check_design(&json!({})).unwrap();
         assert_eq!(report["counts"], ordinary.check_design(&json!({})).unwrap()["counts"]);
         assert_eq!(json!(design_check_job_report(&flagged, &json!({}))), report);
@@ -1949,7 +1917,7 @@ fn castellated_role_keeps_ordinary_outline_checks_and_drill_hits() {
 /// footprint formats, and board-local pad overrides without altering session state.
 #[test]
 fn castellated_validation_format_and_board_override_refusals() {
-    let mut valid_value = castellated_module_item(true, None).export_native().unwrap();
+    let mut valid_value = castellated_module_item(true).export_native().unwrap();
     assert!(read_saved(&serde_json::to_vec(&valid_value).unwrap()).is_ok());
 
     // The schema and the loader require omission, not explicit false, on ordinary siblings.
@@ -1971,7 +1939,7 @@ fn castellated_validation_format_and_board_override_refusals() {
 
     // Footprints without castellated pads stay in format 22 (or 23 with filled silkscreen)
     // and format 25 without a castellated pad is refused.
-    let mut no_cast = castellated_module_item(false, None).export_native().unwrap();
+    let mut no_cast = castellated_module_item(false).export_native().unwrap();
     assert_eq!(no_cast["format"], CURRENT_FORMAT);
     assert!(read_saved(&serde_json::to_vec(&no_cast).unwrap()).is_ok());
     no_cast["format"] = json!(CASTELLATED_FORMAT);
@@ -2009,7 +1977,7 @@ fn castellated_validation_format_and_board_override_refusals() {
     assert!(npth_err.contains("unknown field `castellated`"), "{npth_err}");
 
     for pinned in [false, true] {
-        let mut s = place_castellated_board(&castellated_module_item(pinned, None), 0);
+        let mut s = place_castellated_board(&castellated_module_item(pinned), 0);
         let history = (s.revision(), s.undo.len(), s.redo.len());
         let before_snapshot = s.snapshot().unwrap();
         let project = s.project().unwrap();

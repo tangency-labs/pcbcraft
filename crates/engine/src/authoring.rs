@@ -1160,8 +1160,7 @@ impl Item {
             }
             let definition = footprint::FootprintDefinition {
                 // Every footprint the editor writes is a new revision in the current format, including
-                // a fork of a footprint saved in an earlier one: format 25 for castellated pads, otherwise 23 for filled
-                // artwork, format 24 when a rule area allows pad nets, otherwise format 22. Existing files keep their format.
+                // a fork of an earlier footprint. Priority: castellated pads, pad-net areas, filled silk, default.
                 format: footprint::write_format(&pads, &artwork, &self.rule_areas).into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
