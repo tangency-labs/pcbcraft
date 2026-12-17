@@ -146,10 +146,11 @@ fn a_long_build_note_keeps_clear_of_the_title_block() {
     assert!(lines[0][1] > lines[1][1] && lines[1][1] > lines[2][1], "the last line is lowest: {lines:?}");
 }
 
-/// A net label name and the sheet Title that refer to a part print the variant's value, as the
-/// part's own Value field does, so one reference never prints two values on a page.
+/// The sheet Title that refers to a part prints the variant's value, as the part's own Value field
+/// does. A net label name that refers to a part keeps the authored value: it names the net, and a
+/// literal label elsewhere with the authored name is still the same net.
 #[test]
-fn labels_and_the_frame_resolve_through_the_variant() {
+fn the_frame_resolves_through_the_variant_and_labels_keep_net_names() {
     use crate::{CREATE_VARIANT, SET_VARIANT_OVERRIDES, schematic_pdf::tests::text_runs};
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"Power stage"})).unwrap();
@@ -172,9 +173,13 @@ fn labels_and_the_frame_resolve_through_the_variant() {
         text_runs(&objects, kids(&objects)[0]).into_iter().map(|(text, _)| text).collect()
     };
     let (plain, lite) = (texts(&mut s, json!({})), texts(&mut s, json!({"variant":variant})));
-    for shown in ["N_4.7k", "Load 4.7k"] {
-        assert!(lite.iter().any(|line| line.contains(shown)), "{shown}: {lite:?}");
-        assert!(!plain.iter().any(|line| line.contains(shown)), "{shown}: {plain:?}");
+    assert!(lite.iter().any(|line| line.contains("Load 4.7k")), "{lite:?}");
+    assert!(!plain.iter().any(|line| line.contains("Load 4.7k")), "{plain:?}");
+    let net = s.project().unwrap().resolved_net_name(&format!("N_${{{reference}:VALUE}}")).into_owned();
+    assert!(net.starts_with("N_") && !net.contains("${") && net != "N_4.7k", "{net}");
+    for texts in [&plain, &lite] {
+        assert!(texts.iter().any(|line| line.contains(&net)), "{net}: {texts:?}");
+        assert!(!texts.iter().any(|line| line.contains("N_4.7k")), "{texts:?}");
     }
 }
 

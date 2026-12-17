@@ -153,9 +153,9 @@ fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccur
 /// occurrence's one-based page number and page count, and resolved link targets; addressed
 /// export keeps the editor frame values and draws no links.
 ///
-/// With a variant, every text that can refer to a part (frame, symbol fields, label and pin names,
-/// text notes) resolves through that build's part values. Wiring, page references and links stay
-/// those of the authored sheet.
+/// With a variant, the frame, symbol fields and text notes resolve part references through that
+/// build's part values. Label and sheet pin names are net names, so they stay those of the authored
+/// project, as do wiring, page references and links.
 fn draw_page(
     sheet: &Project,
     output_page: Option<(usize, usize)>,
@@ -204,7 +204,7 @@ fn draw_page(
     if style == PrintStyle::Color {
         page.pdf.set_ink(LABEL_INK);
     }
-    draw_labels(sheet, resolver, &mut page, nav)?;
+    draw_labels(sheet, &mut page, nav)?;
     draw_texts(resolver, &mut page)?;
     draw_build(&mut page, paper, print, crossed)?;
     Ok(page.pdf)
@@ -604,9 +604,10 @@ fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, knock
 /// linkable symbol. Page references follow the labels and pins when the project shows them,
 /// with the export's own page numbers in a project export.
 ///
-/// Names that refer to a part resolve through `names`, the sheet with the printed build's part
-/// values, while geometry, page references and links come from `sheet`.
-fn draw_labels(sheet: &Project, names: &Project, page: &mut Drawing, nav: Option<(&navigation::Navigation, usize)>) -> Result<(), PdfError> {
+/// Names print as the authored project resolves them, even in a variant: they name the net the
+/// wiring makes, and a name taken from a variant's part value could differ from a matching literal
+/// label on another sheet that the same net joins.
+fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Navigation, usize)>) -> Result<(), PdfError> {
     let browser = sheet.page_reference_settings().filter(|_| nav.is_none()).map(|_| sheet.page_references());
     let references = nav.and_then(|(nav, _)| nav.references.as_ref()).or(browser.as_deref());
     let references = references.zip(sheet.page_reference_settings().map(|settings| settings.limit));
@@ -641,9 +642,9 @@ fn draw_labels(sheet: &Project, names: &Project, page: &mut Drawing, nav: Option
             page.path([pose(7 * unit, 4 * unit), pose(13 * unit, -4 * unit)], STROKE_NM, false, Fill::None);
         }
         let shown = if layout.show_name {
-            format!("Net name: {}", names.resolved_net_name(&label.name))
+            format!("Net name: {}", sheet.resolved_net_name(&label.name))
         } else {
-            names.resolved_net_name(&label.name).into_owned()
+            sheet.resolved_net_name(&label.name).into_owned()
         };
         let at = if global {
             let h = layout.height_nm.max(LABEL_NM);
@@ -676,9 +677,9 @@ fn draw_labels(sheet: &Project, names: &Project, page: &mut Drawing, nav: Option
         let (dx, align) = if label.direction.right() { (GRID_NM / 2, TextAlign::Start) } else { (-GRID_NM / 2, TextAlign::End) };
         let wing = GRID_NM / 4;
         page.path([add(label.at, dx, -wing), label.at, add(label.at, dx, wing)], STROKE_NM, false, Fill::None);
-        page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &names.resolved_net_name(&label.name))?;
+        page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &sheet.resolved_net_name(&label.name))?;
         // Cover the marker and the name on whichever side the direction puts it.
-        let width = page.text_width(LABEL_NM, &names.resolved_net_name(&label.name))?;
+        let width = page.text_width(LABEL_NM, &sheet.resolved_net_name(&label.name))?;
         let end = dx + dx / 2 + dx.signum() * width;
         if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::Label(label.id))) {
             page.link(add(label.at, 0, -LABEL_NM), add(label.at, end, LABEL_NM), destination);
@@ -705,7 +706,7 @@ fn draw_labels(sheet: &Project, names: &Project, page: &mut Drawing, nav: Option
                 PinEdge::Bottom => (0, -GRID_NM, along, -LABEL_NM),
             };
             page.path([pin.at, add(pin.at, dx, dy)], STROKE_NM, false, Fill::None);
-            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &names.resolved_sheet_pin_name(block, &pin.label.name))?;
+            page.text(add(pin.at, dx, dy + gap), LABEL_NM, 0, align, &sheet.resolved_sheet_pin_name(block, &pin.label.name))?;
             let (offset, degrees, align) = crate::page_references::beside_pin(pin.edge);
             refer(page, WireEndpoint::SheetPin(pin.label.id), add(pin.at, offset.x_nm, offset.y_nm), (degrees, align))?;
         }
