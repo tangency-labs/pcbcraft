@@ -575,3 +575,16 @@ fn a_waived_bus_finding_names_its_sheet() {
     rename(&mut s, "D[0..1]");
     assert_eq!(totals(&s), (2, 0, 1));
 }
+
+/// Wire names and bus members that join to the same text still give different waiver circuits
+/// when a name moves from one list to the other.
+#[test]
+fn a_bus_waiver_circuit_keeps_names_apart_from_members() {
+    let text = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+    let before = waiver_circuit(&text(&["D0", "D1"]), text(&["D2"]));
+    let after = waiver_circuit(&text(&["D0"]), text(&["D1", "D2"]));
+    assert_eq!(before[1..], after[1..], "the joined lists are the same");
+    let fingerprint = crate::erc::waivers::fingerprint;
+    assert_ne!(fingerprint(&before), fingerprint(&after));
+    assert_eq!(fingerprint(&before), fingerprint(&waiver_circuit(&text(&["D0", "D1"]), text(&["D2"]))));
+}

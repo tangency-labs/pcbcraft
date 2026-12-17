@@ -155,7 +155,7 @@ impl<'a> Screen<'a> {
 
 /// Condense the parts of a circuit description. Each part counts with its length, so moving text
 /// from one part to the next gives another fingerprint.
-fn fingerprint(circuit: &[String]) -> String {
+pub(crate) fn fingerprint(circuit: &[String]) -> String {
     let mut hash = Sha256::new();
     for part in circuit {
         hash.update((part.len() as u64).to_le_bytes());

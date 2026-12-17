@@ -323,6 +323,13 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
+/// What a waiver of a bus finding depends on: the finding's names, then the `carried` text such as
+/// the bus members or labels. The count of names comes first, so moving a name from one list to
+/// the other gives another circuit even when the joined lists are the same.
+pub(crate) fn waiver_circuit(names: &[String], carried: Vec<String>) -> Vec<String> {
+    std::iter::once(names.len().to_string()).chain(names.iter().cloned()).chain(carried).collect()
+}
+
 impl Project {
     /// Buses on the addressed sheet, in ascending identity order.
     pub fn buses(&self) -> &[Bus] {
@@ -591,7 +598,7 @@ impl Project {
         let mut report = Report::default();
         // `carried` is the text a waiver depends on beside the names in the finding.
         let mut add = |finding: Finding, carried: &dyn Fn() -> Vec<String>| {
-            let circuit = || [finding.names.as_slice(), &carried()].concat();
+            let circuit = || waiver_circuit(&finding.names, carried());
             if screen.covers(&finding.key, Some(finding.sheet.sheet), circuit, || waivers::Finding::Bus(finding.clone())) {
                 return;
             }
