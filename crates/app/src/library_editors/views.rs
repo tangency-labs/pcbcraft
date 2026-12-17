@@ -435,6 +435,10 @@ impl PcbApp {
         let array = std::mem::take(&mut doc.array_requested).then(|| editing::ArrayDraft::new(id, view, doc));
         let courtyard_dialog = std::mem::take(&mut doc.courtyard_requested).then(|| courtyard::CourtyardDraft::new(id, view, doc));
         let land_pattern_dialog = std::mem::take(&mut doc.land_pattern_requested).then(|| land_pattern::Draft::new(id, doc));
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(import) = doc.model_requested.take() {
+            self.message = self.begin_footprint_model(ui.ctx(), id, import).err();
+        }
         if let Some(array) = array {
             self.dialog = Dialog::LibraryArray(Box::new(array));
         } else if let Some(draft) = courtyard_dialog {

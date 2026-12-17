@@ -263,150 +263,6 @@ fn same_frame_invalid_distance_edit_and_enter_refuses_without_mutating() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes_before);
 }
 
-fn outline_arcs(h: &Harness<'_, PcbApp>, id: uuid::Uuid) -> Vec<pcbcraft_engine::board::drawing::DrawingArc> {
-    h.state().session.project().unwrap().boards().next().unwrap().drawings().into_iter().find(|d| d.id == id).unwrap().arcs
-}
-
-fn replace_radius(h: &mut Harness<'_, PcbApp>, text: &str) {
-    let field = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Fillet radius");
-    field.click();
-    h.run();
-    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Fillet radius").type_text(text);
-    h.run();
-}
-
-/// Draw tab -> Fillet previews all corners of a rectangle with circular arcs, commits as one
-/// undo step, remembers the fillet radius separately from chamfer distance, and restores exact
-/// bytes on Undo.
-#[test]
-fn ribbon_fillet_previews_commits_remembers_radius_and_undoes() {
-    use pcbcraft_engine::board::{arc::Direction, drawing::DrawingArc};
-    let (mut h, rect_id) = board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
-    h.state_mut().preferences.units = Unit::Mm;
-    h.run();
-    let before = h.state().session.snapshot().unwrap();
-    let rev_before = h.state().session.revision();
-
-    click_tab(&mut h, "Draw");
-    click(&mut h, "Fillet corners of a board outline");
-    assert!(matches!(h.state().dialog, Dialog::OutlineCorners(_)));
-
-    // Preview is active immediately with default 1 mm radius and has not mutated the project.
-    assert_eq!(h.state().session.revision(), rev_before);
-    assert!(matches!(&h.state().dialog, Dialog::OutlineCorners(edit) if edit.canvas_preview().is_some_and(|p| p.after_arcs.len() == 4)));
-
-    // Enter 2.5 mm radius and verify preview updates without mutating.
-    replace_radius(&mut h, "2.5");
-    assert_eq!(h.state().session.revision(), rev_before);
-    assert!(h.query_by_label("Preview: filleting 4 corners with radius 2.5 mm (4 → 8 vertices, 4 arcs).").is_some());
-
-    // Commit with Apply.
-    click(&mut h, "Apply");
-    assert!(matches!(h.state().dialog, Dialog::None));
-    assert_eq!(h.state().session.revision(), rev_before + 1);
-    assert_eq!(
-        outline_points(&h, rect_id),
-        vec![
-            Point { x_nm: 0, y_nm: 2_500_000 },
-            Point { x_nm: 2_500_000, y_nm: 0 },
-            Point { x_nm: 17_500_000, y_nm: 0 },
-            Point { x_nm: 20_000_000, y_nm: 2_500_000 },
-            Point { x_nm: 20_000_000, y_nm: 7_500_000 },
-            Point { x_nm: 17_500_000, y_nm: 10_000_000 },
-            Point { x_nm: 2_500_000, y_nm: 10_000_000 },
-            Point { x_nm: 0, y_nm: 7_500_000 },
-        ]
-    );
-    assert_eq!(
-        outline_arcs(&h, rect_id),
-        vec![
-            DrawingArc { edge: 0, center: Point { x_nm: 2_500_000, y_nm: 2_500_000 }, direction: Direction::Clockwise },
-            DrawingArc { edge: 2, center: Point { x_nm: 17_500_000, y_nm: 2_500_000 }, direction: Direction::Clockwise },
-            DrawingArc { edge: 4, center: Point { x_nm: 17_500_000, y_nm: 7_500_000 }, direction: Direction::Clockwise },
-            DrawingArc { edge: 6, center: Point { x_nm: 2_500_000, y_nm: 7_500_000 }, direction: Direction::Clockwise },
-        ]
-    );
-
-    // One undo step reverts the entire 4-corner fillet.
-    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
-    h.run();
-    assert_same_content(&before, &h.state().session.snapshot().unwrap());
-
-    // Reopen Fillet: remembered radius (2.5 mm) is pre-filled while chamfer distance stayed 1 mm.
-    click(&mut h, "Fillet corners of a board outline");
-    let field_value = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Fillet radius").value();
-    assert_eq!(field_value.as_deref(), Some("2.5 mm"));
-    click(&mut h, "Cancel");
-
-    // Storage round-trip preserves both values, and v1 blobs without fillet_radius_nm still load.
-    let saved = h.state().outline_corner_memory.storage_text();
-    let restored = crate::board_outline_corners::Memory::from_storage(saved);
-    assert_eq!(restored.fillet_radius_nm(), 2_500_000);
-    assert_eq!(restored.chamfer_distance_nm(), 1_000_000);
-    let legacy = crate::board_outline_corners::Memory::from_storage(Some(r#"{"chamfer_distance_nm":3000000}"#.into()));
-    assert_eq!(legacy.chamfer_distance_nm(), 3_000_000);
-    assert_eq!(legacy.fillet_radius_nm(), 1_000_000);
-}
-
-/// Right-clicking a corner opens Fillet for that corner, and toggling Chamfer <-> Fillet inside
-/// the dialog switches the style and live preview cleanly.
-#[test]
-fn right_click_fillet_corner_and_style_toggle_work() {
-    use pcbcraft_engine::board::{arc::Direction, drawing::DrawingArc};
-    let (mut h, rect_id) = board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
-    h.state_mut().preferences.units = Unit::Mm;
-    h.state_mut().views.active.board.drawing.select(Some(rect_id.to_string()));
-    h.run();
-
-    let corner_screen = h.state().views.active.camera.screen(Point { x_nm: 0, y_nm: 0 }, h.get_by_label("PCB canvas").rect());
-    for pressed in [true, false] {
-        h.event(egui::Event::PointerButton { pos: corner_screen, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
-        h.run();
-    }
-    click(&mut h, "Fillet corner…");
-    assert!(h.query_by_label("Preview: filleting 1 corner with radius 1 mm (4 → 5 vertices, 1 arc).").is_some());
-
-    // Switch to Chamfer and back to Fillet inside the same dialog.
-    click(&mut h, "Chamfer");
-    assert!(h.query_by_label("Preview: chamfering 1 corner by 1 mm (4 → 5 vertices).").is_some());
-    click(&mut h, "Fillet");
-    assert!(h.query_by_label("Preview: filleting 1 corner with radius 1 mm (4 → 5 vertices, 1 arc).").is_some());
-
-    click(&mut h, "Apply");
-    assert_eq!(
-        outline_arcs(&h, rect_id),
-        vec![DrawingArc { edge: 0, center: Point { x_nm: 1_000_000, y_nm: 1_000_000 }, direction: Direction::Clockwise }]
-    );
-}
-
-/// Invalid fillet radius displays the engine refusal inline, disables Apply, and leaves the board
-/// unchanged.
-#[test]
-fn fillet_dialog_shows_refusal_inline_without_mutating_board() {
-    let (mut h, rect_id) = board_with_outline(&[(0, 0), (10_000_000, 0), (10_000_000, 6_000_000), (0, 6_000_000)], true);
-    h.state_mut().preferences.units = Unit::Mm;
-    h.run();
-    let rev_before = h.state().session.revision();
-    let bytes_before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-
-    h.state_mut().views.active.board.drawing.select(Some(rect_id.to_string()));
-    h.run();
-    click(&mut h, "Fillet corners…");
-
-    // 4 mm radius on a 6 mm edge -> two adjacent fillets overlap.
-    replace_radius(&mut h, "4");
-    assert!(matches!(&h.state().dialog, Dialog::OutlineCorners(edit) if edit.canvas_preview().is_none()));
-    assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
-    assert!(h.query_by_label_contains("Fillet radius does not fit").is_some());
-    click(&mut h, "Cancel");
-
-    assert!(matches!(h.state().dialog, Dialog::None));
-    assert_eq!(h.state().session.revision(), rev_before);
-    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes_before);
-}
-
 /// A live edit that advances the session revision while Chamfer is open suppresses the stale
 /// canvas preview overlay instead of drawing old geometry over the updated board.
 #[test]
@@ -446,4 +302,47 @@ fn stale_source_suppresses_canvas_preview_after_live_edit() {
     assert!(h.state().outline_corners_preview_for(view_id).is_none(), "stale canvas preview must be suppressed after live edit");
     assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
     assert!(h.query_by_label_contains("View or project changed").is_some());
+}
+
+/// A single round leaves the other sharp joins available for later edits.
+#[test]
+fn context_round_then_properties_round_remaining_corners() {
+    let (mut h, id) = board_with_outline(&[(0, 0), (20_000_000, 0), (20_000_000, 10_000_000), (0, 10_000_000)], true);
+    h.state_mut().preferences.units = Unit::Mm;
+    h.state_mut().views.active.board.drawing.select(Some(id.to_string()));
+    h.run();
+    let pos = h.state().views.active.camera.screen(Point { x_nm: 0, y_nm: 0 }, h.get_by_label("PCB canvas").rect());
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.run();
+    }
+    click(&mut h, "Round corner…");
+    click(&mut h, "Apply");
+    let arcs = |h: &Harness<'_, PcbApp>| h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].arcs.clone();
+    let first = arcs(&h);
+    assert_eq!(first.len(), 1);
+    click(&mut h, "Round corners…");
+    click(&mut h, "Apply");
+    assert_eq!(arcs(&h).len(), 4);
+    assert_eq!(arcs(&h)[0], first[0]);
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(arcs(&h), first);
+}
+
+/// The endpoints span only 1 mm vertically, while the semicircle adds another 5 mm.
+#[test]
+fn inline_corner_preview_fits_arc_extrema_on_either_path() {
+    use crate::board_outline_corners::{preview_projection, render_points};
+    use pcbcraft_engine::board::{arc::Direction, drawing::DrawingArc};
+    let (h, _) = board_with_outline(&[(0, 0), (10_000_000, 0), (10_000_000, -1_000_000), (0, -1_000_000)], true);
+    let mut d = h.state().session.project().unwrap().boards().next().unwrap().drawings().remove(0);
+    d.arcs.push(DrawingArc { edge: 0, center: Point { x_nm: 5_000_000, y_nm: 0 }, direction: Direction::Counterclockwise });
+    let sampled = render_points(&d);
+    assert!(sampled.iter().any(|p| p.y_nm > 4_900_000));
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 150.));
+    for (original, proposed) in [(&sampled, &d.points), (&d.points, &sampled)] {
+        let project = preview_projection(rect, original, proposed).unwrap();
+        assert!(sampled.iter().all(|&p| rect.shrink(21.).contains(project(p))));
+    }
 }

@@ -56,7 +56,7 @@ pub enum ToolIcon {
     Rectangle,
     /// Chamfered outline corner glyph (two straight edges joined by a bevel).
     Chamfer,
-    /// Filleted outline corner glyph (two straight edges joined by a tangent circular arc).
+    /// Tangent round between sketch lines.
     Fillet,
     Circle,
     Subsheet,
@@ -102,6 +102,8 @@ pub enum ToolIcon {
     Via,
     Zone,
     Pair,
+    /// Several nets routed side by side.
+    TrackGroup,
     Tune,
     Align,
     Drc,
@@ -1950,19 +1952,6 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
                 line(&[(32. - width, y), (32. + width, y)], stroke(3., ink));
             }
         }
-        ToolIcon::Fillet => {
-            line(&[(12.0, 50.0), (12.0, 28.0)], stroke(4.0, ink));
-            line(&[(28.0, 12.0), (52.0, 12.0)], stroke(4.0, ink));
-            let arc: Vec<(f32, f32)> = (0..=8)
-                .map(|i| {
-                    let angle = std::f32::consts::PI + (std::f32::consts::FRAC_PI_2 * i as f32 / 8.0);
-                    (28.0 + 16.0 * angle.cos(), 28.0 + 16.0 * angle.sin())
-                })
-                .collect();
-            line(&arc, stroke(4.2, accent));
-            p.circle_filled(at(12.0, 28.0), 3.6 * size / 64.0, accent);
-            p.circle_filled(at(28.0, 12.0), 3.6 * size / 64.0, accent);
-        }
         ToolIcon::Pin => {
             line(&[(12.0, 32.0), (46.0, 32.0)], stroke(4.0, ink));
             p.circle_stroke(at(12.0, 32.0), 5.0 * size / 64.0, stroke(3.0, accent));
@@ -1994,6 +1983,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         | ToolIcon::Rectangle
         | ToolIcon::Circle
         | ToolIcon::Chamfer
+        | ToolIcon::Fillet
         | ToolIcon::Delete
         | ToolIcon::Fit
         | ToolIcon::ZoomIn
@@ -2058,6 +2048,14 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         ToolIcon::Pair => {
             line(&[(8.0, 42.0), (24.0, 42.0), (40.0, 26.0), (56.0, 26.0)], stroke(4.0, ink));
             line(&[(8.0, 52.0), (28.0, 52.0), (44.0, 36.0), (56.0, 36.0)], stroke(4.0, accent));
+        }
+        ToolIcon::TrackGroup => {
+            for (lane, ink) in [(0.0, ink), (10.0, accent), (20.0, ink)] {
+                line(
+                    &[(8.0, 34.0 + lane), (20.0 + lane * 0.4, 34.0 + lane), (36.0 + lane * 0.4, 18.0 + lane), (56.0, 18.0 + lane)],
+                    stroke(4.0, ink),
+                );
+            }
         }
         ToolIcon::Tune => {
             line(

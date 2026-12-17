@@ -3,7 +3,7 @@
 
 use super::{Edit, on_segment, simplify_keeping};
 use crate::{
-    CommandError, Project,
+    CommandError,
     schematic::{Point, Wire, WireEndpoint},
 };
 use std::{
@@ -63,11 +63,6 @@ fn intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
         .min_by_key(|p| u128::from(p.x_nm.abs_diff(c.x_nm)) + u128::from(p.y_nm.abs_diff(c.y_nm)))
 }
 
-/// Compare complete routed lengths without overflow at the schematic coordinate limits.
-fn length(project: &Project, wire: &Wire) -> u128 {
-    project.wire_path(wire).windows(2).map(|p| u128::from(p[0].x_nm.abs_diff(p[1].x_nm)) + u128::from(p[0].y_nm.abs_diff(p[1].y_nm))).sum()
-}
-
 /// Erase returns to an earlier point on this same wire. Its endpoints remain fixed, and a loop
 /// that carries one of `keep` (a label or power pin sitting on the route) stays, so the splice
 /// never drops a marker off its net. Each splice removes points; the shared comparison budget
@@ -101,12 +96,33 @@ fn loop_carries(path: &[Point], earlier: usize, later: usize, at: Point, keep: &
 }
 
 impl Edit {
+    /// Measure a branch of a loop and collect its marker contacts across all its
+    /// wires. Charge each marker scan against the same budget as the loop walk.
+    fn loop_branch<'a>(&mut self, branch: impl IntoIterator<Item = &'a Wire>, keep: &[Point]) -> Result<(u128, BTreeSet<usize>), CommandError> {
+        let mut length = 0;
+        let mut contacts = BTreeSet::new();
+        for wire in branch {
+            let path = self.route(wire);
+            length += path.windows(2).map(|p| u128::from(p[0].x_nm.abs_diff(p[1].x_nm)) + u128::from(p[0].y_nm.abs_diff(p[1].y_nm))).sum::<u128>();
+            for (index, &point) in keep.iter().enumerate() {
+                self.budget = self
+                    .budget
+                    .checked_sub(path.len())
+                    .ok_or_else(|| CommandError::CapExceeded("wire healing exceeds this edit's comparison budget".into()))?;
+                if crate::wire::path_contains_point(&path, point) {
+                    contacts.insert(index);
+                }
+            }
+        }
+        Ok((length, contacts))
+    }
+
     /// Remove one redundant alternative route to a touched edge. Only degree-two junctions
     /// may lie inside the alternative; pins, authored endpoints and branches stop the walk.
-    /// Keep the active drawing gesture when only one route contains it; without a preferred
-    /// gesture, keep the shorter path and break length ties by older wire ID.
+    /// Keep the active drawing gesture and all marker contacts. When either path
+    /// works, prefer the shorter path and break length ties by older wire ID.
     /// Geometry alone never joins nets.
-    pub(super) fn remove_redundant_loop(&mut self) -> Result<bool, CommandError> {
+    pub(super) fn remove_redundant_loop(&mut self, keep: &[Point]) -> Result<bool, CommandError> {
         let wires = self.project.wires.clone();
         let mut adjacent = Incident::new(&wires);
         for (index, wire) in wires.iter().enumerate() {
@@ -129,15 +145,19 @@ impl Edit {
                     let ends = wires[next].endpoints;
                     at = if ends[0] == at { ends[1] } else { ends[0] };
                     if at == to {
-                        let distance: u128 = alternative.iter().map(|&i| length(&self.project, &wires[i])).sum();
+                        let (current_length, current_contacts) = self.loop_branch([wire], keep)?;
+                        let (distance, other_contacts) = self.loop_branch(alternative.iter().map(|&i| &wires[i]), keep)?;
                         let oldest = alternative.iter().map(|&i| wires[i].ordinal).min().unwrap_or(wire.ordinal);
                         let current_preferred = self.preferred.contains(&wire.ordinal);
                         let alternative_preferred = alternative.iter().any(|&i| self.preferred.contains(&wires[i].ordinal));
-                        let remove_current = if current_preferred != alternative_preferred {
-                            alternative_preferred
-                        } else {
-                            (length(&self.project, wire), wire.ordinal) > (distance, oldest)
-                        };
+                        let must_keep_current = (current_preferred && !alternative_preferred) || !current_contacts.is_subset(&other_contacts);
+                        let must_keep_other = (alternative_preferred && !current_preferred) || !other_contacts.is_subset(&current_contacts);
+                        if must_keep_current && must_keep_other {
+                            return Err(CommandError::InvalidParams(
+                                "Removing this wire loop would disconnect a label or power pin. Reroute the wire first.".into(),
+                            ));
+                        }
+                        let remove_current = must_keep_other || (!must_keep_current && (current_length, wire.ordinal) > (distance, oldest));
                         let remove: BTreeSet<_> =
                             if remove_current { BTreeSet::from([wire.ordinal]) } else { alternative.iter().map(|&i| wires[i].ordinal).collect() };
                         self.touched.extend(alternative.iter().map(|&i| wires[i].ordinal));

@@ -2,8 +2,10 @@
 
 Part of [#910](https://github.com/tangency-labs/pcbcraft/issues/910). Rounding
 turns the sharp corners of routed tracks into tangent
-[native arcs](circular-copper-records.md). Arc mode while routing is not
-available yet.
+[native arcs](circular-copper-records.md). A
+[differential pair](route-planning.md#differential-pairs) can also be routed with
+rounded corners from the start, and so can
+[single tracks](route-planning.md#rounded-corners).
 
 ## In PCB Layout
 
