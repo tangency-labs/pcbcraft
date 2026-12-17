@@ -92,6 +92,8 @@ each catalog footprint alone and requires no silkscreen findings.
 | `resistor-0603` | 0.75 × 1.00 | X ±0.750 | Same Vishay reference, 0603 reflow land pattern |
 | `capacitor-0402` | 0.40 × 0.50 | X ±0.400 | Original choice within [Kyocera's mounting land ranges](https://ele.kyocera.com/en/product/capacitor/ceramic/mlcc-handling/mounting-01/) |
 | `capacitor-0603` | 0.80 × 0.80 | X ±0.800 | Same Kyocera reference, 1608 metric range |
+| `capacitor-0805` | 1.10 × 1.25 | X ±1.100 | Same Kyocera reference, 2012 metric range |
+| `capacitor-1206` | 1.20 × 1.60 | X ±1.700 | Same Kyocera reference, 3216 metric range |
 | `led-0402` | 0.70 × 0.50 | X ±0.450 | [Kingbright APG1005CGC-T](https://www.kingbrightusa.com/images/catalog/spec/apg1005cgc-t.pdf), DSAM9856 V11B, 12-Mar-2025, p. 1 |
 | `header-1x02-254` | 1.70 × 1.70, 1.00 drill | X ±1.270 | Original demo header; square pad 1 and circular pad 2 |
 | `sot23` | 0.60 × 0.70 | 1: (−0.95, 1.00), 2: (0.95, 1.00), 3: (0, −1.00) | Original demo lands; body and 1.9 mm same-side pin pitch from [Nexperia SOT23](https://assets.nexperia.com/documents/outline-drawing/SOT23.pdf), 12-Oct-2022 |
