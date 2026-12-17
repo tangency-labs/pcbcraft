@@ -113,14 +113,12 @@ impl Project {
     }
 
     /// The part categories of the project that have a voltage field, in category order. Parts pinned
-    /// to different revisions of a category are counted together, with the fields of all of them.
+    /// to different revisions of a category are counted together, with the fields of all of them,
+    /// so a revision without a voltage field still counts its parts when another revision has one.
     pub fn rated_categories(&self) -> Vec<Category> {
         let mut found: BTreeMap<CategoryKey, Category> = BTreeMap::new();
         for definition in self.components().filter_map(|part| part.part.as_ref()?.resolved.category.as_deref()) {
-            let mut fields = definition.fields.iter().filter(|(_, field)| is_voltage(&field.value_type)).peekable();
-            if fields.peek().is_none() {
-                continue;
-            }
+            let fields = definition.fields.iter().filter(|(_, field)| is_voltage(&field.value_type));
             let key = CategoryKey { library: definition.library.clone(), id: definition.id.clone() };
             let entry = found.entry(key.clone()).or_insert_with(|| Category {
                 category: key,
@@ -131,7 +129,7 @@ impl Project {
             entry.parts += 1;
             entry.fields.extend(fields.map(|(id, field)| (id.clone(), field.name.clone())));
         }
-        found.into_values().collect()
+        found.into_values().filter(|category| !category.fields.is_empty()).collect()
     }
 
     fn rating_rules_report(&self) -> Value {

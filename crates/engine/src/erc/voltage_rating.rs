@@ -29,7 +29,8 @@ const MAX_LISTED: usize = 256;
 /// Voltages are compared as whole multiples of 10⁻¹⁸ V, the finest step a stored quantity has.
 const PLACES: usize = 18;
 
-/// One part whose declared voltage is over its limit. Voltages are exact decimal volts.
+/// One part whose declared voltage is over its limit. Voltages are exact decimal volts; the limit
+/// and the margin can have two fractional places more than a stored quantity.
 #[derive(Clone, Debug, Serialize)]
 pub struct Finding {
     pub key: String,
@@ -182,11 +183,31 @@ fn quanta(decimal: &str) -> Option<i128> {
 
 /// The canonical decimal of a number of quanta.
 fn decimal(quanta: i128) -> String {
-    let digits = format!("{:0>width$}", quanta.unsigned_abs(), width = PLACES + 1);
-    let (whole, fraction) = digits.split_at(digits.len() - PLACES);
+    decimal_hundredths(quanta, 0)
+}
+
+/// The exact decimal of `quanta` plus `hundredths` (0 to 99) of a quantum, so with up to two
+/// places more than a stored quantity when `hundredths` is not zero.
+fn decimal_hundredths(quanta: i128, hundredths: u8) -> String {
+    // Below zero the fraction brings the value towards zero: -2 quanta and 50 hundredths is -1.5.
+    let (units, cents) = match (quanta < 0, hundredths) {
+        (true, 1..) => (quanta.unsigned_abs() - 1, 100 - hundredths),
+        _ => (quanta.unsigned_abs(), hundredths),
+    };
+    let digits = format!("{units:0>width$}{cents:02}", width = PLACES + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - PLACES - 2);
     let fraction = fraction.trim_end_matches('0');
     let sign = if quanta < 0 { "-" } else { "" };
     if fraction.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{fraction}") }
+}
+
+/// The usable `percent` of a rating in quanta, as whole quanta and the hundredths of a quantum
+/// past them. Exact for every rating that fits, as `percent` is at most 100; `None` otherwise.
+fn usable_share(rating: i128, percent: u8) -> Option<(i128, u8)> {
+    let percent = i128::from(percent);
+    let (quotient, remainder) = (rating / 100, rating % 100);
+    let whole = quotient.checked_mul(percent)?.checked_add(remainder * percent / 100)?;
+    Some((whole, u8::try_from(remainder * percent % 100).ok()?))
 }
 
 /// The recorded rating of a part, without its sign. A selected manufacturer part answers for
@@ -214,9 +235,11 @@ fn is_voltage(field: &FieldType) -> bool {
 }
 
 /// A compared part: its rating, limit and highest voltage in quanta, and the nets it is between.
+/// The limit is `limit` quanta and `limit_hundredths` hundredths of one.
 struct Comparison {
     rating: i128,
     limit: i128,
+    limit_hundredths: u8,
     applied: i128,
     over: bool,
     nets: [usize; 2],
@@ -224,10 +247,11 @@ struct Comparison {
 
 /// Compare one part. `nets` are its different connected nets with their chains. A voltage over the
 /// limit is reported even when others are unknown; otherwise the first unknown one leaves the part
-/// unchecked.
+/// unchecked. The applied voltage, a whole number of quanta, is over the exact limit exactly when it
+/// is over the limit's whole quanta.
 fn compare(rating: i128, percent: u8, nets: &[(usize, &Chain)]) -> Result<Comparison, (Reason, Vec<usize>)> {
     let out_of_range = || (Reason::OutOfRange, Vec::new());
-    let allowed = rating.checked_mul(percent.into()).ok_or_else(out_of_range)?;
+    let (limit, limit_hundredths) = usable_share(rating, percent).ok_or_else(out_of_range)?;
     let first = nets.first().map(|net| net.0).ok_or((Reason::Unconnected, Vec::new()))?;
     let (mut applied, mut between, mut unknown) = (0, [first; 2], None);
     for (index, (net, chain)) in nets.iter().enumerate() {
@@ -239,10 +263,10 @@ fn compare(rating: i128, percent: u8, nets: &[(usize, &Chain)]) -> Result<Compar
             }
         }
     }
-    let over = applied.checked_mul(100).ok_or_else(out_of_range)? > allowed;
+    let over = applied > limit;
     match unknown {
         Some(unknown) if !over => Err(unknown),
-        _ => Ok(Comparison { rating, limit: allowed / 100, applied, over, nets: between }),
+        _ => Ok(Comparison { rating, limit, limit_hundredths, applied, over, nets: between }),
     }
 }
 
@@ -341,15 +365,16 @@ pub fn check(project: &Project, revision: u64) -> Report {
 /// Describe a part over its limit. Above the full rating the message names the rating, not the
 /// usable share of it.
 fn finding(project: &Project, part: &PartInstance, rule: &Rule, comparison: &Comparison, error: bool, nets: [String; 2]) -> Finding {
-    let volts = |quanta: i128| display_quantity(&decimal(quanta), "V");
+    let volts = |quanta: i128, hundredths: u8| display_quantity(&decimal_hundredths(quanta, hundredths), "V");
     let (reference, percent) = (part.reference(), rule.percent);
-    let rating = volts(comparison.rating);
+    let rating = volts(comparison.rating, 0);
+    let (share, hundredths) = (comparison.limit, comparison.limit_hundredths);
     let limit = if error || percent == 100 {
         format!("its {rating} rating")
     } else {
-        format!("{percent} % of its {rating} rating ({})", volts(comparison.limit))
+        format!("{percent} % of its {rating} rating ({})", volts(share, hundredths))
     };
-    let message = format!("{reference}: {} between {} and {}, over {limit}", volts(comparison.applied), nets[0], nets[1]);
+    let message = format!("{reference}: {} between {} and {}, over {limit}", volts(comparison.applied, 0), nets[0], nets[1]);
     Finding {
         key: format!("{VOLTAGE_RATING_EXCEEDED}/{}", part.id()),
         rule: VOLTAGE_RATING_EXCEEDED,
@@ -358,9 +383,10 @@ fn finding(project: &Project, part: &PartInstance, rule: &Rule, comparison: &Com
         reference: reference.to_owned(),
         rating_volts: decimal(comparison.rating),
         percent,
-        limit_volts: decimal(comparison.limit),
+        limit_volts: decimal_hundredths(share, hundredths),
         applied_volts: decimal(comparison.applied),
-        margin_volts: decimal(comparison.limit - comparison.applied),
+        // Both are at least zero, so the difference fits.
+        margin_volts: decimal_hundredths(share - comparison.applied, hundredths),
         nets,
         message,
         appearances: appearances(project, part.ordinal),

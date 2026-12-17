@@ -51,7 +51,9 @@ schematic. For each part in a category with a rule it takes:
 
 A part over the usable percentage is a warning; over the full rating it is an
 error. Each finding gives the rating, the limit, the applied voltage, the margin
-and the two nets.
+and the two nets, in exact decimal volts. A limit that is a fraction of the finest
+stored step keeps that fraction, so the limit and the margin can have two more
+decimal places than a stored voltage.
 
 ## Parts that are not checked
 
