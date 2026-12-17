@@ -17,6 +17,7 @@ use std::{
     io::{self, Read},
     path::Path,
     sync::Arc,
+    time::Instant,
 };
 
 #[cfg(test)]
@@ -58,14 +59,26 @@ pub(super) struct Directory {
     share_write: bool,
 }
 
+pub(super) fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
 impl Directory {
     /// Capture a non-symlink project root. Its caller supplies the trusted host-selected prefix.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
-        Self::open_with(path, true)
+        Self::open_until(path, None)
+    }
+
+    pub(super) fn open_until(path: &Path, deadline: Option<Instant>) -> io::Result<Self> {
+        Self::open_with(path, true, deadline)
     }
 
     /// External output selection also denies concurrent Windows reparse-point changes.
-    fn open_with(path: &Path, share_write: bool) -> io::Result<Self> {
+    fn open_with(path: &Path, share_write: bool, deadline: Option<Instant>) -> io::Result<Self> {
+        check_deadline(deadline)?;
         #[cfg(not(windows))]
         let _ = share_write;
         #[cfg(test)]
@@ -75,7 +88,7 @@ impl Directory {
         #[cfg(unix)]
         let file = File::from(rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
         #[cfg(windows)]
-        let file = windows_directory(path, share_write)?;
+        let file = windows_directory(path, share_write, deadline)?;
         #[cfg(not(any(unix, windows)))]
         let file = File::open(path)?;
         Ok(Self {
@@ -127,7 +140,7 @@ impl Directory {
         }
         #[cfg(windows)]
         {
-            let current = windows_directory(path, self.share_write)?;
+            let current = windows_directory(path, self.share_write, None)?;
             Ok(windows_identity(&self.file)? == windows_identity(&current)?)
         }
         #[cfg(not(any(unix, windows)))]
@@ -141,12 +154,18 @@ impl Directory {
     /// symlink: an AlreadyExists result still goes through the no-follow open and type check.
     pub(super) fn child(&self, name: &str, create: bool) -> io::Result<Option<Self>> {
         component(name)?;
-        self.child_component(OsStr::new(name), create)
+        self.child_component(OsStr::new(name), create, None)
+    }
+
+    pub(super) fn child_until(&self, name: &str, deadline: Option<Instant>) -> io::Result<Option<Self>> {
+        component(name)?;
+        self.child_component(OsStr::new(name), false, deadline)
     }
 
     /// `name` must have already been validated as one ordinary native filename.
-    fn child_component(&self, name: &OsStr, create: bool) -> io::Result<Option<Self>> {
+    fn child_component(&self, name: &OsStr, create: bool, deadline: Option<Instant>) -> io::Result<Option<Self>> {
         let open = || {
+            check_deadline(deadline)?;
             #[cfg(unix)]
             return rustix::fs::openat(
                 self.file.as_ref(),
@@ -157,7 +176,7 @@ impl Directory {
             .map(File::from)
             .map_err(io::Error::from);
             #[cfg(windows)]
-            return windows_directory(&self.path.join(name), self.share_write);
+            return windows_directory(&self.path.join(name), self.share_write, deadline);
             #[cfg(not(any(unix, windows)))]
             return Err(io::Error::new(io::ErrorKind::Unsupported, "Handle-bound directory traversal is unsupported on this platform"));
         };
@@ -212,13 +231,17 @@ impl Directory {
     /// Open a regular leaf through this parent and reject symlinks, reparse points and special files.
     /// Nonblocking Unix open prevents a raced-in FIFO from stalling the file worker.
     pub(super) fn open_file(&self, name: &str) -> io::Result<Option<File>> {
-        self.open_leaf(name, false)
+        self.open_file_until(name, None)
+    }
+
+    pub(super) fn open_file_until(&self, name: &str, deadline: Option<Instant>) -> io::Result<Option<File>> {
+        self.open_leaf(name, false, deadline)
     }
 
     /// Confirm the exact bytes and flush the same handle. Windows FlushFileBuffers requires
     /// write access; ordinary reads remain read-only and this open never creates or truncates.
     pub(super) fn confirm_file(&self, name: &str, expected: &[u8]) -> io::Result<()> {
-        let file = self.open_leaf(name, cfg!(windows))?.ok_or_else(|| io::Error::other("Published file disappeared"))?;
+        let file = self.open_leaf(name, cfg!(windows), None)?.ok_or_else(|| io::Error::other("Published file disappeared"))?;
         let mut bytes = Vec::new();
         (&file).take(expected.len() as u64 + 1).read_to_end(&mut bytes)?;
         if bytes != expected {
@@ -228,7 +251,8 @@ impl Directory {
     }
 
     /// Apply identical no-follow and regular-file checks to reading and durable confirmation.
-    fn open_leaf(&self, name: &str, writable: bool) -> io::Result<Option<File>> {
+    fn open_leaf(&self, name: &str, writable: bool, deadline: Option<Instant>) -> io::Result<Option<File>> {
+        check_deadline(deadline)?;
         component(name)?;
         #[cfg(unix)]
         let opened = rustix::fs::openat(
@@ -256,6 +280,7 @@ impl Directory {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
+        check_deadline(deadline)?;
         let metadata = file.metadata()?;
         #[cfg(windows)]
         {
@@ -466,7 +491,7 @@ impl ExternalOutput {
         let excluded = excluded.map(Directory::identity).transpose()?;
         let mut chain: Vec<_> = resolved.ancestors().collect();
         let root = chain.pop().ok_or_else(|| io::Error::other("Missing filesystem root"))?;
-        let mut directory = Directory::open_with(root, false)?;
+        let mut directory = Directory::open_with(root, false, None)?;
         loop {
             if let Some(excluded) = &excluded
                 && &directory.identity()? == excluded
@@ -476,7 +501,7 @@ impl ExternalOutput {
             let Some(path) = chain.pop() else { return Ok(directory) };
             let name =
                 path.file_name().filter(|name| ordinary_filename(name)).ok_or_else(|| io::Error::other("Invalid resolved directory component"))?;
-            directory = directory.child_component(name, false)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            directory = directory.child_component(name, false, None)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         }
     }
 
@@ -718,10 +743,11 @@ fn component(name: &str) -> io::Result<()> {
 /// Windows holds every verified directory without FILE_SHARE_DELETE, making subsequent relative
 /// path operations stable. OPEN_REPARSE_POINT opens the entry itself, which is then type-checked.
 #[cfg(windows)]
-fn windows_directory(path: &Path, share_write: bool) -> io::Result<File> {
+fn windows_directory(path: &Path, share_write: bool, deadline: Option<Instant>) -> io::Result<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     let share = if share_write { 0x1 | 0x2 } else { 0x1 };
     let file = fs::OpenOptions::new().read(true).share_mode(share).custom_flags(0x02000000 | 0x00200000).open(path)?;
+    check_deadline(deadline)?;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("Not a regular directory"));

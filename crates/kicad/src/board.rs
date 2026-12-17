@@ -23,7 +23,8 @@ pub use routing::{Route, RouteGeometry};
 pub use stackup::{StackLayer, Stackup};
 pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection};
 
-const MAX_BYTES: usize = 32 << 20;
+/// Maximum UTF-8 board source size, also used to bound file reads before parsing.
+pub const MAX_BYTES: usize = 96 << 20;
 const MAX_FOOTPRINTS: usize = 4096;
 const MAX_PADS_PER_FOOTPRINT: usize = 4096;
 const MAX_PADS: usize = 65_536;
