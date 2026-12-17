@@ -465,12 +465,20 @@ fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
         assert_eq!(check.revision, session.revision());
         assert_eq!(check.total_findings, usize::from(expected != "ok"), "{left:?}:{right:?}");
         assert_eq!(report.total_errors(), usize::from(expected == "error"));
+        let reopened = crate::persistence::decode_documents(&encode_documents(before).unwrap()).unwrap();
+        let rerun = erc::multiply_driven::check(&reopened, check.revision);
+        assert_eq!(serde_json::to_value(check).unwrap(), serde_json::to_value(rerun).unwrap());
         if expected != "ok" {
             let finding = &check.findings[0];
             assert_eq!(finding.severity.as_str(), expected);
             assert_eq!(finding.total_drivers, 2);
             assert_eq!(finding.conflicting_pairs, [erc::ConflictPair::new(left.into(), right.into()).key()]);
             assert_eq!(reply["erc_report"]["rules"][4]["result"]["multiply_driven_check"]["findings"][0]["severity"], expected);
+            session.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(session.erc_report().unwrap().1, erc::Status::Stale);
+            assert_eq!(erc::multiply_driven::check(session.project().unwrap(), session.revision()).total_findings, 0);
+            session.apply("edit.redo", &json!({})).unwrap();
+            assert_eq!(erc::multiply_driven::check(session.project().unwrap(), session.revision()).total_findings, 1);
         }
     }
 }
