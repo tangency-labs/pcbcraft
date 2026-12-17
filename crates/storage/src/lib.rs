@@ -19,7 +19,7 @@ pub mod kicad;
 pub mod layout;
 pub mod library;
 pub mod recovery;
-pub use folder::{load, load_with_upgrade, save, trash_archived_folder};
+pub use folder::{RECOVERY_PENDING, load, load_with_upgrade, save, trash_archived_folder};
 #[cfg(test)]
 mod class_thermal_tests;
 #[cfg(test)]
@@ -182,8 +182,10 @@ pub fn open_archive_save_lock(path: &Path) -> std::io::Result<File> {
 /// Open a folder, its project.json entry point, or a packed archive.
 /// Interrupted folder saves recover under the writer lock before any documents are adopted.
 pub fn open(path: &Path) -> Result<Arc<Project>, String> {
-    let (project, _) = read_project_with(path, |root| Ok((load(root)?, ())))?;
-    pcbcraft_engine::persistence::prepare_opened(project)
+    let (project, folder) = read_project_with(path, |root| Ok((load(root)?, root.to_owned())))?;
+    let mut project = pcbcraft_engine::persistence::prepare_opened(project)?;
+    kicad::restore_links(&mut project, folder.as_deref().unwrap_or(path), None);
+    Ok(project)
 }
 
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
@@ -250,6 +252,11 @@ fn read_resolved<T>(
     }
     decode_packed(&bytes).map(|packed| (packed.project, None))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod power_cut_guest;
+#[cfg(test)]
+mod power_loss;
 
 #[cfg(test)]
 mod tests {

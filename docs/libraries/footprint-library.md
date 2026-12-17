@@ -37,9 +37,17 @@ nonempty pad-ID list. Native part instances open their package/requirements
 form so the selected package retains its definition-owned map; `pcb.assign_footprint`
 refuses another footprint or map for them, naming the selected package, and
 `part.set_selection` chooses another package variant. A refused map names the
-missing or unknown terminals and pads. `pcb.place_assigned_footprint` takes the board/component,
-`x_nm`, `y_nm` and revision, resolving solely from the project. Both use the same
-engine command catalog in GUI, live and headless MCP. `inspect_project` reports
+missing or unknown terminals and pads.
+
+`pcb.place_assigned_footprint` uses the project’s pinned assignment and takes
+the board, component, `x_nm`, `y_nm` and revision. Set `rotation` (0–359 whole
+degrees counterclockwise) and `side` (`front` or `back`) to place the part in
+its final orientation in one undo step. The defaults are 0 degrees and front.
+Single and group placements use the same short check as moves. If the new pads
+would connect two nets, the command names the nets and leaves the board unchanged.
+
+The GUI, live MCP and headless MCP share the
+engine command catalog. `inspect_project` reports
 `project.footprint_assignments` with `placed` status and a null `board` for
 schematic-only choices, and a compact `footprint_catalog` of
 available built-in/project-pinned revisions. Legacy physical placements report
@@ -92,6 +100,8 @@ each catalog footprint alone and requires no silkscreen findings.
 | `resistor-0603` | 0.75 × 1.00 | X ±0.750 | Same Vishay reference, 0603 reflow land pattern |
 | `capacitor-0402` | 0.40 × 0.50 | X ±0.400 | Original choice within [Kyocera's mounting land ranges](https://ele.kyocera.com/en/product/capacitor/ceramic/mlcc-handling/mounting-01/) |
 | `capacitor-0603` | 0.80 × 0.80 | X ±0.800 | Same Kyocera reference, 1608 metric range |
+| `capacitor-0805` | 1.10 × 1.25 | X ±1.100 | Same Kyocera reference, 2012 metric range |
+| `capacitor-1206` | 1.20 × 1.60 | X ±1.700 | Same Kyocera reference, 3216 metric range |
 | `led-0402` | 0.70 × 0.50 | X ±0.450 | [Kingbright APG1005CGC-T](https://www.kingbrightusa.com/images/catalog/spec/apg1005cgc-t.pdf), DSAM9856 V11B, 12-Mar-2025, p. 1 |
 | `header-1x02-254` | 1.70 × 1.70, 1.00 drill | X ±1.270 | Original demo header; square pad 1 and circular pad 2 |
 | `sot23` | 0.60 × 0.70 | 1: (−0.95, 1.00), 2: (0.95, 1.00), 3: (0, −1.00) | Original demo lands; body and 1.9 mm same-side pin pitch from [Nexperia SOT23](https://assets.nexperia.com/documents/outline-drawing/SOT23.pdf), 12-Oct-2022 |

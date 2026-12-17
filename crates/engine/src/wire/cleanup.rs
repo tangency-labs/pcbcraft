@@ -327,6 +327,11 @@ pub(super) struct Scene {
     pub(super) tips: Vec<Point>,
 }
 
+/// Only text labels and power terminals also connect a bare pin at the marker.
+fn joined_pins(project: &Project) -> BTreeSet<(i64, i64)> {
+    project.wire_markers().filter(|(end, ..)| !matches!(end, crate::WireEndpoint::Label(_))).map(|(_, _, at, _)| (at.x_nm, at.y_nm)).collect()
+}
+
 impl Scene {
     /// Collect symbols, sheet symbols, named-net labels and connectable points once. A
     /// symbol's box spans its body and pin leads, so its pins sit on the edge of the box and a
@@ -345,21 +350,16 @@ impl Scene {
         let drawn: Vec<Obstacle> = symbols.chain(sheets).collect();
         let firm = drawn.iter().copied().chain(project.net_labels.iter().filter_map(label_glyph)).collect();
         let obstacles = drawn.into_iter().chain(project.net_labels.iter().filter_map(label_box)).collect();
-        let anchors: Vec<Point> = project
-            .net_labels
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| label.at)
-            .chain(project.power_terminals().map(|(_, _, at)| at))
-            .collect();
+        let anchors: Vec<Point> = project.wire_markers().map(|(_, _, at, _)| at).collect();
         // Named anchors are judged by `held` instead: a route through one may stay there.
         let joined: BTreeSet<(i64, i64)> = anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect();
+        let pins = joined_pins(project);
         let contacts = project
             .symbols
             .iter()
             .flat_map(|symbol| symbol.pins())
-            .chain(project.hierarchy_endpoints().map(|(_, at)| at))
-            .filter(|at| !joined.contains(&(at.x_nm, at.y_nm)))
+            .chain(project.hierarchy_endpoints().filter_map(|(end, at)| matches!(end, crate::WireEndpoint::SheetPin(_)).then_some(at)))
+            .filter(|at| !pins.contains(&(at.x_nm, at.y_nm)))
             .collect();
         let tips = project.bus_entry_wire_ends().collect();
         Self { obstacles, firm, contacts, anchors, joined, tips }
@@ -695,7 +695,7 @@ impl Project {
             .filter(|&&index| routes[index] != original[index])
             .map(|&index| Reroute { wire: self.wires[index].ordinal, before: original[index].clone(), after: routes[index].clone() })
             .collect();
-        let obstructed = self.obstructions(&chosen, &routes, &scene.joined, &mut budget).ok_or_else(dense)?;
+        let obstructed = self.obstructions(&chosen, &routes, &mut budget).ok_or_else(dense)?;
         Ok(Cleanup { before, after, wires, skipped_locked: skipped_locked.into_iter().collect(), obstructed })
     }
 
@@ -703,7 +703,7 @@ impl Project {
     /// over a pin they do not end on, in wire order and then symbol order; a wire's body
     /// entry comes before its pins. A leg running along the body's outline counts only when
     /// neither of its ends is one of the wire's ends, so a wire leaving a pin on the outline is
-    /// not listed. A pin on a single-net label or power terminal anchor is a
+    /// not listed. A pin on a local label, global label or power terminal is a
     /// connection and is not listed. Unlike routing, a body that holds one of the wire's ends is
     /// still listed. Locked wires, which cleanup skips, are not listed. The selection is checked
     /// as for [`Self::wire_cleanup`]. Refused when the
@@ -727,9 +727,8 @@ impl Project {
         chosen.sort_unstable();
         chosen.dedup();
         let routes: Vec<Vec<Point>> = self.wires.iter().map(|wire| self.wire_path(wire)).collect();
-        let joined = Scene::new(self).joined;
         let mut budget = WORK_BUDGET;
-        self.obstructions(&chosen, &routes, &joined, &mut budget)
+        self.obstructions(&chosen, &routes, &mut budget)
             .ok_or_else(|| CommandError::Unavailable("too many wires near this selection to clean up at once; select fewer wires".into()))
     }
 
@@ -737,7 +736,8 @@ impl Project {
     /// [`Self::wire_obstructions`]), skipping pins at the `joined` anchors. Each leg checked
     /// against a body and each point checked against a pin is charged to `budget`; `None` when
     /// it runs out.
-    fn obstructions(&self, chosen: &[usize], routes: &[Vec<Point>], joined: &BTreeSet<(i64, i64)>, budget: &mut usize) -> Option<Vec<Obstruction>> {
+    fn obstructions(&self, chosen: &[usize], routes: &[Vec<Point>], budget: &mut usize) -> Option<Vec<Obstruction>> {
+        let joined = joined_pins(self);
         let symbols: Vec<_> = self
             .symbols
             .iter()

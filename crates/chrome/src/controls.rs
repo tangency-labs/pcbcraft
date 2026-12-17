@@ -29,7 +29,12 @@ pub fn small_button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
 
 /// Shared plain text field; the caller retains focus, validation and Enter submission.
 pub fn text(ui: &mut Ui, value: &mut String) -> Response {
-    kit::text_field_reserving(ui, value, "", 0.0).1
+    text_with_hint(ui, value, "")
+}
+
+/// Display the current fallback inside an empty text field without editing the saved value.
+pub fn text_with_hint(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
+    kit::text_field_reserving(ui, value, hint, 0.0).1
 }
 
 /// Shared section disclosure with native persisted collapse state and an indented body.

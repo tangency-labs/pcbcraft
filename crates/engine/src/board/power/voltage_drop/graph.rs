@@ -205,7 +205,7 @@ pub(crate) struct StackupFacts {
 impl StackupFacts {
     /// Collect the facts from the project's board setup; a project without a setup
     /// has no thickness and no distances.
-    fn collect(project: &crate::Project) -> Self {
+    pub(crate) fn collect(project: &crate::Project) -> Self {
         let mut facts = Self::default();
         if let Some(setup) = project.board_setup() {
             for (position, stratum) in setup.stackup().strata.iter().enumerate() {

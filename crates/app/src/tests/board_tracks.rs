@@ -1199,6 +1199,63 @@ fn right_angle_corners_are_a_choice_while_routing() {
     assert!(routed.iter().any(|track| (track.start.x_nm - track.end.x_nm).abs() == (track.start.y_nm - track.end.y_nm).abs()), "{routed:?}");
 }
 
+/// The corner radius of the route tool follows the key, the wheel with Alt held and the ribbon
+/// field while routing. The committed track has the arcs, in one undo step, and the pair tool
+/// keeps its own radius.
+#[test]
+fn a_track_rounds_its_corners_while_routing() {
+    let mut h = routable();
+    click(&mut h, "Layout");
+    click(&mut h, "Route tracks on the active copper layer");
+    let start = Point { x_nm: 2_540_000, y_nm: 2_540_000 };
+    let at = |x: i64, y: i64| Point { x_nm: start.x_nm + x * 1_270_000, y_nm: start.y_nm + y * 1_270_000 };
+    let radius = |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.corner_radius.requested();
+    click_route(&mut h, start);
+    click_route(&mut h, at(4, 0));
+    assert_eq!(radius(&h), None);
+    h.key_press(Key::Period);
+    h.run();
+    let first = radius(&h).expect("a step up from sharp corners rounds them");
+    let zoom = h.state().views.active.camera.zoom();
+    // A click in a test takes the pointer away again; the wheel needs it over the canvas.
+    let pointer = self::at(&h, at(6, 1));
+    h.hover_at(pointer);
+    h.run();
+    h.event(egui::Event::MouseWheel {
+        source: egui::MouseWheelSource::Unknown,
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., 1.),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::ALT,
+    });
+    h.run();
+    assert!(radius(&h).unwrap() > first);
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
+    h.key_press(Key::Comma);
+    h.run();
+    assert_eq!(radius(&h), Some(first));
+    h.state_mut().views.active.board.tracks.corner_radius.select(500_000).unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.corner_radius_text, pcbcraft_chrome::units::edit_label(500_000, h.state().preferences.units));
+    click_route(&mut h, at(7, 3));
+    let revision = h.state().session.revision();
+    h.key_press(Key::Enter);
+    for _ in 0..300 {
+        if h.state().session.revision() != revision {
+            break;
+        }
+        h.step();
+    }
+    assert_eq!(h.state().message, None);
+    let arcs = h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().to_vec();
+    assert_eq!(arcs.len(), 1, "the corner at the second vertex");
+    assert!((arcs[0].radius_squared_nm2().unwrap() as f64).sqrt().round() == 500_000.);
+    assert_eq!(h.state().views.active.board.tracks.pair.size(crate::board_tracks::pair::Size::Radius), 0);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::Z);
+    h.run();
+    assert!(h.state().session.project().unwrap().boards().next().unwrap().arc_tracks().is_empty());
+}
+
 /// While a route, a copper line or a zone outline is being drawn, Backspace still removes its
 /// last vertex and leaves a board selection and everything else in place.
 #[test]
@@ -7605,6 +7662,18 @@ fn anchored_pad_to_via_drag_publishes_displayed_bends() {
             .points;
         assert!(path.len() >= 3);
         assert_eq!((path.first(), path.last()), (Some(&pad), Some(&via)));
+        if policy == DragPolicy::Stop {
+            let selection = pcbcraft_chrome::canvas_scheme::active().selection;
+            for leg in path.windows(2) {
+                let ends = [at(&h, leg[0]), at(&h, leg[1])];
+                assert!(
+                    h.output().shapes.iter().any(|s| matches!(&s.shape,
+                        egui::Shape::LineSegment { points, stroke } if stroke.color == selection && points == &ends
+                    )),
+                    "missing editing guide for {leg:?}"
+                );
+            }
+        }
         let legs = path.clone();
         assert_eq!(h.state().session.revision(), revision);
         if held {
@@ -9614,6 +9683,20 @@ fn circular_board_alt_pickup_is_optional_and_returns_to_normal() {
     circular_hover_modifiers(&mut h, edge, alt);
     assert!(h.state().views.active.board.tracks.radius.active);
     assert!(!h.state().views.active.board.tracks.radius.approaching(), "Alt starts the arc at the existing head without a separate entry click");
+    // Alt with the wheel still changes the corner radius, not the zoom.
+    let zoom = h.state().views.active.camera.zoom();
+    for (delta, rounds) in [(1., true), (-1., false)] {
+        h.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0., delta),
+            phase: egui::TouchPhase::Move,
+            modifiers: alt,
+        });
+        h.run();
+        assert_eq!(h.state().views.active.board.tracks.corner_radius.requested().is_some(), rounds);
+    }
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
     assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
     circular_hover_modifiers(&mut h, Point { x_nm: 2_000_000, y_nm: -10_000_000 }, Modifiers::NONE);
     assert!(h.state().views.active.board.tracks.tool);
@@ -9773,4 +9856,134 @@ fn circular_hover_does_not_advance_after_property_publication() {
     assert!(h.state().views.active.board.tracks.remembered_route_head().is_none());
     h.state_mut().start_route();
     assert!(h.state().views.active.board.tracks.fixed_route_points().is_none());
+}
+
+/// A later placement on the opposite face must not steal clicks through a BGA body.
+#[test]
+fn overlapping_footprints_follow_active_side() {
+    let mut h = routable();
+    let ids: Vec<_> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.id).collect();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":ids[1],"x_nm":0,"y_nm":0,"rotation":0,"side":"back","expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let center = at(&h, Point { x_nm: 0, y_nm: 0 });
+    click_canvas_at(&mut h, center);
+    h.hover_at(center);
+    h.run();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run();
+    assert_eq!(h.state().views.active.board.selection, BTreeSet::from([ids[1].clone()]));
+    h.key_press(Key::M);
+    h.run();
+    let target = Point { x_nm: 5_080_000, y_nm: 0 };
+    let destination = at(&h, target);
+    h.hover_at(destination);
+    h.run();
+    click_canvas_at(&mut h, destination);
+    let origins = footprint_origins(&h);
+    assert!(origins.contains(&(ids[0].clone(), Point { x_nm: 0, y_nm: 0 })));
+    assert!(origins.contains(&(ids[1].clone(), target)), "{origins:?}");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    for (name, expected) in [("Top", 0), ("Bottom", 1), ("Top", 0)] {
+        let layer = layer_named(&h, name);
+        h.state_mut().views.active.board.set_layer(&layer, true, None);
+        h.run();
+        let center = at(&h, Point { x_nm: 0, y_nm: 0 });
+        click_canvas_at(&mut h, center);
+        assert!(h.state().views.active.board.selection.contains(&ids[expected]), "{name}: {:?}", h.state().views.active.board.selection);
+        h.key_press(Key::Escape);
+        h.run();
+    }
+}
+
+/// Flipping the second resistor puts its opposite terminal under the first.
+#[test]
+fn backtick_probes_the_active_side_of_overlapping_pads() {
+    let mut h = routable_two_nets();
+    let ids: Vec<_> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.id).collect();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":ids[1],"x_nm":0,"y_nm":0,"rotation":0,"side":"back","expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    let pad = |index: usize| {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let part = board.footprints().find(|f| f.id == ids[index]).unwrap();
+        let left = part.pads.iter().min_by_key(|p| p.center.x_nm).unwrap();
+        (left.center, left.net.clone().unwrap())
+    };
+    let (point, top) = pad(0);
+    let (other, bottom) = pad(1);
+    assert_eq!(point, other);
+    assert_ne!(top, bottom);
+    for (layer, expected) in [("Top", top), ("Bottom", bottom)] {
+        let id = layer_named(&h, layer);
+        h.state_mut().views.active.board.set_layer(&id, true, None);
+        h.run();
+        h.hover_at(at(&h, point));
+        h.run();
+        h.key_press(Key::Backtick);
+        h.run();
+        assert_eq!(highlighted_net(&h), Some(expected.as_str()), "{layer}");
+    }
+}
+
+/// Editing copper keeps a visual path through the pad without changing normal copper order.
+#[test]
+fn selected_track_guide_crosses_pad() {
+    let mut h = routable();
+    let from = airwires(&h)[0].from.position;
+    let to = Point { x_nm: from.x_nm + 2_540_000, y_nm: from.y_nm };
+    let id = add_track(&mut h, from, to);
+    let scheme = pcbcraft_chrome::canvas_scheme::active();
+    let guide = |h: &Harness<'_, PcbApp>| {
+        let pad = at(h, from);
+        h.output().shapes.iter().position(|s|matches!(&s.shape, egui::Shape::LineSegment{points,stroke} if stroke.color == scheme.selection && points[0].distance(pad)<0.001 && points[1].distance(at(h,to))<0.001))
+    };
+    assert!(guide(&h).is_none());
+    h.state_mut().views.active.board.tracks.selected.insert(id);
+    h.run();
+    let pad = at(&h, from);
+    let land = h
+        .output()
+        .shapes
+        .iter()
+        .position(
+            |s| matches!(&s.shape,egui::Shape::Path(path) if path.fill==scheme.copper_front && egui::Rect::from_points(&path.points).contains(pad)),
+        )
+        .unwrap();
+    assert!(guide(&h).unwrap() > land);
+}
+
+/// A bottom track crossing a front silkscreen stroke must remain visible above it.
+#[test]
+fn opposite_silk_precedes_active_track() {
+    let mut h = routable();
+    let bottom = layer_named(&h, "Bottom");
+    let revision = h.state().session.revision();
+    let path = [Point { x_nm: 0, y_nm: -1_270_000 }, Point { x_nm: 0, y_nm: 1_270_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":250_000,"points":path,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.state_mut().views.active.board.set_layer(&bottom, true, None);
+    h.run();
+    let order = |from: Point, to: Point| {
+        let ends = [at(&h, from), at(&h, to)];
+        h.output()
+            .shapes
+            .iter()
+            .position(
+                |s| matches!(&s.shape,egui::Shape::LineSegment{points,..} if points[0].distance(ends[0])<0.01 && points[1].distance(ends[1])<0.01),
+            )
+            .unwrap()
+    };
+    let silk = order(Point { x_nm: -400_000, y_nm: 650_000 }, Point { x_nm: 400_000, y_nm: 650_000 });
+    assert!(silk < order(path[0], path[1]));
 }

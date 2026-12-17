@@ -22,7 +22,12 @@ deleted goes back to Base, and a profile the board no longer adopts goes back to
 when grouped, with `-<variant>` after the project name for a variant). In file names
 and ZIP members every character other than an ASCII letter, digit or hyphen becomes
 `_`, so the project `My board` and the variant `Lite build` give
-`My_board-Lite_build-BOM.csv`, and a name with nothing else left becomes `board`. The CSV is
+`My_board-Lite_build-BOM.csv`, and a name with nothing else left becomes `board`.
+If two variants would have the same filename even when ignoring case, as with
+`Rev A` and `Rev.A`, each gets a suffix such as `~a12b34cd` from its variant ID.
+If those last eight digits also match, the export uses the full ID.
+
+The CSV is
 byte for byte the BOM file of the assembly ZIP. The TSV uses the same cells and
 formula guard, separated by tabs. The XLSX has one sheet named `BOM` with a bold,
 frozen header row, text cells and the quantities as numbers; its creation time is

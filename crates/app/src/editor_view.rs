@@ -251,7 +251,17 @@ impl RatsnestClasses {
         self.colors.iter().map(|(id, &[r, g, b])| (id.to_string(), format!("#{r:02X}{g:02X}{b:02X}"))).collect()
     }
 
+    /// At capacity, retry an insertion after reclaiming deleted classes. Preserve the
+    /// hide/show-only mode and all colours, including overrides awaiting explicit reset.
+    pub(super) fn apply_live(&mut self, change: RatsnestClassChange, catalog: &pcbcraft_engine::net_classes::Catalog) -> Result<(), String> {
+        self.apply(change).or_else(|_| {
+            self.classes.retain(|id| catalog.get(*id).is_some());
+            self.apply(change)
+        })
+    }
+
     /// Apply one visibility change without altering per-class airwire colours.
+    /// A new entry at capacity returns an error without changing the record.
     pub(super) fn apply(&mut self, change: RatsnestClassChange) -> Result<(), String> {
         match change {
             RatsnestClassChange::Show(class) | RatsnestClassChange::Hide(class) => {
@@ -277,6 +287,7 @@ impl RatsnestClasses {
     }
 
     /// Set or clear one net class's airwire RGB colour in this view.
+    /// A new override at capacity returns an error without changing the record.
     pub(super) fn set_color(&mut self, class: uuid::Uuid, rgb: Option<[u8; 3]>) -> Result<(), String> {
         match rgb {
             Some(rgb) => {
@@ -1794,7 +1805,7 @@ impl EditorView {
     /// sheet/board targets that no longer resolve become unavailable, closeable placeholders;
     /// undo restores their address and navigation. Only omitted targets use compatibility defaults.
     /// Inspection expires on authored revisions/openings and is pruned when copper visibility changes.
-    /// Switching to another document clears the per-net ratsnest filter.
+    /// Switching projects clears both ratsnest visibility filters and class colour overrides.
     pub(super) fn sync(&mut self, session: &Session) -> bool {
         if self.auxiliary() {
             self.inspection.clear();

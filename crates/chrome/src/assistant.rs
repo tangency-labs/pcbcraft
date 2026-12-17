@@ -2,7 +2,7 @@
 
 use egui::{Align, Align2, Area, Context, FontId, Frame, Layout, Margin, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, vec2};
 
-use crate::Tokens;
+use crate::{Tokens, titlebar};
 
 const ENTRY_WIDTH: f32 = 260.0;
 const ENTRY_HEIGHT: f32 = 40.0;
@@ -129,7 +129,7 @@ pub fn drawer(ctx: &Context, workspace: Rect, dock: &mut Dock, status: Status, a
                     let inset = 2.0 * (t.space_12 + 1.0);
                     ui.set_width(rect.width() - inset);
                     ui.set_height(rect.height() - inset);
-                    let action = header(ui, status, Some((dock, bounds)));
+                    let action = header(ui, status, Some((dock, bounds)), false);
                     ui.separator();
                     add(ui);
                     action
@@ -165,24 +165,28 @@ fn dock_bounds(bounds: Rect, dock: Dock) -> Rect {
     Rect::from_min_size(egui::pos2(x, bounds.top()), vec2(width, bounds.height()))
 }
 
-/// Draw the detached window's content with the same conversation controls.
-pub fn window(ui: &mut Ui, status: Status, add: impl FnOnce(&mut Ui)) -> Option<Action> {
+/// Use the conversation header as the native title bar only in an undecorated viewport.
+pub fn window(ui: &mut Ui, status: Status, integrated: bool, add: impl FnOnce(&mut Ui)) -> Option<Action> {
     let t = Tokens::get();
-    Frame::new()
+    let action = Frame::new()
         .fill(t.panel)
         .inner_margin(Margin::same(t.space_12 as i8))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size().max(vec2(0.0, 0.0)));
-            let action = header(ui, status, None);
+            let action = header(ui, status, None, integrated);
             ui.separator();
             add(ui);
             action
         })
-        .inner
+        .inner;
+    if integrated {
+        titlebar::resize_window_edges(ui);
+    }
+    action
 }
 
-/// Lay out SolidCraft's header actions. The title doubles as a docking grip in the workspace.
-fn header(ui: &mut Ui, status: Status, dock: Option<(&mut Dock, Rect)>) -> Option<Action> {
+/// Drag the docked panel by its grip or move the native window by the free header space.
+fn header(ui: &mut Ui, status: Status, dock: Option<(&mut Dock, Rect)>, integrated: bool) -> Option<Action> {
     let t = Tokens::get();
     let size = vec2(ui.available_width(), t.control_height);
     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
@@ -200,12 +204,19 @@ fn header(ui: &mut Ui, status: Status, dock: Option<(&mut Dock, Rect)>) -> Optio
             let drag = ui.interact(grip.union(title.rect), ui.scope_id().with("assistant_dock"), Sense::drag());
             dock_drag(ui, &drag, dock, bounds);
         }
-        if size.x >= 275.0 {
+        if size.x >= if integrated { 340.0 } else { 275.0 } {
             status.badge(ui);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let mut actions = [None; 4];
-            actions[0] = action_button(ui, Action::Close, "Close Assistant", "Hide the Assistant");
+            if integrated {
+                ui.scope_builder(egui::UiBuilder::new().layer_id(titlebar::interaction_layer()), |ui| {
+                    titlebar::window_controls(ui, t, true);
+                });
+                ui.add_space(t.space_6);
+            } else {
+                actions[0] = action_button(ui, Action::Close, "Close Assistant", "Hide the Assistant");
+            }
             if attached {
                 actions[1] = action_button(ui, Action::Minimize, "Minimize Assistant", "Fold the Assistant into a strip");
             }
@@ -215,6 +226,11 @@ fn header(ui: &mut Ui, status: Status, dock: Option<(&mut Dock, Rect)>) -> Optio
             } else {
                 action_button(ui, Action::Dock, "Dock Assistant", "Return to the workspace")
             };
+            if integrated {
+                let mut caption = ui.available_rect_before_wrap();
+                caption.set_left(grip.left());
+                titlebar::drag_area(ui, caption, "assistant");
+            }
             actions.into_iter().flatten().next()
         })
         .inner

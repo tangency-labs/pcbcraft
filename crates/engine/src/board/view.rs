@@ -30,7 +30,7 @@ pub struct BoardTarget {
 /// Derive the legacy board identity from a fixed domain and saved project UUID. This compatibility
 /// address survives no-op saves without silently migrating files; a future explicit board list
 /// must preserve it when migrating. It is not a rule for generating identities of additional boards.
-fn legacy_board_id(project: Uuid) -> Uuid {
+pub(crate) fn legacy_board_id(project: Uuid) -> Uuid {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(b"pcbcraft:legacy-board:1\0");
@@ -246,8 +246,9 @@ impl PadLand {
     }
 
     /// Where a track can end on this land: its centre, or the middle of the outline's largest
-    /// triangle when a notch or an opening leaves the centre bare. `None` when the outline cannot
-    /// be divided into triangles.
+    /// triangle when a notch or an opening leaves the centre bare. In whole nanometres the middle of
+    /// a triangle thinner than that can miss it, and one of its corners is used then. `None` when
+    /// none of these points is on the land, or the outline cannot be divided into triangles.
     fn contact_point(&self) -> Option<Point> {
         let polygon = match &self.shape {
             super::definition::PadShape::Polygon { points, .. } => Some(points),
@@ -271,8 +272,9 @@ impl PadLand {
         });
         let area = |[a, b, c]: &[[f64; 2]; 3]| ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
         let largest = corners.max_by(|a, b| area(a).total_cmp(&area(b)))?;
-        let middle = |axis: usize| (largest.iter().map(|corner| corner[axis]).sum::<f64>() / 3.).round() as i64;
-        Some(Point { x_nm: middle(0), y_nm: middle(1) }).filter(|&point| self.contains_point(point))
+        let middle = [0, 1].map(|axis| largest.iter().map(|corner| corner[axis]).sum::<f64>() / 3.);
+        let whole = |[x, y]: [f64; 2]| Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
+        std::iter::once(middle).chain(largest).map(whole).find(|point| self.contains_point(*point))
     }
 }
 
@@ -300,11 +302,15 @@ impl PadView {
     }
 
     /// Where a track on `layer` meets this pad: the hole of a through-hole pad, otherwise a point
-    /// on the pad's copper there, its centre where that is covered. An override can place the
-    /// copper away from [`Self::center`]. `None` when the pad has no copper on the layer.
+    /// on the pad's copper there, its centre where that is covered. A plated barrel remains a contact even when the land is omitted.
+    /// Returns `None` if the layer has no copper or no usable contact point.
     pub fn contact_on(&self, layer: Uuid) -> Option<Point> {
-        let land = self.copper_land_on(layer)?;
-        if self.through_hole { Some(self.center) } else { land.contact_point() }
+        if self.through_hole {
+            let CopperLayers::Resolved { layers, .. } = self.copper_layers.as_ref()? else { return None };
+            layers.contains(&layer).then_some(self.center)
+        } else {
+            self.copper_land_on(layer)?.contact_point()
+        }
     }
 
     /// Resolve inherited mask or paste from the pad land before separate copper artwork.

@@ -1588,6 +1588,19 @@ impl Session {
         self.fabrication(params, true).map(|captured| captured.fabrication.files)
     }
 
+    /// Validate a typed export command as in `execute`, capturing its ZIP directly for
+    /// an interactive save instead of generating a second copy from the JSON report.
+    pub fn export_board_archive(&self, id: &str, params: &Value) -> Result<Archive, CommandError> {
+        self.authorize_command(id)?;
+        let capture = match id {
+            EXPORT_FABRICATION => Self::export_fabrication_archive,
+            crate::EXPORT_ASSEMBLY => Self::export_assembly_archive,
+            _ => return Err(CommandError::Unknown(id.to_owned())),
+        };
+        self.validate_project_command(id, params)?;
+        capture(self, params)
+    }
+
     /// Capture the addressed board's outputs and their manifest in one ZIP without editing.
     /// A package with assembly layers is returned as the exact bytes its read-back accepted, so
     /// that archive is built and reviewed once. Interactive hosts call this from the UI, so it

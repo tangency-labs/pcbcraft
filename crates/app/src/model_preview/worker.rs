@@ -21,6 +21,7 @@ pub(crate) struct Worker {
     render: Option<RenderState>,
     pending: Option<Job>,
     next_ticket: u64,
+    body: std::sync::Arc<std::sync::Mutex<Option<geometry::Body>>>,
 }
 
 impl std::fmt::Debug for Worker {
@@ -32,7 +33,7 @@ impl std::fmt::Debug for Worker {
 impl Worker {
     /// Own a single background slot and an optional native renderer capability.
     pub(crate) fn new(render: Option<RenderState>) -> Self {
-        Self { render, pending: None, next_ticket: 0 }
+        Self { render, ..Self::default() }
     }
 
     /// Read and verify saved bytes, then build geometry and optional shaders off the UI loop.
@@ -46,6 +47,7 @@ impl Worker {
         let ticket = self.next_ticket;
         let (send, receive) = mpsc::sync_channel(1);
         let captured = input.clone();
+        let body = self.body.clone();
         let render = self.render.clone().filter(|_| needs_pipeline);
         let ctx = ctx.clone();
         let viewport = ctx.viewport_id();
@@ -53,8 +55,25 @@ impl Worker {
             .name("pcbcraft-model-preview".into())
             .spawn(move || {
                 let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let bytes = pcbcraft_storage::library::model_assets::read(&captured.root, &captured.record)?;
-                    let mesh = geometry::build(&bytes, &captured.record)?;
+                    let file;
+                    let bytes = match &captured.embedded {
+                        Some(bytes) => bytes.as_ref(),
+                        None => {
+                            file = pcbcraft_storage::library::model_assets::read(&captured.root, &captured.record)?;
+                            &file[..]
+                        }
+                    };
+                    let mesh = match &captured.package {
+                        Some(package) => {
+                            let mut cache = body.lock().unwrap_or_else(|e| e.into_inner());
+                            let model = match cache.as_ref() {
+                                Some(model) if model.record == captured.record => model,
+                                _ => cache.insert(geometry::Body::read(bytes, captured.record.clone())?),
+                            };
+                            geometry::package_mesh(model, package)?
+                        }
+                        None => geometry::build(bytes, &captured.record)?,
+                    };
                     let pipeline = render.as_ref().map(native_viewport::pipeline);
                     Ok(Ready { mesh, pipeline })
                 }))

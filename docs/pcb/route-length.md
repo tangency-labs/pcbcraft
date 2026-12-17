@@ -92,7 +92,9 @@ stubs are listed, with `stub_total` and `stubs_omitted`.
 Lengths are geometric: no propagation delay or skew is computed.
 [Length-matching groups](../formats/matching-groups.md#evaluating-groups) are
 evaluated by `pcb.matching_group_report`, which measures each member net as
-`path` here. Straight track records in project inspection also carry
+`path` here. A differential pair member measures both of its nets this way and
+reports their mean as its length, with the skew between them; see
+[pair members](../formats/matching-groups.md#pair-members). Straight track records in project inspection also carry
 `length_nm`, so a caller can sum a selection without this command; see
 [board commands](../automation/board-commands.md#footprint-moves-and-dragged-tracks).
 

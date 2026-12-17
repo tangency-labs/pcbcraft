@@ -116,42 +116,52 @@ pub(super) fn import(
             .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             .ok_or_else(|| CommandError::InvalidParams("KiCad silkscreen has no matching native face".into()))?;
         use crate::schematic::TextAlign;
-        let mut drawing = Drawing {
-            id: uuid::Uuid::nil(),
-            code: None,
-            layer: layer.id,
-            points: vec![local(label.at, false)],
-            closed: false,
-            filled: false,
-            stroke_nm: Some(label.thickness_nm),
-            arcs: Vec::new(),
-            text: Some(Text {
-                content: label.content.clone(),
-                height_nm: label.height_nm,
-                width_nm: label.width_nm,
-                rotation_mdeg: label.rotation_mdeg,
-                horizontal: match label.horizontal {
-                    -1 => TextAlign::Start,
-                    1 => TextAlign::End,
-                    _ => TextAlign::Middle,
-                },
-                vertical: match label.vertical {
-                    -1 => VerticalAlign::Top,
-                    1 => VerticalAlign::Bottom,
-                    _ => VerticalAlign::Middle,
-                },
-                mirrored: label.mirrored,
-            }),
-        };
-        drawing.id = ids.drawing(if label.bottom { "silkscreen-back" } else { "silkscreen-front" }, &drawing)?;
-        if let Err(reason) = drawing.validate() {
-            report.note(&format!("board silkscreen text {:?} left out: {reason}", label.content));
-            continue;
+        let before = drawings.items.len();
+        let lines = label.content.split('\n').count();
+        for (index, content) in label.content.split('\n').enumerate() {
+            if content.trim().is_empty() {
+                continue;
+            }
+            let mut drawing = Drawing {
+                id: uuid::Uuid::nil(),
+                code: None,
+                layer: layer.id,
+                points: vec![line_anchor(label, index, lines)],
+                closed: false,
+                filled: false,
+                stroke_nm: Some(label.thickness_nm),
+                arcs: Vec::new(),
+                text: Some(Text {
+                    content: content.to_owned(),
+                    height_nm: label.height_nm,
+                    width_nm: label.width_nm,
+                    rotation_mdeg: label.rotation_mdeg,
+                    horizontal: match label.horizontal {
+                        -1 => TextAlign::Start,
+                        1 => TextAlign::End,
+                        _ => TextAlign::Middle,
+                    },
+                    vertical: match label.vertical {
+                        -1 => VerticalAlign::Top,
+                        1 => VerticalAlign::Bottom,
+                        _ => VerticalAlign::Middle,
+                    },
+                    mirrored: label.mirrored,
+                }),
+            };
+            drawing.id = ids.drawing(if label.bottom { "silkscreen-back" } else { "silkscreen-front" }, &drawing)?;
+            if let Err(reason) = drawing.validate() {
+                drawings.items.truncate(before);
+                report.note(&format!("board silkscreen text {:?} left out: {reason}", label.content));
+                break;
+            }
+            drawings.items.push(drawing);
         }
-        drawings.items.push(drawing);
         if validate_limits(&drawings.items).is_err() {
-            drawings.items.pop();
+            drawings.items.truncate(before);
             report.note("board silkscreen text left out because the board drawing limit was reached");
+        } else if lines > 1 && drawings.items.len() > before {
+            report.note("multiline board silkscreen text imported as separate editable lines");
         }
     }
     drawings.validate(project).map_err(CommandError::InvalidParams)?;
@@ -159,4 +169,23 @@ pub(super) fn import(
         Arc::make_mut(&mut project.board).drawings = Some(drawings);
     }
     Ok(())
+}
+
+/// Place each line along the rotated local Y axis. Mirroring flips only local X.
+/// KiCad 10.0.9 Gerber exports of two regular stroke lines at 1 and 2 mm heights
+/// measured 1.609944 and 3.219888 mm between corresponding strokes.
+fn line_anchor(label: &SilkText, index: usize, lines: usize) -> crate::Point {
+    let mut point = local(label.at, false);
+    if lines > 1 {
+        let origin = match label.vertical {
+            -1 => 0.,
+            1 => (lines - 1) as f64,
+            _ => (lines - 1) as f64 / 2.,
+        };
+        let offset = (index as f64 - origin) * label.height_nm as f64 * 1.609944;
+        let (sin, cos) = (label.rotation_mdeg as f64 / 1000.).to_radians().sin_cos();
+        point.x_nm += (offset * sin).round() as i64;
+        point.y_nm += (offset * cos).round() as i64;
+    }
+    point
 }

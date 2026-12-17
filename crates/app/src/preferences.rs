@@ -116,6 +116,8 @@ pub enum PanelPlacement {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    /// Optional desktop stock directory. Permission to copy files is never remembered.
+    pub kicad_step_directory: String,
     /// System, Dark or Light. With a [`Self::theme_file`] this is that theme's base, which older
     /// builds read as the plain palette.
     pub theme: ThemeChoice,
@@ -221,6 +223,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::default(),
+            kicad_step_directory: String::new(),
             theme_file: None,
             custom_themes: Vec::new(),
             canvas_scheme: None,
@@ -1766,6 +1769,7 @@ mod tests {
     #[test]
     fn saved_settings_come_back() {
         let preferences = Preferences {
+            kicad_step_directory: "/models".into(),
             theme: ThemeChoice::Light,
             theme_file: None,
             custom_themes: Vec::new(),
@@ -2188,6 +2192,7 @@ mod tests {
     #[test]
     fn page_defaults_reset_only_that_page() {
         let mut preferences = Preferences {
+            kicad_step_directory: String::new(),
             theme: ThemeChoice::Light,
             theme_file: None,
             custom_themes: Vec::new(),

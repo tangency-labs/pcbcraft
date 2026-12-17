@@ -262,6 +262,21 @@ impl Project {
         self.named_graph.get_or_init(|| self.build_named_graph(None))
     }
 
+    /// Anchors that electrically join every wire through their point on this sheet.
+    /// Keep the same contact set when simplifying routes or checking a moved wire.
+    pub(crate) fn wire_markers(&self) -> impl Iterator<Item = (WireEndpoint, &str, Point, bool)> {
+        self.hierarchical_labels()
+            .iter()
+            .map(|label| (WireEndpoint::Label(label.id), label.name.as_str(), label.at, false))
+            .chain(
+                self.net_labels()
+                    .iter()
+                    .filter(|label| label.style.contact())
+                    .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global())),
+            )
+            .chain(self.power_terminals().map(|(end, name, at)| (end, name, at, true)))
+    }
+
     /// Endpoints an ordinary named marker can join by exact coincidence on this sheet.
     fn named_contact_endpoints(&self) -> impl Iterator<Item = (WireEndpoint, Point)> + '_ {
         self.symbols()
@@ -307,27 +322,12 @@ impl Project {
             }
             let routes: Vec<_> = project.wires().iter().map(|wire| (wire.endpoints()[0], project.wire_path(wire))).collect();
             let mut local = BTreeMap::new();
-            for label in project.hierarchical_labels() {
-                let end = WireEndpoint::Label(label.id);
-                links.push([end, end]);
-                let name = project.resolved_net_name_on_page(&label.name, source_page).into_owned();
-                names.insert(end, (1, name.clone()));
-                if let Some(previous) = local.insert(name, end) {
-                    links.push([previous, end]);
-                }
-            }
             for block in project.sheet_symbols() {
                 links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
             }
             // Bus labels make no contact of their own: their members take the nets of the
             // ordinary same-sheet anchors named here.
-            let markers = project
-                .net_labels()
-                .iter()
-                .filter(|label| label.style.contact())
-                .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global()))
-                .chain(project.power_terminals().map(|(end, name, at)| (end, name, at, true)));
-            for (end, name, at, global) in markers {
+            for (end, name, at, global) in project.wire_markers() {
                 let name = project.resolved_net_name_on_page(name, source_page);
                 links.push([end, end]);
                 names.insert(end, (u8::from(!global), name.to_string()));
@@ -337,9 +337,11 @@ impl Project {
                 if global && let Some(previous) = globals.insert(name.to_string(), end) {
                     links.push([previous, end]);
                 }
-                // A label is an explicit contact marker. Ordinary coincident endpoints and
-                // wire crossings have no electrical effect away from these authored anchors.
-                if let Some(ends) = contacts.get(&(at.x_nm, at.y_nm)) {
+                // A child port contacts wires, but placing it over a bare pin or a
+                // different port does not create a new pin-to-pin connection.
+                if !matches!(end, WireEndpoint::Label(_))
+                    && let Some(ends) = contacts.get(&(at.x_nm, at.y_nm))
+                {
                     links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
                 }
                 for (target, path) in &routes {

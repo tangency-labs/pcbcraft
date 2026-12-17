@@ -378,6 +378,7 @@ impl BoardView<'_> {
         } else {
             super::track::carry(self, after, &BTreeSet::from([footprint.to_owned()])).map_err(str::to_owned)?
         };
+        carried.iter().try_for_each(super::track::Track::validate)?;
         let moved_lands =
             moved_number.map(|number| super::track::lands_from_footprints(after.footprints_where(|f| f.id == number))).unwrap_or_default();
         moved_lands.iter().try_for_each(super::track::Land::validate_material)?;
@@ -528,6 +529,7 @@ impl BoardView<'_> {
         } else {
             super::track::carry(self, after, &BTreeSet::from([footprint.to_owned()])).map_err(str::to_owned)?
         };
+        carried.iter().try_for_each(super::track::Track::validate)?;
         let moved_copper = if let Some(fill) = self.ratsnest_ready_fill() {
             let tracks = &mut std::sync::Arc::make_mut(&mut next.board).tracks;
             for track in carried {
@@ -589,6 +591,18 @@ impl BoardView<'_> {
                     && let Some(raw) = copper.island_for(&a.id)
                 {
                     relevant_raw.insert(raw);
+                }
+            }
+            // A stretched track can reach a stationary land whose old island contained
+            // none of the selected copper. Seed that island without adding terminals.
+            if !carried_by_id.is_empty() {
+                for land in super::track::lands(self) {
+                    if land.key.0 != footprint
+                        && near_moved(land.contour().bounds())
+                        && let Some(&raw) = copper.pads.get(&land.key)
+                    {
+                        relevant_raw.insert(raw);
+                    }
                 }
             }
             // An unmapped stationary land may bridge two routed items. Use the old island

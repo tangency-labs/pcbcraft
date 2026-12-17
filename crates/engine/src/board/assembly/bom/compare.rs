@@ -672,7 +672,7 @@ impl Session {
         let project = self.open_project()?;
         let variant = project.selected_variant(params)?;
         let (header, rows) = comparison.table();
-        Grid { header, rows }.file(format!("{}-BOM_Changes", stem(&project.name, variant.map(|variant| variant.name.as_str()))), params, 3)
+        Grid { header, rows }.file(format!("{}-BOM_Changes", stem(project, variant)), params, 3)
     }
 
     /// Answer [`COMPARE_BOM`].

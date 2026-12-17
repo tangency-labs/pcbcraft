@@ -28,9 +28,16 @@ fn component_harness() -> Harness<'static, PcbApp> {
     h
 }
 
+fn select_resistor_footprint(h: &mut Harness<'_, PcbApp>) {
+    let row = "basic-components / Resistor 0402 (1005 metric) · r4";
+    h.get_by_label(row).scroll_to_me();
+    h.run();
+    click(h, row);
+}
+
 /// Choose a package through the actual UI; every pad remains explicit rather than guessed.
 fn choose_resistor(h: &mut Harness<'_, PcbApp>) {
-    click(h, "basic-components / Resistor 0402 (1005 metric) · r4");
+    select_resistor_footprint(h);
     h.get_by_label("Terminal 1").scroll_to_me();
     h.run();
     click(h, "Terminal 1");
@@ -92,7 +99,7 @@ fn footprint_assignment_invalid_cancel_and_stale_dialog_preserve_state() {
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     h.state_mut().begin_footprint_assignment(None);
     h.run();
-    click(&mut h, "basic-components / Resistor 0402 (1005 metric) · r4");
+    select_resistor_footprint(&mut h);
     click(&mut h, "Terminal 1");
     click(&mut h, "Pad 2");
     click(&mut h, "Assign");
@@ -328,9 +335,7 @@ fn narrow_footprint_browser_can_show_the_preview_and_mapping() {
     let component = h.state().session.project().unwrap().components().next().unwrap().id();
     h.state_mut().begin_footprint_assignment(Some(component));
     h.run();
-    h.get_by_label("basic-components / Resistor 0402 (1005 metric) · r4").scroll_to_me();
-    h.run();
-    click(&mut h, "basic-components / Resistor 0402 (1005 metric) · r4");
+    select_resistor_footprint(&mut h);
     h.get_by_label("Footprint preview").scroll_to_me();
     h.run();
     let rect = h.get_by_label("Footprint preview").rect();

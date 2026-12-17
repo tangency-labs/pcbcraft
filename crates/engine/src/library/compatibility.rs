@@ -14,6 +14,7 @@ pub(super) fn documents() -> Documents {
     };
     documents
         .into_iter()
+        .filter(|(path, _)| !path.starts_with("models/") && !path.starts_with("parts/") && !path.starts_with("categories/"))
         .map(|(path, text)| {
             let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
                 return (path, text);

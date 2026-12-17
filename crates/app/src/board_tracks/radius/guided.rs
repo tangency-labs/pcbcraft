@@ -407,7 +407,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         && let Some(draft) = &state.draft
         && draft.points.len() > 1
     {
-        let mut prefix = route_params(draft, (state.width_nm, state.via_diameter_nm, state.via_drill_nm));
+        let mut prefix = route_params(draft, (state.width_nm, state.via_diameter_nm, state.via_drill_nm), state.corner_radius.requested());
         if let Some(object) = prefix.as_object_mut() {
             object.remove("expected_revision");
         }

@@ -12,7 +12,7 @@ use super::work::{Progress, Source};
 use crate::{
     Command, CommandError, Param, Project, Session,
     library::{
-        parts::{ModelBinding, ModelRecord, Redistribution, Reference},
+        parts::{Alignment, ModelBinding, ModelRecord, Redistribution, Reference, SourceFrame},
         sources::{Catalog, ModelAssetError},
     },
     part_instances::model_storage::ModelMode,
@@ -78,8 +78,7 @@ pub struct Row {
     /// The exact model record the package binds; omitted without a library binding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<Reference>,
-    /// Where the bytes are looked for: `embed` only for an Embed record that may be
-    /// redistributed, else `link`. Omitted unless the record is pinned.
+    /// Storage mode of the library binding, omitted for unbound placements.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModelMode>,
     /// Why the state is not `bound`, when there is more to say than the state.
@@ -132,12 +131,64 @@ impl ReadCache {
 enum Bytes {
     /// Verified embedded bytes the project carries.
     Embedded(Arc<[u8]>),
+    /// Verified for this session and omitted from saves.
+    Linked(Arc<[u8]>),
     /// Whatever an installed library supplies, verified when the job reads it.
     Library,
 }
 
 /// A pinned record still to read, where its bytes come from, and the rows it decides.
-type PendingRead = (Arc<ModelRecord>, Bytes, Vec<usize>);
+pub struct PlacedModel {
+    pub record: Arc<ModelRecord>,
+    bytes: Bytes,
+    pub placements: Vec<ModelPlacement>,
+}
+
+/// Board coordinates and package alignment for one occurrence of a pinned model.
+#[derive(Clone, Copy)]
+pub struct ModelPlacement {
+    row: usize,
+    pub position: super::Point,
+    pub rotation: u16,
+    pub bottom: bool,
+    pub alignment: Option<Alignment>,
+    /// Imported KiCad body angles describe the inverse of the native alignment rotation.
+    pub kicad_rotation: bool,
+    /// Per-instance scale, applied in the STEP file frame before alignment.
+    pub scale_ppm: Option<super::footprint_assets::Axes>,
+}
+
+/// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ModelGroupKey(Reference, String, u64, bool, Option<SourceFrame>);
+
+impl ModelGroupKey {
+    /// Include the coordinate correction applied when building the shared mesh.
+    fn new(record: &ModelRecord, embedded: bool) -> Self {
+        Self(record.reference(), record.geometry.sha256.clone(), record.geometry.size_bytes, embedded, record.source_frame)
+    }
+}
+
+impl PlacedModel {
+    /// True when rendering never needs to open an external library file.
+    pub fn is_embedded(&self) -> bool {
+        matches!(self.bytes, Bytes::Embedded(_))
+    }
+
+    /// Keep these groups distinct in consumers that cache or assemble placement lists.
+    pub fn group_key(&self) -> ModelGroupKey {
+        ModelGroupKey::new(&self.record, self.is_embedded())
+    }
+
+    /// Read on a worker. Embedded assets were verified on adoption and linked bytes
+    /// are verified against this exact record every time they are requested.
+    pub fn read(&self, catalog: &Catalog) -> Result<Arc<[u8]>, ModelAssetError> {
+        match &self.bytes {
+            Bytes::Embedded(bytes) | Bytes::Linked(bytes) => Ok(Arc::clone(bytes)),
+            Bytes::Library => catalog.verified_model_asset(&self.record),
+        }
+    }
+}
 
 /// A captured, read-only check of one board's model states. Only its host publishes the report.
 pub struct Job {
@@ -146,12 +197,85 @@ pub struct Job {
     cache: ReadCache,
     rows: Vec<Row>,
     /// Records still to read, each with the rows it decides.
-    pending: std::vec::IntoIter<PendingRead>,
+    pending: std::vec::IntoIter<PlacedModel>,
     total: usize,
     canceled: Arc<AtomicBool>,
 }
 
+/// Adapt an already verified footprint payload for the shared STEP reader. This transient
+/// identity grants no library publication rights and never opens the source locator.
+pub(crate) fn imported_record(asset: &super::footprint_assets::Asset, size: u64) -> ModelRecord {
+    use crate::library::parts::{Geometry, GeometryKind, MODEL_FORMAT};
+    ModelRecord {
+        format: MODEL_FORMAT.into(),
+        library: if asset.storage == super::footprint_assets::Storage::Packaged { "packaged-step" } else { "linked-step" }.into(),
+        id: format!("step-{}", &asset.sha256[..32]),
+        revision: 1,
+        name: "Imported STEP".into(),
+        license: "NOASSERTION".into(),
+        source: super::definition::Source { kind: "footprint".into(), reference: asset.sha256.clone(), locator: asset.path.clone() },
+        redistribution: Redistribution::Unknown,
+        geometry: Geometry { kind: GeometryKind::Step, sha256: asset.sha256.clone(), size_bytes: size },
+        source_frame: None,
+    }
+}
+
 impl Project {
+    /// Group visible footprint bodies by digest while retaining each independent transform.
+    /// A native binding or explicitly selected library default takes precedence.
+    fn place_imported(
+        &self,
+        fp: &super::definition::FootprintDefinition,
+        placement: ModelPlacement,
+        reads: &mut BTreeMap<ModelGroupKey, PlacedModel>,
+    ) -> Option<ModelMode> {
+        let mut placed = None;
+        for body in &fp.imported_body_models {
+            use super::footprint_assets::{MediaType, Storage};
+            if body.visible == Some(false) || body.opacity_ppm == Some(0) {
+                continue;
+            }
+            let Some(asset) = fp.assets.iter().find(|a| a.media_type == MediaType::Step && body.asset.as_ref() == Some(&a.id)) else { continue };
+            let embedded = asset.storage == Storage::Packaged;
+            let Some(bytes) = (if embedded { self.asset_payloads.get(&asset.path) } else { self.linked_steps.get(&asset.sha256) }) else { continue };
+            let record = imported_record(asset, bytes.len() as u64);
+            placed = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
+            let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
+                record: Arc::new(record),
+                bytes: if embedded { Bytes::Embedded(bytes.clone()) } else { Bytes::Linked(bytes.clone()) },
+                placements: Vec::new(),
+            });
+            let rotation_mdeg = body.rotation_mdeg.map(|r| crate::library::parts::RotationMdeg { x: r.x, y: r.y, z: r.z });
+            let alignment = Some(Alignment { offset: body.offset, rotation_mdeg });
+            group.placements.push(ModelPlacement { alignment, kicad_rotation: true, scale_ppm: body.scale_ppm, ..placement });
+        }
+        placed
+    }
+
+    /// External geometry verified for this session is never part of the saved archive.
+    pub fn linked_step_bytes(&self, record: &ModelRecord) -> Option<Arc<[u8]>> {
+        self.linked_steps.get(&record.geometry.sha256).filter(|bytes| bytes.len() as u64 == record.geometry.size_bytes).cloned()
+    }
+
+    /// Shared, verified bytes for previews of a model pinned in this project.
+    pub fn embedded_model_bytes(&self, record: &ModelRecord) -> Option<Arc<[u8]>> {
+        self.asset_payloads
+            .get(&assets::model_asset_path(&record.geometry.sha256))
+            .filter(|bytes| bytes.len() as u64 == record.geometry.size_bytes)
+            .cloned()
+    }
+
+    /// Resolve the board's package bindings once per exact record. Missing records
+    /// and unavailable embedded assets have no geometry to draw.
+    pub fn placed_models(&self) -> Vec<PlacedModel> {
+        self.model_rows(None, true).1
+    }
+
+    /// Include linked footprint defaults when a library catalog is available.
+    pub fn placed_models_with_catalog(&self, catalog: &Catalog) -> Vec<PlacedModel> {
+        self.model_rows(Some(catalog), true).1
+    }
+
     /// Remember embedded model assets an open found with bytes that differ from the record.
     pub(crate) fn reject_model_assets(&mut self, paths: BTreeSet<String>) {
         Arc::make_mut(&mut self.rejected_model_assets).extend(paths);
@@ -160,9 +284,9 @@ impl Project {
     /// Classify each placed footprint as far as the snapshot can: every state except those that
     /// need bytes read. Returns the rows and, for each pinned record whose bytes must be read,
     /// where they come from and the rows that wait for it.
-    fn model_rows(&self) -> (Vec<Row>, Vec<PendingRead>) {
+    fn model_rows(&self, catalog: Option<&Catalog>, include_packaged: bool) -> (Vec<Row>, Vec<PlacedModel>) {
         let mut rows = Vec::new();
-        let mut reads: BTreeMap<Reference, PendingRead> = BTreeMap::new();
+        let mut reads: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
         for footprint in self.board.footprints() {
             let owner = footprint.schematic_owner();
             // A footprint whose component was deleted keeps its owner and accepted reference
@@ -179,31 +303,77 @@ impl Project {
             };
             let part = component.and_then(|component| component.part.as_ref());
             let package = part.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
-            let (Some(part), Some(binding)) = (part, package.and_then(|package| package.model.as_ref())) else {
-                rows.push(row);
-                continue;
+            let placement = ModelPlacement {
+                row: rows.len(),
+                position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
+                rotation: footprint.rotation,
+                bottom: footprint.bottom,
+                alignment: None,
+                scale_ppm: None,
+                kicad_rotation: false,
             };
-            let Some(model) = binding.definition() else {
-                debug_assert_eq!(binding, &ModelBinding::NoBody {});
-                row.state = State::NoBody;
-                rows.push(row);
-                continue;
+            let (record, alignment, embedded) = match package.and_then(|p| p.model.as_ref()) {
+                Some(ModelBinding::NoBody {}) => {
+                    row.state = State::NoBody;
+                    rows.push(row);
+                    continue;
+                }
+                Some(ModelBinding::Library { definition: model, alignment }) => {
+                    row.model = Some(model.clone());
+                    let Some(record) = part.and_then(|p| p.resolved.models.get(model)) else {
+                        row.state = State::RecordMissing;
+                        row.reason = Some("the project does not pin this model record".into());
+                        rows.push(row);
+                        continue;
+                    };
+                    let embedded = self.model_storage.mode(model) == ModelMode::Embed && record.redistribution == Redistribution::Allowed;
+                    (record.clone(), *alignment, embedded)
+                }
+                None => {
+                    let Some(fp) = footprint.key().and_then(|k| self.board.definitions.get(&k)) else {
+                        rows.push(row);
+                        continue;
+                    };
+                    let link = super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models);
+                    if include_packaged
+                        && link.is_none()
+                        && let Some(mode) = self.place_imported(fp, placement, &mut reads)
+                    {
+                        row.mode = Some(mode);
+                        rows.push(row);
+                        continue;
+                    }
+                    let (Some(link), Some(catalog)) = (link, catalog) else {
+                        rows.push(row);
+                        continue;
+                    };
+                    row.model = Some(link.model.clone());
+                    row.mode = Some(ModelMode::Link);
+                    match link.resolve(catalog) {
+                        Ok(record) => (record, link.alignment, false),
+                        Err(reason) => {
+                            row.state = State::RecordMissing;
+                            row.reason = Some(reason);
+                            rows.push(row);
+                            continue;
+                        }
+                    }
+                }
             };
-            row.model = Some(model.clone());
-            let Some(record) = part.resolved.models.get(model) else {
-                row.state = State::RecordMissing;
-                row.reason = Some("the project does not pin this model record".into());
-                rows.push(row);
-                continue;
-            };
-            let embedded = self.model_storage.mode(model) == ModelMode::Embed && record.redistribution == Redistribution::Allowed;
             row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
-            let index = rows.len();
+            let mut place = |bytes| {
+                let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
+                    record: record.clone(),
+                    bytes,
+                    placements: Vec::new(),
+                });
+                group.placements.push(ModelPlacement { alignment, ..placement });
+            };
             if embedded {
                 let path = assets::model_asset_path(&record.geometry.sha256);
                 match self.asset_payloads.get(&path) {
                     Some(bytes) if bytes.len() as u64 == record.geometry.size_bytes => {
-                        reads.entry(model.clone()).or_insert_with(|| (record.clone(), Bytes::Embedded(bytes.clone()), Vec::new())).2.push(index);
+                        place(Bytes::Embedded(bytes.clone()));
                     }
                     // Another record with the same SHA-256 adopted these bytes; their size
                     // differs from this record's, so only this record reports a mismatch.
@@ -221,7 +391,7 @@ impl Project {
                     }
                 }
             } else {
-                reads.entry(model.clone()).or_insert_with(|| (record.clone(), Bytes::Library, Vec::new())).2.push(index);
+                place(Bytes::Library);
             }
             rows.push(row);
         }
@@ -230,6 +400,11 @@ impl Project {
 }
 
 impl Session {
+    /// Share the installed sources with a background model reader.
+    pub fn model_catalog(&self) -> Arc<Catalog> {
+        Arc::clone(&self.libraries)
+    }
+
     /// Capture the board's model states for a worker. Nothing is read here: the job reads
     /// library bytes and runs the STEP reader in its steps.
     pub fn model_states_job(&self, params: &Value) -> Result<Job, CommandError> {
@@ -239,7 +414,7 @@ impl Session {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
         let target = snapshot.resolve_board(params["board"].as_str())?;
         let effective = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?.effective_rules();
-        let (rows, pending) = snapshot.model_rows();
+        let (rows, pending) = snapshot.model_rows(Some(self.libraries()), false);
         let total = pending.len();
         Ok(Job {
             source: Source {
@@ -291,10 +466,10 @@ impl Job {
         if self.canceled.load(Ordering::Acquire) {
             return true;
         }
-        let Some((record, bytes, rows)) = self.pending.next() else { return true };
-        let verdict = verdict(&self.catalog, &self.cache, &record, bytes);
-        for index in rows {
-            if let Some(row) = self.rows.get_mut(index) {
+        let Some(model) = self.pending.next() else { return true };
+        let verdict = verdict(&self.catalog, &self.cache, &model);
+        for placement in model.placements {
+            if let Some(row) = self.rows.get_mut(placement.row) {
                 row.state = verdict.state;
                 row.reason.clone_from(&verdict.reason);
             }
@@ -318,16 +493,12 @@ impl Job {
 
 /// The state of a pinned record's bytes: missing or different library bytes, else the STEP
 /// reader's verdict on the exact bytes, from the cache when it has one.
-fn verdict(catalog: &Catalog, cache: &ReadCache, record: &ModelRecord, bytes: Bytes) -> Verdict {
-    let sha256 = &record.geometry.sha256;
-    let bytes = match bytes {
-        Bytes::Embedded(bytes) => bytes,
-        // Libraries are verified first, even with a cached verdict: their bytes can change.
-        Bytes::Library => match catalog.verified_model_asset(record) {
-            Ok(bytes) => bytes,
-            Err(ModelAssetError::Missing(reason)) => return Verdict { state: State::GeometryUnavailable, reason: Some(reason) },
-            Err(ModelAssetError::Mismatch(reason)) => return Verdict { state: State::HashMismatch, reason: Some(reason) },
-        },
+fn verdict(catalog: &Catalog, cache: &ReadCache, model: &PlacedModel) -> Verdict {
+    let sha256 = &model.record.geometry.sha256;
+    let bytes = match model.read(catalog) {
+        Ok(bytes) => bytes,
+        Err(ModelAssetError::Missing(reason)) => return Verdict { state: State::GeometryUnavailable, reason: Some(reason) },
+        Err(ModelAssetError::Mismatch(reason)) => return Verdict { state: State::HashMismatch, reason: Some(reason) },
     };
     if let Some(verdict) = cache.get(sha256) {
         return verdict;
@@ -350,5 +521,28 @@ fn read(bytes: &[u8]) -> Verdict {
         }
         Ok(read) if read.bodies.is_empty() => unreadable("the file contains no solid".into()),
         Ok(_) => Verdict { state: State::Bound, reason: None },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_groups_distinguish_origin_declared_size_and_source_frame() {
+        let session = crate::Session::default();
+        let record = session.libraries().source_items("bundled-basic-components").iter().find_map(|item| item.model()).unwrap();
+        let mut group = PlacedModel { record, bytes: Bytes::Library, placements: Vec::new() };
+        Arc::make_mut(&mut group.record).source_frame = None;
+        let linked = group.group_key();
+        let frame = SourceFrame { up_axis: Some(crate::library::parts::UpAxis::Y), origin_offset: None };
+        Arc::make_mut(&mut group.record).source_frame = Some(frame);
+        assert_ne!(group.group_key(), linked);
+        Arc::make_mut(&mut group.record).source_frame = None;
+        group.bytes = Bytes::Embedded(Arc::default());
+        assert_ne!(group.group_key(), linked);
+        group.bytes = Bytes::Library;
+        Arc::make_mut(&mut group.record).geometry.size_bytes += 1;
+        assert_ne!(group.group_key(), linked);
     }
 }

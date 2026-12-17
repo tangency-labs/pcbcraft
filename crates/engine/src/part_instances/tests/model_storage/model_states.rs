@@ -241,3 +241,33 @@ fn a_footprint_pending_removal_keeps_its_identity() {
     let row = &reply["model_states"]["footprints"][0];
     assert_eq!((&row["component"], &row["reference"], &row["state"]), (&json!(component), &json!("R1"), &json!("unbound")), "{reply:#}");
 }
+
+#[test]
+fn footprint_default_only_fills_packages_without_an_explicit_choice() {
+    let parts = [
+        Part { id: "plain", model: Json::Null },
+        Part { id: "fiducial", model: json!({"kind":"no_body"}) },
+        Part { id: "override", model: bound("box-body") },
+    ];
+    let session = board(&parts, &[("box-body", BOX, "allowed")], library(&[BOX]), Arc::default());
+    let mut project = session.snapshot().unwrap();
+    let catalog = session.libraries();
+    let chip = catalog
+        .source_items("bundled-basic-components")
+        .iter()
+        .filter_map(|item| item.model())
+        .find(|model| model.id == "chip-resistor-0603")
+        .unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    for definition in board.definitions.values_mut() {
+        let fp = Arc::make_mut(definition);
+        crate::board::footprint_assets::default_step::replace(&mut fp.assets, &mut fp.imported_body_models, Some((&chip, None))).unwrap();
+    }
+    let models = project.placed_models_with_catalog(catalog);
+    assert_eq!(models.len(), 2);
+    for id in ["box-body", "chip-resistor-0603"] {
+        let group = models.iter().find(|m| m.record.id == id).unwrap();
+        assert_eq!(group.placements.len(), 1);
+        assert!(group.read(catalog).is_ok());
+    }
+}

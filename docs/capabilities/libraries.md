@@ -171,10 +171,11 @@ loaded native revisions, including through live/headless MCP with `inspect: fals
 It preserves project pins and history, reports missing/conflicting/unresolved
 sources explicitly, and makes no compatibility or adoption decision; see
 [query available revisions](../libraries/native-library-sources.md#query-available-revisions).
-Reviewed [adoption](../libraries/native-library-sources.md#adopt-non-geometric-revisions)
-moves chosen instances to a newer symbol or generic-part revision whose changes
-are limited to names and default values, through `library.preview_adoption` and
-`library.apply_adoption` or the Parts Library review, as one undoable edit.
+Reviewed [adoption](../libraries/native-library-sources.md#adopt-compatible-revisions)
+moves chosen instances to a newer revision as one undoable edit: a plain symbol may
+change its drawing, name and default value while every connection stays the same, and a
+generic part may change its name. Use `library.preview_adoption` and
+`library.apply_adoption` or the Parts Library review.
 [Preview footprint pad changes](../libraries/native-library-sources.md#preview-footprint-pad-changes)
 reports altered pads and lost contact for straight and circular track ends and
 through vias on one placed instance. It does not edit the project. A separate [reviewed Apply command](../libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)

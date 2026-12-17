@@ -24,7 +24,9 @@ const SUPPORT_MM: f64 = JOIN_MM;
 /// that hole ownership spends, so a result with many small islands stays analytic (#873).
 const MAX_LOOPS: usize = 1_024;
 const MAX_SEGMENTS: usize = 8_192;
-const MAX_WORK: usize = 4_194_304;
+// Allow one maximal loop pair for intersection and another equivalent budget for
+// classification and hole ownership. Keep the total bounded across all pairs.
+pub(super) const MAX_WORK: usize = 2 * bulge::MAX_LOOP_SEGMENTS * bulge::MAX_LOOP_SEGMENTS;
 
 struct Boundary {
     polyline: Polyline,
@@ -810,7 +812,7 @@ fn heading(seg: Seg2, reversed: bool) -> Option<(f64, f64)> {
 }
 
 /// Assign each negative loop to the smallest containing positive outline. Decline unowned holes.
-fn assemble(loops: Vec<Loop2>, work: &mut usize) -> Option<Vec<Region2>> {
+pub(super) fn assemble(loops: Vec<Loop2>, work: &mut usize) -> Option<Vec<Region2>> {
     struct Outline {
         region: Region2,
         bounds: Bounds,
@@ -868,6 +870,28 @@ mod tests {
 
     fn rectangle(x0: i64, y0: i64, x1: i64, y1: i64) -> Regions {
         Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap()
+    }
+
+    /// The swept bands of a zone can have over a thousand edges in a single
+    /// loop. Even a nested pair needs budget after intersection for ownership.
+    #[test]
+    fn dense_zone_contours_stay_in_the_analytic_overlay() {
+        let contour = |radius: f64| {
+            let points: Vec<_> = (0..2048)
+                .map(|i| {
+                    let angle = TAU * f64::from(i) / 2048.;
+                    Vec2::new(radius * angle.cos(), radius * angle.sin())
+                })
+                .collect();
+            checked(vec![Region2 { outer: Loop2::polygon(&points), holes: Vec::new() }]).unwrap()
+        };
+        let stock = contour(20.);
+        let band = contour(19.875);
+        let ring = boolean(&stock, &band, Operation::Difference).expect("dense outlines fit one arrangement");
+        assert_eq!(ring.region_count(), 1);
+        assert_eq!(ring.regions[0].holes.len(), 1);
+        assert_eq!(ring.contains([0, 0]).unwrap(), Some(false));
+        assert_eq!(ring.contains([19_950_000, 0]).unwrap(), Some(true));
     }
 
     /// Holes and independent islands retain their material across all three operations.

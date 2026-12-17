@@ -504,6 +504,35 @@ fn live_footprint_move_preview_updates_mst_topology() {
     assert!((total_length_nm(&moved) - 32_000_000.0).abs() <= 1_000.0, "expected 32 mm, got {}", total_length_nm(&moved));
 }
 
+/// Stretch two parallel tracks over a previously isolated stationary land. Its copper
+/// must join the tracks even though it is not an accepted terminal.
+#[test]
+fn carried_tracks_gain_a_stationary_bridge() {
+    let (mut session, front) = resistor_net(vec![(-2_000_000, 0), (2_000_000, 0), (525_000, 3_000_000)], Some((0, 5_000_000)));
+    for sign in [-1_i64, 1] {
+        let x = sign * 250_000;
+        session
+            .apply(
+                super::super::track::ADD_TRACKS,
+                &json!({
+                    "layer":front,"width_nm":100_000,"expected_revision":session.revision(),
+                    "points":[{"x_nm":sign * 2_000_000,"y_nm":0},{"x_nm":x,"y_nm":0},{"x_nm":x,"y_nm":3_000_000}]
+                }),
+            )
+            .unwrap();
+    }
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let full = view.ratsnest().unwrap();
+    assert_eq!(full.lines.len(), 1);
+    let moving = view.footprints().find(|fp| fp.position.y_nm == 3_000_000).unwrap();
+    let pos = Point { x_nm: 0, y_nm: 7_000_000 };
+    let lines = view.ratsnest_live_for_moved_footprint(&view.copper().unwrap(), &[full.lines[0].net], &moving.id, pos, 0, false).unwrap();
+    assert!(lines.is_empty());
+}
+
+/// The stationary land must still join both tracks after the drag, but its pad is
+/// outside the accepted net and must never become an MST endpoint.
 #[test]
 fn move_keeps_stationary_bridge_out_of_mst_endpoints() {
     let (mut session, front) = cross_with_bridge(true);
@@ -784,6 +813,13 @@ fn live_footprint_move_preview_matches_commit_carry_rules() {
             let view = project.board_view(project.board_target().unwrap()).unwrap();
             assert_eq!(view.ratsnest().unwrap().lines.len(), 3);
             let copper = view.copper().unwrap();
+            // A shortened track remains valid, but a collapsed track must fall back to
+            // the accepted display in both candidate discovery and live construction.
+            for y_nm in [1_000_000, 0] {
+                let shortened = Point { x_nm: pos.x_nm, y_nm };
+                assert_eq!(view.ratsnest_moved_footprint_nets(&copper, &north_fp, shortened, 0, false).is_ok(), y_nm != 0);
+                assert_eq!(view.ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, shortened, 0, false).is_ok(), y_nm != 0);
+            }
             view.ratsnest_live_for_moved_footprint(&copper, &[net], &north_fp, pos, 0, true).unwrap()
         };
         session

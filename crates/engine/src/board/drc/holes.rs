@@ -52,6 +52,17 @@ fn via_holes(view: BoardView<'_>) -> impl Iterator<Item = Hole> + '_ {
     view.vias().iter().map(|via| Hole { name: via.id.to_string(), contour: Contour::capsule(via.at, via.at, via.drill_nm as f64 / 2.) })
 }
 
+/// Every drilled opening on the board, footprint drills and via drills, as `(name, contour)`
+/// with the names DRC reports. For commands that add drills and must keep them out of
+/// existing holes whatever the rules say.
+pub(in crate::board) fn drilled_holes(view: BoardView<'_>) -> Vec<(String, Contour)> {
+    view.footprints()
+        .flat_map(|footprint| footprint_holes(&footprint).collect::<Vec<_>>())
+        .chain(via_holes(view))
+        .map(|hole| (hole.name, hole.contour))
+        .collect()
+}
+
 /// Collect every hole of the board for the synchronous checker; empty when both rules are unset.
 pub(super) fn board_holes(view: BoardView<'_>, rules: &HoleSpacing) -> Vec<Hole> {
     if rules.is_empty() {

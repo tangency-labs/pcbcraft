@@ -8,6 +8,9 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+/// Total source budget across distinct files, in addition to the per-sheet limit.
+const MAX_HIERARCHY_BYTES: usize = 32 << 20;
+
 /// An occurrence of a source sheet. A repeated subsheet shares its parsed source, but has its
 /// own path, parent symbol and resolved references.
 #[derive(Debug)]
@@ -32,8 +35,14 @@ pub struct Occurrence {
 /// file that can't be read, a cycle or a size limit stops the load where it is found.
 pub fn load(root: &str, read: impl FnMut(&str, usize) -> Result<String, String>) -> Result<Vec<Occurrence>, CommandError> {
     let root = resolve("", root).ok_or_else(|| CommandError::InvalidParams("Invalid KiCad root schematic path.".into()))?;
-    let mut loader =
-        Loader { read, files: BTreeMap::new(), active: BTreeSet::new(), paths: BTreeSet::new(), occurrences: Vec::new(), remaining: MAX_TEXT_BYTES };
+    let mut loader = Loader {
+        read,
+        files: BTreeMap::new(),
+        active: BTreeSet::new(),
+        paths: BTreeSet::new(),
+        occurrences: Vec::new(),
+        remaining: MAX_HIERARCHY_BYTES,
+    };
     let (source, _) = loader.source(&root)?;
     let root_path = source.uuid.as_ref().map_or_else(String::new, |id| format!("/{id}"));
     if root_path.is_empty() && !source.sheets.is_empty() {
@@ -648,6 +657,16 @@ pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, Comman
 /// Import a hierarchy with project text variables. Electrical expressions in hierarchical
 /// contexts are refused until sheet-field substitution can be preserved exactly.
 pub fn import_with_settings(occurrences: &[Occurrence], name: &str, settings: Option<&serde_json::Value>) -> Result<Imported, CommandError> {
+    import_with_progress(occurrences, name, settings, &mut |_| {})
+}
+
+/// Convert a hierarchy with per-sheet and within-sheet progress.
+pub fn import_with_progress(
+    occurrences: &[Occurrence],
+    name: &str,
+    settings: Option<&serde_json::Value>,
+    progress: &mut dyn FnMut(super::Progress),
+) -> Result<Imported, CommandError> {
     for occurrence in occurrences {
         super::text_variables::validate_source(&occurrence.source, settings, occurrences.len() == 1 && occurrence.source.sheets.is_empty())?;
     }
@@ -659,7 +678,7 @@ pub fn import_with_settings(occurrences: &[Occurrence], name: &str, settings: Op
     if let [root] = occurrences
         && root.source.sheets.is_empty()
     {
-        let (mut imported, _) = super::import_sheet((*root.source).clone(), name, None, &[], &mut super::PlacementState::default())
+        let (mut imported, _) = super::import_sheet((*root.source).clone(), name, None, &[], &mut super::PlacementState::default(), progress)
             .map_err(super::Blocked::into_error)?;
         super::text_variables::finish(&mut imported, settings)?;
         return Ok(imported);
@@ -693,7 +712,8 @@ pub fn import_with_settings(occurrences: &[Occurrence], name: &str, settings: Op
     // Every reason set already named for a file, so a file used by several sheet symbols is
     // named once per distinct set, whatever order the sets come in.
     let mut refused_files = BTreeSet::<(&str, Vec<String>)>::new();
-    for (occurrence, sheet) in occurrences.iter().zip(sheets) {
+    for (done, (occurrence, sheet)) in occurrences.iter().zip(sheets).enumerate() {
+        progress(super::Progress::Sheet(done, occurrences.len()));
         let mut schematic = (*occurrence.source).clone();
         let moved = enlarge_sheet_symbols(&mut schematic, &mut report);
         for (symbol, (reference, unit)) in schematic.symbols.iter_mut().zip(&occurrence.placements) {
@@ -707,7 +727,7 @@ pub fn import_with_settings(occurrences: &[Occurrence], name: &str, settings: Op
         // Each attempt places into its own copy, kept only when the sheet imports, so a refused
         // or failed sheet leaves no components or references for a later sheet to reuse.
         let mut attempt = placement.clone();
-        let (imported, groups) = match super::import_sheet(schematic, name, Some((Arc::clone(&project), sheet)), &moved, &mut attempt) {
+        let (imported, groups) = match super::import_sheet(schematic, name, Some((Arc::clone(&project), sheet)), &moved, &mut attempt, progress) {
             Ok(done) => {
                 placement = attempt;
                 done
@@ -917,11 +937,13 @@ impl<F: FnMut(&str, usize) -> Result<String, String>> Loader<F> {
         if let Some((source, digest)) = self.files.get(file) {
             return Ok((Arc::clone(source), *digest));
         }
-        let text = (self.read)(file, self.remaining).map_err(|error| CommandError::InvalidParams(format!("{file}: {error}")))?;
-        self.remaining = self
-            .remaining
-            .checked_sub(text.len())
-            .ok_or_else(|| CommandError::CapExceeded(format!("{file}: the KiCad hierarchy exceeds {} MiB of source text.", MAX_TEXT_BYTES >> 20)))?;
+        let text = (self.read)(file, self.remaining.min(MAX_TEXT_BYTES)).map_err(|error| CommandError::InvalidParams(format!("{file}: {error}")))?;
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(CommandError::CapExceeded(format!("{file}: a KiCad sheet exceeds {} MiB of source text.", MAX_TEXT_BYTES >> 20)));
+        }
+        self.remaining = self.remaining.checked_sub(text.len()).ok_or_else(|| {
+            CommandError::CapExceeded(format!("{file}: the KiCad hierarchy exceeds {} MiB of source text.", MAX_HIERARCHY_BYTES >> 20))
+        })?;
         let source = Arc::new(pcbcraft_kicad::read_schematic(&text).map_err(|error| CommandError::InvalidParams(format!("{file}: {error}")))?);
         if source.symbols.len() > super::MAX_SYMBOLS {
             return Err(CommandError::CapExceeded(format!("{file}: more than {} placed symbols.", super::MAX_SYMBOLS)));

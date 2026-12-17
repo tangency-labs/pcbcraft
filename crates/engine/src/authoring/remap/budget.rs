@@ -46,7 +46,7 @@ pub(super) fn check_graph(project: &Project) -> Result<(), String> {
         let contacts = pins + interfaces;
         let anchors = contacts + project.junctions().count();
         let powers: Vec<_> = project.power_terminals().map(|(_, name, _)| name).collect();
-        let markers = labels.len() + powers.len();
+        let markers = labels.len() + hierarchy.len() + powers.len();
         // `wire_path` may add an elbow per authored interval; legacy diagonals use up to
         // three segments. Interface endpoint resolution scans the sheet's hierarchy endpoints.
         let mut route_work = Some(0usize);

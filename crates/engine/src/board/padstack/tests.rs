@@ -361,7 +361,7 @@ fn placed_pad_stack_overrides_survive_offline_and_reset() {
     assert_eq!(pad.copper_land_on(order[1]).unwrap().center.x_nm, center.x_nm + 80_000);
     assert!(pad.copper_land_on(order[2]).is_none());
     // A track meets a through-hole pad at its hole, and a surface pad in the middle of its copper.
-    assert_eq!((pad.contact_on(order[1]), pad.contact_on(order[2])), (Some(pad.center), None));
+    assert_eq!((pad.contact_on(order[1]), pad.contact_on(order[2])), (Some(pad.center), Some(pad.center)));
     let surface = crate::board::view::PadView { through_hole: false, ..pad.clone() };
     assert_eq!(surface.contact_on(order[1]), pad.copper_land_on(order[1]).map(|land| land.center));
     // The notch of a U-shaped pad leaves its centre bare, so the track ends on one of its bars.

@@ -337,10 +337,10 @@ fn desktop_native_part_relocation_and_offline_handoff() {
         let moved = root.path().join("relocated-library");
         std::fs::rename(&original, &moved).unwrap();
         load_desktop_source(&mut h, &original);
-        assert!(h.state().session.libraries().search("", Some(Kind::Part)).is_empty());
+        assert!(h.state().session.libraries().search("parts-demo", Some(Kind::Part)).is_empty());
         assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
         load_desktop_source(&mut h, &moved);
-        assert_eq!(h.state().session.libraries().search("", Some(Kind::Part)).len(), 1);
+        assert_eq!(h.state().session.libraries().search("parts-demo", Some(Kind::Part)).len(), 1);
         // Compare the parsed path: the JSON text escapes the backslashes of a Windows path.
         let registered: serde_json::Value = serde_json::from_str(&h.state().library_sources.storage_text()).unwrap();
         assert!(
@@ -355,7 +355,7 @@ fn desktop_native_part_relocation_and_offline_handoff() {
             assert_eq!(reopened.board_target(), Some(board));
             assert_eq!(encode_documents(reopened.clone()).unwrap(), docs);
             let mut clean = Session::default();
-            assert!(clean.libraries().search("", Some(Kind::Part)).is_empty());
+            assert!(clean.libraries().search("parts-demo", Some(Kind::Part)).is_empty());
             clean.open_snapshot(reopened);
             let selected = clean.project().unwrap().components().next().unwrap().part.as_ref().unwrap();
             assert_eq!(selected.package.as_deref(), Some("0603"));

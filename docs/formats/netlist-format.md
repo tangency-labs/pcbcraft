@@ -130,7 +130,7 @@ Besides `pending_net`, `pad_net`, `net_origin_unknown` and `unregistered_net`, a
 `pending_removal` for an accepted component that was deleted or excluded from the
 board in the schematic, and one `pending_update` with the counts
 `pcb.preview_update` would show (`component_changes`, `removed_nets`,
-`added_nets`, `blockers`) whenever the schematic differs from the accepted state.
+`added_nets`, `promoted_nets`, `blockers`) whenever the schematic differs from the accepted state.
 A board with placed footprints but no accepted baseline has no known accepted
 state, and the export fails until the baseline is initialized. When the schematic
 cannot be compared with the accepted state at all, the export still succeeds and

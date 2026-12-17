@@ -595,6 +595,9 @@ impl PcbApp {
             Dialog::ArtworkImport(edit) => {
                 self.views.bind(edit.view);
             }
+            Dialog::SchematicPdf(edit) => {
+                self.views.bind(edit.view);
+            }
             Dialog::ArrangeCircle(edit) => {
                 self.views.bind(edit.view());
             }

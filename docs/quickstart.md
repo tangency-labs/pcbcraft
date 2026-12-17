@@ -31,6 +31,11 @@ a working graphical session; a headless shell can run the checks and MCP example
 described below. See [Contributing](../CONTRIBUTING.md) for the toolchain and
 browser build commands.
 
+On desktop, choose **STM32 LED Controller** under **Example projects** on Home, then
+select [**3D render**](pcb-layout-workflow.md#preview-the-board-in-3d) in the
+workspace picker. The project includes its component models, so you can
+inspect the populated board offline.
+
 The Assistant uses `pcbcraft-cli` beside the desktop app to reach the open
 project. Build both binaries in the same profile; for a release build, add
 `--release` to both Cargo commands.

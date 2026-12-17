@@ -54,6 +54,21 @@ mod bundled_files {
     include!(concat!(env!("OUT_DIR"), "/bundled_libraries.rs"));
 }
 
+/// Only compiled assets whose digest and size match the supplied record.
+pub fn bundled_model_bytes(record: &parts::ModelRecord) -> Option<std::sync::Arc<[u8]>> {
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, LazyLock};
+    type Assets = std::collections::BTreeMap<(&'static str, &'static str), Arc<[u8]>>;
+    static ASSETS: LazyLock<Assets> = LazyLock::new(|| {
+        bundled_files::MODELS
+            .iter()
+            .filter(|(_, hash, bytes)| format!("{:x}", Sha256::digest(bytes)) == *hash)
+            .map(|(library, hash, bytes)| ((*library, *hash), Arc::from(*bytes)))
+            .collect()
+    });
+    ASSETS.get(&(record.library.as_str(), record.geometry.sha256.as_str())).filter(|b| b.len() as u64 == record.geometry.size_bytes).cloned()
+}
+
 /// Embedded delivery only: each registration uses the same documents as a native folder.
 pub fn bundled_documents() -> impl Iterator<Item = (&'static str, sources::Documents)> {
     bundled_files::LIBRARIES.iter().map(|(id, files)| (*id, files.iter().map(|(path, text)| ((*path).into(), (*text).into())).collect()))

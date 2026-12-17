@@ -48,18 +48,32 @@ const REQUIRED_TOLERANCE_HEADER: &str = "Required Tolerance";
 /// Standard fields that are the Manufacturer and MPN columns.
 const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
 
-/// The suggested archive name, using the same portable name rules as its members: the
-/// project name, then the variant's name when one is exported.
-pub fn archive_name(project: &str, variant: Option<&str>) -> String {
+/// The suggested archive name uses the same build stem as its members.
+pub fn archive_name(project: &Project, variant: Option<&Variant>) -> String {
     format!("{}-assembly.zip", stem(project, variant))
 }
 
-/// The file-name stem of one export: `<project>` for Base, `<project>-<variant>` for a variant.
-pub(crate) fn stem(project: &str, variant: Option<&str>) -> String {
-    match variant {
-        Some(variant) => format!("{}-{}", file_part(project), file_part(variant)),
-        None => file_part(project),
+pub(crate) fn stem(project: &Project, variant: Option<&Variant>) -> String {
+    format!("{}{}", file_part(&project.name), variant_suffix(project, variant))
+}
+
+/// Only disambiguate names that collide on a case-insensitive filesystem.
+/// A literal ~ in either name becomes an underscore in file_part, so an
+/// authored name can never impersonate a generated suffix.
+pub(crate) fn variant_suffix(project: &Project, variant: Option<&Variant>) -> String {
+    let Some(variant) = variant else { return String::new() };
+    let part = file_part(&variant.name);
+    let mut collisions =
+        project.assembly_variants().iter().filter(|other| other.id != variant.id && file_part(&other.name).eq_ignore_ascii_case(&part)).peekable();
+    let mut suffix = format!("-{part}");
+    if collisions.peek().is_some() {
+        let id = variant.id.simple().to_string();
+        let short = &id[24..];
+        let shared = collisions.any(|other| other.id.simple().to_string().ends_with(short));
+        suffix.push('~');
+        suffix.push_str(if shared { &id } else { short });
     }
+    suffix
 }
 
 impl Session {
@@ -101,7 +115,7 @@ impl Session {
         let project = view.project();
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
-        let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
+        let stem = stem(project, variant);
         let files = Tables::new(project, variant)?.files(&stem, origin, profile);
         Ok((origin, files))
     }

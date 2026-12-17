@@ -212,7 +212,7 @@ impl Scope {
 }
 
 /// The sheet-scoped system names whose values may change when text moves between sheets.
-fn variable_sheet_key(name: &str) -> Option<&'static str> {
+pub(crate) fn variable_sheet_key(name: &str) -> Option<&'static str> {
     match name {
         "TITLE" => Some("Title"),
         "SHEETNAME" => Some("Name"),

@@ -148,6 +148,95 @@ fn eight_nets_route_around_two_corners_in_one_step() {
     assert_eq!(f.s.project().unwrap().board.tracks, before.board.tracks, "one Undo removes every track");
 }
 
+/// With a corner radius every bend of the bundle is one arc per track about the same centre, so
+/// the gap holds through it. The bends beside the pads are arcs too, the reported lengths are those
+/// of the copper, and one Undo removes it all.
+#[test]
+fn a_corner_radius_rounds_the_whole_bundle() {
+    let mut f = fixture(8, 1_200_000, p(30 * MM, 20 * MM));
+    let before = f.s.snapshot().unwrap();
+    let centerline = [p(10 * MM, 9_200_000), p(18 * MM, 9_200_000), p(18 * MM, 24_200_000), p(25 * MM, 24_200_000)];
+    let mut params = request(&f, &centerline);
+    params["ends"] = json!(f.ends);
+    // The nets' clearance, so nothing is left for rounding to take.
+    params["corner_radius_nm"] = json!(MM);
+    let reply = route(&mut f.s, params.clone()).unwrap();
+    let nets = reply["route_bundle"]["nets"].as_array().unwrap();
+    let arcs = |net: &Value| -> Vec<ArcTrack> {
+        let ids: Vec<Uuid> = serde_json::from_value(net["arc_ids"].clone()).unwrap();
+        ids.iter().map(|id| view(&f.s).arc_tracks().iter().find(|arc| arc.id == *id).unwrap().clone()).collect()
+    };
+    let radius = |arc: &ArcTrack| (arc.radius_squared_nm2().unwrap() as f64).sqrt();
+    let contour = |arc: &ArcTrack| PadContour::from_arc(ArcGeometry::from_track(arc).unwrap());
+    for pair in nets.windows(2) {
+        let (left, right) = (arcs(&pair[0]), arcs(&pair[1]));
+        // The route turns right and then left, so the innermost track changes sides.
+        for (bend, outwards) in [(0, 1.), (1, -1.)] {
+            let (a, b) = (&left[bend], &right[bend]);
+            assert!(geometry::distance(a.center, b.center) < 8., "{a:?} {b:?}");
+            assert!(((radius(a) - radius(b)) * outwards - 400_006.).abs() < 8., "{} {}", radius(a), radius(b));
+            let gap = contour(a).gap(&contour(b));
+            assert!((200_000.0..200_012.).contains(&gap), "{gap}");
+        }
+    }
+    let innermost = [radius(&arcs(&nets[7])[0]), radius(&arcs(&nets[0])[1])];
+    assert!(innermost.iter().all(|nm| (nm - MM as f64).abs() < 2.), "{innermost:?}");
+    for net in nets {
+        assert!(arcs(net).len() > 2, "the bends beside the pads are round as well: {net}");
+        let ids: Vec<Uuid> = serde_json::from_value(net["track_ids"].clone()).unwrap();
+        let straight: f64 =
+            view(&f.s).tracks().iter().filter(|track| ids.contains(&track.id)).map(|track| geometry::distance(track.start, track.end)).sum();
+        let round: i64 = arcs(net).iter().map(|arc| arc.length_nm().unwrap()).sum();
+        let length = net["length_nm"].as_f64().unwrap();
+        assert!((straight + round as f64 - length).abs() < 20., "{straight} + {round} is not {length}");
+        let parts = net["parallel_nm"].as_i64().unwrap() + net["fan_in_nm"]["start"].as_i64().unwrap() + net["fan_in_nm"]["end"].as_i64().unwrap();
+        assert!((parts as f64 - length).abs() < 5., "{net}");
+    }
+    let report = view(&f.s).check_design(Rules::default());
+    for kind in [Kind::Clearance, Kind::Short, Kind::Unconnected] {
+        assert_eq!(report.counts.get(&kind).copied().unwrap_or(0), 0, "{kind:?}");
+    }
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    let board = &f.s.project().unwrap().board;
+    assert_eq!((&board.tracks, &board.arcs), (&before.board.tracks, &before.board.arcs), "one Undo removes every track and arc");
+
+    params["corner_radius_nm"] = json!(20 * MM);
+    let reason = refused(&mut f, params);
+    assert!(reason.contains("the largest radius that fits there is about") && reason.contains("the track of"), "{reason}");
+}
+
+/// A bundle shifts sideways by any distance and keeps its direction, with sharp and with rounded
+/// bends. A step without room for its bends is refused with the distance it needs.
+#[test]
+fn a_bundle_steps_sideways_and_keeps_its_direction() {
+    for radius_nm in [0, MM] {
+        for sideways in [100_000, 3 * MM] {
+            let mut f = fixture(8, 1_200_000, p(40 * MM, 5 * MM + sideways));
+            let mut params =
+                request(&f, &[p(10 * MM, 9_200_000), p(14 * MM, 9_200_000), p(30 * MM, 9_200_000 + sideways), p(35 * MM, 9_200_000 + sideways)]);
+            params["ends"] = json!(f.ends);
+            params["sideways_steps"] = json!([{"at":1}]);
+            if radius_nm > 0 {
+                params["corner_radius_nm"] = json!(radius_nm);
+            }
+            let reply = route(&mut f.s, params.clone()).unwrap();
+            for net in reply["route_bundle"]["nets"].as_array().unwrap() {
+                let points: Vec<Point> = serde_json::from_value(net["points"].clone()).unwrap();
+                let last = points.len() - 1;
+                assert!(points[0].y_nm + sideways == points[last].y_nm, "{points:?}");
+            }
+            let report = view(&f.s).check_design(Rules::default());
+            for kind in [Kind::Clearance, Kind::Short, Kind::Unconnected] {
+                assert_eq!(report.counts.get(&kind).copied().unwrap_or(0), 0, "{kind:?} at {radius_nm} and {sideways}");
+            }
+            f.s.apply("edit.undo", &Value::Null).unwrap();
+            params["centerline"][2]["x_nm"] = json!(14 * MM + 10_000);
+            let reason = refused(&mut f, params);
+            assert!(reason.contains("sideways after centerline point 1 needs"), "{reason}");
+        }
+    }
+}
+
 /// Starts closer together than the lanes cannot spread at the pads; the 45° legs move to the
 /// bundle instead.
 #[test]
@@ -158,6 +247,49 @@ fn closely_spaced_starts_spread_at_the_bundle() {
     let reply = route(&mut f.s, params).unwrap();
     let first: Vec<Point> = serde_json::from_value(reply["route_bundle"]["nets"][0]["points"].clone()).unwrap();
     assert_eq!(first[0].y_nm, first[1].y_nm, "the track leaves its pad straight: {first:?}");
+}
+
+/// Review of #1523: where two bends of a track's own fan use up a segment, what is left of it
+/// counts towards the fan, not the coupled run. The run after the last fan corner is reported at
+/// its full length.
+#[test]
+fn a_fan_segment_the_arcs_use_up_does_not_shorten_the_parallel_run() {
+    let mut f = fixture(2, 700_000, p(30 * MM, 5 * MM));
+    let mut params = request(&f, &[p(10 * MM, 5_350_000), p(27 * MM, 5_350_000)]);
+    params["gap_nm"] = json!(900_000);
+    params["corner_radius_nm"] = json!(MM);
+    params["dry_run"] = json!(true);
+    let reply = route(&mut f.s, params).unwrap();
+    for net in reply["route_bundle"]["nets"].as_array().unwrap() {
+        let points: Vec<Point> = serde_json::from_value(net["points"].clone()).unwrap();
+        let run = geometry::distance(points[points.len() - 2], points[points.len() - 1]);
+        assert_eq!(net["parallel_nm"].as_i64().unwrap(), run.round() as i64, "{net}");
+        let parts = net["parallel_nm"].as_i64().unwrap() + net["fan_in_nm"]["start"].as_i64().unwrap();
+        assert!((parts - net["length_nm"].as_i64().unwrap()).abs() <= 1, "{net}");
+    }
+}
+
+/// A centerline may run from between the start pads to between the end pads. The tracks then join
+/// the bundle as soon as their 45° legs allow, at both ends.
+#[test]
+fn a_centerline_may_start_and_end_between_the_pads() {
+    for radius_nm in [None, Some(MM)] {
+        let mut f = fixture(4, 1_200_000, p(30 * MM, 5 * MM));
+        let mut params = request(&f, &[p(5_525_000, 6_800_000), p(29_475_000, 6_800_000)]);
+        params["ends"] = json!(f.ends);
+        if let Some(radius_nm) = radius_nm {
+            params["corner_radius_nm"] = json!(radius_nm);
+        }
+        let reply = route(&mut f.s, params).unwrap();
+        for net in reply["route_bundle"]["nets"].as_array().unwrap() {
+            assert!(net["parallel_nm"].as_i64().unwrap() > 20 * MM, "{net}");
+            assert_eq!(net["arcs"].as_array().unwrap().is_empty(), radius_nm.is_none(), "{net}");
+        }
+        let report = view(&f.s).check_design(Rules::default());
+        for kind in [Kind::Clearance, Kind::Short, Kind::Unconnected] {
+            assert_eq!(report.counts.get(&kind).copied().unwrap_or(0), 0, "{kind:?}");
+        }
+    }
 }
 
 /// A bundle continues from vias and free track ends, in the lane order their places give, not
@@ -247,6 +379,18 @@ fn the_plan_compares_the_asked_gap_and_counts_its_members() {
     assert_eq!(plan(&members[..1], &line, 200_000, |_, _| 200_000).unwrap_err(), Refusal::Count(1));
 }
 
+/// Moving the start inwards for the fans must not cost the bend beside it its room: where the
+/// moved start would leave the first segment too short for the lanes, the drawn start is kept and
+/// the fans join it sideways.
+#[test]
+fn moving_the_start_for_the_fans_keeps_the_room_for_a_bend() {
+    let member = |start| Member { start, end: None, width_nm: 200_000 };
+    let members = [member(p(0, 300_000)), member(p(0, -300_000))];
+    let line = [p(0, 0), p(300_000, 0), p(300_000, 10 * MM)];
+    let planned = plan(&members, &line, 200_000, |_, _| 200_000).unwrap();
+    assert!(planned.iter().all(|track| track.run[0].x_nm == 0), "{planned:?}");
+}
+
 #[test]
 fn a_clearance_only_candidate_cannot_narrow_the_coupled_run() {
     let member = |start| Member { start, end: None, width_nm: 200_000 };
@@ -257,10 +401,10 @@ fn a_clearance_only_candidate_cannot_narrow_the_coupled_run() {
     assert!(plan(&members, &line, 500_000, |_, _| 200_000).is_ok());
 }
 
-/// A pad whose copper on the layer lies beside the pad's own point is refused: the track would
-/// start in empty space.
+/// A pad whose copper on the layer lies beside the pad's own point is joined on that copper, not at
+/// the point in empty space.
 #[test]
-fn refuses_a_start_whose_copper_is_elsewhere() {
+fn a_start_joins_the_copper_on_its_own_layer() {
     use crate::board::{
         definition::PadShape,
         padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
@@ -276,7 +420,68 @@ fn refuses_a_start_whose_copper_is_elsewhere() {
         ..PadStack::default()
     }));
     apply(&mut f.s, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"2","properties":pad}));
+    let layer = f.layers[0];
+    let copper = {
+        let board = view(&f.s);
+        let placed = board.footprints().find(|candidate| candidate.id == footprint).unwrap();
+        let pad = placed.pads.iter().find(|candidate| candidate.number == "2").unwrap();
+        assert_ne!(pad.contact_on(layer), Some(pad.center), "the copper lies beside the pad's own point");
+        pad.contact_on(layer).unwrap()
+    };
     let params = request(&f, &line);
+    route(&mut f.s, params).unwrap();
+    assert!(view(&f.s).tracks().iter().any(|track| track.start == copper), "{copper:?}");
+}
+
+/// Rounded corners lay the tracks a few nanometres farther apart than asked. The asked gap is still
+/// what must keep the clearance.
+#[test]
+fn a_radius_does_not_hide_a_gap_below_the_clearance() {
+    let mut f = fixture(2, 2 * MM, p(30 * MM, 5 * MM));
+    let line = [p(9 * MM, 6 * MM), p(26 * MM, 6 * MM)];
+    let mut params = request(&f, &line);
+    params["gap_nm"] = json!(199_999);
+    params["corner_radius_nm"] = json!(MM);
     let error = refused(&mut f, params);
-    assert!(error.contains("starts[0]: ") && error.contains("beside the pad's own point"), "{error}");
+    assert!(error.contains("gap_nm 199999 is below the 200000 nm clearance"), "{error}");
+}
+
+/// Collapsing a tiny join between fan arcs leaves the straight parallel section unchanged.
+#[test]
+fn rounding_only_fans_preserves_the_parallel_length() {
+    for radius in [100_000, MM] {
+        let mut f = fixture(2, 700_000, p(30 * MM, 5 * MM));
+        let mut params = request(&f, &[p(10 * MM, 5_350_000), p(27 * MM, 5_350_000)]);
+        params["gap_nm"] = json!(900_000);
+        params["corner_radius_nm"] = json!(radius);
+        let reply = route(&mut f.s, params).unwrap();
+        for net in reply["route_bundle"]["nets"].as_array().unwrap() {
+            assert_eq!(net["parallel_nm"], 17 * MM, "{net}");
+            assert_eq!(net["length_nm"], 17 * MM + net["fan_in_nm"]["start"].as_i64().unwrap());
+        }
+    }
+}
+
+/// A large shared bend may replace most of each adjacent fan, beyond the short run.
+#[test]
+fn shared_bend_borrows_from_both_fans() {
+    let run = [p(0, 200_003), p(399_997, 200_003), p(399_997, 600_000)];
+    let full = [p(-10 * MM, 200_003), run[1], p(399_997, 10 * MM)];
+    let tracks = full
+        .windows(2)
+        .map(|leg| Track { id: crate::fresh_id().unwrap(), layer: Uuid::from_u128(1), locked: false, width_nm: 200_000, start: leg[0], end: leg[1] })
+        .collect();
+    let sharp = [lanes::Lane { tracks, shared: vec![0] }];
+    for radius in [5 * MM, 100_000] {
+        let rounded = lanes::round_lanes(&sharp, radius, false, |_, _| "lane".into()).unwrap();
+        let lane = &rounded[0];
+        let transfer = fan_consumed(&run, lane);
+        let expected = (radius - 399_997).max(0) as f64;
+        assert_eq!(transfer, [expected; 2]);
+        let parallel = geometry::path_length(&run) + transfer.iter().sum::<f64>() - lane.shared_saved_nm;
+        assert!(parallel > 0.);
+        if radius == 5 * MM {
+            assert_eq!(parallel.round() as i64, lane.arcs[0].length_nm().unwrap());
+        }
+    }
 }

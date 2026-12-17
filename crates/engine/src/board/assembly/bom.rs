@@ -91,7 +91,7 @@ impl Session {
         let project = self.open_project()?;
         let variant = project.selected_variant(params)?;
         let grouped = params["grouped"].as_bool().unwrap_or(false);
-        let name = stem(&project.name, variant.map(|variant| variant.name.as_str()));
+        let name = stem(project, variant);
         let selected = variant.map_or(Value::Null, |variant| json!({"id": variant.id, "name": variant.name}));
         Ok((Tables::new(project, variant)?.grid(grouped), grouped, name, selected))
     }
