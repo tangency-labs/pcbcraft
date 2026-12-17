@@ -20,7 +20,7 @@ the new package stays at `OUTPUT`; check or delete it before running the merge a
 otherwise refuses the existing output. A replaced package is saved as the editor saves it:
 under its writer lock, `.<name>.pcbcraft-lock` beside it, and with its permissions. While another
 program holds that lock, or when the package changed during the merge, the merge is refused and
-can be run again.
+can be run again. That check also runs when `THEIRS` changed nothing and the package keeps its bytes.
 
 An ordinary text merge does not work for PCBCraft projects. Two people who each add a part use the
 same next object number, so the merged text holds two objects with one number, sometimes without any

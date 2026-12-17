@@ -232,3 +232,26 @@ fn a_replaced_package_respects_its_writer_lock_and_permissions() {
         assert_eq!(fs::metadata(path("ours.pc")).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }
+
+/// When THEIRS changed nothing, replacing OURS keeps its bytes but still checks the package under
+/// its writer lock: while another program holds the lock the merge is refused, as a merge with
+/// changes is, and once the lock is free it succeeds without rewriting the file.
+#[test]
+fn an_unchanged_package_is_still_checked_under_its_writer_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let base = base();
+    save(&base, &path("base.pc"));
+    save(&base, &path("theirs.pc"));
+    let ours = save(&with_part(&base, 1, "R10"), &path("ours.pc"));
+    let arguments = ["merge", "base.pc", "ours.pc", "theirs.pc", "ours.pc"];
+    let lock = pcbcraft_storage::open_archive_save_lock(&fs::canonicalize(path("ours.pc")).unwrap()).unwrap();
+    lock.try_lock().unwrap();
+    let output = run(dir.path(), &arguments);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("Could not lock project for saving"), "{}", text(&output.stderr));
+    drop(lock);
+    let output = run(dir.path(), &arguments);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(fs::read(path("ours.pc")).unwrap(), ours);
+}

@@ -61,8 +61,9 @@ pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Sid
         Err(Refusal::Invalid(message)) => return Err(message),
     };
     match replaced {
-        // Nothing to take over: the file stays byte for byte, whichever format it is in.
-        Some(_) if merged.documents == our_documents => {}
+        // Nothing to take over: the file stays byte for byte, whichever format it is in, but is
+        // still checked under its writer lock, so a stale merge is refused as a real one is.
+        Some(package) if merged.documents == our_documents => package.keep()?,
         Some(package) => package.replace(merged.documents)?,
         None if conversion::encoding_for(output) == Encoding::Zip => conversion::create(decode_documents(&merged.documents)?, output, Encoding::Zip)?,
         None => create_folder(decode_documents(&merged.documents)?, output)?,
@@ -121,7 +122,23 @@ impl Package {
     fn replace(self, documents: Documents) -> Result<(), String> {
         let Self { path, bytes } = self;
         let packed = if decode_packed(&bytes)?.deflated { encode_deflated_packed_documents(documents) } else { encode_packed_documents(documents) }?;
-        in_place::replace_archive(&path, &bytes, &packed).map_err(|error| {
+        Self { path, bytes }.publish(&packed)
+    }
+
+    /// Keep the package as it is after checking, under its writer lock, that it still holds the
+    /// bytes it was read as. Refused, as [`Package::replace`] is, when another program holds the
+    /// lock or the file changed; nothing is written either way.
+    fn keep(self) -> Result<(), String> {
+        let bytes = self.bytes.clone();
+        self.publish(&bytes)
+    }
+
+    /// Publish `packed` over the package if it still holds the bytes it was read as; identical
+    /// bytes only check the file under the lock. A changed file is reported as such, so the
+    /// caller knows to run the merge again; other failures name the write that failed.
+    fn publish(self, packed: &[u8]) -> Result<(), String> {
+        let Self { path, bytes } = self;
+        in_place::replace_archive(&path, &bytes, packed).map_err(|error| {
             if fs::read(&path).is_ok_and(|now| now != bytes) {
                 format!("{} changed while it was merged; run the merge again", path.display())
             } else {
