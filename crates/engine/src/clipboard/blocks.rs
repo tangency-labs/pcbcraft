@@ -763,6 +763,35 @@ fn retain_selection_context(source: &Project, selected: &mut Project) {
 struct SourcePages {
     total: usize,
     numbers: Vec<u8>,
+    groups: Vec<usize>,
+}
+
+/// First-use numbering makes equality of two streams equivalent to a bijection
+/// of their name groups. Only ordinals, never project parameter values, leave
+/// the capture session. Zero is reserved for a bus member without a contact.
+#[derive(Default)]
+struct ElectricalPartition {
+    groups: Vec<usize>,
+    globals: HashMap<String, usize>,
+    local: HashMap<String, usize>,
+}
+
+impl ElectricalPartition {
+    /// Record every contact in sheet scope and globals and power again in
+    /// project scope. Both traversals use the original Browser and marker order.
+    fn contact(&mut self, name: &str, global: bool) {
+        let next = self.local.len() + 1;
+        self.groups.push(*self.local.entry(name.to_owned()).or_insert(next));
+        if global {
+            let next = self.globals.len() + 1;
+            self.groups.push(*self.globals.entry(name.to_owned()).or_insert(next));
+        }
+    }
+
+    /// A vector member may be renamed but cannot gain, lose or switch contacts.
+    fn member(&mut self, name: &str) {
+        self.groups.push(self.local.get(name).copied().unwrap_or_default());
+    }
 }
 
 impl SourcePages {
@@ -792,7 +821,8 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
     let missing = || invalid("missing captured block sheet or marker");
     let original = source.page_order();
     let order = envelope.page_order();
-    let mut pages = SourcePages { total: original.len(), numbers: Vec::with_capacity(order.len()) };
+    let mut pages = SourcePages { total: original.len(), numbers: Vec::with_capacity(order.len()), groups: Vec::new() };
+    let mut partition = ElectricalPartition::default();
     let mut globals = CopiedGroups::default();
     for (index, &target) in order.iter().enumerate() {
         if wrapped && target == envelope.sheet_target() {
@@ -806,6 +836,7 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
         // Project variables are caller-supplied. Sheet values must come from
         // the actual envelope, not a temporary repair of discarded metadata.
         copy.parameters = source.parameters.clone();
+        partition.local.clear();
         let mut local = CopiedGroups::default();
         let mut marker = |name: &str, global: bool| -> Result<(), CommandError> {
             let page = Some((number, original.len()));
@@ -816,6 +847,7 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
                 return Err(invalid("capture would lose a copied electrical group binding; include referenced parts or use literal net names"));
             }
             let new = copy.resolved_net_name_on_page(name, Some((index + 1, order.len())));
+            partition.contact(&old, global);
             local.record(&old, &new)?;
             if global {
                 globals.record(&old, &new)?;
@@ -834,12 +866,14 @@ fn check_capture_groups(source: &Project, envelope: &Project, wrapped: bool) -> 
         // Literal vector members are not contacts, but must keep their anchors.
         for label in copy.net_labels().iter().filter(|label| label.style == crate::net_labels::Style::Bus) {
             for member in crate::net_labels::bus::members(&label.name).map_err(|_| missing())? {
+                partition.member(&member);
                 if local.forward.contains_key(&member) || local.reverse.contains_key(&member) {
                     local.record(&member, &member)?;
                 }
             }
         }
     }
+    pages.groups = partition.groups;
     Ok(pages)
 }
 
@@ -872,10 +906,9 @@ impl HostContacts {
     }
 }
 
-/// Compare the untouched template with the isolated copy, not two projections of
-/// an already renamed child. Only project variables are supplied by the caller;
-/// the envelope name is not a project name. An empty sheet parameter map means
-/// the captured sheet used its defaults, not the destination's overrides.
+/// Compare placed contacts with the partition recorded in the source project.
+/// Destination project variables are used only to distinguish caller-supplied
+/// global names from automatic page or sheet renames that would hit host nets.
 fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination: &Project, next: &Project) -> Result<(), CommandError> {
     let mut template = source.clone();
     template.name.clone_from(&destination.name);
@@ -889,15 +922,15 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
     // placed_hierarchy visits the envelope root first, then appends descendants
     // in storage order. wrap preserves this order even for a non-first root.
     let root = source.sheet_index;
-    let sources = std::iter::once(root).chain((0..source.sheets.len()).filter(|&i| i != root));
+    let sources: Vec<_> = std::iter::once(root).chain((0..source.sheets.len()).filter(|&i| i != root)).collect();
     let envelope_order = source.page_order();
     let order = next.page_order();
     let page = |target| order.iter().position(|&t| t == target).map(|i| i + 1).ok_or_else(mismatch);
-    let mut globals = CopiedGroups::default();
+    let mut partition = ElectricalPartition::default();
     let mut host = None;
-    for (offset, index) in sources.enumerate() {
-        let mut before = template.clone();
-        before.sheet_index = index;
+    for (slot, &target) in envelope_order.iter().enumerate() {
+        let before = template.for_sheet(target).ok_or_else(mismatch)?;
+        let offset = sources.iter().position(|&i| i == before.sheet_index).ok_or_else(mismatch)?;
         let mut after = next.clone();
         let on_parent = offset == 0 && !wrapped;
         after.sheet_index = if on_parent { destination.sheet_index } else { destination.sheets.len() + offset - usize::from(!wrapped) };
@@ -908,25 +941,18 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
         }
         // Look up by sheet identity, not storage or remapper position. Neither
         // the addressed page nor the synthetic document is the original context.
-        let slot = envelope_order.iter().position(|&t| t == before.sheet_target()).ok_or_else(mismatch)?;
         let original_number = usize::from(*source_pages.numbers.get(slot).ok_or_else(mismatch)?);
         if original_number == 0 {
             continue; // Validated empty container; its real child is checked separately.
         }
         let original = (original_number, source_pages.total);
         let number = page(after.sheet_target())?;
-        // Source parameters evaluated on the destination page describe neither
-        // real circuit. Compare only the original and final bindings, including
-        // for single globals that can make contact with an existing host net.
-        let mut local = CopiedGroups::default();
+        partition.local.clear();
         let mut marker = |old: &str, new: &str, global: bool| -> Result<(), CommandError> {
-            let origin = before.resolved_net_name_on_page(old, Some(original));
             let placed = after.resolved_net_name_on_page(new, Some((number, order.len())));
-            local.record(&origin, &placed)?;
-            // Like build_net_topology, include the selection root in the same
-            // global map as every child, even when the root lands on the host.
-            // Page rebinding must neither split nor merge captured global nets.
+            partition.contact(&placed, global);
             if global {
+                let origin = before.resolved_net_name_on_page(old, Some(original));
                 // A whole group can move together, but a fresh child name or
                 // page must not bind it to a different existing net.
                 if origin != placed {
@@ -935,7 +961,6 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
                         return Err(invalid("renaming a copied electrical group would join an existing net; use literal net names"));
                     }
                 }
-                globals.record(&origin, &placed)?;
             }
             Ok(())
         };
@@ -953,15 +978,14 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
         }
         // Buses do not make contacts. Their literal members must still refer to
         // the same copied groups, even when isolation has changed the prefix.
-        for (old, new) in before.net_labels().iter().zip(labels).filter(|(label, _)| label.style == crate::net_labels::Style::Bus) {
-            let from = crate::net_labels::bus::members(&old.name).map_err(|_| mismatch())?;
-            let to = crate::net_labels::bus::members(&new.name).map_err(|_| mismatch())?;
-            for (member, copy) in from.iter().zip(to) {
-                if local.forward.contains_key(member) || local.reverse.contains_key(&copy) {
-                    local.record(member, &copy)?;
-                }
+        for label in labels.iter().filter(|label| label.style == crate::net_labels::Style::Bus) {
+            for member in crate::net_labels::bus::members(&label.name).map_err(|_| mismatch())? {
+                partition.member(&member);
             }
         }
+    }
+    if partition.groups != source_pages.groups {
+        return Err(invalid("this block would change a copied electrical group; use literal net names"));
     }
     Ok(())
 }

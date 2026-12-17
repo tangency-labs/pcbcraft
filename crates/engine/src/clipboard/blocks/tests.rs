@@ -461,11 +461,13 @@ fn flat_block_rejects_invalid_item_and_stale_revision() {
         ("revision", json!(0), "invalid reusable block document"),
         ("id", json!(Uuid::nil()), "invalid block identity"),
         ("root_sheet", json!(Uuid::nil()), "invalid block identity"),
-        ("source_pages", json!({"total":65,"numbers":[2]}), "invalid reusable block source pages"),
-        ("source_pages", json!({"total":1,"numbers":[2]}), "invalid reusable block source pages"),
-        ("source_pages", json!({"total":2,"numbers":[0]}), "invalid reusable block source pages"),
-        ("source_pages", json!({"total":2,"numbers":[1,2]}), "invalid reusable block source pages"),
-        ("source_pages", json!({"total":2,"numbers":[2],"extra":1}), "invalid reusable block document"),
+        ("source_pages", json!({"total":65,"numbers":[2],"groups":[]}), "invalid reusable block source pages"),
+        ("source_pages", json!({"total":1,"numbers":[2],"groups":[]}), "invalid reusable block source pages"),
+        ("source_pages", json!({"total":2,"numbers":[0],"groups":[]}), "invalid reusable block source pages"),
+        ("source_pages", json!({"total":2,"numbers":[1,2],"groups":[]}), "invalid reusable block source pages"),
+        ("source_pages", json!({"total":2,"numbers":[2],"groups":[],"extra":1}), "invalid reusable block document"),
+        ("source_pages", json!({"total":2,"numbers":[2]}), "invalid reusable block document"),
+        ("source_pages", json!({"total":2,"numbers":[2],"groups":[1]}), "copied electrical group"),
         ("name", json!("  One part  "), "block name is not canonical"),
         ("kind", json!("reusable_block"), "invalid reusable block document"),
         ("cut_sheets", json!(true), "invalid reusable block document"),
@@ -495,8 +497,8 @@ fn flat_block_rejects_invalid_item_and_stale_revision() {
         item["documents"]
     ])
     .to_string();
-    assert_eq!(item["source_pages"], json!({"total":2,"numbers":[2]}));
-    let duplicate_pages = text.replacen("\"source_pages\":", "\"source_pages\":{\"total\":2,\"numbers\":[2]},\"source_pages\":", 1);
+    assert_eq!(item["source_pages"], json!({"total":2,"numbers":[2],"groups":[]}));
+    let duplicate_pages = text.replacen("\"source_pages\":", &format!("\"source_pages\":{},\"source_pages\":", item["source_pages"]), 1);
     item.as_object_mut().unwrap().remove("source_pages");
     assert!(text.contains("\"project.json\":"));
     let duplicate_docs = text.replacen("\"documents\":{", "\"documents\":{\"project.json\":\"{}\",", 1);
@@ -1265,7 +1267,8 @@ fn host_binding_precedes_whole_sheet_and_exposed_capture() {
             assert_ne!(net(sheet, 0), net(host, usize::from(exposed) + 1));
             let text = if exposed { capture_one_marker(&mut session, sheet, true) } else { saved_block(&mut session, sheet) };
             let envelope: Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(envelope["source_pages"], json!({"total":before.sheets.len(),"numbers":[0,1]}));
+            let groups = if exposed { vec![1, 1, 2] } else { vec![1, 1] };
+            assert_eq!(envelope["source_pages"], json!({"total":before.sheets.len(),"numbers":[0,1],"groups":groups}));
             assert_name_refusal_on(&mut session, sheet, &text, 0, "would join an existing net");
             let flat = capture_one_marker(&mut session, sheet, false);
             check_direct_join(&mut session, sheet, &flat, alias);
@@ -1286,7 +1289,7 @@ fn direct_reinsertion_matches_the_actual_source_page_and_total() {
         wired_marker(&mut session, panel, 0, alias, "global");
         let text = capture_one_marker(&mut session, panel, false);
         let envelope: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(envelope["source_pages"], json!({"total":2,"numbers":[2]}));
+        assert_eq!(envelope["source_pages"], json!({"total":2,"numbers":[2],"groups":[1,1]}));
         check_direct_join(&mut session, panel, &text, alias);
     }
 }
@@ -2510,6 +2513,16 @@ fn copied_same_sheet_anchors_match_by_resolved_electrical_name() {
         .unwrap()
         .to_owned();
 
+    // The destination cannot redefine which of the two source pairs the alias belongs to.
+    for (name, alias) in [("SIGNAL", Some("SIGNAL")), ("SIGNAL", None), ("OTHER", Some("UNANCHORED"))] {
+        let mut target = Session::default();
+        target.apply("project.new", &json!({"name":name})).unwrap();
+        if let Some(value) = alias {
+            apply(&mut target, crate::parameters::SET, json!({"scope":"project","name":"LOCAL_ALIAS","value":value}));
+        }
+        assert_name_refusal(&mut target, &flat_block, 0, "copied electrical group");
+    }
+
     // Flat insertion into destination named `SIGNAL` with matching `LOCAL_ALIAS`.
     let mut flat_target = Session::default();
     flat_target.apply("project.new", &json!({"name":"SIGNAL"})).unwrap();
@@ -2625,6 +2638,46 @@ fn check_parameter_join(root: &Project) {
     let net = |view: &Project, i: usize| graph.net_index_for(view.symbols()[i].terminals()[1]).unwrap();
     assert_eq!(net(root, 0), net(&child, 0));
     assert_ne!(net(root, 0), net(&child, 1));
+}
+
+/// Changing a pair of project bindings together preserves the global group;
+/// changing just one would split the copied terminals across sheets.
+#[test]
+fn project_aliases_keep_cross_sheet_groups_without_exporting_values() {
+    let mut source = bus_context("");
+    let root = source.project().unwrap().sheet_target();
+    for name in ["ROOT_NET", "CHILD_NET"] {
+        apply(&mut source, crate::parameters::SET, json!({"scope":"project","name":name,"value":"PRIVATE_SOURCE_VALUE"}));
+    }
+    wired_marker(&mut source, root, 0, "${ROOT_NET}", "global");
+    apply(&mut source, hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Filter","x_nm":48*GRID_NM,"y_nm":0}));
+    let child = source.project().unwrap().sheets().find(|s| s.name == "Filter").unwrap().target;
+    wired_marker(&mut source, child, 0, "${CHILD_NET}", "global");
+    let text = capture_wired_selection(&mut source, root);
+    assert!(!text.contains("PRIVATE_SOURCE_VALUE"));
+    let mut target = bus_context("");
+    apply(&mut target, crate::parameters::SET, json!({"scope":"project","name":"ROOT_NET","value":"NEW_NET"}));
+    assert_name_refusal(&mut target, &text, 0, "copied electrical group");
+    apply(&mut target, crate::parameters::SET, json!({"scope":"project","name":"CHILD_NET","value":"NEW_NET"}));
+    let before = target.snapshot().unwrap();
+    let mut args = json!({"text":text,"x_nm":0,"y_nm":40*GRID_NM,"expected_revision":target.revision(),"dry_run":true});
+    let preview = target.execute(INSERT, &args).unwrap();
+    assert_eq!(preview["block_preview"]["counts"]["sheets"], 1);
+    assert!(Arc::ptr_eq(&before, &target.snapshot().unwrap()));
+    args["dry_run"] = json!(false);
+    target.execute(INSERT, &args).unwrap();
+    let after = target.snapshot().unwrap();
+    let docs = crate::persistence::encode_documents(after.clone()).unwrap();
+    let reopened = crate::persistence::decode_documents(&docs).unwrap();
+    for project in [after.as_ref(), &reopened] {
+        let graph = project.electrical_connectivity();
+        let net = |i: usize| graph.net_index_for(project.sheets[i].symbols[0].terminals()[1]).unwrap();
+        assert_eq!(net(0), net(1));
+        assert_eq!(project.net_labels()[0].name, "${ROOT_NET}");
+        assert_eq!(project.resolved_net_name("${ROOT_NET}"), "NEW_NET");
+    }
+    target.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before, &target.snapshot().unwrap());
 }
 
 /// A sheet-symbol selection must retain the source sheet's parameter map even

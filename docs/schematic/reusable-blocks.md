@@ -18,8 +18,14 @@ bounded to 8 MiB) containing:
   original page number per embedded sheet in the block's Browser order.
   Numbers increase strictly from 1 through `total`, allowing gaps for omitted
   sheets. Only a synthetic container can have page 0. For example, a selection
-  from page 3 of 5 that exposes a port records `{"total":5,"numbers":[0,3]}`.
-  This field is required: a file without it cannot establish the original pages.
+  from page 3 of 5 that exposes only one port records
+  `{"total":5,"numbers":[0,3],"groups":[1]}`. The required `groups` list
+  records electrical connections without exporting project parameter values.
+  In original Browser order, each sheet numbers resolved names from 1 in
+  first-use order across contact labels, ports and power terminals. Each
+  global or power contact also appends its project-wide group number from a
+  separate sequence. Each vector member then appends its sheet group or 0
+  if it has no contact. The empty container contributes no numbers.
 - `documents`: native schematic-only project documents, including pinned symbol,
   part, footprint and package-assignment definitions needed offline
 
@@ -132,7 +138,10 @@ allocating IDs or modifying project state:
   number must not split or merge those global nets. The same check applies
   within each copied descendant: a local `P${#}` must not join a separate
   global `P3` just because a later insertion puts the child on page 3.
-  Project parameters still come from the destination. The selection root
+  Project parameters still come from the destination. Preview and insertion
+  compare the placed group numbers with those recorded at capture. Two aliases
+  can move together to a new name, but a missing or changed parameter cannot
+  split a group or merge distinct groups, even across children. The selection root
   uses the addressed page, but its connections are checked against its
   **pre-capture** page number and count together. For example, two locals `P${#}` and
   `P${##}` can move together from page 1 of 1 to page 2 of 2. A local `P${#}`
