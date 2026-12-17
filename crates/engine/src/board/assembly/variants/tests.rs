@@ -614,6 +614,10 @@ mod substitution {
     const FOOTPRINT: &str = include_str!("../../../../../../examples/native-parts/footprints/resistor-0603.json");
     const MPN: &str = include_str!("../../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json");
 
+    /// The native library the substitution tests resolve: the demo resistor with its
+    /// manufacturer record, and copies of it that each differ in one respect, such as the maker,
+    /// the rating, a category with a Mass field, the description, fixed parameters, the pad map,
+    /// the terminals, the footprint or alternate pin functions.
     fn documents() -> sources::Documents {
         let mut documents: sources::Documents = [
             ("library.json", include_str!("../../../../../../examples/native-parts/library.json")),
