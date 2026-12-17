@@ -41,7 +41,7 @@
 <p align="center">
   <picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/media/readme/mcp-live-edits-still.webp" /><img src="docs/media/readme/mcp-live-edits.webp" width="100%" alt="A live MCP client works on the Sensor node example in a PCB layout and 3D render split: it highlights the +3V3 net, orbits the populated board with its USB-C connector, flips both views to the underside, adds a QR code and a line of text on the back silkscreen, runs DRC with no findings and switches the render to ray tracing." /></picture>
   <br />
-  <sub>An MCP client works on the bundled Sensor node example in the open editor. Each command shows in the layout and the 3D render at once.</sub>
+  <sub>An MCP client works on the bundled Sensor node example in the open editor. Its edits appear in the layout and the 3D render at once; each view command moves the pane it names.</sub>
 </p>
 
 ## Download
