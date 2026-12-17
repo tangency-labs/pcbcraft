@@ -13,12 +13,12 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::{
-    Basis, Evidence, LayerBasis, Side, Sides, capture_from_fill, physical_layer_basis, saved_binding_blocker,
     super::{
         fill::{Fill, FillObservation},
         track::{Track, Via},
         view::BoardView,
     },
+    Basis, Evidence, LayerBasis, Side, Sides, capture_from_fill, physical_layer_basis, saved_binding_blocker,
 };
 use crate::schematic::Point;
 

@@ -1030,4 +1030,3 @@ fn return_via_handles_arc_tracks_ambiguous_vias_and_unresolved_bindings() {
     assert_eq!(transition["status"], "unavailable");
     assert!(transition["reason"].as_str().unwrap().contains("retired"));
 }
-

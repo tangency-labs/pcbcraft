@@ -138,10 +138,8 @@ fn selection(params: &Value, view: BoardView<'_>, signal_layer: Uuid, allow_unma
     match (params.get("profile"), params.get("references")) {
         (Some(_), None) => {
             let profile = uuid(params, "profile")?;
-            let record = view
-                .reference_intent()
-                .profile(profile)
-                .ok_or_else(|| CommandError::NotFound("Unknown board-local reference profile.".into()))?;
+            let record =
+                view.reference_intent().profile(profile).ok_or_else(|| CommandError::NotFound("Unknown board-local reference profile.".into()))?;
             match record.signal(signal_layer) {
                 Some(mapping) => Ok((Some(profile), Sides { above: mapping.above, below: mapping.below })),
                 None if allow_unmapped_source => Ok((Some(profile), Sides { above: None, below: None })),
