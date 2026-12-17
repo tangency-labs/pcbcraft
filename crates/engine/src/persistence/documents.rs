@@ -426,6 +426,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
     })
 }
 
+/// Whether a project of `format` claims the Simulation setup document through its
+/// `simulation_setup` field, true when present: `/75`, `/76` and `/78`. `/74` claims it without
+/// the field, and other formats cannot hold a setup.
+pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
+    matches!(format, CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT)
+}
+
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
 /// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` do when their `simulation_setup`
 /// field is true.
@@ -437,9 +444,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
         simulation_setup: Option<bool>,
     }
     serde_json::from_slice::<Header>(entry).is_ok_and(|header| {
-        header.format == SIMULATION_SETUP_PROJECT_FORMAT
-            || (matches!(header.format.as_str(), CLASS_THERMAL_PROJECT_FORMAT | ALTERNATES_PROJECT_FORMAT | PAGE_REFERENCE_PROJECT_FORMAT)
-                && header.simulation_setup == Some(true))
+        header.format == SIMULATION_SETUP_PROJECT_FORMAT || (simulation_setup_flagged(&header.format) && header.simulation_setup == Some(true))
     })
 }
 

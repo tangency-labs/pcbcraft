@@ -571,3 +571,33 @@ fn deleting_the_last_tracks_on_both_sides_omits_the_list() {
     assert!(board(&parse(&merged.documents).unwrap()).unwrap().get("tracks").is_none());
     assert!(decode_documents(&merged.documents).unwrap().boards().next().unwrap().tracks().is_empty());
 }
+
+/// One copy adds a Simulation setup, saved as project format 74, which claims it without a
+/// field; the other adds class thermal settings, saved as format 75 without a setup. The merged
+/// project needs format 75 with `simulation_setup` set, and keeps both edits.
+#[test]
+fn a_simulation_setup_and_class_thermal_settings_are_merged() {
+    use crate::{
+        net_classes,
+        simulation_setup::{Configuration, SET_SETUP},
+    };
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let base = save(&session);
+    let ours = edited(&base, |session| {
+        let sheet = session.project().unwrap().sheet_target();
+        let configuration = Configuration { playback_speed: 2.0, ..Configuration::default() };
+        apply(session, SET_SETUP, json!({"sheet":sheet.id(),"configuration":configuration}));
+    });
+    let theirs = edited(&base, |session| {
+        apply(session, net_classes::CREATE, json!({"name":"Relief","rules":{},"thermal":{"connection":"thermal","thermal_gap_nm":400_000}}));
+    });
+    let entry = |documents: &Documents| parse(documents).unwrap()[ENTRY_POINT].clone();
+    assert!(entry(&ours).get("simulation_setup").is_none() && entry(&theirs).get("simulation_setup").is_none());
+    assert_ne!(entry(&ours)["format"], entry(&theirs)["format"]);
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(entry(&merged.documents)["simulation_setup"], json!(true));
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.simulation_setup().map(|setup| setup.playback_speed), Some(2.0));
+    assert!(project.net_classes().has_thermal());
+}

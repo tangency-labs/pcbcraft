@@ -17,7 +17,10 @@ mod three_way;
 use crate::{
     Project,
     board::update::{self, Baseline, Package},
-    persistence::{Documents, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format, oldest_written_format},
+    persistence::{
+        Documents, SIMULATION_SETUP_PATH, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format, oldest_written_format,
+        simulation_setup_flagged,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -159,6 +162,10 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
         entry["numeric_id_high_water"] = json!(our_last + (their_last - from));
         designators(entry, &our_json, prefer, &mut merger);
     }
+    let has_setup = merged.contains_key(SIMULATION_SETUP_PATH);
+    if let Some(entry) = merged.get_mut(ENTRY_POINT) {
+        setup_marker(entry, has_setup);
+    }
     reference_numbers(&mut merged, &our_json);
     generated_numbers(&mut merged, &our_json);
     // Open conflicts come first: they need a choice whatever else would refuse the merge. With a
@@ -281,6 +288,9 @@ fn open_merged(documents: &mut Documents, restored: &BTreeSet<String>, mixed: &[
             let Ok(mut document) = serde_json::from_slice::<Value>(original) else { continue };
             for format in other_formats(document["format"].as_str().unwrap_or_default()) {
                 document["format"] = json!(format);
+                if path == ENTRY_POINT {
+                    setup_marker(&mut document, documents.contains_key(SIMULATION_SETUP_PATH));
+                }
                 documents.insert(path.clone(), serde_json::to_vec(&document).map_err(|failure| format!("{path}: {failure}"))?);
                 match decode_pruned(documents, restored) {
                     Ok(project) => return Ok(project),
@@ -300,6 +310,20 @@ fn open_merged(documents: &mut Documents, restored: &BTreeSet<String>, mixed: &[
         documents.insert(path, original);
     }
     Err(first)
+}
+
+/// Make the project header's `simulation_setup` field fit its format: true in a format that
+/// claims the setup document through it while the merged project keeps one (`has_setup`), and
+/// absent otherwise, as in `/74`, which claims the document without the field. Copies that save
+/// `/74` with a setup and `/75` without one each omit it, so the merged header can lack it.
+fn setup_marker(entry: &mut Value, has_setup: bool) {
+    let flagged = entry["format"].as_str().is_some_and(simulation_setup_flagged);
+    let Some(fields) = entry.as_object_mut() else { return };
+    if flagged && has_setup {
+        fields.insert("simulation_setup".into(), json!(true));
+    } else {
+        fields.remove("simulation_setup");
+    }
 }
 
 /// Whether `error` is about the document at `path`, whose bytes are `bytes`: it names the
