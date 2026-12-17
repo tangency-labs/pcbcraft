@@ -219,6 +219,46 @@ pub fn routing_clearance(p: &Painter, [a, b]: [Pos2; 2], width: f32, clearance: 
     p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
+/// Paint a previewed route as one line through `points`, in the previews' lighter `color`, or the
+/// clearance around it when `clearance` is given. Segments drawn one by one overlap at their
+/// joints, which shows as a row of dots along a curve when the ink is see-through. Both ends are
+/// round, like the ends of the track it becomes.
+pub fn routing_path(p: &Painter, points: Vec<Pos2>, width: f32, clearance: Option<f32>, color: Color32) {
+    routing_path_section(p, points, width, clearance, color, [true, true]);
+}
+
+/// Only exposed ends get a cap. Adjacent spans share their cross section.
+pub fn routing_path_section(p: &Painter, mut points: Vec<Pos2>, width: f32, clearance: Option<f32>, color: Color32, caps: [bool; 2]) {
+    // Points closer than this make spikes in a wide see-through line, as where two arcs almost meet.
+    let first = points.first().copied();
+    let last = points.last().copied();
+    points.dedup_by(|next, kept| next.distance(*kept) < 0.25);
+    if points.len() == 1 && first != last {
+        points.extend(last);
+    } else if let (Some(last), Some(end)) = (last, points.last_mut()) {
+        *end = last;
+    }
+
+    if points.len() < 2 {
+        return;
+    }
+    let width = width.max(1.);
+    let stroke = match clearance {
+        Some(clearance) => Stroke::new(width + 2. * clearance, canvas_scheme::active().text.gamma_multiply(0.19)),
+        None => Stroke::new(width, copper_emphasis(color, Some(true))),
+    };
+    let last = points.len() - 1;
+    for (exposed, (end, inner)) in caps.into_iter().zip([(points[0], points[1]), (points[last], points[last - 1])]) {
+        if !exposed {
+            continue;
+        }
+        let outward = (end - inner).angle();
+        let cap = (0..=12).map(|step| end + egui::Vec2::angled(outward + std::f32::consts::PI * (step as f32 / 12. - 0.5)) * stroke.width / 2.);
+        p.add(Shape::convex_polygon(cap.collect(), stroke.color, Stroke::NONE));
+    }
+    p.add(Shape::line(points, stroke));
+}
+
 /// Paint the projected finished opening without a copper annulus or pad label.
 pub fn non_plated_hole(p: &Painter, center: Pos2, radius: f32, selected: bool) {
     let s = canvas_scheme::active();
@@ -317,14 +357,15 @@ pub fn dimension(p: &Painter, a: Pos2, b: Pos2, offset: Vec2, label: &str) {
 /// labels clear of each other before painting.
 pub fn dimension_label_size(p: &Painter, label: &str) -> Vec2 {
     let t = Tokens::plain();
-    p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text).size() + vec2(t.space_8, t.space_4)
+    p.layout(label.to_owned(), FontId::proportional(t.font_small), t.text, (p.clip_rect().width() - t.space_8).max(1.)).size()
+        + vec2(t.space_8, t.space_4)
 }
 
 /// Draw a dimension value in a small chip centred on `at`, as [`dimension`] and edge-length
 /// labels do. The chip is [`dimension_label_size`] big.
 pub fn dimension_label(p: &Painter, at: Pos2, label: &str) {
     let t = Tokens::plain();
-    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(t.font_small), t.text);
+    let galley = p.layout(label.to_owned(), FontId::proportional(t.font_small), t.text, (p.clip_rect().width() - t.space_8).max(1.));
     let rect = Rect::from_center_size(at, galley.size() + vec2(t.space_8, t.space_4));
     p.rect(rect, t.radius_sm, t.panel, Stroke::new(1., canvas_scheme::active().selection.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     p.galley(rect.center() - galley.size() / 2., galley, t.text);

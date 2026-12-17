@@ -87,3 +87,23 @@ fn the_file_menu_exports_all_sheets_or_the_open_one() {
     click_handle(&mut h, "dialog:schematic_pdf:ok");
     assert_eq!(saved(&mut h), expected);
 }
+
+/// PCB Layout has no active schematic sheet, so the form exports the entire project.
+#[test]
+fn board_export_omits_the_sheet_selector_and_saves_all_sheets() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Inputs","expected_revision":revision}));
+    let app = h.state_mut();
+    app.views.active.switch(Workspace::Board, &app.session);
+    h.run();
+    assert_eq!(h.state().views.active.workspace, Workspace::Board);
+    let expected = command(&mut h, json!({}));
+    click(&mut h, "File");
+    click_handle(&mut h, "file:export_schematic_pdf");
+    assert!(!offers_sheets(&mut h));
+    click_handle(&mut h, "dialog:schematic_pdf:ok");
+    assert_eq!(saved(&mut h), expected);
+}

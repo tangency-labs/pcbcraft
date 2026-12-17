@@ -1,10 +1,13 @@
 # Schematic PDF
 
-Choose **File → Export Schematic PDF…**. In a project with several sheets,
-**Sheets** offers all of them or only the open one. **Print in** chooses black
-and white or colour. In a project with assembly variants, **Build** chooses which
-one to print. The save dialog starts in the project folder; the browser
-build downloads the file.
+Choose **File → Export Schematic PDF…** to export all sheets. To export
+one sheet from a multi-sheet project, open it in the Schematic workspace
+first, then select its name under **Sheets** in the export dialog. From
+PCB Layout, the dialog omits **Sheets** and exports every sheet.
+
+**Print in** selects black and white or colour. In a project with assembly
+variants, **Build** chooses which one to print. The save dialog opens in
+the project folder. The browser downloads the PDF directly.
 
 ## Command
 
@@ -21,6 +24,10 @@ or `<project>-<sheet>.pdf` for one sheet, with the variant's name at the end), `
 and the number of `pages`. The caller writes the file. The command also runs in
 a `--read-only` session. It is refused when a sheet has no paper, and when the
 variant has entries that no longer fit the project.
+
+Live MCP replies are limited to 16 MiB, including base64 encoding and the
+reply envelope. If the command returns `cap_exceeded`, export one sheet at
+a time with `sheet` or save the PDF from the desktop export dialog.
 
 ## Engine API
 
