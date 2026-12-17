@@ -51,12 +51,15 @@ The Library workspace and Parts Catalog read the same verified native records.
 On placement, the project records each definition's origin, exact commit, folder,
 file and fingerprints. **Refresh** fetches a new offer, not a project edit. Review
 project updates separately. The last snapshot reopens from the personal OS cache
-without contacting the remote. A moved tag, unverifiable branch advance, changed
+without contacting the remote. Cached sources that need another registration are
+retried after a provider loads. Each registration remembers up to 8,192 distinct
+revision fingerprints, including records omitted by later commits. A full history
+refuses new revisions rather than forgetting old ones. A moved tag, unverifiable branch advance, changed
 revision, local cache edit or failed fetch does not replace a working library.
 **Remove** unregisters it without modifying a checkout. Only native JSON records
 are fetched into the snapshot, not external model or image payloads.
 
-Use **Cancel fetch** during acquisition. Live MCP clients use `app.library_source`
+Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients use `app.library_source`
 with `action: git`, `origin`, `reference` and optional `folder`; use `refresh` with
 the source ID or `cancel_git` to stop the active fetch. Follow `inspect_editor.library_git`
 and `library.list_sources`. One worker reads at most 128 levels of Git history,

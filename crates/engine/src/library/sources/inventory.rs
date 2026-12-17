@@ -133,6 +133,7 @@ impl Inventory {
     /// Returns the inventory error if saved definitions conflict.
     pub fn for_browser(project: &Project) -> Result<Self, String> {
         let mut inventory = Self::from_project(project)?;
+        inventory.validate_git_pins(&project.local_library)?;
         let mut library = "kicad-import".to_owned();
         let mut suffix = 0;
         while inventory.entries.keys().any(|key| key.library == library) {

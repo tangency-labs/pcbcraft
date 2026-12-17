@@ -79,8 +79,13 @@ impl Catalog {
         let Ok(inventory) = Inventory::from_project(next) else {
             return;
         };
-        let mut pins: BTreeMap<_, _> =
-            next.local_library.git_pins.iter().filter(|p| inventory.item(&p.key).is_some()).map(|p| (p.key.clone(), p.clone())).collect();
+        let mut pins: BTreeMap<_, _> = next
+            .local_library
+            .git_pins
+            .iter()
+            .filter(|p| inventory.item_digest(&p.key).as_ref() == Some(&p.definition_sha256))
+            .map(|p| (p.key.clone(), p.clone()))
+            .collect();
         let prior = before.and_then(|p| Inventory::from_project(p).ok());
         for entry in inventory.entries() {
             let key = &entry.item.key;
@@ -205,10 +210,14 @@ impl Inventory {
         Ok(())
     }
 
-    pub(super) fn load_local(&mut self, local: &LocalLibrary) -> Result<(), String> {
+    pub(super) fn validate_git_pins(&self, local: &LocalLibrary) -> Result<(), String> {
         if local.git_pins.iter().any(|pin| self.item_digest(&pin.key).as_ref() != Some(&pin.definition_sha256)) {
             return Err("Git provenance does not match the project definition.".into());
         }
+        Ok(())
+    }
+
+    pub(super) fn load_local(&mut self, local: &LocalLibrary) -> Result<(), String> {
         if local.items.is_empty() {
             return Ok(());
         }
