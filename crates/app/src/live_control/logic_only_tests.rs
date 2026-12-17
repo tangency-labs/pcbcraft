@@ -1,0 +1,94 @@
+//! Live requests on logic-only passes, the only passes eframe runs for a minimized, hidden or
+//! fully covered window.
+use super::*;
+use pcbcraft_engine::{PLACE_RESISTOR, command_api::COMMAND_API_VERSION};
+use pcbcraft_mcp::{Backend, live::Remote};
+
+/// Send `command` over the real socket and let only the logic-only tick serve the editor side.
+fn execute_unpainted(app: &mut PcbApp, ctx: &egui::Context, command: &'static str, params: Value) -> Result<Value, Failure> {
+    let endpoint = app.live_control.as_ref().unwrap();
+    let mut bridge = Remote::new(endpoint.port(), endpoint.secret()).unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            bridge.execute(json!({"command":command,"params":params,"inspect":false,"version":COMMAND_API_VERSION})).map(|(value, _)| value)
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline, "the live request got no answer");
+            let now = app.autosave.now();
+            app.native_project_tick(ctx, now);
+            thread::yield_now();
+        }
+        worker.join().unwrap()
+    })
+}
+
+/// Edits are answered without a painted frame; UI input gets a typed refusal at once, and the
+/// one-slot queue stays free for the next request instead of answering `busy`.
+#[test]
+fn logic_only_pass_answers_edits_and_refuses_ui_input() {
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+
+    let revision = app.session.revision();
+    execute_unpainted(&mut app, &ctx, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
+    assert_eq!(app.session.revision(), revision + 1);
+
+    let refused = execute_unpainted(&mut app, &ctx, "ui.key", json!({"window":0,"key":"W"})).unwrap_err();
+    assert_eq!(refused.code(), "unavailable", "{}", refused.message());
+    assert_eq!(refused.details()["blocker"], "window_not_visible", "{}", refused.message());
+
+    let revision = app.session.revision();
+    execute_unpainted(&mut app, &ctx, PLACE_RESISTOR, json!({"x_nm":5_080_000,"y_nm":0,"expected_revision":revision})).unwrap();
+    assert_eq!(app.session.revision(), revision + 1);
+}
+
+/// Tick only logic-only passes until `done`, as eframe does for a hidden window.
+fn tick_unpainted(app: &mut PcbApp, ctx: &egui::Context, done: impl Fn(&PcbApp) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !done(app) {
+        assert!(Instant::now() < deadline, "no logic-only pass finished the work");
+        let now = app.autosave.now();
+        app.native_project_tick(ctx, now);
+        thread::yield_now();
+    }
+}
+
+/// A library folder added while hidden is installed without waiting for a painted frame.
+#[test]
+fn logic_only_pass_installs_added_library_source() {
+    let root = tempfile::tempdir().unwrap();
+    for (path, text) in [
+        ("library.json", include_str!("../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../examples/native-parts/parts/resistor.json")),
+    ] {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("hidden-parts".into(), root.path().to_str().unwrap().into(), &ctx, generation).unwrap();
+    tick_unpainted(&mut app, &ctx, |app| !app.library_sources.busy());
+    assert_eq!(app.library_sources.statuses["hidden-parts"], "Available");
+}
+
+/// A refill asked for over live MCP while hidden is published without a painted frame.
+#[test]
+fn logic_only_pass_publishes_zone_refill() {
+    let mut h = crate::tests::fill_harness();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+    let target = app.views.active.board.target.unwrap();
+    let answer = execute_unpainted(app, &ctx, pcbcraft_engine::REFILL_ZONES, json!({"board":target.board})).unwrap();
+    assert_eq!(answer["zone_fill"]["result"]["state"], "pending", "{answer}");
+    tick_unpainted(app, &ctx, |app| app.session.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"] != "pending");
+    assert_eq!(app.session.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"], "ready");
+}

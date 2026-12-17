@@ -11,6 +11,23 @@ release workflows reuse the same packaging jobs.
 | Windows x64 | Portable ZIP with `pcbcraft.exe` and `pcbcraft-cli.exe`, built with MSVC |
 | macOS Apple silicon | DMG with `PCBCraft.app` and its bundled CLI |
 
+The desktop package shares one engine between the editor and CLI. Keep
+`pcbcraft-cli` beside the editor when moving a portable installation. It runs
+the adjacent editor with `--cli` before window initialization. For a headless
+installation without the editor, download the separate archive ending in
+`-cli.tar.gz` on Linux or `-cli.zip` on Windows. A standalone macOS `-cli.zip`
+is available only when Developer ID signing and notarization succeed for the
+CLI itself. For ad-hoc builds, use the CLI inside the app bundle. Extract
+standalone archives to their own directory to keep the two commands separate.
+If a Windows supervisor disallows nested jobs, use the standalone CLI so the
+supervisor controls the process doing the work directly. On macOS a failed
+standalone signing or notarization check omits only the optional ZIP.
+
+Linux packaging strips the staged binaries and keeps the original Cargo outputs
+intact. The desktop workflow retains matching Linux symbols in a separate
+`symbols-` artifact for 14 days. Use the artifact from the same workflow run
+when investigating a crash.
+
 Each download group includes `SHA256SUMS.txt`. Packages include the build
 revision and the project and dependency notices. The packaging check runs the
 CLI and opens the checkout's Sensor Node fixture in a read-only session. macOS
@@ -32,6 +49,10 @@ make `pcbcraft` and `pcbcraft-cli` available on `PATH`. Editor windows use the
 app ID `io.tangencylabs.pcbcraft`, the desktop entry's name, so task managers
 show that icon and pin the installed launcher. To use the tarball, extract it and run
 `./pcbcraft` from the extracted directory.
+
+The title bar, browser favicon and packaged icons use the approved PCBcraft
+green/gold board-stack logo. The macOS bundle includes its ICNS. Artwork sources
+and regeneration instructions are in [the branding guide](../../assets/branding/README.md).
 
 After moving `PCBCraft.app` to Applications, you can run the macOS CLI directly
 from the app bundle.
@@ -100,13 +121,13 @@ editor in `target/debug/pcbcraft.exe`. Check startup both without arguments
 optimizations can hide excess stack use in the debug startup path.
 
 Run on the target platform with Rust, Cargo, and Python 3.11 or newer. Linux
-also needs `readelf` from binutils and nFPM. macOS needs the Xcode command-line
+also needs `readelf` and `strip` from binutils and nFPM. macOS needs the Xcode command-line
 tools. Set the macOS deployment target to
 match [the bundle packaging script](../../packaging/macos/package.sh) before
 building on macOS.
 
 ```sh
-cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-appimage
+cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle -p pcbcraft-appimage
 python3 -B scripts/package-desktop.py linux-x86_64 --bin-dir target/release --output dist/preview
 ```
 
