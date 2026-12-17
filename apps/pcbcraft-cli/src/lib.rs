@@ -95,8 +95,7 @@ fn usage() -> String {
 }
 
 /// Dispatch the CLI and report file or server errors on stderr.
-fn main() -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+pub fn run(args: Vec<OsString>) -> ExitCode {
     let result = match args.as_slice() {
         [command, source, destination] if command == "convert" => {
             let destination = Path::new(destination);
