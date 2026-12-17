@@ -785,7 +785,8 @@ making the last hatched zone solid returns the board to the format its other rec
 Boards with [waived findings](../pcb/waivers.md) use `pcbcraft-board/95` and a `waivers` array in
 UUID order. Each record has its `id`, the finding's `kind`, the sorted `items` it names, the
 accepted `measure` (`value` and `limit` in nanometres, or numbers of spokes for `thermal_spokes`;
-`parallel_run` adds the `gap_limit` in nanometres and `thermal_spokes` the zone `layer` UUID),
+`parallel_run` adds the `gap_limit` in nanometres, `thermal_spokes` the zone `layer` UUID and
+`edge_clearance` `crosses: true` when the copper crossed the Board Outline),
 the position `at` and the `reason`. `measure` is omitted for kinds that measure nothing. A record
 may name objects that are no longer on the board; the design check reports it as stale. Format 95
 accepts every format 94 record, each optional, hatched zones, pair members, parallel run limits and QR codes included, and

@@ -1288,7 +1288,7 @@ impl BoardView<'_> {
                     at: edge_marker(edges, &item.contour).unwrap_or(item.at),
                     items: vec![item.name.clone()],
                     nets: Vec::new(),
-                    measure: Some(Measure::new(distance, rules.edge_clearance_nm)),
+                    measure: Some(Measure { crosses, ..Measure::new(distance, rules.edge_clearance_nm) }),
                 });
             }
         }

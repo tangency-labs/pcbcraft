@@ -721,6 +721,7 @@ fn starved_thermals<'a>(view: BoardView<'_>, (zone, layer): (&Zone, Uuid), pads:
                     limit: MIN_THERMAL_SPOKES as i64,
                     gap_limit: None,
                     layer: Some(layer),
+                    crosses: false,
                 }),
             });
         }

@@ -29198,6 +29198,9 @@
               "measure": {
                 "additionalProperties": false,
                 "properties": {
+                  "crosses": {
+                    "type": "boolean"
+                  },
                   "gap_limit": {
                     "type": "integer"
                   },

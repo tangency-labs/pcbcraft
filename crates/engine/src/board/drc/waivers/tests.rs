@@ -169,7 +169,7 @@ fn unmeasured_findings_are_matched_by_position_and_one_at_a_time() {
     let overlap = waiver(Kind::CourtyardOverlap, None);
     assert_eq!(overlap.covers(&violation(Kind::CourtyardOverlap, TOLERANCE_NM, None)), Ok(()));
     assert_eq!(overlap.covers(&violation(Kind::CourtyardOverlap, TOLERANCE_NM + 1, None)), Err(Stale::Moved));
-    let spokes = |value| Some(Measure { value, limit: 2, gap_limit: None, layer: None });
+    let spokes = |value| Some(Measure { value, limit: 2, gap_limit: None, layer: None, crosses: false });
     let thermal = waiver(Kind::ThermalSpokes, spokes(1));
     assert_eq!(thermal.covers(&violation(Kind::ThermalSpokes, 5 * MM, spokes(1))), Ok(()));
     assert_eq!(thermal.covers(&violation(Kind::ThermalSpokes, 0, spokes(0))), Err(Stale::Worse), "a spoke is never rounding");
@@ -178,7 +178,7 @@ fn unmeasured_findings_are_matched_by_position_and_one_at_a_time() {
     assert!(applied.take(violation(Kind::CourtyardOverlap, 0, None)).is_none());
     assert!(applied.take(violation(Kind::CourtyardOverlap, 0, None)).is_some(), "a second finding counts");
 
-    assert!(violation(Kind::Clearance, 0, Some(Measure { value: 1, limit: 2, gap_limit: None, layer: None })).can_be_waived());
+    assert!(violation(Kind::Clearance, 0, Some(Measure { value: 1, limit: 2, gap_limit: None, layer: None, crosses: false })).can_be_waived());
     assert!(!violation(Kind::Clearance, 0, None).can_be_waived(), "zone copper spacing has no value to compare");
     assert!(!violation(Kind::UnsupportedGeometry, 0, None).can_be_waived());
 }
@@ -237,7 +237,7 @@ fn a_waiver_keeps_the_pad_override_marker_across_a_reopen() {
 fn the_tightest_covering_waiver_is_used() {
     let at = Point { x_nm: 0, y_nm: 0 };
     let items = vec!["footprint-1:1".to_owned()];
-    let measure = |value| Some(Measure { value, limit: 100_000, gap_limit: None, layer: None });
+    let measure = |value| Some(Measure { value, limit: 100_000, gap_limit: None, layer: None, crosses: false });
     let waiver = |id, value| Waiver {
         id: Uuid::from_u128(id),
         kind: Kind::AnnularRing,
@@ -261,7 +261,7 @@ fn the_tightest_covering_waiver_is_used() {
 #[test]
 fn a_parallel_run_waiver_follows_its_gap_limit() {
     let at = Point { x_nm: 0, y_nm: 0 };
-    let measure = |gap| Some(Measure { value: 10 * MM, limit: 5 * MM, gap_limit: Some(gap), layer: None });
+    let measure = |gap| Some(Measure { value: 10 * MM, limit: 5 * MM, gap_limit: Some(gap), layer: None, crosses: false });
     let items = vec!["a".to_owned(), "b".to_owned()];
     let waiver =
         Waiver { id: Uuid::from_u128(1), kind: Kind::ParallelRun, items: items.clone(), measure: measure(300_000), at, reason: "Accepted".into() };
@@ -271,13 +271,42 @@ fn a_parallel_run_waiver_follows_its_gap_limit() {
     assert_eq!(waiver.covers(&finding(400_000)), Err(Stale::LimitChanged));
 }
 
+/// An edge clearance waiver for copper that touches the Board Outline does not accept the same
+/// copper crossing it, though both measure a gap of zero; a crossing waiver accepts contact.
+#[test]
+fn an_edge_contact_waiver_does_not_cover_a_crossing() {
+    let at = Point { x_nm: 0, y_nm: 0 };
+    let measure = |crosses| Some(Measure { crosses, ..Measure::new(0., 500_000) });
+    let items = vec!["footprint-1:1".to_owned()];
+    let waiver = |crosses| Waiver {
+        id: Uuid::from_u128(1),
+        kind: Kind::EdgeClearance,
+        items: items.clone(),
+        measure: measure(crosses),
+        at,
+        reason: "Accepted".into(),
+    };
+    let finding = |crosses| Violation {
+        kind: Kind::EdgeClearance,
+        message: String::new(),
+        at,
+        items: items.clone(),
+        nets: Vec::new(),
+        measure: measure(crosses),
+    };
+    assert_eq!(waiver(false).covers(&finding(false)), Ok(()));
+    assert_eq!(waiver(false).covers(&finding(true)), Err(Stale::Worse));
+    assert_eq!(waiver(true).covers(&finding(true)), Ok(()));
+    assert_eq!(waiver(true).covers(&finding(false)), Ok(()));
+}
+
 /// A thermal spoke waiver accepts the finding on its own zone layer only, so the same pad starved
 /// on another layer of a multi-layer zone still counts.
 #[test]
 fn a_thermal_waiver_keeps_to_its_layer() {
     let at = Point { x_nm: 0, y_nm: 0 };
     let [inner, outer] = [Uuid::from_u128(10), Uuid::from_u128(11)];
-    let measure = |layer| Some(Measure { value: 1, limit: 2, gap_limit: None, layer: Some(layer) });
+    let measure = |layer| Some(Measure { value: 1, limit: 2, gap_limit: None, layer: Some(layer), crosses: false });
     let items = vec!["footprint-1:1".to_owned(), Uuid::from_u128(20).to_string()];
     let waiver =
         Waiver { id: Uuid::from_u128(1), kind: Kind::ThermalSpokes, items: sorted(&items), measure: measure(inner), at, reason: "Accepted".into() };

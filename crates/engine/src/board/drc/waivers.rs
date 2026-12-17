@@ -45,12 +45,17 @@ pub struct Measure {
     /// reports a pad once per layer, and a waiver accepts the finding on its own layer only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<Uuid>,
+    /// For `edge_clearance`, whether the copper crosses the Board Outline. Both touching the
+    /// outline and crossing it measure a gap of zero, so a waiver for contact does not accept a
+    /// crossing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crosses: bool,
 }
 
 impl Measure {
     /// Round a measured length; contact and overlap may be negative.
     pub(in crate::board) fn new(value_nm: f64, limit_nm: i64) -> Self {
-        Self { value: value_nm.round() as i64, limit: limit_nm, gap_limit: None, layer: None }
+        Self { value: value_nm.round() as i64, limit: limit_nm, gap_limit: None, layer: None, crosses: false }
     }
 
     /// How far the value is from the limit, whichever side of it is allowed.
@@ -217,11 +222,13 @@ impl Waiver {
         self.kind == kind && self.items == items && self.measure.and_then(|measure| measure.layer) == layer
     }
 
-    /// Whether the waiver covers the finding as it is now, or why not.
+    /// Whether the waiver covers the finding as it is now, or why not. A finding that crosses
+    /// the Board Outline is worse than an accepted one that only reached it.
     fn covers(&self, finding: &Violation) -> Result<(), Stale> {
         let slack = if self.kind == Kind::ThermalSpokes { 0 } else { TOLERANCE_NM };
         match (self.measure, finding.measure) {
             (Some(accepted), Some(now)) if accepted.limit != now.limit || accepted.gap_limit != now.gap_limit => Err(Stale::LimitChanged),
+            (Some(accepted), Some(now)) if now.crosses && !accepted.crosses => Err(Stale::Worse),
             (Some(accepted), Some(now)) if now.miss() > accepted.miss().saturating_add(slack) => Err(Stale::Worse),
             (Some(_), Some(_)) => Ok(()),
             (None, None) => {
@@ -410,7 +417,7 @@ pub(crate) fn finding_schema() -> Value {
             "kind":{"enum":kinds},
             "items":{"type":"array","minItems":1,"maxItems":MAX_ITEMS,"items":{"type":"string","minLength":1,"maxLength":MAX_ITEM_LEN}},
             "at":{"type":"object","required":["x_nm","y_nm"],"additionalProperties":false,"properties":{"x_nm":length,"y_nm":length}},
-            "measure":{"type":"object","required":["value","limit"],"additionalProperties":false,"properties":{"value":length,"limit":length,"gap_limit":length,"layer":uuid}}
+            "measure":{"type":"object","required":["value","limit"],"additionalProperties":false,"properties":{"value":length,"limit":length,"gap_limit":length,"layer":uuid,"crosses":{"type":"boolean"}}}
     }})
 }
 

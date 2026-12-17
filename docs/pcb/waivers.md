@@ -61,7 +61,9 @@ Rules, areas and electrical rule check findings cannot be waived.
 lists them in `waived`, with the `waiver` UUID, the `reason` and the `finding`, and lists stale
 waivers in `stale_waivers` with their `status`. Both are omitted when empty. Findings that compare a
 value with a limit have a `measure` with `value` and `limit` in nanometres, or numbers of spokes for
-`thermal_spokes`. A `parallel_run` measure also has the `gap_limit`, and a `thermal_spokes` measure
-the zone `layer`.
+`thermal_spokes`. A `parallel_run` measure also has the `gap_limit`, a `thermal_spokes` measure
+the zone `layer`, and an `edge_clearance` measure `crosses: true` when the copper crosses the Board
+Outline. Touching the outline and crossing it both measure zero, so a waiver for contact does not
+accept a crossing.
 
 The checks that run while moving, placing or routing ignore waivers.
