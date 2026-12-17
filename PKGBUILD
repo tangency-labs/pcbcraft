@@ -57,14 +57,14 @@ build() {
     # This also keeps the cache between builds.
     export CARGO_TARGET_DIR="${PCBCRAFT_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pcbcraft-target}"
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
-    nice -n 10 cargo build --release --locked -p pcbcraft -p pcbcraft-cli
+    nice -n 10 cargo build --release --locked -p pcbcraft -p pcbcraft-cli-bundle
 }
 
 package() {
     cd "$startdir"
     local t="${PCBCRAFT_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pcbcraft-target}/release"
     install -Dm755 "$t/pcbcraft"     "$pkgdir/usr/bin/pcbcraft"
-    install -Dm755 "$t/pcbcraft-cli" "$pkgdir/usr/bin/pcbcraft-cli"
+    install -Dm755 "$t/pcbcraft-cli-bundle" "$pkgdir/usr/bin/pcbcraft-cli"
     install -Dm644 packaging/linux/io.tangencylabs.pcbcraft.desktop \
         "$pkgdir/usr/share/applications/io.tangencylabs.pcbcraft.desktop"
     install -Dm644 crates/app/assets/icon/io.tangencylabs.pcbcraft.svg \

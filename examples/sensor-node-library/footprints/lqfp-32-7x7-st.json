@@ -1,0 +1,494 @@
+{
+  "format": "pcbcraft-footprint/1",
+  "library": "sensor-demo",
+  "id": "lqfp-32-7x7-st",
+  "revision": 1,
+  "name": "LQFP32 7x7 mm, 0.8 mm pitch (ST)",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "https://www.st.com/resource/en/datasheet/stm32g031k8.pdf",
+    "locator": "DS12992 Rev 4, 20-Jun-2025, p.109 Fig. 44 (LQFP32 footprint example): pitch 0.8, pad width 0.45, pad length 1.2 REF, inner span 7.4 and outer span 9.8 taken as printed; body 7.00 BSC from p.107 Table 78. Derived: pad centre offset 4.3 = (7.4 + 9.8) / 4 (opposite rows 8.6 apart). Numbering from Fig. 7 p.33 (top view): pin 1 top of the left side, counter-clockwise. Original rounded corners (radius 25% of the shorter pad side), fabrication outline, courtyard (body and pads expanded 0.25 mm), silkscreen centrelines and pin-1 mark are library choices, not manufacturer data."
+  },
+  "pads": [
+    {
+      "number": "1",
+      "center": {
+        "x_nm": -4300000,
+        "y_nm": -2800000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "2",
+      "center": {
+        "x_nm": -4300000,
+        "y_nm": -2000000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "3",
+      "center": {
+        "x_nm": -4300000,
+        "y_nm": -1200000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "4",
+      "center": {
+        "x_nm": -4300000,
+        "y_nm": -400000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "5",
+      "center": {
+        "x_nm": -4300000,
+        "y_nm": 400000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "6",
+      "center": {
+        "x_nm": -4300000,
+        "y_nm": 1200000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "7",
+      "center": {
+        "x_nm": -4300000,
+        "y_nm": 2000000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "8",
+      "center": {
+        "x_nm": -4300000,
+        "y_nm": 2800000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "9",
+      "center": {
+        "x_nm": -2800000,
+        "y_nm": 4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "10",
+      "center": {
+        "x_nm": -2000000,
+        "y_nm": 4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "11",
+      "center": {
+        "x_nm": -1200000,
+        "y_nm": 4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "12",
+      "center": {
+        "x_nm": -400000,
+        "y_nm": 4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "13",
+      "center": {
+        "x_nm": 400000,
+        "y_nm": 4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "14",
+      "center": {
+        "x_nm": 1200000,
+        "y_nm": 4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "15",
+      "center": {
+        "x_nm": 2000000,
+        "y_nm": 4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "16",
+      "center": {
+        "x_nm": 2800000,
+        "y_nm": 4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "17",
+      "center": {
+        "x_nm": 4300000,
+        "y_nm": 2800000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "18",
+      "center": {
+        "x_nm": 4300000,
+        "y_nm": 2000000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "19",
+      "center": {
+        "x_nm": 4300000,
+        "y_nm": 1200000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "20",
+      "center": {
+        "x_nm": 4300000,
+        "y_nm": 400000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "21",
+      "center": {
+        "x_nm": 4300000,
+        "y_nm": -400000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "22",
+      "center": {
+        "x_nm": 4300000,
+        "y_nm": -1200000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "23",
+      "center": {
+        "x_nm": 4300000,
+        "y_nm": -2000000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "24",
+      "center": {
+        "x_nm": 4300000,
+        "y_nm": -2800000
+      },
+      "width_nm": 1200000,
+      "height_nm": 450000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "25",
+      "center": {
+        "x_nm": 2800000,
+        "y_nm": -4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "26",
+      "center": {
+        "x_nm": 2000000,
+        "y_nm": -4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "27",
+      "center": {
+        "x_nm": 1200000,
+        "y_nm": -4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "28",
+      "center": {
+        "x_nm": 400000,
+        "y_nm": -4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "29",
+      "center": {
+        "x_nm": -400000,
+        "y_nm": -4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "30",
+      "center": {
+        "x_nm": -1200000,
+        "y_nm": -4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "31",
+      "center": {
+        "x_nm": -2000000,
+        "y_nm": -4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    },
+    {
+      "number": "32",
+      "center": {
+        "x_nm": -2800000,
+        "y_nm": -4300000
+      },
+      "width_nm": 450000,
+      "height_nm": 1200000,
+      "rotation": 0,
+      "shape": "rounded_rectangle",
+      "copper": "component_side",
+      "corner_radius_nm": 112500
+    }
+  ],
+  "graphics": [
+    {
+      "purpose": "fabrication",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 0
+      },
+      "width_nm": 7000000,
+      "height_nm": 7000000,
+      "rotation": 0
+    },
+    {
+      "purpose": "courtyard",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 0
+      },
+      "width_nm": 10300000,
+      "height_nm": 10300000,
+      "rotation": 0
+    }
+  ],
+  "reference": "pcbcraft-technical-1",
+  "silkscreen": [
+    {
+      "points": [
+        {
+          "x_nm": -3370000,
+          "y_nm": -3370000
+        },
+        {
+          "x_nm": 3370000,
+          "y_nm": -3370000
+        },
+        {
+          "x_nm": 3370000,
+          "y_nm": 3370000
+        },
+        {
+          "x_nm": -3370000,
+          "y_nm": 3370000
+        }
+      ],
+      "closed": true
+    },
+    {
+      "points": [
+        {
+          "x_nm": -5800000,
+          "y_nm": -3100000
+        },
+        {
+          "x_nm": -5300000,
+          "y_nm": -2800000
+        },
+        {
+          "x_nm": -5800000,
+          "y_nm": -2500000
+        }
+      ],
+      "closed": true
+    }
+  ]
+}
