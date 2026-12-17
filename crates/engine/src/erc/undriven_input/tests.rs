@@ -339,18 +339,18 @@ fn multiple_undriven_nets_are_reported_once_each_in_deterministic_order() {
 /// receiver on the parent sheet.
 #[test]
 fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
-    let mut session = Session::default();
-    session.apply("project.new", &json!({})).unwrap();
+    let mut session = session_with_pin_library();
     let parent = session.project().unwrap().sheet_target();
 
-    apply(&mut session, PLACE_SYMBOL, json!({"sheet": parent.id(), "definition": "op-amp", "x_nm": 0, "y_nm": 0}));
+    // A single-pin receiver keeps the wire clear of incidental pin contacts.
+    place_pin(&mut session, ElectricalType::Input, 0, 0);
     apply(&mut session, CREATE_CHILD, json!({"sheet": parent.id(), "name": "DriverSheet", "x_nm": 38_100_000, "y_nm": 0}));
     let child = session.project().unwrap().sheets().nth(1).unwrap().target;
     apply(&mut session, ADD_LABEL, json!({"sheet": child.id(), "name": "SIG", "direction": "output", "x_nm": 0, "y_nm": 0}));
 
     let label_id = session.project().unwrap().for_sheet(child).unwrap().labels[0].id;
     let parent_view = session.project().unwrap().for_sheet(parent).unwrap();
-    let parent_input = parent_view.symbols()[0].terminals()[0]; // op-amp "+" (input)
+    let parent_input = parent_view.symbols()[0].terminals()[0];
     let sheet_pin = WireEndpoint::SheetPin(label_id);
     let from = parent_view.terminal_position(parent_input).unwrap();
     let to = parent_view.endpoint_position(sheet_pin).unwrap();
@@ -365,7 +365,7 @@ fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
     let before = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(before.total_findings, 1);
     assert_eq!(before.findings[0].total_receivers, 1);
-    assert_eq!(before.findings[0].receivers[0].target.terminal, "+");
+    assert_eq!(before.findings[0].receivers[0].target.terminal, "1");
 
     // Place an op-amp on the child sheet and wire its OUT (output) pin to the hierarchical label.
     apply(&mut session, PLACE_SYMBOL, json!({"sheet": child.id(), "definition": "op-amp", "x_nm": 25_400_000, "y_nm": 0}));
@@ -384,6 +384,27 @@ fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
     // The child-sheet output now drives the parent-sheet input.
     let after = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(after.total_findings, 0);
+}
+
+/// A high-fan-out net retains exact totals even when receiver details are capped.
+#[test]
+fn fan_out_caps_details_but_checks_drivers_beyond_the_cap() {
+    let mut session = session_with_pin_library();
+    let mut previous = place_pin(&mut session, ElectricalType::Input, 0, 0);
+    for i in 1..=MAX_PINS_PER_FINDING {
+        let next = place_pin(&mut session, ElectricalType::Input, i as i64 * 5_080_000, 0);
+        connect(&mut session, &previous, "1", &next, "1");
+        previous = next;
+    }
+    let report = session.project().unwrap().check_undriven_inputs(session.revision());
+    assert_eq!(report.total_findings, 1);
+    let finding = &report.findings[0];
+    assert_eq!(finding.total_receivers, MAX_PINS_PER_FINDING + 1);
+    assert_eq!(finding.receivers.len(), MAX_PINS_PER_FINDING);
+    assert!(finding.receivers_truncated);
+    let driver = place_pin(&mut session, ElectricalType::PowerOut, (MAX_PINS_PER_FINDING as i64 + 1) * 5_080_000, 0);
+    connect(&mut session, &previous, "1", &driver, "1");
+    assert_eq!(session.project().unwrap().check_undriven_inputs(session.revision()).total_findings, 0);
 }
 
 /// Exhaustively verify driver and receiver classification across all 11 electrical types.
