@@ -90,6 +90,7 @@ pub(super) fn build(d: &mut Demo) -> Result<(), Box<dyn Error>> {
     route(s, f, 200_000, p("U2.2")?, &[(-11.6, -6.325), (-12.25, -5.675)], p("U2.6")?)?;
     route(s, f, 250_000, mm(-14.6, -7.), &[(-14.6, -1.5)], p("C7.1")?)?;
     route(s, f, 250_000, p("C7.1")?, &[(-14.6, 0.2), (-18.08, 3.68)], p("J3.1")?)?;
+    // Extend 0.5 mm beyond the board so the edge clearance clips the fill around the rounded corners.
     // Direct ground connections avoid starved thermals at the USB shell.
     s.apply(
         "pcb.add_zone",
@@ -101,7 +102,7 @@ pub(super) fn build(d: &mut Demo) -> Result<(), Box<dyn Error>> {
                 "remove_unconnected_islands": true
             },
             "target": {"kind":"derived", "anchor":g["anchor"]},
-            "points": [mm(-20.,-13.),mm(20.,-13.),mm(20.,13.),mm(-20.,13.)],
+            "points": [mm(-21.5,-14.5),mm(21.5,-14.5),mm(21.5,14.5),mm(-21.5,14.5)],
             "expected_revision": s.revision()
         }),
     )?;

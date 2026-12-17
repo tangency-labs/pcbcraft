@@ -215,7 +215,16 @@ fn complete_demo_has_no_unrouted_or_design_rule_findings() {
     session.open_snapshot(project);
     session.apply("pcb.refill_zones", &json!({})).unwrap();
     let project = session.snapshot().unwrap();
-    let ratsnest = project.board_view(target).unwrap().ratsnest().unwrap();
+    let view = project.board_view(target).unwrap();
+    let fill = view.filled_zones().unwrap().unwrap();
+    assert_eq!(fill.zones.len(), 2);
+    // Sample the clear stretch below the USB connector, either side of the 0.3 mm edge clearance.
+    for zone in &fill.zones {
+        let copper_at = |x| zone.islands.iter().any(|island| island.region.contains([x, 8_000_000]).unwrap() == Some(true));
+        assert!(copper_at(20_600_000), "ground pour stops short on {}", zone.layer);
+        assert!(!copper_at(20_800_000), "ground pour enters edge clearance on {}", zone.layer);
+    }
+    let ratsnest = view.ratsnest().unwrap();
     assert_eq!(ratsnest.terminal_count, 84);
     assert!(ratsnest.missing.is_empty());
     assert!(ratsnest.lines.is_empty());
