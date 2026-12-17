@@ -46,7 +46,9 @@ pub fn preference(options: &[OsString]) -> Option<Option<Side>> {
 /// Errors name the input that cannot be read, say why the copies cannot be merged, or report a
 /// failed write, which leaves `output` as it was: a new folder is written under a hidden name
 /// beside it and renamed into place when complete, and a replaced package is published as the
-/// editor saves it, under its writer lock and with its permissions.
+/// editor saves it, under its writer lock and with its permissions. The exception is a new
+/// package whose parent folder cannot be synced after it is published: the error is returned
+/// and the package stays at `output`, so a second run refuses it until it is removed.
 pub fn merge([base, ours, theirs]: [&Path; 3], output: &Path, prefer: Option<Side>) -> Result<Outcome, String> {
     let replaced = replaced_package(ours, output)?;
     let our_documents = match &replaced {
@@ -131,7 +133,9 @@ impl Package {
 
 /// Write `project` as a new project folder at the unused `output`. It is written into a hidden
 /// folder beside `output` and renamed into place only when complete, so a failure leaves no
-/// `output`; the hidden folder is removed in either case. Refused when `output` appeared meanwhile.
+/// `output`; the hidden folder is removed in either case. Refused when `output` appeared
+/// meanwhile, even as an empty folder, where the platform renames without replacing; see
+/// [`conversion::publish_folder`].
 fn create_folder(project: Arc<Project>, output: &Path) -> Result<(), String> {
     let failed = |error: std::io::Error| format!("could not write {}: {error}", output.display());
     let name = output.file_name().ok_or_else(|| format!("{} has no folder name", output.display()))?;
@@ -142,10 +146,13 @@ fn create_folder(project: Arc<Project>, output: &Path) -> Result<(), String> {
     fs::create_dir(&stage).map_err(failed)?;
     let staged = stage.join(name);
     let written = conversion::create(project, &staged, Encoding::Json).and_then(|()| {
-        if fs::symlink_metadata(output).is_ok() {
-            return Err(format!("{} already exists; choose an unused output", output.display()));
-        }
-        fs::rename(&staged, output).map_err(failed)?;
+        conversion::publish_folder(&staged, output).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("{} already exists; choose an unused output", output.display())
+            } else {
+                failed(error)
+            }
+        })?;
         // Make the rename durable where a folder can be synced; a failure here loses nothing.
         #[cfg(unix)]
         let _ = fs::File::open(output.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new(".")))

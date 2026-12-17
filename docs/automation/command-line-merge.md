@@ -10,8 +10,14 @@ pcbcraft-cli merge BASE OURS THEIRS OUTPUT [--ours|--theirs]
 They are read without a lock and never changed. `OUTPUT` is a new `.pc` package or a new project
 folder. It may also name the package `OURS`, which is then replaced.
 
-A failed write leaves `OUTPUT` as it was. A new folder is written under a hidden name beside it
-and renamed into place when it is complete. A replaced package is saved as the editor saves it:
+A failed write leaves `OUTPUT` as it was, with one exception below. A new folder is written under a
+hidden name beside it and renamed into place when it is complete. On Linux and macOS that rename
+refuses an `OUTPUT` that another program created during the merge, even an empty folder; on other
+Unix systems, and on filesystems without a no-replace rename, a short window remains in which an
+empty folder is replaced. A new package is written beside `OUTPUT` and published without replacing
+anything. If its parent folder cannot be synced after that, the command exits with status 1 while
+the new package stays at `OUTPUT`; check or delete it before running the merge again, which
+otherwise refuses the existing output. A replaced package is saved as the editor saves it:
 under its writer lock, `.<name>.pcbcraft-lock` beside it, and with its permissions. While another
 program holds that lock, or when the package changed during the merge, the merge is refused and
 can be run again.
