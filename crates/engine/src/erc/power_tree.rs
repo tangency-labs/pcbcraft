@@ -78,6 +78,7 @@ pub struct NetClassRef {
 pub enum VoltageSource {
     AuthoredOnNet,
     AuthoredOnNetClass { classes: Vec<NetClassRef> },
+    AuthoredOnNetAndClasses { classes: Vec<NetClassRef> },
 }
 
 /// Reference target of an authored working voltage.
@@ -234,6 +235,8 @@ pub struct ConverterBranch {
     pub value: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub do_not_populate: bool,
+    /// Later inputs link to the canonical converter by component ID instead of repeating its outputs.
+    pub shared_reference: bool,
     pub input_terminals: Vec<TerminalPin>,
     pub output_terminals: Vec<RailTerminalPin>,
     pub outputs: Vec<PowerTreeNode>,
@@ -262,6 +265,8 @@ pub struct PowerTreeNode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnresolvedKind {
+    MissingPowerRole,
+    DisconnectedPowerTerminal,
     MissingPowerDriver,
     MissingRuleVoltage,
     ConflictingClassRuleVoltages,
@@ -296,7 +301,7 @@ pub struct UnresolvedItem {
 enum NetVoltage {
     Declared { view: WorkingVoltageView, source: VoltageSource },
     Missing,
-    ConflictingClasses { classes: Vec<NetClassRef> },
+    ConflictingClasses { classes: Vec<NetClassRef>, direct: bool, self_reference: bool },
 }
 
 impl NetVoltage {
@@ -313,10 +318,6 @@ impl NetVoltage {
             self,
             Self::Declared { view, .. } if view.magnitude_volts == "0" && view.basis == "dc" && view.reference == VoltageReference::Earth
         )
-    }
-
-    fn is_nonzero(&self) -> bool {
-        matches!(self, Self::Declared { view, .. } if view.magnitude_volts != "0")
     }
 
     fn referenced_net(&self) -> Option<Uuid> {
@@ -431,7 +432,7 @@ impl Project {
                         terminal: pin_def.number.clone(),
                         name: pin_name.map(str::to_owned),
                         electrical_type,
-                        is_power_symbol: part.definition.power_terminal().is_some(),
+                        is_power_symbol: part.definition.power_terminal() == Some(pin_def.number.as_str()),
                         supply_range,
                     }
                 });
@@ -448,21 +449,32 @@ impl Project {
                 referenced_by_id.entry(ref_id).or_default().insert(net.rail_key.clone());
             }
         }
-        // Track ordinary components that have both a power_in on one net and power_out on another,
-        // so a converter-driven rail referenced by a floating rail is never misclassified as ground.
-        let mut ord_in_nets = BTreeMap::<u64, BTreeSet<usize>>::new();
-        let mut ord_out_nets = BTreeMap::<u64, BTreeSet<usize>>::new();
-        for net in &nets {
-            for pin in net.pins.iter().filter(|pin| !pin.is_power_symbol) {
-                match pin.electrical_type {
-                    ElectricalType::PowerIn => {
-                        ord_in_nets.entry(pin.component_ordinal).or_default().insert(net.index);
-                    }
-                    ElectricalType::PowerOut => {
-                        ord_out_nets.entry(pin.component_ordinal).or_default().insert(net.index);
-                    }
-                    _ => {}
+        let mut unresolved = Vec::<UnresolvedItem>::new();
+        let connected: BTreeSet<_> = nets.iter().flat_map(|net| net.pins.iter().map(|p| (p.component_ordinal, p.terminal.as_str()))).collect();
+        let mut open_inputs = BTreeSet::new();
+        let mut open_outputs = BTreeSet::new();
+        for ordinal in owners.values().copied().collect::<BTreeSet<_>>() {
+            let Some(part) = self.components.get(&ordinal) else { continue };
+            for pin in part.definition.pins() {
+                if connected.contains(&(ordinal, pin.number.as_str())) || part.definition.power_terminal() == Some(pin.number.as_str()) {
+                    continue;
                 }
+                let (_, kind) = self.effective_pin(part, pin);
+                match kind {
+                    ElectricalType::PowerIn => open_inputs.insert(ordinal),
+                    ElectricalType::PowerOut => open_outputs.insert(ordinal),
+                    _ => continue,
+                };
+                unresolved.push(UnresolvedItem {
+                    kind: UnresolvedKind::DisconnectedPowerTerminal,
+                    rail: None,
+                    rail_name: None,
+                    component: Some(part.id()),
+                    reference: Some(part.reference().to_owned()),
+                    terminal: Some(pin.number.clone()),
+                    reasons: vec![],
+                    detail: format!("{} terminal {} ({kind:?}) has no connected rail.", part.reference(), pin.number),
+                });
             }
         }
 
@@ -470,13 +482,7 @@ impl Project {
         for net in &nets {
             let zero_rule = net.voltage.is_zero_dc_earth();
             let is_ref_target = net.net_id.is_some_and(|id| referenced_by_id.contains_key(&id));
-            let driven_by_converter = net.pins.iter().any(|pin| {
-                !pin.is_power_symbol
-                    && pin.electrical_type == ElectricalType::PowerOut
-                    && ord_in_nets.get(&pin.component_ordinal).is_some_and(|ins| ins.iter().any(|&in_idx| in_idx != net.index))
-            });
-            let qualifies_target = is_ref_target && !net.voltage.is_nonzero() && !driven_by_converter;
-            let reason = match (zero_rule, qualifies_target) {
+            let reason = match (zero_rule, is_ref_target) {
                 (true, true) => Some(ReferenceReason::Both),
                 (true, false) => Some(ReferenceReason::ZeroVoltageRule),
                 (false, true) => Some(ReferenceReason::VoltageReferenceTarget),
@@ -487,17 +493,47 @@ impl Project {
             }
         }
 
-        // Step 2: Identify supply rails (non-reference nets with any declared power-domain signal).
+        // Reference use and supply membership are independent. Only an explicit zero-DC
+        // earth return without a driver or rated supply input is reference-only.
         let mut rail_indices = BTreeSet::<usize>::new();
         for net in &nets {
-            if reference_net_indices.contains_key(&net.index) {
+            if let NetVoltage::ConflictingClasses { classes, direct, self_reference } = &net.voltage {
+                let mut reasons: Vec<_> = classes.iter().map(|c| c.id.to_string()).collect();
+                if *direct {
+                    reasons.push(net.rail_key.clone());
+                }
+                let names: Vec<_> = classes.iter().map(|c| c.name.as_str()).collect();
+                let issue = if *self_reference { "self-referenced" } else { "conflicting" };
+                let scope = if *direct { "net and classes" } else { "classes" };
+                unresolved.push(UnresolvedItem {
+                    kind: UnresolvedKind::ConflictingClassRuleVoltages,
+                    rail: Some(net.rail_key.clone()),
+                    rail_name: Some(net.name.clone()),
+                    component: None,
+                    reference: None,
+                    terminal: None,
+                    reasons,
+                    detail: format!("{} has {issue} working voltage declarations ({scope}: {}).", net.name, names.join(", ")),
+                });
+            }
+            if net.voltage.is_zero_dc_earth() && !net.pins.iter().any(|p| p.electrical_type == ElectricalType::PowerOut || p.supply_range.is_some()) {
                 continue;
             }
             let has_power_pin =
                 net.pins.iter().any(|pin| pin.is_power_symbol || matches!(pin.electrical_type, ElectricalType::PowerIn | ElectricalType::PowerOut));
-            let has_voltage_rule = !matches!(net.voltage, NetVoltage::Missing);
-            if has_power_pin || has_voltage_rule {
+            if has_power_pin {
                 rail_indices.insert(net.index);
+            } else if !matches!(net.voltage, NetVoltage::Missing) {
+                unresolved.push(UnresolvedItem {
+                    kind: UnresolvedKind::MissingPowerRole,
+                    rail: Some(net.rail_key.clone()),
+                    rail_name: Some(net.name.clone()),
+                    component: None,
+                    reference: None,
+                    terminal: None,
+                    reasons: vec![],
+                    detail: format!("{} has voltage intent but no declared power terminal; not a supply rail.", net.name),
+                });
             }
         }
 
@@ -575,8 +611,6 @@ impl Project {
         let mut rail_converters_out = BTreeMap::<usize, Vec<u64>>::new();
         let mut converter_data = BTreeMap::<u64, ConverterEdges>::new();
 
-        let mut unresolved = Vec::<UnresolvedItem>::new();
-
         for (ordinal, power) in comp_power {
             let Some(part) = self.components.get(&ordinal) else { continue };
             let comp_id = part.id();
@@ -584,8 +618,25 @@ impl Project {
             let value = part.value().to_owned();
             let dnp = part.metadata.attributes.do_not_populate;
 
-            let has_in = !power.in_pins.is_empty();
-            let has_out = !power.out_pins.is_empty();
+            for (rail_idx, pins) in power.unspecified_on_rails {
+                for pin in pins {
+                    unresolved.push(UnresolvedItem {
+                        kind: UnresolvedKind::UnspecifiedPinElectricalType,
+                        rail: Some(nets[rail_idx].rail_key.clone()),
+                        rail_name: Some(nets[rail_idx].name.clone()),
+                        component: Some(comp_id.clone()),
+                        reference: Some(reference.clone()),
+                        terminal: Some(pin.terminal.clone()),
+                        reasons: Vec::new(),
+                        detail: format!(
+                            "{reference} terminal {} on rail {} has electrical_type unspecified; power role cannot be inferred from names.",
+                            pin.terminal, nets[rail_idx].name
+                        ),
+                    });
+                }
+            }
+            let has_in = !power.in_pins.is_empty() || open_inputs.contains(&ordinal);
+            let has_out = !power.out_pins.is_empty() || open_outputs.contains(&ordinal);
 
             if !has_in && has_out {
                 let mut rails_out: Vec<usize> = power.out_pins.keys().copied().collect();
@@ -733,26 +784,6 @@ impl Project {
                         terminals: all_terminals,
                     },
                 ));
-            } else {
-                // No declared power_in / power_out pins: surface any unspecified pins on rails
-                // instead of guessing a role from reference or pin names.
-                for (rail_idx, pins) in power.unspecified_on_rails {
-                    for pin in pins {
-                        unresolved.push(UnresolvedItem {
-                            kind: UnresolvedKind::UnspecifiedPinElectricalType,
-                            rail: Some(nets[rail_idx].rail_key.clone()),
-                            rail_name: Some(nets[rail_idx].name.clone()),
-                            component: Some(comp_id.clone()),
-                            reference: Some(reference.clone()),
-                            terminal: Some(pin.terminal.clone()),
-                            reasons: Vec::new(),
-                            detail: format!(
-                                "{reference} terminal {} on rail {} has electrical_type unspecified; power role cannot be inferred from names.",
-                                pin.terminal, nets[rail_idx].name
-                            ),
-                        });
-                    }
-                }
             }
         }
 
@@ -843,19 +874,7 @@ impl Project {
                         detail: format!("Rail {} has no authored working voltage rule; voltage is never inferred from net names.", net.name),
                     });
                 }
-                NetVoltage::ConflictingClasses { classes } => {
-                    let names: Vec<_> = classes.iter().map(|c| c.name.as_str()).collect();
-                    unresolved.push(UnresolvedItem {
-                        kind: UnresolvedKind::ConflictingClassRuleVoltages,
-                        rail: Some(net.rail_key.clone()),
-                        rail_name: Some(net.name.clone()),
-                        component: None,
-                        reference: None,
-                        terminal: None,
-                        reasons: classes.iter().map(|c| c.id.to_string()).collect(),
-                        detail: format!("Rail {} inherits conflicting working voltages from net classes: {}.", net.name, names.join(", ")),
-                    });
-                }
+                NetVoltage::ConflictingClasses { .. } => {} // Reported for all nets, including non-supplies.
                 NetVoltage::Declared { view, .. } if view.review != "current" => {
                     unresolved.push(UnresolvedItem {
                         kind: UnresolvedKind::RuleVoltageNeedsReview,
@@ -933,7 +952,8 @@ impl Project {
             }
         }
 
-        let ctx = TreeBuildContext {
+        let mut ctx = TreeBuildContext {
+            expanded_converters: BTreeSet::new(),
             project: self,
             nets: &nets,
             net_names_by_id: &net_names_by_id,
@@ -953,7 +973,7 @@ impl Project {
                 roots.push(ctx.expand_rail(rail_idx, &mut ancestors, &mut expanded, &mut unresolved));
             }
         }
-        // Any remaining rail belongs to a pure cycle with no external entry rail.
+        // Include disconnected cycles and continuations beyond the presentation depth limit.
         for &rail_idx in &ordered_rails {
             if !expanded.contains(&rail_idx) {
                 roots.push(ctx.expand_rail(rail_idx, &mut ancestors, &mut expanded, &mut unresolved));
@@ -1001,14 +1021,11 @@ impl Project {
         })
     }
 
-    /// Resolve a net's working voltage from its own record or, when unset on the net,
-    /// from agreeing assigned net classes. Never picks arbitrarily among disagreeing classes.
+    /// Require agreement across the net and every assigned class, without implicit precedence.
     fn resolve_net_voltage(&self, net_id: Option<Uuid>) -> NetVoltage {
         let Some(id) = net_id else { return NetVoltage::Missing };
         let Some(record) = self.net_registry.record(id) else { return NetVoltage::Missing };
-        if let Some(view) = record.authored_intent.working_voltage_view(self, Some(id)) {
-            return NetVoltage::Declared { view, source: VoltageSource::AuthoredOnNet };
-        }
+        let direct = record.authored_intent.working_voltage_view(self, Some(id));
         let mut class_ids = BTreeSet::<Uuid>::new();
         for binding in &record.class_bindings {
             class_ids.insert(binding.class);
@@ -1021,18 +1038,19 @@ impl Project {
             }
         }
         if class_views.is_empty() {
-            return NetVoltage::Missing;
+            return direct.map_or(NetVoltage::Missing, |view| NetVoltage::Declared { view, source: VoltageSource::AuthoredOnNet });
         }
-        let first = &class_views[0].1;
+        let first = direct.as_ref().unwrap_or(&class_views[0].1);
+        let self_reference = class_views.iter().any(|(_, v)| v.reference == VoltageReference::Net(id));
         let all_agree = class_views
             .iter()
             .all(|(_, view)| view.magnitude_volts == first.magnitude_volts && view.basis == first.basis && view.reference == first.reference);
-        if !all_agree {
+        if self_reference || !all_agree {
             let mut classes: Vec<_> = class_views.into_iter().map(|(c, _)| c).collect();
             classes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-            return NetVoltage::ConflictingClasses { classes };
+            return NetVoltage::ConflictingClasses { classes, direct: direct.is_some(), self_reference };
         }
-        let mut merged_reasons = BTreeSet::<String>::new();
+        let mut merged_reasons = BTreeSet::<String>::from_iter(first.reasons.iter().cloned());
         for (_, view) in &class_views {
             merged_reasons.extend(view.reasons.iter().cloned());
         }
@@ -1046,12 +1064,15 @@ impl Project {
         };
         let mut classes: Vec<_> = class_views.into_iter().map(|(c, _)| c).collect();
         classes.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-        NetVoltage::Declared { view, source: VoltageSource::AuthoredOnNetClass { classes } }
+        let source =
+            if direct.is_some() { VoltageSource::AuthoredOnNetAndClasses { classes } } else { VoltageSource::AuthoredOnNetClass { classes } };
+        NetVoltage::Declared { view, source }
     }
 }
 
 /// Borrowed state for deterministic DFS tree expansion.
 struct TreeBuildContext<'a> {
+    expanded_converters: BTreeSet<u64>,
     project: &'a Project,
     nets: &'a [NetInfo],
     net_names_by_id: &'a BTreeMap<Uuid, String>,
@@ -1065,7 +1086,7 @@ struct TreeBuildContext<'a> {
 
 impl TreeBuildContext<'_> {
     fn expand_rail(
-        &self,
+        &mut self,
         rail_idx: usize,
         ancestors: &mut BTreeSet<usize>,
         expanded: &mut BTreeSet<usize>,
@@ -1090,7 +1111,9 @@ impl TreeBuildContext<'_> {
                 let input_terminals = edges.in_by_rail.get(&rail_idx).cloned().unwrap_or_default();
                 let mut output_terminals = Vec::new();
                 let mut outputs = Vec::new();
-                for &out_idx in &edges.out_rails {
+                let shared_reference = !self.expanded_converters.insert(conv_ord);
+                let downstream = if shared_reference { &[][..] } else { edges.out_rails.as_slice() };
+                for &out_idx in downstream {
                     if let Some(pins) = edges.out_by_rail.get(&out_idx) {
                         output_terminals.extend(pins.iter().cloned());
                     }
@@ -1110,7 +1133,9 @@ impl TreeBuildContext<'_> {
                             detail: format!("Converter {} creates a power cycle from {} back to {}.", part.reference(), net.name, target.name),
                         });
                         outputs.push(self.stub_node(out_idx, true, false));
-                    } else if expanded.contains(&out_idx) {
+                    } else if expanded.contains(&out_idx) || ancestors.len() >= 8 {
+                        // Four JSON containers per hop. Link by rail key well below the live
+                        // decoder's 128-level limit; unvisited targets expand as separate roots.
                         outputs.push(self.stub_node(out_idx, false, true));
                     } else {
                         outputs.push(self.expand_rail(out_idx, ancestors, expanded, unresolved));
@@ -1121,6 +1146,7 @@ impl TreeBuildContext<'_> {
                     reference: part.reference().to_owned(),
                     value: part.value().to_owned(),
                     do_not_populate: part.metadata.attributes.do_not_populate,
+                    shared_reference,
                     input_terminals,
                     output_terminals,
                     outputs,

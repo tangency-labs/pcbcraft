@@ -240,7 +240,8 @@ fn format_component_line(role: &str, component: &NodeComponent) -> String {
 fn format_converter_line(converter: &ConverterBranch) -> String {
     let pins = format_pins(&converter.input_terminals);
     let dnp = if converter.do_not_populate { " [DNP]" } else { "" };
-    format!("Converter {} ({}){dnp}{pins}", converter.reference, converter.value)
+    let link = if converter.shared_reference { " [shared converter]" } else { "" };
+    format!("Converter {} ({}){dnp}{pins}{link}", converter.reference, converter.value)
 }
 
 fn format_pins(pins: &[TerminalPin]) -> String {
