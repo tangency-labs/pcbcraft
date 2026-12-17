@@ -34,7 +34,8 @@ const OVERLAP: &str = "Footprint courtyards overlap";
 const CONSERVATIVE: &str = "Footprint courtyard bounds overlap; unsupported courtyard geometry is compared conservatively";
 
 /// One footprint's courtyard captured from a resolved placement, independent of the snapshot.
-#[derive(Clone, Debug)]
+/// Equal captures give equal overlap decisions against any other courtyard.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Courtyard {
     id: String,
     bottom: bool,
@@ -113,6 +114,11 @@ impl Courtyard {
         })
     }
 
+    /// The footprint item name (`footprint-N`) this courtyard belongs to.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
     /// Bounds of every courtyard graphic, `[min_x, min_y, max_x, max_y]` in board nanometers.
     pub(super) fn bounds(&self) -> Bounds {
         self.bounds
@@ -160,8 +166,8 @@ impl Courtyard {
             })
         });
         for (contour, conservative) in exact.chain(conservative) {
-            for hit in keepouts.matches(&contour, &layers, Restriction::Footprints, Some(&self.id)) {
-                match hit {
+            for hit in keepouts.matches(&contour, &layers, Restriction::Footprints, &[], Some(&self.id)) {
+                match hit.map(|hit| (hit.owner, hit.name)) {
                     Ok((owner, _)) if only_owner.is_some_and(|only| only != owner) => {}
                     Ok((owner, name)) if seen.insert((owner, name)) => found.push(Violation {
                         kind: Kind::RuleArea,
@@ -250,7 +256,7 @@ pub(super) fn reach_nm(definition: &FootprintDefinition) -> Option<i64> {
 }
 
 /// A simple polygon whose interior lies on the positive side of each edge (`cross > 0`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Polygon {
     points: Vec<Point>,
     bounds: Bounds,

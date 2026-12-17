@@ -1360,18 +1360,18 @@ fn library_preferences_search_finds_category_and_parameter_controls() {
     h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
     click(&mut h, "Filters…");
     click(&mut h, "Library preferences…");
-    h.get_by_label("Search settings").click();
+    h.get_by_label("Search preferences").click();
     h.run();
-    h.get_by_label("Search settings").type_text("Category");
+    h.get_by_label("Search preferences").type_text("Category");
     h.run();
     assert!(h.query_by_label("Include Basic components").is_none());
     h.get_by_role_and_label(egui::Role::ComboBox, "Category").click();
     h.run();
     click(&mut h, "Resistor · parts-demo/resistor r1");
-    h.get_by_label("Search settings").click();
+    h.get_by_label("Search preferences").click();
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.get_by_label("Search settings").type_text("Resistance");
+    h.get_by_label("Search preferences").type_text("Resistance");
     h.run();
     h.get_by_role_and_label(egui::Role::ComboBox, "Parameter").click();
     h.run();
@@ -1563,6 +1563,9 @@ fn selected_uncategorized_stays_listed_when_empty() {
 #[test]
 fn categories_list_hides_empty_rows_and_counts_visible_ones() {
     let mut h = editor(1400.);
+    // This fixture requires no other source supplying either test category.
+    h.state_mut().library_preferences.basic_components = false;
+    h.state_mut().sync_library_preferences();
     click(&mut h, "Cancel");
     for (source, documents) in documents_with_empty_category() {
         h.state_mut().session.execute(library::sources::LOAD, &json!({"source":source,"documents":documents})).unwrap();
@@ -1864,6 +1867,9 @@ fn power_shortcut_clears_has_manufacturer_parts_and_keeps_saved_requirements() {
 #[test]
 fn selected_category_stays_chosen_after_its_sources_are_removed() {
     let mut h = editor(1400.);
+    // This fixture requires no other source supplying either test category.
+    h.state_mut().library_preferences.basic_components = false;
+    h.state_mut().sync_library_preferences();
     click(&mut h, "Cancel");
     for (source, documents) in mpn_documents() {
         h.state_mut().session.execute(library::sources::LOAD, &json!({"source":source,"documents":documents})).unwrap();
@@ -2264,12 +2270,15 @@ fn catalog_row_menu_compares_parts_of_different_categories_in_a_tab() {
 #[test]
 fn a_second_compact_pick_opens_the_expanded_comparison() {
     let mut h = editor(1600.);
+    // Leave space for the package controls above the compact tile grid.
+    h.set_size(egui::vec2(1600., 1200.));
     load_capacitors(&mut h.state_mut().session);
     h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
     h.state_mut().parts.mode = Mode::Compact;
     h.run();
     add_row_to_comparison(&mut h, "Generic resistor");
     assert_eq!(h.state().parts.mode, Mode::Compact, "one pick keeps the compact catalog");
+
     add_row_to_comparison(&mut h, "Synthetic capacitor");
     assert_eq!(h.state().parts.mode, Mode::Expanded, "the second pick opens the expanded catalog");
     h.get_by_label("Close comparison");

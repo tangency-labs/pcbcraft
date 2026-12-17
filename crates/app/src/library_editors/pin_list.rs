@@ -145,6 +145,17 @@ struct Row {
     y: String,
 }
 
+/// What happened to one drawn cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellEvent {
+    /// A click on a cell the table edits.
+    Edit,
+    /// The edit of this cell ended.
+    Done,
+    /// A click on a read-only cell.
+    Pick,
+}
+
 /// Unapplied pin-table rows belong to the dialog, not the symbol document.
 #[derive(Debug)]
 pub(crate) struct Draft {
@@ -161,6 +172,8 @@ pub(crate) struct Draft {
     unit_filter: Option<usize>,
     /// The cell being edited, by row key and [`HEADERS`] column.
     editing: Option<(u64, usize)>,
+    /// The row clicked or edited last, whose pin the canvas highlights.
+    picked: Option<u64>,
     /// The edited cell opened this frame, so its field takes the keyboard.
     opened: bool,
     /// The edited row as it was when the edit started, which Escape restores the cell from.
@@ -293,6 +306,7 @@ impl Draft {
             sort: ColumnSort::default(),
             unit_filter: None,
             editing: None,
+            picked: None,
             opened: false,
             before: None,
             typed: (String::new(), 0.0),
@@ -521,10 +535,11 @@ impl Draft {
             .map_or_else(Vec::new, |row| (first..HEADERS.len()).filter(|&column| row.editable(column)).collect())
     }
 
-    /// Start editing a cell: its editor opens and takes the keyboard, and the row is kept for
-    /// Escape.
+    /// Start editing a cell: its editor opens and takes the keyboard, the row is kept for Escape
+    /// and its pin is the one the canvas highlights.
     fn begin_edit(&mut self, key: u64, column: usize) {
         self.editing = Some((key, column));
+        self.picked = Some(key);
         self.opened = true;
         self.before = self.rows.iter().find(|row| row.key == key).cloned();
         self.typed.0.clear();
@@ -903,26 +918,25 @@ impl Row {
     ///
     /// A click anywhere in a cell starts editing it; a dropdown opens its list at once. A text
     /// field ends the edit when it loses focus, a dropdown when an option is picked or its list
-    /// closes. Read-only cells ([`Row::editable`]) are plain labels. The cell is the live MCP
-    /// target `library_pin_list:pin-{key}:{column}`, and a choice option adds `:{option}`. Returns
-    /// the new edit state for the table.
+    /// closes. Read-only cells ([`Row::editable`]) are plain labels whose click only picks the row.
+    /// The cell is the live MCP target `library_pin_list:pin-{key}:{column}`, and a choice option
+    /// adds `:{option}`.
     /// `units` are the symbol's units, the options of an added pin's Unit cell.
-    fn draw_cell(&mut self, ui: &mut Ui, units: &[String], column: usize, editing: bool, opened: bool) -> Option<bool> {
+    fn draw_cell(&mut self, ui: &mut Ui, units: &[String], column: usize, editing: bool, opened: bool) -> Option<CellEvent> {
         let handle = format!("{HANDLE}:pin-{}:{}", self.key, COLUMN_KEYS[column]);
         if !self.editable(column) {
-            library_workspace::cell_text(ui, self.cell(column), HEADERS[column], &handle);
-            return None;
+            return library_workspace::cell_text(ui, self.cell(column), HEADERS[column], &handle).then_some(CellEvent::Pick);
         }
         if !editing {
             let clicked = library_workspace::cell_value(ui, self.cell(column), HEADERS[column], self.invalid(column), &handle);
-            return clicked.then_some(true);
+            return clicked.then_some(CellEvent::Edit);
         }
         let id = ("library_pin_list_cell", self.key, column);
         let choice = |ui: &mut Ui, value: &mut usize, keys: &[&str], labels: &[&str]| {
             let options: Vec<(&str, &str)> = keys.iter().copied().zip(labels.iter().copied()).collect();
             match library_workspace::cell_choice(ui, id, value, &options, opened, &handle) {
                 library_workspace::ChoiceCell::Open => None,
-                library_workspace::ChoiceCell::Picked | library_workspace::ChoiceCell::Dismissed => Some(false),
+                library_workspace::ChoiceCell::Picked | library_workspace::ChoiceCell::Dismissed => Some(CellEvent::Done),
             }
         };
         match column {
@@ -946,7 +960,7 @@ impl Row {
                     7 => &mut self.x,
                     _ => &mut self.y,
                 };
-                library_workspace::cell_field(ui, value, opened, &handle).lost_focus().then_some(false)
+                library_workspace::cell_field(ui, value, opened, &handle).lost_focus().then_some(CellEvent::Done)
             }
         }
     }
@@ -1004,6 +1018,8 @@ impl PcbApp {
     pub(crate) fn library_pin_list_dialog(&mut self, ctx: &Context, mut draft: Box<Draft>) {
         #[cfg(not(target_arch = "wasm32"))]
         draft.poll_export();
+        // Set again below while the dialog stays open.
+        let highlight = self.library_editors.documents.get_mut(&draft.document).and_then(|doc| doc.pin_highlight.take());
         let tokens = pcbcraft_chrome::Tokens::get();
         let (count, range, duplicates) = draft.summary();
         let several_units = draft.units.len() > 1;
@@ -1074,6 +1090,7 @@ impl PcbApp {
             let edited = editing.and_then(|(key, _)| shown.iter().position(|&index| draft.rows[index].key == key));
             let mut started = None;
             let mut ended = None;
+            let mut picked = draft.picked;
             let rows = &mut draft.rows;
             let units = &draft.units;
             let output = library_workspace::edit_table(
@@ -1097,12 +1114,14 @@ impl PcbApp {
                     let key = rows[index].key;
                     let active = editing == Some((key, column));
                     match rows[index].draw_cell(ui, units, column, active, active && opened) {
-                        Some(true) => started = Some((key, column)),
-                        Some(false) if active => ended = Some(col),
+                        Some(CellEvent::Edit) => started = Some((key, column)),
+                        Some(CellEvent::Done) if active => ended = Some(col),
+                        Some(CellEvent::Pick) => picked = Some(key),
                         _ => {}
                     }
                 },
             );
+            draft.picked = picked;
             // A click on another cell wins over the end of the previous edit in the same frame.
             if let Some((key, column)) = started {
                 draft.begin_edit(key, column);
@@ -1169,7 +1188,40 @@ impl PcbApp {
                 Err(error) => draft.error = Some(error),
             }
         }
+        self.highlight_library_pin(ctx, &draft, highlight);
         self.dialog = Dialog::LibraryPinList(draft);
+    }
+
+    /// Stop highlighting a pin once the pin table is no longer open, however it was closed.
+    pub(crate) fn end_library_pin_highlight(&mut self) {
+        if !matches!(self.dialog, Dialog::LibraryPinList(_)) {
+            for doc in self.library_editors.documents.values_mut() {
+                doc.pin_highlight = None;
+            }
+        }
+    }
+
+    /// Point the canvas at the pin of the row picked in the pin table, with `previous` the pin it
+    /// pointed at before. Nothing is highlighted before a row is picked, for a pin added in the
+    /// table, or once the document changed under the table.
+    fn highlight_library_pin(&mut self, ctx: &Context, draft: &Draft, previous: Option<canvas::PinHighlight>) {
+        let row = draft.picked.and_then(|key| draft.rows.iter().find(|row| row.key == key));
+        let pin = row.and_then(|row| Some((row.unit.as_str(), row.object?)));
+        let target = pin.zip(shell::dialog_rect(ctx, HANDLE));
+        let Some(doc) = self.library_editors.documents.get_mut(&draft.document).filter(|doc| doc.session.revision() == draft.revision) else {
+            return;
+        };
+        let moved = |next: &Option<canvas::PinHighlight>| {
+            next.as_ref().map(canvas::PinHighlight::place) != previous.as_ref().map(canvas::PinHighlight::place)
+        };
+        let next = target.and_then(|((unit, object), dialog)| {
+            canvas::PinHighlight::new(&doc.session.snapshot(), unit, object, dialog, ctx.viewport_id(), previous.as_ref())
+        });
+        // The canvas is drawn before the dialog, so it follows in the next frame.
+        if moved(&next) {
+            ctx.request_repaint();
+        }
+        doc.pin_highlight = next;
     }
 }
 

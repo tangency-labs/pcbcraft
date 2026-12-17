@@ -1,0 +1,276 @@
+{
+  "format": "pcbcraft-symbol/6",
+  "id": "swd",
+  "revision": 1,
+  "name": "Cortex SWD",
+  "reference_prefix": "J",
+  "default_value": "Cortex SWD",
+  "terminals": [
+    {
+      "id": "1",
+      "name": "VTref",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "2",
+      "name": "SWDIO",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "3",
+      "name": "GND",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "4",
+      "name": "SWCLK",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "5",
+      "name": "GND",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "6",
+      "name": "NC",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "7",
+      "name": "KEY",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "8",
+      "name": "NC",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "9",
+      "name": "DET",
+      "electrical_type": "passive"
+    },
+    {
+      "id": "10",
+      "name": "NRST",
+      "electrical_type": "passive"
+    }
+  ],
+  "units": [
+    {
+      "id": "main",
+      "drawing": [
+        {
+          "type": "rect",
+          "min_nm": [
+            -7620000,
+            -7620000
+          ],
+          "max_nm": [
+            7620000,
+            7620000
+          ]
+        }
+      ],
+      "pins": [
+        {
+          "terminal": "1",
+          "at_nm": [
+            11430000,
+            -6350000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "2",
+          "at_nm": [
+            -11430000,
+            1270000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "3",
+          "at_nm": [
+            -5080000,
+            11430000
+          ],
+          "appearance": {
+            "orientation": "up",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "4",
+          "at_nm": [
+            -11430000,
+            -1270000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "5",
+          "at_nm": [
+            0,
+            11430000
+          ],
+          "appearance": {
+            "orientation": "up",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "6",
+          "at_nm": [
+            11430000,
+            -3810000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "7",
+          "at_nm": [
+            11430000,
+            0
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "8",
+          "at_nm": [
+            11430000,
+            3810000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "9",
+          "at_nm": [
+            5080000,
+            11430000
+          ],
+          "appearance": {
+            "orientation": "up",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "10",
+          "at_nm": [
+            -11430000,
+            5080000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        }
+      ]
+    }
+  ],
+  "defaults": {
+    "metadata": {
+      "fields": {},
+      "attributes": {
+        "do_not_populate": false,
+        "exclude_from_bom": false,
+        "exclude_from_board": false,
+        "exclude_from_simulation": false,
+        "exclude_from_position_files": false
+      }
+    },
+    "field_layout": {
+      "reference": {
+        "offset": {
+          "x_nm": 0,
+          "y_nm": -12700000
+        },
+        "visible": true,
+        "show_name": false,
+        "rotation": 0,
+        "align": "middle",
+        "height_nm": 1000000
+      },
+      "value": {
+        "offset": {
+          "x_nm": 0,
+          "y_nm": -10160000
+        },
+        "visible": true,
+        "show_name": false,
+        "rotation": 0,
+        "align": "middle",
+        "height_nm": 1000000
+      }
+    }
+  }
+}

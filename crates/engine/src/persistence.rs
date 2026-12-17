@@ -44,8 +44,10 @@ pub use packed::{
 };
 pub use power_migration::migrate_power_markers;
 mod retention;
+mod template;
 pub(crate) use power_migration::reject_duplicate_json_keys;
 pub use retention::retain_unchanged_documents;
+pub use template::start_from_template;
 
 /// Prepare an opened native project for current bundled addresses without touching source bytes.
 /// Raw codecs remain byte-preserving for journal validation and other migrations. Hosts retain
@@ -240,6 +242,8 @@ struct ComponentRecord<'a> {
     pin_functions: Option<Vec<crate::pin_functions::Choice>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     designator_locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    alternates: Option<Vec<crate::part_instances::alternates::Alternate>>,
 }
 
 /// A schematic unit stores only its identity, owner and geometry.
@@ -433,6 +437,7 @@ fn migrate_to_4(document: Document2) -> Result<Document, String> {
             no_connects: None,
             pin_functions: None,
             designator_locked: None,
+            alternates: None,
         });
         used.insert((definition.id.clone(), definition.revision()), definition);
     }
@@ -547,6 +552,9 @@ impl Encoder {
         if !project.simulation_setups.is_empty() {
             return Err("Simulation setups require split documents or a packed archive.".into());
         }
+        if project.page_reference_settings.is_some() {
+            return Err("Page references require split documents or a packed archive.".into());
+        }
         if !project.asset_payloads.is_empty() {
             return Err("Binary project assets require split documents or a packed archive.".into());
         }
@@ -558,6 +566,9 @@ impl Encoder {
         }
         if project.components.values().any(|part| part.designator_locked) {
             return Err("Designator locks require split project format 51 or a packed archive.".into());
+        }
+        if project.components.values().any(|part| !part.alternates.is_empty()) {
+            return Err("Alternate parts require split documents or a packed archive.".into());
         }
         if !project.net_classes.definitions.is_empty() {
             return Err("Net classes require split documents or a packed archive.".into());
@@ -725,6 +736,7 @@ impl Encoder {
                     no_connects: None,
                     pin_functions: None,
                     designator_locked: None,
+                    alternates: None,
                 };
                 let more = self.project.components.last_key_value().is_some_and(|(&last, _)| last != id);
                 write_record(&mut self.bytes, &record, more)?;
@@ -944,6 +956,9 @@ fn validate_with_hierarchy(
         if record.designator_locked.is_some() {
             return Err("Designator locks require split project format 51 or 56.".into());
         }
+        if record.alternates.is_some() {
+            return Err("Alternate parts require split project format 76.".into());
+        }
         if record.no_connects.is_some() {
             return Err("No-connect intent requires the split marker format.".into());
         }
@@ -988,6 +1003,7 @@ fn validate_with_hierarchy(
                 simulation_source: record.simulation_source,
                 part: None,
                 no_connects: BTreeMap::new(),
+                alternates: Vec::new(),
             },
         );
     }
@@ -1173,11 +1189,14 @@ fn validate_with_hierarchy(
         components: Arc::new(components),
         pin_functions: Arc::default(),
         units: Arc::new(units),
+        page_reference_settings: None,
+        page_references: Arc::default(),
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
         model_storage: Arc::default(),
+        rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         via_contacts: Arc::default(),

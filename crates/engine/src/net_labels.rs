@@ -239,16 +239,19 @@ impl Project {
     /// Resolve names and hierarchy project-wide before projecting back to a sheet. All
     /// aliases remain visible; display primary uses UTF-8 byte ordering.
     pub(crate) fn named_connectivity(&self, whole_project: bool) -> Connectivity {
-        let mut graph = self.named_graph.get_or_init(|| self.build_named_graph(None)).clone();
+        let graph = self.named_graph.get_or_init(|| self.build_named_graph(None));
+        let mut graph = crate::phase_timing::timed("graph_clone", || graph.clone());
         if !whole_project {
-            let own: BTreeSet<_> = self
-                .symbols()
-                .iter()
-                .flat_map(|s| s.terminals().into_iter().map(WireEndpoint::Terminal))
-                .chain(self.hierarchy_endpoints().map(|(end, _)| end))
-                .chain(self.junctions().map(|(id, _)| WireEndpoint::Junction(id)))
-                .collect();
-            graph.retain_endpoints(&own);
+            crate::phase_timing::timed("retain_sheet", || {
+                let own: BTreeSet<_> = self
+                    .symbols()
+                    .iter()
+                    .flat_map(|s| s.terminals().into_iter().map(WireEndpoint::Terminal))
+                    .chain(self.hierarchy_endpoints().map(|(end, _)| end))
+                    .chain(self.junctions().map(|(id, _)| WireEndpoint::Junction(id)))
+                    .collect();
+                graph.retain_endpoints(&own);
+            });
         }
         graph
     }
@@ -257,6 +260,21 @@ impl Project {
     /// The cache remains attached to this immutable project; no second graph store is created.
     pub fn borrowed_electrical_connectivity(&self) -> &Connectivity {
         self.named_graph.get_or_init(|| self.build_named_graph(None))
+    }
+
+    /// Anchors that electrically join every wire through their point on this sheet.
+    /// Keep the same contact set when simplifying routes or checking a moved wire.
+    pub(crate) fn wire_markers(&self) -> impl Iterator<Item = (WireEndpoint, &str, Point, bool)> {
+        self.hierarchical_labels()
+            .iter()
+            .map(|label| (WireEndpoint::Label(label.id), label.name.as_str(), label.at, false))
+            .chain(
+                self.net_labels()
+                    .iter()
+                    .filter(|label| label.style.contact())
+                    .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global())),
+            )
+            .chain(self.power_terminals().map(|(end, name, at)| (end, name, at, true)))
     }
 
     /// Endpoints an ordinary named marker can join by exact coincidence on this sheet.
@@ -271,12 +289,25 @@ impl Project {
     /// per sheet rather than resolving each wire's geometry again for every label. A flat
     /// clipboard may supply its source page instead of using the fragment's page order.
     pub(crate) fn build_named_graph(&self, source_page: Option<(usize, usize)>) -> Connectivity {
-        let symbols: Vec<_> = self.all_symbols().cloned().collect();
-        let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
-        if !self.requires_project_graph() {
-            let mut graph = Connectivity::build(&symbols, &wires);
-            crate::nets::display::assign(self, &mut graph);
-            return graph;
+        crate::phase_timing::timed("named_graph", || {
+            let mut graph = self.build_net_topology(source_page);
+            crate::phase_timing::timed("display", || crate::nets::display::assign(self, &mut graph));
+            graph
+        })
+    }
+
+    /// The groups and authored names of [`Self::build_named_graph`], before display names are
+    /// assigned: the local graph alone when no sheet needs project-wide resolution, otherwise
+    /// names and hierarchy joined across sheets. The net registry is not an input, so the result
+    /// stays valid when only the registry changes.
+    pub(crate) fn build_net_topology(&self, source_page: Option<(usize, usize)>) -> Connectivity {
+        let (symbols, wires) = crate::phase_timing::timed("inputs", || {
+            let symbols: Vec<_> = self.all_symbols().cloned().collect();
+            let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
+            (symbols, wires)
+        });
+        if !crate::phase_timing::timed("requires_project_graph", || self.requires_project_graph()) {
+            return crate::phase_timing::timed("build", || Connectivity::build(&symbols, &wires));
         }
         let mut links = Vec::new();
         let mut names = BTreeMap::new();
@@ -295,8 +326,6 @@ impl Project {
         }
         let mut graph = Connectivity::build_linked(&symbols, &wires, links);
         graph.assign_names(&names);
-        crate::nets::display::assign(self, &mut graph);
-
         graph
     }
 
@@ -323,24 +352,12 @@ impl Project {
         // One representative marker per coordinate is enough: coincident markers join it below.
         let mut by_xy = BTreeMap::new();
         let mut by_yx = BTreeMap::new();
+        let mut contacts_joined = BTreeSet::new();
+        let mut unjoined: BTreeMap<WireEndpoint, Vec<WireEndpoint>> = BTreeMap::new();
         let mut local = BTreeMap::new();
-        for label in self.hierarchical_labels() {
-            let end = WireEndpoint::Label(label.id);
-            links.push([end, end]);
-            let name = self.resolved_net_name_on_page(&label.name, source_page);
-            let _ = named(end, name.as_ref(), false);
-            if let Some(previous) = local.insert(name, end) {
-                links.push([previous, end]);
-            }
-        }
-        // Bus labels name groups; they do not create an electrical contact.
-        let markers = self
-            .net_labels()
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global()))
-            .chain(self.power_terminals().map(|(end, name, at)| (end, name, at, true)));
-        for (end, name, at, global) in markers {
+        // Bus labels make no contact of their own: their members take the nets of the
+        // ordinary same-sheet anchors named here.
+        for (end, name, at, global) in self.wire_markers() {
             let name = self.resolved_net_name_on_page(name, source_page);
             links.push([end, end]);
             if let Some(previous) = named(end, name.as_ref(), global) {
@@ -349,28 +366,40 @@ impl Project {
             if let Some(previous) = local.insert(name, end) {
                 links.push([previous, end]);
             }
-            // A label is an explicit contact marker. Ordinary coincident endpoints and
-            // wire crossings have no electrical effect away from these authored anchors.
-            let representative = *by_xy.entry((at.x_nm, at.y_nm)).or_insert(end);
-            if representative != end {
-                links.push([end, representative]);
-            } else {
+            let coord = (at.x_nm, at.y_nm);
+            let representative = *by_xy.entry(coord).or_insert_with(|| {
                 by_yx.insert((at.y_nm, at.x_nm), end);
-                if let Some(ends) = contacts.get(&(at.x_nm, at.y_nm)) {
-                    links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+                end
+            });
+            // A child port contacts wires, but placing it over a bare pin or a
+            // different port does not create a new pin-to-pin connection.
+            if !matches!(end, WireEndpoint::Label(_)) {
+                if contacts_joined.insert(coord) {
+                    unjoined.remove(&representative);
+                    if let Some(ends) = contacts.get(&coord) {
+                        links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+                    }
                 }
+            } else if representative != end && !contacts_joined.contains(&coord) {
+                unjoined.entry(representative).or_default().push(end);
             }
         }
         if by_xy.is_empty() {
             return;
         }
+        let mut join_route = |end, target| {
+            links.push([end, target]);
+            if let Some(others) = unjoined.remove(&end) {
+                links.extend(others.into_iter().map(|other| [end, other]));
+            }
+        };
         for wire in self.wires() {
             let route = self.wire_path(wire);
             let target = wire.endpoints()[0];
             if let Some(first) = route.first()
                 && let Some(&end) = by_xy.get(&(first.x_nm, first.y_nm))
             {
-                links.push([end, target]);
+                join_route(end, target);
             }
             for segment in route.windows(2) {
                 let (a, b) = (segment[0], segment[1]);
@@ -382,7 +411,7 @@ impl Project {
                     continue;
                 };
                 for (_, &end) in index.range((line, lo)..=(line, hi)) {
-                    links.push([end, target]);
+                    join_route(end, target);
                 }
             }
         }

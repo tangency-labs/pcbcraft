@@ -114,6 +114,7 @@ fn fenced_resistor() -> FootprintDefinition {
             holes: Vec::new(),
             layers: vec![CopperSelector::Mounting],
             disallow: vec![Restriction::Footprints],
+            allow_pad_nets: Vec::new(),
         }];
     })
 }
@@ -317,6 +318,7 @@ fn blocking_resistor(offset: Point) -> FootprintDefinition {
                     holes: Vec::new(),
                     layers: vec![CopperSelector::Mounting],
                     disallow: vec![Restriction::Footprints],
+                    allow_pad_nets: Vec::new(),
                 }
             })
             .collect();
