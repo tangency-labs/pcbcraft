@@ -149,6 +149,15 @@ fn draft_actions(ui: &mut egui::Ui, handle: &str) -> (bool, bool) {
 }
 
 impl Inspector {
+    /// Inspect only changes that would enable Apply, including mixed-selection assignments.
+    pub(super) fn changed(&self) -> bool {
+        match &self.edit {
+            Ok(Some(Fields::Single(edit))) => edit.appearance() != edit.saved,
+            Ok(Some(Fields::Bulk(edit))) => edit.changed(),
+            Ok(None) | Err(_) => false,
+        }
+    }
+
     /// Bulk selections edit assignments here and use the Rules window to manage class definitions.
     pub(super) fn is_bulk(&self) -> bool {
         matches!(self.edit, Ok(Some(Fields::Bulk(_))))

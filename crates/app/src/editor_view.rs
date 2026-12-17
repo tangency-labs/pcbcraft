@@ -1292,6 +1292,8 @@ impl EditorView {
         }
         board.drc.pending()
             || board.editing_property
+            || board.reference.has_pending_edit()
+            || self.schematic.properties.has_pending_edit()
             || board.draft.is_some()
             || board.reference_drag.is_some()
             || board.movement.has_pending_edit()

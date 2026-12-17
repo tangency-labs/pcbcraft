@@ -231,7 +231,8 @@ impl Exports {
     }
 
     /// Start desktop publication or request a browser download from the capture. Refuses while
-    /// this editor's export slot is busy; neither path rereads the design.
+    /// this editor's export slot is busy; neither path rereads the design. Only a successful desktop
+    /// fabrication save can schedule review via `open_in_viewer`; assembly exports ignore it.
     pub(super) fn start(
         &mut self,
         ctx: &egui::Context,

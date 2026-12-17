@@ -50,10 +50,13 @@ pub(super) struct Picker {
 }
 
 impl Picker {
+    /// Acquire the picker guard before spawning the worker, including while it waits to start.
     pub(super) fn new(ctx: &egui::Context, save: Option<Saved>) -> Self {
         Self { _guard: crate::native_picker::NativePicker::start(ctx), save }
     }
 
+    /// Export a supplied setup or import otherwise. Ignore a disconnected receiver and drop
+    /// the guard when the worker returns, whether or not the result was delivered.
     fn run(self, sender: mpsc::Sender<Result<Outcome, String>>) {
         let result = if let Some(setup) = self.save { export(setup) } else { import() };
         let _ = sender.send(result);

@@ -18,7 +18,7 @@ fn property_edit_key(ui: &Ui) -> Id {
 }
 
 /// Immediate Properties drafts expire after a hidden pass. Collect only this host's
-/// changed, focused fields while painting the panel, not retained dialog drafts.
+/// focused numeric edits and unapplied form changes while painting the panel.
 pub(super) fn mark_property_edit(ui: &Ui) {
     let key = property_edit_key(ui);
     ui.data_mut(|data| data.insert_temp(key, true));
@@ -311,6 +311,9 @@ impl PcbApp {
                                 let mut draft = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| text.content.clone());
                                 let submit = pcbcraft_chrome::properties::text_action(ui, "Silkscreen text", &mut draft, "Apply", Some("board-text"));
                                 ui.data_mut(|data| data.insert_temp(key, draft.clone()));
+                                if draft != text.content {
+                                    mark_property_edit(ui);
+                                }
                                 if submit && draft != text.content {
                                     text.content = draft;
                                     copper_edit = Some((

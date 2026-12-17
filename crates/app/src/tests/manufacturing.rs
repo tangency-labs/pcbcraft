@@ -1066,6 +1066,7 @@ fn replacing_the_project_while_preferences_is_open_discards_the_saved_request() 
     assert!(!h.state().views.is_split());
 }
 
+/// Wait for comparison, project, library, theme, scheme and setup pickers, even after their receiver closes.
 #[test]
 fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
     enum Picker {
@@ -1151,6 +1152,7 @@ fn native_pickers_keep_focus_until_dismissed_then_open_the_saved_zip_once() {
     }
 }
 
+/// Review waits for QR placement to commit or be cancelled after the dialog closes.
 #[test]
 fn automatic_review_waits_for_qr_placement_after_the_dialog_closes() {
     for place in [true, false] {
@@ -1200,6 +1202,7 @@ fn automatic_review_waits_for_qr_placement_after_the_dialog_closes() {
     }
 }
 
+/// Both compact and expanded catalogs keep the drag until the component lands.
 #[test]
 fn automatic_review_waits_for_a_catalog_drop() {
     for compact in [false, true] {
@@ -1231,6 +1234,88 @@ fn automatic_review_waits_for_a_catalog_drop() {
         assert_canvas_review(&mut h, editor);
         assert_eq!(h.state().session.revision(), revision + 1);
     }
+}
+
+/// The first character must reach a pristine field before the save can switch panes.
+#[test]
+fn automatic_review_preserves_first_pair_keystroke_on_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let editor = h.state().views.active.id();
+    h.state_mut().start_route_pair();
+    h.run();
+    h.get_by_label("Differential pair track width").focus();
+    h.run();
+    assert!(!h.state().views.active.board.tracks.has_pending_edit());
+    h.input_mut().events.push(egui::Event::Text("7".into()));
+    finish_canvas_export(&mut h, dir.path());
+    assert!(h.state().views.active.board.tracks.pair.edited[0]);
+    h.state_mut().views.active.board.tracks.cancel();
+    assert_canvas_review(&mut h, editor);
+}
+
+/// Dispatch Delete to the selected copper before opening the saved archive once.
+#[test]
+fn automatic_review_preserves_delete_on_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let editor = h.state().views.active.id();
+    let top = h.state().views.active.board.active_layer.clone().unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({"layer":top,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":2_540_000},{"x_nm":7_620_000,"y_nm":2_540_000}],"expected_revision":revision}),
+    );
+    h.run();
+    let id = super::board_tracks::tracks(&h)[0].id;
+    h.state_mut().views.active.board.tracks.selected.insert(id);
+    h.key_press(Key::Delete);
+    deliver_canvas_export(&mut h, dir.path());
+    assert_canvas_review(&mut h, editor);
+    assert!(super::board_tracks::tracks(&h).is_empty());
+}
+
+/// An outstanding menu Paste retains its destination until the empty response releases it.
+#[test]
+fn automatic_review_waits_for_clipboard_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = pending_canvas_export();
+    let editor = h.state().views.active.id();
+    let ctx = h.ctx.clone();
+    h.state_mut().request_clipboard(&ctx, false);
+    finish_canvas_export(&mut h, dir.path());
+    assert!(h.state().clipboard_request.is_some());
+    h.input_mut().events.push(egui::Event::Paste(String::new()));
+    assert_canvas_review(&mut h, editor);
+    assert!(h.state().clipboard_request.is_none());
+}
+
+/// A pristine inspector is idle; an unapplied symbol Value survives completion until Apply.
+#[test]
+fn automatic_review_waits_for_schematic_properties() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = PreferencesStorage::default();
+    let mut h = board_with_storage(&storage);
+    click_tab(&mut h, "Manufacture");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    click(&mut h, "Generate ZIP");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
+    let editor = h.state().views.active.id();
+    h.state_mut().properties_open = true;
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol("symbol-2".into()));
+    h.run();
+    assert!(!h.state().views.active.schematic.properties.has_pending_edit());
+    h.get_by_label("Value").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.get_by_label("Value").type_text("4.7k");
+    h.run();
+    finish_canvas_export(&mut h, dir.path());
+    assert_eq!(h.get_by_label("Value").value().as_deref(), Some("4.7k"));
+    click(&mut h, "Apply changes");
+    assert_canvas_review(&mut h, editor);
+    assert_eq!(h.state().session.inspect()["project"]["schematic"]["symbols"][0]["value"], "4.7k");
 }
 
 /// Pair can own uncommitted ribbon text before the first pad. Enter must apply it
@@ -1380,6 +1465,7 @@ fn queue_off_save(h: &mut Harness<'_, PcbApp>) {
     app.fabrication_exports.start(&ctx, source, name, archive, None, false).unwrap();
 }
 
+/// Cancelling the second save releases the first review; replacing the ZIP with review off discards it.
 #[test]
 fn pending_save_defers_review_until_replacement_or_cancellation() {
     use crate::board_outputs::Outcome;

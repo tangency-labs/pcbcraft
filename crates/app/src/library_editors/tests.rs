@@ -612,6 +612,7 @@ fn native_library_close_preserves_unsaved_authoring() -> eframe::Result {
     Ok(())
 }
 
+/// Closing the polygon commits one revision; Escape leaves revision zero. Both release review.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn automatic_review_waits_for_polygon_pad_vertices() {

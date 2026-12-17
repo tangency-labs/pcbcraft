@@ -1659,6 +1659,7 @@ fn backspace_undoes_a_via_and_vias_select_and_delete() {
     assert_eq!(tracks(&h).len(), 2, "deleting the via keeps its tracks");
 }
 
+/// Both the marquee release and the final ruler click must release deferred review.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn automatic_review_waits_for_marquee_release_or_ruler_end() {

@@ -56,6 +56,9 @@ pub(super) fn placed(
             }
         });
     });
+    if draft != *auth.effective {
+        crate::board_panels::mark_property_edit(ui);
+    }
     ui.data_mut(|data| data.insert_temp(id, (revision, draft)));
     action
 }

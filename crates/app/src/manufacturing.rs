@@ -182,18 +182,36 @@ impl PcbApp {
     }
 
     /// Whether live workspace, canvas, picker or modal state should keep focus before review opens.
-    /// When `before_frame` is true, also wait out a pointer release arriving on this root pass so
-    /// the widget that owned the press finishes cleanly before focus moves.
+    /// Before painting, leave arriving input to the editor: its first keystroke can create a
+    /// draft that the previous frame did not have. After painting, only retained work matters.
     fn automatic_review_blocked(&self, ctx: &egui::Context, before_frame: bool) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let choosing_file = crate::native_picker::NativePicker::busy(ctx);
         #[cfg(target_arch = "wasm32")]
         let choosing_file = false;
-        let pointer_busy = (before_frame && ctx.input(|input| input.pointer.any_released()))
+        let arriving = before_frame
+            && ctx.input(|input| {
+                use egui::Event;
+                input.pointer.any_released()
+                    || input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            Event::Key { pressed: true, .. }
+                                | Event::Text(_)
+                                | Event::Ime(_)
+                                | Event::Copy
+                                | Event::Cut
+                                | Event::Paste(_)
+                                | Event::PasteImage(_)
+                        )
+                    })
+            });
+        let pointer_busy = arriving
             || self.views.hosts.keys().any(|&host| ctx.input_for(editor_windows::viewport(host), |input| input.pointer.any_down()));
         self.home
             || self.windows.has_active_drag()
             || pointer_busy
+            || self.clipboard_request.is_some()
             || self.views.has_pending_input()
             || egui::DragAndDrop::payload::<crate::PartDrag>(ctx).is_some()
             // The main render slot is restored between frames, even when a child owns the offer.

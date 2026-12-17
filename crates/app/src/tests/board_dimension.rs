@@ -130,6 +130,7 @@ fn edge_picks_are_ranked_from_the_pointer_and_add_edge_dimensions() {
     assert_eq!(kinds(&mut h), ["point_edge", "point_edge"]);
 }
 
+/// Accept, Escape or supersede the offer to release review. The detached case installs the offer after detachment.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn automatic_review_waits_for_the_dimension_reference_offer() {
