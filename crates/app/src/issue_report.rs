@@ -125,12 +125,12 @@ impl Draft {
         {
             let picker = crate::native_picker::NativePicker::start(ctx);
             if let Err(error) = std::thread::Builder::new().name("issue-report-save".into()).spawn(move || {
-                let picker = if log {
+                let dialog = if log {
                     rfd::FileDialog::new().set_title("Export diagnostic log").set_file_name("PCBcraft.log").add_filter("Log", &["log"])
                 } else {
                     rfd::FileDialog::new().set_title("Save issue report").set_file_name("PCBcraft-report.md").add_filter("Markdown", &["md"])
                 };
-                let result = match picker.save_file() {
+                let result = match dialog.save_file() {
                     Some(path) => save_report_to(&path, &report).map(|()| success),
                     None => Ok("Save canceled."),
                 };

@@ -206,10 +206,10 @@ impl PcbApp {
                         )
                     })
             });
-        let pointer_busy = arriving
-            || self.views.hosts.keys().any(|&host| ctx.input_for(editor_windows::viewport(host), |input| input.pointer.any_down()));
+        let pointer_busy = self.views.hosts.keys().any(|&host| ctx.input_for(editor_windows::viewport(host), |input| input.pointer.any_down()));
         self.home
             || self.windows.has_active_drag()
+            || arriving
             || pointer_busy
             || self.clipboard_request.is_some()
             || self.views.has_pending_input()
