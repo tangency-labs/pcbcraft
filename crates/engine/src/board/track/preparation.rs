@@ -31,6 +31,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | super::tune::TUNE_TRACK_LENGTH
+            | super::tune_pair::TUNE_PAIR_LENGTH
             | super::pair_route::ROUTE_PAIR
             | super::bundle_route::ROUTE_BUNDLE
             | crate::board::radius_route::ROUTE_RADIUS
@@ -320,9 +321,10 @@ pub struct CopperEditJob {
     inspect_vias: bool,
     inspection_copper: Option<Copper>,
     via_inspection: Option<crate::board::via_nets::RoutedInspection>,
-    /// A length tuning's report, set once [`super::tune::plan`] has turned the job into its
-    /// path replacement; the replacement's report is wrapped in it when the job finishes.
-    tune: Option<Value>,
+    /// A length tuning's reply key and report, set once [`super::tune::plan`] or
+    /// [`super::tune_pair::plan`] has turned the job into its path replacement; the
+    /// replacement's report is wrapped in it when the job finishes.
+    tune: Option<(&'static str, Value)>,
 }
 
 /// A cooperative browser job runs on the editor thread. Refuse active intents before
@@ -625,7 +627,7 @@ impl CopperEditJob {
     fn take_report(&mut self) -> Option<Value> {
         let report = self.report.take();
         match self.tune.take() {
-            Some(tune) => Some(super::tune::wrap_report(tune, report)),
+            Some((key, tune)) => Some(super::tune::wrap_report(key, tune, report)),
             None => report,
         }
     }
@@ -1436,12 +1438,20 @@ impl CopperEditJob {
             self.phase = 1;
             return Ok(false);
         }
-        // A length tuning plans on this worker, then continues as its path replacement.
+        // A length tuning plans on this worker, then continues as its path replacement: one
+        // run for a single track, both runs of a pair in the same replacement.
         if self.command == super::tune::TUNE_TRACK_LENGTH {
             let plan = super::tune::plan(&self.context.source, &self.params)?;
             self.command = REPLACE_TRACK_PATH;
             self.params = Arc::new(plan.replace);
-            self.tune = Some(plan.report);
+            self.tune = Some(("tune_track_length", plan.report));
+            return Ok(false);
+        }
+        if self.command == super::tune_pair::TUNE_PAIR_LENGTH {
+            let plan = super::tune_pair::plan(&self.context.source, &self.params)?;
+            self.command = REPLACE_TRACK_PATH;
+            self.params = Arc::new(plan.replace);
+            self.tune = Some(("tune_pair_length", plan.report));
             return Ok(false);
         }
         if self.command == unroute::UNROUTE_CONNECTION && self.phase == 0 {

@@ -646,6 +646,16 @@ lists each refusal and what it reports. A segment or range too short and a lengt
 limits are refused with a reason too. The reply reports the bumps, the
 length added and the error; see [Length tuning](pcb/length-tuning.md).
 
+`pcb.tune_pair_length` meanders both tracks of one straight run of a saved
+differential pair together, keeping the pair's gap through every corner, to add
+`add_length_nm`, bring the pair's mean length to `target_length_nm`, or bring
+the pair's matching-group `member` to its `group`'s target, in one undo step.
+The two tracks must be parallel segments of the pair's nets on one layer at one
+width; a symmetric meander adds no skew, and the reply gives each track's added
+length, the added skew and, for a target, both sides' lengths and skew before
+and after. Refusals match `pcb.tune_track_length`; see
+[Length tuning](pcb/length-tuning.md#differential-pairs).
+
 `pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an
 external autorouter: copper layers, the outline as the boundary, placed
 footprints with their pads as padstacks, nets, the default rules and one

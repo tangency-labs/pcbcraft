@@ -3408,12 +3408,12 @@ mod copper_tests {
         assert!(!authority.grant_commit(Instant::now() + Duration::from_secs(10)));
     }
 
-    /// Live `pcb.route_pair` and `pcb.route_bundle` previews and applies are copper jobs, so the
-    /// tracks are planned and validated on the copper worker and the editor thread only publishes
-    /// them.
+    /// Live `pcb.route_pair`, `pcb.route_bundle` and `pcb.tune_pair_length` previews and applies
+    /// are copper jobs, so the tracks are planned and validated on the copper worker and the
+    /// editor thread only publishes them.
     #[test]
     fn route_pair_and_bundle_previews_and_applies_run_on_the_copper_worker() {
-        for command in [pcbcraft_engine::ROUTE_PAIR, pcbcraft_engine::ROUTE_BUNDLE] {
+        for command in [pcbcraft_engine::ROUTE_PAIR, pcbcraft_engine::ROUTE_BUNDLE, pcbcraft_engine::TUNE_PAIR_LENGTH] {
             for dry_run in [true, false] {
                 let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
                 assert!(is_copper_job(&body), "{command}, dry_run {dry_run}");
@@ -3528,6 +3528,141 @@ mod copper_tests {
             report.remove("dry_run");
         }
         assert_eq!(applied["tune_track_length"], previewed);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// Live `pcb.tune_pair_length` plans and replaces both tracks of a routed differential pair
+    /// on the copper worker rather than in the frame that receives it: the preview answers as
+    /// the direct command does and changes nothing, a client that disconnects before publication
+    /// leaves board, revision and history unchanged, and a live apply publishes the previewed
+    /// plan in one undo step. The pair is authored through the ordinary commands: four 0603
+    /// resistors, two connections promoted to nets, a saved pair and `pcb.route_pair` along
+    /// y = 6 mm from x = 7 mm to 23 mm.
+    #[test]
+    fn deferred_tune_pair_length_previews_and_applies_like_the_direct_command() {
+        use pcbcraft_engine as engine;
+        const MM: i64 = 1_000_000;
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        let s = &mut app.session;
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        let documents = engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/resistor-0603.json".into(), include_str!("../../../examples/native-parts/footprints/resistor-0603.json").into()),
+        ]);
+        s.execute("library.load_source", &json!({"source":"resistor-0603","documents":documents})).unwrap();
+        // Positive start and end, then negative start and end.
+        let places = [(5 * MM, 5 * MM), (5 * MM, 7 * MM), (25 * MM, 5 * MM), (25 * MM, 7 * MM)];
+        let mut symbols = Vec::new();
+        for (index, (x_nm, y_nm)) in places.into_iter().enumerate() {
+            s.apply(engine::PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10 * MM,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            symbols.push(s.project().unwrap().symbols().last().unwrap().id());
+            let component = s.project().unwrap().components().last().unwrap().id();
+            s.apply(
+                engine::ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":"parts-demo","definition":"resistor-0603","definition_revision":1,
+                    "mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+            )
+            .unwrap();
+            s.apply(engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x_nm,"y_nm":y_nm,"expected_revision":s.revision()}))
+                .unwrap();
+        }
+        let terminal = |index: usize, number: &str| json!({"symbol":symbols[index],"terminal":number});
+        for (from, to) in [(0, 2), (1, 3)] {
+            s.apply(engine::CONNECT_PINS, &json!({"from":terminal(from, "2"),"to":terminal(to, "1"),"expected_revision":s.revision()})).unwrap();
+        }
+        s.apply(engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":s.revision()}))
+            .unwrap();
+        s.apply(engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+        for index in [0, 1] {
+            s.apply(nets::PROMOTE, &json!({"anchor":terminal(index, "2"),"expected_revision":s.revision()})).unwrap();
+        }
+        let registry = s.project().unwrap().inspect_net_registry().unwrap();
+        let ids: Vec<_> = registry["nets"].as_array().unwrap().iter().map(|net| net["id"].clone()).collect();
+        let [positive, negative] = ids.as_slice() else { panic!("two promoted nets") };
+        let pair = nets::new_pair_id().unwrap();
+        s.apply(nets::CREATE_PAIR, &json!({"pair":pair,"name":"USB_D","positive":positive,"negative":negative,"expected_revision":s.revision()}))
+            .unwrap();
+        let (layer, footprints) = {
+            let p = s.project().unwrap();
+            let view = p.board_view(p.board_target().unwrap()).unwrap();
+            let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+            let at = |(x, y): (i64, i64)| view.footprints().find(|f| (f.position.x_nm, f.position.y_nm) == (x, y)).unwrap().id;
+            (layer, places.map(at))
+        };
+        let pad = |index: usize, number: &str| json!({"footprint":footprints[index],"pad":number});
+        s.apply(
+            engine::ROUTE_PAIR,
+            &json!({"pair":pair,"layer":layer,"centerline":[{"x_nm":7 * MM,"y_nm":6 * MM},{"x_nm":23 * MM,"y_nm":6 * MM}],
+                "width_nm":200_000,"gap_nm":200_000,"start_positive":pad(0, "2"),"start_negative":pad(1, "2"),
+                "end_positive":pad(2, "1"),"end_negative":pad(3, "1"),"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let between = |s: &engine::Session, y: i64| {
+            let tracks = s.project().unwrap().boards().next().unwrap().tracks().to_vec();
+            // The longest horizontal run near `y`: pad escapes may differ, the straight stretch does not.
+            tracks
+                .iter()
+                .filter(|t| t.start.y_nm == t.end.y_nm && (t.start.y_nm - y).abs() <= 50_000)
+                .max_by_key(|t| (t.end.x_nm - t.start.x_nm).abs())
+                .unwrap()
+                .id
+        };
+        let (positive_track, negative_track) = (between(s, 5_800_000), between(s, 6_200_000));
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        let snapshot = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let params = |dry_run: bool| {
+            json!({"pair":pair,"positive_track":positive_track,"negative_track":negative_track,"add_length_nm":5 * MM,
+                "amplitude_max_nm":3 * MM,"side":"right","dry_run":dry_run,"expected_revision":revision})
+        };
+        let make_body =
+            |dry_run: bool| json!({"method":"engine.execute","params":{"command":engine::TUNE_PAIR_LENGTH,"inspect":false,"params":params(dry_run)}});
+        let drain = |app: &mut PcbApp, reply: &Receiver<Value>| {
+            (0..100)
+                .find_map(|_| {
+                    app.poll_remote_copper(&ctx);
+                    reply.try_recv().ok()
+                })
+                .expect("the deferred pair tuning answers")
+        };
+
+        // The preview runs on the worker and answers as the direct command does.
+        let expected_preview = app.session.execute(engine::TUNE_PAIR_LENGTH, &params(true)).unwrap();
+        let preview_body = make_body(true);
+        assert!(app.defer_copper(&preview_body), "pair tuning is a deferred copper job");
+        let (req, reply, _) = request(&app, preview_body);
+        app.start_remote_copper(&ctx, req, false);
+        assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)), "nothing is answered in the receiving frame");
+        let preview = drain(&mut app, &reply);
+        assert_eq!(preview["result"], expected_preview, "{preview}");
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // A client that disconnects before publication revokes the request, which changes nothing.
+        let (req, disconnected, authority) = request(&app, make_body(false));
+        app.start_remote_copper(&ctx, req, false);
+        authority.cancel();
+        assert_eq!(drain(&mut app, &disconnected)["code"], "cancelled");
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        // A live apply publishes the previewed plan, both tracks replaced, as one undo step.
+        let (req, reply, _) = request(&app, make_body(false));
+        app.start_remote_copper(&ctx, req, false);
+        let mut applied = drain(&mut app, &reply)["result"].clone();
+        assert_eq!(applied["revision"], json!(revision + 1), "{applied}");
+        let runs = &applied["tune_pair_length"]["replace_track_path"]["runs"];
+        assert_eq!((runs[0]["removed"].clone(), runs[1]["removed"].clone()), (json!([positive_track]), json!([negative_track])), "{applied}");
+        let mut previewed = expected_preview["tune_pair_length"].clone();
+        for report in [&mut applied["tune_pair_length"], &mut previewed] {
+            let report = report.as_object_mut().unwrap();
+            report.remove("replace_track_path");
+            report.remove("dry_run");
+        }
+        assert_eq!(applied["tune_pair_length"], previewed);
         app.session.apply("edit.undo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
         assert!(!app.remote_copper.queue.busy());

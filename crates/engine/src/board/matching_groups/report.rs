@@ -202,8 +202,8 @@ pub(crate) fn pair_length(pair: &Pair, positive: MemberLength, negative: MemberL
 /// board `copper` and net `counterparts`. A pair no longer stored in the board's registry is
 /// `unavailable` with no sides; otherwise see [`pair_length`].
 fn measure_pair(
-    project: &crate::Project,
-    view: crate::board::view::BoardView<'_>,
+    project: &Project,
+    view: BoardView<'_>,
     copper: Result<&crate::board::power::voltage_drop::graph::BoardCopper<'_>, &CommandError>,
     counterparts: &crate::board::view::NetCounterparts,
     id: uuid::Uuid,
@@ -242,9 +242,10 @@ fn conventions() -> Value {
     })
 }
 
-/// Measure each distinct member once, a net between its two pads and a path through its
-/// series parts, on the board `view` shows. The board copper and net correspondence are prepared
-/// once, on the first member, and shared by every member; no members prepare nothing.
+/// Measure each distinct member once, a net between its two pads, a path through its
+/// series parts and a pair as the mean of its two sides ([`measure_pair`]), on the board
+/// `view` shows. The board copper and net correspondence are prepared once, on the first
+/// member, and shared by every member; no members prepare nothing.
 fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Iterator<Item = &'a Member>) -> BTreeMap<Member, MemberLength> {
     let inputs = OnceCell::new();
     let mut lengths: BTreeMap<Member, MemberLength> = BTreeMap::new();
@@ -267,6 +268,12 @@ fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Ite
         });
     }
     lengths
+}
+
+/// Measure one member as `pcb.matching_group_report` measures it, on the board `view` shows.
+/// `None` never happens in practice: [`measure_members`] measures every member it is given.
+pub(crate) fn measure_member(project: &Project, view: BoardView<'_>, member: Member) -> Option<MemberLength> {
+    measure_members(project, view, std::iter::once(&member)).remove(&member)
 }
 
 /// The group with UUID `id` on the project's board, or `NotFound`. Groups are found by their
