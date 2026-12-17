@@ -13,7 +13,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(test)]
+use crate::power_loss::{Op, observe};
+
 const TRANSACTION: &str = ".pcbcraft-save";
+
+/// The refusal for a folder whose interrupted save has not been recovered, which a reader that
+/// must not write, such as [`crate::preview`], returns instead of recovering it.
+pub const RECOVERY_PENDING: &str = "Project folder needs recovery, but its save lock is not writable. Open a writable copy to recover it.";
 const JOURNAL_LIMIT: usize = 4 * 1024 * 1024;
 /// Names that Windows reads as a device, not a file, when they come before the first dot of a
 /// file or folder name in a usual (not `\\?\`) path, so `C:\…\con.r2.json` means the console
@@ -192,7 +199,7 @@ pub(super) fn load_legacy(root: &Path) -> Result<Documents, String> {
     let file = match fs::symlink_metadata(&lock_path) {
         Ok(metadata) if metadata.is_file() => {
             let file = File::open(&lock_path).map_err(error)?;
-            file.try_lock_shared().map_err(|e| format!("Could not lock conversion source: {e}"))?;
+            crate::try_lock_shared(&file).map_err(|e| format!("Could not lock conversion source: {e}"))?;
             Some(file)
         }
         Ok(_) => return Err("Save lock is not a regular file.".to_owned()),
@@ -219,7 +226,7 @@ fn probe_preview_lock(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             let file = File::open(path).map_err(error)?;
-            file.try_lock_shared().map_err(|e| format!("Could not lock preview: {e}"))?;
+            crate::try_lock_shared(&file).map_err(|e| format!("Could not lock preview: {e}"))?;
             file.unlock().map_err(error)?;
             Ok(true)
         }
@@ -298,6 +305,8 @@ fn publish(
     let _lock = lock(root, false)?;
     if !root.exists() {
         fs::create_dir(root).map_err(error)?;
+        #[cfg(test)]
+        observe(Op::Directory(root));
         sync_dir(root.parent().ok_or("missing project parent")?)?;
     }
     regular_directory(root)?;
@@ -323,6 +332,8 @@ fn publish(
     }
     crate::layout::preflight_ownership(root, &readable_documents(baseline.clone())?, documents)?;
     let stage = tempfile::Builder::new().prefix(".pcbcraft-stage-").tempdir_in(root).map_err(error)?;
+    #[cfg(test)]
+    observe(Op::Directory(stage.path()));
     let mut changes = Vec::new();
     let paths: BTreeSet<_> = baseline.keys().chain(documents.keys()).collect();
     for path in paths {
@@ -354,8 +365,11 @@ fn publish(
         return Err("Project folder changed while saving.".to_owned());
     }
     crate::layout::preflight_ownership(root, &readable_documents(baseline.clone())?, documents)?;
-    fs::rename(stage.path(), root.join(TRANSACTION)).map_err(error)?;
+    let transaction = root.join(TRANSACTION);
+    fs::rename(stage.path(), &transaction).map_err(error)?;
     *published = true;
+    #[cfg(test)]
+    observe(Op::Rename(stage.path(), &transaction));
     sync_dir(root)?;
     checkpoint("journal")?;
     recover(root, checkpoint)
@@ -455,7 +469,7 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
                 if let Some(previous) = bound.parent.open_file(&bound.name).map_err(error)? {
                     file.set_permissions(previous.metadata().map_err(error)?.permissions()).map_err(error)?;
                 }
-                file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(error)?;
+                write_and_sync(&mut file, &bytes, || transaction.join(&temporary))?;
                 drop(file);
                 recovery.rename(&temporary, &bound.parent, &bound.name).map_err(error)?;
             } else {
@@ -495,6 +509,8 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
     // handles intentionally deny deletion/renaming. The source and cleanup parents stay bound.
     drop(recovery);
     let cleanup = tempfile::Builder::new().prefix(".pcbcraft-stage-").tempdir_in(root).map_err(error)?;
+    #[cfg(test)]
+    observe(Op::Directory(cleanup.path()));
     let cleanup_directory = crate::bound::Directory::open(cleanup.path()).map_err(error)?;
     root_directory.rename(TRANSACTION, &cleanup_directory, "completed").map_err(error)?;
     root_directory.sync().map_err(error)?;
@@ -688,7 +704,7 @@ fn lock(root: &Path, allow_read_only: bool) -> Result<FolderLock, String> {
             require_no_journal(root)?;
             return match File::open(&path) {
                 Ok(file) => {
-                    file.try_lock_shared().map_err(|e| format!("Could not lock project folder: {e}"))?;
+                    crate::try_lock_shared(&file).map_err(|e| format!("Could not lock project folder: {e}"))?;
                     Ok(FolderLock { file: Some(file), can_recover: false })
                 }
                 Err(e) if e.kind() == ErrorKind::NotFound => Ok(FolderLock { file: None, can_recover: false }),
@@ -697,7 +713,7 @@ fn lock(root: &Path, allow_read_only: bool) -> Result<FolderLock, String> {
         }
         Err(e) => return Err(error(e)),
     };
-    file.try_lock().map_err(|e| format!("Could not lock project folder: {e}"))?;
+    crate::try_lock(&file).map_err(|e| format!("Could not lock project folder: {e}"))?;
     Ok(FolderLock { file: Some(file), can_recover: true })
 }
 
@@ -707,7 +723,7 @@ fn require_no_journal(root: &Path) -> Result<(), String> {
     match fs::symlink_metadata(root.join(TRANSACTION)) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(error(e)),
-        Ok(_) => Err("Project folder needs recovery, but its save lock is not writable. Open a writable copy to recover it.".to_owned()),
+        Ok(_) => Err(RECOVERY_PENDING.to_owned()),
     }
 }
 
@@ -817,7 +833,23 @@ fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
 /// Write a new staging file and flush it before making the journal visible.
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path).map_err(error)?;
-    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(error)
+    #[cfg(test)]
+    observe(Op::File(path));
+    write_and_sync(&mut file, bytes, || path.to_owned())
+}
+
+/// Flush both staged and publication files. The test path identifies the file being traced;
+/// it is never resolved by this operation, which writes through the captured file handle.
+fn write_and_sync(file: &mut File, bytes: &[u8], _trace_path: impl FnOnce() -> PathBuf) -> Result<(), String> {
+    file.write_all(bytes).map_err(error)?;
+    #[cfg(test)]
+    let path = _trace_path();
+    #[cfg(test)]
+    observe(Op::Write(&path, bytes));
+    file.sync_all().map_err(error)?;
+    #[cfg(test)]
+    observe(Op::SyncFile(&path));
+    Ok(())
 }
 
 /// Sync directory entry changes where the platform exposes directory fsync.
@@ -826,6 +858,8 @@ pub(super) fn sync_dir(path: &Path) -> Result<(), String> {
     File::open(path).and_then(|file| file.sync_all()).map_err(error)?;
     #[cfg(not(unix))]
     let _ = path;
+    #[cfg(test)]
+    observe(Op::SyncDir(path));
     Ok(())
 }
 

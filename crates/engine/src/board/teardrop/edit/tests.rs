@@ -199,6 +199,15 @@ fn command_adds_eight_reports_two_and_round_trips_intent() {
     session.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(view(&session).teardrops(), expected.as_slice());
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    // Parallel run limits change no copper, so they stay editable beside teardrops; clearance doesn't.
+    let runs = json!([{"classes":[null,null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000}]);
+    let rules =
+        |values: Values, session: &Session| json!({"board":target.board,"rules":values,"parallel_runs":runs,"expected_revision":session.revision()});
+    session.apply(SET_RULES, &rules(values, &session)).unwrap();
+    assert_eq!((view(&session).teardrops(), view(&session).effective_rules().parallel_runs.len()), (expected.as_slice(), 1));
+    assert!(session.apply(SET_RULES, &rules(Values::default(), &session)).is_err());
+    session.execute("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
     let remove: Vec<_> = expected.iter().map(|record| record.id).collect();
     let removed = session
         .execute(EDIT_TEARDROPS, &json!({"board":target.board,"expected_revision":session.revision(),"edits":{"add":[],"remove":remove}}))

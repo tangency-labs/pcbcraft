@@ -541,6 +541,20 @@ impl Registry {
         Ok(())
     }
 
+    /// [`Self::validate`] against `graph`, which must be built from this `project`'s current
+    /// sheets, occurrences and scope. Repeats no graph work.
+    pub(super) fn validate_with_graph(&self, project: &Project, graph: &Graph) -> Result<(), String> {
+        let mut validation = RegistryValidation::default();
+        while !validation.step_with_graph(self, project, Some(graph))? {}
+        Ok(())
+    }
+
+    /// Validate the registry an edit starts from. An unchanged snapshot that was validated
+    /// before only has its pairs checked; anything else is validated in full.
+    pub(super) fn validate_source(&self, project: &Project) -> Result<(), String> {
+        if self.has_records_proof(project) { self.validate_pairs() } else { self.validate(project) }
+    }
+
     /// Refresh the records proof against a graph already built by the transaction, without
     /// repeating byte metering when the candidate has unchanged registry bytes.
     pub(super) fn validate_records_against(&self, project: &Project, graph: &Graph) -> Result<(), String> {

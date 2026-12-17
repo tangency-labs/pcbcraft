@@ -17,6 +17,8 @@ pub(crate) struct Drag {
 
 /// A drawn field owns its exact glyph bounds; hidden/empty text cannot steal body or wire input.
 struct Ink {
+    // Inline editing needs the requested height even when the font atlas uses a larger glyph.
+    height: f32,
     id: String,
     anchor: Pos2,
     shape: egui::epaint::TextShape,
@@ -45,7 +47,7 @@ pub(super) fn paint_drawn(painter: &Painter, symbol: &SymbolPlacement, fields: V
 /// Bind a sheet's component content and camera to the common field painter/picker.
 /// Source overrides affect only rendered values. Other parts use their authored display value.
 fn instance_ink(
-    ui: &Ui,
+    painter: &Painter,
     project: &Project,
     symbol: &SymbolPlacement,
     camera: &Camera,
@@ -63,7 +65,7 @@ fn instance_ink(
         sources.get(&component.id()).map_or_else(|| component.display_value(), |text| std::borrow::Cow::Borrowed(text.as_str()))
     };
     ink(
-        ui.painter(),
+        painter,
         symbol,
         drawn_resolved(project, symbol, &symbol.display_reference(component.reference()), &value, &component.metadata),
         camera.screen(symbol.position, rect),
@@ -99,7 +101,7 @@ fn ink(painter: &Painter, symbol: &SymbolPlacement, fields: Vec<Drawn>, center: 
             let pos = align.anchor_size(anchor, galley.size()).min;
             let shape = egui::epaint::TextShape::new(pos, galley, color).with_angle_and_anchor(-(field.layout.rotation as f32).to_radians(), align);
             let bounds = shape.visual_bounding_rect();
-            Ink { id: field.id, anchor, shape, bounds }
+            Ink { id: field.id, anchor, shape, bounds, height }
         })
         .collect()
 }
@@ -122,19 +124,20 @@ fn vertical_align(align: VerticalAlign) -> egui::Align {
     }
 }
 
-/// Field text draws after bodies and wires, and highlights the exact movable text under the pointer.
+/// Draw the field text after bodies and wires. `painted` receives the bounds of each text as it is
+/// drawn, so the editor can mark the one under the pointer; text open in an inline editor is left
+/// out.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
-    ui: &Ui,
+    painter: &Painter,
     project: &Project,
     camera: &Camera,
     rect: Rect,
     selected: &Selection,
     highlighted: &Selection,
-    tool: Option<&Tool>,
-    enabled: bool,
     editing: Option<&crate::inline_text::Target>,
     sources: &SourceLabels,
+    mut painted: impl FnMut(Rect),
 ) {
     for symbol in project.symbols() {
         let color = if selected.symbols.contains(&symbol.id()) {
@@ -144,22 +147,13 @@ pub(super) fn paint(
         } else {
             Tokens::drawing().text
         };
-        for field in instance_ink(ui, project, symbol, camera, rect, color, sources) {
+        for field in instance_ink(painter, project, symbol, camera, rect, color, sources) {
             if matches!(editing,Some(crate::inline_text::Target::Symbol {symbol:owner,field:id}) if *owner==symbol.id() && *id==field.id) {
                 continue;
             }
             if rect.intersects(field.bounds) {
-                let hovered = enabled && tool.is_none() && ui.rect_contains_pointer(field.bounds);
-                ui.painter_at(rect).add(field.shape);
-                if hovered {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                    ui.painter_at(rect).rect_stroke(
-                        field.bounds.expand(2.),
-                        2.,
-                        Stroke::new(1., Tokens::drawing().accent),
-                        egui::StrokeKind::Outside,
-                    );
-                }
+                painter.add(field.shape);
+                painted(field.bounds);
             }
         }
     }
@@ -168,7 +162,7 @@ pub(super) fn paint(
 /// Text is picked before bodies, but only in the symbol selection category.
 pub(crate) fn at(ui: &Ui, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, sources: &SourceLabels) -> Option<Drag> {
     project.symbols().iter().rev().find_map(|symbol| {
-        instance_ink(ui, project, symbol, camera, rect, Tokens::drawing().text, sources)
+        instance_ink(ui.painter(), project, symbol, camera, rect, Tokens::drawing().text, sources)
             .into_iter()
             .rev()
             .find(|field| field.bounds.contains(pointer))
@@ -211,8 +205,8 @@ pub(crate) fn rotated(project: &Project, drag: &Drag) -> Option<Layouts> {
 /// Locate a saved field independently of hover state, so its inline editor follows its own view.
 pub(crate) fn edit_geometry(ui: &Ui, project: &Project, camera: &Camera, rect: Rect, owner: &str, field: &str) -> Option<(Rect, f32)> {
     let symbol = project.symbols().iter().find(|symbol| symbol.id() == owner)?;
-    let ink =
-        instance_ink(ui, project, symbol, camera, rect, Tokens::drawing().text, &SourceLabels::new()).into_iter().find(|ink| ink.id == field)?;
-    let size = ink.shape.galley.job.sections.first()?.format.font_id.size;
-    Some((ink.bounds, size))
+    let ink = instance_ink(ui.painter(), project, symbol, camera, rect, Tokens::drawing().text, &SourceLabels::new())
+        .into_iter()
+        .find(|ink| ink.id == field)?;
+    Some((ink.bounds, ink.height))
 }

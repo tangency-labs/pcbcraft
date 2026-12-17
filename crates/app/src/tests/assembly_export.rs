@@ -281,6 +281,34 @@ fn a_removed_part_is_reported_and_cleared_in_the_variants_table() {
     assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_ok());
 }
 
+/// A field override for a deleted part, with no fitted choice, is named apart from stale choices:
+/// the table offers no Clear removed parts for it and points to the engine command that clears
+/// it, after which the variant exports again.
+#[test]
+fn a_removed_part_override_points_to_its_clear_command() {
+    let mut h = live_harness();
+    let (component, _) = first_component(&h);
+    let id = "00000000-0000-0000-0000-000000000085";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_OVERRIDES, json!({"variant":id,"overrides":{component.as_str():{"description":"Lite build"}}}));
+    let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|symbol| symbol.id().to_string()).collect();
+    for symbol in symbols {
+        edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    let label = format!("Field overrides or substituted parts for removed parts: {component}");
+    assert!(h.query_by_label_contains(&label).is_some());
+    assert!(h.query_by_label_contains(pcbcraft_engine::SET_VARIANT_OVERRIDES).is_some());
+    assert!(h.query_by_label_contains("Choices for removed parts").is_none());
+    assert!(h.query_by_label("Clear removed parts").is_none(), "the button clears fitted choices only");
+    assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_err());
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_OVERRIDES, json!({"variant":id,"overrides":{component.as_str():null}}));
+    assert!(variants(&h)[0].overrides.is_empty());
+    assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_ok());
+}
+
 /// A project with only a schematic: R1 and R2 valued 10k, R3 valued 4k7, no board.
 fn schematic_harness<'a>() -> Harness<'a, PcbApp> {
     let mut h = harness();
@@ -412,11 +440,103 @@ fn bom_table_remembers_its_choices_when_reopened() {
     assert_eq!((choice(&h, "Rows").as_deref(), choice(&h, "Format").as_deref()), (Some("Grouped"), Some("Excel (XLSX)")));
 }
 
-/// The BOM table's Profile choice offers the board's adopted assembly profiles; picking one
-/// exports the ZIP whose placement file live MCP returns for that `assembly_profile`, and the
-/// default None keeps the generic rows.
+/// Compare lists what changed since another build in place of the BOM: a part left out and a
+/// changed value are two rows, the export holds the same list, and choosing Nothing brings
+/// the BOM back.
 #[test]
-fn bom_export_applies_the_chosen_assembly_profile() {
+fn bom_table_compares_two_builds() {
+    let mut h = schematic_harness();
+    let parts: Vec<_> = h.state().session.project().unwrap().components().map(|part| part.id()).collect();
+    let lite = "00000000-0000-4000-8000-000000001415";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":lite,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":lite,"population":{parts[1].as_str():false}}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_OVERRIDES, json!({"variant":lite,"overrides":{parts[2].as_str():{"value":"5k1"}}}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:build");
+    live_click(&mut h, &format!("dialog:bom:build:{lite}"));
+    live_click(&mut h, "dialog:bom:compare");
+    let options = command(&mut h, "ui.handles", json!({"window":0,"prefix":"dialog:bom:compare:"})).unwrap();
+    let names: Vec<_> = options["handles"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["dialog:bom:compare:none", "dialog:bom:compare:base", "dialog:bom:compare:file"], "the build isn't compared with itself");
+    live_click(&mut h, "dialog:bom:compare:base");
+    assert!(h.query_by_label("2 differences").is_some());
+    assert!(h.query_by_label("Quantity changed").is_some() && h.query_by_label("Removed R2").is_some());
+    assert!(h.query_by_label("Part changed").is_some());
+    assert!(h.query_by_label("Rows").is_none(), "a comparison has one row form");
+
+    live_click(&mut h, "dialog:bom:export");
+    let (name, bytes) = h.state().fabrication_exports.captured_file.clone().expect("a file was handed to the save worker");
+    let expected = h.state().session.export_bom_changes(&json!({"format":"csv","variant":lite})).unwrap();
+    assert_eq!((name.as_str(), &bytes), (expected.name.as_str(), &expected.bytes));
+    assert!(name.ends_with("-Lite-BOM_Changes.csv"), "{name}");
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_OVERRIDES, json!({"variant":lite,"overrides":{parts[2].as_str():null}}));
+    assert!(h.query_by_label("1 difference").is_some(), "an edit refreshes the open comparison");
+    live_click(&mut h, "dialog:bom:compare");
+    live_click(&mut h, "dialog:bom:compare:none");
+    assert!(h.query_by_label("3 rows · 3 parts").is_some());
+}
+
+/// A BOM saved earlier is the other side once its file is read; nothing is compared before that,
+/// a file that isn't a BOM says why, and opening another project forgets the file.
+#[test]
+fn bom_table_compares_with_a_saved_file() {
+    let mut h = schematic_harness();
+    let saved = h.state().session.export_bom(&json!({"format":"csv"})).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(&saved.name);
+    std::fs::write(&path, &saved.bytes).unwrap();
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:compare");
+    live_click(&mut h, "dialog:bom:compare:file");
+    assert!(h.query_by_label("No file chosen").is_some());
+    assert!(h.get_by_label("Export file").accesskit_node().is_disabled());
+
+    h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, crate::assembly_export::read_bom_file(&path)));
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label(&saved.name).is_some());
+    assert!(h.query_all_by_label("No differences").next().is_some());
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"value":"22k"}));
+    assert!(h.query_by_label("No differences").is_none(), "the changed value is listed");
+    assert!(h.query_by_label("What changed").is_some());
+    assert!(h.query_by_label("Manufacturer").is_none(), "a column without any text is left out");
+
+    std::fs::write(&path, "Part,Count\nR1,1\n").unwrap();
+    h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, crate::assembly_export::read_bom_file(&path)));
+    h.run();
+    assert!(h.query_by_label_contains("It has no Reference column").is_some());
+
+    let refused = crate::assembly_export::read_bom_file(directory.path());
+    let error = refused.clone().unwrap_err();
+    h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, refused.clone()));
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label_contains(&error).is_some(), "the reason is shown beside the file");
+    assert!(h.query_by_label(&saved.name).is_some(), "the file chosen before stays");
+    std::fs::write(&path, &saved.bytes).unwrap();
+    h.state_mut().bom_file = Some(crate::assembly_export::FileJob::ready(&h.state().session, crate::assembly_export::read_bom_file(&path)));
+    h.run();
+    assert!(h.query_by_label_contains(&error).is_none(), "the next file clears it");
+
+    let late = crate::assembly_export::FileJob::ready(&h.state().session, refused);
+    live_click(&mut h, "dialog:bom:close");
+    h.state_mut().run("project.new", &json!({}));
+    assert_eq!(h.state().message, None);
+    h.state_mut().bom_file = Some(late);
+    h.run();
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.query_by_label("No file chosen").is_some(), "the file belonged to the other project");
+    assert!(h.query_by_label_contains(&error).is_none(), "so did the chooser's error");
+}
+
+fn bottom_profile_fixture<'a>() -> (Harness<'a, PcbApp>, &'static str) {
     let mut h = live_harness();
     let footprint = h.state().session.project().and_then(|project| project.boards().next()).and_then(|board| board.footprints().next()).unwrap().id;
     edit(&mut h, pcbcraft_engine::SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":5_000_000,"y_nm":0,"rotation":0,"side":"back"}));
@@ -428,6 +548,15 @@ fn bom_export_applies_the_chosen_assembly_profile() {
     let preview = command(&mut h, pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE, params.clone()).unwrap();
     params["acceptance"] = preview["acceptance"].clone();
     command(&mut h, pcbcraft_engine::ADOPT_ASSEMBLY_PROFILE, params).unwrap();
+    (h, id)
+}
+
+/// The BOM table's Profile choice offers the board's adopted assembly profiles; picking one
+/// exports the ZIP whose placement file live MCP returns for that `assembly_profile`, and the
+/// default None keeps the generic rows.
+#[test]
+fn bom_export_applies_the_chosen_assembly_profile() {
+    let (mut h, id) = bottom_profile_fixture();
     let generic = mcp_archive(&mut h);
     let corrected = export_archive(&mut h, json!({"assembly_profile":id}));
     assert_ne!(corrected, generic, "the bottom part is read from below");
@@ -445,6 +574,59 @@ fn bom_export_applies_the_chosen_assembly_profile() {
     live_click(&mut h, "dialog:bom:assembly");
     assert_eq!(h.state().message, None);
     assert_eq!(captured(&h).1, corrected);
+}
+
+#[test]
+fn bom_recipe_switches_reset_overrides_and_label_the_profile_used_by_preview_and_zip() {
+    let (mut h, profile) = bottom_profile_fixture();
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let saved = "00000000-0000-0000-0000-000000001273";
+    let plain = "00000000-0000-0000-0000-000000001274";
+    let stale = "00000000-0000-0000-0000-000000001275";
+    for (id, name, revision) in [(saved, "bottom", 1), (plain, "plain", 0), (stale, "stale", 2)] {
+        let mut content = json!({"name":name,"board":board,"units":"mm","file_stem":name,"gerber_layers":[],"drill":true});
+        if revision != 0 {
+            content["assembly_profile"] = json!({"profile":profile,"revision":revision});
+        }
+        edit(&mut h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":id,"content":content}));
+    }
+    let generic = command(&mut h, EXPORT_ASSEMBLY, json!({})).unwrap();
+    let corrected = command(&mut h, EXPORT_ASSEMBLY, json!({"assembly_profile":profile})).unwrap();
+    let generic = &generic["assembly"]["placement_preview"]["contents"];
+    let corrected = &corrected["assembly"]["placement_preview"]["contents"];
+    assert_ne!(generic, corrected);
+    let expected = export_archive(&mut h, json!({"recipe":saved}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    let select = |h: &mut Harness<'_, PcbApp>, field: &str, id: &str| {
+        live_click(h, &format!("dialog:bom:{field}"));
+        live_click(h, &format!("dialog:bom:{field}:{id}"));
+    };
+    let check = |h: &Harness<'_, PcbApp>, label: &str, contents: &Value| {
+        assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Profile").value().as_deref(), Some(label));
+        let Dialog::Bom(table) = &h.state().dialog else { panic!("expected BOM dialog") };
+        assert_eq!(table.placement_preview_csv, contents.as_str().unwrap());
+    };
+    select(&mut h, "recipe", saved);
+    select(&mut h, "profile", profile);
+    select(&mut h, "profile", "");
+    check(&h, "Recipe default (Bottom view, revision 1)", corrected);
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(captured(&h).1, expected);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+    for next in [plain, ""] {
+        select(&mut h, "profile", profile);
+        select(&mut h, "recipe", next);
+        check(&h, "None (generic rows)", generic);
+        select(&mut h, "recipe", saved);
+    }
+    select(&mut h, "profile", profile);
+    select(&mut h, "recipe", stale);
+    assert!(h.query_by_label_contains("not adopted by this board").is_some());
+    select(&mut h, "profile", profile);
+    edit(&mut h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":stale,"content":null}));
+    check(&h, "None (generic rows)", generic);
 }
 
 /// Issue #1272 GUI + live MCP parity: picking a saved JLC recipe in the BOM dialog shows a live
@@ -538,4 +720,67 @@ fn bom_dialog_placement_columns_and_live_preview_match_written_zip() {
     let mut reordered_written = String::new();
     std::io::Read::read_to_string(&mut zip.by_name("jlc-board-Placement.csv").unwrap(), &mut reordered_written).unwrap();
     assert!(reordered_written.as_bytes().starts_with(reordered_preview.as_bytes()));
+}
+
+/// **Problems** in the BOM table lists what `project.check_bom` finds, each rule can be switched
+/// off, required fields are checked by name, and choosing a problem selects its part.
+#[test]
+fn bom_table_lists_problems_and_goes_to_their_parts() {
+    let mut h = schematic_harness();
+    let symbol = h.state().session.project().unwrap().symbols()[1].id();
+    let flags = json!({"do_not_populate":false,"exclude_from_bom":false,"exclude_from_board":false,
+        "exclude_from_simulation":false,"exclude_from_position_files":false});
+    for other in [0, 2] {
+        let id = h.state().session.project().unwrap().symbols()[other].id();
+        let fields = json!({"manufacturer_part_number":{"name":"MPN","value":format!("PART-{other}")}});
+        edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":id,"metadata":{"fields":fields,"attributes":flags}}));
+    }
+    let ends = [0, 2].map(|index| json!({"symbol":h.state().session.project().unwrap().symbols()[index].id(),"terminal":"1"}));
+    edit(&mut h, pcbcraft_engine::CONNECT_PINS, json!({"from":ends[0],"to":ends[1]}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.query_by_label("3 rows · 3 parts").is_some() && h.query_by_label("1 problem").is_some());
+    live_click(&mut h, "dialog:bom:rows");
+    live_click(&mut h, "dialog:bom:rows:problems");
+    assert!(h.query_by_label("No manufacturer part number.").is_some());
+    assert!(h.query_by_label_contains("3 parts have no footprint on the board to compare").is_some());
+    assert!(h.get_by_label("Export file").accesskit_node().is_disabled(), "the list of problems is not a BOM");
+
+    live_click(&mut h, "dialog:bom:missing_number");
+    live_click(&mut h, "dialog:bom:missing_number:off");
+    assert!(h.query_by_label("No manufacturer part number.").is_none());
+    live_click(&mut h, "dialog:bom:required");
+    let quoted = ", \"Value, \"\"hot\"\"\"";
+    h.event(egui::Event::Text(format!("mpn{quoted}")));
+    h.run();
+    assert!(h.query_all_by_label("Value, \"hot\" is empty.").next().is_some(), "a quoted name keeps its comma");
+    for _ in 0..quoted.len() {
+        h.key_press(egui::Key::Backspace);
+    }
+    h.run();
+    assert!(h.query_by_label_contains("1 problem").is_some());
+
+    let project = h.state().session.project().unwrap();
+    let wire = project.wires()[0].id();
+    let route = project.wire_path(&project.wires()[0]);
+    let at = pcbcraft_engine::schematic::Point { x_nm: (route[0].x_nm + route[1].x_nm) / 2, y_nm: (route[0].y_nm + route[1].y_nm) / 2 };
+    let leg = crate::schematic_canvas::LegTarget::at_model(project, &wire, at, h.state().session.revision()).unwrap();
+    h.state_mut().select_leg(leg);
+    assert!(h.state().views.active.schematic.selected_leg.is_some());
+    h.get_by_label("mpn is empty.").click();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!(selection.symbols.iter().cloned().collect::<Vec<_>>(), [symbol]);
+    assert!(h.state().views.active.schematic.selected_leg.is_none(), "Delete acts on the part, not on the wire selected before");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.query_by_label("mpn is empty.").is_some(), "the table keeps its choices");
+
+    live_click(&mut h, "dialog:bom:required");
+    h.event(egui::Event::Text((0..70).map(|index| format!(",field {index}")).collect()));
+    h.run();
+    assert!(h.query_by_label_contains("at most 64").is_some());
+    live_click(&mut h, "dialog:bom:rows");
+    live_click(&mut h, "dialog:bom:rows:parts");
+    assert!(h.query_by_label_contains("at most 64").is_some(), "the BOM says that it was not checked");
 }

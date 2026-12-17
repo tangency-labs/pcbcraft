@@ -129,4 +129,5 @@ explains when fewer than two active unpaired nets are available.
 leaves both nets intact. Cancel discards the draft, and Undo restores the exact
 previous relationship. The [MCP commands](../automation/board-commands.md#differential-pairs) use the same
 validation and history. This records intent only: no pair classes, suffix
-inference, split/merge repair or differential routing are applied.
+inference, split/merge repair or differential routing are applied. MCP can route
+a saved pair's tracks with [`pcb.route_pair`](route-planning.md#differential-pairs).
