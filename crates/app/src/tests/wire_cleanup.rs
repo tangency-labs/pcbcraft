@@ -113,3 +113,31 @@ fn cleanup_review_lists_the_net_labels_it_marks() {
     assert!(h.query_by_label_contains("Diamonds mark net labels").is_none());
     assert_eq!(crate::wire_cleanup::marker_legend(&["A"; 10]), "Diamonds mark net labels: A, A, A, A, A, A, A, A and 2 more.");
 }
+
+/// The review names a selected locked wire as skipped while it redraws the rest, and a
+/// selection of only locked wires explains why there is nothing to apply.
+#[test]
+fn cleanup_review_reports_locked_wires() {
+    let mut h = wire_harness(&[(4, 0), (4, 2), (6, 2), (6, 0)]);
+    let p = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    let revision = h.state().session.revision();
+    let params =
+        json!({"from":p(0, 20),"to":p(10, 20),"bends":[p(4, 20), p(4, 22), p(6, 22), p(6, 20)],"auto_heal":false,"expected_revision":revision});
+    h.state_mut().session.apply(DRAW_WIRE, &params).unwrap();
+    let ids: Vec<String> = h.state().session.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
+    let revision = h.state().session.revision();
+    let lock = json!({"items":{"symbols":[],"wires":[ids[1]]},"locked":true,"expected_revision":revision});
+    h.state_mut().session.apply(pcbcraft_engine::wire::lock::SET_WIRES_LOCKED, &lock).unwrap();
+    h.state_mut().select(Selection { wires: ids.iter().cloned().collect(), ..Selection::default() });
+    h.run();
+    open(&mut h);
+    h.get_by_label("Redraws 1 wire of 2 selected wires. Endpoints, junctions and other wires stay as they are.");
+    h.get_by_label(&format!("Skipped 1 locked wire: {}.", ids[1]));
+    click(&mut h, "Cancel");
+
+    h.state_mut().select(Selection::one_wire(ids[1].clone()));
+    h.run();
+    open(&mut h);
+    h.get_by_label(pcbcraft_engine::wire::cleanup::ALL_LOCKED);
+    assert!(h.get_by_label("Clean Up").accesskit_node().is_disabled());
+}

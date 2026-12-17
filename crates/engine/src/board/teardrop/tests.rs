@@ -191,7 +191,32 @@ mod regeneration {
         (session, intent)
     }
 
-    /// Moving both source objects regenerates the polygon under the same ID and history entry.
+    /// Read-only guide discovery admits teardrops without weakening circular placement guards.
+    #[test]
+    fn circular_guides_inspect_teardrops_without_mutation() {
+        let (mut session, _) = checked_site();
+        let before = encode_documents(session.snapshot().unwrap()).unwrap();
+        let revision = session.revision();
+        let report = session.execute(crate::board::circular_guide::INSPECT_GUIDES, &json!({"board":view(&session).target.board})).unwrap();
+        assert_eq!(report["circular_guides"], json!([]));
+        let layer = view(&session).tracks()[0].layer;
+        let error = session.execute(crate::board::radius_route::ROUTE_RADIUS, &json!({"board":view(&session).target.board,"layer":layer,"expected_revision":revision,
+            "start":point(4_000_000,20_000_000),"tangent":point(5_000_000,20_000_000),"toward":point(5_000_000,21_000_000),"radius_nm":1_000_000,"width_nm":250_000})).unwrap_err();
+        assert!(matches!(error, CommandError::Unavailable(ref text) if text == crate::board::teardrop::UNSUPPORTED));
+        assert_eq!(session.revision(), revision);
+        assert_eq!(before, encode_documents(session.snapshot().unwrap()).unwrap());
+    }
+
+    /// Model state inspection reads no copper, so a board with teardrops still reports.
+    #[test]
+    fn model_states_inspect_teardrop_boards() {
+        let (mut session, _) = checked_site();
+        let report = session.execute(crate::board::model_states::INSPECT_MODEL_STATES, &json!({"board":view(&session).target.board})).unwrap();
+        let rows = report["model_states"]["footprints"].as_array().unwrap();
+        assert!(!rows.is_empty() && rows.iter().all(|row| row["state"] == "unbound"), "{report}");
+    }
+
+    /// Moving a via carries its authored teardrop in the same checked edit.
     #[test]
     fn moved_via_teardrop_follows_and_undo_restores_both() {
         let (mut session, intent) = checked_site();
@@ -598,6 +623,7 @@ mod regeneration {
                     drill_nm: 300_000,
                     protection: None,
                     test_points: Default::default(),
+                    stitch_group: None,
                 });
                 board_data.tracks.push(Track {
                     id: track,
@@ -749,6 +775,7 @@ mod regeneration {
                     drill_nm: 300_000,
                     protection: None,
                     test_points: Default::default(),
+                    stitch_group: None,
                 });
                 board_data.tracks.push(Track {
                     id: track,
@@ -1046,6 +1073,7 @@ mod regeneration {
                     drill_nm: 300_000,
                     protection: None,
                     test_points: Default::default(),
+                    stitch_group: None,
                 });
                 board_data.tracks.push(Track {
                     id: track,
@@ -1265,6 +1293,7 @@ mod regeneration {
                     drill_nm: 300_000,
                     protection: None,
                     test_points: Default::default(),
+                    stitch_group: None,
                 });
                 board_data.tracks.push(Track {
                     id: track,
@@ -1542,6 +1571,7 @@ mod regeneration {
                 drill_nm: 300_000,
                 protection: None,
                 test_points: Default::default(),
+                stitch_group: None,
             });
             board_data.tracks.push(Track {
                 id: track,

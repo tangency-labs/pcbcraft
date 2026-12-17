@@ -334,7 +334,7 @@ fn arc_and_footprint_lock_edits_keep_current_format_and_bytes() {
 fn a_format_f1_composes_with_native_arc_lock_corpus() {
     use crate::board::relations::{
         commands::{DELETE, EDIT, LIST},
-        tests::{add, bytes, origin, pick, run, unchanged},
+        tests::{add, bytes, origin, pick, run},
     };
     for (arcs, lock) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut s = track::tests::routed_fixture();
@@ -388,9 +388,9 @@ fn a_format_f1_composes_with_native_arc_lock_corpus() {
         assert_eq!(bytes(&s), saved);
         assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "suppressed");
         if arcs {
-            let e = unchanged(&mut s, |s| run(s, DELETE, json!({"ids":[id]})));
-            assert_eq!(e.details()["reason"], "arc_board");
-            assert_eq!(bytes(&s), saved);
+            run(&mut s, DELETE, json!({"ids":[id]})).unwrap();
+            s.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(bytes(&s), saved, "the relation edit runs beside the arc and undoes exactly");
             let target = s.project().unwrap().board_target().unwrap().board;
             run(&mut s, arc::SET_ARCS, json!({"board":target,"arcs":[]})).unwrap();
         }
@@ -1116,6 +1116,7 @@ fn locked_placements_refuse_direct_edits_atomically() {
         (ALIGN_FOOTPRINTS, json!({"board":board,"footprints":ids,"mode":"left"})),
         (ALIGN_FOOTPRINTS, json!({"board":board,"footprints":ids,"mode":"distribute_x"})),
         (ALIGN_FOOTPRINTS, json!({"board":board,"footprints":ids,"mode":"distribute_x","pitch_nm":5_080_000})),
+        (crate::SWAP_FOOTPRINTS, json!({"board":board,"footprints":[ids[0], ids[1]]})),
         (DELETE_FOOTPRINTS, json!({"board":board,"footprints":ids})),
         (DELETE, json!({"board":board,"items":items})),
     ];

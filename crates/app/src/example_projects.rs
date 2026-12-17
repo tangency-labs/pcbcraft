@@ -9,8 +9,6 @@ use pcbcraft_engine::{
     persistence::{decode_packed, prepare_opened},
 };
 
-use crate::project_thumbnail::Thumbnail;
-
 /// One bundled example: a stable ID for commands and named targets, what Home shows, and the
 /// packed project archive.
 #[derive(Debug)]
@@ -22,25 +20,35 @@ pub(crate) struct Example {
     /// One line saying what the example demonstrates.
     pub(crate) description: &'static str,
     bytes: &'static [u8],
+    preview: &'static [u8],
 }
 
 /// The stable IDs of [`EXAMPLES`], in Home order, for the window command's parameter schema.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) const IDS: &[&str] = &["sensor-node", "dual-led"];
+pub(crate) const IDS: &[&str] = &["sensor-node", "dual-led", "stm32-led-controller"];
 
 /// The bundled examples in the order Home shows them.
-pub(crate) static EXAMPLES: [Example; 2] = [
+pub(crate) static EXAMPLES: [Example; 3] = [
     Example {
         id: "sensor-node",
         title: "Sensor node",
-        description: "ATtiny402 and TMP102 sensor on a routed two-layer board",
+        description: "USB-C, STM32G0 and a BME280 environmental sensor",
         bytes: include_bytes!("../../../examples/sensor-node.pc"),
+        preview: include_bytes!("../../../examples/previews/sensor-node.png"),
     },
     Example {
         id: "dual-led",
         title: "Dual LED flasher",
         description: "Two-transistor LED flasher on a routed two-layer board",
         bytes: include_bytes!("../../../examples/dual-led.pc"),
+        preview: include_bytes!("../../../examples/previews/dual-led.png"),
+    },
+    Example {
+        id: "stm32-led-controller",
+        title: "STM32 LED Controller",
+        description: "Three LEDs on a routed board with embedded 3D models",
+        bytes: include_bytes!("../../../examples/stm32-led-controller.pc"),
+        preview: include_bytes!("../../../examples/previews/stm32-led-controller.png"),
     },
 ];
 
@@ -74,60 +82,38 @@ impl Example {
     }
 }
 
-/// Schematic previews for the example cards, prepared once per session. Desktop builds them on
-/// the shared preview workers; the browser has no threads and builds one per frame instead.
-#[derive(Debug)]
-pub(crate) struct ExamplePreviews {
-    #[cfg(not(target_arch = "wasm32"))]
-    cache: pcbcraft_chrome::preview::PreviewCache<&'static str, Thumbnail>,
-    #[cfg(target_arch = "wasm32")]
-    ready: Vec<(&'static str, Option<Thumbnail>)>,
-}
+/// Only decode the small, pre-rendered PNGs on Home. Opening a project is the first
+/// time the browser or desktop needs to unpack its embedded models.
+#[derive(Default)]
+pub(crate) struct ExamplePreviews(Vec<Option<egui::TextureHandle>>);
 
-impl Default for ExamplePreviews {
-    /// Room for every bundled example; nothing is decoded until Home is first drawn.
-    fn default() -> Self {
-        Self {
-            #[cfg(not(target_arch = "wasm32"))]
-            cache: pcbcraft_chrome::preview::PreviewCache::new(EXAMPLES.len()),
-            #[cfg(target_arch = "wasm32")]
-            ready: Vec::new(),
-        }
+impl std::fmt::Debug for ExamplePreviews {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ExamplePreviews").field(&self.0.len()).finish()
     }
 }
 
 impl ExamplePreviews {
-    /// Start or advance preview preparation without touching the open project. A preview that
-    /// fails to build stays unavailable for the session.
+    /// Upload the bundled images once, leaving a missing card image unavailable.
     pub(crate) fn prepare(&mut self, ctx: &egui::Context) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            for example in &EXAMPLES {
-                if !self.cache.contains(&example.id) {
-                    self.cache.enqueue(example.id, move || example.decode().ok().and_then(|project| Thumbnail::new(&project)));
-                }
-            }
-            self.cache.poll(ctx);
-        }
-        #[cfg(target_arch = "wasm32")]
-        if let Some(example) = EXAMPLES.iter().find(|example| !self.ready.iter().any(|(id, _)| *id == example.id)) {
-            let preview = example.decode().ok().and_then(|project| Thumbnail::new(&project));
-            self.ready.push((example.id, preview));
-            ctx.request_repaint();
+        if self.0.is_empty() {
+            self.0.extend(EXAMPLES.iter().map(|example| {
+                let pixels = example.preview_image()?;
+                Some(ctx.load_texture(example.id, pixels, egui::TextureOptions::LINEAR))
+            }));
         }
     }
 
-    /// Borrow a ready preview, a terminal unavailable result (`Some(None)`), or `None` while the
-    /// preview is still being prepared.
-    pub(crate) fn preview(&self, id: &'static str) -> Option<Option<&Thumbnail>> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.cache.get(&id)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.ready.iter().find(|(ready, _)| *ready == id).map(|(_, preview)| preview.as_ref())
-        }
+    pub(crate) fn preview(&self, index: usize) -> Option<&egui::TextureHandle> {
+        self.0.get(index)?.as_ref()
+    }
+}
+
+impl Example {
+    /// Decode the bundled render independently of the editable project archive.
+    fn preview_image(&self) -> Option<egui::ColorImage> {
+        let image = image::load_from_memory_with_format(self.preview, image::ImageFormat::Png).ok()?.into_rgba8();
+        Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], &image))
     }
 }
 
@@ -140,7 +126,7 @@ mod tests {
     fn bundled_examples_have_stable_unique_ids() {
         let ids: Vec<_> = EXAMPLES.iter().map(|example| example.id).collect();
         assert_eq!(ids, IDS);
-        assert_eq!(IDS, ["sensor-node", "dual-led"]);
+        assert_eq!(IDS, ["sensor-node", "dual-led", "stm32-led-controller"]);
         for example in &EXAMPLES {
             assert_eq!(find(example.id).map(|found| found.title), Some(example.title));
             assert_ne!(example.id, example.title);
@@ -151,7 +137,7 @@ mod tests {
         assert!(find("0").is_none());
     }
 
-    /// Both bundled archives decode into a project with a schematic preview, and each decode is
+    /// All bundled archives decode into a project with a Home preview, and each decode is
     /// an independent copy of the same content.
     #[test]
     fn bundled_example_archives_open_with_previews() {
@@ -161,10 +147,13 @@ mod tests {
             assert!(!Arc::ptr_eq(&first, &second));
             crate::tests::assert_same_content(&first, &second);
             assert!(!first.symbols().is_empty(), "{}", example.id);
-            let preview = Thumbnail::new(&first).unwrap_or_else(|| panic!("{} has no preview", example.id));
+            assert_eq!(example.preview_image().unwrap().size, [384, 216]);
+            assert!(decode_packed(example.bytes).unwrap().deflated);
+            let preview = crate::project_thumbnail::Thumbnail::new(&first).unwrap_or_else(|| panic!("{} has no preview", example.id));
             assert!(!preview.is_empty());
         }
         assert_eq!(find("sensor-node").unwrap().decode().unwrap().name, "Sensor node · MCU and I²C");
+        assert_eq!(find("stm32-led-controller").unwrap().decode().unwrap().name, "STM32 LED Controller");
         assert_eq!(find("dual-led").unwrap().decode().unwrap().name, "Dual LED · transistor flasher");
     }
 }

@@ -21,8 +21,30 @@ inherited net class supplies the default diameter and drill, and preset sizes
 must still meet the class limits. Copper the via touches decides
 first: a via on a netted pad stays Automatic. When zones of different nets
 contain the point, or a zone's net is retired, missing or ambiguous, placement
-is refused and nothing changes; choose the via net in the ribbon (or pass
-`target` to `pcb.add_via`) and place it again. The refusal names each net with
+is refused and nothing changes.
+
+In the editor, the Via tool opens a menu at the via's point when the click
+covers zones of several nets and at least one of them is active. Each row
+names one active net and the copper layers of its zones that contain the point,
+for example `GND (Top zone)` and `VCC (Bottom zone)`. Zones count on every copper
+layer, hidden layers included. Choosing a row places the via on that net as one
+Undo step, through `pcb.add_via` with that net's `target`. Escape or a click
+outside closes the menu and changes nothing. A retired, missing or ambiguous net
+is never offered. If the board changes while the menu is open (an edit, a zone
+change or a net change, also from MCP), the menu closes and nothing is placed:
+the choice keeps the click's `expected_revision`, so it cannot apply to the
+changed board. Choosing a net in the ribbon before the click places the via
+without the menu. If the click covers only zones of inactive nets, the editor
+refuses placement. Select an active net in the ribbon before placing the via.
+
+Automation gets the same choices: the refusal is `invalid_params` with
+`details.reason` `choose_via_net` and `details.choices`, one entry per active
+net with its persistent `target`, its `name` (null when it has none) and
+`zones` with one entry per copper layer of each containing zone, in board order and
+then each zone's layer order. Every entry has `zone`, `layer`, and `layer_name`, so
+one zone ID can appear more than once. Pass one `target` back
+to `pcb.add_via`. A zone of an inactive net alone has no choices and empty
+details. The refusal message names each net with
 its UUID and shows the persistent `target` form filled in with the project and
 board scope, for example
 `{"kind":"persistent","project":"<project>","scope":{"kind":"board","id":"<board>"},"net":"<net>"}`;
@@ -30,6 +52,13 @@ board scope, for example
 current name, because registry records keep none, so it is named by its UUID
 alone. A via outside every zone keeps the behavior above. The assignment is
 intent only: an unfilled zone outline makes no copper connection.
+
+On boards with [straight via teardrop records](teardrop-records.md), the editor
+blocks board editing before the Via tool can open the chooser. Remove the saved
+intents with `pcb.edit_teardrops` to resume editing. In automation, if an
+Automatic via touches copper inside a zone on such a board, `pcb.add_via`
+returns `invalid_params` without chooser details because it cannot resolve
+the copper's net. Pass an explicit active `target` to choose the via's net.
 
 An explicit target survives movement and physical disconnection. It does not
 create copper connections: an assigned island without a pad connection remains
@@ -78,6 +107,32 @@ assignment and registry state remain inspectable, but `net` and `connected_to_pa
 are null with a `geometry_error`. Neither a false disconnection nor a partial
 membership is reported.
 
+Use `pcb.inspect_via_contacts` with `vias` (UUIDs from board inspection), and an
+optional `board` and `expected_revision`, for board-profile-clipped pad contact.
+Ordinary inspection and edit replies use the authored island answer. The opt-in
+query reports `revision`, `board`, `fill_state`, and one `vias` row per requested
+UUID. Each row contains `id` and `connected_to_pad`, plus `geometry_error` if
+the geometry cannot be resolved. The physical model requires an authored or
+footprint-owned Board Outline, clips copper to the resolved stock, subtracts
+non-plated bores and certifies plated annuli. Arc clipping and bore subtraction
+include the authored end cap even when it lies off the sweep circle. A bridge severed by a profile
+cutout reports `false` even when a bypass would repair it, and a bridge that
+survives only as a fragment still reports `true`. Three row shapes exist: `true`
+or `false` for proven contact or severance, `null` without `geometry_error` for
+an unknown (boundary-sensitive contact such as a point pinch or a disconnect
+that omitted zone copper could heal). A via wholly outside the stock stays
+disconnected. For omitted pours, the query uses each zone's bounds on its
+authored layers, clipped to the board stock. A distant unfilled zone leaves a
+proven disconnection intact. Refill to resolve cases where these bounds leave
+contact possible. The reply uses `null` with `geometry_error` when the
+physical geometry cannot be resolved: an open or crossing outline, an
+unconfigured stackup, teardrops, unsupported footprint cuts, boards past the
+source budget, or a failed
+zone pour slot, whose message says why the pour broke
+instead of reading as a merely unfilled board. Use ordinary inspection for the
+via's resolved `net`. Ratsnest and design checks keep the authored
+island model during this transition, so a severed bridge may report `false`
+while drawing no airwire; the two will converge as the shared model migrates.
 Saves use the [current board format](../formats/native-project-storage.md#current-board-records).
 A via's optional `net_assignment` contains `project`, `scope` and `net`.
 Automatic mode omits the address and keeps the same board header. Explicit
@@ -95,6 +150,5 @@ authored intent, including unresolved historical targets.
 Whether a via is open, tented, plugged or filled is a separate property; see
 [via protection](via-protection.md).
 
-An anchored chooser for overlapping zones and a preview of the zone that will
-be used (#370), filled-zone connections (#232), plane defaults
+A preview of the zone that will be used, filled-zone connections (#232), plane defaults
 (#263), stitching arrays and advanced via constructions remain separate work.

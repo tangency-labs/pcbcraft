@@ -277,3 +277,170 @@ fn width_commit_precedes_same_frame_via_net_picker() {
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// Add a global label for `name` and return the derived target of its net.
+pub(super) fn named_net(h: &mut Harness<'_, PcbApp>, name: &str, y_nm: i64) -> Value {
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::net_labels::ADD, &json!({"name":name,"style":"global","x_nm":-50_000_000,"y_nm":y_nm,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let rows = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+    let row = rows["nets"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap().clone();
+    json!({"kind":"derived","anchor":row["anchor"]})
+}
+
+/// Copper layer names and IDs of the fixture board, in stack order.
+pub(super) fn copper_layers(h: &Harness<'_, PcbApp>) -> Vec<(String, String)> {
+    let project = h.state().session.project().unwrap();
+    let board = project.boards().next().unwrap();
+    board
+        .layers()
+        .into_iter()
+        .filter(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .map(|layer| (layer.id.to_string(), layer.name))
+        .collect()
+}
+
+/// Author a zone of `target` on `layer` around the placement point used by [`place`].
+pub(super) fn zone_at_placement(h: &mut Harness<'_, PcbApp>, target: &Value, layer: &str) {
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::zones::ADD_ZONE,
+        &json!({"layer":layer,"target":target,"expected_revision":revision,"points":[
+            {"x_nm":3_000_000,"y_nm":3_000_000},{"x_nm":8_000_000,"y_nm":3_000_000},
+            {"x_nm":8_000_000,"y_nm":8_000_000},{"x_nm":3_000_000,"y_nm":8_000_000}
+        ]}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+}
+
+/// A Via tool click inside zones of GND and VCC (on one layer or on both) opens a menu
+/// with one row per net naming its zone layer, and leaves the board unchanged. With two
+/// layers, VCC's zone is on a layer other than the active one, and that layer is hidden.
+fn open_zone_chooser(h: &mut Harness<'_, PcbApp>, same_layer: bool) -> (String, String) {
+    let gnd = named_net(h, "GND", 0);
+    let vcc = named_net(h, "VCC", 10_000_000);
+    let layers = copper_layers(h);
+    let active = h.state().views.active.board.active_layer.clone().unwrap();
+    let first = layers.iter().find(|layer| layer.0 == active).unwrap();
+    let second = if same_layer { first } else { layers.iter().find(|layer| layer.0 != active).unwrap() };
+    zone_at_placement(h, &gnd, &first.0);
+    zone_at_placement(h, &vcc, &second.0);
+    if !same_layer {
+        h.state_mut().views.active.board.hidden_layers.insert(second.0.clone());
+    }
+    h.state_mut().start_via();
+    h.run();
+    let revision = h.state().session.revision();
+    // Off the grid point, so the click pixel and the snapped via point differ.
+    let p = at(h, Point { x_nm: 5_080_000, y_nm: 5_080_000 }) + egui::vec2(5., 4.);
+    click_canvas_at(h, p);
+    publish(h);
+    assert!(vias(h).is_empty());
+    assert_eq!(h.state().session.revision(), revision);
+    let rows = (format!("GND ({} zone)", first.1), format!("VCC ({} zone)", second.1));
+    for row in [&rows.0, &rows.1] {
+        assert!(h.query_by_label(row).is_some(), "no chooser row {row}; message={:?}", h.state().message);
+    }
+    rows
+}
+
+/// Choosing a net in the zone chooser places the via on that net as one undoable edit.
+#[test]
+fn zone_chooser_places_the_chosen_net_as_one_edit() {
+    for same_layer in [true, false] {
+        let mut h = routable();
+        let (gnd, vcc) = open_zone_chooser(&mut h, same_layer);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let rows = [h.get_by_label(&gnd).rect(), h.get_by_label(&vcc).rect()];
+        let first = if rows[0].top() < rows[1].top() { rows[0] } else { rows[1] };
+        click(&mut h, &vcc);
+        publish(&mut h);
+        assert_eq!(vias(&h).len(), 1, "{:?}", h.state().message);
+        let anchor = at(&h, vias(&h)[0].at);
+        // The first row starts inside the menu frame's margin from the via point.
+        let offset = first.min - anchor;
+        assert!((0.0..10.0).contains(&offset.x) && (0.0..10.0).contains(&offset.y), "menu row {first:?} is not at the via point {anchor:?}");
+        let project = h.state().session.project().unwrap();
+        let view = project.boards().next().unwrap();
+        assert_eq!(view.copper_nets().unwrap()[&vias(&h)[0].id], "VCC");
+        assert!(vias(&h)[0].net_assignment.is_some());
+        h.key_press(Key::Escape);
+        h.run();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Dismissing the zone chooser with Escape or a click outside it leaves the board and
+/// history unchanged.
+#[test]
+fn dismissing_the_zone_chooser_changes_nothing() {
+    for escape in [true, false] {
+        let mut h = routable();
+        let (gnd, _) = open_zone_chooser(&mut h, false);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+        if escape {
+            h.key_press(Key::Escape);
+        } else {
+            let outside = at(&h, Point { x_nm: 25_000_000, y_nm: 25_000_000 });
+            click_canvas_at(&mut h, outside);
+            publish(&mut h);
+        }
+        h.run();
+        assert!(h.query_by_label(&gnd).is_none());
+        assert!(vias(&h).is_empty());
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// A choice made stale by a board, zone or net change while the menu is open places nothing:
+/// the menu closes with a notice, and a choice sent anyway keeps the click's revision and fails.
+#[test]
+fn a_stale_zone_choice_places_no_via() {
+    for (change, direct) in [("board", false), ("zone", false), ("net", false), ("board", true), ("zone", true), ("net", true)] {
+        let mut h = routable();
+        let (_, vcc) = open_zone_chooser(&mut h, false);
+        let revision = h.state().session.revision();
+        let layer = copper_layers(&h)[0].0.clone();
+        let zone = h.state().session.project().unwrap().boards().next().unwrap().zones()[0].id;
+        let (command, params) = match change {
+            "board" => (
+                pcbcraft_engine::ADD_TRACKS,
+                json!({"layer":layer,"width_nm":250_000,"points":[{"x_nm":15_000_000,"y_nm":10_000_000},{"x_nm":20_000_000,"y_nm":10_000_000}]}),
+            ),
+            "zone" => (pcbcraft_engine::board::zones::DELETE_ZONES, json!({"zones":[zone]})),
+            _ => (pcbcraft_engine::net_labels::ADD, json!({"name":"VBUS","style":"global","x_nm":-50_000_000,"y_nm":20_000_000})),
+        };
+        let mut params = params;
+        params["expected_revision"] = json!(revision);
+        h.state_mut().session.apply(command, &params).unwrap();
+        let after = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        if direct {
+            let Dialog::ViaZoneNet(choice) = std::mem::take(&mut h.state_mut().dialog) else { panic!("{change}: no zone chooser") };
+            h.state_mut().place_zone_choice(*choice, 1);
+        } else {
+            h.run();
+            assert!(h.query_by_label(&vcc).is_none(), "{change}: the menu stayed open");
+            assert_eq!(h.state().message.as_deref(), Some("The board changed; place the via again."));
+        }
+        publish(&mut h);
+        assert!(vias(&h).is_empty(), "{change}: a stale choice placed a via");
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), after, "{change}");
+    }
+}
+
+/// Wait until a submitted via edit has been published or refused, with the Via tool still armed.
+fn publish(h: &mut Harness<'_, PcbApp>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.state().views.active.board.tracks.committing() {
+        assert!(std::time::Instant::now() < deadline, "via edit did not publish");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    h.run();
+}

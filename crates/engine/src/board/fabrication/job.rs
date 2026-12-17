@@ -1,5 +1,5 @@
 //! A cooperatively polled fabrication writer over one immutable project snapshot.
-use super::{Archive, CommandError, EXPORT_FABRICATION, OriginSource, Selection, Session, Value, output_recipe, report_value, zip_selection};
+use super::{CommandError, EXPORT_FABRICATION, Selection, Session, Value, output_recipe, report_value, review_assembly_archive};
 use crate::board::work::{Progress, Source};
 use std::{
     future::Future,
@@ -92,17 +92,12 @@ impl Session {
         let neutral = params.get("neutral_net_names").and_then(Value::as_bool) == Some(true);
         let writer = Box::pin(async move {
             let view = snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
-            let fabrication = view
-                .write_fabrication(Selection(content.as_ref()), OriginSource::OutputSetup, "", None, neutral)
-                .await
-                .map_err(CommandError::Unavailable)?;
+            let selection = Selection::output_setup(content.as_ref());
+            let fabrication = view.write_fabrication(selection, neutral).await.map_err(CommandError::Unavailable)?;
             if content.as_ref().is_some_and(|c| c.assembly_layers) {
-                let bytes = zip_selection(&fabrication.files, true).map_err(CommandError::Unavailable)?;
-                Archive::reviewed(bytes).map_err(|error| {
-                    CommandError::Unavailable(format!("Manufacturing cannot open this package, so no files were generated: {error}"))
-                })?;
+                review_assembly_archive(&fabrication.files, neutral).map_err(CommandError::Unavailable)?;
             }
-            Ok(report_value(fabrication, content.is_some()))
+            Ok(report_value(fabrication, content.is_some(), neutral))
         });
         Ok(FabricationExportJob { source, writer: Some(writer), completed: 0, result: None })
     }

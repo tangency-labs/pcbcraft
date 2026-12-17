@@ -13,21 +13,27 @@ use std::sync::{Arc, OnceLock};
 use crate::{ErrorCode, GeometryError, Result, guard::guard};
 
 mod arrangement;
+mod boundary_distance;
 mod bounds;
 mod bulge;
 mod clearance;
+mod display;
 mod kernel;
 mod land;
 mod material_offset;
 mod overlay;
+mod rolling;
+mod separation;
 mod stroke;
+
+pub use boundary_distance::{SegmentBoundaryDistance, SegmentBoundaryWitness};
 
 /// Kernel loop/offset tolerance in nanometres. This is not a clearance allowance: consumers
 /// must account for approximation and rounding at their own output/contact boundary.
 pub const TOLERANCE_NM: f64 = 0.1;
 const TOLERANCE_MM: f64 = TOLERANCE_NM / NM_PER_MM as f64;
 // Match the six SolidCore dependencies in the workspace Cargo.toml.
-const WORKER_KERNEL_PIN: &str = "f8c2d0d9db0c64e53e885526fed3247143da1c09";
+const WORKER_KERNEL_PIN: &str = "dd93d97dabb9425838c3523bcd2a2a827ea37c09";
 const BOX_RESERVE_MM: f64 = 0.000_050;
 /// Assembled faces retain many independently checked loops without sending that
 /// total edge count through an offset/Boolean operand's profile validator.
@@ -80,14 +86,15 @@ pub struct Boundary {
 
 /// A set of planar regions with holes. No kernel type crosses this boundary.
 ///
-/// Cloning copies profile data and shares a lazily prepared operand. Operations copy that
-/// operand under a short lock into their own kernel; they never edit the cached body.
+/// Cloning copies profile data and shares the preparation cache. Kernel operations copy the
+/// selected operand under a short lock into their own kernel; they never edit the cached body.
 /// The cache follows this derived value's lifetime and is excluded from worker transport.
 #[derive(Clone, Default)]
 pub struct Regions {
     regions: Vec<Region2>,
     prepared: Arc<OnceLock<Result<Option<kernel::Prepared>>>>,
     loop_bounds: Arc<OnceLock<Vec<Vec<bounds::Bounds>>>>,
+    gap_edges: Arc<OnceLock<Result<Vec<clearance::BoundaryEdge>>>>,
     assembled: bool,
 }
 
@@ -106,6 +113,8 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
+    /// Move out the analytic profiles for the solid kernel’s substrate cutter.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
     pub(super) fn into_profiles(self) -> Vec<Region2> {
         self.regions
     }
@@ -186,13 +195,22 @@ impl Regions {
         })
     }
 
-    /// Tessellate material and holes with SolidCore's shared display mesher. Missing, lenient
-    /// or over-budget faces are errors rather than a silently partial copper picture.
+    /// Tessellate material and holes for display, keeping every chord within `chord_nm` of its
+    /// line or arc. Regions whose flattened loops do not cross are triangulated directly, loops
+    /// that touch at a point included; anything else uses SolidCore's shared display mesher.
+    /// Missing, lenient or over-budget faces are errors rather than a silently partial copper
+    /// picture, and an operand whose prepared body was interrupted is refused on either path.
     pub fn display_mesh(&self, chord_nm: i64) -> Result<DisplayMesh> {
         if !(1..=1_000_000).contains(&chord_nm) {
             return Err(invalid("display chord tolerance must be 1–1000000 nm"));
         }
-        guard("planar display mesh", || kernel::display_mesh(self, chord_nm))
+        guard("planar display mesh", || {
+            kernel::check_operand_health(self)?;
+            match display::mesh(&self.regions, chord_nm) {
+                Some(mesh) => Ok(mesh),
+                None => kernel::display_mesh(self, chord_nm),
+            }
+        })
     }
     /// Construct an implicitly closed polygon from bounded, distinct integer-nanometre vertices.
     /// Winding is normalized; fewer than three vertices, repeated/zero edges, indeterminate
@@ -569,6 +587,13 @@ impl Regions {
         })
     }
 
+    /// Clip two checked analytic profiles, preserving their enclosed-loop preparation mode.
+    /// Kernel fallback uses only bodies built from those profiles, so the result does not
+    /// depend on whether an operand still retains its original pre-readback topology.
+    pub fn boolean_from_profiles(&self, other: &Self, operation: Operation) -> Result<Self> {
+        guard("planar profile Boolean", || overlay::profile_boolean(self, other, operation))
+    }
+
     /// Subtract the union of cutters using one analytic boundary arrangement when its
     /// intersections and loop ownership can be certified. Uncertain cases return None.
     pub fn difference_many(&self, cuts: &[Self]) -> Option<Self> {
@@ -689,40 +714,44 @@ impl Regions {
     /// promoted to physical connectivity. Invalid coordinates are refused before the kernel.
     pub fn contains(&self, point_nm: [i64; 2]) -> Result<Option<bool>> {
         let point = point_mm(point_nm)?;
-        guard("planar containment", || {
-            let mut boundary = false;
-            let query = [point.x, point.y, point.x, point.y];
-            for (region, region_bounds) in self.regions.iter().zip(self.profile_bounds()) {
-                if !bounds::near(query, region_bounds[0], TOLERANCE_MM) {
+        guard("planar containment", || Ok(self.contains_mm(point)))
+    }
+
+    /// Classify a point without rounding offset coordinates to nanometres.
+    /// A point on the boundary alone has no definite classification.
+    fn contains_mm(&self, point: Vec2) -> Option<bool> {
+        let mut boundary = false;
+        let query = [point.x, point.y, point.x, point.y];
+        for (region, region_bounds) in self.regions.iter().zip(self.profile_bounds()) {
+            if !bounds::near(query, region_bounds[0], TOLERANCE_MM) {
+                continue;
+            }
+            match solidcore_convert::loop2(&region.outer).holds(solidcore_convert::vec2(point)) {
+                Some(false) => continue,
+                None => {
+                    boundary = true;
                     continue;
                 }
-                match solidcore_convert::loop2(&region.outer).holds(solidcore_convert::vec2(point)) {
-                    Some(false) => continue,
-                    None => {
-                        boundary = true;
-                        continue;
-                    }
-                    Some(true) => {}
-                }
-                let mut in_hole = false;
-                let mut hole_boundary = false;
-                for (hole, envelope) in region.holes.iter().zip(&region_bounds[1..]) {
-                    if !bounds::near(query, *envelope, TOLERANCE_MM) {
-                        continue;
-                    }
-                    match solidcore_convert::loop2(hole).holds(solidcore_convert::vec2(point)) {
-                        Some(true) => in_hole = true,
-                        None => hole_boundary = true,
-                        Some(false) => {}
-                    }
-                }
-                if !in_hole && !hole_boundary {
-                    return Ok(Some(true));
-                }
-                boundary |= hole_boundary;
+                Some(true) => {}
             }
-            Ok(if boundary { None } else { Some(false) })
-        })
+            let mut in_hole = false;
+            let mut hole_boundary = false;
+            for (hole, envelope) in region.holes.iter().zip(&region_bounds[1..]) {
+                if !bounds::near(query, *envelope, TOLERANCE_MM) {
+                    continue;
+                }
+                match solidcore_convert::loop2(hole).holds(solidcore_convert::vec2(point)) {
+                    Some(true) => in_hole = true,
+                    None => hole_boundary = true,
+                    Some(false) => {}
+                }
+            }
+            if !in_hole && !hole_boundary {
+                return Some(true);
+            }
+            boundary |= hole_boundary;
+        }
+        if boundary { None } else { Some(false) }
     }
 }
 
@@ -758,7 +787,7 @@ fn checked_assembled(regions: Vec<Region2>) -> Result<Regions> {
         return checked(regions);
     }
     if count > MAX_ASSEMBLED_SEGMENTS {
-        return Err(GeometryError::new(
+        return Err(GeometryError::size_limit(
             ErrorCode::OperationFailed,
             format!("planar result has {count} boundary segments, more than the {MAX_ASSEMBLED_SEGMENTS} one assembled face may hold"),
         ));
@@ -770,17 +799,19 @@ fn checked_assembled(regions: Vec<Region2>) -> Result<Regions> {
     checked_coordinates(regions)
 }
 
-/// Explain a refused result profile in plain words. The kernel reports several different
-/// defects as one `Budget` refusal: too many segments in all, a loop without segments, or a
-/// loop that does not close. Name the one that applies, with the size of the largest gap and
-/// where it is, so a failed fill or clearance calculation can be traced to its geometry.
+/// Explain a refused result profile in plain words, retaining the host's segment, empty-loop
+/// and closure diagnostics across kernel versions. Include the largest gap and its location
+/// so a failed fill can be traced to its geometry; report new kernel refusals without panic.
 fn refused(profiles: &[profile::Region2], refusal: profile::ProfileRefusal) -> GeometryError {
     let message = match refusal {
-        profile::ProfileRefusal::Budget => {
+        profile::ProfileRefusal::SegmentBudget(_) | profile::ProfileRefusal::EmptyLoop(_) | profile::ProfileRefusal::OpenLoop(_) => {
             let loops: Vec<_> = profiles.iter().flat_map(profile::Region2::loops).collect();
             let count = loops.iter().map(|lp| lp.segs.len()).sum::<usize>();
             if count > profile::MAX_SEGMENTS {
-                format!("planar result has {count} boundary segments, more than the {} one profile may hold", profile::MAX_SEGMENTS)
+                return GeometryError::size_limit(
+                    ErrorCode::OperationFailed,
+                    format!("planar result has {count} boundary segments, more than the {} one profile may hold", profile::MAX_SEGMENTS),
+                );
             } else if loops.iter().any(|lp| lp.segs.is_empty()) {
                 "planar result has a boundary loop without edges".to_owned()
             } else {
@@ -795,6 +826,8 @@ fn refused(profiles: &[profile::Region2], refusal: profile::ProfileRefusal) -> G
         }
         profile::ProfileRefusal::LineOrArc => "planar result has a line of no length or an arc the geometry kernel cannot build".to_owned(),
         profile::ProfileRefusal::FreeForm => "planar result has a free-form curve of no length or with an invalid weight".to_owned(),
+        profile::ProfileRefusal::ClosureTolerance => "planar result has an invalid loop closure tolerance".to_owned(),
+        other => format!("planar result was refused by the geometry kernel: {other}"),
     };
     GeometryError::new(ErrorCode::OperationFailed, message)
 }
@@ -866,3 +899,22 @@ fn kernel_error(error: solidcore::SolidError) -> GeometryError {
 
 #[cfg(test)]
 mod tests;
+
+/// Tangency points and center for a sketch round at the origin, in nanometers.
+/// The shared SolidCraft sketch construction works in millimeters. Return offsets
+/// so board translation never affects the precision of a small radius.
+pub fn corner_round(previous: [i64; 2], next: [i64; 2], radius_nm: i64) -> Option<[[i64; 2]; 3]> {
+    use cad_values::Vec3;
+    let mm = |[x, y]: [i64; 2]| Vec3::new(x as f64 / 1e6, y as f64 / 1e6, 0.);
+    let (a, b) = (mm(previous), mm(next));
+    let r = radius_nm as f64 / 1e6;
+    let ([start, _, end], trim) = cad_geom::constraint::values::corner_round(Vec3::new(0., 0., 0.), a, b, r).ok()?;
+    let length = a.x.hypot(a.y);
+    if trim >= length || trim >= b.x.hypot(b.y) {
+        return None;
+    }
+    // The center is one radius along the inward normal at the first tangent.
+    let k = (a.x * b.y - a.y * b.x).signum() * r / length;
+    let center = Vec3::new(start.x - a.y * k, start.y + a.x * k, 0.);
+    Some([start, center, end].map(|v| [(v.x * 1e6).round() as i64, (v.y * 1e6).round() as i64]))
+}

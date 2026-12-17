@@ -195,7 +195,9 @@ impl RoutedNetsBuilder {
         if project.board.baseline.is_none() {
             add_unaccepted_pad_groups(project, &lands, &mut intrinsic, &mut memberships);
         }
-        let islands = (!(tracks.is_empty() && vias.is_empty())).then(|| IslandBuilder::for_fabrication(&lands, tracks, vias));
+        // Straight-only island roots cannot establish routed membership on boards with arcs.
+        let eligible = view.arc_tracks().is_empty() && (!tracks.is_empty() || !vias.is_empty());
+        let islands = eligible.then(|| IslandBuilder::for_fabrication(&lands, tracks, vias));
         Self { lands, memberships, intrinsic, islands }
     }
 
@@ -257,6 +259,13 @@ impl RoutedNetsBuilder {
 }
 
 impl RoutedNets {
+    /// The test netlist uses the same island decisions as the Gerber writer.
+    pub(super) fn new(view: BoardView<'_>) -> Self {
+        let mut builder = RoutedNetsBuilder::new(view);
+        while !builder.step(256) {}
+        builder.finish(view)
+    }
+
     /// Attributes of a pour of the zone net `net`. A net without a current membership gets no
     /// .N, like unresolved routed copper, rather than a guessed name.
     pub(super) fn zone(&self, net: Uuid) -> Object<'_> {
@@ -266,6 +275,16 @@ impl RoutedNets {
     /// Resolve pad intent independently of physical contacts, including on a board without routes.
     pub(super) fn pad_name(&self, footprint: &str, pad: &str) -> &str {
         self.pads.get(footprint).and_then(|pads| pads.get(pad)).and_then(|id| self.names.get(id)).map_or("", String::as_str)
+    }
+
+    /// The name of one intended membership, spelled as [`Self::pad_name`] spells it.
+    pub(super) fn member_name(&self, id: usize) -> Option<&str> {
+        self.names.get(&id).map(String::as_str)
+    }
+
+    /// Every name in use.
+    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.values().map(String::as_str)
     }
 
     /// Unnamed copper gets an explicit empty field. An unresolved or shorted island gets

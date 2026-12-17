@@ -823,3 +823,67 @@ fn replace_reviewed_footprint_refuses_key_content_and_bounds_errors() {
     assert_eq!(attempt.replace_reviewed_footprint(oversized_map, Arc::new(rev2)).unwrap_err(), "Replacement footprint is outside supported bounds.");
     assert_eq!(attempt, board);
 }
+
+/// A native revision whose package now pins a 3D model embeds that model's bytes when Embed is
+/// the project default, in the same edit, from the catalog the job captured.
+#[test]
+fn footprint_revision_of_native_part_embeds_a_newly_pinned_model() {
+    use crate::library::{parts::ModelRecord, sources::NativeSource};
+    use sha2::{Digest, Sha256};
+    const BODY: &[u8] = b"ISO-10303-21;\n/* body */\nEND-ISO-10303-21;\n";
+    let (mut session, mut documents, target) = package_fixture(|_| {}, true, true);
+    let sha256 = format!("{:x}", Sha256::digest(BODY));
+    let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"preview-test","id":"body","revision":1,
+        "name":"body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+        "redistribution":"allowed","geometry":{"kind":"step","sha256":sha256,"size_bytes":BODY.len()}}))
+    .unwrap();
+    documents.insert("models/body.json".into(), record.encode().unwrap());
+    let mut part: Value = serde_json::from_str(&documents["parts/part-r2.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["same-package"]["model"] = json!({"kind":"library","definition":{"library":"preview-test","id":"body","revision":1}});
+    documents.insert("parts/part-r2.json".into(), part.to_string());
+    session.execute(REMOVE, &json!({"source":"test"})).unwrap();
+    let source = NativeSource::load(&documents).unwrap().with_model_reader(|_: &ModelRecord| Ok(BODY.to_vec()));
+    session.install_library_source("test", Arc::new(source)).unwrap();
+    session.apply("project.set_model_storage", &json!({"expected_revision":session.revision(),"default":"embed"})).unwrap();
+
+    let mut params = reviewed(&mut session, &target);
+    params["mapping"] = json!({"1":"1","2":["2","9"]});
+    session.apply(APPLY_FOOTPRINT_REVISION, &params).unwrap();
+    let after = session.snapshot().unwrap();
+    assert_eq!(after.components.values().next().unwrap().part.as_ref().unwrap().resolved.definition.revision, 2);
+    assert_eq!(after.asset_payload(&format!("assets/{sha256}.step")), Some(BODY), "the newly pinned model was not embedded");
+    assert_eq!(session.inspect()["project"]["model_storage"], json!({"default":"embed"}));
+}
+
+/// A footprint revision that pins a model it cannot embed keeps Embed, and its warning gives the
+/// reason the embedding refused, not a guess from the record.
+#[test]
+fn footprint_revision_reports_why_a_newly_pinned_model_was_not_embedded() {
+    use crate::library::{parts::ModelRecord, sources::NativeSource};
+    use sha2::{Digest, Sha256};
+    const BODY: &[u8] = b"ISO-10303-21;\n/* body */\nEND-ISO-10303-21;\n";
+    let (mut session, mut documents, target) = package_fixture(|_| {}, true, true);
+    let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"preview-test","id":"body","revision":1,
+        "name":"body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+        "redistribution":"allowed","geometry":{"kind":"step","sha256":format!("{:x}", Sha256::digest(BODY)),"size_bytes":BODY.len()}}))
+    .unwrap();
+    documents.insert("models/body.json".into(), record.encode().unwrap());
+    let mut part: Value = serde_json::from_str(&documents["parts/part-r2.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["same-package"]["model"] = json!({"kind":"library","definition":{"library":"preview-test","id":"body","revision":1}});
+    documents.insert("parts/part-r2.json".into(), part.to_string());
+    session.execute(REMOVE, &json!({"source":"test"})).unwrap();
+    let source = NativeSource::load(&documents).unwrap().with_model_reader(|_: &ModelRecord| Err("the library folder is offline".into()));
+    session.install_library_source("test", Arc::new(source)).unwrap();
+    session.apply("project.set_model_storage", &json!({"expected_revision":session.revision(),"default":"embed"})).unwrap();
+
+    let mut params = reviewed(&mut session, &target);
+    params["mapping"] = json!({"1":"1","2":["2","9"]});
+    session.apply(APPLY_FOOTPRINT_REVISION, &params).unwrap();
+    assert_eq!(session.inspect()["project"]["model_storage"], json!({"default":"embed"}));
+    let notices = session.model_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let reason = notices[0]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("bytes are unavailable: ") && reason.contains("the library folder is offline"), "{reason}");
+}
