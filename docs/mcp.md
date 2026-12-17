@@ -808,6 +808,14 @@ open. The `:review` action loads a snapshot for `:copy` or `:export`.
 Export opens the native file picker. The `:clear` action stays disabled during
 live automation.
 
+For a KiCad import, follow the same `operation` across `file.import_kicad`
+events. WARN records the failed stage, error category, input kind, model
+mode and elapsed time. INFO adds stage transitions, source byte counts,
+sheet counts and the number of distinct conversion notes. A converted
+result means the worker completed conversion. The editor still checks
+whether the project changed before adopting it. For the exact file or
+record, review **Copy report** in the import dialog separately before sharing.
+
 The event log uses catalog names, stable error codes and numeric IDs. It
 omits prompts, credentials, project contents, paths and raw arguments.
 Review the snapshot before sharing it.

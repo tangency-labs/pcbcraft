@@ -20,9 +20,13 @@ and names every problem it finds, so one attempt shows what to fix (see
   its schematic hierarchy. A `.kicad_pro` also finds its same-name board
   and imports supported board limits and default routing sizes. If the
   schematic is missing, the picker asks where to find it. A standalone
-  `.kicad_pcb` opens directly in PCB Layout. The editor opens
+  `.kicad_pcb` opens directly in PCB Layout. During conversion, the progress
+  bar counts items in the current stage. Hierarchical imports also show
+  completed sheets. Steps without a known total show a spinner.
+  The editor opens
   a new unsaved project and shows the import report. Use **Save As** to
-  choose its native location. Canceling or a refusal leaves the previous
+  choose its native location. **Expand** and **Copy report** include individual
+  pad errors grouped in the compact view. Canceling or a refusal leaves the previous
   project open. Live MCP can use `file.import_kicad` with an absolute
   project, schematic or standalone board `path`. Use the optional absolute `board` path
   to pair a schematic with a matching board explicitly.
@@ -41,8 +45,9 @@ and names every problem it finds, so one attempt shows what to fix (see
   new project folder, or a `.pc` package when the destination ends in `.pc`, and
   prints the report. Keep referenced files within the root schematic’s
   directory tree. Paths resolve relative to the sheet that declares them.
-  The CLI accepts up to 8 MiB of schematic source text and 64 sheet occurrences.
-  The board source limit is 32 MiB.
+  Desktop and CLI imports accept up to 8 MiB per sheet, 32 MiB across distinct
+  schematic files and 64 sheet occurrences. Repeated sheets count once toward the byte limit.
+  The board source limit is 96 MiB.
   Existing destinations are never replaced.
 
 Importing the same source files again gives the same project: the IDs the
@@ -200,8 +205,10 @@ and supported copper and dielectric thicknesses. For core and prepreg entries,
 it also preserves material names and declared Dk/Df values. Measurement
 frequency and method remain unspecified when the board supplies neither.
 A single prepreg entry maps to one native entry without inferred stock
-thickness. Multi-sublayer dielectrics, coating details, and manufacturing
-options are reported as omissions. A detailed stack that conflicts with the
+thickness. When several plies fill one dielectric gap, the importer adds their
+thicknesses if all are known. It retains matching material and electrical
+values and reports any differences, along with omitted coating details and
+manufacturing options. A detailed stack that conflicts with the
 copper layer order is refused. Missing physical dimensions stay unspecified.
 
 ### Project library

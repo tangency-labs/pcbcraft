@@ -33,7 +33,7 @@ mod zones;
 const ZERO: Point = Point { x_nm: 0, y_nm: 0 };
 
 /// Maximum board input accepted by the reader.
-pub const MAX_TEXT_BYTES: usize = 32 << 20;
+pub use pcbcraft_kicad::board::MAX_BYTES as MAX_TEXT_BYTES;
 
 /// The first line of a refusal of a board.
 const BOARD_REFUSED: &str = "This KiCad board can't be imported exactly:";
@@ -83,7 +83,18 @@ pub fn import_with_assets(
     settings: Option<&serde_json::Value>,
     resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
 ) -> Result<Imported, CommandError> {
-    convert(imported, text, settings, resolve_model, Pairing::Schematic)
+    import_with_progress(imported, text, settings, resolve_model, &mut |_| {})
+}
+
+/// Report model, footprint and routing work while converting a board.
+pub fn import_with_progress(
+    imported: Imported,
+    text: &str,
+    settings: Option<&serde_json::Value>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
+    progress: &mut dyn FnMut(super::Progress),
+) -> Result<Imported, CommandError> {
+    convert(imported, text, settings, resolve_model, Pairing::Schematic, progress)
 }
 
 /// Import a routed board and its own electrical assignments without schematic components.
@@ -102,12 +113,22 @@ pub fn import_standalone_with_assets(
     text: &str,
     resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
 ) -> Result<Imported, CommandError> {
+    import_standalone_with_progress(name, text, resolve_model, &mut |_| {})
+}
+
+/// Report model, footprint and routing work while converting a board.
+pub fn import_standalone_with_progress(
+    name: &str,
+    text: &str,
+    resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
+    progress: &mut dyn FnMut(super::Progress),
+) -> Result<Imported, CommandError> {
     let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-standalone-board", name.as_bytes(), text.as_bytes()]);
     let mut session = crate::Session::default();
     let name = super::symbols::clip(name, 200).unwrap_or_else(|| "Imported".into());
     session.apply("project.new", &serde_json::json!({"name":name}))?;
     let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
-    convert(Imported { project, report: Default::default() }, text, None, resolve_model, Pairing::Standalone)
+    convert(Imported { project, report: Default::default() }, text, None, resolve_model, Pairing::Standalone, progress)
 }
 
 /// Whether a KiCad model locator starts with KiCad's 3D model directory variable:
@@ -142,7 +163,7 @@ pub fn check_alone(text: &str) -> String {
         let mut session = crate::Session::default();
         session.apply("project.new", &serde_json::json!({"name":"Imported"}))?;
         let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
-        convert(Imported { project, report: Default::default() }, text, None, &mut |_| None, Pairing::PartsUnknown)
+        convert(Imported { project, report: Default::default() }, text, None, &mut |_| None, Pairing::PartsUnknown, &mut |_| {})
     })();
     match checked {
         Ok(_) => CHECKED_ALONE.to_owned(),
@@ -226,11 +247,14 @@ fn resolve_models(
     payloads: &mut crate::persistence::assets::Payloads,
     footprints: &[source::Footprint],
     resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
+    progress: &mut dyn FnMut(super::Progress),
 ) -> BTreeMap<String, Option<board::footprint_assets::Asset>> {
     // Bound untrusted resolver output separately from the retained project budget.
     let mut remaining = MAX_MODEL_SOURCE_BYTES;
     let mut models = BTreeMap::new();
-    for model in footprints.iter().flat_map(|footprint| &footprint.models) {
+    let total = footprints.iter().map(|footprint| footprint.models.len()).sum();
+    for (done, model) in footprints.iter().flat_map(|footprint| &footprint.models).enumerate() {
+        progress(super::Progress::Models(done, total));
         if !models.contains_key(&model.path) {
             let asset = resolve_model(&model.path).and_then(|file| match file {
                 ModelFile::Reference(asset) => Some(asset),
@@ -292,6 +316,7 @@ fn convert(
     settings: Option<&serde_json::Value>,
     resolve_model: &mut dyn FnMut(&str) -> Option<ModelFile>,
     pairing: Pairing,
+    progress: &mut dyn FnMut(super::Progress),
 ) -> Result<Imported, CommandError> {
     let standalone = pairing == Pairing::Standalone;
     let parts_unknown = pairing == Pairing::PartsUnknown;
@@ -302,7 +327,7 @@ fn convert(
         refusals.add(reason.clone());
     }
     let mut model_payloads = BTreeMap::new();
-    let models = resolve_models(&mut model_payloads, &source.footprints, resolve_model);
+    let models = resolve_models(&mut model_payloads, &source.footprints, resolve_model, progress);
     let models_seed = serde_json::to_vec(&models).map_err(|error| CommandError::Unavailable(format!("model metadata: {error}")))?;
     let _ids = crate::id_entropy::SeededScope::new(&[
         b"kicad-board",
@@ -383,7 +408,9 @@ fn convert(
     let mut footprint_silk = Vec::new();
     let complete = source.footprints.iter().map(|footprint| (footprint, false));
     let incomplete = source.incomplete_footprints.iter().map(|footprint| (footprint, true));
-    for (footprint, diagnostic_only) in complete.chain(incomplete) {
+    let total = complete.len() + incomplete.len();
+    for (done, (footprint, diagnostic_only)) in complete.chain(incomplete).enumerate() {
+        progress(super::Progress::Footprints(done, total));
         let decorative = drawings_only(footprint);
         // What a drawings-only footprint left out entirely must not leave behind: its user
         // layers, filled silkscreen, reference images, identity or notes. Its definition and
@@ -959,8 +986,10 @@ fn convert(
         &mut refusals,
         source.refused_routes,
         &mut record_ids,
+        progress,
     );
     record(&mut refusals, routed)?;
+    progress(super::Progress::Zones);
     let complete_keepouts = match zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report) {
         Ok(count) => count,
         Err(error @ CommandError::CapExceeded(_)) => return Err(error),

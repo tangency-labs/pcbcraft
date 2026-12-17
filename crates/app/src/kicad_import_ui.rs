@@ -1,9 +1,11 @@
 //! The desktop KiCad import action and its worker progress and results.
 
 mod folders;
+mod progress;
 use crate::{Dialog, PcbApp, project_files::KiCadInput, shell, unsaved};
 use pcbcraft_chrome::controls;
 use pcbcraft_engine::kicad_import::Report;
+pub(super) use progress::Progress;
 
 /// The window command that closes a finished import report without UI input, so a live client
 /// whose editor window lacks focus is not left behind the modal report.
@@ -127,16 +129,14 @@ impl PcbApp {
         let loading = matches!(status, Status::Loading);
         let title = match status {
             Status::Options { embed, directory, remember, folders } => return self.kicad_options(ctx, embed, directory, remember, folders),
-            Status::Loading => "Import",
+            Status::Loading => "Importing KiCad",
             Status::Imported(_) => "KiCad Import Report",
             Status::Failed(_) => "KiCad Import Failed",
         };
         let dismissed = if loading {
-            shell::dialog(ctx, "kicad_import", title, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Waiting for the file picker or import to finish.");
-                });
+            shell::dialog_width(ctx, "kicad_import", title, 400., |ui| {
+                let progress = self.files.import_progress.as_ref().and_then(|state| state.lock().ok().map(|value| *value)).unwrap_or_default();
+                progress.show(ui);
                 if let Some(error) = &self.message {
                     ui.label(shell::error(error.as_str()));
                 }
@@ -181,7 +181,11 @@ fn report_dialog(ctx: &egui::Context, title: &str, status: &Status) -> bool {
         &mut (),
         |ui, _| {
             let show = |ui: &mut egui::Ui| {
-                for line in report_lines(status) {
+                let lines = match status {
+                    Status::Failed(error) if !expanded => compact_failure(error),
+                    _ => report_lines(status),
+                };
+                for line in lines {
                     if matches!(status, Status::Failed(_)) {
                         ui.label(shell::error(line));
                     } else {
@@ -208,4 +212,48 @@ fn report_dialog(ctx: &egui::Context, title: &str, status: &Status) -> bool {
         },
     );
     close || dismissed
+}
+
+/// Collapse consecutive occurrences of the same pad refusal only in the compact view.
+fn compact_failure(error: &str) -> Vec<String> {
+    const REASON: &str = "board-only pad has an explicit net; importing board-only net connections is unsupported";
+    let mut lines = error.lines().peekable();
+    let mut result = Vec::new();
+    while let Some(line) = lines.next() {
+        let is_pad = |text: &str| text.starts_with("- KiCad footprint ") && text.contains(": pad ") && text.ends_with(REASON);
+        if !is_pad(line) {
+            result.push(line.to_owned());
+            continue;
+        }
+        let mut pads = vec![line];
+        while let Some(next) = lines.next_if(|next| is_pad(next)) {
+            pads.push(next);
+        }
+        if pads.len() == 1 {
+            result.push(line.to_owned());
+        } else {
+            let examples = pads
+                .iter()
+                .take(3)
+                .filter_map(|entry| entry.strip_prefix("- KiCad footprint ")?.split_once(": pad ").map(|p| p.0))
+                .collect::<Vec<_>>();
+            result.push(format!(
+                "{} pads on board-only footprints have assigned nets. PCBcraft cannot import those connections. Affected footprints include {}.",
+                pads.len(),
+                examples.join(", ")
+            ));
+        }
+    }
+    result
+}
+
+#[test]
+fn compact_pad_refusals_leave_the_full_report_available() {
+    let reason = "board-only pad has an explicit net; importing board-only net connections is unsupported";
+    let text = format!("Board refused\n- KiCad footprint A: pad 1: {reason}\n- KiCad footprint B: pad 1: {reason}\nOther issue");
+    let summary = compact_failure(&text);
+    assert_eq!(summary.len(), 3);
+    assert!(summary[1].contains("2 pads") && summary[1].contains("A, B"));
+    assert_eq!(summary[2], "Other issue");
+    assert_eq!(report_lines(&Status::Failed(text.clone())), [text]);
 }

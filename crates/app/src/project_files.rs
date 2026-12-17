@@ -129,6 +129,8 @@ pub(super) struct ProjectFiles {
     stalled: abandon::Stalled,
     #[cfg(not(target_arch = "wasm32"))]
     import_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) import_progress: Option<Arc<std::sync::Mutex<crate::kicad_import_ui::Progress>>>,
     /// In tests, saves wait here for the test to finish them instead of opening a native picker.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     stand_in: Option<StandIn>,
@@ -657,7 +659,10 @@ impl ProjectFiles {
         let (send, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
+        let progress = Arc::new(std::sync::Mutex::new(crate::kicad_import_ui::Progress::default()));
+        let worker_progress = Arc::clone(&progress);
         let ctx = ctx.clone();
+        let operation = self.completed + 1;
         let destination = match &input {
             KiCadInput::Picker(..) => None,
             KiCadInput::Paths { source, .. } => Some(source.display().to_string()),
@@ -701,14 +706,19 @@ impl ProjectFiles {
                     if cancelled.load(Ordering::Relaxed) {
                         return Ok(Outcome::Cancelled);
                     }
-                    kicad::import_with_models(&path, board.as_deref(), root.as_deref(), embed.as_ref())
-                        .map(|data| Outcome::Imported { data, remember_directory, standalone_board: kicad::is_board_file(&path) })
-                        .map_err(|error| format!("Could not import {}: {error}", path.display()))
+                    crate::diagnostics::import_kicad(operation, &path, board.as_deref(), root.as_deref(), embed.as_ref(), |step| {
+                        if let Ok(mut current) = worker_progress.lock() {
+                            current.update(step);
+                        }
+                    })
+                    .map(|data| Outcome::Imported { data, remember_directory, standalone_board: kicad::is_board_file(&path) })
+                    .map_err(|error| format!("Could not import {}: {error}", path.display()))
                 })();
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
             .map_err(|error| format!("Could not start the KiCad import: {error}"))?;
+        self.import_progress = Some(progress);
         self.import_cancel = Some(cancel);
         self.job = Some(Job { receiver, revision, operation: "import_kicad", destination });
         Ok(())
@@ -874,6 +884,7 @@ impl ProjectFiles {
         let Job { operation, destination, .. } = self.job.take()?;
         #[cfg(not(target_arch = "wasm32"))]
         if operation == "import_kicad" {
+            self.import_progress = None;
             self.import_cancel = None;
         }
         #[cfg(not(target_arch = "wasm32"))]
