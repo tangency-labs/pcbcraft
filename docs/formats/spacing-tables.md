@@ -1,9 +1,8 @@
 # User-supplied spacing tables (`pcbcraft-spacing-table/1`)
 
 PCBCraft defines a versioned JSON format for insulation clearance, creepage, rated impulse,
-rationalised voltage, and altitude correction tables. **No IEC, IPC, or other paid standard table
-values are bundled in the repository or compiled into PCBCraft.** Any check or derivation that
-requires standard table data reads a user-supplied table file (or project-configured payload) and
+rationalised voltage, and altitude correction tables. **PCBCraft ships no spacing table values
+from IEC, IPC, or other paid standards.** The loader reads a user-supplied file or payload and
 returns `NotSupplied` when none is provided.
 
 This first slice defines the schema, bounded loader, row-level validation, canonical ordering, and
@@ -79,7 +78,12 @@ Loading a table set rejects:
   - Distances, impulse voltages, rationalised voltages, and altitude factors must be non-decreasing
     as voltage, altitude, overvoltage category, pollution degree, or material-group severity increases.
   - At matching voltage and pollution degree, `homogeneous` air clearance must not exceed
-    `inhomogeneous` air clearance.
+    `inhomogeneous` air clearance. For impulse clearance, rows without `surface` participate
+    in voltage, pollution and field comparisons for both surfaces. Two different explicit
+    surfaces are not compared with each other.
+  - Within each supply system, compare supplied line-to-earth values in nominal RMS order,
+    including rows without line-to-neutral voltage. Where line-to-neutral voltage is supplied,
+    also check line-to-earth values in line-to-neutral order.
   - In `rationalised_voltages`, `nominal_line_to_neutral_v <= nominal_rms_v` and
     `rationalised_line_to_earth_v <= rationalised_line_to_line_v`.
 

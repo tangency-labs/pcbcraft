@@ -427,6 +427,43 @@ fn duplicate_logical_keys_are_refused_with_input_row_index() {
     assert!(err.to_string().contains("duplicate key"));
 }
 
+#[test]
+fn general_impulse_rows_overlap_both_surfaces_but_distinct_surfaces_are_independent() {
+    for (lower, higher, diagnostic) in [(0, 2, "pollution degree"), (0, 1, "homogeneous"), (2, 3, "at 1444 V")] {
+        for surface in [SurfaceKind::PrintedWiring, SurfaceKind::Other] {
+            for specific in [lower, higher] {
+                let mut set = synthetic_table_set();
+                let rows = &mut set.impulse_clearance;
+                *rows = vec![rows[lower].clone(), rows[higher].clone()];
+                rows[usize::from(specific == higher)].surface = Some(surface);
+                rows[1].clearance_nm = if higher == 1 { 164_321 } else { 101_234 };
+                let err = LoadedSpacingTableSet::from_table_set(set.clone()).unwrap_err();
+                assert_eq!(err.kind, TableLoadErrorKind::CorruptedRow);
+                assert_eq!(err.row_index, Some(1));
+                assert!(err.to_string().contains(diagnostic));
+
+                set.impulse_clearance[0].surface = Some(SurfaceKind::PrintedWiring);
+                set.impulse_clearance[1].surface = Some(SurfaceKind::Other);
+                LoadedSpacingTableSet::from_table_set(set).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn earth_voltage_cannot_drop_across_neutral_scopes() {
+    for missing in [0, 1] {
+        let mut set = synthetic_table_set();
+        set.rationalised_voltages[missing].nominal_line_to_neutral_v = None;
+        LoadedSpacingTableSet::from_table_set(set.clone()).unwrap();
+        set.rationalised_voltages[1].rationalised_line_to_earth_v = Some(109);
+        let err = LoadedSpacingTableSet::from_table_set(set).unwrap_err();
+        assert_eq!(err.kind, TableLoadErrorKind::CorruptedRow);
+        assert_eq!(err.row_index, Some(1));
+        assert!(err.to_string().contains("rationalised_line_to_earth_v"));
+    }
+}
+
 /// Monotonicity and cross-column invariants catch corrupted values across all six tables.
 #[test]
 fn monotonicity_and_cross_column_invariants_reject_corrupted_rows() {

@@ -11,6 +11,7 @@ use crate::board::materials::MaterialGroup;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_SHORT_TEXT_CHARS: usize = 80;
@@ -347,41 +348,57 @@ fn validate_impulse_clearance(rows: Vec<ImpulseClearanceRow>) -> Result<Vec<Impu
         if prev.row.field_condition == curr.row.field_condition
             && prev.row.pollution_degree == curr.row.pollution_degree
             && prev.row.surface == curr.row.surface
+            && prev.row.rated_impulse_v == curr.row.rated_impulse_v
         {
-            if prev.row.rated_impulse_v == curr.row.rated_impulse_v {
-                return Err(duplicate_key_error(
-                    table,
-                    curr,
-                    prev,
-                    format!(
-                        "field_condition={}, pollution_degree={}, surface={}, rated_impulse_v={}",
-                        curr.row.field_condition.name(),
-                        curr.row.pollution_degree.name(),
-                        curr.row.surface.map_or("general", SurfaceKind::name),
-                        curr.row.rated_impulse_v
-                    ),
-                ));
-            }
-            if curr.row.clearance_nm < prev.row.clearance_nm {
-                return Err(monotonicity_error(
-                    table,
-                    curr,
-                    prev,
-                    format!(
-                        "clearance_nm {} nm at {} V drops below {} nm at {} V",
-                        curr.row.clearance_nm, curr.row.rated_impulse_v, prev.row.clearance_nm, prev.row.rated_impulse_v
-                    ),
-                ));
-            }
+            return Err(duplicate_key_error(
+                table,
+                curr,
+                prev,
+                format!(
+                    "field_condition={}, pollution_degree={}, surface={}, rated_impulse_v={}",
+                    curr.row.field_condition.name(),
+                    curr.row.pollution_degree.name(),
+                    curr.row.surface.map_or("general", SurfaceKind::name),
+                    curr.row.rated_impulse_v
+                ),
+            ));
         }
     }
 
-    let mut by_pd: Vec<&IndexedRow<ImpulseClearanceRow>> = indexed.iter().collect();
-    by_pd.sort_by_key(|item| (item.row.field_condition, item.row.surface, item.row.rated_impulse_v, item.row.pollution_degree, item.index));
-    for pair in by_pd.windows(2) {
+    for surface in [SurfaceKind::PrintedWiring, SurfaceKind::Other] {
+        let mut applicable: Vec<_> = indexed.iter().filter(|item| item.row.surface.is_none_or(|s| s == surface)).collect();
+        validate_impulse_order(&mut applicable)?;
+    }
+    Ok(indexed.into_iter().map(|item| item.row).collect())
+}
+
+/// General and specific rows may coexist at one key. Sort ties by distance in the
+/// expected direction so the adjacent boundary compares the two worst extremes.
+fn validate_impulse_order(rows: &mut [&IndexedRow<ImpulseClearanceRow>]) -> Result<(), TableLoadError> {
+    let table = TableKind::ImpulseClearance;
+    rows.sort_by_key(|item| (item.row.field_condition, item.row.pollution_degree, item.row.rated_impulse_v, item.row.clearance_nm));
+    for pair in rows.windows(2) {
         let (prev, curr) = (pair[0], pair[1]);
         if prev.row.field_condition == curr.row.field_condition
-            && prev.row.surface == curr.row.surface
+            && prev.row.pollution_degree == curr.row.pollution_degree
+            && curr.row.clearance_nm < prev.row.clearance_nm
+        {
+            return Err(monotonicity_error(
+                table,
+                curr,
+                prev,
+                format!(
+                    "clearance_nm {} nm at {} V drops below {} nm at {} V",
+                    curr.row.clearance_nm, curr.row.rated_impulse_v, prev.row.clearance_nm, prev.row.rated_impulse_v
+                ),
+            ));
+        }
+    }
+
+    rows.sort_by_key(|item| (item.row.field_condition, item.row.rated_impulse_v, item.row.pollution_degree, item.row.clearance_nm));
+    for pair in rows.windows(2) {
+        let (prev, curr) = (pair[0], pair[1]);
+        if prev.row.field_condition == curr.row.field_condition
             && prev.row.rated_impulse_v == curr.row.rated_impulse_v
             && curr.row.clearance_nm < prev.row.clearance_nm
         {
@@ -400,12 +417,10 @@ fn validate_impulse_clearance(rows: Vec<ImpulseClearanceRow>) -> Result<Vec<Impu
         }
     }
 
-    let mut by_field: Vec<&IndexedRow<ImpulseClearanceRow>> = indexed.iter().collect();
-    by_field.sort_by_key(|item| (item.row.pollution_degree, item.row.surface, item.row.rated_impulse_v, item.row.field_condition, item.index));
-    for pair in by_field.windows(2) {
+    rows.sort_by_key(|item| (item.row.pollution_degree, item.row.rated_impulse_v, item.row.field_condition, Reverse(item.row.clearance_nm)));
+    for pair in rows.windows(2) {
         let (prev, curr) = (pair[0], pair[1]);
         if prev.row.pollution_degree == curr.row.pollution_degree
-            && prev.row.surface == curr.row.surface
             && prev.row.rated_impulse_v == curr.row.rated_impulse_v
             && matches!((prev.row.field_condition, curr.row.field_condition), (FieldCondition::Inhomogeneous, FieldCondition::Homogeneous))
             && curr.row.clearance_nm > prev.row.clearance_nm
@@ -422,7 +437,7 @@ fn validate_impulse_clearance(rows: Vec<ImpulseClearanceRow>) -> Result<Vec<Impu
         }
     }
 
-    Ok(indexed.into_iter().map(|item| item.row).collect())
+    Ok(())
 }
 
 /// Validate `rationalised_voltages` rows for bounds, line-to-earth consistency, uniqueness,
@@ -521,12 +536,9 @@ fn validate_rationalised_voltages(rows: Vec<RationalisedVoltageRow>) -> Result<V
         }
     }
 
-    let earth_without_ln: Vec<(&IndexedRow<RationalisedVoltageRow>, u32)> = indexed
-        .iter()
-        .filter(|item| item.row.nominal_line_to_neutral_v.is_none())
-        .filter_map(|item| Some((item, item.row.rationalised_line_to_earth_v?)))
-        .collect();
-    for pair in earth_without_ln.windows(2) {
+    // Nominal RMS applies even when only one of the rows specifies line-to-neutral.
+    let earth_by_rms: Vec<_> = indexed.iter().filter_map(|item| Some((item, item.row.rationalised_line_to_earth_v?))).collect();
+    for pair in earth_by_rms.windows(2) {
         let ((prev, prev_earth), (curr, curr_earth)) = (pair[0], pair[1]);
         if prev.row.system == curr.row.system && curr_earth < prev_earth {
             return Err(monotonicity_error(

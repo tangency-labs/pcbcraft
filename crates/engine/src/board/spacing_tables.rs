@@ -388,7 +388,7 @@ pub enum TableLoadErrorKind {
     NotSupplied,
     /// Input or encoded output exceeds [`MAX_TABLE_BYTES`].
     SizeLimitExceeded,
-    /// Malformed UTF-8, JSON syntax, wrong field type, duplicate key, or unknown field.
+    /// Malformed UTF-8 or JSON, or a decoding error in the envelope or metadata.
     Syntax,
     /// The `format` header is not [`FORMAT`].
     UnsupportedFormat,
@@ -400,7 +400,8 @@ pub enum TableLoadErrorKind {
     TableNotSupplied,
     /// A table contains more than [`MAX_ROWS_PER_TABLE`] rows.
     RowLimitExceeded,
-    /// A specific row failed field bounds, provenance, uniqueness or monotonicity checks.
+    /// A row failed decoding (including wrong types, duplicate or unknown fields)
+    /// or failed bounds, provenance, uniqueness or monotonicity checks.
     CorruptedRow,
 }
 
