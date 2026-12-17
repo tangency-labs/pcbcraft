@@ -153,7 +153,22 @@ pub struct ModelPlacement {
     pub alignment: Option<Alignment>,
 }
 
+/// Placements share an asset read only when its origin and verification inputs agree.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ModelGroupKey(Reference, String, u64, bool);
+
+impl ModelGroupKey {
+    fn new(record: &ModelRecord, embedded: bool) -> Self {
+        Self(record.reference(), record.geometry.sha256.clone(), record.geometry.size_bytes, embedded)
+    }
+}
+
 impl PlacedModel {
+    /// Keep these groups distinct in consumers that cache or assemble placement lists.
+    pub fn group_key(&self) -> ModelGroupKey {
+        ModelGroupKey::new(&self.record, matches!(self.bytes, Bytes::Embedded(_)))
+    }
+
     /// Read on a worker. Embedded assets were verified on adoption and linked bytes
     /// are verified against this exact record every time they are requested.
     pub fn read(&self, catalog: &Catalog) -> Result<Arc<[u8]>, ModelAssetError> {
@@ -206,7 +221,7 @@ impl Project {
     /// where they come from and the rows that wait for it.
     fn model_rows(&self, catalog: Option<&Catalog>) -> (Vec<Row>, Vec<PlacedModel>) {
         let mut rows = Vec::new();
-        let mut reads: BTreeMap<(Reference, String, bool), PlacedModel> = BTreeMap::new();
+        let mut reads: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
         for footprint in self.board.footprints() {
             let owner = footprint.schematic_owner();
             // A footprint whose component was deleted keeps its owner and accepted reference
@@ -262,10 +277,9 @@ impl Project {
                     }
                 }
             };
-            let model = record.reference();
             row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
             let mut place = |bytes| {
-                let group = reads.entry((model.clone(), record.geometry.sha256.clone(), embedded)).or_insert_with(|| PlacedModel {
+                let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
                     record: record.clone(),
                     bytes,
                     placements: Vec::new(),
@@ -430,5 +444,23 @@ fn read(bytes: &[u8]) -> Verdict {
         }
         Ok(read) if read.bodies.is_empty() => unreadable("the file contains no solid".into()),
         Ok(_) => Verdict { state: State::Bound, reason: None },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_groups_distinguish_origin_and_declared_size() {
+        let session = crate::Session::default();
+        let record = session.libraries().source_items("bundled-basic-components").iter().find_map(|item| item.model()).unwrap();
+        let mut group = PlacedModel { record, bytes: Bytes::Library, placements: Vec::new() };
+        let linked = group.group_key();
+        group.bytes = Bytes::Embedded(Arc::default());
+        assert_ne!(group.group_key(), linked);
+        group.bytes = Bytes::Library;
+        Arc::make_mut(&mut group.record).geometry.size_bytes += 1;
+        assert_ne!(group.group_key(), linked);
     }
 }

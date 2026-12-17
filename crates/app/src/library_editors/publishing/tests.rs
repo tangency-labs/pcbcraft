@@ -1252,7 +1252,7 @@ fn browser_lists_imported_models_under_their_own_node() {
 /// leaves the imported model available without overwriting edits made during the file job.
 #[test]
 fn package_step_import_observes_draft_revision() {
-    for stale in [false, true] {
+    for (stale, disconnect) in [(false, None), (true, None), (false, Some(false)), (true, Some(false)), (false, Some(true))] {
         let (mut app, temp, id) = crate::part_documents::tests::fixture();
         let step = temp.path().join("box.step");
         std::fs::write(&step, BOX).unwrap();
@@ -1261,6 +1261,23 @@ fn package_step_import_observes_draft_revision() {
         let revision = app.library_editors.parts[&id].session.revision();
         app.import_library_model(&ctx, &json!({"source":"workshop","path":step,"metadata":box_metadata()})).unwrap();
         app.library_editors.publisher.package = Some(PackageTarget { document: id, revision, package: Some("header".into()) });
+        if let Some(disconnect) = disconnect {
+            // Let the real write finish, then simulate losing its acknowledgement.
+            let publisher = &mut app.library_editors.publisher;
+            let events = publisher.pending.take().unwrap();
+            let timeout = Duration::from_secs(5);
+            let Event::Prepared(request) = events.recv_timeout(timeout).unwrap() else { panic!() };
+            assert!(matches!(events.recv_timeout(timeout), Ok(Event::Finished(Ok(Completion::Published(..))))));
+            let (tx, rx) = std::sync::mpsc::channel();
+            publisher.pending = Some(rx);
+            tx.send(Event::Prepared(request.clone())).unwrap();
+            if !disconnect {
+                tx.send(Event::Finished(Ok(Completion::Unconfirmed(request, "lost acknowledgement".into())))).unwrap();
+            }
+            drop(tx);
+            finish(&mut app, &ctx);
+            app.verify_model_import(&ctx).unwrap();
+        }
         if stale {
             let mut record = app.library_editors.parts[&id].session.record().clone();
             let pcbcraft_engine::part_authoring::Record::Part(p) = &mut record else { panic!() };

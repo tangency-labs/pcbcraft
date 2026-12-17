@@ -555,9 +555,7 @@ impl PcbApp {
         doc.package = Some(package);
         doc.selected_pad = None;
         doc.focus_package = true;
-        if copy {
-            doc.project = self.session.project().map(|p| p.id());
-        }
+        doc.project = self.session.project().map(|p| p.id());
         self.place_part_document(ctx, id)?;
         if let Some(state) = self.views.active.library.as_mut() {
             state.expand_preview();

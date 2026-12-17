@@ -2,10 +2,10 @@
 mod cache;
 use crate::model_preview::geometry;
 pub(super) use cache::Cache as MeshCache;
-use pcbcraft_engine::library::parts::{ModelRecord, Reference};
+use pcbcraft_engine::library::parts::ModelRecord;
 use pcbcraft_engine::{
     Project,
-    board::model_states::{ModelPlacement, PlacedModel},
+    board::model_states::{ModelGroupKey, ModelPlacement, PlacedModel},
     library::sources::Catalog,
 };
 use pcbcraft_geometry::substrate::BoardMesh;
@@ -26,7 +26,7 @@ struct Group {
 
 #[derive(Default)]
 pub(super) struct Bodies {
-    groups: BTreeMap<Reference, Group>,
+    groups: BTreeMap<ModelGroupKey, Group>,
     center: Option<Vec3>,
     thickness: i64,
     pub(super) skipped: usize,
@@ -41,7 +41,7 @@ fn local_mesh(
     before_import: impl FnOnce(),
 ) -> Option<Arc<Vec<Triangle>>> {
     let bytes = model.read(catalog).ok()?;
-    if let Some(group) = previous.and_then(|old| old.groups.get(&model.record.reference())).filter(|group| group.record == model.record) {
+    if let Some(group) = previous.and_then(|old| old.groups.get(&model.group_key())).filter(|group| group.record == model.record) {
         return Some(Arc::clone(&group.local));
     }
     if let Some(local) = disk.and_then(|cache| cache.get(&model.record)) {
@@ -140,7 +140,7 @@ impl Bodies {
                 if kept > 0 {
                     remaining -= kept * local.len();
                     let placements = model.placements[..kept].to_vec();
-                    result.groups.insert(model.record.reference(), Group { record: Arc::clone(&model.record), local, placements });
+                    result.groups.insert(model.group_key(), Group { record: Arc::clone(&model.record), local, placements });
                 }
             }
         });

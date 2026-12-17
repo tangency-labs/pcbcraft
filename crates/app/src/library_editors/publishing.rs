@@ -208,6 +208,9 @@ pub(crate) struct Publisher {
     resume: Option<Box<Draft>>,
     #[cfg(not(target_arch = "wasm32"))]
     package: Option<PackageTarget>,
+    /// Held separately so other picker jobs cannot consume a pending assignment.
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery_target: Option<PackageTarget>,
     /// A model form whose file was picked while another dialog was open.
     #[cfg(not(target_arch = "wasm32"))]
     resume_model: Option<Box<ModelImport>>,
@@ -248,6 +251,7 @@ impl Publisher {
         #[cfg(not(target_arch = "wasm32"))]
         if self.unconfirmed() == Some(document) {
             self.recovery = None;
+            self.recovery_target = None;
         }
         #[cfg(target_arch = "wasm32")]
         let _ = document;
@@ -977,7 +981,12 @@ impl PcbApp {
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.library_editors.publisher.pending = None;
-                    self.library_editors.publisher.package = None;
+                    let publisher = &mut self.library_editors.publisher;
+                    if matches!(publisher.recovery.as_ref().map(|r| &r.prepared), Some(Capture::Model(_))) && publisher.package.is_some() {
+                        publisher.recovery_target = publisher.package.take();
+                    } else {
+                        publisher.package = None;
+                    }
                     self.library_editors.notice_written = true;
                     self.library_editors.notice =
                         Some("Library publisher stopped unexpectedly. Publish again to verify the captured revision before retrying.".into());
@@ -1033,6 +1042,7 @@ impl PcbApp {
                 }
                 Ok(Completion::NotWritten(error)) => {
                     self.library_editors.publisher.recovery = None;
+                    self.library_editors.publisher.recovery_target = None;
                     error
                 }
                 Err(error) => error,
@@ -1042,6 +1052,9 @@ impl PcbApp {
                     } else {
                         "Publish again"
                     };
+                    if package.is_some() {
+                        self.library_editors.publisher.recovery_target = package;
+                    }
                     self.library_editors.publisher.recovery = Some(request);
                     format!("{error}. {again} to verify this same revision without writing another.")
                 }
@@ -1053,6 +1066,7 @@ impl PcbApp {
                     }
                     self.confirm_part_publication(request.document, &request.prepared);
                     self.library_editors.publisher.recovery = None;
+                    let package = package.or(self.library_editors.publisher.recovery_target.take());
                     // Confirm with the display name rather than the item ID and revision (#618).
                     let saved = format!(
                         "Saved {} to the library",
@@ -1084,6 +1098,9 @@ impl PcbApp {
                                 format!("{saved}.")
                             }
                         }
+                        Err(error) if package.is_some() => format!(
+                            "{saved}. Refresh failed: {error}. The model was not attached. Refresh the source and use Browse to select the saved model."
+                        ),
                         Err(error) => format!("{saved}. Refresh failed: {error}. The revision is saved; refresh the source without republishing."),
                     }
                 }
