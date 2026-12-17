@@ -1490,7 +1490,10 @@ impl PcbApp {
                 .location(&self.session, project.target, Self::reference_check_selection(view, project))
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
             straighten: match &self.dialog {
-                Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) => Some(edit),
+                // A proposal made from an earlier project snapshot is not drawn.
+                Dialog::StraightenTracks(edit) if source.is_some_and(|source| edit.source == source) && edit.prepared_current(&self.session) => {
+                    Some(edit)
+                }
                 _ => None,
             },
             #[cfg(not(target_arch = "wasm32"))]

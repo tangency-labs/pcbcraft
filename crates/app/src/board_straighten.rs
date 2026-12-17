@@ -79,6 +79,7 @@ fn skipped_note(reason: &str, count: usize) -> String {
         "own_zone" => "touching a zone of their own net",
         "divides_zone" => "a shorter path would separate pads or vias that a zone joins",
         "unsupported_route" => "part of a loop, or of a route with too many contacts or too long to check",
+        "local_nets" => "their route has segments assigned to different board nets",
         other => other,
     };
     format!("{tracks} unchanged: {why}.")
@@ -114,6 +115,17 @@ impl Edit {
     /// Whether there is a prepared change to apply.
     fn can_apply(&self) -> bool {
         matches!(&self.review, Some(Ok(review)) if review.edit.is_effectful())
+    }
+
+    /// Whether the prepared edit, once there is one, was made from the project as it is now.
+    /// A save can replace the project snapshot without a new revision, so the view still matches
+    /// while the engine would refuse to publish the edit as stale. Before the edit is ready
+    /// there is nothing to show or apply, so this is `true`.
+    pub(super) fn prepared_current(&self, session: &pcbcraft_engine::Session) -> bool {
+        match &self.review {
+            Some(Ok(review)) => review.edit.source().is_current(session),
+            _ => true,
+        }
     }
 
     /// The new route pieces on layers the pane shows.
@@ -164,7 +176,6 @@ impl PcbApp {
     /// Render the review and publish the prepared edit. Cancel and closing stop the job and
     /// change nothing. Once the originating view or the project changes, only Cancel remains.
     pub(super) fn straighten_tracks_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
-        let current = self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source));
         if let Some(completion) = edit.queue.poll() {
             edit.review = Some(match completion.report {
                 Ok(Some(Ok(prepared))) => Ok(Review::new(prepared)),
@@ -174,6 +185,9 @@ impl PcbApp {
             });
             self.repaint_editors(ctx);
         }
+        // Both the view and the project the edit was prepared from must still be the ones shown.
+        let current = self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source))
+            && edit.prepared_current(&self.session);
         let scope = edit.scope();
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "straighten_tracks_dialog", "Straighten Tracks", 520.0, |ui| {
