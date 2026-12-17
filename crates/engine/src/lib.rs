@@ -385,6 +385,8 @@ enum ParamKind {
     PageLimit,
     /// Places listed at one label by page references.
     PageReferenceLimit,
+    /// How `schematic.export_pdf` colours the page.
+    PrintStyle,
     /// Serialized byte budget of one page's records.
     PageBytes,
     /// A board box `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` that selects fill islands.
@@ -394,6 +396,8 @@ enum ParamKind {
     /// The most findings and net rows one route-quality report lists.
     RouteQualityLimit,
     DrawingPoints,
+    /// The 2 to [`board::zones::reshape::MAX_LINE_POINTS`] vertices of a zone's dividing line.
+    SplitLine,
     DrawingArcs,
     BoardDrawingText,
     BoardDrawingCode,
@@ -790,6 +794,7 @@ impl ParamKind {
             }
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
+            Self::PrintStyle => json!({"type":"string","enum":schematic_pdf::PrintStyle::ALL.map(|(_, name)| name)}),
             Self::PageReferenceLimit => json!({"type":"integer","minimum":page_references::LIMITS.start(),"maximum":page_references::LIMITS.end()}),
             Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
@@ -809,6 +814,7 @@ impl ParamKind {
                 schema["minItems"] = json!(1);
                 schema
             }
+            Self::SplitLine => board::drawing::geometry_schema(board::zones::reshape::MAX_LINE_POINTS),
             Self::DrawingArcs => board::drawing::arcs_schema(),
             Self::BoardDrawingText => {
                 json!({"type":"object","additionalProperties":false,"required":["content","height_nm","width_nm","rotation_mdeg","horizontal","vertical","mirrored"],"properties":{
@@ -1417,6 +1423,13 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::SplitLine
+                if value.as_array().is_some_and(|v| {
+                    (2..=board::zones::reshape::MAX_LINE_POINTS).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())
+                }) =>
+            {
+                Ok(())
+            }
             Self::DrawingArcs => {
                 let Some(items) = value.as_array() else {
                     return Err("must contain at most 256 circular arc edge records");
@@ -1615,6 +1628,8 @@ impl ParamKind {
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
             Self::PageReferenceLimit if value.as_u64().and_then(|n| u8::try_from(n).ok()).is_some_and(|n| page_references::LIMITS.contains(&n)) => Ok(()),
             Self::PageReferenceLimit => Err("must be a whole number from 1 to 20"),
+            Self::PrintStyle if value.as_str().and_then(schematic_pdf::PrintStyle::parse).is_some() => Ok(()),
+            Self::PrintStyle => Err("must be monochrome or color"),
             Self::RouteQualityLimit if value.as_u64().is_some_and(|n| (1..=board::route_quality::MAX_LIMIT as u64).contains(&n)) => Ok(()),
             Self::RouteQualityLimit => Err("must be a whole number from 1 to 500"),
             Self::ArcTracks => {
@@ -1897,6 +1912,7 @@ impl ParamKind {
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
+            Self::SplitLine => Err("must contain 2–64 bounded vertices"),
             Self::BoardDrawingText => {
                 serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
             }
@@ -2268,6 +2284,9 @@ impl Command {
         }
         if self.id == board::zones::ADD_ZONE {
             schema["oneOf"] = board::zones::add_layer_selector();
+        }
+        if self.id == board::zones::reshape::SPLIT_ZONE {
+            schema["oneOf"] = board::zones::reshape::split_selector();
         }
         if self.id == board::zones::SET_ZONE {
             schema["not"] = board::zones::set_layer_selector();
@@ -4288,6 +4307,71 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::zones::reshape::SPLIT_ZONE,
+        title: "Split Zone",
+        summary: "Divide one zone along a drawn line, or with `by_layer` into one zone for each of its copper layers. Every piece keeps the net and settings, and the largest piece, or the first layer, keeps the zone's ID. The reply's `zones` lists the changed and created IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
+            Param {
+                name: "line",
+                required: false,
+                summary: "2–64 points of the dividing line, from outside the zone or on its edge to outside or on its edge; give line or by_layer",
+                kind: ParamKind::SplitLine,
+            },
+            Param {
+                name: "by_layer",
+                required: false,
+                summary: "true makes one zone for each copper layer; give line or by_layer",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::MERGE_ZONES,
+        title: "Merge Zones",
+        summary: "Join touching or overlapping zones on the same net and copper layers into one outline. Zones with different settings are refused with the names of those settings unless `keep` chooses one. The reply's `zones` lists the changed and removed IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zones", required: true, summary: "Two or more zone UUIDs", kind: ParamKind::ZoneIds },
+            Param {
+                name: "keep",
+                required: false,
+                summary: "The merged zone whose ID and settings the result keeps; the first by default when the settings are equal",
+                kind: ParamKind::DrawingId,
+            },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::SUBTRACT_FROM_ZONE,
+        title: "Subtract from Zone",
+        summary: "Remove a shape from a zone's outline. A shape inside the zone becomes a cutout; one that divides the zone leaves several zones with the same net and settings, and the largest keeps the ID. The reply's `zones` lists the changed and created IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
+            Param {
+                name: "points",
+                required: true,
+                summary: "3–256 vertices of the shape to remove; closure is implicit",
+                kind: ParamKind::ZonePoints,
+            },
+        ],
+    },
+    Command {
+        id: board::zones::reshape::COPY_ZONE,
+        title: "Copy Zone to Layers",
+        summary: "Add a zone with the same outline, net and settings on each of the given copper layers. The copies are separate zones; use pcb.set_zone with `layers` to keep one outline for several layers. The reply's `zones` lists the created IDs. One undo step.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
+            Param { name: "layers", required: true, summary: "Copper layer UUIDs that the zone is not on", kind: ParamKind::ZoneLayers },
+        ],
+    },
+    Command {
         id: ADD_DRAWING,
         title: "Draw Board Graphic",
         summary: "Add a physical-width graphic on a non-copper layer. Copper linework uses pcb.add_tracks. Legacy Board Outline hairlines remain supported. Returns the new drawing ID as `drawing_id`.",
@@ -6289,6 +6373,7 @@ const CATALOG: &[Command] = &[
     board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
+    schematic_pdf::command::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -7910,6 +7995,7 @@ impl Session {
             | nets::SHEET_OVERVIEW
             | page_references::SET
             | page_references::LIST
+            | schematic_pdf::EXPORT_PDF
             | net_labels::bus::INSPECT
             | nets::SET_APPEARANCE
             | nets::SET_PROPERTIES
@@ -7989,6 +8075,10 @@ impl Session {
             | board::zones::ADD_ZONE
             | board::zones::SET_ZONE
             | board::zones::DELETE_ZONES
+            | board::zones::reshape::SPLIT_ZONE
+            | board::zones::reshape::MERGE_ZONES
+            | board::zones::reshape::SUBTRACT_FROM_ZONE
+            | board::zones::reshape::COPY_ZONE
             | ADD_DRAWING
             | SET_DRAWING
             | DELETE_DRAWING
@@ -8498,6 +8588,10 @@ impl Session {
         if id == page_references::LIST {
             self.validate_project_command(id, params)?;
             return self.page_references_query(params);
+        }
+        if id == schematic_pdf::EXPORT_PDF {
+            self.validate_project_command(id, params)?;
+            return self.schematic_pdf_report(params);
         }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
@@ -9071,7 +9165,8 @@ impl Session {
     /// and parameter checks as [`Self::apply`], and return reply fields naming what it created:
     /// `track_ids` (in path order), `via_ids` (in vertex order) and `replacement_track_ids` (new
     /// legs of replaced tracks, in replacement then leg order) for a route, `via_id` for a
-    /// standalone via, `zone_id` for a zone and `drawing_id` for a board drawing. A published
+    /// standalone via, `zone_id` for a zone, `drawing_id` for a board drawing and `zones` with the
+    /// `changed`, `created` and `removed` IDs of a reshaped zone. A published
     /// zone or drawing is reported to the edit observer; copper edits report from their commit.
     /// A refused edit changes nothing and returns its error.
     fn create_with_ids(&mut self, id: &str, params: &Value) -> Result<serde_json::Map<String, Value>, CommandError> {
@@ -9079,6 +9174,11 @@ impl Session {
         self.refuse_stale(id, params)?;
         self.validate_project_command(id, params)?;
         let (field, created) = match id {
+            _ if board::zones::reshape::handles(id) => {
+                let changes = self.reshape_zones(id, params)?;
+                self.report_committed(id, params);
+                return Ok([("zones".to_owned(), changes.report())].into_iter().collect());
+            }
             board::zones::ADD_ZONE => ("zone_id", self.edit_zone(id, params)?),
             ADD_DRAWING => ("drawing_id", self.edit_board_drawing(id, params)?),
             _ => return Ok(self.edit_tracks(id, params)?.map(|created| created.report()).unwrap_or_default()),
@@ -9295,6 +9395,10 @@ impl Session {
                 | board::zones::ADD_ZONE
                 | board::zones::SET_ZONE
                 | board::zones::DELETE_ZONES
+                | board::zones::reshape::SPLIT_ZONE
+                | board::zones::reshape::MERGE_ZONES
+                | board::zones::reshape::SUBTRACT_FROM_ZONE
+                | board::zones::reshape::COPY_ZONE
                 | ADD_DRAWING
                 | SET_DRAWING
                 | DELETE_DRAWING
@@ -9422,6 +9526,7 @@ impl Session {
                 | nets::SHEET_OVERVIEW
                 | page_references::SET
                 | page_references::LIST
+                | schematic_pdf::EXPORT_PDF
                 | net_labels::bus::INSPECT
                 | buses::DRAW
                 | buses::SET
@@ -9613,6 +9718,9 @@ impl Session {
             page_references::SET => self.set_page_references(params)?,
             page_references::LIST => {
                 self.page_references_query(params)?;
+            }
+            schematic_pdf::EXPORT_PDF => {
+                self.schematic_pdf_report(params)?;
             }
             nets::SHEET_OVERVIEW => {
                 self.sheet_overview_query(params)?;
@@ -9836,6 +9944,9 @@ impl Session {
             SET_SILKSCREEN => self.set_silkscreen(params)?,
             board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => {
                 self.edit_zone(id, params)?;
+            }
+            _ if board::zones::reshape::handles(id) => {
+                self.reshape_zones(id, params)?;
             }
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => {
                 self.edit_board_drawing(id, params)?;
@@ -11125,9 +11236,9 @@ pub fn is_document_preview(id: &str, params: &Value) -> bool {
 }
 
 /// Whether a command's reply names the objects it created: `pcb.add_tracks`, `pcb.add_via`,
-/// `pcb.add_zone` and `pcb.add_drawing`.
+/// `pcb.add_zone`, `pcb.add_drawing` and the commands that split, merge, cut and copy zones.
 fn returns_created_ids(id: &str) -> bool {
-    matches!(id, ADD_TRACKS | ADD_VIA | board::zones::ADD_ZONE | ADD_DRAWING)
+    matches!(id, ADD_TRACKS | ADD_VIA | board::zones::ADD_ZONE | ADD_DRAWING) || board::zones::reshape::handles(id)
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:

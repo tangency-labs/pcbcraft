@@ -3301,3 +3301,4 @@ fn project_save_choices_fit_a_narrow_window() {
 // Compile the native integration predicate here so app tests exercise the shipped patch.
 #[path = "../../../vendor/eframe/src/native/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
+mod schematic_pdf_export;
