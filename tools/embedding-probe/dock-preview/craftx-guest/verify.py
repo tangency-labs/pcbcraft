@@ -79,7 +79,19 @@ def check_dimension_ribbon(relay):
 
     def pick(part):
         point = {key: footprints[part][key] for key in ("x_nm", "y_nm")}
-        at = control.wait(lambda: execute("ui.project", {"view": view, "at": point}), "guest footprint projection")
+        # The dimension status bar changes the canvas fit after the ribbon command.
+        # Wait for the same projected position across successive guest frames.
+        previous = None
+
+        def stable_projection():
+            nonlocal previous
+            at = execute("ui.project", {"view": view, "at": point})
+            position = (at["layout"], at["x"], at["y"])
+            stable = position == previous
+            previous = position
+            return at if stable else None
+
+        at = control.wait(stable_projection, f"stable guest projection for {part}")
         assert at["uncovered"], (part, at)
         surface = control.wait(lambda: control.handle("electronics:canvas"), "host Electronics canvas")
         client = execute("ui.window", {"window": 0})["client"]
