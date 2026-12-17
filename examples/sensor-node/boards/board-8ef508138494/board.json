@@ -157,7 +157,7 @@
     ]
   },
   "zones": [
-    {"id":"baa1ee87-be23-4020-91a0-b203d26d87c0","layers":["9c91fe9a-e975-499e-a688-c35c9a3fd8f9","de44fb46-377d-4de8-ae39-05e55a9213cd"],"net":"c236cade-583f-49b2-90d5-a4535998b759","points":[{"x_nm":-20000000,"y_nm":-13000000},{"x_nm":20000000,"y_nm":-13000000},{"x_nm":20000000,"y_nm":13000000},{"x_nm":-20000000,"y_nm":13000000}],"options":{"priority":0,"thermal_gap_nm":300000,"spoke_width_nm":300000,"connection":"solid","min_island_area_nm2":0,"remove_unconnected_islands":true,"min_width_nm":200000}}
+    {"id":"baa1ee87-be23-4020-91a0-b203d26d87c0","layers":["9c91fe9a-e975-499e-a688-c35c9a3fd8f9","de44fb46-377d-4de8-ae39-05e55a9213cd"],"net":"c236cade-583f-49b2-90d5-a4535998b759","points":[{"x_nm":-21500000,"y_nm":-14500000},{"x_nm":21500000,"y_nm":-14500000},{"x_nm":21500000,"y_nm":14500000},{"x_nm":-21500000,"y_nm":14500000}],"options":{"priority":0,"thermal_gap_nm":300000,"spoke_width_nm":300000,"connection":"solid","min_island_area_nm2":0,"remove_unconnected_islands":true,"min_width_nm":200000}}
   ],
   "tracks": [
     {"id":"049366fc-b416-4406-9f61-2885350ed60c","layer":"de44fb46-377d-4de8-ae39-05e55a9213cd","width_nm":350000,"start":{"x_nm":-2800000,"y_nm":7800000},"end":{"x_nm":-8400000,"y_nm":2200000}}
