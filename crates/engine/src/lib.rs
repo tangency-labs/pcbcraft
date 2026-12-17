@@ -5620,7 +5620,7 @@ const CATALOG: &[Command] = &[
     },
     Command {
         id: design_rules::INSPECT,
-        title: "Inspect Design Rules",
+        title: "Inspect Scoped Rules",
         summary: "List the project's design rules. Returns the revision without changing history.",
         params: &[],
     },
