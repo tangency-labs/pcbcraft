@@ -70,7 +70,8 @@ pub enum PdfError {
     MissingPaper,
     FontUnavailable,
     DocumentTooLarge,
-    /// The variant holds a substitute that no longer suits its part.
+    /// The variant is not one of the project's usable variants, or holds a substitute that no
+    /// longer suits its part.
     UnusableVariant,
 }
 
@@ -82,7 +83,7 @@ impl std::fmt::Display for PdfError {
             Self::InvalidHierarchy => "The schematic occurrences do not form a valid hierarchy.",
             Self::MissingPaper => "The sheet has no paper; open it with paper adoption before exporting.",
             Self::FontUnavailable => "The bundled regular stroke face could not be loaded.",
-            Self::UnusableVariant => "The variant substitutes a part that can no longer list the substitute's fields.",
+            Self::UnusableVariant => "The variant is not one this project can print: it belongs to another project or no longer suits its parts.",
             Self::DocumentTooLarge => "The document exceeds the PDF cross-reference offset range.",
         })
     }
@@ -99,10 +100,20 @@ pub fn export(project: &Project, target: SheetTarget) -> Result<Vec<u8>, PdfErro
 }
 
 /// Encode one sheet at its saved paper size with an explicit style or variant and no on-page
-/// links.
+/// links. A variant that is not one of `project`'s usable variants is refused.
 pub fn export_with_style<'a>(project: &Project, target: SheetTarget, print: impl Into<Print<'a>>) -> Result<Vec<u8>, PdfError> {
+    let print = owned_by(project, print.into())?;
     let sheet = project.for_sheet(target).ok_or(PdfError::UnknownSheet)?;
-    draw_page(&sheet, None, None, print.into())?.finish()
+    draw_page(&sheet, None, None, print)?.finish()
+}
+
+/// Refuse a variant that is not one of `project`'s usable variants as it is now, so that the fit
+/// choices and values of another project or of an older copy never reach its parts.
+fn owned_by<'a>(project: &Project, print: Print<'a>) -> Result<Print<'a>, PdfError> {
+    match print.variant {
+        Some(variant) if project.usable_variant(variant.id).ok() != Some(variant) => Err(PdfError::UnusableVariant),
+        _ => Ok(print),
+    }
 }
 
 /// Export every project sheet occurrence, with a bookmark per page and nested child bookmarks.
@@ -117,8 +128,10 @@ pub fn export_project(project: &Project) -> Result<Vec<u8>, PdfError> {
 }
 
 /// Export the same project hierarchy, bookmarks and links using an explicit style or variant.
+/// A variant that is not one of `project`'s usable variants is refused.
 pub fn export_project_with_style<'a>(project: &Project, print: impl Into<Print<'a>>) -> Result<Vec<u8>, PdfError> {
-    export_occurrences(project, &project.occurrence_instances().sheet_occurrences, print.into())
+    let print = owned_by(project, print.into())?;
+    export_occurrences(project, &project.occurrence_instances().sheet_occurrences, print)
 }
 
 /// Draw pages from the occurrence projection rather than from a set of unique definitions.
@@ -177,15 +190,18 @@ fn draw_page(
     if style == PrintStyle::Color {
         page.pdf.set_ink(SYMBOL_INK);
     }
+    // Text that refers to a part resolves to the printed build's values.
+    let applied = print.variant.map(|variant| variant.applied(sheet)).transpose().map_err(|_| PdfError::UnusableVariant)?;
+    let resolver = applied.as_ref().unwrap_or(sheet);
     let mut crossed = false;
     for symbol in sheet.symbols() {
-        crossed |= draw_symbol(sheet, &mut page, symbol, print.variant)?;
+        crossed |= draw_symbol(sheet, resolver, &mut page, symbol, print.variant)?;
     }
     if style == PrintStyle::Color {
         page.pdf.set_ink(LABEL_INK);
     }
     draw_labels(sheet, &mut page, nav)?;
-    draw_texts(sheet, &mut page)?;
+    draw_texts(resolver, &mut page)?;
     draw_build(&mut page, paper, print, crossed)?;
     Ok(page.pdf)
 }
@@ -393,9 +409,16 @@ fn draw_shapes(page: &mut Drawing, symbol: &SymbolPlacement, shapes: Vec<Shape>,
 
 /// Draw the selected unit of a placed symbol in its authored pose, then its instance fields.
 ///
-/// With a `variant` the fields show its values. A part the build does not fit is crossed out;
-/// the result says whether this one was.
-fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement, variant: Option<&Variant>) -> Result<bool, PdfError> {
+/// With a `variant` the fields show its values, and references in them resolve through
+/// `resolver`, the sheet with that build's part values. A part the build does not fit is crossed
+/// out; the result says whether this one was.
+fn draw_symbol(
+    sheet: &Project,
+    resolver: &Project,
+    page: &mut Drawing,
+    symbol: &SymbolPlacement,
+    variant: Option<&Variant>,
+) -> Result<bool, PdfError> {
     let mut bounds = [symbol.position.y_nm; 2];
     draw_shapes(page, symbol, sheet.symbol_graphics(symbol), &mut bounds)?;
     let Some(base) = sheet.component(symbol) else { return Ok(false) };
@@ -411,7 +434,7 @@ fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement, va
     {
         let default = Layout { visible: i < 2, ..Layout::default() };
         let layout = symbol.field_layout.get(id).unwrap_or(&default);
-        let Some(shown) = crate::schematic::fields::shown_text(Some(sheet), symbol, layout, name, value) else { continue };
+        let Some(shown) = crate::schematic::fields::shown_text(Some(resolver), symbol, layout, name, value) else { continue };
         let (anchor, align) = match layout.offset {
             Some(offset) => (posed(symbol, offset), layout.align),
             // As on the canvas, a quarter-turned body keeps Reference and Value beside it,

@@ -316,3 +316,26 @@ fn parts_the_build_does_not_fit_are_crossed_out() {
     assert!(heading(0).contains("Crossed-out parts are not fitted."));
     assert!(!heading(1).contains("Crossed-out"));
 }
+
+/// A placement whose part left the schematic is refused until Update PCB removes it, since the
+/// drawing could call it neither fitted nor left out. A variant of another project is refused
+/// rather than applied to this board's parts.
+#[test]
+fn a_pending_removal_or_a_foreign_variant_is_refused() {
+    use crate::CREATE_VARIANT;
+    let (mut s, _) = fixture();
+    let symbol = s.project().unwrap().symbols()[0].id();
+    apply(&mut s, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
+    let error = view(&s).assembly_drawing(None, None).unwrap_err().to_string();
+    assert!(error.contains("removed from the schematic") && error.contains("Update PCB"), "{error}");
+    let preview = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap()["board_update_preview"].clone();
+    apply(&mut s, crate::APPLY_UPDATE, json!({"plan_token":preview["plan_token"]}));
+    assert!(view(&s).assembly_drawing(None, None).is_ok());
+
+    let (mut other, _) = fixture();
+    let variant = Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0002);
+    apply(&mut other, CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
+    let foreign = other.project().unwrap().usable_variant(variant).unwrap();
+    assert!(view(&s).assembly_drawing(None, Some(foreign)).is_err());
+    assert!(view(&other).assembly_drawing(None, Some(foreign)).is_ok());
+}

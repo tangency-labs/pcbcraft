@@ -88,11 +88,15 @@ A part that the printed build does not fit is crossed out, and a note in the
 lower left corner of its sheet says what the cross means. In Base these are the
 parts with **Do not populate**. A variant prints the values and fields it
 overrides or takes from a substituted part, and its name stands on every page.
+Field and text references to a part, such as `${VALUE}` or `${R1:VALUE}`, show
+the printed build's values too.
 
 ## Print styles
 
 `export` and `export_project` default to monochrome. Use `export_with_style`
-or `export_project_with_style` for an explicit `PrintStyle`. Monochrome is
+or `export_project_with_style` for an explicit `PrintStyle`, or a `Print` with a
+style and a variant. They refuse a variant that is not one of the project's
+usable variants. Monochrome is
 black on white; colour keeps frames black and uses fixed dark green for wires,
 dark blue for symbols and their fields, and plum for labels, sheet interfaces,
 text notes and sheet drawings.

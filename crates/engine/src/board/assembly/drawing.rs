@@ -32,7 +32,7 @@ pub const EXPORT_ASSEMBLY_DRAWING: &str = "pcb.export_assembly_drawing";
 pub(crate) const COMMAND: Command = Command {
     id: EXPORT_ASSEMBLY_DRAWING,
     title: "Generate Assembly Drawing",
-    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. Parts that are not fitted in Base, or in the given variant, are crossed out; a variant is named on every page. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
+    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. Parts that are not fitted in Base, or in the given variant, are crossed out; a variant is named on every page. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline or without placed parts, for a variant with entries that no longer fit the project, and while a placed part awaits removal by Update PCB. Returns the suggested file name, its base64 contents and the sides drawn; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param {
@@ -203,9 +203,16 @@ impl BoardView<'_> {
     /// Draw this board's assembly drawing as one PDF, as [`EXPORT_ASSEMBLY_DRAWING`] describes.
     /// `notes_layer` must be a User layer of this board; its drawings print on every page.
     /// `variant` is the build to draw, `None` for Base; parts it does not fit are crossed out.
-    /// Refuses a board without a closed Board Outline or without placed parts, and returns
-    /// nothing else on refusal.
+    /// Refuses a variant that is not one of this project's usable variants, a board without a
+    /// closed Board Outline or without placed parts, and a placement whose part was removed from
+    /// the schematic or kept off the board until Update PCB removes it, since the drawing could
+    /// call it neither fitted nor left out. Returns nothing else on refusal.
     pub fn assembly_drawing(self, notes_layer: Option<Uuid>, variant: Option<&Variant>) -> Result<AssemblyDrawing, CommandError> {
+        if let Some(variant) = variant
+            && self.project().usable_variant(variant.id)? != variant
+        {
+            return Err(CommandError::InvalidParams(format!("Variant {} is not this project's variant as it is now.", variant.id)));
+        }
         let notes: Vec<_> = match notes_layer {
             Some(id) if self.layers().iter().any(|layer| layer.id == id && layer.purpose == LayerPurpose::User) => {
                 self.drawings().into_iter().filter(|drawing| drawing.layer == id).map(|drawing| (drawing.points, drawing.closed)).collect()
@@ -225,6 +232,14 @@ impl BoardView<'_> {
         let parts: Vec<_> = self.footprints().map(|footprint| Part::new(self, &footprint, fabrication, &left_out)).collect();
         if parts.is_empty() {
             return Err(CommandError::Unavailable("Place a part on the board before generating an assembly drawing.".into()));
+        }
+        let removed: Vec<_> =
+            self.footprints().filter(|footprint| footprint.pending_removal).map(|footprint| footprint.reference.into_owned()).collect();
+        if !removed.is_empty() {
+            return Err(CommandError::Unavailable(format!(
+                "The board does not match the schematic: {} removed from the schematic or kept off the board. Apply Update PCB, then generate the assembly drawing again.",
+                removed.join(", ")
+            )));
         }
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
         let fixed: Vec<Point> = outline

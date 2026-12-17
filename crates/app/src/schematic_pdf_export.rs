@@ -70,8 +70,11 @@ impl PcbApp {
     pub(super) fn schematic_pdf_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let idle = !self.fabrication_exports.busy();
         let (mut export, mut cancel) = (false, false);
-        let variants = self.session.project().map(|project| project.assembly_variants().to_vec()).unwrap_or_default();
-        let variants: Vec<_> = variants.into_iter().map(|variant| (variant.id.to_string(), variant.name)).collect();
+        let variants: Vec<_> = self
+            .session
+            .project()
+            .map(|project| project.assembly_variants().iter().map(|variant| (variant.id.to_string(), variant.name.clone())).collect())
+            .unwrap_or_default();
         let body = |ui: &mut egui::Ui, edit: &mut Box<Edit>| {
             if let Some((_, name)) = &edit.sheet {
                 let sheets = [(ALL, "All sheets".to_owned()), (OPEN, name.clone())];

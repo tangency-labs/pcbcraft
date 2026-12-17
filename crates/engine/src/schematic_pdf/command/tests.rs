@@ -46,7 +46,7 @@ fn the_command_draws_all_sheets_or_one_in_either_style() {
 }
 
 /// Base crosses out its do-not-populate part. A variant crosses out what it leaves off, prints
-/// its own value, and is named on the page and in the file.
+/// its own value, also where a text note refers to it, and is named on the page and in the file.
 #[test]
 fn a_variant_crosses_out_what_it_does_not_fit_and_prints_its_values() {
     use crate::{CREATE_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION, schematic_pdf::tests::text_runs};
@@ -60,6 +60,8 @@ fn a_variant_crosses_out_what_it_does_not_fit_and_prints_its_values() {
         apply(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":x_nm,"y_nm":0}));
     }
     let parts: Vec<_> = s.project().unwrap().components().map(|part| part.id()).collect();
+    let second = s.project().unwrap().components().nth(1).unwrap().reference().to_owned();
+    apply(&mut s, crate::sheet_text::ADD, json!({"text":format!("Load ${{{second}:VALUE}}"),"x_nm":0,"y_nm":20_320_000}));
     let variant = uuid::Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0001);
     apply(&mut s, CREATE_VARIANT, json!({"variant":variant,"name":"Lite"}));
     let plain = pdf(&mut s, json!({})).1;
@@ -80,5 +82,29 @@ fn a_variant_crosses_out_what_it_does_not_fit_and_prints_its_values() {
     assert!(has(&lite, "Variant: Lite. Crossed-out parts are not fitted."));
     assert!(has(&all_fitted, "Variant: Lite.") && !has(&all_fitted, "Crossed-out"));
     assert!(has(&lite, "4.7k") && !has(&plain, "4.7k") && !has(&plain, "Variant"));
+    assert!(has(&lite, "Load 4.7k") && has(&plain, "Load "), "the note resolves through the variant: {:?}", texts(&lite));
     assert_eq!(pdf(&mut s, json!({})).1, plain, "Base is drawn as before");
+}
+
+/// The Rust renderers refuse a variant of another project rather than apply its choices to
+/// parts that happen to share ordinals.
+#[test]
+fn a_variant_of_another_project_is_refused() {
+    let project = |variant: Option<uuid::Uuid>| {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"name":"Power stage"})).unwrap();
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        if let Some(variant) = variant {
+            s.apply(crate::CREATE_VARIANT, &json!({"variant":variant,"name":"Lite","expected_revision":s.revision()})).unwrap();
+        }
+        s
+    };
+    let id = uuid::Uuid::from_u128(0x1111_0000_0000_4000_8000_0000_0000_0003);
+    let (owner, other) = (project(Some(id)), project(None));
+    let variant = owner.project().unwrap().usable_variant(id).unwrap();
+    let print = Print { style: PrintStyle::Monochrome, variant: Some(variant) };
+    assert_eq!(export_project_with_style(other.project().unwrap(), print).unwrap_err(), PdfError::UnusableVariant);
+    let sheet = other.project().unwrap().sheet_target();
+    assert_eq!(export_with_style(other.project().unwrap(), sheet, print).unwrap_err(), PdfError::UnusableVariant);
+    assert!(export_project_with_style(owner.project().unwrap(), print).is_ok());
 }
