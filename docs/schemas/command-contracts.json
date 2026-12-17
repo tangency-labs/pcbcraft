@@ -15585,6 +15585,18 @@
             "minimum": 0,
             "type": "integer"
           },
+          "rotation": {
+            "maximum": 359,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "side": {
+            "enum": [
+              "front",
+              "back"
+            ],
+            "type": "string"
+          },
           "x_nm": {
             "maximum": 987300000,
             "minimum": -987300000,
@@ -15684,7 +15696,9 @@
               "header-1x04-254",
               "header-1x06-254",
               "header-1x08-254",
-              "header-2x03-254"
+              "header-2x03-254",
+              "capacitor-0805",
+              "capacitor-1206"
             ],
             "type": "string"
           },
@@ -35495,7 +35509,7 @@
             "type": "string"
           },
           "type": {
-            "maximum": 4,
+            "maximum": 5,
             "minimum": 0,
             "multipleOf": 1,
             "type": "integer"

@@ -12,7 +12,7 @@ use super::work::{Progress, Source};
 use crate::{
     Command, CommandError, Param, Project, Session,
     library::{
-        parts::{Alignment, ModelBinding, ModelRecord, Redistribution, Reference},
+        parts::{Alignment, ModelBinding, ModelRecord, Redistribution, Reference, SourceFrame},
         sources::{Catalog, ModelAssetError},
     },
     part_instances::model_storage::ModelMode,
@@ -153,7 +153,23 @@ pub struct ModelPlacement {
     pub alignment: Option<Alignment>,
 }
 
+/// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ModelGroupKey(Reference, String, u64, bool, Option<SourceFrame>);
+
+impl ModelGroupKey {
+    /// Include the coordinate correction applied when building the shared mesh.
+    fn new(record: &ModelRecord, embedded: bool) -> Self {
+        Self(record.reference(), record.geometry.sha256.clone(), record.geometry.size_bytes, embedded, record.source_frame)
+    }
+}
+
 impl PlacedModel {
+    /// Keep these groups distinct in consumers that cache or assemble placement lists.
+    pub fn group_key(&self) -> ModelGroupKey {
+        ModelGroupKey::new(&self.record, matches!(self.bytes, Bytes::Embedded(_)))
+    }
+
     /// Read on a worker. Embedded assets were verified on adoption and linked bytes
     /// are verified against this exact record every time they are requested.
     pub fn read(&self, catalog: &Catalog) -> Result<Arc<[u8]>, ModelAssetError> {
@@ -177,10 +193,23 @@ pub struct Job {
 }
 
 impl Project {
+    /// Shared, verified bytes for previews of a model pinned in this project.
+    pub fn embedded_model_bytes(&self, record: &ModelRecord) -> Option<Arc<[u8]>> {
+        self.asset_payloads
+            .get(&assets::model_asset_path(&record.geometry.sha256))
+            .filter(|bytes| bytes.len() as u64 == record.geometry.size_bytes)
+            .cloned()
+    }
+
     /// Resolve the board's package bindings once per exact record. Missing records
     /// and unavailable embedded assets have no geometry to draw.
     pub fn placed_models(&self) -> Vec<PlacedModel> {
-        self.model_rows().1
+        self.model_rows(None).1
+    }
+
+    /// Include linked footprint defaults when a library catalog is available.
+    pub fn placed_models_with_catalog(&self, catalog: &Catalog) -> Vec<PlacedModel> {
+        self.model_rows(Some(catalog)).1
     }
 
     /// Remember embedded model assets an open found with bytes that differ from the record.
@@ -191,9 +220,9 @@ impl Project {
     /// Classify each placed footprint as far as the snapshot can: every state except those that
     /// need bytes read. Returns the rows and, for each pinned record whose bytes must be read,
     /// where they come from and the rows that wait for it.
-    fn model_rows(&self) -> (Vec<Row>, Vec<PlacedModel>) {
+    fn model_rows(&self, catalog: Option<&Catalog>) -> (Vec<Row>, Vec<PlacedModel>) {
         let mut rows = Vec::new();
-        let mut reads: BTreeMap<Reference, PlacedModel> = BTreeMap::new();
+        let mut reads: BTreeMap<ModelGroupKey, PlacedModel> = BTreeMap::new();
         for footprint in self.board.footprints() {
             let owner = footprint.schematic_owner();
             // A footprint whose component was deleted keeps its owner and accepted reference
@@ -210,33 +239,58 @@ impl Project {
             };
             let part = component.and_then(|component| component.part.as_ref());
             let package = part.and_then(|part| part.resolved.definition.packages.get(part.package.as_ref()?));
-            let (Some(part), Some(binding)) = (part, package.and_then(|package| package.model.as_ref())) else {
-                rows.push(row);
-                continue;
+            let (record, alignment, embedded) = match package.and_then(|p| p.model.as_ref()) {
+                Some(ModelBinding::NoBody {}) => {
+                    row.state = State::NoBody;
+                    rows.push(row);
+                    continue;
+                }
+                Some(ModelBinding::Library { definition: model, alignment }) => {
+                    row.model = Some(model.clone());
+                    let Some(record) = part.and_then(|p| p.resolved.models.get(model)) else {
+                        row.state = State::RecordMissing;
+                        row.reason = Some("the project does not pin this model record".into());
+                        rows.push(row);
+                        continue;
+                    };
+                    let embedded = self.model_storage.mode(model) == ModelMode::Embed && record.redistribution == Redistribution::Allowed;
+                    (record.clone(), *alignment, embedded)
+                }
+                None => {
+                    let link = footprint
+                        .key()
+                        .and_then(|k| self.board.definitions.get(&k))
+                        .and_then(|fp| super::footprint_assets::default_step::read(&fp.assets, &fp.imported_body_models));
+                    let (Some(link), Some(catalog)) = (link, catalog) else {
+                        rows.push(row);
+                        continue;
+                    };
+                    row.model = Some(link.model.clone());
+                    row.mode = Some(ModelMode::Link);
+                    match link.resolve(catalog) {
+                        Ok(record) => (record, link.alignment, false),
+                        Err(reason) => {
+                            row.state = State::RecordMissing;
+                            row.reason = Some(reason);
+                            rows.push(row);
+                            continue;
+                        }
+                    }
+                }
             };
-            let ModelBinding::Library { definition: model, alignment } = binding else {
-                debug_assert_eq!(binding, &ModelBinding::NoBody {});
-                row.state = State::NoBody;
-                rows.push(row);
-                continue;
-            };
-            row.model = Some(model.clone());
-            let Some(record) = part.resolved.models.get(model) else {
-                row.state = State::RecordMissing;
-                row.reason = Some("the project does not pin this model record".into());
-                rows.push(row);
-                continue;
-            };
-            let embedded = self.model_storage.mode(model) == ModelMode::Embed && record.redistribution == Redistribution::Allowed;
             row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
             let mut place = |bytes| {
-                let group = reads.entry(model.clone()).or_insert_with(|| PlacedModel { record: record.clone(), bytes, placements: Vec::new() });
+                let group = reads.entry(ModelGroupKey::new(&record, embedded)).or_insert_with(|| PlacedModel {
+                    record: record.clone(),
+                    bytes,
+                    placements: Vec::new(),
+                });
                 group.placements.push(ModelPlacement {
                     row: rows.len(),
                     position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
                     rotation: footprint.rotation,
                     bottom: footprint.bottom,
-                    alignment: *alignment,
+                    alignment,
                 });
             };
             if embedded {
@@ -284,7 +338,7 @@ impl Session {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
         let target = snapshot.resolve_board(params["board"].as_str())?;
         let effective = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?.effective_rules();
-        let (rows, pending) = snapshot.model_rows();
+        let (rows, pending) = snapshot.model_rows(Some(self.libraries()));
         let total = pending.len();
         Ok(Job {
             source: Source {
@@ -391,5 +445,28 @@ fn read(bytes: &[u8]) -> Verdict {
         }
         Ok(read) if read.bodies.is_empty() => unreadable("the file contains no solid".into()),
         Ok(_) => Verdict { state: State::Bound, reason: None },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_groups_distinguish_origin_declared_size_and_source_frame() {
+        let session = crate::Session::default();
+        let record = session.libraries().source_items("bundled-basic-components").iter().find_map(|item| item.model()).unwrap();
+        let mut group = PlacedModel { record, bytes: Bytes::Library, placements: Vec::new() };
+        Arc::make_mut(&mut group.record).source_frame = None;
+        let linked = group.group_key();
+        let frame = SourceFrame { up_axis: Some(crate::library::parts::UpAxis::Y), origin_offset: None };
+        Arc::make_mut(&mut group.record).source_frame = Some(frame);
+        assert_ne!(group.group_key(), linked);
+        Arc::make_mut(&mut group.record).source_frame = None;
+        group.bytes = Bytes::Embedded(Arc::default());
+        assert_ne!(group.group_key(), linked);
+        group.bytes = Bytes::Library;
+        Arc::make_mut(&mut group.record).geometry.size_bytes += 1;
+        assert_ne!(group.group_key(), linked);
     }
 }

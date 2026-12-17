@@ -736,6 +736,28 @@ pub struct GraphicDrawing {
 }
 
 impl GraphicDrawing {
+    /// Draw a footprint path in its layer pass, preserving the selection tint.
+    pub fn paint(&self, context: &Painter, emphasized: bool) {
+        let width = match self.style {
+            GraphicStyle::Fabrication => 0.8,
+            GraphicStyle::Silkscreen => 1.2,
+            GraphicStyle::Courtyard => 0.7,
+        };
+        let base = self.color.unwrap_or_else(|| graphic_color(self.style));
+        let color = copper_emphasis(base, emphasized.then_some(true));
+        match self.stroke_width {
+            Some(width) => GraphicDrawing::paint_physical(context, &self.points, &self.triangles, self.closed, width, color),
+            None => {
+                let stroke = Stroke::new(width, color);
+                context.add(if self.closed {
+                    egui::Shape::closed_line(self.points.clone(), stroke)
+                } else {
+                    egui::Shape::line(self.points.clone(), stroke)
+                });
+            }
+        }
+    }
+
     /// Paint a triangulated fill followed by its optional physical outline.
     pub fn paint_physical(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], closed: bool, width: f32, color: Color32) {
         if !triangles.is_empty() {
@@ -918,24 +940,7 @@ pub fn footprint_in_bounds(
     let ink = copper_emphasis(pads.first().and_then(|pad| pad.color).unwrap_or(copper), (selected || highlighted).then_some(true));
     let context = context_painter(p, copper_focused);
     for graphic in graphics.iter().filter(|graphic| !graphic.reference || reference_overview.is_none()) {
-        let width = match graphic.style {
-            GraphicStyle::Fabrication => 0.8,
-            GraphicStyle::Silkscreen => 1.2,
-            GraphicStyle::Courtyard => 0.7,
-        };
-        let base = graphic.color.unwrap_or_else(|| graphic_color(graphic.style));
-        let color = copper_emphasis(base, (selected || highlighted).then_some(true));
-        match graphic.stroke_width {
-            Some(width) => GraphicDrawing::paint_physical(&context, &graphic.points, &graphic.triangles, graphic.closed, width, color),
-            None => {
-                let stroke = Stroke::new(width, color);
-                context.add(if graphic.closed {
-                    egui::Shape::closed_line(graphic.points.clone(), stroke)
-                } else {
-                    egui::Shape::line(graphic.points.clone(), stroke)
-                });
-            }
-        }
+        graphic.paint(&context, selected || highlighted);
     }
     if let Some(label) = reference_overview {
         context.add(label);
