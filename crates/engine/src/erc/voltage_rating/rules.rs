@@ -114,11 +114,10 @@ impl Project {
 
     /// The part categories of the project that have a voltage field, in category order. Parts pinned
     /// to different revisions of a category are counted together, with the fields of all of them,
-    /// so a revision without a voltage field still counts its parts when another revision has one.
+    /// also a part whose own revision has no voltage field, since a rule applies to it as well.
     pub fn rated_categories(&self) -> Vec<Category> {
         let mut found: BTreeMap<CategoryKey, Category> = BTreeMap::new();
         for definition in self.components().filter_map(|part| part.part.as_ref()?.resolved.category.as_deref()) {
-            let fields = definition.fields.iter().filter(|(_, field)| is_voltage(&field.value_type));
             let key = CategoryKey { library: definition.library.clone(), id: definition.id.clone() };
             let entry = found.entry(key.clone()).or_insert_with(|| Category {
                 category: key,
@@ -127,6 +126,7 @@ impl Project {
                 fields: BTreeMap::new(),
             });
             entry.parts += 1;
+            let fields = definition.fields.iter().filter(|(_, field)| is_voltage(&field.value_type));
             entry.fields.extend(fields.map(|(id, field)| (id.clone(), field.name.clone())));
         }
         found.into_values().filter(|category| !category.fields.is_empty()).collect()
@@ -147,7 +147,7 @@ impl Session {
         let invalid = |message: String| CommandError::InvalidParams(message);
         let before = self.open_project()?;
         if !before.supports_pin_function_storage() {
-            return Err(invalid("Voltage rating rules require current project storage.".into()));
+            return Err(invalid("Voltage rating rules require current project storage. Save the project to adopt it, then try again.".into()));
         }
         let mut rules = Vec::<Rule>::deserialize(&params["rules"]).map_err(|error| invalid(format!("rules: {error}")))?;
         let used = before.rated_categories();
