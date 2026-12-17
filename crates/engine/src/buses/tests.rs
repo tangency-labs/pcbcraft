@@ -588,3 +588,27 @@ fn a_bus_waiver_circuit_keeps_names_apart_from_members() {
     assert_ne!(fingerprint(&before), fingerprint(&after));
     assert_eq!(fingerprint(&before), fingerprint(&waiver_circuit(&text(&["D0", "D1"]), text(&["D2"]))));
 }
+
+/// A waiver of an entry off every bus depends on the names on its wire: renaming them makes the
+/// waiver stale as changed, although the finding lists no names.
+#[test]
+fn an_off_bus_entry_waiver_follows_its_wire_names() {
+    let (mut s, _, _) = fixture();
+    let (pin, at) = resistor(&mut s, 200 * G);
+    apply(&mut s, net_labels::ADD, json!({"name":"SPARE","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    let label = s.project().unwrap().net_labels().last().unwrap().object_id();
+    apply(&mut s, PLACE_ENTRY, json!({"x_nm":at.x_nm - 2 * G,"y_nm":-60 * G,"direction":"down_right"}));
+    let entry = s.project().unwrap().bus_entries().last().unwrap().object_id();
+    apply(&mut s, DRAW_WIRE, json!({"from":point(at.x_nm, -58 * G),"to":pin.inspect(),"bends":[]}));
+    let finding = s.project().unwrap().check_buses(&mut Default::default()).findings.into_iter().find(|f| f.object == entry).unwrap();
+    assert_eq!((finding.rule, finding.names.len()), ("bus_entry_off_bus", 0));
+    let params = json!({"finding":{"key":finding.key,"sheet":finding.sheet.sheet},"reason":"Spare","expected_revision":s.revision()});
+    s.apply(crate::erc::waivers::WAIVE, &params).unwrap();
+    let stale = |s: &Session| {
+        let report = crate::erc::run(s.project().unwrap(), s.revision());
+        (report.waived.len(), report.stale_waivers.iter().map(|stale| stale.status).collect::<Vec<_>>())
+    };
+    assert_eq!(stale(&s), (1, vec![]));
+    apply(&mut s, net_labels::SET, json!({"id":label,"name":"OTHER","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    assert_eq!(stale(&s), (0, vec![crate::erc::waivers::Stale::Changed]));
+}

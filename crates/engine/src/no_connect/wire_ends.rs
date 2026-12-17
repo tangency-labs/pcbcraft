@@ -245,7 +245,7 @@ impl Project {
                     let key = format!("{rule}/{}", target.junction);
                     let circuit = || {
                         let net = graph.net_index_for_endpoint(WireEndpoint::Junction(id));
-                        net.map(|net| [graph.net_names(net).to_vec(), waivers::pins_on_net(self, graph, net)].concat()).unwrap_or_default()
+                        net.map(|net| waivers::counted(graph.net_names(net), waivers::pins_on_net(self, graph, net))).unwrap_or_default()
                     };
                     let finding = WireFinding { key: key.clone(), rule, severity: if marked { "error" } else { "warning" }, target, appearance };
                     if screen.covers(&key, None, circuit, || waivers::Finding::WireEnd(finding.clone())) {

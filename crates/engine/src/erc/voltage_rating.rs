@@ -185,10 +185,21 @@ fn quanta(decimal: &str) -> Option<i128> {
 
 /// The canonical decimal of a number of quanta.
 fn decimal(quanta: i128) -> String {
-    let digits = format!("{:0>width$}", quanta.unsigned_abs(), width = PLACES + 1);
-    let (whole, fraction) = digits.split_at(digits.len() - PLACES);
+    decimal_at(quanta, PLACES)
+}
+
+/// The canonical decimal of a number of hundredths of a quantum, as a derated limit is held so
+/// that no fraction of a quantum is dropped. Whole quanta read as [`decimal`] does.
+fn hundredths(value: i128) -> String {
+    decimal_at(value, PLACES + 2)
+}
+
+/// The canonical decimal of `value` with `places` decimal places, without trailing zeros.
+fn decimal_at(value: i128, places: usize) -> String {
+    let digits = format!("{:0>width$}", value.unsigned_abs(), width = places + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - places);
     let fraction = fraction.trim_end_matches('0');
-    let sign = if quanta < 0 { "-" } else { "" };
+    let sign = if value < 0 { "-" } else { "" };
     if fraction.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{fraction}") }
 }
 
@@ -216,12 +227,15 @@ fn is_voltage(field: &FieldType) -> bool {
     matches!(field, FieldType::Quantity { quantity: Quantity::Voltage, .. })
 }
 
-/// A compared part: its rating, limit and highest voltage in quanta, and the nets it is between.
+/// A compared part: its rating and highest voltage in quanta, its limit and margin in hundredths
+/// of a quantum, and the nets it is between.
 #[derive(Debug)]
 struct Comparison {
     rating: i128,
     limit: i128,
     applied: i128,
+    /// The limit less the applied voltage.
+    margin: i128,
     over: bool,
     nets: [usize; 2],
     /// The first pair of nets whose voltage is unknown, with the reason, for a part that is over
@@ -246,10 +260,12 @@ fn compare(rating: i128, percent: u8, nets: &[(usize, &Chain)]) -> Result<Compar
             }
         }
     }
-    let over = applied.checked_mul(100).ok_or_else(out_of_range)? > allowed;
+    let scaled = applied.checked_mul(100).ok_or_else(out_of_range)?;
+    let over = scaled > allowed;
+    let margin = allowed.checked_sub(scaled).ok_or_else(out_of_range)?;
     match unknown {
         Some(unknown) if !over => Err(unknown),
-        unknown => Ok(Comparison { rating, limit: allowed / 100, applied, over, nets: between, unknown }),
+        unknown => Ok(Comparison { rating, limit: allowed, applied, margin, over, nets: between, unknown }),
     }
 }
 
@@ -330,7 +346,7 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
                 let found = || finding(project, part, rule, &comparison, error, comparison.nets.map(|net| graph.net_name(net)));
                 let circuit = || {
                     let Finding { rating_volts, limit_volts, applied_volts, .. } = found();
-                    vec![rule.field.clone(), rating_volts, limit_volts, applied_volts]
+                    vec![rule.field.clone(), rule.percent.to_string(), rating_volts, limit_volts, applied_volts]
                 };
                 if !screen.covers(&finding_key(part), None, circuit, || waivers::Finding::VoltageRating(found())) {
                     report.total_findings += 1;
@@ -372,7 +388,7 @@ fn finding(project: &Project, part: &PartInstance, rule: &Rule, comparison: &Com
     let limit = if error || percent == 100 {
         format!("its {rating} rating")
     } else {
-        format!("{percent} % of its {rating} rating ({})", volts(comparison.limit))
+        format!("{percent} % of its {rating} rating ({})", display_quantity(&hundredths(comparison.limit), "V"))
     };
     let message = format!("{reference}: {} between {} and {}, over {limit}", volts(comparison.applied), nets[0], nets[1]);
     Finding {
@@ -383,9 +399,9 @@ fn finding(project: &Project, part: &PartInstance, rule: &Rule, comparison: &Com
         reference: reference.to_owned(),
         rating_volts: decimal(comparison.rating),
         percent,
-        limit_volts: decimal(comparison.limit),
+        limit_volts: hundredths(comparison.limit),
         applied_volts: decimal(comparison.applied),
-        margin_volts: decimal(comparison.limit - comparison.applied),
+        margin_volts: hundredths(comparison.margin),
         nets,
         message,
         appearances: appearances(project, part.ordinal),

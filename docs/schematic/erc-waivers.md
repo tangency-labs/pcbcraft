@@ -6,8 +6,10 @@ result means that nothing new was found.
 
 ## When a waiver stops applying
 
-A waiver accepts the finding together with the circuit behind it. When that circuit changes, the
-finding counts again and the waiver is listed as stale.
+A waiver accepts the finding together with what the table below lists for it. When any of that
+changes, the finding counts again and the waiver is listed as stale. Other changes keep the waiver:
+a part rewired to another net with the same declared voltage, for example, keeps its voltage rating
+waiver.
 
 | Finding | What the waiver depends on |
 | --- | --- |
@@ -17,7 +19,7 @@ finding counts again and the waiver is listed as stale.
 | Bus without a name, or with labels that disagree | Its joined bus lines and label texts |
 | Bus entry | The names on its wire and the members of its bus |
 | Hierarchical label without a parent | The label's name and direction |
-| Voltage rating | The rating field, the rating, the limit and the applied voltage |
+| Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
 
 Moving or renumbering parts does not change a circuit. Waivers also work for findings that the
 report counts but does not list.

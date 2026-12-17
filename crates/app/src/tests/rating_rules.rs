@@ -50,6 +50,10 @@ fn rules(h: &Harness<'_, PcbApp>) -> Vec<Rule> {
     h.state().session.project().unwrap().rating_rules().to_vec()
 }
 
+/// The ERC dialog opens the rating form for the one capacitor category. A percentage of 0 is
+/// refused with OK disabled; 50 % saves the rule in one step and runs the check again, which
+/// lists the open capacitor as not checked. Cancel returns to the dialog without an edit, and
+/// Undo removes the rule.
 #[test]
 fn a_rating_rule_is_chosen_from_the_erc_dialog() {
     let mut h = open();
