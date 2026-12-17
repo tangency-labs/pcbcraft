@@ -116,6 +116,8 @@ mod placement_filters;
 mod preferences;
 mod project_browser;
 mod project_files;
+#[cfg(not(target_arch = "wasm32"))]
+mod project_template;
 mod project_thumbnail;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
@@ -181,6 +183,8 @@ const PREFERENCES_KEY: &str = "pcbcraft.preferences";
 const RECENT_PROJECTS_KEY: &str = "pcbcraft.recent_projects";
 #[cfg(not(target_arch = "wasm32"))]
 const OPEN_PROJECT_DIRECTORY_KEY: &str = "pcbcraft.open_project_directory";
+#[cfg(not(target_arch = "wasm32"))]
+const TEMPLATE_DIRECTORY_KEY: &str = "pcbcraft.template_directory";
 /// App bar width below which the Help menu gives way, leaving About and Connect AI assistants
 /// to the Home page.
 const COMPACT_APP_BAR: f32 = 380.0;
@@ -361,6 +365,9 @@ enum Dialog {
     NoConnects(Box<no_connect::Inspection>),
     #[cfg(not(target_arch = "wasm32"))]
     KiCadImport(kicad_import_ui::Status),
+    /// Name and title block values of a new project started from a template.
+    #[cfg(not(target_arch = "wasm32"))]
+    Template(Box<project_template::Edit>),
     /// Project-wide component rows with a previewed grouped field edit.
     ComponentTable(Box<component_table::Table>),
     /// The project's named assembly variants and the parts each one fits.
@@ -790,6 +797,7 @@ impl PcbApp {
             files: project_files::ProjectFiles::with_desktop_history(
                 cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref(),
                 cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
+                cc.storage.and_then(|storage| storage.get_string(TEMPLATE_DIRECTORY_KEY)),
             ),
             #[cfg(not(target_arch = "wasm32"))]
             recovery: recovery_offer::Startup::start((!cfg!(test)).then(pcbcraft_storage::recovery::default_dir).flatten(), &cc.egui_ctx),
@@ -3729,6 +3737,8 @@ impl PcbApp {
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Template(edit) => self.template_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
@@ -4139,7 +4149,7 @@ impl PcbApp {
         self.report_startup_open(update.as_ref());
         if let Some(update) = update {
             match update {
-                update @ (project_files::Update::Opened | project_files::Update::OpenedExample) => {
+                update @ (project_files::Update::Opened | project_files::Update::OpenedExample | project_files::Update::Started) => {
                     self.views.bind_opened_project(&self.session);
                     for view in self.views.all_mut() {
                         view.fit_opened_project();
@@ -4155,11 +4165,12 @@ impl PcbApp {
                     }
                     self.message = None;
                     // An example copy has no file yet; say how to keep it instead of where it came from.
-                    self.file_notice = Some(if matches!(update, project_files::Update::OpenedExample) {
-                        example_projects::notice().to_owned()
-                    } else {
-                        self.files.open_notice()
-                    });
+                    self.file_notice = match update {
+                        project_files::Update::OpenedExample => Some(example_projects::notice().to_owned()),
+                        // Like New Project, which says nothing either.
+                        project_files::Update::Started => None,
+                        _ => Some(self.files.open_notice()),
+                    };
                 }
                 project_files::Update::Message(text) => {
                     // On desktop this outcome is a completed save, not a picker cancel.
@@ -4170,13 +4181,19 @@ impl PcbApp {
                     self.file_notice = Some(text);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
+                project_files::Update::Template(project) => self.open_template_form(project),
+                #[cfg(not(target_arch = "wasm32"))]
                 project_files::Update::Imported { report, standalone_board } => self.finish_kicad_import(report, standalone_board),
                 project_files::Update::Error(error) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if matches!(self.dialog, Dialog::KiCadImport(kicad_import_ui::Status::Loading)) {
                         self.dialog = Dialog::KiCadImport(kicad_import_ui::Status::Failed(error.clone()));
                     }
-                    self.message = Some(error);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let shown = self.refuse_template(&error);
+                    #[cfg(target_arch = "wasm32")]
+                    let shown = false;
+                    self.message = (!shown).then_some(error);
                 }
             }
             self.repaint_editors(ctx);
@@ -4610,6 +4627,9 @@ impl eframe::App for PcbApp {
             storage.set_string(RECENT_PROJECTS_KEY, self.files.recent.to_text());
             if let Some(directory) = self.files.open_picker_directory.as_deref().and_then(std::path::Path::to_str) {
                 storage.set_string(OPEN_PROJECT_DIRECTORY_KEY, directory.to_owned());
+            }
+            if let Some(directory) = self.files.template_directory.as_deref().and_then(std::path::Path::to_str) {
+                storage.set_string(TEMPLATE_DIRECTORY_KEY, directory.to_owned());
             }
             storage.set_string(ASSISTANT_SETTINGS_KEY, self.assistant.settings_text());
             storage.set_string(ASSISTANT_LAYOUT_KEY, self.assistant.layout_setting());

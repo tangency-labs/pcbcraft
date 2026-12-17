@@ -36878,6 +36878,29 @@
       },
       "scope": "window"
     },
+    "file.new_from_template": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "name"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "file.open": {
       "params": {
         "additionalProperties": false,

@@ -37,6 +37,22 @@ edit, the usual unsaved-changes question applies. The copy has no location: the 
 browser, **Download Project…** saves it as a `.pc`), and the bundled example is
 never changed. Opening the same example again starts from the original.
 
+## New project from a template
+
+Any saved project can be a template. On desktop, choose **New from Template…** on Home and pick its
+`project.json` or `.pc` file. Enter a name for the new project and the **Revision**, **Date**,
+**Company** and **Drawn by** shown in the title block, then choose **Create**. Company and Drawn by
+start as in the template; the other two start empty.
+
+The new project has the template's sheets, parts, board, rules, net classes and output recipes, and
+its own project ID. It is not linked to the template, whose files are only read. Its references to
+its own nets and board use the new ID, while text such as a parameter value that records the
+template's project ID is copied as written. Like any new project it has no location until the first
+**Save**.
+
+The file picker starts in the folder the last template came from, so a team can keep its templates
+together in one folder, for example in Git.
+
 ## Net labels and power symbols
 
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
