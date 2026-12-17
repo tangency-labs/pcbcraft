@@ -1,14 +1,16 @@
 # Dual LED flasher
 
 This example is a complete two-transistor astable circuit with 14 physical
-components, eight named nets and a routed 40 × 30 mm, two-layer board. Both
+components, eight named nets and a routed 40 × 30 mm two-layer board with 2 mm chamfers. Both
 transistors participate in the cross-coupled timing network. Supply decoupling,
 a power header and a collector probe header give the circuit useful connection
 points, with no deliberately floating terminals.
 
 The folder and archive carry their exact symbol definitions, physical footprints,
 terminal mappings and board geometry, so they open offline. The project,
-generator and original library records use MIT OR Apache-2.0.
+generator and original library records use MIT OR Apache-2.0. The five
+[embedded STEP models](../ATTRIBUTION.md#example-project-component-models)
+retain their own licenses and supply all 14 components in **3D render** on desktop.
 
 | References | Role | Package |
 | --- | --- | --- |
@@ -75,6 +77,10 @@ MCP, launch `pcbcraft-cli mcp --project examples/dual-led/project.json`; the
 [AI and MCP guide](../docs/mcp.md) covers both headless and live editor sessions.
 
 ## Regenerate and verify
+
+The generator reads the pinned part and model records from `dual-led/library/`
+and verifies STEP files by hash from `dual-led/assets/`. Keep those inputs
+in place while generating a new copy.
 
 The [generator](../crates/engine/examples/indicator_demo.rs) composes separate
 schematic, placement and routing modules through revision-checked native commands.

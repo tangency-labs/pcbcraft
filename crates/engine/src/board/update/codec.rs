@@ -170,7 +170,7 @@ fn validate_component(baseline: &Baseline, id: u64, component: &PartInstanceStat
     crate::schematic::check_reference(&component.reference)?;
     crate::schematic::check_value(&component.value)?;
     if let Some(quantity) = &component.primary_quantity {
-        if !baseline.supports_primary_quantity() {
+        if !matches!(baseline.format.as_str(), QUANTITY_FORMAT | DISPLAY_FORMAT | NET_ORIGIN_FORMAT) {
             return Err("historical primary quantities require board baseline format 3".into());
         }
         quantity.validate()?;

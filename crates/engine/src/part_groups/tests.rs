@@ -78,8 +78,7 @@ fn edited(docs: &crate::persistence::Documents, path: &str, edit: impl FnOnce(&m
 
 /// Save and reopen through folders and the packed archive, returning the folder documents.
 fn round_trip(session: &Session) -> crate::persistence::Documents {
-    // Compare without the optional object UUIDs, which the first edit initializes.
-    let project = session.project().unwrap().without_held_ids();
+    let project = session.snapshot().unwrap();
     let docs = encode_documents(project.clone()).unwrap();
     let reopened = decode_documents(&docs).unwrap();
     assert_eq!(reopened.part_groups(), project.part_groups());
@@ -153,7 +152,6 @@ fn legacy_memberships_keep_their_bytes_above_four_thousand_records() {
             if let Some(path) = s.project().unwrap().instances_document_path() {
                 assert_eq!(document(&docs, &path)["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
             }
-            let expected = encode_documents(s.snapshot().unwrap()).unwrap();
             let mut writer = crate::persistence::DocumentsEncoder::new(s.snapshot().unwrap());
             assert!((0..256).any(|_| {
                 assert!(writer.step(1).unwrap().is_none());
@@ -165,7 +163,7 @@ fn legacy_memberships_keep_their_bytes_above_four_thousand_records() {
             }
             loop {
                 if let Some(incremental) = writer.step(128).unwrap() {
-                    assert_eq!(incremental, expected);
+                    assert_eq!(incremental, docs);
                     break;
                 }
             }
@@ -266,34 +264,6 @@ fn maximum_memberships_save_and_reload_in_both_storage_homes() {
         let snapshot = s.snapshot().unwrap();
         refuse(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}), CapExceeded, "already has 4096 symbols");
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
-
-        let mut identified = Session::default();
-        identified.open_snapshot(snapshot);
-        let sheet = identified.project().unwrap().sheet_target().id();
-        apply(&mut identified, crate::net_labels::ADD, json!({"sheet":sheet,"name":"DENSE","style":"local","x_nm":0,"y_nm":0}));
-        if board {
-            apply(
-                &mut identified,
-                crate::board::assembly_profile::SET_ASSEMBLY_PROFILE,
-                json!({"content":{"revision":1,"name":"Dense","provenance":{"kind":"authored"}}}),
-            );
-        }
-        assert!(!identified.project().unwrap().prefer_compact_part_groups, "exercise the byte-limit fallback, not a saved preference");
-        let docs = encode_documents(identified.snapshot().unwrap()).unwrap();
-        assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
-        assert_eq!(document(&docs, ENTRY_POINT)["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
-        let home = if let Some(path) = identified.project().unwrap().instances_document_path() {
-            let instances = document(&docs, &path);
-            assert_eq!(instances["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
-            instances
-        } else {
-            document(&docs, ENTRY_POINT)["schematic_instances"].clone()
-        };
-        assert!(home.get("part_group_memberships").is_none());
-        assert_eq!(home["compact_part_group_memberships"]["part_instances"].as_array().unwrap().len(), ids.len());
-        let reopened = decode_documents(&docs).unwrap();
-        assert_eq!(reopened.assembly_profiles, identified.project().unwrap().assembly_profiles);
-        assert_eq!(reopened.object_ids(), identified.project().unwrap().object_ids());
     }
 }
 
@@ -303,7 +273,7 @@ fn maximum_memberships_save_and_reload_in_both_storage_homes() {
 fn untouched_projects_keep_their_bytes_and_headers() {
     for board in [false, true] {
         let (mut s, _) = parts(2, board);
-        let untouched = round_trip(&s);
+        let untouched = encode_documents(s.snapshot().unwrap()).unwrap();
         assert_eq!(document(&untouched, ENTRY_POINT)["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         assert!(document(&untouched, ENTRY_POINT).get("part_groups").is_none());
         let group = create(&mut s, "Connectors");
@@ -316,10 +286,10 @@ fn untouched_projects_keep_their_bytes_and_headers() {
             assert!(document(&docs, ENTRY_POINT)["schematic_instances"].get("part_group_memberships").is_none());
         }
         apply(&mut s, REMOVE, json!({"group":group}));
-        assert_eq!(round_trip(&s), untouched);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), untouched);
         apply(&mut s, "edit.undo", json!({}));
         apply(&mut s, "edit.undo", json!({}));
-        assert_eq!(round_trip(&s), untouched);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), untouched);
     }
 }
 

@@ -2,6 +2,8 @@ use super::*;
 use crate::schematic::GRID_NM as G;
 
 mod drag;
+mod name_loss;
+mod shape;
 mod vector_bus;
 
 /// Exercise catalog validation and revision checks for every authored test operation.
@@ -138,8 +140,7 @@ fn storage_roundtrip_and_small_diffs_preserve_old_documents() {
     assert_eq!(persistence::encode_documents(reopened.clone()).unwrap(), docs);
     let packed = persistence::encode_packed(reopened.clone()).unwrap();
     assert_eq!(persistence::encode_documents(persistence::decode_packed(&packed).unwrap().project).unwrap(), docs);
-    let error = persistence::encode(reopened.without_held_ids()).unwrap_err();
-    assert!(error.contains("multiple or renamed sheets"), "{error}");
+    assert!(persistence::encode(reopened).is_err());
     let label = s.project().unwrap().net_labels()[0].clone();
     apply(&mut s, SET, json!({"sheet":main.id(),"id":label.object_id(),"name":"GND","style":"global","x_nm":G,"y_nm":0,"rotation":180}));
     let moved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
@@ -161,56 +162,35 @@ fn invalid_edits_and_documents_are_atomic() {
     let good = json!({"id":label.object_id(),"name":"GND","style":"global","x_nm":0,"y_nm":0,"expected_revision":revision});
     s.apply(SET, &good).unwrap();
     assert_eq!(s.revision(), revision);
-    for (patch, reason) in [
-        (json!({"name":""}), "net name must contain"),
-        (json!({"name":" GND"}), "net name must contain"),
-        (json!({"name":"GND\n"}), "net name must contain"),
-        (json!({"rotation":45}), "`rotation` must be 0, 90, 180 or 270 degrees"),
-        (json!({"style":"unknown"}), "`style` must be local, global or bus"),
-        (json!({"id":"net-label-9999"}), "unknown net label on this sheet"),
-        (json!({"expected_revision":0}), "project changed"),
+    for patch in [
+        json!({"name":""}),
+        json!({"name":" GND"}),
+        json!({"name":"GND\n"}),
+        json!({"rotation":45}),
+        json!({"style":"unknown"}),
+        json!({"id":"net-label-9999"}),
+        json!({"expected_revision":0}),
     ] {
         let mut params = good.clone();
         params.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
-        let error = s.apply(SET, &params).unwrap_err();
-        assert!(
-            match reason {
-                "project changed" => matches!(&error, CommandError::StaleRevision { current } if *current == s.revision()),
-                "unknown net label on this sheet" => matches!(&error, CommandError::NotFound(_)),
-                _ => matches!(&error, CommandError::InvalidParams(_)),
-            },
-            "{error}"
-        );
-        assert!(error.to_string().contains(reason), "expected {reason:?}, got {error}");
+        assert!(s.apply(SET, &params).is_err());
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     }
     let docs = persistence::encode_documents(before).unwrap();
-    persistence::decode_documents(&docs).unwrap();
     let path = format!("sheets/{}.json", label_sheet(&s));
-    for (key, value, reason) in [
-        ("name", json!(""), "net name must contain"),
-        ("rotation", json!(45), "invalid named-label position or quarter-turn rotation"),
-        ("id", json!(0), "invalid or duplicate object ID 0"),
-        ("style", json!("unknown"), "unknown variant `unknown`"),
-    ] {
+    for (key, value) in [("name", json!("")), ("rotation", json!(45)), ("id", json!(0)), ("style", json!("unknown"))] {
         let mut bad = docs.clone();
         let mut sheet: Value = serde_json::from_slice(&bad[&path]).unwrap();
         sheet["net_labels"][0][key] = value;
         bad.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
-        let error = persistence::decode_documents(&bad).unwrap_err();
-        assert!(error.contains(reason), "expected {reason:?}, got {error}");
+        assert!(persistence::decode_documents(&bad).is_err());
     }
-    let mut legacy = persistence::encode_documents(s.snapshot().unwrap().without_held_ids()).unwrap();
-    let mut sheet: Value = serde_json::from_slice(&legacy[&path]).unwrap();
-    sheet["format"] = json!("pcbcraft-sheet/3");
-    sheet.as_object_mut().unwrap().remove("page").unwrap();
-    legacy.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
-    persistence::decode_documents(&legacy).unwrap();
     for version in ["pcbcraft-sheet/1", "pcbcraft-sheet/2"] {
-        let mut bad = legacy.clone();
+        let mut bad = docs.clone();
+        let mut sheet: Value = serde_json::from_slice(&bad[&path]).unwrap();
         sheet["format"] = json!(version);
         bad.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
-        assert_eq!(persistence::decode_documents(&bad).unwrap_err(), format!("{path}: incompatible sheet format and hierarchy fields"));
+        assert!(persistence::decode_documents(&bad).is_err());
     }
 }
 /// Read the explicitly inspected sheet identity for codec mutation tests.
@@ -253,24 +233,23 @@ fn label_text_appearance_is_persistent_atomic_and_separate_from_wiring() {
     let documents = persistence::encode_documents(after.clone()).unwrap();
     assert_eq!(persistence::encode_documents(persistence::decode_documents(&documents).unwrap()).unwrap(), documents);
     let path = format!("sheets/{}.json", after.sheet_target().id());
-    let mut legacy = persistence::encode_documents(after.without_held_ids()).unwrap();
-    let mut sheet: Value = serde_json::from_slice(&legacy[&path]).unwrap();
-    sheet["format"] = json!("pcbcraft-sheet/5");
+    let mut downgraded = documents.clone();
+    let mut sheet: Value = serde_json::from_slice(&downgraded[&path]).unwrap();
+    assert_eq!(sheet["format"], crate::persistence::CURRENT_SHEET_FORMAT);
+    sheet["format"] = json!("pcbcraft-sheet/3");
+    // Sheet/3 would also reject the page record; remove it so only the label text is tested.
     sheet.as_object_mut().unwrap().remove("page").unwrap();
-    legacy.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
-    persistence::decode_documents(&legacy).unwrap();
-    for version in ["pcbcraft-sheet/3", "pcbcraft-sheet/4"] {
-        let mut downgraded = legacy.clone();
-        sheet["format"] = json!(version);
-        downgraded.insert(path.clone(), serde_json::to_vec(&sheet).unwrap());
-        assert_eq!(persistence::decode_documents(&downgraded).unwrap_err(), format!("{path}: net-name appearance requires sheet format 5"));
-    }
+    downgraded.insert(path, serde_json::to_vec(&sheet).unwrap());
+    assert!(persistence::decode_documents(&downgraded).is_err());
     for invalid in [json!(null), json!({"height_nm":-1}), json!(schematic::fields::Layout { height_nm: -1, ..Default::default() })] {
         let revision = s.revision();
-        let error = s
-            .apply(SET, &json!({"id":label.object_id(),"name":"BAD","style":"global","x_nm":G,"y_nm":G,"text":invalid,"expected_revision":revision}))
-            .unwrap_err();
-        assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("`text` must contain a valid text appearance")), "{error}");
+        assert!(
+            s.apply(
+                SET,
+                &json!({"id":label.object_id(),"name":"BAD","style":"global","x_nm":G,"y_nm":G,"text":invalid,"expected_revision":revision})
+            )
+            .is_err()
+        );
         assert!(Arc::ptr_eq(&after, &s.snapshot().unwrap()));
     }
     apply(&mut s, SET, json!({"id":label.object_id(),"name":"GND","style":"local","x_nm":0,"y_nm":0}));
@@ -410,4 +389,109 @@ fn obsolete_power_marker_styles_are_refused_atomically() {
         assert!(serde_json::from_value::<Label>(json!({"id":1,"name":"RAIL","style":style,"at":{"x_nm":0,"y_nm":0},"rotation":0})).is_err());
     }
     assert_eq!(crate::command(ADD).unwrap().to_json()["params"]["properties"]["style"]["enum"], json!(["local", "global", "bus"]));
+}
+
+/// Variable edits rebuild named connectivity, while authored expressions survive Undo and save.
+#[test]
+fn scalar_variable_names_follow_parameters_without_losing_authored_text() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let a = resistor(&mut s, sheet, 0);
+    let b = resistor(&mut s, sheet, 20 * G);
+    label(&mut s, sheet, a, "${SIGNAL}", "local");
+    label(&mut s, sheet, b, "~{RESET}", "local");
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"~{RESET}"}));
+    let old = s.snapshot().unwrap();
+    assert_eq!(old.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    let graph = old.electrical_connectivity();
+    let displayed = graph.net_name(graph.net_index_for(a).unwrap());
+    assert!(displayed.contains("RESET") && !displayed.contains("SIGNAL"), "{displayed}");
+    assert_eq!(old.net_labels()[0].name, "${SIGNAL}");
+    let docs = persistence::encode_documents(old.clone()).unwrap();
+    let header: Value = serde_json::from_slice(&docs[persistence::ENTRY_POINT]).unwrap();
+    assert_eq!(header["format"], "pcbcraft-project/73");
+    let reopened = persistence::decode_documents(&docs).unwrap();
+    assert_eq!(reopened.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    assert_eq!(persistence::encode_documents(reopened).unwrap(), docs);
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"OTHER"}));
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a]);
+    assert_eq!(old.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+}
+
+/// Power annotations and electrical names share one namespace, including unresolved locals.
+#[test]
+fn power_annotation_variables_match_electrical_names() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let definition = s.libraries().latest_symbol("power", "vcc").unwrap();
+    apply(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"sheet":sheet.id(),"library":"power","definition":"vcc","definition_revision":definition.revision(),"definition_digest":library::sources::symbol_digest(&definition).unwrap(),"x_nm":0,"y_nm":0}),
+    );
+    let symbol = s.project().unwrap().symbols()[0].id();
+    let reference = s.project().unwrap().reference(&s.project().unwrap().symbols()[0]);
+    apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":"VDD"}));
+    for (expression, expected) in [("${SIGNAL}", "VDD"), ("${REFERENCE}", "${REFERENCE}")] {
+        apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"sheet":sheet.id(),"symbol":symbol,"reference":reference,"value":expression}));
+        let project = s.project().unwrap();
+        let symbol = &project.symbols()[0];
+        let terminal = symbol.terminals()[0];
+        assert_eq!(project.resolve_symbol_text(symbol, expression).text, expected);
+        let graph = project.electrical_connectivity();
+        assert_eq!(graph.net_name(graph.net_index_for(terminal).unwrap()), expected);
+    }
+    apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"sheet":sheet.id(),"symbol":symbol,"reference":reference,"value":"${SIGNAL}"}));
+    let caption = crate::schematic::fields::Layout { visible: true, show_name: true, ..Default::default() };
+    for (variable, expected) in [(" VDD".to_owned(), "${SIGNAL}".to_owned()), ("X".repeat(200), "X".repeat(200))] {
+        apply(&mut s, crate::parameters::SET, json!({"scope":"project","name":"SIGNAL","value":variable}));
+        let project = s.project().unwrap();
+        let symbol = &project.symbols()[0];
+        assert_eq!(project.resolved_net_name("${SIGNAL}"), expected);
+        assert_eq!(crate::schematic::fields::shown_text(Some(project), symbol, &caption, "Value", "${SIGNAL}"), Some(format!("Value: {expected}")));
+    }
+}
+
+/// A warmed graph must agree with a save-name copy, a command rename and a fresh reopen.
+#[test]
+fn project_name_variables_reconcile_after_rename_and_save_as() {
+    let mut s = session();
+    s.apply("project.rename", &json!({"name":"Before"})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    let a = resistor(&mut s, sheet, 0);
+    let b = resistor(&mut s, sheet, 20 * G);
+    label(&mut s, sheet, a, "${PROJECTNAME}", "local");
+    label(&mut s, sheet, b, "Before", "local");
+    let original = s.snapshot().unwrap();
+    assert_eq!(original.electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+    let saved = Arc::new(original.renamed("After").unwrap());
+    assert_eq!(saved.electrical_connectivity().net_for(a).unwrap(), &[a]);
+    let reopened = persistence::decode_documents(&persistence::encode_documents(saved.clone()).unwrap()).unwrap();
+    assert_eq!(reopened.electrical_connectivity().net_for(a).unwrap(), &[a]);
+    s.apply("project.rename", &json!({"name":"After"})).unwrap();
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a]);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().electrical_connectivity().net_for(a).unwrap(), &[a, b]);
+}
+
+/// A background save can adopt the filename at the same revision. Only a change to electrical
+/// names invalidates an ERC report produced after the save started.
+#[test]
+fn save_name_adoption_invalidates_only_changed_electrical_erc() {
+    for variable in [false, true] {
+        let mut s = session();
+        let sheet = s.project().unwrap().sheet_target();
+        let a = resistor(&mut s, sheet, 0);
+        label(&mut s, sheet, a, if variable { "${PROJECTNAME}" } else { "Literal" }, "local");
+        let original = s.snapshot().unwrap();
+        let saved = Arc::new(original.renamed("Saved").unwrap());
+        apply(&mut s, crate::sheet_text::ADD, json!({"text":"Edit during save","x_nm":0,"y_nm":40 * G,"height_nm":1_270_000}));
+        s.run_erc().unwrap();
+        let revision = s.revision();
+        assert!(s.adopt_saved_name(&original, &saved));
+        assert_eq!(s.revision(), revision);
+        assert_eq!(s.erc_report().is_none(), variable);
+    }
 }

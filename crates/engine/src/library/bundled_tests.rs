@@ -84,9 +84,8 @@ fn custom_native_roles_use_normal_instances_and_global_values() {
     assert_eq!(reopened.component(&reopened.symbols()[0]).unwrap().value(), "ANOTHER_RETURN");
 }
 
-/// Connected moves and rotations carry the wire endpoint; disconnected moves leave it behind.
-/// Preview and command agree on geometry in both cleanup modes. The command adopts persistent
-/// identities, retains the terminal's net name and restores the prior authored content on Undo.
+/// Wire-first contacts survive the ordinary connected move and rotation; M leaves the wire
+/// behind. Preview and command agree in both cleanup modes, including a cached named graph.
 #[test]
 fn native_power_contacts_follow_the_shared_move_command() {
     for auto_heal in [false, true] {
@@ -107,8 +106,6 @@ fn native_power_contacts_follow_the_shared_move_command() {
             let preview = p.transformed_symbol(&sym.id(), to, Some(1), None, disconnect, s.revision(), auto_heal).unwrap();
             s.apply(MOVE_SYMBOL,&json!({"symbol":sym.id(),"x_nm":to.x_nm,"y_nm":to.y_nm,"rotation":90,"disconnect":disconnect,"auto_heal":auto_heal,"expected_revision":s.revision()})).unwrap();
             let after = s.snapshot().unwrap();
-            let mut preview = preview;
-            preview.object_ids = after.object_ids.clone();
             assert_eq!(encode_documents(after.clone()).unwrap(), encode_documents(Arc::new(preview)).unwrap());
             let path = after.wire_path(&after.wires()[0]);
             assert_eq!(*path.last().unwrap(), if disconnect { Point { x_nm: 0, y_nm: 0 } } else { to });
@@ -391,4 +388,29 @@ fn corrected_native_glyphs_keep_clear_numbering_coils_and_straight_leads() {
             assert_eq!(pin.appearance.as_ref().unwrap().orientation, direction);
         }
     }
+}
+
+#[test]
+fn basic_chip_parts_place_with_their_symbol_pads_and_step_geometry() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut x = 0;
+    for kind in ["resistor", "capacitor"] {
+        for size in ["0402", "0603", "0805", "1206"] {
+            let id = format!("smd-{kind}-{size}");
+            let reference = parts::Reference { library: "basic-components".into(), id: id.clone(), revision: 1 };
+            let resolved = s.libraries().resolve_part(&reference).unwrap();
+            assert_eq!(resolved.schematic_symbol().unwrap().id, kind);
+            assert_eq!(resolved.footprints[size].id, format!("{kind}-{size}"));
+            let record = resolved.models.values().next().unwrap();
+            assert_eq!(record.id, format!("chip-{kind}-{size}"));
+            assert!(s.libraries().model_asset(record).is_ok());
+            let digest = sources::part_digest(resolved);
+            s.apply(crate::part_instances::PLACE_PART,&json!({"library":"basic-components","definition":id,"definition_revision":1,"package":size,"definition_digest":digest,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            let component = s.project().unwrap().components().last().unwrap().id();
+            s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            x += 10_000_000;
+        }
+    }
+    assert_eq!(s.project().unwrap().placed_models().len(), 8);
 }

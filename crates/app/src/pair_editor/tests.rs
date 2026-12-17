@@ -145,7 +145,11 @@ fn pair_editor_and_live_mcp_match_project_bytes_and_one_undo() {
     let proposed = mcp(&mut live, nets::CREATE_PAIR, preview).unwrap();
     assert_eq!(proposed["pair_change"]["after"]["id"], json!(pair));
     assert_eq!(bytes(&live).unwrap(), initial);
-    mcp(&mut live, nets::CREATE_PAIR, create).unwrap();
+    let created = mcp(&mut live, nets::CREATE_PAIR, create).unwrap();
+    assert_eq!(created["pair"]["id"], json!(pair), "the live reply names the stored record");
+    assert_eq!(created["pair"]["name"], json!("Data"));
+    assert_eq!((created["pair"]["positive"].clone(), created["pair"]["negative"].clone()), (json!(p), json!(n)));
+    assert!(created["pair"].get("state").is_none(), "an active pair omits review state");
     assert_eq!(bytes(h.state()).unwrap(), bytes(&live).unwrap());
 
     open(&mut h);
@@ -193,13 +197,11 @@ fn large_browser_pair_capacity_yields_and_cancels_during_native_save() {
         let mut component = part.clone();
         let instance = 10_000 + 2 * i;
         component["id"] = json!(instance);
-        component["uuid"] = json!(Uuid::from_u128(0x1_0000_0000 + u128::from(instance)));
         component["reference_number"] = json!(100 + i);
         component["reference"] = json!(format!("R{}", 100 + i));
         project["components"].as_array_mut().unwrap().push(component);
         let mut placement = symbol.clone();
         placement["id"] = json!(instance + 1);
-        placement["uuid"] = json!(Uuid::from_u128(0x1_0000_0000 + u128::from(instance + 1)));
         placement["component"] = json!(instance);
         placement["x_nm"] = json!((i % 32) * 25_400_000);
         placement["y_nm"] = json!((i / 32 + 1) * 25_400_000);
@@ -276,13 +278,11 @@ fn large_chooser_project() -> Arc<Project> {
             let mut part = component.clone();
             let reference = 100 + i * 2 + j;
             part["id"] = json!(base + j);
-            part["uuid"] = json!(Uuid::from_u128(0x2_0000_0000 + u128::from(base + j)));
             part["reference_number"] = json!(reference);
             part["reference"] = json!(format!("R{reference}"));
             root["components"].as_array_mut().unwrap().push(part);
             let mut placed = symbol.clone();
             placed["id"] = json!(base + 2 + j);
-            placed["uuid"] = json!(Uuid::from_u128(0x2_0000_0000 + u128::from(base + 2 + j)));
             placed["component"] = json!(base + j);
             placed["x_nm"] = json!(x + i64::try_from(j).unwrap() * 25_400_000);
             placed["y_nm"] = json!(y);
@@ -290,7 +290,6 @@ fn large_chooser_project() -> Arc<Project> {
         }
         let mut route = wire.clone();
         route["id"] = json!(base + 4);
-        route["uuid"] = json!(Uuid::from_u128(0x2_0000_0000 + u128::from(base + 4)));
         route["from"] = json!({"symbol":base+2,"pin":"1"});
         route["to"] = json!({"symbol":base+3,"pin":"1"});
         route.as_object_mut().unwrap().remove("bends");
@@ -438,7 +437,6 @@ fn large_warm_labeled_chooser_project() -> Arc<Project> {
             let label_id = 20_000 + global_idx;
             let mut label = seed_label.clone();
             label["id"] = json!(label_id);
-            label["uuid"] = json!(Uuid::from_u128(0x3_0000_0000 + u128::from(label_id)));
             label["name"] = json!(format!("SIG_{global_idx:04}"));
             label["at"] = json!({
                 "x_nm": i64::try_from(local_idx % 20).unwrap() * 25_400_000,

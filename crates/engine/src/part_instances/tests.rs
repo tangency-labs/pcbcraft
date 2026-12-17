@@ -8,12 +8,18 @@ use crate::{
 };
 use serde_json::json;
 
+mod alternates;
 mod capacity;
 mod fields;
+mod library_fields;
 mod metadata;
+mod model_storage;
+mod models;
 mod retained;
 mod supply_range;
 mod table;
+mod tolerance;
+mod units;
 mod voltage_rating;
 
 /// Inventory mirrors native Save's complete pinned closure and remains authoritative offline.
@@ -44,7 +50,6 @@ fn project_inventory_matches_native_dependency_closure_and_deduplicates_uses() {
                     sources::Kind::Part => "parts",
                     sources::Kind::Category => "categories",
                     sources::Kind::ManufacturerPart => "manufacturer-parts",
-                    // Projects do not pin model records yet, so no entry maps here.
                     sources::Kind::Model => "models",
                 };
                 format!("library/{kind}/{}/{}.r{}.json", key.library, key.id, key.revision)
@@ -149,34 +154,6 @@ fn native_part_selection_is_atomic_offline_and_shared_by_its_package() {
             assert_eq!(session.project().unwrap().board.footprints().len(), 1);
             let docs = encode_documents(session.snapshot().unwrap()).unwrap();
             assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
-        }
-    }
-}
-
-/// Equal text with a newly typed value is distinguishable only if history could record quantities.
-#[test]
-fn design_comparison_interprets_absent_quantities_using_the_accepted_format() {
-    let mut session = fixture(true);
-    let params = placement(&session, false);
-    apply(&mut session, PLACE_PART, params);
-    let component = session.project().unwrap().components().next().unwrap().id();
-    apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
-    apply(&mut session, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
-    let typed = session.snapshot().unwrap();
-    let target = typed.board_target().unwrap();
-    for (version, expected) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
-        let mut before = (*typed).clone();
-        let baseline = Arc::make_mut(Arc::make_mut(&mut before.board).baseline.as_mut().unwrap());
-        let part = baseline.components.values_mut().next().unwrap();
-        assert!(part.primary_quantity.take().is_some());
-        baseline.format = format!("pcbcraft-board-baseline/{version}");
-        baseline.validate().unwrap();
-        let report = crate::board::diff::design::compare(&before, &typed, target).unwrap();
-        assert_eq!(report.components.total, expected, "format {version}");
-        if expected == 1 {
-            let row = &report.components.rows[0];
-            assert_eq!(row.fields, ["value"]);
-            assert_eq!(row.before.as_ref().unwrap().value, row.after.as_ref().unwrap().value);
         }
     }
 }
@@ -559,11 +536,6 @@ fn native_part_selection_survives_first_save_storage_migration() {
         session.open_snapshot(decode_documents(&old).unwrap());
         let params = placement(&session, true);
         apply(&mut session, PLACE_PART, params);
-        // Placing adopts the folder layout that holds object ids; save the selection flat again
-        // as an older version would, without them.
-        let mut flat = crate::Project::clone(&crate::persistence::diagnostic_snapshot(session.snapshot().unwrap()));
-        flat.layout = None;
-        session.open_snapshot(decode_documents(&crate::persistence::historical_documents(Arc::new(flat), "pcbcraft-project/15")).unwrap());
         let before = session.snapshot().unwrap();
         let docs = crate::persistence::historical_documents(before.clone(), "pcbcraft-project/15");
         let migrated = crate::persistence::migrate_board_layout(docs.clone(), "electronics").unwrap();

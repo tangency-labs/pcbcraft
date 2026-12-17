@@ -1,495 +1,387 @@
-//! Saved-revision fixtures, desktop dialog integration and overlay pixel regression.
-#![allow(clippy::unwrap_used)]
-
+//! The comparison card over real copies on disk.
 use super::*;
-use crate::{Dialog, PcbApp};
-use egui::Key;
-use egui_kittest::{Harness, kittest::Queryable};
-use pcbcraft_engine::{
-    CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, Session,
-    board::{drawing, track, zones},
-    persistence::encode_packed,
-};
-use serde_json::{Value, json};
-use std::{fs, path::PathBuf, sync::Arc, time::Instant};
+use egui_kittest::Harness;
+use pcbcraft_engine::{ADD_TRACKS, DELETE_TRACKS, SET_FOOTPRINT_TRANSFORM, persistence::Encoding};
 
-/// Build an empty, two-layer revision through the same commands as the editor.
-fn session() -> (Session, Uuid) {
-    let mut session = Session::default();
-    session.apply("project.new", &json!({"create_board":true})).unwrap();
-    edit(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
-    let project = session.project().unwrap();
-    let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
-    let copper = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
-    (session, copper)
-}
+type App = Harness<'static, PcbApp>;
 
-/// Use revision-checked catalog commands for every fixture edit.
-fn edit(session: &mut Session, command: &str, mut params: Value) {
-    params["expected_revision"] = json!(session.revision());
-    session.apply(command, &params).unwrap();
-}
-
-/// Write the real saved format instead of hand-authoring project JSON.
-fn save(session: &Session, path: &Path) -> Vec<u8> {
-    let bytes = encode_packed(session.snapshot().unwrap()).unwrap();
-    fs::write(path, &bytes).unwrap();
-    bytes
-}
-
-struct Pair {
-    _temp: tempfile::TempDir,
-    before: PathBuf,
-    after: PathBuf,
-    bytes: [Vec<u8>; 2],
-}
-
-/// A removed horizontal track and one moved via make exactly two changed rows.
-fn pair() -> Pair {
-    let dir = tempfile::tempdir().unwrap();
-    let before = dir.path().join("before revision.pc");
-    let after = dir.path().join("after revision.pc");
-    let (mut session, layer) = session();
-    edit(&mut session, track::ADD_TRACKS, json!({"layer":layer,"width_nm":500_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":8_000_000,"y_nm":0}]}));
-    edit(&mut session, track::ADD_VIA, json!({"at":{"x_nm":2_000_000,"y_nm":4_000_000},"via_diameter_nm":1_000_000,"via_drill_nm":500_000}));
-    let old_bytes = save(&session, &before);
-    let project = session.project().unwrap();
-    let target = project.resolve_board(None).unwrap();
-    let view = project.board_view(target).unwrap();
-    let (track, via) = (view.tracks()[0].id, view.vias()[0].id);
-    edit(&mut session, track::MOVE_TRACKS, json!({"board":target.board,"vias":[via],"dx_nm":4_000_000,"dy_nm":0}));
-    edit(&mut session, track::DELETE_TRACKS, json!({"board":target.board,"tracks":[track]}));
-    let new_bytes = save(&session, &after);
-    Pair { _temp: dir, before, after, bytes: [old_bytes, new_bytes] }
-}
-
-/// Paint the expected poses directly in screen pixels. The reference does not use report rows,
-/// projection, or the production overlay/board painters.
-fn reference(painter: &Painter, rect: Rect) {
-    let s = 148.0 / 4.75;
-    let center = rect.center();
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(23, 28, 36));
-    let ends = [center + vec2(-4.0 * s, -2.125 * s), center + vec2(4.0 * s, -2.125 * s)];
-    let removed = Color32::from_rgb(255, 118, 150);
-    painter.line_segment(ends, Stroke::new(0.5 * s, removed));
-    for end in ends {
-        painter.circle_filled(end, 0.25 * s, removed);
-    }
-    painter.circle_stroke(center + vec2(-2.0 * s, 1.875 * s), 0.375 * s, Stroke::new(0.25 * s, Color32::from_rgb(175, 126, 52)));
-    painter.circle_stroke(center + vec2(2.0 * s, 1.875 * s), 0.375 * s, Stroke::new(0.25 * s, Color32::from_rgb(255, 208, 94)));
-}
-
-/// Rasterize egui's own tessellation on the CPU, one sample at each pixel center, so the
-/// screenshot comparison needs no graphics adapter. The overlay draws untextured shapes only.
-fn screenshot(size: Vec2, paint: impl Fn(&Painter, Rect)) -> Vec<[u8; 4]> {
-    let ctx = egui::Context::default();
-    let rect = Rect::from_min_size(Pos2::ZERO, size);
-    let input = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
-    let mut output = ctx.run_ui(input, |ui| paint(&ui.painter().with_clip_rect(rect), rect));
-    output.textures_delta.clear();
-    let (width, height) = (size.x as usize, size.y as usize);
-    let mut pixels = vec![[0, 0, 0, 255]; width * height];
-    for clipped in ctx.tessellate(output.shapes, output.pixels_per_point) {
-        let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else { continue };
-        for triangle in mesh.indices.as_chunks::<3>().0 {
-            let corners = triangle.map(|index| mesh.vertices[index as usize]);
-            fill_triangle(&mut pixels, width, height, clipped.clip_rect, corners);
-        }
-    }
-    pixels
-}
-
-/// Twice the signed area of `a b p`; its sign says which side of `a b` the point lies on.
-fn edge(a: Pos2, b: Pos2, p: Pos2) -> f32 {
-    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
-}
-
-/// Blend one premultiplied, vertex-colored triangle over the pixels whose centers it covers.
-fn fill_triangle(pixels: &mut [[u8; 4]], width: usize, height: usize, clip: Rect, [a, b, c]: [egui::epaint::Vertex; 3]) {
-    let area = edge(a.pos, b.pos, c.pos);
-    if area.abs() < f32::EPSILON {
-        return;
-    }
-    let colors = [a.color.to_array(), b.color.to_array(), c.color.to_array()];
-    let min = a.pos.min(b.pos).min(c.pos).max(clip.min);
-    let max = a.pos.max(b.pos).max(c.pos).min(clip.max);
-    let rows = (min.y.floor().max(0.0) as usize)..(max.y.ceil().clamp(0.0, height as f32) as usize);
-    let columns = (min.x.floor().max(0.0) as usize)..(max.x.ceil().clamp(0.0, width as f32) as usize);
-    for y in rows {
-        for x in columns.clone() {
-            let p = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
-            let weights = [edge(b.pos, c.pos, p) / area, edge(c.pos, a.pos, p) / area, edge(a.pos, b.pos, p) / area];
-            if !clip.contains(p) || weights.iter().any(|weight| *weight < 0.0) {
-                continue;
-            }
-            let source: [f32; 4] =
-                std::array::from_fn(|channel| weights.iter().zip(&colors).map(|(weight, color)| weight * f32::from(color[channel])).sum());
-            let pixel = &mut pixels[y * width + x];
-            let old = *pixel;
-            let keep = 1.0 - source[3] / 255.0;
-            *pixel = std::array::from_fn(|channel| (source[channel] + f32::from(old[channel]) * keep).round().clamp(0.0, 255.0) as u8);
-        }
-    }
-}
-
-/// Render the saved revision pair's actual overlay and an independently authored reference at
-/// the same scale with the same rasterizer. The separate color checks rule out a blank oracle.
-#[test]
-fn two_changes_match_the_overlay_screenshot_reference() {
-    let pair = pair();
-    let preview = Preview::read(&pair.before, &pair.after).unwrap();
-    assert_eq!(preview.diff.counts, diff::ChangeCounts { added: 0, removed: 1, changed: 1 });
-    assert_eq!(preview.marks.len(), 3);
-    let size = vec2(320.0, 180.0);
-    let expected = screenshot(size, reference);
-    let actual = screenshot(size, |painter, rect| preview.paint(painter, rect, &View::default()));
-    assert_eq!(expected.len(), 320 * 180);
-    assert_eq!(actual.len(), expected.len());
-    for color in [REMOVED, PREVIOUS, CHANGED] {
-        assert!(actual.contains(&color.to_array()), "missing highlight {color:?}");
-    }
-    let changed = actual.iter().zip(&expected).filter(|(left, right)| left != right).count();
-    assert!(changed * 1000 <= 320 * 180, "{changed} pixels differ (limit 0.1%)");
-}
-
-/// Focus each input before typing; neither comparison may start with an empty or swapped path.
-fn enter_paths(harness: &mut Harness<'_, PcbApp>, before: &Path, after: &Path) {
-    for (label, path) in [("Before revision path", before), ("After revision path", after)] {
-        harness.get_by_role_and_label(egui::Role::TextInput, label).click();
-        harness.run();
-        harness.get_by_role_and_label(egui::Role::TextInput, label).type_text(path.to_str().unwrap());
-        harness.run();
-    }
-    assert_eq!(harness.state().board_compare.before, before.to_str().unwrap());
-    assert_eq!(harness.state().board_compare.after, after.to_str().unwrap());
-}
-
-/// Exercise the File menu, both fields, background read, short dialog layout and keyboard close
-/// while the editor has a distinct dirty project with a redo step.
-#[test]
-fn file_menu_comparison_keeps_open_project_history_and_saved_bytes() {
-    let pair = pair();
-    let (mut session, _) = session();
-    session.apply("project.rename", &json!({"name":"Unsaved board"})).unwrap();
-    session.apply("project.rename", &json!({"name":"Redo name"})).unwrap();
-    session.apply("edit.undo", &Value::Null).unwrap();
-    let app = PcbApp { session, ..PcbApp::default() };
-    let original = app.session.snapshot().unwrap();
-    let rev = app.session.revision();
-    let dirty = app.files.dirty(&app.session);
-    let mut harness = Harness::builder().with_size(vec2(620.0, 360.0)).with_max_steps(64).build_ui_state(|ui, app| app.frame(ui), app);
-    harness.run();
-    harness.get_by_label("File").click();
-    harness.run();
-    crate::tests::click(&mut harness, "Compare Boards…");
-    enter_paths(&mut harness, &pair.before, &pair.after);
-    crate::tests::click(&mut harness, "Compare saved boards");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while harness.state().board_compare.pending.is_some() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-        harness.run();
-    }
-    let app = harness.state();
-    assert!(matches!(app.board_compare.result, Some(Ok(_))), "{:?}", app.board_compare.result);
-    harness.get_by_label("Removed: 1");
-    harness.get_by_label("Changed: 1");
-    harness.get_by_role_and_label(egui::Role::Pane, "Board comparison overlay");
-    harness.key_press(Key::Escape);
-    harness.run();
-    let app = harness.state();
-    assert!(matches!(app.dialog, Dialog::None));
-    assert!(Arc::ptr_eq(&app.session.snapshot().unwrap(), &original));
-    assert_eq!(app.session.revision(), rev);
-    assert_eq!(app.files.dirty(&app.session), dirty);
-    assert!(app.session.available("edit.undo") && app.session.available("edit.redo"));
-    assert_eq!(fs::read(&pair.before).unwrap(), pair.bytes[0]);
-    assert_eq!(fs::read(&pair.after).unwrap(), pair.bytes[1]);
-}
-
-/// Reach design comparison from the real File menu in a short window and leave the open
-/// editor and both inputs untouched. The bounded result presents the changed part directly.
-#[test]
-fn file_menu_design_comparison_shows_one_value_change_without_editing() {
-    use pcbcraft_engine::{INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, SET_SYMBOL_FIELDS};
-
-    let dir = tempfile::tempdir().unwrap();
-    let board = dir.path().join("board.pc");
-    let schematic = dir.path().join("schematic.pc");
-    let (mut input, _) = session();
-    edit(&mut input, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
-    let inspected = input.project().unwrap().inspect_schematic();
-    let symbol = inspected["symbols"][0]["id"].as_str().unwrap();
-    edit(&mut input, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"1k"}));
-    edit(&mut input, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","pin_1_pad":1,"x_nm":0,"y_nm":0}));
-    edit(&mut input, INITIALIZE_UPDATE_BASELINE, json!({}));
-    let board_bytes = save(&input, &board);
-    edit(&mut input, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"22k"}));
-    let schematic_bytes = save(&input, &schematic);
-    let (mut editor, _) = session();
-    editor.apply("project.rename", &json!({"name":"Keep this unsaved"})).unwrap();
-    let original = editor.snapshot().unwrap();
-    let revision = editor.revision();
-    let app = PcbApp { session: editor, ..PcbApp::default() };
-    let mut harness = Harness::builder().with_size(vec2(620.0, 360.0)).with_max_steps(64).build_ui_state(|ui, app| app.frame(ui), app);
-    harness.run();
-    harness.get_by_label("File").click();
-    harness.run();
-    crate::tests::click(&mut harness, "Compare Boards…");
-    enter_paths(&mut harness, &board, &schematic);
-    crate::tests::click(&mut harness, "Compare board with schematic and library");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while harness.state().board_compare.pending.is_some() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-        harness.run();
-    }
-    let result = &harness.state().board_compare.result;
-    assert!(matches!(result, Some(Ok(Report::Design(_)))), "{result:?}");
-    harness.get_by_label("Component differences: 1");
-    harness.get_by_label("Changed: value");
-    harness.get_by_label("Copy design comparison JSON");
-    harness.key_press(Key::Escape);
-    harness.run();
-    let app = harness.state();
-    assert!(matches!(app.dialog, Dialog::None));
-    assert_eq!(app.session.revision(), revision);
-    assert!(Arc::ptr_eq(&app.session.snapshot().unwrap(), &original));
-    assert!(app.session.available("edit.undo"));
-    assert_eq!(fs::read(board).unwrap(), board_bytes);
-    assert_eq!(fs::read(schematic).unwrap(), schematic_bytes);
-}
-
-/// An identical pair is empty, reversing promotes the removed track to added, and bad paths or
-/// separately created boards cannot produce a partial preview. Host-specific input checks
-/// refuse linked files on Unix and special path namespaces on Windows.
-#[test]
-fn preview_rejects_invalid_or_unrelated_revisions_and_handles_empty_and_reverse_pairs() {
-    let pair = pair();
-    let identical = Preview::read(&pair.before, &pair.before).unwrap();
-    assert!(identical.diff.changes.is_empty() && identical.marks.is_empty());
-    let reversed = Preview::read(&pair.after, &pair.before).unwrap();
-    assert_eq!(reversed.diff.counts, diff::ChangeCounts { added: 1, removed: 0, changed: 1 });
-    assert!(reversed.marks.iter().any(|(color, geometry)| *color == ADDED && matches!(geometry, Geometry::Track { .. })));
-    let missing = pair.before.with_file_name("missing.pc");
-    assert!(Preview::read(&missing, &pair.after).unwrap_err().contains("before revision"));
-    assert!(Preview::read(&pair.before, &missing).unwrap_err().contains("after revision"));
-    save(&session().0, &missing);
-    assert!(Preview::read(&pair.before, &missing).unwrap_err().contains("absent from the after revision"));
-    let split = pair.before.parent().unwrap().join("split");
-    fs::create_dir(&split).unwrap();
-    for (name, bytes) in pcbcraft_engine::persistence::encode_documents(session().0.snapshot().unwrap()).unwrap() {
-        let path = split.join(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, bytes).unwrap();
-    }
-    let err = Preview::read(&split, &pair.after).unwrap_err();
-    assert!(err.contains("before revision") && err.contains("not a split project folder or entry point"));
-    let err = Preview::read(&pair.before, &split.join("project.json")).unwrap_err();
-    assert!(err.contains("after revision") && err.contains("not a split project folder or entry point"));
-    #[cfg(unix)]
-    {
-        let link = pair.before.with_file_name("linked.pc");
-        std::os::unix::fs::symlink(&pair.before, &link).unwrap();
-        let error = open_archive(&link).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(rustix::io::Errno::LOOP.raw_os_error()));
-    }
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        for path in [r"\\.\NUL", r"\\?\GLOBALROOT", r"\\server\share\revision.pc"] {
-            assert_eq!(windows_disk_path(Path::new(path)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        }
-        let path = windows_disk_path(Path::new(r"C:\boards\revision.pc")).unwrap();
-        assert!(matches!(path.components().next(), Some(Component::Prefix(prefix)) if prefix.kind() == Prefix::VerbatimDisk(b'C')));
-    }
-}
-
-/// Poll the real comparison worker for at most five seconds; never join a stalled worker.
-#[cfg(unix)]
-fn finish_comparison(state: &mut State, ctx: &egui::Context) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while state.pending.is_some() && Instant::now() < deadline {
-        state.poll(ctx);
-        if state.pending.is_some() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-    assert!(state.pending.is_none(), "comparison worker did not return before the test deadline");
-}
-
-/// A directory is an openable but non-regular Unix handle. The comparison worker must
-/// reject it with the type diagnostic, release the slot and accept a valid pair next.
-#[cfg(unix)]
-#[test]
-fn refused_non_regular_archive_releases_the_comparison_slot() {
-    let pair = pair();
-    let directory = pair.before.parent().unwrap();
-    assert!(open_archive(directory).unwrap().metadata().unwrap().is_dir());
-    let mut state = State { before: directory.to_str().unwrap().to_owned(), after: pair.after.to_str().unwrap().to_owned(), ..State::default() };
-    let ctx = egui::Context::default();
-    state.start(&ctx);
-    finish_comparison(&mut state, &ctx);
-    let error = state.result.take().unwrap().unwrap_err();
-    assert!(error.contains("before revision") && error.contains("not a split project folder or entry point"));
-
-    state.before = pair.before.to_str().unwrap().to_owned();
-    state.start(&ctx);
-    finish_comparison(&mut state, &ctx);
-    let report = state.result.take().unwrap().unwrap();
-    let Report::Board(preview) = report else { panic!("board comparison returned a design report") };
-    assert_eq!(preview.diff.counts, diff::ChangeCounts { added: 0, removed: 1, changed: 1 });
-}
-
-/// The next comparison reads a complete replacement. On Unix the reader already holding
-/// the old archive still sees its original bytes after publication.
-#[test]
-fn packed_replacement_is_read_as_a_complete_revision() {
-    use std::io::Write;
-
-    let pair = pair();
-    #[cfg(unix)]
-    let opened = open_archive(&pair.before).unwrap();
-    let mut replacement = tempfile::NamedTempFile::new_in(pair.before.parent().unwrap()).unwrap();
-    replacement.write_all(&pair.bytes[1]).unwrap();
-    replacement.persist(&pair.before).unwrap();
-    #[cfg(unix)]
-    assert_eq!(read_bytes(opened).unwrap(), pair.bytes[0]);
-    assert!(Preview::read(&pair.before, &pair.after).unwrap().diff.changes.is_empty());
-}
-
-/// Check the last complete report and first truncated report. Many changes do not cause the
-/// canvas to keep or traverse omitted track geometry.
-#[test]
-fn projection_geometry_is_capped_without_losing_total_counts() {
-    let (mut session, layer) = session();
-    let before = session.snapshot().unwrap();
-    let target = before.resolve_board(None).unwrap();
-    let old = before.board_view(target).unwrap();
-    let cap = diff::MAX_REPORTED_CHANGES;
-    for (start, count) in [(0, 255), (255, 1), (256, 1)] {
-        let points: Vec<_> = (start..=start + count).map(|x| Point { x_nm: x * 200_000, y_nm: 0 }).collect();
-        edit(&mut session, track::ADD_TRACKS, json!({"layer":layer,"width_nm":track::DEFAULT_WIDTH_NM,"points":points}));
-        if start != 0 {
-            let after = session.project().unwrap();
-            let report = diff::compare(&before, after, target, cap).unwrap();
-            let preview = Preview::project(old, after.board_view(target).unwrap(), report).unwrap();
-            assert_eq!(preview.diff.counts.added, (start + count) as usize);
-            assert_eq!(preview.marks.len(), cap);
-            assert_eq!(preview.diff.truncated, start == 256);
-        }
-    }
-}
-
-/// Adding an enclosed hole to a zone changes its projected geometry so the overlay retains
-/// both the previous contour and the updated hole ring.
-#[test]
-fn zone_hole_change_projects_previous_and_current_contours() {
-    let mut session = Session::default();
-    session.apply("project.new", &json!({"create_board":true})).unwrap();
-    for x in [0, 25_400_000] {
-        edit(&mut session, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
-    }
-    edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
-    edit(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
-    let project = session.project().unwrap();
-    let target = project.resolve_board(None).unwrap();
-    let layer = project.board_view(target).unwrap().layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
-    let nets = project.inspect_net_registry().unwrap();
-    let outer = vec![
-        Point { x_nm: 0, y_nm: 0 },
-        Point { x_nm: 10_000_000, y_nm: 0 },
-        Point { x_nm: 10_000_000, y_nm: 10_000_000 },
-        Point { x_nm: 0, y_nm: 10_000_000 },
-    ];
-    edit(&mut session, zones::ADD_ZONE, json!({"layer":layer,"points":outer,"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]}}));
-    let before = session.snapshot().unwrap();
-    let zone = before.board_view(target).unwrap().zones()[0].id;
-    let hole = vec![
-        Point { x_nm: 3_000_000, y_nm: 3_000_000 },
-        Point { x_nm: 6_000_000, y_nm: 3_000_000 },
-        Point { x_nm: 6_000_000, y_nm: 6_000_000 },
-        Point { x_nm: 3_000_000, y_nm: 6_000_000 },
-    ];
-    edit(&mut session, zones::SET_ZONE, json!({"zone":zone,"holes":[hole]}));
-    let after = session.project().unwrap();
-    let report = diff::compare(&before, after, target, diff::MAX_REPORTED_CHANGES).unwrap();
-    let preview = Preview::project(before.board_view(target).unwrap(), after.board_view(target).unwrap(), report).unwrap();
-    assert_eq!(preview.diff.counts, diff::ChangeCounts { added: 0, removed: 0, changed: 1 });
-    assert!(preview.marks.contains(&(PREVIOUS, Geometry::Zone { points: outer.clone(), holes: Vec::new() })));
-    assert!(preview.marks.contains(&(CHANGED, Geometry::Zone { points: outer, holes: vec![hole] })));
-}
-
-/// Added, removed, and property-edited board silkscreen text drawings expand to visible glyph
-/// strokes, contribute stroke extents to camera bounds, and keep prior geometry on in-place edits.
-#[test]
-fn board_text_changes_paint_glyph_strokes_and_bounds() {
-    let dir = tempfile::tempdir().unwrap();
-    let before_path = dir.path().join("text-before.pc");
-    let after_path = dir.path().join("text-after.pc");
-    let (mut session, _) = session();
-    let silk = {
-        let project = session.project().unwrap();
-        let view = project.board_view(project.resolve_board(None).unwrap()).unwrap();
-        view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id
-    };
-    let spec = |content: &str| {
-        json!({
-            "content": content,
-            "height_nm": 2_000_000,
-            "width_nm": 2_000_000,
-            "rotation_mdeg": 0,
-            "horizontal": "start",
-            "vertical": "top",
-            "mirrored": false,
-        })
-    };
-    edit(
-        &mut session,
-        drawing::ADD_DRAWING,
-        json!({"layer":silk,"points":[{"x_nm":0,"y_nm":0}],"closed":false,"stroke_nm":250_000,"text":spec("OLD")}),
-    );
-    edit(
-        &mut session,
-        drawing::ADD_DRAWING,
-        json!({"layer":silk,"points":[{"x_nm":0,"y_nm":4_000_000}],"closed":false,"stroke_nm":250_000,"text":spec("REV 1")}),
-    );
-    save(&session, &before_path);
-    let project = session.project().unwrap();
-    let drawings = project.board_view(project.resolve_board(None).unwrap()).unwrap().drawings();
-    let removed = drawings.iter().find(|item| item.text.as_ref().is_some_and(|t| t.content == "OLD")).unwrap().id;
-    let changed = drawings.iter().find(|item| item.text.as_ref().is_some_and(|t| t.content == "REV 1")).unwrap().id;
-    edit(&mut session, drawing::DELETE_DRAWING, json!({"drawing":removed}));
-    edit(
-        &mut session,
-        drawing::SET_DRAWING,
-        json!({"drawing":changed,"points":[{"x_nm":0,"y_nm":4_000_000}],"closed":false,"stroke_nm":250_000,"text":spec("W2")}),
-    );
-    edit(
-        &mut session,
-        drawing::ADD_DRAWING,
-        json!({"layer":silk,"points":[{"x_nm":0,"y_nm":8_000_000}],"closed":false,"stroke_nm":250_000,"text":spec("NEW")}),
-    );
-    save(&session, &after_path);
-
-    let preview = Preview::read(&before_path, &after_path).unwrap();
-    assert_eq!(preview.diff.counts, diff::ChangeCounts { added: 1, removed: 1, changed: 1 });
-    assert_eq!(preview.marks.len(), 4);
-    assert!(preview.marks.iter().all(|(_, geometry)| matches!(geometry, Geometry::Text { paths, .. } if !paths.is_empty())));
-    assert!(preview.bounds.max[0] > 2_000_000.0, "text bounds did not include glyph strokes: {:?}", preview.bounds);
-    let pixels = screenshot(vec2(320.0, 180.0), |painter, rect| preview.paint(painter, rect, &View::default()));
-    for color in [ADDED, REMOVED, PREVIOUS, CHANGED] {
-        assert!(pixels.contains(&color.to_array()), "missing highlight {color:?}");
-    }
-
-    // A single-point glyph stroke (such as a period dot) still extends bounds and renders a visible mark.
-    let dot = Geometry::Text { paths: vec![vec![Point { x_nm: 0, y_nm: 0 }]], width_nm: 500_000 };
-    let mut dot_bounds = Bounds { min: [f64::INFINITY; 2], max: [f64::NEG_INFINITY; 2] };
-    dot.extend_bounds(&mut dot_bounds);
-    assert_eq!(dot_bounds.min, [-250_000.0, -250_000.0]);
-    assert_eq!(dot_bounds.max, [250_000.0, 250_000.0]);
-    let dot_pixels = screenshot(vec2(32.0, 32.0), |painter, rect| {
-        painter.rect_filled(rect, 0.0, BACKGROUND);
-        let projection = Projection { center: [0.0, 0.0], origin: rect.center(), scale: 16.0 / 1_000_000.0 };
-        dot.paint(painter, projection, ADDED);
+/// A board with one track, and a saved copy of it in a temporary folder.
+fn board_and_copy() -> (App, tempfile::TempDir, PathBuf) {
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    h.state_mut().automation.observing = true;
+    edit(&mut h, ADD_TRACKS, |board| {
+        let layer = board.setup().unwrap().copper_stack().last().unwrap().layer;
+        json!({"layer":layer,"width_nm":250_000,"points":[{"x_nm":2_000_000,"y_nm":2_000_000},{"x_nm":5_000_000,"y_nm":2_000_000}]})
     });
-    assert!(dot_pixels.contains(&ADDED.to_array()), "single-point text stroke painted no pixels");
+    let folder = tempfile::tempdir().unwrap();
+    let copy = std::fs::canonicalize(folder.path()).unwrap().join("earlier.pc");
+    pcbcraft_storage::conversion::create(h.state().session.snapshot().unwrap(), &copy, Encoding::Zip).unwrap();
+    (h, folder, copy)
+}
+
+/// Run one command with the parameters `params` builds from the current board.
+fn edit(h: &mut App, command: &str, params: impl FnOnce(BoardView<'_>) -> Value) {
+    let session = &mut h.state_mut().session;
+    let project = session.project().unwrap();
+    let mut params = params(project.board_view(project.board_target().unwrap()).unwrap());
+    params["expected_revision"] = json!(session.revision());
+    let report = session.execute(command, &params).unwrap();
+    let accepted = report["teardrops"]["rejected"].as_array().is_none_or(Vec::is_empty);
+    assert!(accepted, "{command}: {report}");
+}
+
+/// Start a comparison with `path` as a live client does.
+fn open(h: &mut App, path: &Path) -> Result<(), String> {
+    let (ctx, view) = (h.ctx.clone(), h.state().views.active.id());
+    h.state_mut().run_window_command(&ctx, "app.compare_board", &json!({"view":view.0,"path":path}))
+}
+
+/// Run frames until no worker is left and the card has caught up with the board.
+fn settle(h: &mut App) -> Value {
+    for _ in 0..500 {
+        h.step();
+        let state = h.state().views.active.board.compare.inspect();
+        let current = state["comparison"].is_null() || state["comparison"]["revision"] == h.state().session.revision();
+        if state["busy"] == false && current {
+            h.run();
+            return state;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the comparison did not finish");
+}
+
+/// Click the control with a live handle.
+fn click(h: &mut App, handle: &str) {
+    h.run();
+    let ctx = h.ctx.clone();
+    let point = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":handle})).unwrap();
+    let pos = egui::pos2(point["x"].as_f64().unwrap() as f32, point["y"].as_f64().unwrap() as f32);
+    h.hover_at(pos);
+    h.run_steps(1);
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.run_steps(2);
+}
+
+/// A copy of the open board has no changes. Each later edit shows up without opening the copy
+/// again, Undo takes it away, and neither version is changed by the comparison.
+#[test]
+fn the_card_follows_the_board_as_it_is_edited() {
+    let (mut h, _folder, copy) = board_and_copy();
+    let saved = std::fs::read(&copy).unwrap();
+    open(&mut h, &copy).unwrap();
+    let state = settle(&mut h);
+    assert_eq!(state["comparison"]["counts"], json!({"added":0,"removed":0,"changed":0}), "{state}");
+    assert_eq!(state["comparison"]["also_changed"], json!([]));
+
+    edit(&mut h, SET_FOOTPRINT_TRANSFORM, |board| {
+        let footprint = board.footprints().next().unwrap();
+        json!({"footprint":footprint.id,"x_nm":footprint.position.x_nm,"y_nm":footprint.position.y_nm + 1_000_000,"rotation":90,"side":"front"})
+    });
+    edit(&mut h, DELETE_TRACKS, |board| json!({"tracks":[board.tracks()[0].id]}));
+    let state = settle(&mut h);
+    assert_eq!(state["comparison"]["counts"], json!({"added":0,"removed":1,"changed":1}), "{state}");
+    let report = h.state().views.active.board.compare.report.clone().unwrap();
+    let names: Vec<_> = report.rows.iter().map(|row| change_name(&row.change)).collect();
+    assert_eq!(names, ["removed", "moved, turned"]);
+    assert!(report.rows.iter().all(|row| !row.before.is_empty()));
+    assert_eq!(report.rows.iter().map(|row| row.after.is_empty()).collect::<Vec<_>>(), [true, false]);
+
+    let revision = h.state().session.revision();
+    let session = &mut h.state_mut().session;
+    session.apply("edit.undo", &Value::Null).unwrap();
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(h.state().session.revision() != revision);
+    let state = settle(&mut h);
+    assert_eq!(state["comparison"]["counts"], json!({"added":0,"removed":0,"changed":0}), "{state}");
+    assert_eq!(std::fs::read(&copy).unwrap(), saved);
+}
+
+/// Choosing a row brings its object into view. While the canvas shows the earlier version,
+/// editing waits; closing the card ends that.
+#[test]
+fn a_row_moves_the_view_and_the_earlier_board_cannot_be_edited() {
+    let (mut h, _folder, copy) = board_and_copy();
+    edit(&mut h, DELETE_TRACKS, |board| json!({"tracks":[board.tracks()[0].id]}));
+    open(&mut h, &copy).unwrap();
+    let state = settle(&mut h);
+    let row = &state["comparison"]["changes"][0];
+    assert_eq!((&row["kind"], &row["change"]), (&json!("track"), &json!("removed")));
+    let before = h.state().views.active.camera.center();
+    click(&mut h, &format!("board_compare:change:track:{}", row["id"].as_str().unwrap()));
+    let center = h.state().views.active.camera.center();
+    assert_ne!(center, before);
+    assert!((center.x_nm - 3_500_000).abs() < 100_000 && (center.y_nm - 2_000_000).abs() < 100_000, "{center:?}");
+
+    let idle = |h: &App| !crate::board_clipboard::busy(&h.state().views.active.board);
+    assert!(idle(&h));
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    assert!(!idle(&h));
+    assert_eq!(h.state().views.active.board.compare.inspect()["shown"], "earlier");
+    click(&mut h, "board_compare:close");
+    assert!(idle(&h));
+    assert_eq!(h.state().views.active.board.compare.inspect(), Value::Null);
+}
+
+/// A missing file and a project without this board are explained in the card. A later good copy
+/// clears the message. A copy that cannot be opened leaves the one before it in use, and its
+/// message stays while that comparison catches up with an edit.
+#[test]
+fn copies_that_cannot_be_compared_are_explained() {
+    let (mut h, folder, copy) = board_and_copy();
+    open(&mut h, &folder.path().join("missing.pc")).unwrap();
+    assert!(open(&mut h, &copy).unwrap_err().contains("Finish opening"), "one copy is read at a time");
+    let state = settle(&mut h);
+    assert!(state["error"].as_str().unwrap().contains("missing.pc"), "{state}");
+
+    let mut other = Session::default();
+    other.apply("project.new", &json!({"create_board":true})).unwrap();
+    let unrelated = std::fs::canonicalize(folder.path()).unwrap().join("unrelated.pc");
+    pcbcraft_storage::conversion::create(other.snapshot().unwrap(), &unrelated, Encoding::Zip).unwrap();
+    open(&mut h, &unrelated).unwrap();
+    let state = settle(&mut h);
+    assert!(state["error"].as_str().unwrap().contains("does not have this board"), "{state}");
+    assert_eq!(state["comparison"], Value::Null);
+
+    open(&mut h, &copy).unwrap();
+    let state = settle(&mut h);
+    assert_eq!((&state["error"], &state["comparison"]["counts"]["changed"]), (&Value::Null, &json!(0)), "{state}");
+
+    open(&mut h, &folder.path().join("missing.pc")).unwrap();
+    edit(&mut h, DELETE_TRACKS, |board| json!({"tracks":[board.tracks()[0].id]}));
+    let state = settle(&mut h);
+    assert_eq!(state["comparison"]["counts"]["removed"], 1, "{state}");
+    assert!(state["error"].as_str().unwrap().contains("missing.pc"), "{state}");
+}
+
+/// A command can start a tool while the earlier board is shown. The canvas then returns to the
+/// current board, and the earlier one cannot be chosen until the tool ends.
+#[test]
+fn a_tool_works_on_the_current_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let shown = |h: &App| h.state().views.active.board.compare.shown;
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    h.state_mut().start_measure();
+    h.run();
+    assert!(crate::board_clipboard::editing(&h.state().views.active.board));
+    assert_eq!(shown(&h), Shown::Current);
+
+    click(&mut h, "board_compare:shown");
+    click(&mut h, "board_compare:shown:earlier");
+    assert_eq!(shown(&h), Shown::Current);
+    assert!(h.state().message.as_ref().unwrap().contains("current tool"));
+    h.state_mut().views.active.cancel_gesture();
+    click(&mut h, "board_compare:shown");
+    click(&mut h, "board_compare:shown:earlier");
+    assert_eq!(shown(&h), Shown::Earlier);
+}
+
+/// The Modify tools and their keys act on the selection of the current board, so they wait
+/// while the canvas shows the earlier one.
+#[test]
+fn selected_parts_stay_put_while_the_earlier_board_is_shown() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let parts: Vec<String> = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        board.footprints().map(|footprint| footprint.id).take(2).collect()
+    };
+    assert_eq!(parts.len(), 2);
+    h.state_mut().views.active.board.selection = parts.iter().cloned().collect();
+    h.run();
+    let enabled = |h: &mut App| -> Vec<bool> {
+        click(h, "toolbar:Modify:menu");
+        let ctx = h.ctx.clone();
+        let targets = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"toolbar:Modify:"})).unwrap();
+        let targets = targets["handles"].as_array().unwrap().clone();
+        let state = ["Move", "menu:Align to Left", "menu:Swap Parts", "menu:Tidy Reference Text"].map(|tool| {
+            let name = format!("toolbar:Modify:{tool}");
+            targets.iter().find(|target| target["name"] == name).unwrap_or_else(|| panic!("{name}: {targets:?}"))["enabled"] == true
+        });
+        h.key_press(egui::Key::Escape);
+        h.run();
+        state.to_vec()
+    };
+    assert_eq!(enabled(&mut h), [true; 4]);
+    h.state_mut().views.active.board.selection = parts.iter().cloned().collect();
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    assert_eq!(enabled(&mut h), [false; 4]);
+
+    h.state_mut().views.active.board.selection = [parts[0].clone()].into();
+    let revision = h.state().session.revision();
+    for key in [egui::Key::R, egui::Key::F, egui::Key::M] {
+        h.key_press(key);
+        h.run();
+    }
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().views.active.board.compare.shown, Shown::Earlier);
+    h.state_mut().views.active.board.compare.shown = Shown::Current;
+    h.run();
+    h.key_press(egui::Key::R);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1, "the keys work again on the current board");
+}
+
+/// Delete pressed over the earlier board is dropped, not kept for the moment the current board
+/// is shown again, and Keep layout waits like the other edits.
+#[test]
+fn delete_over_the_earlier_board_leaves_the_current_one_alone() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let tracks = |h: &App| -> Vec<uuid::Uuid> {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().tracks().iter().map(|track| track.id).collect()
+    };
+    let before = tracks(&h);
+    let follow = "Turn parts with their dimension-connected group";
+    assert!(crate::tests::ribbon_enabled(&mut h, follow, "Place", "Keep layout"));
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    assert!(!crate::tests::ribbon_enabled(&mut h, follow, "Place", "Keep layout"));
+    for key in [egui::Key::Delete, egui::Key::Backspace] {
+        h.state_mut().views.active.board.tracks.selected = [before[0]].into();
+        h.key_press(key);
+        h.run();
+    }
+    h.state_mut().views.active.board.compare.shown = Shown::Current;
+    h.run();
+    assert_eq!(tracks(&h), before);
+    h.state_mut().views.active.board.tracks.selected = [before[0]].into();
+    h.run();
+    h.key_press(egui::Key::Delete);
+    h.run();
+    assert_eq!(tracks(&h).len(), before.len() - 1, "Delete works again on the current board");
+}
+
+/// The pour buttons and keys wait too: pours would change the current board out of sight.
+#[test]
+fn pours_wait_for_the_current_board() {
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    let poured = |h: &App| {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().zone_fill_enabled()
+    };
+    let fill = "Fill zone outlines with copper";
+    assert!(crate::tests::ribbon_enabled(&mut h, fill, "Board", "Pour copper"));
+    let before = poured(&h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    assert!(!crate::tests::ribbon_enabled(&mut h, fill, "Board", "Pour copper"));
+    assert!(!crate::tests::ribbon_enabled(&mut h, "Remove poured copper and keep zone outlines", "Board", "Remove pours"));
+    h.key_press(egui::Key::B);
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::B);
+    h.run();
+    assert_eq!(poured(&h), before);
+    h.state_mut().views.active.board.compare.shown = Shown::Current;
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::None), "no pour was kept for later");
+    assert!(crate::tests::ribbon_enabled(&mut h, fill, "Board", "Pour copper"));
+}
+
+/// Saved teardrops stop the canvas of a board that can be edited, but not this view of one.
+#[test]
+fn an_earlier_board_with_teardrops_is_drawn() {
+    use egui_kittest::kittest::Queryable;
+    use pcbcraft_engine::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+    let (mut h, folder, _) = board_and_copy();
+    let rules = pcbcraft_engine::board::rules::Values { clearance_nm: 35_000, ..Default::default() };
+    edit(&mut h, pcbcraft_engine::SET_RULES, |board| json!({"board":board.target.board,"rules":rules}));
+    edit(&mut h, pcbcraft_engine::ADD_VIA, |_| json!({"at":{"x_nm":2_000_000,"y_nm":2_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    edit(&mut h, EDIT_TEARDROPS, |board| {
+        let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 100, max_width_nm: None };
+        let record = Record { id: uuid::Uuid::from_u128(7), via: board.vias()[0].id, track: board.tracks()[0].id, parameters };
+        json!({"board":board.target.board,"edits":{"add":[record],"remove":[]}})
+    });
+    let copy = std::fs::canonicalize(folder.path()).unwrap().join("teardrops.pc");
+    pcbcraft_storage::conversion::create(h.state().session.snapshot().unwrap(), &copy, Encoding::Zip).unwrap();
+    h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+    open(&mut h, &copy).unwrap();
+    let state = settle(&mut h);
+    assert_eq!(state["comparison"]["changes"][0]["kind"], "teardrop", "{state}");
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    h.get_by_label("The earlier version has teardrops, which are not drawn.");
+    assert!(h.query_by_label_contains("pcb.edit_teardrops").is_none());
+}
+
+/// A live client gets the card in place of the other checks, also from a hidden window, and
+/// each pad of a moved part hides with its layer.
+#[test]
+fn a_hidden_window_finishes_the_comparison() {
+    let (mut h, _folder, copy) = board_and_copy();
+    edit(&mut h, SET_FOOTPRINT_TRANSFORM, |board| {
+        let footprint = board.footprints().next().unwrap();
+        json!({"footprint":footprint.id,"x_nm":footprint.position.x_nm,"y_nm":footprint.position.y_nm + 1_000_000,"rotation":90,"side":"front"})
+    });
+    h.state_mut().views.active.board.drc.open = true;
+    open(&mut h, &copy).unwrap();
+    assert!(!h.state().views.active.board.drc.open);
+    let ctx = h.ctx.clone();
+    for _ in 0..500 {
+        h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+        if h.state().views.active.board.compare.report.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let report = h.state().views.active.board.compare.report.clone().unwrap();
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let hidden = board.layers().iter().map(|layer| layer.id.to_string()).collect();
+    let marks = &report.rows[0].after;
+    assert!(marks.len() > 1);
+    assert_eq!(marks.iter().filter(|mark| !mark.hidden(&hidden)).count(), 1, "only the box around the part is left");
+    assert!(marks.iter().all(|mark| !mark.hidden(&Default::default())));
+}
+
+/// Arcs in an outline are marked along their curve, and a value reads in the display unit.
+#[test]
+fn marks_follow_arcs_and_values_use_the_display_unit() {
+    use pcbcraft_engine::{
+        board::{arc::Direction, drawing::DrawingArc},
+        schematic::Point,
+    };
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let (id, layer) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let mut drawing: pcbcraft_engine::board::drawing::Drawing =
+        serde_json::from_value(json!({"id":id,"layer":layer,"points":[at(1_000_000, 0), at(-1_000_000, 0)],"closed":true})).unwrap();
+    drawing.arcs = vec![DrawingArc { edge: 0, center: at(0, 0), direction: Direction::Clockwise }];
+    let outline = marks::outline_for_test(&drawing);
+    assert!(outline.len() > 30, "{outline:?}");
+    let radius = |point: &Point| (point.x_nm as f64).hypot(point.y_nm as f64);
+    assert!(outline[..outline.len() - 1].iter().all(|point| (radius(point) - 1e6).abs() < 2.), "{outline:?}");
+    assert_eq!((outline.first(), outline.last()), (Some(&at(1_000_000, 0)), Some(&at(1_000_000, 0))));
+
+    let h = crate::tests::fill_harness();
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let text = |name: &str, value: Value| value_text(name, &value, board, Unit::Mm);
+    assert_eq!(text("width_nm", json!(250_000)), "0.25 mm");
+    assert_eq!(text("at", json!({"x_nm":1_500_000,"y_nm":-200_000})), "1.5 mm, -0.2 mm");
+    assert_eq!(text("rotation", json!(90)), "90°");
+    assert_eq!(text("points", json!([1, 2, 3])), "3 points");
+    let front = board.layers()[0].clone();
+    assert_eq!(text("layer", json!(front.id)), front.name);
+    assert_eq!(property_name("diameter_nm"), "Diameter");
+}
+
+#[test]
+fn the_card_names_the_copy_by_its_folder_and_file() {
+    let copy = Path::new("backup").join("monday").join("board.pc");
+    assert_eq!(short_path(&copy), Path::new("monday").join("board.pc").display().to_string());
+    assert_eq!(short_path(Path::new("board.pc")), "board.pc");
 }

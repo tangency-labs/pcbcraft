@@ -25,8 +25,6 @@ fn help_aliases_print_usage_to_stdout_and_succeed() {
         let stdout = text(&output.stdout);
         assert!(stdout.starts_with("Usage: pcbcraft-cli"), "{flag}: {stdout}");
         assert!(stdout.contains("--help") && stdout.contains("-h"), "{flag}: {stdout}");
-        assert!(stdout.contains("pcbcraft-cli compare BEFORE AFTER"), "{flag}: {stdout}");
-        assert!(stdout.contains("pcbcraft-cli mcp --compare BEFORE AFTER"), "{flag}: {stdout}");
         assert!(
             stdout.trim_end().ends_with(
                 "The oldest split project entry-point format this build opens is pcbcraft-project/5, in project folders and .pc packages."
@@ -40,15 +38,7 @@ fn help_aliases_print_usage_to_stdout_and_succeed() {
 /// Unknown arguments stay an error: usage on stderr, nothing on stdout, status 2.
 #[test]
 fn unknown_arguments_keep_usage_on_stderr_and_status_two() {
-    for args in [
-        &["nonsense"][..],
-        &["mcp", "--bogus"][..],
-        &["--help", "extra"][..],
-        &["convert", "only-source"][..],
-        &["compare", "only-before"][..],
-        &["compare", "before", "after", "extra"][..],
-        &["mcp", "--compare", "only-before"][..],
-    ] {
+    for args in [&["nonsense"][..], &["mcp", "--bogus"][..], &["--help", "extra"][..], &["convert", "only-source"][..]] {
         let output = run(args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(text(&output.stderr).starts_with("Usage: pcbcraft-cli"), "{args:?}");

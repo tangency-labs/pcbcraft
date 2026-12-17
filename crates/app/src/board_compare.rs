@@ -1,502 +1,747 @@
-//! Read-only desktop projection of the shared stable-ID object report.
-
-use std::{
-    fs::File,
-    io,
-    path::Path,
-    sync::{Arc, mpsc},
-    time::Duration,
+//! Compare the board of a view with an earlier saved copy of the project.
+//!
+//! The earlier copy is read once, without its writer lock, and kept in memory. A worker compares
+//! it with the board as it is now, again after every edit. Neither version is changed.
+use crate::{Dialog, PcbApp, editor_view::ViewId};
+use egui::{Rect, Ui};
+use pcbcraft_chrome::{
+    Tokens, automation, controls, menu, properties, shell,
+    units::{self, Unit},
+    workspace,
 };
-
-use egui::{Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, vec2};
-use pcbcraft_chrome::{board, controls, shell};
 use pcbcraft_engine::{
-    Project,
+    Project, Session,
     board::{
-        diff::{self, BoardDiff, Change, ObjectKind},
-        drawing::Drawing,
-        setup::LayerPurpose,
-        view::BoardView,
+        diff::{self, BoardData, BoardDiff, Change, ObjectChange, ObjectId, ObjectKind, PropertyChange},
+        view::{BoardTarget, BoardView},
     },
-    persistence::{Encoding, decode_packed, read_bytes},
-    schematic::Point,
 };
-use uuid::Uuid;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
+};
 
-mod design;
+pub(crate) mod marks;
 #[cfg(test)]
 mod tests;
 
-const BACKGROUND: Color32 = Color32::from_rgb(23, 28, 36);
-const OUTLINE: Color32 = Color32::from_rgb(120, 130, 148);
-const ADDED: Color32 = Color32::from_rgb(73, 218, 169);
-const REMOVED: Color32 = Color32::from_rgb(255, 118, 150);
-const CHANGED: Color32 = Color32::from_rgb(255, 208, 94);
-const PREVIOUS: Color32 = Color32::from_rgb(175, 126, 52);
+use marks::{Mark, Tone};
 
-/// Keep at most one comparison in flight, even if its dialog closes and reopens.
-#[derive(Debug, Default)]
-pub(super) struct State {
-    before: String,
-    after: String,
-    pending: Option<mpsc::Receiver<Result<Report, String>>>,
-    result: Option<Result<Report, String>>,
-    view: View,
+const CARD_WIDTH: f32 = 340.;
+const LIST_HEIGHT: f32 = 260.;
+/// Kinds in the order they are listed, with the heading of each group.
+const GROUPS: [(ObjectKind, &str, &str); 7] = [
+    (ObjectKind::Placement, "placement", "Footprints"),
+    (ObjectKind::Track, "track", "Tracks"),
+    (ObjectKind::Arc, "arc", "Arcs"),
+    (ObjectKind::Via, "via", "Vias"),
+    (ObjectKind::Zone, "zone", "Zones"),
+    (ObjectKind::Drawing, "drawing", "Drawings"),
+    (ObjectKind::Teardrop, "teardrop", "Teardrops"),
+];
+
+/// What the canvas shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// The current board with both the earlier and the current place of each change.
+    #[default]
+    Both,
+    /// The earlier board, which cannot be edited.
+    Earlier,
+    /// The current board with what is new or changed on it.
+    Current,
 }
 
+impl Shown {
+    /// The choices with their stable key and label.
+    const ALL: [(Self, &'static str, &'static str); 3] =
+        [(Self::Both, "both", "Both versions"), (Self::Earlier, "earlier", "Earlier version"), (Self::Current, "current", "Current version")];
+
+    /// The stable key in the live inspection.
+    fn key(self) -> &'static str {
+        Self::ALL.into_iter().find(|(shown, ..)| *shown == self).map_or("both", |(_, key, _)| key)
+    }
+}
+
+/// The copy that the board is compared with.
+#[derive(Clone, Debug)]
+struct Earlier {
+    path: PathBuf,
+    project: Arc<Project>,
+}
+
+/// One listed change with its place on either version.
 #[derive(Debug)]
-enum Report {
-    Board(Preview),
-    Design(design::Preview),
+struct Row {
+    change: ObjectChange,
+    before: Vec<Mark>,
+    after: Vec<Mark>,
 }
 
-#[derive(Clone, Copy)]
-enum Mode {
-    Board,
-    Design,
+/// A finished comparison of one revision. `diff` keeps the totals; its rows are in `rows`.
+#[derive(Debug)]
+pub(crate) struct Report {
+    target: BoardTarget,
+    revision: u64,
+    diff: BoardDiff,
+    rows: Vec<Row>,
+}
+
+/// One object of the list.
+type Key = (ObjectKind, ObjectId);
+
+/// The comparison shown over the canvas. It holds its own report, so the view can be borrowed.
+#[derive(Clone, Debug)]
+pub(crate) struct Overlay {
+    report: Arc<Report>,
+    shown: Shown,
+    chosen: Option<Key>,
+}
+
+impl Overlay {
+    /// Draw the marks that belong to the version on the canvas, the chosen change last.
+    pub(crate) fn paint(&self, painter: &egui::Painter, camera: &crate::canvas_camera::Camera, canvas: Rect, hidden: &BTreeSet<String>) {
+        for last in [false, true] {
+            for row in &self.report.rows {
+                let chosen = self.chosen == Some((row.change.kind, row.change.id));
+                if chosen != last {
+                    continue;
+                }
+                let (before, after) = match row.change.change {
+                    Change::Added { .. } => (Tone::Added, Tone::Added),
+                    Change::Removed { .. } => (Tone::Removed, Tone::Removed),
+                    Change::Changed { .. } => (Tone::Before, Tone::After),
+                };
+                if self.shown != Shown::Current {
+                    row.before.iter().for_each(|mark| marks::paint(painter, camera, canvas, hidden, mark, before, chosen));
+                }
+                if self.shown != Shown::Earlier {
+                    row.after.iter().for_each(|mark| marks::paint(painter, camera, canvas, hidden, mark, after, chosen));
+                }
+            }
+        }
+    }
+}
+
+/// The comparison card of one board view with its workers.
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    pub(crate) open: bool,
+    pub(crate) rect: Option<Rect>,
+    collapsed: bool,
+    shown: Shown,
+    reading: Option<Receiver<Result<Option<Earlier>, String>>>,
+    earlier: Option<Earlier>,
+    comparing: Option<Receiver<Result<Report, String>>>,
+    /// The revision and board of the last comparison that was started.
+    compared: Option<(BoardTarget, u64)>,
+    report: Option<Arc<Report>>,
+    chosen: Option<Key>,
+    /// Why the last chosen copy could not be opened. The copy before it stays in use.
+    read_error: Option<String>,
+    /// Why the copy in use could not be compared.
+    error: Option<String>,
+}
+
+/// What the card asks its host to do.
+enum Action {
+    /// Let the person choose another copy.
+    Choose,
+    /// Show the object in the middle of the canvas.
+    Show(Key),
 }
 
 impl State {
-    /// Start the existing board overlay comparison.
-    fn start(&mut self, ctx: &egui::Context) {
-        self.start_mode(ctx, Mode::Board);
-    }
-
-    /// Start a bounded preview read on a worker, never on the editor thread.
-    fn start_mode(&mut self, ctx: &egui::Context, mode: Mode) {
-        let (before, after) = (self.before.trim().to_owned(), self.after.trim().to_owned());
+    /// Read a copy on a worker: `path`, or the file the person picks, starting in `directory`.
+    /// Refused while another copy is being read. Dismissing the picker keeps the current copy.
+    fn read(&mut self, ctx: &egui::Context, path: Option<PathBuf>, directory: Option<PathBuf>) -> Result<(), String> {
+        if self.reading.is_some() {
+            return Err("Finish opening the other copy first.".into());
+        }
         let (send, receive) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
-        self.result = None;
-        self.view = View::default();
-        match std::thread::Builder::new().name("pcbcraft-board-compare".into()).spawn(move || {
-            let (before, after) = (Path::new(&before), Path::new(&after));
-            let result = match mode {
-                Mode::Board => Preview::read(before, after).map(Report::Board),
-                Mode::Design => design::Preview::read(before, after).map(Report::Design),
-            };
-            let _ = send.send(result);
+        std::thread::Builder::new()
+            .name("board-compare-read".into())
+            .spawn(move || {
+                let path = path.or_else(|| pick(directory.as_deref()));
+                let read = |path: PathBuf| match pcbcraft_storage::preview(&path) {
+                    Ok(project) => Ok(Some(Earlier { path, project })),
+                    Err(error) => Err(format!("Could not open {}: {error}", path.display())),
+                };
+                let _ = send.send(path.map_or(Ok(None), read));
+                ctx.request_repaint();
+            })
+            .map_err(|error| format!("Could not start opening the copy: {error}"))?;
+        self.reading = Some(receive);
+        self.open = true;
+        self.collapsed = false;
+        self.read_error = None;
+        Ok(())
+    }
+
+    /// Take finished work and start the next comparison when the board has changed since the last
+    /// one. At most one comparison runs at a time; a result for an older revision stays on screen
+    /// until the next one is ready. Returns whether finished work changed what the card shows.
+    pub(crate) fn poll(&mut self, ctx: &egui::Context, session: &Session, target: Option<BoardTarget>) -> bool {
+        let mut finished = false;
+        if let Some(result) = take(&mut self.reading, "Opening the copy stopped before it finished.") {
+            finished = true;
+            match result {
+                Ok(Some(earlier)) => {
+                    self.earlier = Some(earlier);
+                    self.error = None;
+                    self.report = None;
+                    self.compared = None;
+                    self.chosen = None;
+                }
+                Ok(None) => self.open = self.earlier.is_some(),
+                Err(error) => self.read_error = Some(error),
+            }
+        }
+        if let Some(result) = take(&mut self.comparing, "The comparison stopped before it finished.") {
+            finished = true;
+            match result {
+                // A comparison with a copy that was replaced meanwhile has no `compared` entry.
+                Ok(report) if self.open && self.compared == Some((report.target, report.revision)) => {
+                    self.error = None;
+                    self.report = Some(Arc::new(report));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.error = Some(error);
+                    self.report = None;
+                }
+            }
+        }
+        let (true, None, Some(earlier), Some(target), Some(current)) = (self.open, &self.comparing, &self.earlier, target, session.snapshot()) else {
+            return finished;
+        };
+        let wanted = (target, session.revision());
+        if self.compared == Some(wanted) {
+            return finished;
+        }
+        self.compared = Some(wanted);
+        let before = earlier.project.clone();
+        let (send, receive) = mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        let started = std::thread::Builder::new().name("board-compare".into()).spawn(move || {
+            let _ = send.send(compare(&before, &current, wanted));
             ctx.request_repaint();
-        }) {
-            Ok(_) => self.pending = Some(receive),
-            Err(error) => self.result = Some(Err(format!("Could not start the comparison: {error}"))),
+        });
+        match started {
+            Ok(_) => self.comparing = Some(receive),
+            Err(error) => {
+                self.error = Some(format!("Could not start the comparison: {error}"));
+                finished = true;
+            }
+        }
+        finished
+    }
+
+    /// Show the current board again, for a tool that works on it.
+    pub(crate) fn leave_earlier(&mut self) {
+        if self.shown == Shown::Earlier {
+            self.shown = Shown::Current;
         }
     }
 
-    /// Consume only this dialog's result; a worker can never publish into the project session.
-    fn poll(&mut self, ctx: &egui::Context) {
-        let Some(pending) = &self.pending else { return };
-        self.result = Some(match pending.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(100));
-                return;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => Err("The comparison stopped before returning a result.".into()),
-        });
-        self.pending = None;
+    /// Close the card and forget the copy. A worker that still runs ends on its own, and its
+    /// result goes nowhere.
+    pub(crate) fn close(&mut self) {
+        *self = Self::default();
     }
 
-    /// Show saved input paths or the result. Closing never discards an engineering edit.
-    pub(super) fn show(&mut self, ctx: &egui::Context) -> bool {
-        self.poll(ctx);
-        let mut close = false;
-        let dismissed = shell::dialog_width(ctx, "compare_saved_boards", "Compare Boards", 720.0, |ui| {
-            if let Some(Ok(report)) = &self.result {
-                match report {
-                    Report::Board(preview) => preview.show(ui, &mut self.view),
-                    Report::Design(preview) => preview.show(ui),
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if controls::button(ui, "Compare another pair").clicked() {
-                        self.result = None;
-                    }
-                    close = controls::named_button(ui, true, "Close comparison", crate::dialog_target!("compare_boards", "close")).clicked();
-                });
-            } else {
-                ui.label("Enter two saved packed project paths (.pc). Neither project will be opened for editing.");
-                #[cfg(windows)]
-                ui.label("Use a drive-letter path on Windows.");
-                ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                    let before = ui.label("Before revision path");
-                    ui.add(egui::TextEdit::singleline(&mut self.before).desired_width(f32::INFINITY)).labelled_by(before.id);
-                    let after = ui.label("After revision path");
-                    ui.add(egui::TextEdit::singleline(&mut self.after).desired_width(f32::INFINITY)).labelled_by(after.id);
-                    let ready = !self.before.trim().is_empty() && !self.after.trim().is_empty();
-                    ui.add_enabled_ui(ready, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if controls::button(ui, "Compare saved boards").clicked() {
-                                self.start(ctx);
-                            }
-                            if controls::button(ui, "Compare board with schematic and library").clicked() {
-                                self.start_mode(ctx, Mode::Design);
-                            }
-                        });
-                    });
-                    ui.label("For the design comparison, use the first path for the board and the second for the schematic and its saved library.");
-                });
-                if self.pending.is_some() {
-                    ui.label("Reading saved revisions…");
-                }
-                if let Some(Err(error)) = &self.result {
-                    ui.label(shell::error(error.as_str()));
-                }
-                close = controls::named_button(ui, true, "Close comparison", crate::dialog_target!("compare_boards", "close")).clicked();
-            }
-        });
-        dismissed || close
+    /// Whether the canvas shows the earlier board in place of the current one. Editing waits
+    /// for that view to end.
+    pub(crate) fn shows_earlier(&self) -> bool {
+        self.open && self.shown == Shown::Earlier && self.report.is_some()
     }
-}
 
-#[derive(Debug, PartialEq)]
-enum Geometry {
-    Track { ends: [Point; 2], width_nm: i64 },
-    Via { at: Point, diameter_nm: i64, drill_nm: i64 },
-    Path { points: Vec<Point>, closed: bool, width_nm: Option<i64> },
-    Text { paths: Vec<Vec<Point>>, width_nm: i64 },
-    Zone { points: Vec<Point>, holes: Vec<Vec<Point>> },
-}
+    /// The marks for a canvas that shows `target`.
+    pub(crate) fn overlay(&self, target: BoardTarget) -> Option<Overlay> {
+        let report = self.report.as_ref().filter(|report| self.open && report.target == target)?;
+        Some(Overlay { report: report.clone(), shown: self.shown, chosen: self.chosen })
+    }
 
-impl Geometry {
-    /// Keep only the authored drawing's spatial properties, expanding board text into glyph strokes.
-    fn drawing(drawing: &Drawing) -> Self {
-        if let Some(width_nm) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
-            return Self::Text { paths: drawing.text_paths(), width_nm };
+    /// The card's content for `inspect_editor`: `null` while closed, otherwise the copy, what the
+    /// canvas shows, any error, and the report of `file.compare_board` with at most
+    /// [`diff::MAX_REPORTED_CHANGES`] rows.
+    pub(crate) fn inspect(&self) -> Value {
+        if !self.open {
+            return Value::Null;
         }
-        Self::Path { points: drawing.points.clone(), closed: drawing.closed, width_nm: drawing.stroke_nm }
-    }
-
-    /// Resolve an exact kind and UUID in the relevant revision, never approximate by location.
-    fn find(view: BoardView<'_>, drawings: &[Drawing], kind: ObjectKind, id: Uuid) -> Option<Self> {
-        Some(match kind {
-            ObjectKind::Track => {
-                let tracks = view.tracks();
-                let t = tracks.get(tracks.binary_search_by_key(&id, |t| t.id).ok()?)?;
-                Self::Track { ends: [t.start, t.end], width_nm: t.width_nm }
-            }
-            ObjectKind::Via => {
-                let vias = view.vias();
-                let v = vias.get(vias.binary_search_by_key(&id, |v| v.id).ok()?)?;
-                Self::Via { at: v.at, diameter_nm: v.diameter_nm, drill_nm: v.drill_nm }
-            }
-            ObjectKind::Drawing => Self::drawing(drawings.get(drawings.binary_search_by_key(&id, |d| d.id).ok()?)?),
-            ObjectKind::Zone => {
-                let zones = view.zones();
-                let z = zones.get(zones.binary_search_by_key(&id, |z| z.id).ok()?)?;
-                Self::Zone { points: z.points.clone(), holes: z.holes.clone() }
-            }
+        let comparison = self.report.as_ref().map(|report| {
+            let rows = report.rows.iter().take(diff::MAX_REPORTED_CHANGES).map(|row| &row.change).collect::<Vec<_>>();
+            json!({"revision": report.revision, "counts": report.diff.counts, "truncated": report.rows.len() > rows.len(),
+                "changes": rows, "also_changed": report.diff.also_changed})
+        });
+        json!({
+            "path": self.earlier.as_ref().map(|earlier| earlier.path.display().to_string()),
+            "shown": self.shown.key(),
+            "busy": self.reading.is_some() || self.comparing.is_some(),
+            "error": self.read_error.as_ref().or(self.error.as_ref()),
+            "comparison": comparison,
         })
     }
 
-    /// Include physical stroke extents so fit never clips a thick track or via.
-    fn extend_bounds(&self, bounds: &mut Bounds) {
-        let mut extend = |points: &[Point], width: i64| {
-            let radius = width as f64 / 2.0;
-            for point in points {
-                let xy = [point.x_nm as f64, point.y_nm as f64];
-                for ((min, max), position) in bounds.min.iter_mut().zip(bounds.max.iter_mut()).zip(xy) {
-                    *min = min.min(position - radius);
-                    *max = max.max(position + radius);
+    /// Draw the card in `area` and return what it asks for.
+    fn show(&mut self, ui: &Ui, area: Rect, board: BoardView<'_>, revision: u64, unit: Unit) -> Option<Action> {
+        let mut action = None;
+        let mut close = false;
+        let id = ui.scope_id().with("board_compare");
+        let (rect, collapse) =
+            workspace::named_floating_card_width(ui, id, "Compare boards", area, self.collapsed, true, CARD_WIDTH, "board_compare:collapse", |ui| {
+                properties::inspector_body(ui);
+                if let Some(earlier) = &self.earlier {
+                    ui.add(egui::Label::new(shell::dim(format!("Earlier version: {}", short_path(&earlier.path)))).truncate())
+                        .on_hover_text(earlier.path.display().to_string());
                 }
-            }
-        };
-        match self {
-            Self::Track { ends, width_nm } => extend(ends, *width_nm),
-            Self::Via { at, diameter_nm, .. } => extend(std::slice::from_ref(at), *diameter_nm),
-            Self::Path { points, width_nm, .. } => extend(points, width_nm.unwrap_or(0)),
-            Self::Text { paths, width_nm } => {
-                for path in paths {
-                    extend(path, *width_nm);
+                ui.horizontal_wrapped(|ui| {
+                    let label = if self.earlier.is_some() { "Choose another copy…" } else { "Choose a copy…" };
+                    if controls::named_button(ui, self.reading.is_none(), label, "board_compare:choose").clicked() {
+                        action = Some(Action::Choose);
+                    }
+                    close = controls::named_button(ui, true, "Close", "board_compare:close").clicked();
+                });
+                for error in self.read_error.iter().chain(&self.error) {
+                    ui.add(egui::Label::new(shell::error(error)).wrap());
                 }
-            }
-            Self::Zone { points, holes } => {
-                extend(points, 0);
-                for hole in holes {
-                    extend(hole, 0);
+                if self.reading.is_some() {
+                    ui.label(shell::dim("Opening the copy…"));
+                    return;
                 }
-            }
+                let Some(report) = self.report.clone() else {
+                    if self.comparing.is_some() {
+                        ui.label(shell::dim("Comparing…"));
+                    }
+                    return;
+                };
+                ui.horizontal(|ui| {
+                    ui.label("Show");
+                    menu::named_choice(ui, "Show on the canvas", &mut self.shown, &Shown::ALL, "board_compare:shown");
+                });
+                if report.revision != revision {
+                    ui.label(shell::dim("Comparing…"));
+                }
+                if self.shown == Shown::Earlier
+                    && self
+                        .earlier
+                        .as_ref()
+                        .and_then(|earlier| earlier.project.board_view(report.target))
+                        .is_some_and(|board| !board.teardrops().is_empty())
+                {
+                    ui.add(egui::Label::new("The earlier version has teardrops, which are not drawn.").wrap());
+                }
+                if report.diff.is_empty() {
+                    ui.label("The two boards are the same.");
+                    return;
+                }
+                if let Some(key) = self.list(ui, &report, board) {
+                    action = Some(Action::Show(key));
+                }
+                if !report.diff.also_changed.is_empty() {
+                    properties::section(ui, "Also changed");
+                    let names: Vec<_> = report.diff.also_changed.iter().map(|data| data_name(*data)).collect();
+                    ui.add(egui::Label::new(names.join(", ")).wrap());
+                }
+                let chosen = report.rows.iter().find(|row| Some((row.change.kind, row.change.id)) == self.chosen);
+                if let Some(row) = chosen {
+                    details(ui, &row.change, board, unit);
+                }
+            });
+        self.rect = Some(rect);
+        if collapse {
+            self.collapsed = !self.collapsed;
         }
+        if close {
+            self.close();
+            return None;
+        }
+        if let Some(Action::Show(key)) = action {
+            self.chosen = Some(key);
+        }
+        action
     }
 
-    /// Draw an opaque highlight in a dedicated clipped canvas, using shared board strokes.
-    fn paint(&self, painter: &Painter, projection: Projection, color: Color32) {
-        let screen = |point| projection.screen(point);
-        let width = |nm: i64| (nm as f64 * projection.scale) as f32;
-        match self {
-            Self::Track { ends, width_nm } => board::track(painter, ends.map(screen), width(*width_nm).max(2.0), color, false, false),
-            Self::Via { at, diameter_nm, drill_nm } => {
-                let radius = (width(*diameter_nm) / 2.0).max(3.0);
-                let drill = (width(*drill_nm) / 2.0).min(radius - 1.0);
-                painter.circle_stroke(screen(*at), (radius + drill) / 2.0, Stroke::new(radius - drill, color));
-            }
-            Self::Path { points, closed, width_nm } => {
-                board::drawing(painter, points.iter().copied().map(screen).collect(), *closed, width_nm.map(width), false, false, color);
-            }
-            Self::Text { paths, width_nm } => {
-                let stroke = width(*width_nm);
-                for path in paths {
-                    let mut screen = path.iter().copied().map(screen);
-                    if let Some(mut previous) = screen.next() {
-                        let mut segments = screen.peekable();
-                        if segments.peek().is_none() {
-                            board::track(painter, [previous; 2], stroke, color, false, false);
-                        }
-                        for next in segments {
-                            board::track(painter, [previous, next], stroke, color, false, false);
-                            previous = next;
+    /// The changes grouped by kind. Returns the clicked one.
+    fn list(&self, ui: &mut Ui, report: &Report, board: BoardView<'_>) -> Option<Key> {
+        let mut clicked = None;
+        egui::ScrollArea::vertical().id_salt("board_compare_changes").max_height(LIST_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
+            for (kind, key, title) in GROUPS {
+                // Rows are in ID order, so a group is gathered from the whole list.
+                let rows: Vec<&Row> = report.rows.iter().filter(|row| row.change.kind == kind).collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                let title = format!("{title} ({})", rows.len());
+                controls::named_collapsing(ui, ("board_compare", key), &title, true, None, format!("board_compare:group:{key}"), |ui| {
+                    let height = ui.text_style_height(&egui::TextStyle::Button) + 2. * ui.spacing().button_padding.y;
+                    let full = height + ui.spacing().item_spacing.y;
+                    // Only the rows on screen are laid out; the rest keep their height.
+                    let top = ui.cursor().top();
+                    let clip = ui.clip_rect();
+                    let first = (((clip.top() - top) / full).floor().max(0.) as usize).min(rows.len());
+                    let last = (((clip.bottom() - top) / full).ceil().max(0.) as usize).clamp(first, rows.len());
+                    ui.add_space(first as f32 * full);
+                    for row in &rows[first..last] {
+                        let id = (row.change.kind, row.change.id);
+                        let text = format!("{} · {}", object_name(&row.change, board), change_name(&row.change));
+                        let size = egui::vec2(ui.available_width(), height);
+                        let left = egui::Layout::top_down_justified(egui::Align::Min);
+                        let button = egui::Button::selectable(self.chosen == Some(id), text).truncate();
+                        let response = ui.allocate_ui_with_layout(size, left, |ui| ui.add(button)).inner;
+                        automation::publish(ui, &response, format!("board_compare:change:{key}:{}", row.change.id));
+                        if response.clicked() {
+                            clicked = Some(id);
                         }
                     }
-                }
-            }
-            Self::Zone { points, holes } => {
-                board::drawing(painter, points.iter().copied().map(screen).collect(), true, None, false, false, color);
-                for hole in holes {
-                    board::drawing(painter, hole.iter().copied().map(screen).collect(), true, None, false, false, color);
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Bounds {
-    min: [f64; 2],
-    max: [f64; 2],
-}
-
-#[derive(Clone, Copy)]
-struct Projection {
-    center: [f64; 2],
-    origin: Pos2,
-    scale: f64,
-}
-
-impl Projection {
-    /// Subtract the fitted origin before rounding to screen precision.
-    fn screen(self, point: Point) -> Pos2 {
-        let [x, y] = self.center;
-        self.origin + vec2(((point.x_nm as f64 - x) * self.scale) as f32, ((point.y_nm as f64 - y) * self.scale) as f32)
-    }
-}
-
-#[derive(Debug)]
-struct View {
-    zoom: f64,
-    pan: Vec2,
-    added: bool,
-    removed: bool,
-    changed: bool,
-}
-
-impl Default for View {
-    fn default() -> Self {
-        Self { zoom: 1.0, pan: Vec2::ZERO, added: true, removed: true, changed: true }
-    }
-}
-
-#[derive(Debug)]
-struct Preview {
-    // Keep full counts and whether the stable prefix omitted rows; geometry never adds matches.
-    diff: BoardDiff,
-    bounds: Bounds,
-    marks: Vec<(Color32, Geometry)>,
-}
-
-impl Preview {
-    /// Decode both archives and compare them using the same stable IDs and limit as CLI/MCP.
-    fn read(before: &Path, after: &Path) -> Result<Self, String> {
-        let before = read_archive(before).map_err(|error| format!("Could not read the before revision: {error}"))?;
-        let after = read_archive(after).map_err(|error| format!("Could not read the after revision: {error}"))?;
-        let target = before.resolve_board(None).map_err(|error| format!("Before revision: {error}"))?;
-        let report = diff::compare(&before, &after, target, diff::MAX_REPORTED_CHANGES).map_err(|error| error.to_string())?;
-        let before = before.board_view(target).ok_or("The before board is absent.")?;
-        let after = after.board_view(target).ok_or("The after board is absent.")?;
-        Self::project(before, after, report)
-    }
-
-    /// Copy bounded drawing context and resolve at most two poses per reported change. Drop
-    /// both snapshots after preparing the preview; painting never scans a project's objects.
-    fn project(before: BoardView<'_>, after: BoardView<'_>, diff: BoardDiff) -> Result<Self, String> {
-        let old_drawings = before.drawings();
-        let new_drawings = after.drawings();
-        let layers = after.layers();
-        let mut marks: Vec<_> = new_drawings
-            .iter()
-            .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
-            .map(|drawing| (OUTLINE, Geometry::drawing(drawing)))
-            .collect();
-        let mut current = Vec::new();
-        for row in &diff.changes {
-            let old = || Geometry::find(before, &old_drawings, row.kind, row.id).ok_or_else(|| format!("Missing before geometry for {}", row.id));
-            let new = || Geometry::find(after, &new_drawings, row.kind, row.id).ok_or_else(|| format!("Missing after geometry for {}", row.id));
-            match &row.change {
-                Change::Added { .. } => current.push((ADDED, new()?)),
-                Change::Removed { .. } => marks.push((REMOVED, old()?)),
-                Change::Changed { .. } => {
-                    let (old, new) = (old()?, new()?);
-                    if old != new {
-                        marks.push((PREVIOUS, old));
-                    }
-                    current.push((CHANGED, new));
-                }
-            }
-        }
-        marks.extend(current);
-        let mut bounds = Bounds { min: [f64::INFINITY; 2], max: [f64::NEG_INFINITY; 2] };
-        for (_, geometry) in &marks {
-            geometry.extend_bounds(&mut bounds);
-        }
-        if !bounds.min[0].is_finite() || !bounds.max[0].is_finite() {
-            bounds = Bounds { min: [0.0; 2], max: [0.0; 2] };
-        }
-        Ok(Self { diff, bounds, marks })
-    }
-
-    /// Render only cached geometry under a fit-relative camera.
-    fn paint(&self, painter: &Painter, rect: Rect, view: &View) {
-        painter.rect_filled(rect, 0.0, BACKGROUND);
-        let Bounds { min: [x0, y0], max: [x1, y1] } = self.bounds;
-        let inner = rect.shrink(16.0).size().max(Vec2::splat(1.0));
-        let scale = (inner.x as f64 / (x1 - x0).max(1_000_000.0)).min(inner.y as f64 / (y1 - y0).max(1_000_000.0));
-        let projection = Projection { center: [(x0 + x1) / 2.0, (y0 + y1) / 2.0], origin: rect.center() + view.pan, scale: scale * view.zoom };
-        for (color, geometry) in &self.marks {
-            let visible = match *color {
-                ADDED => view.added,
-                REMOVED => view.removed,
-                CHANGED | PREVIOUS => view.changed,
-                _ => true,
-            };
-            if visible {
-                geometry.paint(painter, projection, *color);
-            }
-        }
-    }
-
-    /// Show complete totals, explicitly identify truncated detail and keep navigation view-only.
-    fn show(&self, ui: &mut Ui, view: &mut View) {
-        let totals = &self.diff.counts;
-        ui.horizontal_wrapped(|ui| {
-            legend(ui, ADDED, &format!("Added: {}", totals.added), Some(&mut view.added));
-            legend(ui, REMOVED, &format!("Removed: {}", totals.removed), Some(&mut view.removed));
-            legend(ui, CHANGED, &format!("Changed: {}", totals.changed), Some(&mut view.changed));
-            if self.marks.iter().any(|(color, _)| *color == PREVIOUS) {
-                legend(ui, PREVIOUS, "Previous geometry", None);
+                    ui.add_space((rows.len() - last) as f32 * full);
+                });
             }
         });
-        if self.diff.truncated {
-            ui.label(format!("Showing the first {} changes by object ID; totals include all changes.", self.diff.changes.len()));
-        } else if self.diff.changes.is_empty() {
-            ui.label("No changes to compared objects.");
+        clicked
+    }
+}
+
+/// The file with its folder, which tells apart two copies of a project with the same file name.
+fn short_path(path: &Path) -> String {
+    let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
+    match (path.parent().and_then(name), name(path)) {
+        (Some(folder), Some(file)) => Path::new(&folder).join(file).display().to_string(),
+        _ => path.display().to_string(),
+    }
+}
+
+/// Take a finished result out of `slot`. A worker that ended without one gives `lost`.
+fn take<T>(slot: &mut Option<Receiver<Result<T, String>>>, lost: &str) -> Option<Result<T, String>> {
+    let result = match slot.as_ref()?.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Disconnected) => Err(lost.to_owned()),
+    };
+    *slot = None;
+    Some(result)
+}
+
+/// Let the person choose a project entry file or a packed archive.
+#[cfg(not(test))]
+fn pick(directory: Option<&Path>) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("Choose an earlier copy of this project").add_filter("PCBCraft project", &["pc", "json", "zip"]);
+    match directory.filter(|directory| directory.is_dir()) {
+        Some(directory) => dialog.set_directory(directory),
+        None => dialog,
+    }
+    .pick_file()
+}
+
+/// Tests give a path and never open a system dialog.
+#[cfg(test)]
+fn pick(_directory: Option<&Path>) -> Option<PathBuf> {
+    None
+}
+
+/// Compare the versions and find the place of every change on both.
+fn compare(before: &Project, after: &Project, (target, revision): (BoardTarget, u64)) -> Result<Report, String> {
+    let mut diff = diff::compare_all(before, after, target).map_err(|error| match error {
+        diff::BoardDiffError::MissingBeforeBoard => "That project does not have this board. Choose an earlier copy of the open project.".to_owned(),
+        error => error.to_string(),
+    })?;
+    let changes = std::mem::take(&mut diff.changes);
+    let wanted: BTreeSet<Key> = changes.iter().map(|change| (change.kind, change.id)).collect();
+    let places = |project: &Project| project.board_view(target).map(|view| marks::collect(view, &wanted)).unwrap_or_default();
+    let (mut before, mut after): (BTreeMap<_, _>, BTreeMap<_, _>) = (places(before), places(after));
+    let rows = changes
+        .into_iter()
+        .map(|change| {
+            let key = (change.kind, change.id);
+            Row { before: before.remove(&key).unwrap_or_default(), after: after.remove(&key).unwrap_or_default(), change }
+        })
+        .collect();
+    Ok(Report { target, revision, diff, rows })
+}
+
+/// What identifies the object to a person: a designator, or the kind with its layer.
+fn object_name(change: &ObjectChange, board: BoardView<'_>) -> String {
+    if let Some(reference) = &change.reference {
+        return reference.clone();
+    }
+    let kind = match change.kind {
+        ObjectKind::Placement => return change.id.to_string(),
+        ObjectKind::Track => "Track",
+        ObjectKind::Arc => "Arc",
+        ObjectKind::Via => "Via",
+        ObjectKind::Zone => "Zone",
+        ObjectKind::Drawing => "Drawing",
+        ObjectKind::Teardrop => "Teardrop",
+    };
+    let id = match change.id {
+        ObjectId::Uuid(id) => id,
+        ObjectId::Placement(_) => return kind.into(),
+    };
+    let layer = match &change.change {
+        Change::Added { after: record } | Change::Removed { before: record } => record.get("layer").and_then(Value::as_str).map(str::to_owned),
+        Change::Changed { .. } => match change.kind {
+            ObjectKind::Track => board.tracks().iter().find(|track| track.id == id).map(|track| track.layer.to_string()),
+            ObjectKind::Arc => board.arc_tracks().iter().find(|arc| arc.id == id).map(|arc| arc.layer.to_string()),
+            _ => None,
+        },
+    };
+    layer.and_then(|layer| layer_name(board, &layer)).map_or_else(|| kind.into(), |layer| format!("{kind} on {layer}"))
+}
+
+/// What happened to the object, in a word or two.
+fn change_name(change: &ObjectChange) -> String {
+    let properties = match &change.change {
+        Change::Added { .. } => return "added".into(),
+        Change::Removed { .. } => return "removed".into(),
+        Change::Changed { properties } => properties,
+    };
+    if change.kind != ObjectKind::Placement {
+        return "changed".into();
+    }
+    let has = |names: &[&str]| names.iter().any(|name| properties.contains_key(*name));
+    let words: Vec<&str> = [
+        (has(&["component"]), "other part"),
+        (has(&["library", "definition", "definition_revision"]), "other footprint"),
+        (has(&["x_nm", "y_nm"]), "moved"),
+        (has(&["bottom"]), "flipped"),
+        (has(&["rotation"]), "turned"),
+    ]
+    .into_iter()
+    .filter_map(|(happened, word)| happened.then_some(word))
+    .collect();
+    if words.is_empty() { "changed".into() } else { words.join(", ") }
+}
+
+/// The name of other board data that differs.
+fn data_name(data: BoardData) -> &'static str {
+    match data {
+        BoardData::Setup => "layers and stackup",
+        BoardData::Rules => "design rules",
+        BoardData::MatchingGroups => "length-matching groups",
+        BoardData::PourKeepouts => "pour keepouts",
+        BoardData::ViaProtection => "via protection",
+        BoardData::SilkscreenStyle => "silkscreen style",
+        BoardData::PlacementOrigin => "placement origin",
+        BoardData::PlacementDimensions => "placement dimensions",
+        BoardData::ReferenceIntent => "reference planes",
+        BoardData::AssemblyProfiles => "assembly profiles",
+        BoardData::BoardNets => "board-only nets",
+        BoardData::AcceptedConnections => "connections taken from the schematic",
+        BoardData::PackageChoices => "package choices",
+        BoardData::FootprintDefinitions => "contents of a library footprint",
+        BoardData::DrawingLayers => "drawing layers",
+        BoardData::BoardName => "board name",
+    }
+}
+
+/// The chosen object's old and new values. An added or removed object shows its one side.
+fn details(ui: &mut Ui, change: &ObjectChange, board: BoardView<'_>, unit: Unit) {
+    let rows: BTreeMap<&str, PropertyChange> = match &change.change {
+        Change::Added { after } => {
+            after.iter().map(|(name, value)| (name.as_str(), PropertyChange { before: None, after: Some(value.clone()) })).collect()
         }
-        ui.horizontal_wrapped(|ui| {
-            if controls::button(ui, "Zoom in").clicked() {
-                view.zoom = (view.zoom * 2.0).min(32.0);
-            }
-            if controls::button(ui, "Zoom out").clicked() {
-                view.zoom = (view.zoom / 2.0).max(1.0);
-                if view.zoom == 1.0 {
-                    view.pan = Vec2::ZERO;
+        Change::Removed { before } => {
+            before.iter().map(|(name, value)| (name.as_str(), PropertyChange { before: Some(value.clone()), after: None })).collect()
+        }
+        Change::Changed { properties } => properties.iter().map(|(name, value)| (name.as_str(), value.clone())).collect(),
+    };
+    properties::section(ui, &object_name(change, board));
+    egui::ScrollArea::vertical().id_salt("board_compare_values").max_height(LIST_HEIGHT / 2.).auto_shrink([false, true]).show(ui, |ui| {
+        let width = (ui.available_width() - 2. * Tokens::get().space_12) / 3.;
+        egui::Grid::new("board_compare_grid").num_columns(3).striped(true).min_col_width(width).max_col_width(width).show(ui, |ui| {
+            ui.label("");
+            ui.strong("Earlier");
+            ui.strong("Current");
+            ui.end_row();
+            for (name, value) in rows {
+                let text = |value: &Option<Value>| value.as_ref().map_or_else(|| "–".into(), |value| value_text(name, value, board, unit));
+                let (before, mut after) = (text(&value.before), text(&value.after));
+                if before == after {
+                    // Two lists of the same length, for example.
+                    after.push_str(", changed");
                 }
-            }
-            if controls::button(ui, "Fit comparison").clicked() {
-                view.zoom = 1.0;
-                view.pan = Vec2::ZERO;
+                ui.add(egui::Label::new(property_name(name)).wrap());
+                ui.add(egui::Label::new(before).wrap());
+                ui.add(egui::Label::new(after).wrap());
+                ui.end_row();
             }
         });
-        let size = vec2(ui.available_width(), (ui.ctx().content_rect().height() * 0.5).clamp(100.0, 420.0));
-        let (response, painter) = ui.allocate_painter(size, Sense::drag());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, "Board comparison overlay"));
-        if view.zoom > 1.0 {
-            view.pan += response.drag_delta();
-        }
-        self.paint(&painter, response.rect, view);
-    }
-}
-
-/// Read one bounded native archive without editor upgrades, locks, writes or journal replay.
-/// A split folder cannot supply an atomic revision while a concurrent save publishes documents.
-fn read_archive(path: &Path) -> Result<Arc<Project>, String> {
-    const PACKED_REQUIRED: &str = "Use a saved packed .pc project, not a split project folder or entry point.";
-    let file = open_archive(path).map_err(|error| error.to_string())?;
-    let metadata = file.metadata().map_err(|error| error.to_string())?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err("The project path is a reparse point, not a regular file.".into());
-        }
-    }
-    if metadata.is_dir() {
-        return Err(PACKED_REQUIRED.into());
-    }
-    if !metadata.is_file() {
-        return Err("The project path is not a regular file.".into());
-    }
-    let bytes = read_bytes(file).map_err(|error| error.to_string())?;
-    if Encoding::detect(&bytes) != Encoding::Zip {
-        return Err(PACKED_REQUIRED.into());
-    }
-    decode_packed(&bytes).map(|packed| packed.project)
-}
-
-/// Open read-only without following a final symlink or waiting for a non-regular input.
-/// The caller checks the type of this handle before reading from it.
-#[cfg(unix)]
-fn open_archive(path: &Path) -> io::Result<File> {
-    use rustix::fs::{Mode, OFlags};
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    rustix::fs::open(path, flags, Mode::empty()).map(File::from).map_err(io::Error::from)
-}
-
-/// Use an ordinary disk path, open the leaf itself rather than following a reparse point,
-/// and continue to share delete access so packed saves can replace the file atomically.
-#[cfg(windows)]
-fn open_archive(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).open(windows_disk_path(path)?)
-}
-
-/// Bypass DOS device aliases, and refuse device/pipe and network namespaces before opening.
-/// Relative paths are resolved against the process working directory without opening a file.
-#[cfg(windows)]
-fn windows_disk_path(path: &Path) -> io::Result<std::path::PathBuf> {
-    use std::{ffi::OsString, path::Prefix};
-    let drive_required = || io::Error::new(io::ErrorKind::InvalidInput, "Use a drive-letter project path on Windows.");
-    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
-        && !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-    {
-        return Err(drive_required());
-    }
-    let absolute = std::path::absolute(path)?;
-    let Some(std::path::Component::Prefix(prefix)) = absolute.components().next() else { return Err(drive_required()) };
-    match prefix.kind() {
-        Prefix::Disk(_) if absolute.is_absolute() => {
-            let mut path = OsString::from(r"\\?\");
-            path.push(absolute);
-            Ok(path.into())
-        }
-        Prefix::VerbatimDisk(_) if absolute.is_absolute() => Ok(absolute),
-        _ => Err(drive_required()),
-    }
-}
-
-/// Do not guess how to open special files on an unqualified host.
-#[cfg(not(any(unix, windows)))]
-fn open_archive(_path: &Path) -> io::Result<File> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "Saved board comparison is unavailable on this host."))
-}
-
-/// Add a color key, with an optional visibility toggle to reveal overlapping changes.
-fn legend(ui: &mut Ui, color: Color32, label: &str, visible: Option<&mut bool>) {
-    ui.horizontal(|ui| {
-        board::layer_swatch(ui, color);
-        if let Some(visible) = visible {
-            controls::checkbox(ui, visible, label);
-        } else {
-            ui.label(label);
-        }
     });
+}
+
+/// A stored property's name as a person reads it.
+fn property_name(name: &str) -> String {
+    match name {
+        "x_nm" => return "X".into(),
+        "y_nm" => return "Y".into(),
+        "at" => return "Position".into(),
+        "bottom" => return "On the bottom".into(),
+        "definition" => return "Footprint".into(),
+        "definition_revision" => return "Footprint revision".into(),
+        _ => {}
+    }
+    let words = name.trim_end_matches("_nm").replace('_', " ");
+    let mut letters = words.chars();
+    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
+}
+
+/// One stored value in the display unit, with layers by name. Lists and nested settings show
+/// how much they hold.
+fn value_text(name: &str, value: &Value, board: BoardView<'_>, unit: Unit) -> String {
+    let count = |count: usize, one: &str, many: &str| format!("{count} {}", if count == 1 { one } else { many });
+    match value {
+        Value::Null => "–".into(),
+        Value::Bool(value) => if *value { "Yes" } else { "No" }.into(),
+        Value::Number(number) => match number.as_i64() {
+            Some(nm) if name.ends_with("_nm") => units::label(nm, unit),
+            _ if name == "rotation" => format!("{number}°"),
+            _ => number.to_string(),
+        },
+        Value::String(text) if name == "layer" => layer_name(board, text).unwrap_or_else(|| text.clone()),
+        Value::String(text) => text.clone(),
+        Value::Array(layers) if name == "layers" => {
+            let name = |layer: &Value| layer.as_str().and_then(|layer| layer_name(board, layer)).unwrap_or_else(|| "a layer that is gone".into());
+            layers.iter().map(name).collect::<Vec<_>>().join(", ")
+        }
+        Value::Array(items) if name == "points" => count(items.len(), "point", "points"),
+        Value::Array(items) => count(items.len(), "item", "items"),
+        Value::Object(fields) => match (fields.get("x_nm").and_then(Value::as_i64), fields.get("y_nm").and_then(Value::as_i64)) {
+            (Some(x), Some(y)) if fields.len() == 2 => format!("{}, {}", units::label(x, unit), units::label(y, unit)),
+            _ => count(fields.len(), "setting", "settings"),
+        },
+    }
+}
+
+/// The current board's name for a layer ID.
+fn layer_name(board: BoardView<'_>, id: &str) -> Option<String> {
+    board.layers().into_iter().find(|layer| layer.id.to_string() == id).map(|layer| layer.name)
+}
+
+impl PcbApp {
+    /// Open the comparison card of a board view and read `path`, or the copy the person picks.
+    /// Refused without a board in that view, during a project operation or behind a dialog.
+    pub(super) fn compare_board(&mut self, ctx: &egui::Context, id: ViewId, path: Option<PathBuf>) -> Result<(), String> {
+        if self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) {
+            return Err("Finish the current project operation before comparing boards.".into());
+        }
+        let directory = self.files.project_directory(&self.session).and_then(Path::parent).map(Path::to_owned);
+        let has_board = self.session.project().is_some_and(|project| project.board_target().is_some());
+        let view = self
+            .views
+            .view_mut(id)
+            .filter(|view| has_board && view.workspace == crate::editor_view::Workspace::Board && !view.auxiliary())
+            .ok_or("Open the board in this view first.")?;
+        view.board.compare.read(ctx, path, directory)?;
+        // The other check cards take the same place.
+        view.board.drc.cancel();
+        view.board.drc.open = false;
+        view.board.reference_check.close();
+        self.repaint_editors(ctx);
+        Ok(())
+    }
+
+    /// Take finished comparisons of every pane, and draw them in the next frame. A hidden window
+    /// does this too, so a live client can read the result.
+    pub(super) fn poll_board_comparisons(&mut self, ctx: &egui::Context) {
+        for view in self.views.all_mut() {
+            if view.board.compare.poll(ctx, &self.session, view.board.target) {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Draw the card of the active board view. Returns the bounds to bring into view, in the
+    /// camera's canvas-relative coordinates, when a change was clicked. The earlier version is
+    /// not shown while a tool is at work on the current board; the message says so.
+    pub(super) fn compare_card(&mut self, ui: &Ui, area: Rect) -> Option<Rect> {
+        let revision = self.session.revision();
+        let view = &mut self.views.active;
+        let board = self.session.project().zip(view.board.target).and_then(|(project, target)| project.board_view(target))?;
+        let shown = view.board.compare.shown;
+        let action = view.board.compare.show(ui, area, board, revision, self.preferences.units);
+        if shown != Shown::Earlier && view.board.compare.shown == Shown::Earlier && crate::board_clipboard::editing(&view.board) {
+            view.board.compare.shown = shown;
+            self.message = Some("Finish or cancel the current tool before showing the earlier version.".into());
+        }
+        match action? {
+            Action::Choose => {
+                let id = view.id();
+                self.message = self.compare_board(ui.ctx(), id, None).err();
+                None
+            }
+            Action::Show(key) => {
+                let earlier = view.board.compare.earlier.as_ref().and_then(|earlier| earlier.project.board_view(board.target));
+                let bounds = [Some(board), earlier]
+                    .into_iter()
+                    .flatten()
+                    .map(|board| view.camera.board_finding_bounds(board, &[address(key, board)]))
+                    .fold(Rect::NOTHING, Rect::union);
+                bounds.is_finite().then_some(bounds)
+            }
+        }
+    }
+
+    /// Draw the earlier board in place of the current one, with the pane's camera and layers.
+    /// Pan and zoom work; nothing can be selected or edited. Returns whether the pane was drawn.
+    pub(super) fn earlier_board_canvas(&mut self, ui: &mut Ui, id: ViewId, navigation_enabled: bool, label: &str) -> bool {
+        let navigation = self.group_pan_navigation();
+        let Some(view) = self.views.view_mut(id) else { return false };
+        if !view.board.compare.shows_earlier() {
+            return false;
+        }
+        let Some((earlier, target)) = view.board.compare.earlier.clone().zip(view.board.target) else { return false };
+        let Some(board) = earlier.project.board_view(target) else { return false };
+        let mut state = crate::editor_view::BoardState {
+            target: Some(target),
+            active_layer: view.board.active_layer.clone(),
+            hidden_layers: view.board.hidden_layers.clone(),
+            ratsnest_nets: view.board.ratsnest_nets.clone(),
+            ..Default::default()
+        };
+        let overlays = crate::board_canvas::Overlays { compare: view.board.compare.overlay(target), read_only: true, ..Default::default() };
+        let widget = view.widget_id();
+        ui.push_id(widget, |ui| {
+            shell::canvas(ui, |ui| {
+                crate::board_canvas::show(
+                    ui,
+                    board,
+                    &mut view.camera,
+                    &mut state,
+                    None,
+                    &Default::default(),
+                    None,
+                    view.filters,
+                    &self.board_appearance,
+                    false,
+                    navigation_enabled,
+                    navigation,
+                    self.preferences.grid_opacity(true),
+                    self.preferences.board_grid_style,
+                    label,
+                    &[],
+                    overlays,
+                    self.preferences.units,
+                    &self.keymap,
+                    None,
+                    None,
+                )
+            })
+        });
+        true
+    }
+}
+
+/// The address that the camera frames. A teardrop has no extent of its own, so its via stands in.
+fn address((kind, id): Key, board: BoardView<'_>) -> String {
+    let via = match (kind, id) {
+        (ObjectKind::Teardrop, ObjectId::Uuid(id)) => board.teardrops().iter().find(|record| record.id == id).map(|record| record.via.to_string()),
+        _ => None,
+    };
+    via.unwrap_or_else(|| id.to_string())
 }

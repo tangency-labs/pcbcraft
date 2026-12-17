@@ -1,14 +1,20 @@
-//! Command search: one box that finds every command the live MCP connection offers by its title
-//! or id, moves through the matches with the arrow keys and runs the highlighted one with Enter.
-//! The list and every run go through the live dispatcher MCP uses, so the box offers the same
-//! commands with the same refusals; the window fills in only what its own controls would.
+//! Command search: one box that finds every command the live MCP connection offers using the
+//! shared ranked keyword and EDA-synonym search core, moves through the matches with the arrow
+//! keys and runs the highlighted one with Enter. Search shares the live command list and refusals.
+//! Board ZIPs use the interactive archive capture so the save gets the reviewed bytes.
 
+use crate::board_outputs::{Kind, Source};
 use egui::{Context, Key, Modifiers};
 use pcbcraft_chrome::{controls, shell};
-use pcbcraft_mcp::live::call_editor;
+use pcbcraft_engine::command_search::{SearchableCommand, search_commands};
+use pcbcraft_engine::{
+    EXPORT_ASSEMBLY, EXPORT_FABRICATION,
+    board::{assembly, fabrication},
+};
+use pcbcraft_mcp::live::{Editor as _, call_editor};
 use serde_json::{Value, json};
 
-use crate::{Dialog, PcbApp, editor_view::ViewId, live_control::LiveEditor};
+use crate::{Dialog, PcbApp, editor_view::ViewId, live_editor::LiveEditor};
 
 /// The most the result list takes before it scrolls: eight rows, as the toolkit draws them.
 const ROWS_HEIGHT: f32 = 8.0 * 38.0;
@@ -18,6 +24,7 @@ const ROWS_HEIGHT: f32 = 8.0 * 38.0;
 struct Entry {
     id: String,
     title: String,
+    summary: String,
     /// Required values the window does not fill in, typed as JSON after the id.
     needs: Vec<String>,
     /// An engine command that checks the project revision gets the current one.
@@ -27,10 +34,13 @@ struct Entry {
 }
 
 impl Entry {
-    /// Read a descriptor; one without an id is left out. A missing title shows the id.
+    /// Read a descriptor; one without an id is left out. A missing title shows the id. A missing
+    /// or non-string summary gives empty summary search text, so the command stays searchable by
+    /// its id and title only.
     fn from_descriptor(descriptor: &Value) -> Option<Self> {
         let id = descriptor["id"].as_str()?.to_owned();
         let title = descriptor["title"].as_str().unwrap_or(&id).to_owned();
+        let summary = descriptor["summary"].as_str().unwrap_or_default().to_owned();
         let declares = |name: &str| descriptor["params"]["properties"].get(name).is_some();
         let engine = pcbcraft_engine::command(&id).is_some();
         let revision = engine && declares("expected_revision");
@@ -43,7 +53,12 @@ impl Entry {
             .filter(|name| !(revision && *name == "expected_revision") && !(view && *name == "view"))
             .map(str::to_owned)
             .collect();
-        Some(Self { id, title, needs, revision, view })
+        Some(Self { id, title, summary, needs, revision, view })
+    }
+
+    /// Borrow the command fields consumed by the shared engine search core.
+    fn as_searchable(&self) -> SearchableCommand<'_> {
+        SearchableCommand { id: &self.id, title: &self.title, summary: &self.summary }
     }
 }
 
@@ -73,39 +88,15 @@ fn typed(query: &str) -> Option<(&str, &str)> {
 }
 
 impl Search {
-    /// The positions in `entries` of the commands the query finds, best first. A typed line
-    /// finds the command with exactly its id. Otherwise every word of the query must appear in
-    /// the title or the id, case-insensitively; titles that start with the query come first, then
-    /// titles with a word that starts with it, each group by title. An empty query lists all.
+    /// The positions in `entries` of the commands the query finds, best first. A typed `id {json}`
+    /// line finds the command with exactly its id; plain queries delegate to the shared engine
+    /// ranked keyword and EDA-synonym search core so desktop search matches MCP `list_commands`.
     fn matches(&self) -> Vec<usize> {
         if let Some((id, _)) = typed(&self.query) {
             return self.entries.iter().position(|entry| entry.id == id).into_iter().collect();
         }
-        let query = self.query.trim().to_lowercase();
-        let words: Vec<&str> = query.split_whitespace().collect();
-        let mut found: Vec<(u8, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(position, entry)| {
-                let title = entry.title.to_lowercase();
-                let text = format!("{title} {}", entry.id.to_lowercase());
-                if !words.iter().all(|word| text.contains(word)) {
-                    return None;
-                }
-                let rank = if title.starts_with(&query) {
-                    0
-                } else if title.split_whitespace().any(|word| word.starts_with(&query)) {
-                    1
-                } else {
-                    2
-                };
-                Some((rank, position))
-            })
-            .collect();
-        let title = |position: usize| self.entries.get(position).map(|entry| (&entry.title, &entry.id));
-        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| title(a.1).cmp(&title(b.1))));
-        found.into_iter().map(|(_, position)| position).collect()
+        let searchable: Vec<SearchableCommand<'_>> = self.entries.iter().map(Entry::as_searchable).collect();
+        search_commands(&searchable, &self.query).into_iter().map(|hit| hit.index).collect()
     }
 
     /// The command at match position `row`, if there is one.
@@ -117,6 +108,12 @@ impl Search {
     #[cfg(test)]
     pub(super) fn ids(&self) -> Vec<&str> {
         self.entries.iter().map(|entry| entry.id.as_str()).collect()
+    }
+
+    /// The ids of the current ranked matches, best first.
+    #[cfg(test)]
+    pub(super) fn matched_ids(&self) -> Vec<&str> {
+        self.matches().into_iter().filter_map(|position| self.entries.get(position)).map(|entry| entry.id.as_str()).collect()
     }
 
     /// The text in the field.
@@ -288,9 +285,9 @@ impl PcbApp {
         }
     }
 
-    /// Run `entry` with `params` as an MCP `execute` call through the live dispatcher, after
+    /// Run `entry` through live dispatch (or direct ZIP capture for board packages) after
     /// filling in what the window's own controls give it: the current revision, the focused
-    /// view, the auto-heal preference and the focused sheet (see [`Self::window_defaults`]).
+    /// view, the auto-heal and keep-wires preferences and the focused sheet (see [`Self::window_defaults`]).
     /// Values already given are kept. Returns the dispatcher's refusal or failure message.
     fn run_searched_command(&mut self, ctx: &Context, entry: &Entry, mut params: Value) -> Result<(), String> {
         if let Some(object) = params.as_object_mut() {
@@ -302,6 +299,9 @@ impl PcbApp {
             }
         }
         self.window_defaults(&entry.id, &mut params);
+        if matches!(entry.id.as_str(), EXPORT_FABRICATION | EXPORT_ASSEMBLY) {
+            return self.save_searched_archive(ctx, &entry.id, &params);
+        }
         let request = json!({"method": "engine.execute", "params": {"command": entry.id, "params": params}});
         let revision = self.session.revision();
         let result = call_editor(&mut LiveEditor { app: self, ctx }, &request);
@@ -309,6 +309,57 @@ impl PcbApp {
             self.views.sync(&self.session);
         }
         self.repaint_editors(ctx);
-        result.map(|_| ()).map_err(|failure| failure.message().to_owned())
+        let reply = result.map_err(|failure| failure.message().to_owned())?;
+        self.save_searched_file(ctx, &entry.id, &reply)
+    }
+
+    /// Deliver a single file through the same desktop picker or browser download as the menus.
+    fn save_searched_file(&mut self, ctx: &Context, id: &str, reply: &Value) -> Result<(), String> {
+        use base64::Engine as _;
+        let kind = match id {
+            pcbcraft_engine::schematic_pdf::EXPORT_PDF => Kind::Schematic,
+            assembly::drawing::EXPORT_ASSEMBLY_DRAWING => Kind::Drawing,
+            pcbcraft_engine::EXPORT_BOM => Kind::Bom,
+            pcbcraft_engine::COMPARE_BOM if reply.get("file").is_some() => Kind::Bom,
+            _ => return Ok(()),
+        };
+        let file = &reply["file"];
+        let name = file["name"].as_str().ok_or("The export returned no filename.")?;
+        let contents = file["contents"].as_str().ok_or("The export returned no file contents.")?;
+        let bytes = match file["encoding"].as_str() {
+            Some("utf-8") => contents.as_bytes().to_vec(),
+            Some("base64") => base64::engine::general_purpose::STANDARD.decode(contents).map_err(|error| format!("Cannot decode {name}: {error}"))?,
+            _ => return Err("The export returned an unsupported file encoding.".into()),
+        };
+        let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+        self.fabrication_exports.start_file(ctx, kind, name.to_owned(), bytes, directory)?;
+        self.file_notice = None;
+        Ok(())
+    }
+
+    /// Capture the selected outputs once, preserving the board identity for Manufacturing review.
+    fn save_searched_archive(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
+        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(id) {
+            return Err(reason);
+        }
+        self.fabrication_exports.idle()?;
+        let archive = self.session.export_board_archive(id, params).map_err(|error| error.to_string())?;
+        let project = self.session.project().ok_or("Open a project first.")?;
+        let board = project.resolve_board(params.get("board").and_then(Value::as_str)).map_err(|error| error.to_string())?;
+        let selected = |key: &str| params[key].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok());
+        let (kind, name) = if id == EXPORT_ASSEMBLY {
+            let variant = selected("variant").and_then(|id| project.assembly_variants().iter().find(|v| v.id == id));
+            (Kind::Assembly, assembly::archive_name(project, variant))
+        } else {
+            let recipe = selected("recipe").and_then(|id| project.output_recipes().iter().find(|r| r.id == id));
+            let stem =
+                params["configuration"]["file_stem"].as_str().or_else(|| recipe.map(|r| r.content.file_stem.as_str())).unwrap_or(&project.name);
+            (Kind::Fabrication, fabrication::archive_name(stem))
+        };
+        let source = Source { board, opening: self.session.history_root_revision(), kind };
+        let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+        self.fabrication_exports.start(ctx, source, name, archive, directory)?;
+        self.file_notice = None;
+        Ok(())
     }
 }
