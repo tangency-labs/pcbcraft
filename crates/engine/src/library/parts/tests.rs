@@ -223,6 +223,63 @@ fn pin_map_moves_and_swaps_without_inferring_pad_identity() {
     assert!(package.pin_map(&symbol, &footprint).unwrap_err().contains("every footprint pad"));
 }
 
+/// Stage a full BGA through the pin table, then read one physical map across signal and supply units.
+#[test]
+fn pin_map_covers_sixteen_banks_on_one_bga() {
+    use crate::authoring::pin_table::{Delimiter, MAX_BYTES, PIN_PITCH_NM, preview};
+    let (_, footprint, _, _) = synthetic_bga_1024_fixture(&[]);
+    let mut csv = String::from("Number,Name,Type,Unit,Side\n");
+    let mut mapping = BTreeMap::new();
+    for (index, pad) in footprint.pads.iter().enumerate() {
+        let bank = index / 64;
+        let unit = if bank < 14 { format!("io-{bank}") } else { format!("supply-{bank}") };
+        let (name, kind) = if bank < 14 { ("IO", "bidirectional") } else { ("VDD", "power_in") };
+        csv.push_str(&format!("{},{name},{kind},{unit},left\n", pad.number));
+        mapping.insert(pad.number.clone(), vec![pad.number.clone()]);
+    }
+    assert!(csv.len() <= MAX_BYTES);
+    let plan = preview(&csv, Delimiter::Comma, true, None).into_import_plan(0).unwrap();
+    assert_eq!(plan.units.len(), 16);
+    let mut units = Vec::new();
+    for bank in &plan.units {
+        assert_eq!(bank.left, 64);
+        assert_eq!(bank.estimated_height_nm, 65 * PIN_PITCH_NM);
+        let pins: Vec<_> = plan
+            .pins
+            .iter()
+            .filter(|pin| pin.unit == bank.unit)
+            .enumerate()
+            .map(|(i, pin)| {
+                let y = (i as i64 - 32) * PIN_PITCH_NM;
+                assert!(y.abs() < 85_090_000);
+                json!({"terminal":pin.number,"at_nm":[-12_700_000,y]})
+            })
+            .collect();
+        units.push(
+            json!({"id":bank.unit,"drawing":[{"type":"rect","min_nm":[-10_160_000,-85_090_000],"max_nm":[10_160_000,85_090_000]}],"pins":pins}),
+        );
+    }
+    let terminals: Vec<_> = plan.pins.iter().map(|p| json!({"id":p.number,"name":p.name,"electrical_type":p.electrical_type})).collect();
+    let native = json!({"format":"pcbcraft-symbol/4","id":"banked","revision":1,"name":"Banked BGA","reference_prefix":"U",
+        "default_value":"BGA1024","terminals":terminals,"units":units});
+    let symbol = crate::library::parse_symbol(&native.to_string()).unwrap();
+    let package = Package {
+        name: "Banked BGA".into(),
+        footprint: Reference { library: "bga-review".into(), id: "bga-1024".into(), revision: 1 },
+        mapping,
+        unconnected_pads: Vec::new(),
+        model: None,
+    };
+    let map = package.pin_map(&symbol, &footprint).unwrap();
+    assert_eq!(map.rows.len(), 1024);
+    for (row, pin) in map.rows.iter().zip(&plan.pins) {
+        assert_eq!(row.terminal, pin.number);
+        assert_eq!(row.name, pin.name);
+        assert_eq!(row.electrical_type, pin.electrical_type);
+        assert_eq!(row.pads, [pin.number.as_str()]);
+    }
+}
+
 /// Project complete terminal tables through the native limit; duplicate display names are not identities.
 #[test]
 fn pin_map_keeps_every_row_through_the_native_limit() {
