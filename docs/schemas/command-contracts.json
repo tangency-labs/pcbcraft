@@ -15607,7 +15607,9 @@
               "header-1x04-254",
               "header-1x06-254",
               "header-1x08-254",
-              "header-2x03-254"
+              "header-2x03-254",
+              "capacitor-0805",
+              "capacitor-1206"
             ],
             "type": "string"
           },
