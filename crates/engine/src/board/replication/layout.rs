@@ -656,6 +656,9 @@ fn copy_copper(
 /// shorts does not see it, also when a moved pad is what reached a kept track. That check also looks
 /// only at what the copy adds, so a kept track that was part of a short before is refused here.
 ///
+/// A via that one target added and a later target kept is checked against both records, so it
+/// needs contact as soon as either copy does.
+///
 /// # Errors
 /// The first such copy, and a via that lost its assignment and touches nothing that gives it the
 /// net.
@@ -665,9 +668,11 @@ fn check_copied_nets(view: BoardView<'_>, copied: &Copied) -> Result<(), Command
     }
     let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
     for object in geometry.items.iter().filter(|object| !object.mechanical && object.kind != ObjectKind::Pad) {
-        let Some(copy) = Uuid::parse_str(&object.name).ok().and_then(|id| copied.added.get(&id).or_else(|| copied.kept.get(&id))) else {
-            continue;
-        };
+        let Some(id) = Uuid::parse_str(&object.name).ok() else { continue };
+        let (added, kept) = (copied.added.get(&id), copied.kept.get(&id));
+        let Some(copy) = added.or(kept) else { continue };
+        // A via one target added and a later one kept carries the obligations of both.
+        let copy = [added, kept].into_iter().flatten().find(|copy| copy.needs_contact).unwrap_or(copy);
         match object.intended_nets[..] {
             ref nets if nets.iter().any(|net| *net != copy.net) => {
                 return Err(invalid(format!(
