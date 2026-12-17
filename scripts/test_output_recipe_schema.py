@@ -171,6 +171,21 @@ class OutputRecipeSchemaTests(unittest.TestCase):
             {"field": "rotation_deg", "title": "Rotation"},
         ]
         self.assertTrue(self.export_assembly_validator.is_valid({"placement_columns": jlc, "dry_run": True}))
+        configuration = {
+            "name": "Combined outputs",
+            "board": "01234567-89ab-4cde-8fab-0123456789ab",
+            "units": "mm",
+            "file_stem": "combined",
+            "gerber_layers": [],
+            "drill": True,
+            "test_netlist": True,
+            "placement_columns": jlc,
+        }
+        self.assertTrue(self.content_validator.is_valid(configuration))
+        self.assertTrue(self.export_validator.is_valid({"configuration": configuration}))
+        configuration["placement_columns"] = []
+        self.assertFalse(self.content_validator.is_valid(configuration))
+        self.assertFalse(self.export_validator.is_valid({"configuration": configuration}))
         for invalid in [
             {"placement_columns": []},
             {"placement_columns": None},
