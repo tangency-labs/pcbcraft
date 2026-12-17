@@ -29,7 +29,9 @@ A stale waiver has one of these statuses:
 | `changed` | The circuit changed, so the finding counts again. Waive it again to accept it as it is now. |
 | `not_found` | The check no longer has this finding. If the finding comes back with the same circuit, the waiver applies again. |
 
-Parts listed as not checked for their voltage rating are not findings and cannot be waived.
+Parts listed as not checked for their voltage rating are not findings and cannot be waived. A part
+can also have an over-limit finding for the nets that could be compared. That finding can be
+waived, and the part stays listed as not checked for the nets that could not.
 
 ## Commands
 
