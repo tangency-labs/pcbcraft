@@ -230,7 +230,10 @@ waivers that no longer apply in `stale_waivers`, both omitted when empty. Each r
 The rules, in this order, are:
 
 - `no_connect`: `result.no_connect_check` matches what `schematic.check_no_connects`
-  returns under that key.
+  returns under that key, except that waived findings are left out of its lists and
+  counts and appear in `waived`. `schematic.check_no_connects` ignores waivers, so use
+  it when a decision must count every no-connect finding; use `schematic.run_erc`
+  for the result after accepted findings.
 - `bus`: `result.bus_check` lists bus and bus entry findings with `key`, `rule`,
   `severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
   any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
