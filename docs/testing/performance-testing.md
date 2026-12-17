@@ -793,13 +793,13 @@ source, checks clearance, and exercises exact Undo/Redo and native reopen.
 ## Electrical rule checking diagnostics
 
 `board_perf erc ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures read-only
-whole-project electrical rule checking (`pcbcraft_engine::erc::run`) on cold and
-warm snapshots of a saved performance artifact, emitting a
+whole-project electrical rule checking (`pcbcraft_engine::erc::run`) twice per
+freshly decoded performance artifact, emitting a
 `pcbcraft-erc-performance/1` report with raw samples (`erc.decode_cold`,
 `erc.run_cold`, `erc.run_warm`), nearest-rank p50/p95/p99/max quantiles,
 schematic geometry (`sheets`, `symbols`, `components`, `nets`, `max_net_pins`),
-and per-rule ERC summary totals. Determinism (byte-identical JSON across cold
-and warm runs) and exact rule and overall totals under detail capping are
+and per-rule ERC summary totals. Determinism (byte-identical ERC JSON across first
+and repeat runs) and exact rule and overall totals under detail capping are
 verified outside the timed boundaries; no machine-dependent wall-clock threshold
 is asserted.
 
@@ -815,42 +815,35 @@ gzip -dc tools/performance/fixtures/schematic-limits-v1.json.gz > /tmp/schematic
 target/release/examples/board_perf erc /tmp/schematic-limits-v1.json /tmp/native-env.json 20 /tmp/erc-schematic-limits.json
 ```
 
-`erc.run_cold` measures the first `erc::run` on a freshly decoded snapshot
-(including cold whole-project electrical connectivity construction), while
-`erc.run_warm` measures a second `erc::run` on the same snapshot with cached
-electrical connectivity so rule evaluation cost is visible separately.
+`erc.run_cold` times the first `erc::run` after `decode_packed`, and
+`erc.run_warm` times the second on that same snapshot. The names describe
+run order, not connectivity cache state. On `schematic-limits-v1`, validating
+the saved nonempty net registry builds the named connectivity graph during
+`erc.decode_cold`. Both ERC runs therefore use cached connectivity.
 
 ### Recorded `schematic-limits-v1` samples
 
-Matched before/after release measurements (`rustc +stable`, `--release`,
-`debug_assertions: false`, Linux native CPU replay, dedicated Linux host, power
-not measured, 20 iterations) on identical decompressed
+Release measurements (`rustc +stable`, `--release`, `debug_assertions: false`,
+Linux native CPU replay, power not measured, 20 iterations) on decompressed
 `tools/performance/fixtures/schematic-limits-v1.json.gz` bytes:
 
 - `artifact_sha256`: `8f527890cdf073cb877a6d950b60bd98703348c5e33c27ea14af8d9d0729d8cc`
 - `project_sha256`: `6d92f758f7bf5c5144abc1ae1cf1b6092e63061694c685cb0a5aa3431d006d39`
 - `geometry`: `sheets = 64`, `symbols = 4096`, `components = 4096`, `nets = 1`, `max_net_pins = 4096`
-- `erc_summary` (identical across both runs and every iteration): `total_findings = 4096`, `error_count = 0`, `truncated = true`, single registered rule `no_connect` (`total_findings = 4096`, `detailed_findings = 256`, `total_markers = 0`, `detailed_markers = 0`, `error_count = 0`, `truncated = true`), byte-identical JSON across cold and warm runs.
-- Baseline (`3811d002917e2662f8810a30c62b91a058345cc4`): `board_perf erc` added on the unmodified no-connect evaluator.
-- Candidate (`fde9dda7fcf578b1f3d079dd8a7b62a686a42df6`): borrow `&SymbolPlacement` directly in `check_no_connects` instead of cloning projects/symbols per sheet, combine placement and connectivity checks into one `component_terminals` pass per pin, skip `Target` allocation beyond the 256-finding detail cap, and skip empty-junction sheets in `check_wire_no_connects`.
+- `erc_summary`: 4,096 findings, zero errors. All findings came from `no_connect` (256 details retained, no markers); `bus` and `hierarchy_pairing` reported none.
+- Revision `6e17edcc75d482ec881967cd2c14b4518984519f` borrows symbol placements, combines placement and connectivity checks for unmarked pins, skips target allocation for unconnected pins past the detail cap, and skips sheets without junctions when checking wire ends.
 
-| Metric | Baseline p50 (ms) | Candidate p50 (ms) | p50 delta | Baseline p95 (ms) | Candidate p95 (ms) | Baseline p99 / max (ms) | Candidate p99 / max (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `erc.decode_cold` | 79.263 | 90.735 | +14.5% | 81.859 | 115.872 | 82.306 / 82.306 | 116.768 / 116.768 |
-| `erc.run_cold` | 4.782 | 3.511 | -26.6% | 5.027 | 4.596 | 5.028 / 5.028 | 4.655 / 4.655 |
-| `erc.run_warm` | 4.693 | 3.437 | -26.8% | 4.956 | 4.359 | 4.988 / 4.988 | 4.500 / 4.500 |
+| Metric | p50 (ms) | p95 (ms) | p99 / max (ms) |
+| --- | ---: | ---: | ---: |
+| `erc.decode_cold` | 77.145 | 79.981 | 80.208 |
+| `erc.run_cold` | 2.934 | 3.012 | 3.060 |
+| `erc.run_warm` | 2.803 | 2.928 | 2.928 |
 
-Raw samples (ms, 20 iterations in run order):
+Samples (ms, 20 iterations in run order, rounded to three decimals):
 
-- Baseline `erc.decode_cold`: `78.586, 77.618, 76.610, 79.167, 81.337, 81.165, 80.605, 78.789, 79.063, 79.263, 80.958, 80.439, 82.306, 80.226, 81.859, 80.424, 78.853, 78.668, 80.075, 79.009`
-- Baseline `erc.run_cold`: `4.652, 4.579, 4.681, 4.846, 5.028, 4.960, 4.883, 4.670, 4.687, 4.833, 4.928, 4.787, 4.806, 4.782, 5.027, 4.653, 4.664, 4.638, 4.712, 4.839`
-- Baseline `erc.run_warm`: `4.603, 4.458, 4.579, 4.860, 4.988, 4.929, 4.715, 4.515, 4.585, 4.757, 4.858, 4.718, 4.813, 4.828, 4.956, 4.565, 4.649, 4.659, 4.693, 4.649`
-- Candidate `erc.decode_cold`: `91.617, 91.715, 89.795, 88.409, 90.305, 90.009, 90.681, 91.020, 91.143, 90.735, 91.387, 91.089, 91.161, 89.400, 90.109, 89.782, 90.696, 105.464, 115.872, 116.768`
-- Candidate `erc.run_cold`: `3.432, 3.499, 3.415, 3.401, 3.451, 3.511, 3.563, 3.547, 3.627, 3.484, 3.546, 3.581, 3.520, 3.366, 3.418, 3.495, 4.582, 4.432, 4.655, 4.596`
-- Candidate `erc.run_warm`: `3.341, 3.437, 3.286, 3.210, 3.299, 3.423, 3.486, 3.419, 3.497, 3.439, 3.449, 3.462, 3.468, 3.264, 3.281, 3.359, 3.450, 4.359, 4.500, 3.698`
+- `erc.decode_cold`: `80.208, 77.308, 77.039, 77.807, 77.145, 77.111, 76.892, 76.897, 77.308, 77.047, 76.998, 77.189, 79.981, 77.158, 77.306, 77.133, 77.345, 76.181, 76.946, 77.324`
+- `erc.run_cold`: `2.907, 2.907, 2.962, 3.012, 2.928, 2.967, 2.952, 2.911, 2.924, 2.935, 2.930, 3.010, 3.060, 2.966, 2.934, 2.963, 2.956, 2.868, 2.926, 2.933`
+- `erc.run_warm`: `2.757, 2.770, 2.820, 2.928, 2.804, 2.928, 2.812, 2.803, 2.840, 2.800, 2.799, 2.893, 2.863, 2.820, 2.778, 2.816, 2.793, 2.768, 2.791, 2.802`
 
-The unchanged `erc.decode_cold` leg reflects slightly higher host load during the
-candidate run (including a tail spike in iterations 18–20); both `erc.run_cold`
-and `erc.run_warm` still improved by roughly 27% at p50 and 9–12% at p95.
 Interactive ERC navigator rendering, compositor presentation and per-operation
 allocator counts remain unmeasured by this CPU diagnostic.
