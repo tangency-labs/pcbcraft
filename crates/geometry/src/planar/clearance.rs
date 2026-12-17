@@ -1,5 +1,6 @@
 //! Closest material distance for regions bounded by lines and circular arcs.
 
+mod offset;
 use super::{Region2, Regions, Vec2, guard, invalid, nm};
 use crate::{ErrorCode, GeometryError, Result};
 use pcbcraft_units::{MAX_LENGTH_NM, NM_PER_MM};
