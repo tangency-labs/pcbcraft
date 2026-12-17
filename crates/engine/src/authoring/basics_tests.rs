@@ -351,8 +351,14 @@ fn castellated_pad_history_copy_and_offline_round_trip() {
     };
     apply(&mut editor, Action::SetFootprintRuleAreas { rule_areas: vec![area] });
     let before = editor.snapshot();
-    let (&object, primitive) = before.objects.iter().find(|(_, v)| matches!(v, Primitive::Pad { .. })).unwrap();
-    let Primitive::Pad { mut pad } = primitive.clone() else { unreachable!() };
+    let (object, mut pad) = before
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            Primitive::Pad { pad } => Some((id, pad.clone())),
+            _ => None,
+        })
+        .expect("header has a plated pad");
     pad.castellated = true;
     let revision = editor.revision();
     assert_eq!(editor.execute(revision, Action::Replace { object, primitive: Primitive::Pad { pad } }).unwrap(), revision + 1);
