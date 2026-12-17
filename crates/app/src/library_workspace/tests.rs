@@ -35,6 +35,7 @@ fn fixture(width: f32) -> Harness<'static, PcbApp> {
 #[allow(clippy::unwrap_used)]
 fn browser_tree_lists_item_names_under_kind_rows() {
     let mut h = fixture(1800.);
+    let initial_kind = h.state().views.active.library.as_ref().unwrap().kind;
     h.state_mut().views.active.library.as_mut().unwrap().opened.insert("example-parts".into());
     h.state_mut().automation.observing = true;
     h.run();
@@ -52,7 +53,7 @@ fn browser_tree_lists_item_names_under_kind_rows() {
         h.run();
     }
     let state = h.state().views.active.library.as_ref().unwrap();
-    assert_eq!(state.kind, 0, "the arrow folds without selecting the kind");
+    assert_eq!(state.kind, initial_kind, "the arrow folds without selecting the kind");
     assert_eq!(state.inspect()["tree_open_kinds"], json!([{"source":"example-parts","kind":"symbol"}]));
     let names: Vec<String> = h
         .get_all_by_role(egui::accesskit::Role::Button)
@@ -346,19 +347,27 @@ fn check_library_ribbon_displays_duplicate_pad_without_edits() {
     assert_eq!(fs::read_to_string(root.path().join(path)).unwrap(), native);
 }
 
-/// Install a source with a renamed second revision (or only the first) and place its first
+/// Install a source with a renamed and redrawn second revision (or only the first) and place its first
 /// revision; returns the placed instance's checkbox label and its original name.
 #[allow(clippy::unwrap_used)]
 fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
-    use pcbcraft_engine::authoring::{
-        Item as Draft, Kind as DraftKind,
-        publishing::{new_library, prepare},
+    use pcbcraft_engine::{
+        authoring::{
+            Action, Item as Draft, Kind as DraftKind, Primitive, Session as Editor,
+            publishing::{new_library, prepare},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Point,
     };
     let manifest = new_library("review-demo", "Review demo", "MIT OR Apache-2.0").unwrap();
     let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
     let mut documents = first.documents().clone();
     if renamed {
-        let mut next = first.item().as_ref().clone();
+        let mut editor = Editor::new(first.item().as_ref().clone(), false).unwrap();
+        let body = Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 1_000_000 };
+        let primitive = Primitive::Graphic { graphic: Graphic { geometry: body, stroke_nm: 120_000, fill: Fill::None } };
+        editor.execute(0, Action::Insert { primitive }).unwrap();
+        let mut next = editor.snapshot().as_ref().clone();
         next.name = "GUI renamed symbol".into();
         let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
         documents.extend(later.documents().clone());
@@ -437,6 +446,7 @@ fn adoption_preview_shows_the_exact_changes_before_apply() {
     click(&mut h, "Preview selected updates");
     h.get_by_label("Review selected updates");
     h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
+    h.get_by_label("Drawing changed; pins and connection points stay the same.");
     assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
@@ -802,6 +812,10 @@ fn mcp_mixed_views_detach_and_source_protection() {
     app.run_window_command(&ctx, "app.set_workspace", &json!({"view":other.0,"workspace":"symbol_editor"})).unwrap();
     assert!(app.views.view(other).unwrap().definition.is_some());
     assert!(app.views.view(root).unwrap().library.is_some());
+    let chips = app.view_chips();
+    assert_eq!(chips.len(), 2);
+    assert!(chips.iter().any(|chip| chip.id == root.0 && chip.title == "Parts Library"));
+    assert!(chips.iter().any(|chip| chip.id == other.0 && chip.active));
     app.run_window_command(&ctx, "view.detach", &json!({"view":root.0})).unwrap();
     assert_ne!(app.views.owner(root).unwrap(), app.views.main);
     app.run_window_command(&ctx, "view.dock", &json!({"view":root.0})).unwrap();
@@ -1070,6 +1084,7 @@ fn split_library_keeps_shared_headers_visible_and_usable() {
     let id = h.state().views.active.id();
     h.state_mut().views.open_beside(id).unwrap();
     h.run();
+    crate::tests::hover_focused_header(&mut h);
     let headers: Vec<_> = h.query_all_by_label("Close view Parts Library").map(|n| n.rect()).collect();
     assert_eq!(headers.len(), 2);
     for header in headers {
@@ -1609,7 +1624,7 @@ fn ribbon_new_and_item_tools_open_their_documents() {
     assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Footprint)));
     let (message, _, _, parts) = opened("New generic part");
     assert_eq!((message, parts), (None, 1));
-    let (message, kind, published, _) = opened("Edit published item");
+    let (message, kind, published, _) = opened("Edit library item");
     assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
     assert!(published.is_some(), "Edit keeps the published identity");
     let (message, kind, published, _) = opened("Edit a copy under a new identity");
@@ -1750,4 +1765,21 @@ fn library_source_path_creates_adds_and_relocates_without_a_picker() {
     app.dialog = Dialog::None;
     run(&mut app, json!({"view":view,"action":"add"})).unwrap();
     assert!(matches!(app.dialog, Dialog::AddLibrary(None)));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn basic_components_starts_with_complete_chip_parts() {
+    let mut h = fixture(1800.);
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+    for family in ["resistor", "capacitor"] {
+        for size in ["0402", "0603", "0805", "1206"] {
+            h.get_by_label(&format!("Generic part basic-components/smd-{family}-{size} r1"));
+        }
+    }
+    click(&mut h, "Native Parts Demo");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, 0);
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
 }

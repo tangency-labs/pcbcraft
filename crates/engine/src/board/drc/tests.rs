@@ -190,6 +190,40 @@ fn outline_edge_and_annular_ring_findings() {
     assert_eq!(ring.at, Point { x_nm: 10_000_000, y_nm: 25_000_000 });
 }
 
+/// The ring of an ordinary plated pad, with one land for all layers, is measured like a via's:
+/// the header's 1.7 mm lands around 1 mm holes leave 0.35 mm. The background check agrees.
+#[test]
+fn ordinary_plated_pads_need_the_minimum_ring() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let component = s.project().unwrap().components().next().unwrap().id();
+    let definition = crate::board::definition::basic_components("header-1x02-254").unwrap();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":definition.library,"definition":definition.id,
+        "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let footprint = view(&s).footprints().next().unwrap().id;
+    let rings = |least: i64| {
+        let report = s.check_design(&json!({"min_annular_ring_nm":least})).unwrap();
+        let mut job = s.design_check_job(&json!({"min_annular_ring_nm":least})).unwrap();
+        while !job.step(1) {}
+        assert_eq!(json!(job.take_report().unwrap()), report);
+        let found: Vec<_> = report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "annular_ring").cloned().collect();
+        found
+    };
+    assert_eq!(rings(350_000), Vec::<Value>::new());
+    let found = rings(400_000);
+    let mut items: Vec<_> = found.iter().map(|v| v["items"][0].as_str().unwrap().to_owned()).collect();
+    items.sort();
+    assert_eq!(items, ["1", "2"].map(|pad| format!("{footprint}:{pad}")));
+    assert_eq!(found[0]["message"], "Plated pad annular ring is 0.350 mm, below the 0.400 mm minimum");
+}
+
 /// Moving one footprint onto another overlaps their courtyards.
 #[test]
 fn overlapping_courtyards_are_reported() {
