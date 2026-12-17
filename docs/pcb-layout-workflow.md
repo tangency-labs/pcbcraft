@@ -58,7 +58,7 @@ To move the entire outline, select it and press **M**.
 Choose **Draw → Corners → Round** for a tangent arc or **Chamfer** for a flat
 cut. Both commands also appear in Properties. Right-click a selected outline’s
 sharp corner to target just that corner. In the dialog you can select several
-corners or the whole outline. Enter the round radius or chamfer distance, check
+corners or the whole outline. Enter the **Fillet** radius or **Chamfer** distance, check
 [the live preview](book/images/outline-round-preview.png), and click **Apply**. One Undo restores the previous outline.
 
 Click a rounded corner on the canvas and edit its [**R** measurement](book/images/outline-round-radius.png) to move

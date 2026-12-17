@@ -1215,9 +1215,10 @@ include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
 cut-out edge like the outer board edge. To edit a closed outer contour
 or cutout, choose **Draw → Corners → Round** or **Chamfer**. You can also
-right-click a corner to edit just that join. Round fits a tangent arc of the
-entered radius between two straight edges. Chamfer cuts back both edges by
-the entered distance. Preview the selected corners before applying them in
+right-click a corner to edit just that join. In the dialog, **Fillet** fits a
+tangent arc of the entered radius between two straight edges. **Chamfer** cuts
+back both edges by the entered distance. The dialog remembers the last applied
+radius separately from the chamfer distance. Preview the selected corners before applying them in
 one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent

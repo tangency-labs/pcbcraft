@@ -123,6 +123,24 @@ fn trim(p: Point, corner: Point, q: Point, size: i64, style: CornerStyle, index:
     Ok(Trim { endpoints: [at(a), at(b)], arc: Some((at(c), direction)) })
 }
 
+/// Rounding a trim to the nm grid can rotate a short residual line substantially.
+/// Check both final neighbours (including another cut), not the original rays.
+fn validate_joins(points: &[Point], arc: DrawingArc, size: i64, corner: usize) -> Result<(), CommandError> {
+    let n = points.len();
+    let i = arc.edge;
+    for (join, other) in [(i, (i + n - 1) % n), ((i + 1) % n, (i + 2) % n)] {
+        let p = points[join];
+        let (dx, dy) = (points[other].x_nm - p.x_nm, points[other].y_nm - p.y_nm);
+        let (rx, ry) = (p.x_nm - arc.center.x_nm, p.y_nm - arc.center.y_nm);
+        let dot = i128::from(dx) * i128::from(rx) + i128::from(dy) * i128::from(ry);
+        // Two independently rounded coordinates per vector: allow 2 nm of tangent projection.
+        if dot.abs() as f64 > 2. * (dx as f64).hypot(dy as f64) || ((rx as f64).hypot(ry as f64) - size as f64).abs() > 1.5 {
+            return Err(CommandError::InvalidParams(format!("Cannot fit a tangent arc at corner {corner} on the nanometer grid.")));
+        }
+    }
+    Ok(())
+}
+
 /// Split only the selected straight joins and reindex untouched arcs in path order.
 pub(super) fn plan(
     project: &Project,
@@ -136,8 +154,8 @@ pub(super) fn plan(
     let old = &data.items[index];
     let eligible = eligible_corners(old);
     let corners = resolve_corners(old.id, &old.points, Some(requested.unwrap_or(&eligible)))?;
-    if corners.iter().any(|i| eligible.binary_search(i).is_err()) {
-        return Err(CommandError::InvalidParams("Pick a corner between two straight edges.".into()));
+    if let Some(i) = corners.iter().find(|i| eligible.binary_search(i).is_err()) {
+        return Err(CommandError::InvalidParams(format!("Corner {i} is not between two straight edges.")));
     }
     let n = old.points.len();
     if n + corners.len() > MAX_POINTS {
@@ -171,10 +189,19 @@ pub(super) fn plan(
             + dot(old.points[j].y_nm - old.points[i].y_nm, next.points[b].y_nm - next.points[a].y_nm)
             <= 0
         {
-            return Err(CommandError::InvalidParams(format!("Leave some straight length on edge {i}. Reduce the corner size.")));
+            return Err(CommandError::InvalidParams(format!(
+                "Trims at corner {i} and corner {j} meet or overlap on edge {i}. Reduce the corner size."
+            )));
         }
     }
     next.validate().map_err(CommandError::InvalidParams)?;
+    if style == CornerStyle::Round {
+        for &corner in &corners {
+            let edge = starts[corner];
+            let arc = next.arcs[next.arcs.binary_search_by_key(&edge, |a| a.edge).unwrap()];
+            validate_joins(&next.points, arc, size_nm, corner)?;
+        }
+    }
     check(view, &data.items, old, &next, style)?;
     let plan = OutlineCornerPlan {
         drawing: old.id,

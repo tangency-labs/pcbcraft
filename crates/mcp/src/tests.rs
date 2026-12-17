@@ -5789,7 +5789,7 @@ fn edit_outline_corners_mcp_supports_dry_run_commit_inspect_false_and_refusals()
     let undone = body(&call(&mut s, "execute", json!({"command": "edit.undo", "params": {}})));
     assert_eq!(undone["project"]["boards"][0]["drawings"][0]["points"].as_array().unwrap().len(), 4);
 
-    // Same command supports style:"fillet" with dry_run, exact after_arcs, refusal, and undo.
+    // Same command supports style:"fillet" with dry_run, exact arcs, refusal, and undo.
     let rev_after_undo = undone["revision"].as_u64().unwrap();
     let fillet_preview = call(
         &mut s,
@@ -5811,10 +5811,10 @@ fn edit_outline_corners_mcp_supports_dry_run_commit_inspect_false_and_refusals()
     let fp_body = body(&fillet_preview);
     assert_eq!(fp_body["revision"], rev_after_undo);
     assert_eq!(fp_body["outline_corners"]["style"], "fillet");
-    assert_eq!(fp_body["outline_corners"]["after_arcs"].as_array().unwrap().len(), 1);
-    assert_eq!(fp_body["outline_corners"]["after_arcs"][0]["edge"], 0);
-    assert_eq!(fp_body["outline_corners"]["after_arcs"][0]["center"], json!({"x_nm": 2_000_000, "y_nm": 2_000_000}));
-    assert_eq!(fp_body["outline_corners"]["after_arcs"][0]["direction"], "clockwise");
+    assert_eq!(fp_body["outline_corners"]["arcs"].as_array().unwrap().len(), 1);
+    assert_eq!(fp_body["outline_corners"]["arcs"][0]["edge"], 0);
+    assert_eq!(fp_body["outline_corners"]["arcs"][0]["center"], json!({"x_nm": 2_000_000, "y_nm": 2_000_000}));
+    assert_eq!(fp_body["outline_corners"]["arcs"][0]["direction"], "clockwise");
 
     let fillet_overlap = call(
         &mut s,
@@ -5845,7 +5845,7 @@ fn edit_outline_corners_mcp_supports_dry_run_commit_inspect_false_and_refusals()
     let fc_body = body(&fillet_commit);
     assert_eq!(fc_body["revision"], rev_after_undo + 1);
     assert_eq!(fc_body["outline_corners"]["after"].as_array().unwrap().len(), 8);
-    assert_eq!(fc_body["outline_corners"]["after_arcs"].as_array().unwrap().len(), 4);
+    assert_eq!(fc_body["outline_corners"]["arcs"].as_array().unwrap().len(), 4);
 
     let inspected = body(&call(&mut s, "inspect_project", json!({})));
     assert_eq!(inspected["project"]["boards"][0]["drawings"][0]["arcs"].as_array().unwrap().len(), 4);
