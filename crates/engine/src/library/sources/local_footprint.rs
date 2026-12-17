@@ -173,7 +173,8 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     let mut closure = crate::persistence::Documents::new();
     if let Some(next_selection) = &derived_selection {
         let mut encoding = crate::part_instances::storage::DependencyEncoding::default();
-        while !encoding.step(next_selection, &project.asset_payloads, &mut closure).map_err(CommandError::InvalidParams)? {}
+        let mut footprint_steps = BTreeSet::new();
+        while !encoding.step(next_selection, &project.asset_payloads, &mut closure, &mut footprint_steps).map_err(CommandError::InvalidParams)? {}
     } else {
         let path = format!("library/footprints/{}/{}.r{}.json", derived.library, derived.id, derived.revision);
         let bytes = crate::board::definition::write_saved(&derived).map_err(CommandError::InvalidParams)?;
