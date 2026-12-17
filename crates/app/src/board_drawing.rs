@@ -158,6 +158,28 @@ impl VertexMenu {
     }
 }
 
+/// What a drawn outline does to an existing zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reshape {
+    /// An open line divides it.
+    Split,
+    /// A closed shape is removed from it.
+    Subtract,
+}
+
+/// What a finished outline becomes on a zone layer.
+enum ZoneUse<'a> {
+    Create(&'a pcbcraft_engine::nets::ClassTarget),
+    Change(uuid::Uuid, Reshape),
+}
+
+impl<'a> ZoneUse<'a> {
+    /// The tool's use of its outline: an armed change first, then creation on the chosen net.
+    fn of(reshape: Option<(uuid::Uuid, Reshape)>, target: Option<&'a pcbcraft_engine::nets::ClassTarget>) -> Option<Self> {
+        reshape.map(|(zone, change)| Self::Change(zone, change)).or(target.map(Self::Create))
+    }
+}
+
 /// Independent selection/tool/gesture state for one board view, never stored in project files.
 #[derive(Debug, Default)]
 pub(super) struct State {
@@ -166,6 +188,8 @@ pub(super) struct State {
     pub(super) zone_target: Option<pcbcraft_engine::nets::ClassTarget>,
     /// A chosen net owns its revision before the first point, and between repeated creations.
     pub(super) zone_source: Option<ViewInput>,
+    /// The existing zone that the line or shape being drawn divides or cuts.
+    reshape: Option<(uuid::Uuid, Reshape)>,
     pub(super) tool: Option<Tool>,
     pub(super) selected: Option<String>,
     selected_many: BTreeSet<uuid::Uuid>,
@@ -293,6 +317,19 @@ impl State {
         self.select(None);
         self.layer = layer;
     }
+    /// Draw a line or shape that changes the selected `zone`, which stays selected. The tool is
+    /// left once the change is made, and a project edit made elsewhere cancels it.
+    pub(super) fn start_reshape(&mut self, zone: uuid::Uuid, reshape: Reshape, source: ViewInput, layer: Option<String>) {
+        self.start(Tool::Lines, layer);
+        self.select(Some(zone.to_string()));
+        self.reshape = Some((zone, reshape));
+        self.zone_source = Some(source);
+    }
+    /// The change that the drawn outline will make to an existing zone.
+    pub(super) fn reshape(&self) -> Option<Reshape> {
+        self.reshape.map(|(_, reshape)| reshape)
+    }
+
     /// Arm the placement of a prepared code. `active` is the view's active layer, which stays
     /// the authority for cancelling although the code goes on its own layer.
     pub(super) fn start_code(&mut self, placement: crate::board_code::Placement, active: Option<String>) {
@@ -310,6 +347,7 @@ impl State {
     pub(super) fn cancel(&mut self) {
         self.dimensions = Default::default();
         self.zone_source = None;
+        self.reshape = None;
         self.tool = None;
         self.code = None;
         self.press = None;
@@ -326,6 +364,7 @@ impl State {
             return true;
         }
         if self.tool.take().is_some() {
+            self.reshape = None;
             // The prepared code belongs to the tool; keeping it would go on showing its preview.
             self.code = None;
             return true;
@@ -508,7 +547,8 @@ pub(super) fn update_path(source: ViewInput, zone: bool, drawing: &Drawing) -> C
 
 /// Choose the existing typed command for the active material. Copper paths become atomic
 /// track segments, including closure; other layers retain a graphic with its physical stroke.
-/// Zones instead create nonconductive intent with their captured net target. An over-limit
+/// Zones instead create nonconductive intent with their captured net target, or divide or cut an
+/// existing zone. An over-limit
 /// copper closure or incomplete zone returns None so the editable draft is retained.
 fn create_path(
     source: ViewInput,
@@ -517,9 +557,16 @@ fn create_path(
     points: &[Point],
     closed: bool,
     width_nm: i64,
-    target: Option<&pcbcraft_engine::nets::ClassTarget>,
+    zone: Option<ZoneUse<'_>>,
 ) -> Option<Command> {
-    if let Some(target) = target {
+    use pcbcraft_engine::board::zones::reshape::{SPLIT_ZONE, SUBTRACT_FROM_ZONE};
+    if let Some(ZoneUse::Change(zone, change)) = zone {
+        return match change {
+            Reshape::Split => (points.len() >= 2).then(|| command(source, SPLIT_ZONE, json!({"zone":zone,"line":points}))),
+            Reshape::Subtract => (closed && points.len() >= 3).then(|| command(source, SUBTRACT_FROM_ZONE, json!({"zone":zone,"points":points}))),
+        };
+    }
+    if let Some(ZoneUse::Create(target)) = zone {
         if !closed || points.len() < 3 {
             return None;
         }
@@ -540,7 +587,8 @@ fn create_path(
 }
 
 /// Route canvas-only drawing/selection/vertex and whole-graphic movement. Release over chrome,
-/// right-click, stale input or a hidden/changed layer cannot commit an unfinished edit.
+/// right-click, stale input or a hidden/changed layer cannot commit an unfinished edit. A line or
+/// shape that changes a zone needs that zone in view, not the active layer.
 /// `selectable` gates existing graphics; explicitly chosen creation tools remain available.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interact(
@@ -635,11 +683,22 @@ pub(super) fn interact(
     }
     if let Some(tool) = state.tool {
         out.consumed = true;
-        if !can_draw(view, active, hidden)
-            || (matches!(tool, Tool::Circle | Tool::Arc) && !outline_active(view, active))
-            || (state.zone
-                && !view.layers().iter().any(|layer| Some(layer.id.to_string()).as_deref() == active && layer.purpose == LayerPurpose::Copper))
-        {
+        let allowed = match state.reshape {
+            // The shape goes to the zone's own layers, so only the zone has to be in view.
+            Some((zone, _)) => {
+                let shown = |layer: &uuid::Uuid| !hidden.contains(&layer.to_string());
+                view.zones().iter().any(|record| record.id == zone && record.layers.iter().any(shown))
+            }
+            None => {
+                let copper = |layer: &pcbcraft_engine::board::setup::Layer| {
+                    Some(layer.id.to_string()).as_deref() == active && layer.purpose == LayerPurpose::Copper
+                };
+                can_draw(view, active, hidden)
+                    && (!matches!(tool, Tool::Circle | Tool::Arc) || outline_active(view, active))
+                    && (!state.zone || view.layers().iter().any(copper))
+            }
+        };
+        if !allowed {
             state.cancel();
             return out;
         }
@@ -654,7 +713,15 @@ pub(super) fn interact(
         }
         if std::mem::take(&mut state.finish_requested) {
             if let Some(draft) = state.draft.as_ref().filter(|draft| draft.points.len() >= 2) {
-                out.command = create_path(draft.source, view, &draft.layer, &draft.points, state.zone, width_nm, state.zone_target.as_ref());
+                out.command = create_path(
+                    draft.source,
+                    view,
+                    &draft.layer,
+                    &draft.points,
+                    state.zone,
+                    width_nm,
+                    ZoneUse::of(state.reshape, state.zone_target.as_ref()),
+                );
                 if let Some(command) = &mut out.command {
                     command.retry = state.draft.take();
                 }
@@ -695,19 +762,36 @@ pub(super) fn interact(
                     }
                 } else if tool == Tool::Rectangle {
                     if let Some(points) = rectangle(draft.points[0], at) {
-                        out.command = create_path(draft.source, view, &draft.layer, &points, true, width_nm, state.zone_target.as_ref());
+                        out.command = create_path(
+                            draft.source,
+                            view,
+                            &draft.layer,
+                            &points,
+                            true,
+                            width_nm,
+                            ZoneUse::of(state.reshape, state.zone_target.as_ref()),
+                        );
                         if let Some(command) = &mut out.command {
                             command.retry = state.draft.take();
                         }
                     }
                 } else {
-                    let close = draft.points.len() >= 3 && camera.screen(draft.points[0], rect).distance(pointer) <= 8.;
+                    let close = !matches!(state.reshape, Some((_, Reshape::Split)))
+                        && draft.points.len() >= 3
+                        && camera.screen(draft.points[0], rect).distance(pointer) <= 8.;
                     if !close && draft.points.last() != Some(&at) && draft.points.len() < 256 {
                         draft.points.push(at);
                     }
                     if (close || response.double_clicked()) && draft.points.len() >= 2 {
-                        out.command =
-                            create_path(draft.source, view, &draft.layer, &draft.points, close || state.zone, width_nm, state.zone_target.as_ref());
+                        out.command = create_path(
+                            draft.source,
+                            view,
+                            &draft.layer,
+                            &draft.points,
+                            close || state.zone,
+                            width_nm,
+                            ZoneUse::of(state.reshape, state.zone_target.as_ref()),
+                        );
                         if let Some(command) = &mut out.command {
                             command.retry = state.draft.take();
                         }
