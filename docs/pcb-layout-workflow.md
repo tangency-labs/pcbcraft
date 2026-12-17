@@ -198,6 +198,11 @@ On desktop, choose **3D render** from the workspace picker. Open it beside
 PCB Layout to watch outline and hole changes as you edit or undo. The left
 **Browser** lists the project's boards and highlights the one shown in this pane.
 
+You can orbit the board while its components load. PCBcraft caches component
+geometry locally between launches and checks the STEP source before reusing it.
+If a linked model is missing or has changed, the preview omits it. Ray tracing
+waits for the preview to finish loading.
+
 [![The 3D renderer showing the LED flasher with the Browser on the left and Layers and Visibility filters below the compass.](book/images/board-3d.png)](book/images/board-3d.png)
 
 Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass or the

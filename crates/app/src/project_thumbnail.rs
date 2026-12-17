@@ -41,7 +41,7 @@ impl Thumbnail {
                 if let Some(image) = cache.as_ref().and_then(|cache| cache.get(board.target.board)) {
                     return Some(Self::ThreeD(crate::render_workspace::Thumbnail::from_pixels(image)));
                 }
-                if let Some(preview) = crate::render_workspace::Thumbnail::new(board) {
+                if let Some(preview) = crate::render_workspace::Thumbnail::new(board, project) {
                     if let Some(cache) = &cache
                         && let Some(image) = preview.pixels_for_cache()
                     {
