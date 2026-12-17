@@ -137,7 +137,7 @@ pub struct PadStack {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub opposite_paste: Option<LayerFeature>,
     /// Two or more separate paste openings on the mounting face, for a windowed stencil. They
-    /// replace that face's single paste aperture, carry no copper, and need footprint format 15 or 21,
+    /// replace that face's single paste aperture, carry no copper, and need footprint format 15, 21 or 22,
     /// or board format 67 when only a board-local pad override carries them.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_openings")]
     pub mounting_paste_openings: Vec<OffsetLand>,
@@ -186,13 +186,9 @@ impl PadStack {
             .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.needs_concave_format()))
     }
 
-    /// Transform the authored orientations and offset vectors around the pad's own center,
-    /// including every separate paste opening. Fails when an offset leaves native bounds.
-    pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
-        let zero = Point { x_nm: 0, y_nm: 0 };
-        let vector = crate::library_graphics::Transform { pivot: zero, offset: zero, ..transform };
-        let lands = self
-            .copper
+    /// Every authored land of the stack: copper, mask and paste, with separate paste openings.
+    pub(crate) fn lands_mut(&mut self) -> impl Iterator<Item = &mut OffsetLand> {
+        self.copper
             .iter_mut()
             .map(|entry| &mut entry.feature)
             .chain(
@@ -205,8 +201,15 @@ impl PadStack {
                 LayerFeature::Omitted => None,
             })
             .chain(self.mounting_paste_openings.iter_mut())
-            .chain(self.opposite_paste_openings.iter_mut());
-        for land in lands {
+            .chain(self.opposite_paste_openings.iter_mut())
+    }
+
+    /// Transform the authored orientations and offset vectors around the pad's own center,
+    /// including every separate paste opening. Fails when an offset leaves native bounds.
+    pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
+        let zero = Point { x_nm: 0, y_nm: 0 };
+        let vector = crate::library_graphics::Transform { pivot: zero, offset: zero, ..transform };
+        for land in self.lands_mut() {
             land.offset = vector.point(land.offset)?;
             land.geometry.rotation = land.geometry.shape.transformed_rotation(land.geometry.rotation, transform);
             land.geometry.shape = land.geometry.shape.reflected_local(transform);
@@ -220,7 +223,7 @@ impl PadStack {
         if mounting { &self.mounting_paste_openings } else { &self.opposite_paste_openings }
     }
 
-    /// Whether either face has a windowed paste pattern, which needs footprint format 15 or 21.
+    /// Whether either face has a windowed paste pattern, which needs footprint format 15, 21 or 22.
     pub fn has_paste_openings(&self) -> bool {
         !self.mounting_paste_openings.is_empty() || !self.opposite_paste_openings.is_empty()
     }
@@ -661,10 +664,8 @@ impl crate::Session {
         if super::track::pad_edit_loses_contact(view, after, id, number) {
             return Err(CommandError::InvalidParams("the pad edit would disconnect existing copper".into()));
         }
-        if let Some((a, b)) = super::track::short_for_copper_edit(&next, &Default::default(), &[id.to_owned()].into_iter().collect())
-            .map_err(CommandError::InvalidParams)?
-        {
-            return Err(CommandError::InvalidParams(format!("the pad edit would connect nets {a} and {b}")));
+        if let Some(join) = super::track::short_for_pad_edit(&next, id, number).map_err(CommandError::InvalidParams)? {
+            return Err(join.refuse(|a, b| format!("the pad edit would connect nets {a} and {b}"), &Default::default()));
         }
         self.change(next)
     }

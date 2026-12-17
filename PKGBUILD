@@ -1,7 +1,7 @@
 # Local build from this checkout (see Makefile: `make pkg`).
 # Test builds report the workspace version and Git revision, e.g. 0.2.0+g1aed2920.
 pkgname=pcbcraft
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Electronics design that feels like KiCad, built for people and agents to work on the same board"
 arch=('x86_64' 'aarch64')
@@ -57,16 +57,20 @@ build() {
     # This also keeps the cache between builds.
     export CARGO_TARGET_DIR="${PCBCRAFT_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pcbcraft-target}"
     export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
-    nice -n 10 cargo build --release --locked -p pcbcraft -p pcbcraft-cli
+    nice -n 10 cargo build --release --locked -p pcbcraft -p pcbcraft-cli-bundle
 }
 
 package() {
     cd "$startdir"
     local t="${PCBCRAFT_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pcbcraft-target}/release"
     install -Dm755 "$t/pcbcraft"     "$pkgdir/usr/bin/pcbcraft"
-    install -Dm755 "$t/pcbcraft-cli" "$pkgdir/usr/bin/pcbcraft-cli"
+    install -Dm755 "$t/pcbcraft-cli-bundle" "$pkgdir/usr/bin/pcbcraft-cli"
     install -Dm644 packaging/linux/io.tangencylabs.pcbcraft.desktop \
         "$pkgdir/usr/share/applications/io.tangencylabs.pcbcraft.desktop"
+    install -Dm644 crates/app/assets/icon/io.tangencylabs.pcbcraft.svg \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.tangencylabs.pcbcraft.svg"
+    install -Dm644 crates/app/assets/icon/io.tangencylabs.pcbcraft-256.png \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/io.tangencylabs.pcbcraft.png"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
     install -Dm644 LICENSE-MIT    "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
     install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"

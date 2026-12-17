@@ -78,13 +78,14 @@ impl Project {
     /// branch by name. The membership is snapshot-local and must come from this board geometry.
     pub(crate) fn net_class_target_for_board_membership(&self, membership: usize) -> Result<Option<ClassTarget>, CommandError> {
         let intent = self.board_intent_memberships();
-        let base = self.board.baseline.as_ref().map_or_else(|| self.electrical_connectivity().nets.len(), |b| b.nets.len());
+        let base = self.board.baseline.as_ref().map_or_else(|| self.borrowed_electrical_connectivity().nets.len(), |b| b.nets.len());
         if let Some((&net, _)) = intent.ids.iter().find(|(_, member)| **member == membership && membership >= base) {
             return Ok(Some(ClassTarget::Persistent { project: self.id, scope: self.net_scope(), net }));
         }
         let graph = Graph::build(self).map_err(CommandError::InvalidParams)?;
         let accepted = self.board.baseline.as_ref().map(|baseline| baseline.terminal_net_index());
-        let electrical = accepted.is_none().then(|| self.electrical_connectivity());
+        let has_baseline = accepted.is_some();
+        let electrical = (!has_baseline).then(|| self.borrowed_electrical_connectivity());
         // Identity projection omits bare terminals. Retain accepted physical terminals in
         // split evidence so a detached bare branch cannot silently disappear from authority.
         let mut indices = BTreeSet::new();
@@ -108,8 +109,7 @@ impl Project {
         } else {
             for (anchor, index) in &graph.by_anchor {
                 if anchor.kind == AnchorKind::Terminal
-                    && electrical.as_ref().and_then(|graph| endpoint(self, anchor).and_then(|pin| graph.net_index_for_endpoint(pin)))
-                        == Some(membership)
+                    && electrical.and_then(|graph| endpoint(self, anchor).and_then(|pin| graph.overview_net_index(pin))) == Some(membership)
                 {
                     indices.insert(*index);
                 }
@@ -120,28 +120,79 @@ impl Project {
                 "Accepted copper includes terminals outside its current supported net. Update the board before assigning classes.".into(),
             ));
         }
-        target(&graph, indices)
+        let current = target(&graph, indices)?;
+        if current.is_some() || has_baseline {
+            return Ok(current);
+        }
+        self.baseline_free_via_class_target(&intent, membership)
+    }
+
+    /// Recover assigned label/port-only authority only when one active, local via target
+    /// actually uses this live electrical membership. Accepted copper never uses this fallback.
+    fn baseline_free_via_class_target(
+        &self,
+        intent: &crate::board::via_nets::Memberships,
+        membership: usize,
+    ) -> Result<Option<ClassTarget>, CommandError> {
+        let targets: BTreeSet<_> = self
+            .board
+            .vias
+            .iter()
+            .filter_map(|via| via.net_assignment)
+            .filter(|&address| self.via_net_state(address) == "active" && intent.ids.get(&address.net) == Some(&membership))
+            .map(|address| address.net)
+            .collect();
+        if targets.len() > 1 {
+            return Err(CommandError::Unavailable("Selected copper has distinct active via net targets.".into()));
+        }
+        Ok(targets.first().map(|&net| ClassTarget::Persistent { project: self.id, scope: self.net_scope(), net }))
     }
 }
 
 impl Project {
-    /// Alias a saved identity to accepted copper only under unique, complete continuation evidence.
-    /// Pending splits/merges get distinct transient memberships until reviewed board acceptance.
+    /// Resolve authored via intent to the same snapshot memberships used by board copper.
     pub(crate) fn board_intent_memberships(&self) -> crate::board::via_nets::Memberships {
-        if self.board.local_nets.is_empty() && !self.board.vias.iter().any(|v| v.net_assignment.is_some()) {
+        self.board_intent_memberships_with_aliases(|_, _, _, _| {})
+    }
+
+    /// Resolve authored via intent as `board_intent_memberships`, reporting each synthetic
+    /// membership's resolved selector name (omitting fallback strings) and aliases.
+    /// Boards without local nets or via assignments have no intent.
+    pub(crate) fn board_intent_memberships_with_aliases(
+        &self,
+        synthetic: impl FnMut(uuid::Uuid, usize, Option<&str>, &BTreeSet<String>),
+    ) -> crate::board::via_nets::Memberships {
+        if !self.board_intent_is_accepted() {
             return crate::board::via_nets::Memberships::default();
         }
-        self.accepted_net_memberships()
+        self.accepted_net_memberships_with_aliases(synthetic)
+    }
+
+    /// Whether [`Self::board_intent_memberships`] returns the accepted persistent memberships:
+    /// only boards with board-local nets or explicit via assignments need them. Otherwise
+    /// board intent is empty and copper is named by raw baseline or schematic net indices.
+    pub(crate) fn board_intent_is_accepted(&self) -> bool {
+        !self.board.local_nets.is_empty() || self.board.vias.iter().any(|v| v.net_assignment.is_some())
     }
 
     /// Resolve active persistent net identities even on boards without authored via assignments.
     pub(crate) fn accepted_net_memberships(&self) -> crate::board::via_nets::Memberships {
+        self.accepted_net_memberships_with_aliases(|_, _, _, _| {})
+    }
+
+    /// Alias a saved identity to accepted copper only with unique, complete continuation evidence.
+    /// Before acceptance, a unique electrical row found by live endpoint identity suffices.
+    /// Report live names only for synthetic memberships, never for accepted continuations.
+    fn accepted_net_memberships_with_aliases(
+        &self,
+        mut synthetic: impl FnMut(uuid::Uuid, usize, Option<&str>, &BTreeSet<String>),
+    ) -> crate::board::via_nets::Memberships {
         let mut result = crate::board::via_nets::Memberships { names: self.board.local_nets.names().collect(), ..Default::default() };
         if self.net_registry.records.is_empty() {
             return result;
         }
         let Ok(graph) = Graph::build(self) else { return result };
-        let electrical = self.electrical_connectivity();
+        let electrical = self.borrowed_electrical_connectivity();
         let accepted = self.board.baseline.as_ref().map(|b| b.terminal_net_index());
         let active: BTreeMap<_, _> = self
             .net_registry
@@ -167,29 +218,31 @@ impl Project {
             if !matches!(record.state, super::State::Active {}) {
                 continue;
             }
-            let Some(network) = graph.network(&record.primary) else { continue };
-            let anchors = &graph.networks[network].anchors;
+            let Some(network) = graph.network(&record.primary).and_then(|index| graph.networks.get(index)) else { continue };
+            let anchors = &network.anchors;
             let raw: BTreeSet<_> = anchors
                 .iter()
-                .filter(|a| a.kind == AnchorKind::Terminal)
-                .filter_map(|a| {
-                    if let Some(accepted) = &accepted {
-                        accepted.get(&(a.object, a.terminal.as_str())).copied()
-                    } else {
-                        electrical.net_index_for_endpoint(endpoint(self, a)?)
-                    }
+                .filter_map(|a| match &accepted {
+                    Some(accepted) if a.kind == AnchorKind::Terminal => accepted.get(&(a.object, a.terminal.as_str())).copied(),
+                    Some(_) => None,
+                    None => electrical.overview_net_index(endpoint(self, a)?),
                 })
                 .collect();
             let alias = raw.first().copied().filter(|member| {
                 raw.len() == 1 && accepted.as_ref().is_none_or(|_| accepted_ids.get(member) == Some(&BTreeSet::from([Some(record.id)])))
             });
             let member = alias.unwrap_or(base + offset);
-            let name = anchors
-                .iter()
-                .find_map(|a| electrical.net_index_for_endpoint(endpoint(self, a)?))
+            let electrical_net = anchors.iter().find_map(|a| electrical.overview_net_index(endpoint(self, a)?));
+            let resolved_name = electrical_net
+                .and_then(|n| electrical.borrowed_net_name(n).map(str::to_owned))
+                .or_else(|| record.generated_number.map(super::numbering::name));
+            let display_name = electrical_net
                 .map(|n| electrical.net_name(n))
                 .unwrap_or_else(|| record.generated_number.map(super::numbering::name).unwrap_or_else(|| "Unresolved net".into()));
-            let name = alias.and_then(|n| self.board.baseline.as_ref()?.net_name(n)).unwrap_or(name);
+            let name = alias.and_then(|n| self.board.baseline.as_ref()?.net_name(n)).unwrap_or(display_name);
+            if alias.is_none() {
+                synthetic(record.id, member, resolved_name.as_deref(), &network.names);
+            }
             result.ids.insert(record.id, member);
             result.names.insert(member, name);
         }
