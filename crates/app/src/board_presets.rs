@@ -292,9 +292,9 @@ impl PcbApp {
                     .map_err(|error| error.to_string())
                     .and_then(|value| tracks.corner_radius.select(value))
             {
-                self.message = Some(format!("{TITLE}: {error}"));
-            } else if enabled && self.message.as_deref().is_some_and(|text| text.starts_with("Corner radius: ")) {
-                self.message = None;
+                routing_error(ui, view, "corner_radius", &mut self.message, Some(format!("{TITLE}: {error}")));
+            } else if enabled {
+                routing_error(ui, view, "corner_radius", &mut self.message, None);
             }
         }
     }
@@ -376,12 +376,8 @@ impl PcbApp {
             (PairSize::Radius, "Corner radius", "Differential pair corner radius", "pair_radius"),
         ];
         let unit = self.preferences.units;
-        let row = SizeRow {
-            view: self.views.active.id(),
-            unit,
-            enabled: !self.views.active.board.tracks.committing() && !self.views.active.board.tracks.pair.via_pending(),
-            compact,
-        };
+        let tracks = &self.views.active.board.tracks;
+        let row = SizeRow { view: self.views.active.id(), unit, enabled: !tracks.committing() && !tracks.pair.via_pending(), compact };
         let pair = &mut self.views.active.board.tracks.pair;
         for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
             let shown = units::edit_label(pair.size(size), unit);
@@ -393,7 +389,7 @@ impl PcbApp {
                 (&mut pair.editing[index], &mut pair.edited[index]),
             );
             if let Some(Err(error)) = entered.map(|value| value.and_then(|value| pair.select(size, value))) {
-                self.message = Some(format!("{title}: {error}"));
+                routing_error(ui, row.view, key, &mut self.message, Some(format!("{title}: {error}")));
             }
         }
     }
@@ -421,7 +417,7 @@ impl PcbApp {
                 (&mut group.editing[index], &mut group.edited[index]),
             );
             if let Some(Err(error)) = entered.map(|value| value.and_then(|value| group.select(size, value))) {
-                self.message = Some(format!("{title}: {error}"));
+                routing_error(ui, row.view, key, &mut self.message, Some(format!("{title}: {error}")));
             }
         }
     }
@@ -435,10 +431,28 @@ struct SizeRow {
     compact: bool,
 }
 
+// Several tools share field titles. Keep the originating field with its status text.
+fn routing_error(ui: &egui::Ui, view: ViewId, key: &str, message: &mut Option<String>, error: Option<String>) {
+    let id = egui::Id::unique("routing-field-error");
+    let owner = egui::Id::unique((view.0, key));
+    ui.data_mut(|data| {
+        if let Some(error) = error {
+            data.insert_temp(id, (owner, error.clone()));
+            *message = Some(error);
+        } else if let Some((field, text)) = data.get_temp::<(egui::Id, String)>(id)
+            && field == owner
+        {
+            if message.as_ref() == Some(&text) {
+                *message = None;
+            }
+            data.remove::<(egui::Id, String)>(id);
+        }
+    });
+}
 impl SizeRow {
     /// Draw one field with its title, accessible name and live target key. It shows `shown` until it is
     /// edited. Returns the length entered, or why the text is none, when the changed field is left.
-    /// Leaving the field clears a `message` it reported earlier, one that starts with its title;
+    /// Leaving the field clears a `message` it reported earlier;
     /// other notices stay.
     fn field(
         &self,
@@ -462,9 +476,7 @@ impl SizeRow {
             return None;
         }
         *editing = false;
-        if message.as_deref().is_some_and(|message| message.starts_with(&format!("{title}: "))) {
-            *message = None;
-        }
+        routing_error(ui, self.view, key, message, None);
         // Leaving a field as it was keeps following the rules, also when the display unit changed
         // while it had focus.
         (*edited && *text != shown).then(|| units::parse_length(text, self.unit).map_err(|error| error.to_string()))

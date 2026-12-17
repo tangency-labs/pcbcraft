@@ -15,30 +15,30 @@ use crate::{
 };
 use std::sync::Arc;
 
-const MM: i64 = 1_000_000;
+pub(in crate::board::track) const MM: i64 = 1_000_000;
 
 /// A point in whole nanometres.
-fn p(x_nm: i64, y_nm: i64) -> Point {
+pub(in crate::board::track) fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
 
 /// A board with a differential pair between two pairs of 0402 resistors, and a spare part.
-struct Fixture {
-    s: Session,
-    pair: Uuid,
-    layer: Uuid,
+pub(in crate::board::track) struct Fixture {
+    pub(in crate::board::track) s: Session,
+    pub(in crate::board::track) pair: Uuid,
+    pub(in crate::board::track) layer: Uuid,
     /// Start pads, positive then negative: pad 2 (the right pad) of the parts at (5, 5) mm and
     /// (5, 7) mm.
-    start: [Value; 2],
+    pub(in crate::board::track) start: [Value; 2],
     /// End pads, positive then negative: pad 1 (the left pad) of the parts at (25, 5) mm and
     /// (25, 7) mm.
-    end: [Value; 2],
+    pub(in crate::board::track) end: [Value; 2],
     /// The spare part's footprint ID, placed at (15, 15) mm, off every route below.
-    spare: String,
+    pub(in crate::board::track) spare: String,
 }
 
 /// Apply one command at the current revision.
-fn apply(s: &mut Session, command: &str, mut params: Value) {
+pub(in crate::board::track) fn apply(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
     s.apply(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
 }
@@ -47,7 +47,7 @@ fn apply(s: &mut Session, command: &str, mut params: Value) {
 /// terminal 1 of the part at (25, 5) mm (the positive net), and likewise one row lower at
 /// y = 7 mm (the negative net); both nets are promoted and saved as one differential pair. The
 /// spare part's terminal 1 joins terminal 1 of the part at (5, 5) mm on a third net.
-fn fixture() -> Fixture {
+pub(in crate::board::track) fn fixture() -> Fixture {
     fixture_on(2)
 }
 
@@ -117,13 +117,13 @@ fn fixture_on(layer_count: usize) -> Fixture {
 }
 
 /// A route request along `centerline` at 0.2 mm width and 0.2 mm gap, from the start pads.
-fn request(f: &Fixture, centerline: &[Point]) -> Value {
+pub(in crate::board::track) fn request(f: &Fixture, centerline: &[Point]) -> Value {
     json!({"pair":f.pair,"layer":f.layer,"centerline":centerline,"width_nm":200_000,"gap_nm":200_000,
         "start_positive":f.start[0],"start_negative":f.start[1]})
 }
 
 /// Run the command at the current revision and return its reply or the refusal text.
-fn route(s: &mut Session, mut params: Value) -> Result<Value, String> {
+pub(in crate::board::track) fn route(s: &mut Session, mut params: Value) -> Result<Value, String> {
     params["expected_revision"] = json!(s.revision());
     s.execute(ROUTE_PAIR, &params).map_err(|error| error.to_string())
 }
@@ -774,6 +774,35 @@ fn refuses_a_track_inside_its_net_class_edge_clearance() {
     assert_eq!(f.s.revision(), revision);
 }
 
+/// A route can turn straight back at a via pair and run back on the other layer: each track
+/// leaves its via on the same side as it came, so it runs under its own track, and the tracks
+/// never cross. Turning back without a via pair is still refused.
+#[test]
+fn turns_straight_back_at_a_via_pair() {
+    let mut f = fixture();
+    let [_, back] = [copper_layers(&f.s)[0], copper_layers(&f.s)[1]];
+    let centerline = [p(7 * MM, 6 * MM), p(15 * MM, 6 * MM), p(10 * MM, 6 * MM)];
+    let mut params = request(&f, &centerline);
+    params["layer_changes"] = json!([change(1, back)]);
+    let reply = route(&mut f.s, params).unwrap();
+    let report = &reply["route_pair"];
+    assert_eq!(report["vias"].as_array().map(Vec::len), Some(1));
+    let ys = |member: &str, section: usize| -> Vec<i64> {
+        let points: Vec<Point> = serde_json::from_value(report[member]["sections"][section]["points"].clone()).unwrap();
+        points.iter().map(|point| point.y_nm).collect()
+    };
+    for member in ["positive", "negative"] {
+        let (front, back) = (ys(member, 0), ys(member, 1));
+        let side = |y: i64| (y - 6 * MM).signum();
+        let coupled = |ys: &[i64]| ys.iter().copied().filter(|y| (y - 6 * MM).abs() < MM).map(side).collect::<Vec<_>>();
+        let sides: Vec<i64> = coupled(&front).into_iter().chain(coupled(&back)).filter(|side| *side != 0).collect();
+        assert!(sides.windows(2).all(|pair| pair[0] == pair[1]), "{member} stays on its side: {front:?} {back:?}");
+    }
+    let plain = request(&f, &centerline);
+    let refused = route(&mut f.s, plain).unwrap_err();
+    assert!(refused.contains("more than 90°"), "{refused}");
+}
+
 /// A centerline vertex as a `layer_changes` row: the via pair at `at` takes both tracks to `layer`.
 fn change(at: usize, layer: Uuid) -> Value {
     json!({"at": at, "layer": layer})
@@ -951,7 +980,7 @@ fn with_changes(f: &Fixture, centerline: &[Point], changes: Value, end: bool) ->
 }
 
 /// No via spans a layer that is not copper, a change must leave the current layer, a via
-/// pair needs the centerline to run straight on through it, and a change at the last point
+/// pair needs the centerline to run straight on or straight back through it, and a change at the last point
 /// cannot also fan out to end pads. Each is refused by name with the board unchanged.
 #[test]
 fn refuses_layer_changes_no_via_pair_can_make() {
@@ -1357,7 +1386,7 @@ fn an_unavailable_convergence_is_refused() {
     // Running on downwards, only the way with its 45° leg at the pad does not turn back.
     let (pad, join, onward) = (p(0, 0), p(3 * MM, MM), (0., -1.));
     let at_pads = fan_for("start", (pad, Some("pads")), join, onward, clear).unwrap();
-    assert!(geometry::converges_at_pad(&at_pads));
+    assert!(geometry::converges_at_pad(&at_pads, onward));
     let error = fan_for("start", (pad, Some("pair")), join, onward, clear).unwrap_err();
     assert!(error.to_string().contains("cannot converge next to the coupled run"), "{error}");
     let straight = fan_for("start", (pad, Some("pair")), p(3 * MM, 0), (1., 0.), clear).unwrap();
@@ -1410,4 +1439,12 @@ fn a_free_end_leaves_the_full_run_for_a_via_bend() {
         let arc = project.board.arcs.iter().find(|a| a.layer == back && ids.contains(&json!(a.id))).unwrap();
         assert!(((arc.radius_squared_nm2().unwrap() as f64).sqrt() - MM as f64).abs() < 3.);
     }
+}
+
+/// A diagonal coupled run converges at the pair when the fan leaves the pad diagonally.
+#[test]
+fn diagonal_run_classifies_convergence_relative_to_its_heading() {
+    let d = std::f64::consts::FRAC_1_SQRT_2;
+    let path = fan_for("start", (p(0, 0), Some("pair")), p(MM, 700_000), (d, d), |_| Ok(true)).unwrap();
+    assert_eq!(path[1], p(700_000, 700_000));
 }

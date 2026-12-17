@@ -461,3 +461,27 @@ fn rounding_only_fans_preserves_the_parallel_length() {
         }
     }
 }
+
+/// A large shared bend may replace most of each adjacent fan, beyond the short run.
+#[test]
+fn shared_bend_borrows_from_both_fans() {
+    let run = [p(0, 200_003), p(399_997, 200_003), p(399_997, 600_000)];
+    let full = [p(-10 * MM, 200_003), run[1], p(399_997, 10 * MM)];
+    let tracks = full
+        .windows(2)
+        .map(|leg| Track { id: crate::fresh_id().unwrap(), layer: Uuid::from_u128(1), locked: false, width_nm: 200_000, start: leg[0], end: leg[1] })
+        .collect();
+    let sharp = [lanes::Lane { tracks, shared: vec![0] }];
+    for radius in [5 * MM, 100_000] {
+        let rounded = lanes::round_lanes(&sharp, radius, false, |_, _| "lane".into()).unwrap();
+        let lane = &rounded[0];
+        let transfer = fan_consumed(&run, lane);
+        let expected = (radius - 399_997).max(0) as f64;
+        assert_eq!(transfer, [expected; 2]);
+        let parallel = geometry::path_length(&run) + transfer.iter().sum::<f64>() - lane.shared_saved_nm;
+        assert!(parallel > 0.);
+        if radius == 5 * MM {
+            assert_eq!(parallel.round() as i64, lane.arcs[0].length_nm().unwrap());
+        }
+    }
+}

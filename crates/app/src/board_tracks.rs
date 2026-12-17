@@ -503,6 +503,7 @@ impl State {
         }
     }
 
+    /// Draw a path with the reductions validated for these points and this radius.
     fn rounded(&self, points: &[Point], layers: &[&str], widths: Option<&[i64]>, tolerance_nm: f64) -> rounded::RoundedPath {
         let width = |index: usize| widths.map_or(self.width_nm, |widths| widths[index]);
         rounded::RoundedPath::new(points, layers, width, self.corner_radius.nm, self.known_corners(points), tolerance_nm)
@@ -1228,7 +1229,10 @@ fn route_target(
 fn leg(a: Point, b: Point, bend: planning::Bend) -> Vec<Point> {
     let (dx, dy) = (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
     let (adx, ady) = (dx.abs(), dy.abs());
-    if bend.posture.allows(a, b) || a == b {
+    if a == b {
+        return Vec::new();
+    }
+    if bend.posture.allows(a, b) {
         return vec![b];
     }
     if bend.posture == Posture::Orthogonal {
@@ -1503,7 +1507,7 @@ fn menu_anchor(response: &Response) -> Option<Pos2> {
 }
 
 /// Route on the active copper layer, or select tracks and vias when no tool owns input. While the
-/// pair tool is armed it takes over all of this input (see [`pair::interact`]). V drops a
+/// pair or track group tool is armed it owns input (see [`pair::interact`] and [`bundle::interact`]). V drops a
 /// via at the pointer and continues on the paired layer, reported through `switch_layer`.
 /// Release over chrome, stale input, disabled input or a hidden/changed layer never
 /// commits an unfinished route. Key requests (Delete, Enter, Backspace, `/`, V) are consumed every
@@ -2755,7 +2759,7 @@ fn pointer_over_canvas(response: &Response, position: Pos2) -> bool {
     response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
 }
 
-/// Request the preview of the armed tool, the pair tool's own when that is armed.
+/// The armed pair or track group tool owns its preview before single-track planning runs.
 /// Resolve requests before copper painting, keeping displaced originals and replacement
 /// paths in the same frame. Cold work stays in the bounded snapshot queue.
 pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardView<'_>, state: &mut State, active: Option<&str>) {
@@ -2934,13 +2938,16 @@ fn paint_draft_groups(
             let mut paths = lines(segments).into_iter().peekable();
             while let Some((first, line)) = paths.next() {
                 let last = paths.peek().map_or(end, |(next, _)| *next);
+                // At a sharp split the incoming span owns the cap. A rounded
+                // split ends at the tangent instead of the original vertex.
+                let cap_end = last + 1 == path.len() || line.last() == path.get(last);
                 pcbcraft_chrome::board::routing_path_section(
                     p,
                     line,
                     width_at(first),
                     Some(clearance),
                     color_of(layers[first]),
-                    [first == 0, last + 1 == path.len()],
+                    [first == 0, cap_end],
                 );
             }
         } else {
@@ -2962,14 +2969,10 @@ fn paint_draft_groups(
             let mut paths = lines(segments).into_iter().peekable();
             while let Some((first, line)) = paths.next() {
                 let last = paths.peek().map_or(end, |(next, _)| *next);
-                pcbcraft_chrome::board::routing_path_section(
-                    p,
-                    line,
-                    width_at(first),
-                    None,
-                    color_of(layers[first]),
-                    [first == 0, last + 1 == path.len()],
-                );
+                // At a sharp split the incoming span owns the cap. A rounded
+                // split ends at the tangent instead of the original vertex.
+                let cap_end = last + 1 == path.len() || line.last() == path.get(last);
+                pcbcraft_chrome::board::routing_path_section(p, line, width_at(first), None, color_of(layers[first]), [first == 0, cap_end]);
             }
         } else {
             for index in segments {

@@ -29,6 +29,14 @@ impl CornerRadius {
         (self.steps, self.scroll) = (0, 0.);
     }
 
+    /// Consume radius gestures while a dry run owns the clicked course.
+    pub(super) fn discard_input(&mut self, response: &Response) {
+        if response.contains_pointer() {
+            response.ctx.input_mut(|i| take_wheel(&mut i.events, &mut self.scroll));
+        }
+        self.forget_steps();
+    }
+
     /// Apply this frame's steps for a track of `width_nm`: those queued, and the wheel turned over
     /// the canvas with Alt held, which is taken from the input so it does not zoom too. The steps
     /// are round numbers in `unit` (see [`stepped`]). Returns what to show when the radius stepped.

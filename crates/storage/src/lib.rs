@@ -19,7 +19,7 @@ pub mod kicad;
 pub mod layout;
 pub mod library;
 pub mod recovery;
-pub use folder::{load, load_with_upgrade, save, trash_archived_folder};
+pub use folder::{RECOVERY_PENDING, load, load_with_upgrade, save, trash_archived_folder};
 #[cfg(test)]
 mod class_thermal_tests;
 #[cfg(test)]

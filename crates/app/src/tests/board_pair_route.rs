@@ -22,8 +22,8 @@ pub(super) fn p(x_nm: i64, y_nm: i64) -> Point {
 /// Promote the net joining both parts' `terminal` pins and return its persistent ID. A
 /// connectivity edit in a project with a board already gives every meaningful net a record
 /// (generated net names), so `nets::PROMOTE` is usually a no-op here; the ID is read from the
-/// registry's `nets` row whose identity anchor is that terminal. Both parts join pin to pin, so
-/// the token alone picks the net.
+/// registry's `nets` row whose identity anchor is that terminal. The component ID and terminal token
+/// together identify the anchor.
 fn promote(h: &mut Harness<'_, PcbApp>, symbol: &str, terminal: &str) -> String {
     let revision = h.state().session.revision();
     h.state_mut().run(nets::PROMOTE, &json!({"anchor":{"symbol":symbol,"terminal":terminal},"expected_revision":revision}));
@@ -232,7 +232,8 @@ fn pair_preview_tracks_match_the_command_dry_run() {
     let request = pair.requested().unwrap().clone();
     let [positive, negative] = pair.preview_tracks().unwrap().map(<[Point]>::to_vec);
     assert_eq!(request["dry_run"], true);
-    let line = json!([p(0, -1_270_000), stub(&h), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, 0)]);
+    // Square to the end pads, centred on them, before the tracks split.
+    let line = json!([p(0, -1_270_000), stub(&h), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, -1_650_000), p(PITCH, -1_200_000)]);
     assert_eq!(request["centerline"], line, "the centerline starts where the pair joins");
     assert_eq!(request["end_positive"], json!({"footprint":right,"pad":"1"}), "the far partner pad is on the positive net");
     assert_eq!(request["end_negative"], json!({"footprint":right,"pad":"2"}));
@@ -378,7 +379,7 @@ fn pair_commit_equals_the_mcp_route_pair_result() {
     let params = json!({
         "pair": project.differential_pairs()[0].id,
         "layer": h.state().views.active.board.active_layer,
-        "centerline": [p(0, -1_270_000), stub(&h), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, 0)],
+        "centerline": [p(0, -1_270_000), stub(&h), p(0, -2_540_000), p(PITCH, -2_540_000), p(PITCH, -1_650_000), p(PITCH, -1_200_000)],
         "width_nm": width, "gap_nm": gap,
         "start_positive": {"footprint":left,"pad":"2"}, "start_negative": {"footprint":left,"pad":"1"},
         "end_positive": {"footprint":right,"pad":"1"}, "end_negative": {"footprint":right,"pad":"2"},
@@ -529,7 +530,13 @@ fn a_pad_of_another_net_explains_why_the_pair_cannot_end_there() {
     h.hover_at(pos);
     h.run();
     h.key_press(Key::V);
-    h.run();
+    for _ in 0..300 {
+        h.run();
+        if !h.state().views.active.board.tracks.pair.via_pending() {
+            break;
+        }
+    }
+    assert!(!h.state().views.active.board.tracks.pair.via_pending());
     assert_eq!(h.state().message, None);
     assert_eq!(marked(&h), []);
     h.key_press(Key::Backspace);
@@ -691,6 +698,27 @@ fn via_pair_at(h: &mut Harness<'_, PcbApp>, point: Point) {
     h.run();
     h.key_press(Key::V);
     h.run_steps(40);
+}
+
+/// After **V**, a pointer behind the via pair, off to one side, routes straight back on the other
+/// layer: the point moves onto the line and the preview shows the via pair and both tracks.
+#[test]
+fn a_pointer_behind_a_via_pair_routes_straight_back() {
+    let mut h = pair_board(true);
+    start_pair(&mut h);
+    click_board(&mut h, p(0, -1_270_000));
+    click_board(&mut h, p(0, -5_080_000));
+    via_pair_at(&mut h, p(0, -7_620_000));
+    hover_until_previewed(&mut h, p(400_000, -3_810_000));
+    let pair = &h.state().views.active.board.tracks.pair;
+    assert_eq!(pair.preview_vias().map(<[Point]>::len), Some(2), "{:?}", h.state().views.active.board.tracks.preparation_status());
+    let request = pair.requested().unwrap();
+    let centerline: Vec<Point> = serde_json::from_value(request["centerline"].clone()).unwrap();
+    assert!(centerline.last().unwrap().y_nm > -7_620_000, "return leg must extend beyond the vias: {centerline:?}");
+    let via = centerline.iter().position(|at| *at == p(0, -7_620_000)).unwrap();
+    assert_eq!(centerline[via + 1].x_nm, 0, "leave the via straight back: {centerline:?}");
+    assert!(centerline[via + 1].y_nm > centerline[via].y_nm);
+    assert_eq!(centerline.last(), Some(&p(508_000, -3_810_000)), "then reach the snapped pointer");
 }
 
 /// Board vias as `(centre, diameter, drill)`, sorted, for comparing two routes.

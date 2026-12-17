@@ -133,17 +133,23 @@ pub(crate) fn check_segments(points: &[Point], steps: impl Fn(usize) -> bool) ->
 
 /// Check the course of a centerline before offsetting it. Refuses a turn sharper than 90° at an
 /// interior point, and a centerline that crosses or touches itself between non-adjacent segments.
-/// The offending points are named by their `numbers`. A straight-through interior point is accepted.
-pub(crate) fn check_turns(points: &[Point], numbers: &[usize]) -> Result<(), String> {
+/// At the points in `vias`, increasing indices where a via pair takes the route to another layer,
+/// the centerline may also turn straight back, and segments on different layers, as the via points
+/// divide them, may cross. The offending points are named by their `numbers`. A straight-through
+/// interior point is accepted.
+pub(crate) fn check_turns(points: &[Point], numbers: &[usize], vias: &[usize], layers: &[uuid::Uuid]) -> Result<(), String> {
     for (index, triple) in points.windows(3).enumerate() {
-        if dot(direction(triple[0], triple[1]), direction(triple[1], triple[2])) < -1e-9 {
+        let turn = dot(direction(triple[0], triple[1]), direction(triple[1], triple[2]));
+        if turn < -1e-9 && !(vias.contains(&(index + 1)) && turns_back(triple[0], triple[1], triple[2])) {
             return Err(format!("the centerline turns by more than 90° at point {}; use 45° or 90° turns", numbers[index + 1]));
         }
     }
+    // The layer of segment `index`, which starts at point `index`, counted in via pairs passed.
+    let layer = |index: usize| layers.get(vias.partition_point(|via| *via <= index));
     let segments = points.len().saturating_sub(1);
     for first in 0..segments {
         for second in first + 2..segments {
-            if segments_meet(points[first], points[first + 1], points[second], points[second + 1]) {
+            if layer(first) == layer(second) && segments_meet(points[first], points[first + 1], points[second], points[second + 1]) {
                 return Err(format!("the centerline crosses or touches itself at segments {} and {}", numbers[first], numbers[second]));
             }
         }
@@ -156,7 +162,7 @@ pub(crate) fn check_turns(points: &[Point], numbers: &[usize]) -> Result<(), Str
 #[cfg(test)]
 pub(crate) fn check_centerline(points: &[Point]) -> Result<(), String> {
     check_segments(points, |_| false)?;
-    check_turns(points, &(0..points.len()).collect::<Vec<_>>())
+    check_turns(points, &(0..points.len()).collect::<Vec<_>>(), &[], &[])
 }
 
 /// One offset track, or why the pitch does not fit a bend.
@@ -193,6 +199,11 @@ pub(crate) fn offset(points: &[Point], side: Side, half_pitch_nm: f64) -> Offset
 /// Whether the centerline runs straight on through `b`, from `a` to `c`.
 pub(crate) fn runs_straight(a: Point, b: Point, c: Point) -> bool {
     dot(direction(a, b), direction(b, c)) > 1. - 1e-9
+}
+
+/// Whether the line from `a` through `b` to `c` turns straight back at `b`.
+pub(crate) fn turns_back(a: Point, b: Point, c: Point) -> bool {
+    dot(direction(a, b), direction(b, c)) < -1. + 1e-9
 }
 
 /// The indices of the points of a checked centerline (see [`check_turns`]) where it turns, with
@@ -299,7 +310,7 @@ pub(crate) fn via_at(track_end: Point, d: Vector, side: Side, spread_nm: i64) ->
 /// How each vertex moves for every nanometre a track is offset to the left: along the normal at
 /// the two ends, and to the mitre point `(n1 + n2) / (1 + n1·n2)` in between, which stays the
 /// same distance from both adjacent segments' lines.
-fn mitres(points: &[Point]) -> Vec<Vector> {
+pub(crate) fn mitres(points: &[Point]) -> Vec<Vector> {
     let normals: Vec<Vector> = points.windows(2).map(|pair| left_normal(direction(pair[0], pair[1]))).collect();
     (0..points.len())
         .map(|index| match (index.checked_sub(1).map(|i| normals[i]), normals.get(index)) {
@@ -325,7 +336,7 @@ pub(crate) struct Tight {
 
 /// Check that every segment of a track `left` nanometres to the left of `points` keeps at least
 /// `least` nanometres along its centerline segment's direction, more than rounding can take away.
-fn check_bends(points: &[Point], mitres: &[Vector], left: f64, least: f64) -> Result<(), Tight> {
+pub(crate) fn check_bends(points: &[Point], mitres: &[Vector], left: f64, least: f64) -> Result<(), Tight> {
     for (segment, pair) in points.windows(2).enumerate() {
         let length = distance(pair[0], pair[1]);
         let step = (mitres[segment + 1].0 - mitres[segment].0, mitres[segment + 1].1 - mitres[segment].1);
@@ -546,9 +557,10 @@ pub(crate) fn fan(pad: Point, join: Point, onward: Vector) -> Option<Vec<Point>>
     fans(pad, join, onward).into_iter().next()
 }
 
-/// Whether `way`, a fan from [`fans`], takes its 45° leg next to the pad: its first leg is diagonal.
-pub(crate) fn converges_at_pad(way: &[Point]) -> bool {
-    way.len() == 3 && way[1].x_nm != way[0].x_nm && way[1].y_nm != way[0].y_nm
+/// Whether `way`, a fan from [`fans`], takes its 45° leg next to the pad: its first leg is at 45° to the coupled run.
+pub(crate) fn converges_at_pad(way: &[Point], onward: Vector) -> bool {
+    let diagonal = onward.0.abs() > 0.5 && onward.1.abs() > 0.5;
+    way.len() == 3 && ((way[1].x_nm != way[0].x_nm && way[1].y_nm != way[0].y_nm) != diagonal)
 }
 
 /// Every way [`fan`] can take, best first: the one it takes, then the other order of its legs if
@@ -591,3 +603,12 @@ pub(crate) fn fan_with(pad: Point, join: Point, onward: Vector, late: bool) -> O
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn returning_to_the_same_copper_layer_rechecks_earlier_runs() {
+    let points = [0, 100, 30, 80].map(|x_nm| Point { x_nm, y_nm: 0 });
+    let [front, back, inner] = [1, 2, 3].map(uuid::Uuid::from_u128);
+    let check = |end| check_turns(&points, &[0, 1, 2, 3], &[1, 2], &[front, back, end]);
+    assert!(check(front).is_err());
+    assert!(check(inner).is_ok());
+}

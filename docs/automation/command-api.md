@@ -150,7 +150,10 @@ Without references or unevaluated keywords, the rules are:
   where loosening it refuses calls), a property added to an object that
   accepted unknown names (a call may already pass that name with another
   value), a changed `prefixItems` length or a tightened child, any `oneOf`
-  change (a value may then match two alternatives), any
+  change (a value may then match two alternatives) unless no value can match
+  two of them: `null` beside one other type, or objects told apart by a
+  required text `const`, alone or beside one `null` arm, compare as ordinary
+  schemas, so appending such an object is compatible, any
   change under a keyword compared as a whole (`not`, `allOf`, `$ref`, `if`,
   `then`, `else`, `patternProperties`, `dependentRequired`,
   `dependentSchemas`, `dependencies`), and any change under a keyword without

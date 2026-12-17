@@ -75,14 +75,26 @@ pub(in crate::board) fn round_route(
     candidate: &Project,
     route: &[Uuid],
     radius_nm: i64,
+    reserve_guide: bool,
     query: Option<Arc<ClearanceQuery>>,
 ) -> Result<(Option<Project>, RouteCorners), CommandError> {
     let mut result = RouteCorners::default();
     let segments = route_segments(candidate, route);
     let mut corners = corners(&segments, &mut result.reduced);
 
+    corners.retain(|c| {
+        if check_radius(c.width_nm, radius_nm as f64, Some(c.at)).is_ok() {
+            return true;
+        }
+        result.reduced.push((c.outgoing.0, c.at, 0));
+        false
+    });
     if corners.is_empty() {
+        result.reduced.sort_unstable_by_key(|entry| entry.0);
         return Ok((None, result));
+    }
+    if !candidate.board.teardrops.is_empty() {
+        return Err(CommandError::Unavailable(crate::board::teardrop::UNSUPPORTED.into()));
     }
     let own: BTreeSet<String> = route.iter().map(Uuid::to_string).collect();
     let query = query.ok_or_else(|| CommandError::Unavailable("Missing rounded route contacts".into()))?;
@@ -96,8 +108,21 @@ pub(in crate::board) fn round_route(
             true
         }
     });
-    let largest = fitting_radii(&segments, &corners, radius_nm);
-    let capacity = crate::board::arc::MAX_ARCS.saturating_sub(candidate.board.arcs.len());
+    // A branch along a shared leg can rule out even the smallest arc. Release
+    // that bend's share before sizing its neighbors, as for held vertices.
+    let mut largest = fitting_radii(&segments, &corners, radius_nm);
+    let mut blocked = BTreeSet::new();
+    for (corner, &limit) in corners.iter().zip(&largest) {
+        if limit > 0 && limit < radius_nm && surroundings.largest_arc(corner, &segments, limit)?.is_none() {
+            blocked.insert(corner.outgoing.0);
+            result.reduced.push((corner.outgoing.0, corner.at, 0));
+        }
+    }
+    if !blocked.is_empty() {
+        corners.retain(|c| !blocked.contains(&c.outgoing.0));
+        largest = fitting_radii(&segments, &corners, radius_nm);
+    }
+    let capacity = crate::board::arc::MAX_ARCS.saturating_sub(candidate.board.arcs.len() + usize::from(reserve_guide));
     let mut planned: Vec<Planned> = Vec::new();
     for (corner, largest) in corners.iter().zip(largest) {
         let plan = if planned.len() < capacity { surroundings.largest_arc(corner, &segments, largest)? } else { None };
@@ -258,6 +283,7 @@ impl<'a> Surroundings<'a> {
     }
 
     /// A third endpoint holds this corner on its own layer. Layerless vias count on every layer.
+    /// Held corners stay sharp and leave the tangent budget available to adjacent bends.
     fn held(&self, corner: &Corner) -> bool {
         // The corner's own two segments end here; anything else that does holds the corner.
         let held = |(at, layer): &&(Point, Option<Uuid>)| *at == corner.at && layer.is_none_or(|layer| layer == corner.layer);
@@ -282,7 +308,7 @@ impl<'a> Surroundings<'a> {
         }
         // Clearance does not shrink steadily with the radius: copper can block a middle radius
         // while a larger arc passes beside it. So the radius steps down from the largest by a
-        // sixth at a time, and the first one that fits is then refined towards the step above it.
+        // fixed interval, then refines the first fit toward the previous sample.
         let chord = super::super::fabrication::MIN_ARC_CHORD_NM as f64;
         let minimum = (chord / (2. * (corner.deflection() / 2.).sin())).ceil() as i64;
         let smallest = minimum.max((corner.width_nm + 1) / 2);
@@ -294,7 +320,13 @@ impl<'a> Surroundings<'a> {
         let step = (largest - smallest - 1) / RADIUS_BANDS + 1;
         let mut high = largest;
         while high > smallest {
-            let mut low = (high - step).max(smallest);
+            // Shallow turns can fail the minimum export chord at the width limit but
+            // touch a branch by the next uniform sample. Subdivide this last band.
+            let mut low = if high - smallest <= step && high - smallest > 1 && plan(smallest)?.is_none() {
+                smallest + (high - smallest) / 2
+            } else {
+                (high - step).max(smallest)
+            };
             if let Some(mut best) = plan(low)? {
                 for _ in 0..SEARCH_STEPS {
                     if high - low < 2 {

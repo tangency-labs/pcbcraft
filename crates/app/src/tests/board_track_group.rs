@@ -180,6 +180,7 @@ fn enter_while_a_click_waits_finishes_after_it() {
     pick_left(&mut h);
     let revision = h.state().session.revision();
     let pos = at(&h, p(0, -2_540_000));
+    h.state_mut().views.active.board.tracks.bundle.hold_click = true;
     // Stepped by hand: `run` would keep repainting until the dry run answered.
     h.hover_at(pos);
     h.run_steps(1);
@@ -189,6 +190,8 @@ fn enter_while_a_click_waits_finishes_after_it() {
     h.run_steps(1);
     assert!(group(&h).fixed_centerline().1, "the click still waits for its dry run");
     h.key_press(Key::Enter);
+    h.run_steps(1);
+    h.state_mut().views.active.board.tracks.bundle.hold_click = false;
     published(&mut h, revision);
     assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1));
 }
@@ -314,4 +317,57 @@ fn an_open_chooser_keeps_the_group() {
     egui::Popup::close_all(&h.ctx);
     h.run();
     assert_eq!(group(&h).progress(), (2, true));
+}
+
+/// A group routed from both sides meets in the middle: tracks at about the same distance run straight
+/// into the open ends of the first half, and others spread to them and end exactly on them.
+#[test]
+fn a_group_routed_from_both_sides_meets_in_the_middle() {
+    let mut h = armed();
+    let [left, right] = [0, PITCH].map(|x| footprint_at(&h, x));
+    let (middle, line) = (PITCH / 2, -2_547_300);
+    let gap = {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().effective_rules().values.clearance_nm
+    };
+    let half = json!({
+        "layer": h.state().views.active.board.active_layer, "centerline": [p(0, 0), p(0, line), p(middle, line)], "gap_nm": gap,
+        "starts": [{"footprint":left,"pad":"1"}, {"footprint":left,"pad":"2"}],
+        "expected_revision": h.state().session.revision(),
+    });
+    h.state_mut().run(ROUTE_BUNDLE, &half);
+    assert_eq!(h.state().message, None);
+    h.run();
+    let ends = |h: &Harness<'_, PcbApp>| -> Vec<Point> {
+        tracks(h).iter().flat_map(|track| [track.start, track.end]).filter(|end| (end.x_nm - middle).abs() < 10).collect()
+    };
+    assert_eq!(ends(&h).len(), 2);
+    for (gap_nm, radius_nm) in [(gap, 0), (gap, 300_000), (gap * 2, 0), (gap * 2, 300_000)] {
+        let case = format!("gap {gap_nm}, radius {radius_nm}");
+        let revision = h.state().session.revision();
+        let tool = &mut h.state_mut().views.active.board.tracks.bundle;
+        tool.select(Size::Gap, gap_nm).unwrap();
+        tool.select(Size::Radius, radius_nm).unwrap();
+        for number in ["1", "2"] {
+            let pad = pad_center(&h, &right, number);
+            click_board(&mut h, pad);
+            assert_eq!(h.state().message, None, "{case}");
+        }
+        click_board(&mut h, p(PITCH, -2_540_000));
+        assert_eq!(group(&h).progress(), (2, true), "{case}");
+        let beside = p(middle + 50_000, line + 40_000);
+        previewed(&mut h, beside);
+        click_board(&mut h, beside);
+        published(&mut h, revision);
+        assert_eq!((h.state().message.clone(), h.state().session.revision()), (None, revision + 1), "{case}");
+        let met = ends(&h);
+        assert_eq!(met.len(), 4, "{case}");
+        for end in &met {
+            let near = met.iter().filter(|other| (other.x_nm - end.x_nm).abs() <= 3 && (other.y_nm - end.y_nm).abs() <= 3);
+            assert_eq!(near.count(), 2, "{case}: each new track ends on an old one: {met:?}");
+        }
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(ends(&h).len(), 2, "{case}");
+    }
 }

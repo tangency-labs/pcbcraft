@@ -78,7 +78,7 @@ pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
-    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -387,6 +387,8 @@ enum ParamKind {
     PageLimit,
     /// Places listed at one label by page references.
     PageReferenceLimit,
+    /// How `schematic.export_pdf` colours the page.
+    PrintStyle,
     /// Serialized byte budget of one page's records.
     PageBytes,
     /// A board box `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` that selects fill islands.
@@ -400,7 +402,7 @@ enum ParamKind {
     BoardDrawingText,
     BoardDrawingCode,
     DrawingId,
-    /// Corner treatment style for closed outline editing (`chamfer`; extensible to future styles).
+    /// Corner treatment style for closed outline editing (`chamfer` or `round`).
     OutlineCornerStyle,
     /// Positive corner distance/size in integer nanometres.
     OutlineCornerSize,
@@ -441,8 +443,12 @@ enum ParamKind {
     MatchingReference,
     /// One matching-group member object, net or path.
     MatchingMember,
+    /// One matching-group pair member object.
+    MatchingPairMember,
     /// A matching-group length tolerance; its sign and bound are checked by the command.
     MatchingTolerance,
+    /// An optional matching-group intra-pair skew limit, or null; its sign and bound are checked by the command.
+    MatchingPairSkew,
     TrackReplacements,
     ViaMoves,
     AlignMode,
@@ -792,6 +798,7 @@ impl ParamKind {
             }
             Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
             Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
+            Self::PrintStyle => json!({"type":"string","enum":schematic_pdf::PrintStyle::ALL.map(|(_, name)| name)}),
             Self::PageReferenceLimit => json!({"type":"integer","minimum":page_references::LIMITS.start(),"maximum":page_references::LIMITS.end()}),
             Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
@@ -825,13 +832,13 @@ impl ParamKind {
             }
             Self::BoardDrawingCode => board::drawing::code::schema(),
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
-            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer"]}),
+            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer","round"]}),
             Self::CircularGuide => board::circular_guide::address_schema(),
             Self::CircularRoutePrefix => {
                 let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
                 let mut schema = route.parameter_schema(Some("expected_revision"));
                 if let Some(properties) = schema["properties"].as_object_mut() {
-                    for name in ["board", "expected_revision", "dry_run", "remove_loops", "corner_radius_nm"] {
+                    for name in ["board", "expected_revision", "dry_run", "remove_loops"] {
                         properties.remove(name);
                     }
                 }
@@ -862,7 +869,9 @@ impl ParamKind {
             Self::MatchingMembers => board::matching_groups::members_schema(),
             Self::MatchingReference => board::matching_groups::reference_schema(),
             Self::MatchingMember => board::matching_groups::member_schema(),
+            Self::MatchingPairMember => board::matching_groups::pair_member_schema(),
             Self::MatchingTolerance => board::matching_groups::tolerance_schema(),
+            Self::MatchingPairSkew => board::matching_groups::pair_skew_schema(),
             Self::PreviousRoute => {
                 let mut schema = board::track::path_schema();
                 schema["minItems"] = json!(0);
@@ -1618,6 +1627,8 @@ impl ParamKind {
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
             Self::PageReferenceLimit if value.as_u64().and_then(|n| u8::try_from(n).ok()).is_some_and(|n| page_references::LIMITS.contains(&n)) => Ok(()),
             Self::PageReferenceLimit => Err("must be a whole number from 1 to 20"),
+            Self::PrintStyle if value.as_str().and_then(schematic_pdf::PrintStyle::parse).is_some() => Ok(()),
+            Self::PrintStyle => Err("must be monochrome or color"),
             Self::RouteQualityLimit if value.as_u64().is_some_and(|n| (1..=board::route_quality::MAX_LIMIT as u64).contains(&n)) => Ok(()),
             Self::RouteQualityLimit => Err("must be a whole number from 1 to 500"),
             Self::ArcTracks => {
@@ -1635,7 +1646,9 @@ impl ParamKind {
             Self::MatchingMembers => board::matching_groups::validate_members_param(value),
             Self::MatchingReference => board::matching_groups::validate_reference_param(value),
             Self::MatchingMember => board::matching_groups::validate_member_param(value),
+            Self::MatchingPairMember => board::matching_groups::validate_pair_member_param(value),
             Self::MatchingTolerance => board::matching_groups::validate_tolerance_param(value),
+            Self::MatchingPairSkew => board::matching_groups::validate_pair_skew_param(value),
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
                 .map_err(|_| "must contain complete zone options")
                 .and_then(|options| options.validate().map_err(|_| "zone option values are out of range")),
@@ -1910,9 +1923,9 @@ impl ParamKind {
                 .map_err(|_| "must contain a code's symbology, content and module_nm, with supported settings"),
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
-            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer)"),
+            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer or round)"),
             Self::CircularRoutePrefix => {
-                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops", "corner_radius_nm"].iter().any(|name| value.get(name).is_some()) {
+                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops"].iter().any(|name| value.get(name).is_some()) {
                     return Err("must be an ordinary route prefix scoped by the outer board and revision");
                 }
                 {
@@ -2230,7 +2243,8 @@ impl Command {
     /// Zone commands add their whole-object layer selector: exactly one of `layer` or `layers`
     /// when adding, at most one when editing.
     /// `pcb.tune_track_length` takes `add_length_nm` alone, `target_length_nm` with `target`
-    /// (and optional `from`/`to`), or `group` with `member`.
+    /// (and optional `from`/`to`), or `group` with `member`. `pcb.tune_pair_length` takes
+    /// `add_length_nm` alone, `target_length_nm` alone, or `group` with `member`.
     /// `pcb.route_pair` takes both end pads or neither.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     fn parameter_schema(&self, omit: Option<&str>) -> Value {
@@ -2315,6 +2329,8 @@ impl Command {
         if self.id == ADD_TRACKS {
             schema["if"] = json!({"required":["segment_widths_nm"]});
             schema["then"] = board::track::segment_width_arity_schema();
+            // Preparation enforces the documented loop-removal exclusion. Adding a top-level
+            // negation here would break the published contract and leak into circular prefixes.
         }
         if self.id == ROUTE_PAIR {
             // End pads fan out both tracks or neither.
@@ -2333,6 +2349,17 @@ impl Command {
             ]);
             // A measured span names both pads or neither.
             schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
+        }
+        if self.id == TUNE_PAIR_LENGTH {
+            // An added length, a target for the pair's mean length, or a matching group with the
+            // pair's member tuned to its target.
+            let (add, target) = (json!({"required": ["add_length_nm"]}), json!({"required": ["target_length_nm"]}));
+            let group = ["group", "member"].map(|key| json!({"required": [key]}));
+            schema["oneOf"] = json!([
+                {"required": ["add_length_nm"], "not": {"anyOf": [&target, &group[0], &group[1]]}},
+                {"required": ["target_length_nm"], "not": {"anyOf": [&group[0], &group[1], &add]}},
+                {"required": ["group", "member"], "not": {"anyOf": [&target, &add]}}
+            ]);
         }
         schema
     }
@@ -2429,7 +2456,7 @@ const MATCHING_GROUP_NAME: Param =
 const MATCHING_GROUP_MEMBERS: Param = Param {
     required: true,
     name: "members",
-    summary: "Two to 128 distinct members, each {\"kind\":\"net\",\"net\":<persistent net UUID>}",
+    summary: "Two to 128 distinct members, each {\"kind\":\"net\",\"net\":<persistent net UUID>}, {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>} or {\"kind\":\"pair\",\"pair\":<differential pair UUID>}",
     kind: ParamKind::MatchingMembers,
 };
 const MATCHING_GROUP_REFERENCE: Param = Param {
@@ -2443,6 +2470,12 @@ const MATCHING_GROUP_TOLERANCE: Param = Param {
     name: "tolerance",
     summary: "absolute: longest minus shortest member; relative_to_reference: each member against the reference; length_nm from 1 nm to 1 m",
     kind: ParamKind::MatchingTolerance,
+};
+const MATCHING_GROUP_PAIR_SKEW: Param = Param {
+    required: false,
+    name: "max_pair_skew_nm",
+    summary: "Optional largest |positive minus negative| skew each pair member may have, 1 nm to 1 m; omit or null for none",
+    kind: ParamKind::MatchingPairSkew,
 };
 const MATCHING_GROUP_DRY_RUN: Param =
     Param { required: false, name: "dry_run", summary: "Validate the same edit and report it without publishing", kind: ParamKind::Flag };
@@ -4353,16 +4386,16 @@ const CATALOG: &[Command] = &[
     Command {
         id: EDIT_OUTLINE_CORNERS,
         title: "Edit Outline Corners",
-        summary: "Edit corners of one closed outline drawing. Applies a corner treatment (currently chamfer) to selected or all straight corners, producing ordinary straight segments in one undo step; dry_run previews vertices without changing history.",
+        summary: "Chamfer or round selected or all straight corners on a closed drawing in one undo step. Round uses tangent arcs on Board Outline. dry_run previews points and arcs.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "drawing", required: true, summary: "Drawing UUID of a closed outline chain from inspection", kind: ParamKind::DrawingId },
-            Param { name: "style", required: true, summary: "Corner treatment style (chamfer)", kind: ParamKind::OutlineCornerStyle },
+            Param { name: "style", required: true, summary: "Corner treatment style (chamfer or round)", kind: ParamKind::OutlineCornerStyle },
             Param {
                 name: "size_nm",
                 required: true,
-                summary: "Positive cut distance in integer nanometers along each adjoining edge",
+                summary: "Positive chamfer distance or round radius in nanometers",
                 kind: ParamKind::OutlineCornerSize,
             },
             Param {
@@ -4702,7 +4735,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_TRACKS,
         title: "Route Track",
-        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`, and with `corner_radius_nm` the new arcs as `arc_ids`.",
+        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`, and with `corner_radius_nm` the new arcs as `arc_ids`. Omit `corner_radius_nm` when `remove_loops` is true.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -4956,7 +4989,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "member",
                 required: false,
-                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path",
+                summary: "The group's member to tune, as stored: {\"kind\":\"net\",\"net\":<uuid>} or {\"kind\":\"path\",\"from\":<pad>,\"to\":<pad>}; the track must be on its measured path. A pair member is refused; tune it with pcb.tune_pair_length",
                 kind: ParamKind::MatchingMember,
             },
             Param {
@@ -5016,9 +5049,97 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: TUNE_PAIR_LENGTH,
+        title: "Tune Differential Pair Length",
+        summary: "Meander both tracks of one straight differential-pair run together, keeping the pair's gap through every corner, to add a set length, bring the pair's mean length (as matching groups measure a pair member) to a target, or bring the pair's matching-group member to its group's target, in one undo step through pcb.replace_track_path. The two tracks must be parallel segments of the pair's positive and negative nets on one layer at one width, side by side; the meander is planned on their centerline and adds no skew beyond grid rounding. Refused with the board unchanged if the tracks do not form one coupled run, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge (the object named). Reports the bumps, each track's added length, the added skew and, for a target, both sides' lengths and skew before and after; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "pair", required: true, summary: "UUID of a saved differential pair from net inspection", kind: ParamKind::PairId },
+            Param {
+                name: "positive_track",
+                required: true,
+                summary: "UUID of the straight track segment of the pair's positive net to tune",
+                kind: ParamKind::TrackId,
+            },
+            Param {
+                name: "negative_track",
+                required: true,
+                summary: "UUID of the straight track segment of the pair's negative net beside it, parallel, on the same layer and at the same width",
+                kind: ParamKind::TrackId,
+            },
+            Param {
+                name: "add_length_nm",
+                required: false,
+                summary: "Length to add to each track in integer nanometers; give exactly one of this, target_length_nm and group",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "target_length_nm",
+                required: false,
+                summary: "Mean routed length of the pair's two sides to reach in integer nanometers, each side measured between its two pads; give exactly one of this, add_length_nm and group",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "group",
+                required: false,
+                summary: "Matching group UUID whose target, as pcb.matching_group_report computes it, the pair is tuned to; give with member instead of add_length_nm or target_length_nm",
+                kind: ParamKind::ClassId,
+            },
+            Param {
+                name: "member",
+                required: false,
+                summary: "The pair's member of the group, as stored: {\"kind\":\"pair\",\"pair\":<uuid>} for the same pair",
+                kind: ParamKind::MatchingPairMember,
+            },
+            Param {
+                name: "amplitude_max_nm",
+                required: true,
+                summary: "Largest bump height, pair centerline to bump centerline, in integer nanometers; a cap for the spread layout",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "amplitude_min_nm",
+                required: false,
+                summary: "Smallest bump height; omitted, and never less than, the pair's copper width (two widths plus the gap) plus spacing plus one corner cut",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "spacing_nm",
+                required: false,
+                summary: "Edge-to-edge gap between neighbouring legs of the meander, outer track to outer track; omitted uses the larger, over the pair's two nets, of the clearance rule between the net and itself and three track widths",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "chamfer_nm",
+                required: false,
+                summary: "Length of each 45-degree corner cut along the centerline's legs, 1 nm to half of the pair's copper width plus spacing; omitted uses half",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "side",
+                required: false,
+                summary: "Side bumps rise on, looking along the positive track from its start point to its end point on screen (y down): left (default), right or both alternating, starting left",
+                kind: ParamKind::MeanderSide,
+            },
+            Param {
+                name: "layout",
+                required: false,
+                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the run; packed: the fewest bumps up to amplitude_max_nm, packed in the middle",
+                kind: ParamKind::MeanderLayout,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, check and report both meandered tracks without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: ROUTE_PAIR,
         title: "Route Differential Pair",
-        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in up to three 45-degree or straight segments. At each layer_changes vertex both tracks step out at 45 degrees to a through via pair placed symmetrically about the centerline, at least a via diameter plus the pair's clearance apart, and continue on the new layer. corner_radius_nm rounds those bends into concentric arcs, so the gap stays constant through them, and the steps at pads and vias into arcs of at most that radius. A segment in sideways_steps shifts the route sideways and keeps its direction, with two opposite arcs that turn less than 45 degrees when the shift is small. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch or has no room for the corner radius, a layer change is not on a straight run, has too little room for its via pitch or goes to a layer no via spans, or any track or via would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths, via pairs with their span and barrel length, and each net's routed length as pcb.measure_routes measures it, skew counting via barrels; dry_run changes nothing.",
+        summary: "Route both tracks of a saved differential pair along one centerline in one undo step. The centerline runs at multiples of 45 degrees with turns of at most 90 degrees except for straight reversals at via pairs; the tracks are offset either side of it at width plus gap center to center, mitred at bends so the gap stays constant, and each joins its start pad (and optional end pad) in up to three 45-degree or straight segments. At each layer_changes vertex both tracks step out at 45 degrees to a through via pair placed symmetrically about the centerline, at least a via diameter plus the pair's clearance apart, and continue on the new layer. corner_radius_nm rounds those bends into concentric arcs, so the gap stays constant through them, and the steps at pads and vias into arcs of at most that radius. A segment in sideways_steps shifts the route sideways and keeps its direction, with two opposite arcs that turn less than 45 degrees when the shift is small. Refused with the board unchanged if a pad is not on its member's net, gap_nm is below the clearance between the pair's nets, a bend is too tight for the pitch or has no room for the corner radius, a layer change turns other than straight ahead or straight back, has too little room for its via pitch or goes to a layer no via spans, or any track or via would come within clearance of other copper or the board edge (the obstacle named). Reports both paths, coupled and fan-in lengths, via pairs with their span and barrel length, and each net's routed length as pcb.measure_routes measures it, skew counting via barrels; dry_run changes nothing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5076,7 +5197,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "layer_changes",
                 required: false,
-                summary: "Centerline vertices, after the first and in increasing order, where a through via pair takes both tracks to another copper layer; the centerline must run straight on through each, and a change at the last vertex ends both tracks on their vias",
+                summary: "Centerline vertices, after the first and in increasing order, where a through via pair takes both tracks to another copper layer; the centerline must run straight on or straight back through each, and a change at the last vertex ends both tracks on their vias",
                 kind: ParamKind::LayerChanges,
             },
             Param {
@@ -6163,6 +6284,7 @@ const CATALOG: &[Command] = &[
     board::assembly::bom::check::COMMAND,
     board::assembly::bom::compare::COMMAND,
     board::assembly::drawing::COMMAND,
+    schematic_pdf::command::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -6731,7 +6853,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::matching_groups::CREATE,
         title: "Create Matching Group",
-        summary: "Create a board length-matching group. Uses persistent nets, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
+        summary: "Create a board length-matching group. Uses persistent nets, signal paths or differential pairs, an optional reference member, and a tolerance. Apply is one undo step, and dry run validates without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6739,13 +6861,14 @@ const CATALOG: &[Command] = &[
             MATCHING_GROUP_MEMBERS,
             MATCHING_GROUP_REFERENCE,
             MATCHING_GROUP_TOLERANCE,
+            MATCHING_GROUP_PAIR_SKEW,
             MATCHING_GROUP_DRY_RUN,
         ],
     },
     Command {
         id: board::matching_groups::UPDATE,
         title: "Update Matching Group",
-        summary: "Update a length-matching group. Replaces its name, members, reference, and tolerance while keeping its UUID. Apply is one undo step, and dry run validates without editing.",
+        summary: "Update a length-matching group. Replaces its name, members, reference, tolerance, and pair skew limit while keeping its UUID. Apply is one undo step, and dry run validates without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -6754,6 +6877,7 @@ const CATALOG: &[Command] = &[
             MATCHING_GROUP_MEMBERS,
             MATCHING_GROUP_REFERENCE,
             MATCHING_GROUP_TOLERANCE,
+            MATCHING_GROUP_PAIR_SKEW,
             MATCHING_GROUP_DRY_RUN,
         ],
     },
@@ -6775,7 +6899,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::matching_groups::report::REPORT,
         title: "Matching Group Report",
-        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member net's routed length between its two pads, the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason.",
+        summary: "Evaluate a board's matching groups, or one group, against routed lengths without editing: each member's routed length (a net between its two pads, a path through series parts, a differential pair as the mean of its sides with its skew), the target (longest member or reference), the deviation and whether it is within tolerance, and members that cannot be measured with the reason.",
         params: &[
             BOARD,
             Param { name: "group", kind: ParamKind::ClassId, required: false, summary: "Optional matching group UUID; omit to evaluate every group" },
@@ -7835,6 +7959,7 @@ impl Session {
             | nets::SHEET_OVERVIEW
             | page_references::SET
             | page_references::LIST
+            | schematic_pdf::EXPORT_PDF
             | net_labels::bus::INSPECT
             | nets::SET_APPEARANCE
             | nets::SET_PROPERTIES
@@ -7959,6 +8084,7 @@ impl Session {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | TUNE_TRACK_LENGTH
+            | TUNE_PAIR_LENGTH
             | ROUTE_PAIR
             | ROUTE_BUNDLE
             | board::radius_route::ROUTE_RADIUS
@@ -8423,6 +8549,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.page_references_query(params);
         }
+        if id == schematic_pdf::EXPORT_PDF {
+            self.validate_project_command(id, params)?;
+            return self.schematic_pdf_report(params);
+        }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
             return self.sheet_overview_query(params);
@@ -8603,6 +8733,10 @@ impl Session {
         if id == TUNE_TRACK_LENGTH {
             self.validate_project_command(id, params)?;
             return self.tune_track_length(params);
+        }
+        if id == TUNE_PAIR_LENGTH {
+            self.validate_project_command(id, params)?;
+            return self.tune_pair_length(params);
         }
         if id == ROUTE_PAIR {
             self.validate_project_command(id, params)?;
@@ -8902,7 +9036,8 @@ impl Session {
     /// A command that advances the revision is reported to the edit observer once it has
     /// been adopted; failures, no-ops and queries are not reported. Copper commands report
     /// from their prepared publication path, which also serves direct prepared commits;
-    /// `pcb.tune_track_length` is reported once, as the `pcb.replace_track_path` it commits.
+    /// `pcb.tune_track_length` and `pcb.tune_pair_length` are reported once, as the
+    /// `pcb.replace_track_path` they commit.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
     /// A label, power symbol or selection edit that leaves a named net connected but unnamed
     /// records it for [`Self::take_net_names_lost`]; every call first clears the earlier record.
@@ -9265,6 +9400,7 @@ impl Session {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | TUNE_TRACK_LENGTH
+                | TUNE_PAIR_LENGTH
                 | ROUTE_PAIR
                 | ROUTE_BUNDLE
                 | board::radius_route::ROUTE_RADIUS
@@ -9346,6 +9482,7 @@ impl Session {
                 | nets::SHEET_OVERVIEW
                 | page_references::SET
                 | page_references::LIST
+                | schematic_pdf::EXPORT_PDF
                 | net_labels::bus::INSPECT
                 | buses::DRAW
                 | buses::SET
@@ -9537,6 +9674,9 @@ impl Session {
             page_references::SET => self.set_page_references(params)?,
             page_references::LIST => {
                 self.page_references_query(params)?;
+            }
+            schematic_pdf::EXPORT_PDF => {
+                self.schematic_pdf_report(params)?;
             }
             nets::SHEET_OVERVIEW => {
                 self.sheet_overview_query(params)?;
@@ -9901,6 +10041,10 @@ impl Session {
             TUNE_TRACK_LENGTH => {
                 self.validate_project_command(id, params)?;
                 self.tune_track_length(params)?;
+            }
+            TUNE_PAIR_LENGTH => {
+                self.validate_project_command(id, params)?;
+                self.tune_pair_length(params)?;
             }
             ROUTE_PAIR => {
                 self.validate_project_command(id, params)?;

@@ -221,6 +221,12 @@ impl Chat {
     /// or a model endpoint that PCBCraft talks to itself with its stored key. The bridge needs
     /// `pcbcraft-cli` beside the app; without it the agent can talk but not reach the project.
     pub(super) fn connect(&mut self, ctx: &egui::Context, entry: Entry) {
+        // A failed key lookup or working-directory setup can leave the report
+        // open without ever starting an endpoint or attaching a backend.
+        if let Err(error) = crate::diagnostics::revoke_pending_clear() {
+            self.state = State::Failed(error.to_string());
+            return;
+        }
         self.disconnect();
         let key = match (entry.kind.is_api() && entry.key).then(|| super::host::endpoint_key(&entry.id, &entry.base_url)) {
             None => None,
@@ -241,7 +247,14 @@ impl Chat {
                 return;
             }
         };
-        let control = LiveControl::start_with_wait(ctx, Duration::from_secs(acp::ENDPOINT_WAIT_S)).ok();
+        let control = match LiveControl::start_with_wait(ctx, Duration::from_secs(acp::ENDPOINT_WAIT_S)) {
+            // Even chat without project access must stay offline during deletion.
+            Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+                self.state = State::Failed(error.to_string());
+                return;
+            }
+            result => result.ok(),
+        };
         let token = control.as_ref().map(|control| (control.port(), write_token_file(control.port(), control.secret())));
         // A fresh random part per connection, so no other MCP server can share the bridge's name.
         let name = craft_control::loopback::Token::generate().ok().and_then(|nonce| nonce.secret().get(..12).map(acp::bridge_name));

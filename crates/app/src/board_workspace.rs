@@ -396,7 +396,9 @@ impl PcbApp {
         let project = self.session.project();
         let enabled = project.and_then(|project| project.board_target()).is_some();
         let board = project.and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)));
-        let can_pour = !self.views.active.board.editing_footprint() && board.is_some_and(|board| !board.zones().is_empty());
+        let can_pour = !self.views.active.board.editing_footprint()
+            && !crate::board_clipboard::shows_earlier(&self.views.active.board)
+            && board.is_some_and(|board| !board.zones().is_empty());
         let fill_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_POUR_COPPER);
         let unfill_shortcut = self.keymap.display_or_empty(crate::keymap::BOARD_REMOVE_POURS);
         let tools = [
@@ -675,11 +677,11 @@ impl PcbApp {
                     crate::board_drawing::can_draw(board, self.views.active.board.active_layer.as_deref(), &self.views.active.board.hidden_layers)
                 },
             );
-        let has_silkscreen = self
+        let can_curve = self
             .session
             .project()
-            .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
-            .is_some_and(crate::board_code::available);
+            .and_then(|p| self.views.active.board.target.and_then(|t| p.board_view(t)))
+            .is_some_and(|b| crate::board_drawing::outline_active(b, self.views.active.board.active_layer.as_deref()));
         let outline = [
             RibbonTool {
                 icon: ToolIcon::Line,
@@ -700,20 +702,32 @@ impl PcbApp {
                 menu_check: None,
             },
             RibbonTool {
-                icon: ToolIcon::Grid,
-                label: "QR code",
-                description: "Place a QR code on silkscreen",
+                icon: ToolIcon::Circle,
+                label: "Circle",
+                description: "Draw circle on Board Outline",
                 shortcut: "",
-                enabled: enabled && has_silkscreen && !editing,
-                active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Code) || matches!(self.dialog, Dialog::Code(_)),
+                enabled: enabled && can_draw && can_curve && !editing,
+                active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Circle),
+                menu_check: None,
+            },
+            RibbonTool {
+                icon: ToolIcon::Shared("arc_center"),
+                label: "Arc",
+                description: "Draw arc by center, start and end direction",
+                shortcut: "",
+                enabled: enabled && can_draw && can_curve && !editing,
+                active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Arc),
                 menu_check: None,
             },
         ];
         let picked = workspace::ribbon_group(ui, "Draw", &outline);
-        if picked == Some(2) {
-            self.begin_code();
-        } else if let Some(index) = picked {
-            let tool = if index == 0 { crate::board_drawing::Tool::Lines } else { crate::board_drawing::Tool::Rectangle };
+        if let Some(index) = picked {
+            let tool = match index {
+                0 => crate::board_drawing::Tool::Lines,
+                1 => crate::board_drawing::Tool::Rectangle,
+                2 => crate::board_drawing::Tool::Circle,
+                _ => crate::board_drawing::Tool::Arc,
+            };
             let layer = self.views.active.board.active_layer.clone();
             self.views.active.board.tracks.cancel();
             self.views.active.board.measure.cancel();
@@ -725,16 +739,27 @@ impl PcbApp {
             .project()
             .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
             .and_then(|board| crate::board_outline_corners::default_target_drawing(board, self.views.active.board.drawing.selected.as_deref()));
-        let corners = [RibbonTool {
-            icon: ToolIcon::Chamfer,
-            label: "Chamfer",
-            description: "Chamfer corners of a board outline",
+        use pcbcraft_engine::board::drawing::CornerStyle;
+        let can_round = chamfer_target.as_ref().is_some_and(|d| {
+            self.session
+                .project()
+                .and_then(|p| p.board_view(self.views.active.board.target?))
+                .is_some_and(|v| crate::board_outline_corners::can_round(v, d))
+        });
+        let corners = [
+            (CornerStyle::Chamfer, ToolIcon::Chamfer, "Chamfer", "Chamfer corners of a board outline", chamfer_target.is_some()),
+            (CornerStyle::Round, ToolIcon::Fillet, "Round", "Round corners of a board outline", can_round),
+        ]
+        .map(|(style, icon, label, description, available)| RibbonTool {
+            icon,
+            label,
+            description,
             shortcut: "",
-            enabled: enabled && !editing && chamfer_target.is_some(),
-            active: matches!(self.dialog, Dialog::OutlineCorners(_)),
+            enabled: enabled && !editing && available,
+            active: matches!(&self.dialog, Dialog::OutlineCorners(e) if e.style==style),
             menu_check: None,
-        }];
-        if workspace::ribbon_group(ui, "Corners", &corners) == Some(0)
+        });
+        if let Some(index) = workspace::ribbon_group(ui, "Corners", &corners)
             && let Some(drawing) = chamfer_target
             && let Some(source) = self.views.active.input(&self.session)
         {
@@ -743,7 +768,29 @@ impl PcbApp {
             self.views.active.board.dimension.cancel();
             self.views.active.board.drawing.cancel();
             self.views.active.board.drawing.select(Some(drawing.id.to_string()));
-            self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: None });
+            self.begin_outline_corners(crate::board_outline_corners::OpenRequest {
+                style: if index == 1 { CornerStyle::Round } else { CornerStyle::Chamfer },
+                source,
+                drawing: drawing.id,
+                corners: None,
+            });
+        }
+        let has_silkscreen = self
+            .session
+            .project()
+            .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
+            .is_some_and(crate::board_code::available);
+        let silkscreen = [RibbonTool {
+            icon: ToolIcon::Grid,
+            label: "QR code",
+            description: "Place a QR code on silkscreen",
+            shortcut: "",
+            enabled: enabled && has_silkscreen && !editing,
+            active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Code) || matches!(self.dialog, Dialog::Code(_)),
+            menu_check: None,
+        }];
+        if workspace::ribbon_group(ui, "Silkscreen", &silkscreen) == Some(0) {
+            self.begin_code();
         }
         let import = [RibbonTool {
             icon: ToolIcon::Shared("import"),
@@ -1587,9 +1634,32 @@ impl PcbApp {
                 && let Some(target) = self.views.active.board.target
             {
                 edit.params["board"] = serde_json::json!(target.board);
+                // Select the new primitive so its dimension is immediately available.
+                let primitive = edit.id == pcbcraft_engine::ADD_DRAWING
+                    && edit.params["points"].as_array().is_some_and(|p| p.len() == 2)
+                    && self
+                        .session
+                        .project()
+                        .and_then(|p| p.board_view(target))
+                        .is_some_and(|b| crate::board_drawing::outline_active(b, edit.params["layer"].as_str()));
+                let existing = primitive.then(|| {
+                    self.session
+                        .project()
+                        .and_then(|p| p.board_view(target))
+                        .into_iter()
+                        .flat_map(|b| b.drawings())
+                        .map(|d| d.id)
+                        .collect::<std::collections::BTreeSet<_>>()
+                });
                 self.run(edit.id, &edit.params);
                 if self.message.is_some() {
                     edit.restore_rejected(&mut self.views.active.board.drawing);
+                } else if let Some(ids) = existing
+                    && let Some(board) = self.session.project().and_then(|p| p.board_view(target))
+                    && let Some(new) = board.drawings().into_iter().find(|d| !ids.contains(&d.id) && d.points.len() == 2)
+                {
+                    self.views.active.board.drawing.cancel();
+                    self.views.active.board.drawing.select(Some(new.id.to_string()));
                 }
             }
             if let Some(mut edit) = pick.track_edit

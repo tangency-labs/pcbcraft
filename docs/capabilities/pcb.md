@@ -151,7 +151,10 @@
   needs an explicit error bound. See [Impedance estimate](../pcb/impedance.md).
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break
-  clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).
+  clearance. No canvas tool yet. See [Length tuning](../pcb/length-tuning.md).
+- `pcb.tune_pair_length` meanders both tracks of a straight differential-pair run together,
+  keeping the gap and adding no skew, to add a length or reach a mean-length or matching-group
+  target, in one undo step. See [Length tuning](../pcb/length-tuning.md#differential-pairs).
 - `pcb.route_pair` routes both tracks of a saved differential pair along a 45° centerline at a
   constant gap, with fan-in from the start pads and optional fan-out to end pads, in one undo
   step, with bends as arcs about one centre when a corner radius is given, changing layers through symmetric through-via pairs at `layer_changes` vertices with
@@ -424,10 +427,11 @@ retain explicit positive and negative net UUIDs and stored review intent.
 [Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
 edit and remove them, with one Undo per change. Route › Pair and `pcb.route_pair` route both nets of a saved pair along the path you give; they do not search for one.
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
-persistent nets, or of signal paths through series parts, with an optional reference member and an absolute or reference-relative
+persistent nets, signal paths through series parts or differential pairs, with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
 named refusals. They are saved in `board.json`. Groups of nets leave the format unchanged;
-a group with a signal path needs `pcbcraft-board/89`, which earlier versions refuse to open.
+a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a pair skew
+limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
 member's length, the target, the deviation and pass/fail, with unmeasurable members
 named. DRC and the router do not use them yet.

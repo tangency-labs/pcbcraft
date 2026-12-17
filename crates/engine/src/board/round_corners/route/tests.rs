@@ -372,6 +372,7 @@ fn a_held_corner_releases_its_share_to_the_next_bend() {
     assert_eq!(arcs(&s, &reply).iter().map(radius).collect::<Vec<_>>(), [1_500_000]);
 }
 
+/// Reductions at identical coordinates on separate layers retain their vertex identity.
 #[test]
 fn checked_radii_distinguish_repeated_positions_on_different_layers() {
     let s = routed_fixture();

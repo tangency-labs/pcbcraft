@@ -116,7 +116,12 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
             // A footprint can repeat a number, so the land on the route's layer goes first. Its copper there
             // can lie away from the pad's own point.
             let named = || placed.pads.iter().filter(|candidate| candidate.number == *pad);
-            let at = match named().find_map(|candidate| candidate.contact_on(layer)) {
+            let mut contacts = named().filter_map(|candidate| candidate.contact_on(layer));
+            let first = contacts.next();
+            if contacts.next().is_some() {
+                return Err(CommandError::InvalidParams(format!("{key}: pad {pad} of {footprint} has multiple contacts on this layer")));
+            }
+            let at = match first {
                 Some(contact) => contact,
                 None => named().next().ok_or_else(|| unknown(format!("pad {pad} of {footprint}")))?.center,
             };
@@ -134,7 +139,8 @@ fn resolve(view: BoardView<'_>, query: &ClearanceQuery, key: &str, joint: &Joint
     let object = query
         .objects()
         .iter()
-        .find(|object| object.kind == kind && object.name == name && object.layers.contains(&layer))
+        .filter(|object| object.kind == kind && object.name == name && object.layers.contains(&layer))
+        .max_by_key(|object| object.contour.touches(&PadContour::capsule(at, at, 0.)))
         .ok_or_else(|| CommandError::InvalidParams(format!("{key}: that copper is not on the route's layer")))?;
     let what = super::tune::describe(view, object);
     if !object.contour.touches(&PadContour::capsule(at, at, 0.)) {
@@ -176,6 +182,27 @@ pub struct Planned {
     pub fan_in: Vec<Point>,
     pub run: Vec<Point>,
     pub fan_out: Vec<Point>,
+}
+
+/// How much of each collinear fan the first and last shared arcs replace.
+fn fan_consumed(run: &[Point], rounded: &RoundedLane) -> [f64; 2] {
+    // A shared arc belongs to the parallel part. If the first or last tangent runs
+    // into a collinear fan, move the consumed part of that fan into the run first.
+    let shared = rounded.arcs.len() - rounded.own_saved_nm.len();
+    let mut transfer = [0.; 2];
+    if shared > 0 {
+        for (side, index) in [(0, 0), (1, shared - 1)] {
+            let corner = rounded.corners[index];
+            let arc = &rounded.arcs[index];
+            let tangent = if side == 0 { arc.start } else { arc.end };
+            let position = if side == 0 { run.iter().position(|p| *p == corner) } else { run.iter().rposition(|p| *p == corner) };
+            if let Some(i) = position {
+                let leg = if side == 0 { &run[..=i] } else { &run[i..] };
+                transfer[side] = (geometry::distance(corner, tangent) - geometry::path_length(leg)).max(0.);
+            }
+        }
+    }
+    transfer
 }
 
 impl Planned {
@@ -257,7 +284,7 @@ fn arrange(members: &[Member], centerline: &[Point]) -> Result<Vec<usize>, Refus
 pub fn plan(members: &[Member], centerline: &[Point], gap_nm: i64, between: impl Fn(usize, usize) -> i64) -> Result<Vec<Planned>, Refusal> {
     let numbers: Vec<usize> = (0..centerline.len()).collect();
     geometry::check_segments(centerline, |_| false).map_err(Refusal::Centerline)?;
-    plan_course(members, centerline, &numbers, (gap_nm, gap_nm), between)
+    plan_course(members, centerline, &numbers, (gap_nm, gap_nm), between, true)
 }
 
 /// [`plan`] for a centerline whose segments are checked and whose sideways steps have their bends.
@@ -270,11 +297,12 @@ fn plan_course(
     numbers: &[usize],
     (gap_nm, laid_nm): (i64, i64),
     between: impl Fn(usize, usize) -> i64,
+    shift: bool,
 ) -> Result<Vec<Planned>, Refusal> {
     if !(2..=MAX_NETS).contains(&members.len()) {
         return Err(Refusal::Count(members.len()));
     }
-    geometry::check_turns(centerline, numbers).map_err(Refusal::Centerline)?;
+    geometry::check_turns(centerline, numbers, &[], &[]).map_err(Refusal::Centerline)?;
     let order = arrange(members, centerline)?;
     // Rounding can widen the tracks' real gap past the clearance, so the asked gap is compared.
     if let Some(pair) = order.windows(2).find(|pair| gap_nm < between(pair[0], pair[1])) {
@@ -285,7 +313,7 @@ fn plan_course(
         order.windows(2).map(|pair| laid_nm as f64 + (members[pair[0]].width_nm + members[pair[1]].width_nm) as f64 / 2.).collect();
     // Moving an end inwards shortens its segment, which can leave a bend beside it too little room
     // for the lanes; the drawn ends are kept then, and the fans are judged on them as before.
-    let moved = with_room_for_fans(members, &order, &pitches, centerline);
+    let moved = if shift { with_room_for_fans(members, &order, &pitches, centerline) } else { centerline.to_vec() };
     let (line, runs) = match geometry::lanes(&moved, &pitches) {
         Ok(runs) => (moved, runs),
         Err(_) => {
@@ -509,7 +537,7 @@ fn round(
     tracks: &[Planned],
     paths: &[Vec<Point>],
     centerline: &[Point],
-    (layer, radius_nm, gap_nm): (Uuid, i64, i64),
+    (layer, radius_nm, gap_nm, round_fans): (Uuid, i64, i64, bool),
     between: impl Fn(usize, usize) -> i64,
 ) -> Result<Vec<RoundedLane>, CommandError> {
     let turns = geometry::turning_points(centerline);
@@ -527,7 +555,7 @@ fn round(
         format!("the track of {} from ({}, {}) to ({}, {})", lanes[index].start.label, from.x_nm, from.y_nm, to.x_nm, to.y_nm)
     };
     let mut refusal = None;
-    for own in [true, false] {
+    for own in [true, false].into_iter().filter(|own| !*own || round_fans) {
         let rounded = lanes::round_lanes(&sharp, radius_nm, own, name)?;
         let copper: Vec<Vec<PadContour>> = rounded.iter().map(contours).collect::<Result<_, _>>()?;
         match first_conflict(&copper, &between) {
@@ -639,36 +667,50 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     let radius_nm = corner_radius_nm.unwrap_or(0);
     let course = expand(&asked, &steps, centre_radius(bundle_span_nm(&widths, gap_nm, radius_nm), radius_nm)).map_err(CommandError::InvalidParams)?;
     let centerline = course.points;
-    let tracks =
-        plan_course(&members, &centerline, &course.numbers, (gap_nm, laid_nm), between).map_err(|refusal| explain(refusal, gap_nm, &lanes))?;
-    let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
-    let rounded = match corner_radius_nm {
-        Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, gap_nm), between)?,
-        None => sharp_lanes(&lanes, &points, layer)?,
-    };
+    // A shift that creates fan room can put copper against an obstacle. Validate both
+    // layouts against the same query before refusing a previously routable centerline.
+    let checked = |shift, round_fans| {
+        let tracks = plan_course(&members, &centerline, &course.numbers, (gap_nm, laid_nm), between, shift)
+            .map_err(|refusal| explain(refusal, gap_nm, &lanes))?;
+        let points: Vec<Vec<Point>> = tracks.iter().map(Planned::points).collect();
+        let rounded = match corner_radius_nm {
+            Some(radius_nm) => round(&lanes, &tracks, &points, &centerline, (layer, radius_nm, gap_nm, round_fans), between)?,
+            None => sharp_lanes(&lanes, &points, layer)?,
+        };
 
-    // Every track against all other copper and the board edge, as DRC checks them.
-    let outline = view.outline_edges();
-    for (lane, rounded) in lanes.iter().zip(&rounded) {
-        for contour in contours(rounded)? {
-            let probe = query.probe_membership(&contour, &[layer], &[lane.start.membership], None)?;
-            let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
-            if let Some(decision) = probe.decisions.iter().find(|decision| decision.conflicting_nets || decision.clearance_violation) {
-                return Err(CommandError::InvalidParams(format!(
-                    "the track of {} would {}, inside the {} nm clearance; route the centerline around it",
-                    lane.start.label,
-                    super::tune::approach(decision.gap_nm, &super::tune::describe(view, &query.objects()[decision.second])),
-                    decision.clearance_nm
-                )));
-            }
-            if !outline.allows_copper(&contour, edge_clearance) {
-                return Err(CommandError::InvalidParams(format!(
-                    "the track of {} would leave the board or come within the {edge_clearance} nm edge clearance",
-                    lane.start.label
-                )));
+        // Every track against all other copper and the board edge, as DRC checks them.
+        let outline = view.outline_edges();
+        for (lane, rounded) in lanes.iter().zip(&rounded) {
+            for contour in contours(rounded)? {
+                let probe = query.probe_membership(&contour, &[layer], &[lane.start.membership], None)?;
+                let edge_clearance = probe.probe_rules.as_ref().map_or(rules, |applied| applied.hard_values(rules)).edge_clearance_nm;
+                if let Some(decision) = probe.decisions.iter().find(|decision| decision.conflicting_nets || decision.clearance_violation) {
+                    return Err(CommandError::InvalidParams(format!(
+                        "the track of {} would {}, inside the {} nm clearance; route the centerline around it",
+                        lane.start.label,
+                        super::tune::approach(decision.gap_nm, &super::tune::describe(view, &query.objects()[decision.second])),
+                        decision.clearance_nm
+                    )));
+                }
+                if !outline.allows_copper(&contour, edge_clearance) {
+                    return Err(CommandError::InvalidParams(format!(
+                        "the track of {} would leave the board or come within the {edge_clearance} nm edge clearance",
+                        lane.start.label
+                    )));
+                }
             }
         }
-    }
+
+        Ok((tracks, points, rounded))
+    };
+    let try_layout = |shift| match checked(shift, true) {
+        Err(first @ CommandError::InvalidParams(_)) if corner_radius_nm.is_some() => checked(shift, false).map_err(|_| first),
+        result => result,
+    };
+    let (tracks, points, rounded) = match try_layout(true) {
+        Err(first @ CommandError::InvalidParams(_)) => try_layout(false).map_err(|_| first)?,
+        result => result?,
+    };
 
     // The candidate: the tracks appended in path order, one net after the other, then the arcs.
     let mut board_tracks = project.board.tracks.clone();
@@ -689,6 +731,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
         let saved = |at_start: bool| -> f64 {
             rounded.own_saved_nm.iter().filter(|(arriving, _)| (*arriving < fanned_in) == at_start).map(|(_, nm)| nm).sum()
         };
+        let transfer = fan_consumed(&track.run, rounded);
         let length = |points: &[Point], saved_nm: f64| (geometry::path_length(points) - saved_nm).round() as i64;
         reports.push(json!({
             "lane": track.lane,
@@ -701,10 +744,10 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
                 "corner": corner, "layer": arc.layer, "center": arc.center, "start": arc.start, "end": arc.end, "direction": arc.direction,
             })).collect::<Vec<_>>(),
             "length_nm": length(points, rounded.shared_saved_nm + saved(true) + saved(false)),
-            "parallel_nm": length(&track.run, rounded.shared_saved_nm),
+            "parallel_nm": length(&track.run, rounded.shared_saved_nm - transfer[0] - transfer[1]),
             "fan_in_nm": {
-                "start": length(&track.fan_in, saved(true)),
-                "end": lane.end.as_ref().map(|_| length(&track.fan_out, saved(false))),
+                "start": length(&track.fan_in, saved(true) + transfer[0]),
+                "end": lane.end.as_ref().map(|_| length(&track.fan_out, saved(false) + transfer[1])),
             },
             "track_ids": if dry_run { Vec::new() } else { ids },
             "arc_ids": if dry_run { Vec::new() } else { arc_ids },

@@ -258,31 +258,43 @@ impl BoardView<'_> {
     /// Circular arcs contribute their exact swept contact; an invalid arc or stored teardrop
     /// intents refuse rather than omitting copper.
     pub fn route_rules_at(self, at: crate::schematic::Point, layer: Option<Uuid>) -> Result<Option<Applied>, CommandError> {
-        self.require_no_teardrops().map_err(CommandError::Unavailable)?;
-        if !crate::wire::valid_point(&at) {
+        self.route_rules_for_points(&[at], layer).map(|mut results| results.pop().flatten())
+    }
+
+    /// Resolve a group of contacts in input order using one geometry snapshot and rule resolver.
+    /// Invalid points and query errors reject the batch. A successful batch can include
+    /// unresolved preferences in an Applied result. Check each requested dimension separately.
+    pub fn route_rules_for_points(self, points: &[crate::schematic::Point], layer: Option<Uuid>) -> Result<Vec<Option<Applied>>, CommandError> {
+        if points.iter().any(|at| !crate::wire::valid_point(at)) {
             return Err(CommandError::InvalidParams("Route contact is out of range.".into()));
         }
+        self.require_no_teardrops().map_err(CommandError::Unavailable)?;
         if let Some(layer) = layer
             && !self.layers().iter().any(|record| record.id == layer && record.purpose == super::setup::LayerPurpose::Copper)
         {
             return Err(CommandError::InvalidParams("Route rules require a copper layer of the addressed board.".into()));
         }
-        let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(None) };
+        let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(vec![None; points.len()]) };
         let geometry = if self.arc_tracks().is_empty() {
             BoardGeometry::new(self)
         } else {
             BoardGeometry::try_with_arcs(self).map_err(CommandError::Unavailable)?
         };
-        let contact = super::geometry::Contour::capsule(at, at, 0.);
-        let members: Vec<_> = geometry
-            .items
+        points
             .iter()
-            .filter(|item| layer.is_none_or(|layer| item.layers.contains(&layer)) && item.contour.gap(&contact) <= 0.)
-            .flat_map(|item| item.intended_nets.iter().copied())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        rules.resolve(self.project(), &members)
+            .map(|&at| {
+                let contact = super::geometry::Contour::capsule(at, at, 0.);
+                let members: Vec<_> = geometry
+                    .items
+                    .iter()
+                    .filter(|item| layer.is_none_or(|layer| item.layers.contains(&layer)) && item.contour.gap(&contact) <= 0.)
+                    .flat_map(|item| item.intended_nets.iter().copied())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                rules.resolve(self.project(), &members)
+            })
+            .collect()
     }
 }
 
