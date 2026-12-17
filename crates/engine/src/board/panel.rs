@@ -1,0 +1,197 @@
+//! Repeated-board output recipes. Only the recipe owns a board ID; all derived
+//! positions are rebuilt from the current closed profile for each invocation.
+use super::Point;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const LIMIT: i64 = 1_000_000_000;
+const COPIES: usize = 256;
+
+/// Row-major clockwise rotations; missing trailing entries mean zero. Rail widths
+/// are top, right, bottom, left. Features are [x, y, diameter] in nm measured
+/// right and down from the outer top-left of the panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Panel {
+    pub rows: u16,
+    pub columns: u16,
+    pub spacing_nm: i64,
+    #[serde(default)]
+    pub rotations: Vec<u16>,
+    #[serde(default)]
+    pub rails_nm: [i64; 4],
+    #[serde(default)]
+    pub fiducials: Vec<[i64; 3]>,
+    #[serde(default)]
+    pub tooling_holes: Vec<[i64; 3]>,
+}
+
+pub(super) fn schema() -> Value {
+    let dimension = json!({"type":"integer","minimum":0,"maximum":LIMIT});
+    let count = json!({"type":"integer","minimum":1,"maximum":COPIES});
+    let features = json!({"type":"array","maxItems":COPIES,"items":{"type":"array","minItems":3,"maxItems":3,"items":dimension}});
+    json!({"type":"object","additionalProperties":false,"required":["rows","columns","spacing_nm"],"properties":{
+        "rows":count,"columns":count,"spacing_nm":{"type":"integer","minimum":-LIMIT,"maximum":LIMIT},
+        "rotations":{"type":"array","maxItems":COPIES,"items":{"enum":[0,90,180,270]}},
+        "rails_nm":{"type":"array","minItems":4,"maxItems":4,"items":dimension},
+        "fiducials":features,"tooling_holes":features
+    }})
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Placement {
+    pub rotation: u16,
+    offset: [i64; 2],
+}
+
+impl Placement {
+    pub fn vector(self, x: i64, y: i64) -> (i64, i64) {
+        match self.rotation {
+            90 => (-y, x),
+            180 => (-x, -y),
+            270 => (y, -x),
+            _ => (x, y),
+        }
+    }
+
+    pub fn point(self, p: Point) -> Point {
+        let (x, y) = self.vector(p.x_nm, p.y_nm);
+        Point { x_nm: x + self.offset[0], y_nm: y + self.offset[1] }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Layout {
+    pub copies: Vec<Placement>,
+    pub rails: Vec<Vec<Point>>,
+    pub marks: Vec<(Point, i64)>,
+    pub holes: Vec<(Point, i64)>,
+    pub findings: Vec<String>,
+    pub invalid: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Rect(i64, i64, i64, i64);
+
+impl Rect {
+    fn gap(self, b: Self) -> (i64, i64) {
+        ((self.0 - b.2).max(b.0 - self.2), (self.1 - b.3).max(b.1 - self.3))
+    }
+
+    fn contains(self, x: i64, y: i64, r: i64) -> bool {
+        x - r >= self.0 && x + r <= self.2 && y - r >= self.1 && y + r <= self.3
+    }
+}
+
+impl Panel {
+    /// Preview the same envelope checks used by the fabrication writer, without exporting files.
+    pub fn findings(&self, board: super::view::BoardView<'_>) -> Result<Vec<String>, String> {
+        let drawings = board.profile_drawings()?;
+        Ok(self.layout(drawings.iter().filter(|d| d.closed).flat_map(|d| d.points.iter().copied()))?.findings)
+    }
+
+    pub(super) fn validate(&self) -> Result<(), String> {
+        let count = usize::from(self.rows) * usize::from(self.columns);
+        if !(1..=COPIES).contains(&count) || self.rotations.len() > count || self.rotations.iter().any(|r| !matches!(r, 0 | 90 | 180 | 270)) {
+            return Err("Choose 1–256 panel copies with rotations of 0, 90, 180 or 270 degrees.".into());
+        }
+        if !(-LIMIT..=LIMIT).contains(&self.spacing_nm)
+            || self.rails_nm.iter().any(|v| !(0..=LIMIT).contains(v))
+            || [&self.fiducials, &self.tooling_holes].iter().any(|features| {
+                features.len() > COPIES
+                    || features.iter().any(|&[x, y, d]| !(0..=LIMIT).contains(&x) || !(0..=LIMIT).contains(&y) || !(1000..=LIMIT).contains(&d))
+            })
+        {
+            return Err("Use panel dimensions up to 1 m and at most 256 features of each kind, diameter at least 1 µm.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn layout(&self, points: impl Iterator<Item = Point>) -> Result<Layout, String> {
+        self.validate()?;
+        let mut bounds = Rect(i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+        for Point { x_nm: x, y_nm: y } in points {
+            bounds = Rect(bounds.0.min(x), bounds.1.min(y), bounds.2.max(x), bounds.3.max(y));
+        }
+        let Rect(x, y, right, bottom) = bounds;
+        if x >= right || y >= bottom || right.abs_diff(x) > LIMIT as u64 || bottom.abs_diff(y) > LIMIT as u64 {
+            return Err("Panel generation needs a closed board profile up to 1 m across.".into());
+        }
+        let (w, h) = (right - x, bottom - y);
+        let (rows, cols) = (usize::from(self.rows), usize::from(self.columns));
+        let mut widths = vec![0; cols];
+        let mut heights = vec![0; rows];
+        let dimensions = |i: usize| {
+            let angle = self.rotations.get(i).copied().unwrap_or_default();
+            if matches!(angle, 90 | 270) { (angle, h, w) } else { (angle, w, h) }
+        };
+        for i in 0..rows * cols {
+            let (_, cw, ch) = dimensions(i);
+            widths[i % cols] = widths[i % cols].max(cw);
+            heights[i / cols] = heights[i / cols].max(ch);
+        }
+        let [t, r, b, l] = self.rails_nm;
+        let mut layout = Layout::default();
+        let mut boxes = Vec::<Rect>::new();
+        let mut min_gap = f64::INFINITY;
+        let mut top = t;
+        for (row, height) in heights.into_iter().enumerate() {
+            let mut left = l;
+            for (col, width) in widths.iter().enumerate() {
+                let i = row * cols + col;
+                let (rotation, cw, ch) = dimensions(i);
+                let rect = Rect(left, top, left + cw, top + ch);
+                for (j, prior) in boxes.iter().enumerate() {
+                    let (dx, dy) = rect.gap(*prior);
+                    if dx < 0 && dy < 0 {
+                        layout.findings.push(format!("Copies {} and {} overlap.", j + 1, i + 1));
+                    }
+                    min_gap = min_gap.min((dx.max(0) as f64).hypot(dy.max(0) as f64));
+                }
+                boxes.push(rect);
+                let (ox, oy) = match rotation {
+                    90 => (bottom, -x),
+                    180 => (right, bottom),
+                    270 => (-y, right),
+                    _ => (-x, -y),
+                };
+                layout.copies.push(Placement { rotation, offset: [x + left + ox, y + top + oy] });
+                left += width + self.spacing_nm;
+            }
+            top += height + self.spacing_nm;
+        }
+        let end_x = boxes.iter().map(|v| v.2).max().unwrap() + r;
+        let end_y = boxes.iter().map(|v| v.3).max().unwrap() + b;
+        let at = |dx, dy| Point { x_nm: x + dx, y_nm: y + dy };
+        let rails = [Rect(0, 0, end_x, t), Rect(end_x - r, t, end_x, end_y - b), Rect(0, end_y - b, end_x, end_y), Rect(0, t, l, end_y - b)];
+        for rail in rails {
+            let Rect(a, b, c, d) = rail;
+            if a == c || b == d {
+                continue;
+            }
+            for (i, copy) in boxes.iter().enumerate() {
+                let (dx, dy) = copy.gap(rail);
+                if dx < 0 && dy < 0 {
+                    layout.findings.push(format!("Copy {} overlaps a rail.", i + 1));
+                }
+            }
+            layout.rails.push(vec![at(a, b), at(c, b), at(c, d), at(a, d)]);
+        }
+        if end_x > LIMIT || end_y > LIMIT || boxes.iter().any(|v| v.0 < l || v.1 < t) {
+            layout.findings.push("Panel exceeds 1 m or extends before its origin.".into());
+        }
+        for (features, target) in [(&self.fiducials, &mut layout.marks), (&self.tooling_holes, &mut layout.holes)] {
+            for &[fx, fy, d] in features {
+                if !rails.iter().any(|rail| rail.contains(fx, fy, (d + 1) / 2)) {
+                    layout.findings.push(format!("Feature at {fx}, {fy} nm is not wholly on a rail."));
+                }
+                target.push((at(fx, fy), d));
+            }
+        }
+        layout.invalid = !layout.findings.is_empty();
+        if min_gap.is_finite() {
+            layout.findings.push(format!("Minimum copy gap: {min_gap:.0} nm."));
+        }
+        Ok(layout)
+    }
+}

@@ -88,6 +88,8 @@ pub struct Output {
 /// Every fabrication file of one board and the origin their coordinates are measured from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Fabrication {
+    /// Spacing results for an optional repeated-board recipe.
+    pub panel_findings: Vec<String>,
     /// The origin every coordinate in these files is measured from.
     pub origin: Resolved,
     /// The files in a fixed order with unique portable names.
@@ -278,6 +280,7 @@ impl RoundedCore {
 
 /// Accumulates Gerber drawing operations and the apertures they use.
 struct Gerber {
+    copies: Vec<super::panel::Placement>,
     apertures: BTreeMap<(Aperture, Option<ApertureFunction>), usize>,
     body: String,
     current: Option<usize>,
@@ -288,7 +291,18 @@ struct Gerber {
 impl Gerber {
     /// Start a linear plot with no selected aperture in the supplied output frame.
     fn new(frame: Frame) -> Self {
-        Self { apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false }
+        Self { copies: vec![Default::default()], apertures: BTreeMap::new(), body: String::new(), current: None, frame, has_arcs: false }
+    }
+
+    fn for_layout(frame: Frame, layout: &super::panel::Layout) -> Self {
+        Self { copies: layout.copies.clone(), ..Self::new(frame) }
+    }
+
+    fn rail_marks(&mut self, layout: &super::panel::Layout) {
+        self.copies = vec![Default::default()];
+        for &(at, diameter) in &layout.marks {
+            self.stroke(&[at], diameter, Some(ApertureFunction::Material));
+        }
     }
 
     /// Select an aperture by shape, size and function. Untagged geometry does not share
@@ -316,13 +330,12 @@ impl Gerber {
     fn stroke(&mut self, points: &[Point], width_nm: i64, function: Option<ApertureFunction>) {
         self.aperture(Aperture::Circle(width_nm.max(1)), function);
         let Some(first) = points.first() else { return };
-        if points.len() == 1 {
-            let _ = writeln!(self.body, "{}D03*", xy(self.frame, *first));
-            return;
-        }
-        let _ = writeln!(self.body, "{}D02*", xy(self.frame, *first));
-        for point in &points[1..] {
-            let _ = writeln!(self.body, "{}D01*", xy(self.frame, *point));
+        for copy in &self.copies {
+            let op = if points.len() == 1 { "D03" } else { "D02" };
+            let _ = writeln!(self.body, "{}{op}*", xy(self.frame, copy.point(*first)));
+            for point in &points[1..] {
+                let _ = writeln!(self.body, "{}D01*", xy(self.frame, copy.point(*point)));
+            }
         }
     }
 
@@ -332,25 +345,27 @@ impl Gerber {
     fn arc(&mut self, track: &ArcTrack) -> Result<(), String> {
         self.has_arcs = true;
         self.aperture(Aperture::Circle(track.width_nm), Some(ApertureFunction::Conductor));
-        let mut start = self.frame.to_output(track.start);
-        let center = self.frame.to_output(track.center);
-        // Board clockwise from +X goes towards board +Y, i.e. toward Gerber -Y.
-        let mode = match track.direction {
-            Direction::Clockwise => "G02",
-            Direction::Counterclockwise => "G03",
-        };
-        let _ = writeln!(self.body, "X{}Y{}D02*\n{mode}*", start.x_nm, start.y_nm);
-        for endpoint in near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)) {
-            let end = self.frame.to_output(endpoint);
-            let (dx, dy) = (i128::from(end.x_nm - start.x_nm), i128::from(end.y_nm - start.y_nm));
-            if dx * dx + dy * dy < i128::from(MIN_ARC_CHORD_NM).pow(2) {
-                return Err(format!("Cannot export circular track {}: plot endpoints are less than 2 µm apart.", track.id));
+        for copy in &self.copies {
+            let mut start = self.frame.to_output(copy.point(track.start));
+            let center = self.frame.to_output(copy.point(track.center));
+            // Board clockwise from +X goes towards board +Y, i.e. toward Gerber -Y.
+            let mode = match track.direction {
+                Direction::Clockwise => "G02",
+                Direction::Counterclockwise => "G03",
+            };
+            let _ = writeln!(self.body, "X{}Y{}D02*\n{mode}*", start.x_nm, start.y_nm);
+            for endpoint in near_full_arc_split(track).into_iter().chain(std::iter::once(track.end)) {
+                let end = self.frame.to_output(copy.point(endpoint));
+                let (dx, dy) = (i128::from(end.x_nm - start.x_nm), i128::from(end.y_nm - start.y_nm));
+                if dx * dx + dy * dy < i128::from(MIN_ARC_CHORD_NM).pow(2) {
+                    return Err(format!("Cannot export circular track {}: plot endpoints are less than 2 µm apart.", track.id));
+                }
+                let (i, j) = (center.x_nm - start.x_nm, center.y_nm - start.y_nm);
+                let _ = writeln!(self.body, "X{}Y{}I{i}J{j}D01*", end.x_nm, end.y_nm);
+                start = end;
             }
-            let (i, j) = (center.x_nm - start.x_nm, center.y_nm - start.y_nm);
-            let _ = writeln!(self.body, "X{}Y{}I{i}J{j}D01*", end.x_nm, end.y_nm);
-            start = end;
+            self.body.push_str("G01*\n");
         }
-        self.body.push_str("G01*\n");
         Ok(())
     }
 
@@ -360,12 +375,14 @@ impl Gerber {
     fn region(&mut self, polygon: &[Point], function: ApertureFunction) {
         let Some(first) = polygon.first() else { return };
         function.set(&mut self.body);
-        self.body.push_str("G36*\n");
-        let _ = writeln!(self.body, "{}D02*", xy(self.frame, *first));
-        for point in polygon[1..].iter().chain(std::iter::once(first)) {
-            let _ = writeln!(self.body, "{}D01*", xy(self.frame, *point));
+        for copy in &self.copies {
+            self.body.push_str("G36*\n");
+            let _ = writeln!(self.body, "{}D02*", xy(self.frame, copy.point(*first)));
+            for point in polygon[1..].iter().chain(std::iter::once(first)) {
+                let _ = writeln!(self.body, "{}D01*", xy(self.frame, copy.point(*point)));
+            }
+            self.body.push_str("G37*\n");
         }
-        self.body.push_str("G37*\n");
         self.body.push_str(DELETE_APERTURE_FUNCTION);
     }
 
@@ -477,8 +494,33 @@ impl Gerber {
 
     /// Select the pad's tagged aperture and flash at an absolute board point.
     fn flash(&mut self, point: Point, aperture: Aperture, function: ApertureFunction) {
-        self.aperture(aperture, Some(function));
-        let _ = writeln!(self.body, "{}D03*", xy(self.frame, point));
+        for i in 0..self.copies.len() {
+            let copy = self.copies[i];
+            // Macro offsets are already in Y-up Gerber axes.
+            let rotate = |(x, y)| {
+                let (dx, dy) = copy.vector(x, -y);
+                (dx, -dy)
+            };
+            let mut shape = aperture.clone();
+            match &mut shape {
+                Aperture::Rectangle(w, h) | Aperture::Obround(w, h) if matches!(copy.rotation, 90 | 270) => std::mem::swap(w, h),
+                Aperture::Rounded { core, .. } => {
+                    *core = match *core {
+                        RoundedCore::Dot(p) => RoundedCore::Dot(rotate(p)),
+                        RoundedCore::Line(p) => RoundedCore::Line(p.map(rotate)),
+                        RoundedCore::Quad(p) => RoundedCore::Quad(p.map(rotate)),
+                    }
+                }
+                Aperture::Polygon { vertices, .. } => {
+                    for p in vertices {
+                        *p = rotate(*p);
+                    }
+                }
+                _ => {}
+            }
+            self.aperture(shape, Some(function));
+            let _ = writeln!(self.body, "{}D03*", xy(self.frame, copy.point(point)));
+        }
     }
 
     /// Finish a layer in the existing bare-board export, which writes all layers in one frame.
@@ -1035,8 +1077,18 @@ impl BoardView<'_> {
             }
         }
         let profile_selected = selection.purpose(&layers, LayerPurpose::Outline, None);
-        let closed_outline: Vec<_> =
-            self.profile_drawings()?.into_iter().filter(|drawing| drawing.closed && selection.layer(drawing.layer)).collect();
+        let drawings = self.profile_drawings()?;
+        let panel = selection.content().and_then(|content| content.panel.as_ref());
+        let layout = if let Some(panel) = panel {
+            let layout = panel.layout(drawings.iter().filter(|d| d.closed).flat_map(|d| d.points.iter().copied()))?;
+            if layout.invalid {
+                return Err(layout.findings.join("\n"));
+            }
+            layout
+        } else {
+            super::panel::Layout { copies: vec![Default::default()], ..Default::default() }
+        };
+        let closed_outline: Vec<_> = drawings.into_iter().filter(|drawing| drawing.closed && selection.layer(drawing.layer)).collect();
         if profile_selected && closed_outline.is_empty() {
             return Err(OUTLINE_REQUIRED.into());
         }
@@ -1046,12 +1098,29 @@ impl BoardView<'_> {
         };
         let frame = origin.frame();
         let outline_view = if profile_selected {
-            Some(OutlineView::new(frame, closed_outline.iter().map(|drawing| (drawing.points.as_slice(), drawing.closed))).ok_or(OUTLINE_REQUIRED)?)
+            let mut contours = layout.rails.clone();
+            for drawing in &closed_outline {
+                for copy in &layout.copies {
+                    contours.push(drawing.points.iter().map(|&p| copy.point(p)).collect());
+                }
+            }
+            Some(OutlineView::new(frame, contours.iter().map(|points| (points.as_slice(), true))).ok_or(OUTLINE_REQUIRED)?)
         } else {
             None
         };
-        let (plated, non_plated) =
+        let (mut plated, mut non_plated) =
             if selection.drill() { (self.plated_drill_hits()?, self.non_plated_drill_hits()?) } else { (BTreeMap::new(), BTreeMap::new()) };
+        if panel.is_some() && selection.drill() {
+            for hits in plated.values_mut().chain(non_plated.values_mut()) {
+                let original = std::mem::take(hits);
+                for copy in &layout.copies {
+                    hits.extend(original.iter().map(|pair| pair.map(|p| copy.point(p))));
+                }
+            }
+            for &(at, diameter) in &layout.holes {
+                non_plated.entry(diameter).or_default().push([at; 2]);
+            }
+        }
         let frame_id = same_coordinates_id(origin);
         let base = selection.content().map_or_else(|| file_part(&self.project().name), |content| content.file_stem.clone());
         let snapshot_header = selection.snapshot_header();
@@ -1119,7 +1188,7 @@ impl BoardView<'_> {
                 continue;
             }
             let Some(layer) = copper.iter().find(|layer| layer.id == *layer_id) else { continue };
-            let mut gerber = Gerber::new(frame);
+            let mut gerber = Gerber::for_layout(frame, &layout);
             let outer = index == 0 || index + 1 == order.len();
             for (pad, placed_cardinal, reference, has_pin, net) in &pads {
                 let Some(land) = pad.copper_land_on(layer.id) else { continue };
@@ -1153,6 +1222,9 @@ impl BoardView<'_> {
                 gerber.object(routed_nets.object(via.id), |gerber| gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::ViaPad)));
             }
             pours.write(&mut gerber, layer.id, nets);
+            if index == 0 {
+                gerber.rail_marks(&layout);
+            }
             let position = match (index, layer.side) {
                 (_, Some(Side::Front)) => "Top",
                 (_, Some(Side::Back)) => "Bot",
@@ -1171,7 +1243,7 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
                 continue;
             }
-            let mut gerber = Gerber::new(frame);
+            let mut gerber = Gerber::for_layout(frame, &layout);
             for (pad, placed_cardinal, ..) in &pads {
                 if let Some(land) = pad.solder_mask_opening(surface, layer) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
@@ -1196,6 +1268,9 @@ impl BoardView<'_> {
             }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
             footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Mask, surface, selection);
+            if surface == Side::Front {
+                gerber.rail_marks(&layout);
+            }
             files.push(Output {
                 name: format!("{base}-{label}.gbr"),
                 contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id, snapshot_header),
@@ -1206,7 +1281,7 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Paste, Some(surface)) {
                 continue;
             }
-            let mut gerber = Gerber::new(frame);
+            let mut gerber = Gerber::for_layout(frame, &layout);
             for (pad, placed_cardinal, ..) in &pads {
                 let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.aperture_copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
@@ -1230,7 +1305,7 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Adhesive, Some(side)) {
                 continue;
             }
-            let mut glue = Gerber::new(frame);
+            let mut glue = Gerber::for_layout(frame, &layout);
             board_graphics(&mut glue, self, LayerPurpose::Adhesive, Some(side), selection);
             footprint_process_graphics(&mut glue, &process_graphics, &layers, LayerPurpose::Adhesive, side, selection);
             if selection.0.is_some() || !glue.body.is_empty() {
@@ -1245,7 +1320,7 @@ impl BoardView<'_> {
             if !selection.purpose(&layers, LayerPurpose::Silkscreen, Some(side)) {
                 continue;
             }
-            let mut silk = Gerber::new(frame);
+            let mut silk = Gerber::for_layout(frame, &layout);
             for footprint in self.footprints() {
                 for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side) {
                     // Filled artwork is a region, like a filled board drawing, with its outline
@@ -1276,12 +1351,18 @@ impl BoardView<'_> {
 
         // Gerber 2026.05 §§5.6.3 and 6.5 reserve the Profile file for the physical outline.
         if profile_selected {
-            let mut profile = Gerber::new(frame);
+            let mut profile = Gerber::for_layout(frame, &layout);
             for drawing in closed_outline {
                 let mut points = drawing.points;
                 let Some(first) = points.first().copied() else { continue };
                 points.push(first);
                 profile.stroke(&points, drawing.stroke_nm.unwrap_or(OUTLINE_NM), Some(ApertureFunction::Profile));
+            }
+            profile.copies = vec![Default::default()];
+            for rail in &layout.rails {
+                let mut points = rail.clone();
+                points.push(points[0]);
+                profile.stroke(&points, OUTLINE_NM, Some(ApertureFunction::Profile));
             }
             files
                 .push(Output { name: format!("{base}-Outline.gbr"), contents: profile.finish("Profile,NP", "Positive", &frame_id, snapshot_header) });
@@ -1300,10 +1381,16 @@ impl BoardView<'_> {
         if selection.drill() {
             for (plated, suffix) in [(false, NPTH_MACHINING_SUFFIX), (true, PTH_MACHINING_SUFFIX)] {
                 if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated))) {
+                    if panel.is_some() {
+                        return Err("Panel export does not support post-machining schedules.".into());
+                    }
                     files.push(Output { name: format!("{base}{suffix}"), contents });
                 }
             }
             if let Some(contents) = via_schedule::schedule(self, frame)? {
+                if panel.is_some() {
+                    return Err("Panel export does not support specialty via schedules.".into());
+                }
                 files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
             }
         }
@@ -1313,7 +1400,7 @@ impl BoardView<'_> {
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header)?.files);
         }
         unique_file_names(&mut files, copper_count);
-        Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
+        Ok(Fabrication { origin, files, drill_chart, outline: outline_view, panel_findings: layout.findings })
     }
 
     /// Group via hits, plated pad drills and finished plated slots by tool diameter.
@@ -1630,24 +1717,32 @@ impl Session {
         if let Some(recipe) = requested_recipe(params)? {
             let generated = self.generate_fabrication_recipe(params, recipe, true)?;
             let record = generated.record();
-            return Ok(json!({
+            let mut report = json!({
                 "files": generated.files(),
                 "origin": record.origin,
                 "drill_chart": generated.drill_chart(),
                 "outline": generated.outline(),
                 "manifest": record.manifest,
                 "run": record,
-            }));
+            });
+            if !generated.panel_findings.is_empty() {
+                report["panel_findings"] = json!(generated.panel_findings);
+            }
+            return Ok(report);
         }
         let fabrication = self.fabrication(params, true)?.fabrication;
         let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
-        Ok(json!({
+        let mut report = json!({
             "files": fabrication.files,
             "origin": fabrication.origin,
             "drill_chart": fabrication.drill_chart,
             "outline": fabrication.outline,
             "manifest": manifest,
-        }))
+        });
+        if !fabrication.panel_findings.is_empty() {
+            report["panel_findings"] = json!(fabrication.panel_findings);
+        }
+        Ok(report)
     }
 
     /// In a read-only session, pour the board's zones in memory when `selection` writes copper

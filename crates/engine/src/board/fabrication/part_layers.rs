@@ -127,7 +127,7 @@ impl BoardView<'_> {
             .collect();
         // Assembly layers carry no drill files and no board edge, so they have no drill tools
         // and no outline view.
-        Ok(Fabrication { origin, files, drill_chart: DrillChart::default(), outline: None })
+        Ok(Fabrication { origin, files, drill_chart: DrillChart::default(), outline: None, panel_findings: Vec::new() })
     }
 
     /// The Gerber export does not select a vendor profile. Use an explicit centroid from

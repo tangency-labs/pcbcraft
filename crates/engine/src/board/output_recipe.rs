@@ -95,6 +95,9 @@ pub struct Content {
     /// selects at least one Gerber layer or the drill files.
     #[serde(default, skip_serializing_if = "off")]
     pub assembly_layers: bool,
+    /// Repeat the addressed board, not a stored snapshot of its geometry.
+    #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
+    pub panel: Option<super::panel::Panel>,
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub origin: Option<Anchor>,
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
@@ -175,6 +178,12 @@ impl Content {
         {
             return Err("Select distinct non-nil Gerber layer UUIDs (at most 128), drill, or both.".into());
         }
+        if let Some(panel) = &self.panel {
+            panel.validate()?;
+            if self.assembly_layers {
+                return Err("Panel recipes support bare-board layers only. Clear assembly layers.".into());
+            }
+        }
         if let Some(anchor) = self.origin {
             anchor.validate()?;
         }
@@ -217,6 +226,7 @@ pub(crate) fn schema() -> Value {
             "gerber_layers":{"type":"array","maxItems":MAX_RECIPE_LAYERS,"uniqueItems":true,"items":layer_id},
             "drill":{"type":"boolean"},
             "assembly_layers":{"type":"boolean"},
+            "panel":super::panel::schema(),
             "origin":{"oneOf":origin["oneOf"].as_array().into_iter().flatten().filter(|item| item["type"] != "null").collect::<Vec<_>>()},
             "assembly_profile":{"type":"object","additionalProperties":false,"required":["profile","revision"],
                 "properties":{"profile":id,"revision":{"type":"integer","minimum":1,"maximum":u32::MAX}}}
@@ -233,6 +243,21 @@ pub(super) fn parse(value: &Value) -> Result<Option<Content>, String> {
     }
     let mut value = value.clone();
     if let Some(object) = value.as_object_mut() {
+        if let Some(panel) = object.get_mut("panel").and_then(Value::as_object_mut) {
+            for field in panel.values_mut() {
+                match field {
+                    Value::Array(items) => {
+                        for item in items {
+                            match item {
+                                Value::Array(coords) => coords.iter_mut().for_each(normalize_number),
+                                number => normalize_number(number),
+                            }
+                        }
+                    }
+                    number => normalize_number(number),
+                }
+            }
+        }
         if let Some(origin) = object.get_mut("origin").and_then(Value::as_object_mut) {
             for axis in ["x_nm", "y_nm"] {
                 if let Some(number) = origin.get_mut(axis) {

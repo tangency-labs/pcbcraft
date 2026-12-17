@@ -13,6 +13,7 @@ use pcbcraft_engine::board::{
     fabrication::{archive_name, supports_gerber_layer},
     origin::Anchor,
     output_recipe::{self, Content, Recipe, Units},
+    panel::Panel,
     setup::{Layer, LayerPurpose, Side},
     view::BoardTarget,
 };
@@ -195,6 +196,16 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
         ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
     });
     ui.label(shell::dim("Gerber X2, optional X3 assembly layers and Excellon · millimeters"));
+    let mut enabled = draft.content.panel.is_some();
+    if controls::named_checkbox(ui, &mut enabled, "Repeat board in a panel", format!("{scope}:panel")).changed() {
+        draft.content.panel = enabled.then(|| Panel { rows: 2, columns: 2, spacing_nm: 2_000_000, ..Default::default() });
+        changed = true;
+    }
+    if let Some(panel) = &mut draft.content.panel {
+        let before = panel.clone();
+        panel_form(ui, panel, &scope);
+        changed |= *panel != before;
+    }
     if changed {
         draft.feedback = None;
     }
@@ -211,6 +222,61 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
         clicked
     });
     generate.inner
+}
+
+/// Keep the integer nanometre model exact unless a displayed millimetre value changes.
+fn distance(ui: &mut Ui, nm: &mut i64) {
+    let mut mm = *nm as f64 / 1e6;
+    if ui.add(egui::DragValue::new(&mut mm).speed(0.1).max_decimals(6).suffix(" mm")).changed() {
+        *nm = (mm * 1e6).round() as i64;
+    }
+}
+
+fn panel_form(ui: &mut Ui, panel: &mut Panel, scope: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Rows");
+        ui.add(egui::DragValue::new(&mut panel.rows).range(1..=256));
+        ui.label("Columns");
+        ui.add(egui::DragValue::new(&mut panel.columns).range(1..=256));
+        ui.label("Gap");
+        distance(ui, &mut panel.spacing_nm);
+    });
+    let count = usize::from(panel.rows) * usize::from(panel.columns);
+    if count <= 256 {
+        panel.rotations.truncate(count);
+        ui.collapsing("Copy rotations (clockwise)", |ui| {
+            for i in 0..count {
+                let mut angle = panel.rotations.get(i).copied().unwrap_or_default();
+                let choices = [(0, "0", "0°"), (90, "90", "90°"), (180, "180", "180°"), (270, "270", "270°")];
+                settings::named_choice(ui, &format!("Copy {}", i + 1), &mut angle, &choices, &format!("{scope}:rotation:{i}"));
+                if angle != panel.rotations.get(i).copied().unwrap_or_default() {
+                    panel.rotations.resize(count, 0);
+                    panel.rotations[i] = angle;
+                }
+            }
+        });
+    }
+    ui.collapsing("Rails and registration", |ui| {
+        for (label, width) in ["Top", "Right", "Bottom", "Left"].into_iter().zip(&mut panel.rails_nm) {
+            properties::field(ui, label, |ui| distance(ui, width));
+        }
+        ui.label("X right, Y down from panel top left, then diameter");
+        for (title, features) in [("Fiducials", &mut panel.fiducials), ("Tooling holes", &mut panel.tooling_holes)] {
+            ui.label(title);
+            features.retain_mut(|feature| {
+                ui.horizontal_wrapped(|ui| {
+                    for value in feature {
+                        distance(ui, value);
+                    }
+                    !controls::small_button(ui, "Remove").clicked()
+                })
+                .inner
+            });
+            if controls::enabled_button(ui, features.len() < 256, format!("Add to {title}")).clicked() {
+                features.push([2_000_000, 2_000_000, 1_000_000]);
+            }
+        }
+    });
 }
 
 /// Group the physical board and surface films, keeping both groups reachable in narrow windows.
@@ -323,6 +389,7 @@ impl PcbApp {
             gerber_layers: layers.iter().map(|layer| layer.id).collect(),
             drill: true,
             assembly_layers: false,
+            panel: None,
             origin: None,
             assembly_profile: None,
         };
@@ -363,7 +430,20 @@ impl PcbApp {
             "Output Setup",
             540.0,
             &mut draft,
-            |ui, draft| drawing = form(ui, draft, idle),
+            |ui, draft| {
+                drawing = form(ui, draft, idle);
+                if let Some(panel) = &draft.content.panel
+                    && let Some(board) = self.session.project().and_then(|p| p.board_view(draft.board))
+                {
+                    let findings = panel.findings(board).unwrap_or_else(|error| vec![error]);
+                    for finding in findings.iter().take(8) {
+                        ui.label(finding);
+                    }
+                    if findings.len() > 8 {
+                        ui.label(format!("{} more panel findings", findings.len() - 8));
+                    }
+                }
+            },
             |ui, draft| {
                 let validation = draft.validated_content();
                 let supported = draft.content.units == Units::Mm && draft.content.assembly_profile.is_none();
