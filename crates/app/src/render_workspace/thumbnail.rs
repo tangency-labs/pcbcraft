@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Mutex};
 
-use egui::{Color32, ColorImage, Painter, Pos2, Rect, TextureHandle, TextureOptions, vec2};
+use egui::{Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions};
 use pcbcraft_board_solid::display_board;
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
@@ -26,10 +26,10 @@ use super::{
 
 const SIZE: [usize; 2] = [384, 216];
 /// Twenty micrometers is below one pixel on a typical card-sized board.
-const CHORD_NM: i64 = 20_000;
+pub(super) const CHORD_NM: i64 = 20_000;
 const MAX_BOARD_INPUT: usize = 12_000;
 const MAX_BOARD_SILK_INPUT: usize = 2_048;
-const MAX_RASTER_WORK: usize = 12_000_000;
+pub(super) const MAX_RASTER_WORK: usize = 12_000_000;
 
 /// One transparent still image owned by the preview cache. Upload lazily on the UI thread.
 pub(crate) struct Thumbnail(Mutex<Picture>);
@@ -51,9 +51,22 @@ impl Thumbnail {
 
     /// Prepare a still from an addressed immutable board on a preview worker. Missing or invalid
     /// stock, scene errors, and oversized inputs yield no image so Home can try the layout.
-    pub(crate) fn new(board: BoardView<'_>) -> Option<Self> {
-        let pixels = Self::build(board).map_err(|error| log::debug!("3D project thumbnail unavailable: {error}")).ok()?;
+    pub(crate) fn new(board: BoardView<'_>, source: &pcbcraft_engine::Project) -> Option<Self> {
+        // Placed models belong to the primary board. Preserve a bare-board fallback for oversized scenes.
+        let models = (source.board_target() == Some(board.target)).then_some(source);
+        let pixels = Self::build(board, models)
+            .or_else(|error| {
+                models.ok_or(error)?;
+                Self::build(board, None)
+            })
+            .map_err(|error| log::debug!("3D project thumbnail unavailable: {error}"))
+            .ok()?;
         Some(Self(Mutex::new(Picture::Pixels(pixels))))
+    }
+
+    /// First pass for Home. Never enter the STEP reader on the ordinary card queue.
+    pub(crate) fn bare(board: BoardView<'_>) -> Option<Self> {
+        Self::build(board, None).ok().map(Self::from_pixels)
     }
 
     /// Adopt a validated still loaded from the persistent Home cache.
@@ -71,7 +84,7 @@ impl Thumbnail {
     }
 
     /// Preserve the geometry provider or preview budget failure for diagnostics.
-    fn build(board: BoardView<'_>) -> Result<ColorImage, String> {
+    fn build(board: BoardView<'_>, source: Option<&pcbcraft_engine::Project>) -> Result<ColorImage, String> {
         let layers = scene::layers(board);
         let detail = thumbnail_detail(board, &layers).ok_or("board exceeds the preview input budget")?;
         let (stock, thickness) = display_board(board, detail.chord_nm).map_err(|error| format!("board substrate: {error}"))?;
@@ -80,23 +93,39 @@ impl Thumbnail {
         let project = |point: Vec3| Vec3::new(point.dot(right), -point.dot(up), point.dot(back));
         let stock_points = || stock.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * MM_PER_NM);
         let origin = bounds(stock_points()).center();
-        let mut raster = Raster::new(bounds(stock_points().map(|point| project(point - origin))))?;
+        let mut extent = bounds(stock_points().map(|point| project(point - origin)));
+        let bodies = source.map(|saved| {
+            super::components::Bodies::build(saved, None, &stock, thickness.nm(), None, super::components::MeshCache::open().as_ref(), |_| {})
+        });
+        if let Some(parts) = &bodies {
+            parts.visit(|points, _, _| {
+                for point in points {
+                    extent.add(project(point));
+                }
+            });
+        }
+        let mut raster = Raster::new(extent)?;
         let light = Vec3::new(-0.4, -0.6, 1.0).normalized().unwrap_or(Vec3::Z);
         // The camera looks onto the front face. Inner and rear artwork are hidden by the stock.
         let layers =
             layers.iter().enumerate().filter(|(_, layer)| layer.side == Some(Side::Front)).fold(0, |mask, (index, _)| mask | scene::layer_bit(index));
         // Saved previews use authored geometry and never start or depend on a copper-pour job.
         let selection = Selection { layers, visibility: Visibility { pours: false, ..Visibility::ALL }, fill: None, artwork_only: false };
-        scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, detail, selection, |material, _, points, normals| {
-            let normal = (normals[0] + normals[1] + normals[2]) * (1.0 / 3.0);
+        let mut draw = |points: [Vec3; 3], normal: Vec3, [r, g, b, _]: [u8; 4]| {
             if normal.dot(back) <= 0.0 {
                 return;
             }
-            let [r, g, b, _] = material.rgba();
             let strength = 0.68 + 0.38 * normal.dot(light).max(0.0);
             let shade = |channel| (f64::from(channel) * strength).round().min(255.0) as u8;
             raster.draw(points.map(project), Color32::from_rgb(shade(r), shade(g), shade(b)));
+        };
+        scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, detail, selection, |material, _, points, normals| {
+            let normal = (normals[0] + normals[1] + normals[2]) * (1.0 / 3.0);
+            draw(points, normal, material.rgba());
         })?;
+        if let Some(parts) = bodies {
+            parts.visit(|points, normal, color| draw(points, normal, color.unwrap_or([110, 110, 110, 255])));
+        }
         raster.finish().map_err(str::to_owned)
     }
 
@@ -112,11 +141,7 @@ impl Thumbnail {
             *image = Picture::Texture(texture);
         }
         if let Picture::Texture(texture) = &*image {
-            let size = vec2(SIZE[0] as f32, SIZE[1] as f32);
-            let scale = (rect.width() / size.x).min(rect.height() / size.y);
-            let destination = Rect::from_center_size(rect.center(), size * scale);
-            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            painter.image(texture.id(), destination, uv, Color32::WHITE);
+            crate::project_thumbnail::paint_texture(painter, rect, texture);
         }
     }
 }
@@ -133,11 +158,15 @@ fn thumbnail_detail(board: BoardView<'_>, layers: &[Layer]) -> Option<Detail> {
     let front_silk = layers.iter().find(|layer| layer.side == Some(Side::Front) && layer.purpose == LayerPurpose::Silkscreen).map(|layer| layer.id);
     let outline = board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect::<Vec<_>>();
     for drawing in board.drawings() {
+        let arc_extra = 3usize.saturating_mul(drawing.arcs.len());
         if Some(drawing.layer) == front_silk {
-            board_silk =
-                board_silk.saturating_add(drawing.points.len()).saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())));
+            board_silk = board_silk
+                .saturating_add(drawing.points.len())
+                .saturating_add(arc_extra)
+                .saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())))
+                .saturating_add(4 * board.drawing_code_ink(&drawing).len());
         } else if Some(drawing.layer) == front_mask || outline.contains(&drawing.layer) {
-            remaining = remaining.checked_sub(drawing.points.len())?;
+            remaining = remaining.checked_sub(drawing.points.len().saturating_add(arc_extra))?;
         }
     }
     for id in footprint_ids {
@@ -180,7 +209,7 @@ fn text_cost(bytes: usize) -> usize {
 }
 
 /// Bounds in the supplied frame, ignoring any non-finite vertices.
-fn bounds(points: impl IntoIterator<Item = Vec3>) -> Bounds {
+pub(super) fn bounds(points: impl IntoIterator<Item = Vec3>) -> Bounds {
     let mut bounds = Bounds::EMPTY;
     for point in points {
         bounds.add(point);
@@ -190,7 +219,8 @@ fn bounds(points: impl IntoIterator<Item = Vec3>) -> Bounds {
 
 /// Fixed-size orthographic image with per-pixel depth so triangles can be consumed as the
 /// 3D scene emits them. Raster work and retained memory are independent of triangle storage.
-struct Raster {
+pub(super) struct Raster {
+    size: [usize; 2],
     center: Vec3,
     pixels_per_mm: f64,
     colors: Vec<Color32>,
@@ -201,26 +231,32 @@ struct Raster {
 impl Raster {
     /// Frame the complete stock silhouette with a margin for raised copper, mask and ink.
     fn new(bounds: Bounds) -> Result<Self, &'static str> {
-        let [width, height] = SIZE.map(|dimension| dimension as f64);
+        Self::new_sized(bounds, SIZE, MAX_RASTER_WORK)
+    }
+
+    /// Frame the complete stock silhouette in a caller-selected pixel buffer and work budget.
+    pub(super) fn new_sized(bounds: Bounds, size: [usize; 2], budget: usize) -> Result<Self, &'static str> {
+        let [width, height] = size.map(|dimension| dimension as f64);
         let pixels_per_mm = 0.88 * (width / (bounds.max.x - bounds.min.x)).min(height / (bounds.max.y - bounds.min.y));
         if bounds.is_empty() || !pixels_per_mm.is_finite() || pixels_per_mm <= 0.0 {
             return Err("no finite visible board surface");
         }
-        let size = SIZE[0] * SIZE[1];
+        let pixels = size[0].checked_mul(size[1]).ok_or("snapshot pixel count overflow")?;
         Ok(Self {
+            size,
             center: bounds.center(),
             pixels_per_mm,
-            colors: vec![Color32::TRANSPARENT; size],
-            depths: vec![f64::NEG_INFINITY; size],
-            budget: Some(MAX_RASTER_WORK),
+            colors: vec![Color32::TRANSPARENT; pixels],
+            depths: vec![f64::NEG_INFINITY; pixels],
+            budget: Some(budget),
         })
     }
 
     /// Rasterize one orthographic triangle. Screen Y increases down and depth increases toward
     /// the eye. Once the work budget is consumed, no further pixels are tested.
-    fn draw(&mut self, points: [Vec3; 3], color: Color32) {
+    pub(super) fn draw(&mut self, points: [Vec3; 3], color: Color32) {
         let Some(budget) = self.budget else { return };
-        let [width, height] = SIZE.map(|dimension| dimension as f64);
+        let [width, height] = self.size.map(|dimension| dimension as f64);
         let [a, b, c] = points.map(|point| {
             Vec3::new(
                 (point.x - self.center.x) * self.pixels_per_mm + width * 0.5,
@@ -249,7 +285,7 @@ impl Raster {
                     continue;
                 }
                 let depth = wa * a.z + wb * b.z + wc * c.z;
-                let index = y * SIZE[0] + x;
+                let index = y * self.size[0] + x;
                 if depth > self.depths[index] {
                     self.depths[index] = depth;
                     self.colors[index] = color;
@@ -258,15 +294,33 @@ impl Raster {
         }
     }
 
-    /// A completed image may be composited at any aspect ratio; incomplete data is discarded.
-    fn finish(self) -> Result<ColorImage, &'static str> {
+    /// Nearest in-bounds pixel to a projected point, for subpixel snapshot coverage.
+    pub(super) fn nearest_pixel(&self, point: Vec3) -> Option<[usize; 2]> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        let [width, height] = self.size.map(|dimension| dimension as f64);
+        let x = ((point.x - self.center.x) * self.pixels_per_mm + width * 0.5).floor().clamp(0.0, width - 1.0) as usize;
+        let y = ((point.y - self.center.y) * self.pixels_per_mm + height * 0.5).floor().clamp(0.0, height - 1.0) as usize;
+        Some([x, y])
+    }
+
+    /// Complete the rasterized image without rejecting empty subpixel coverage. Incomplete
+    /// budget-exhausted images are still discarded.
+    pub(super) fn finish_unchecked(self) -> Result<ColorImage, &'static str> {
         if self.budget.is_none() {
             return Err("board exceeds the preview raster work budget");
         }
-        if !self.colors.iter().any(|&color| color != Color32::TRANSPARENT) {
+        Ok(ColorImage::new(self.size, self.colors))
+    }
+
+    /// A completed image may be composited at any aspect ratio; incomplete data is discarded.
+    pub(super) fn finish(self) -> Result<ColorImage, &'static str> {
+        let image = self.finish_unchecked()?;
+        if !image.pixels.iter().any(|&color| color != Color32::TRANSPARENT) {
             return Err("board surface contains no visible pixels");
         }
-        Ok(ColorImage::new(SIZE, self.colors))
+        Ok(image)
     }
 }
 
@@ -384,7 +438,7 @@ mod tests {
             assert!(!schematic.is_empty());
             let schematic_time = started.elapsed();
             let started = std::time::Instant::now();
-            let image = Thumbnail::build(board).unwrap_or_else(|error| panic!("missing 3D picture for {}: {error}", example.id));
+            let image = Thumbnail::build(board, Some(&project)).unwrap_or_else(|error| panic!("missing 3D picture for {}: {error}", example.id));
             eprintln!("{} preview preparation, schematic {:?}, 3D {:?}", example.id, schematic_time, started.elapsed());
             assert_eq!(image.size, SIZE);
             assert_eq!(image.pixels[0], Color32::TRANSPARENT);
@@ -397,6 +451,16 @@ mod tests {
             }
         }
     }
+    /// The saved-project path must render the embedded components, even outside the example gallery.
+    #[test]
+    fn recent_project_includes_embedded_models() {
+        let project = crate::example_projects::find("dual-led").unwrap().decode().unwrap();
+        let board = project.boards().next().unwrap();
+        let still = Thumbnail::new(board, &project).unwrap().pixels_for_cache().unwrap();
+        assert_ne!(still.pixels, Thumbnail::build(board, None).unwrap().pixels);
+        assert_eq!(still, Thumbnail::build(board, Some(&project)).unwrap());
+    }
+
     /// Optional local replay for user boards, preserving their saved documents.
     #[test]
     fn local_saved_board_pictures() {

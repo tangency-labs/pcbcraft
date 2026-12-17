@@ -4,10 +4,11 @@ import base64
 import contextlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch, sentinel
 
 
 spec = importlib.util.spec_from_file_location("power_cut_qemu", Path(__file__).with_name("power-cut-qemu.py"))
@@ -15,7 +16,56 @@ driver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(driver)
 
 
+def guest_sockets(*connections):
+    """Keep the Unix socket family and constructor local to the driver, even on Windows."""
+    sockets = [contextlib.nullcontext(conn) for conn in connections]
+    return patch.object(driver, "socket", AF_UNIX=sentinel.AF_UNIX, socket=Mock(side_effect=sockets))
+
+
 class PowerCutDriverTests(unittest.TestCase):
+    def test_ping_timeout_resynchronizes_before_retry_and_exec(self):
+        guest = driver.Guest(Mock(**{"poll.return_value": None}), Path("unused.sock"))
+        first, retry, execute = (MagicMock() for _ in range(3))
+        first.recv.return_value = b'\xff{"return": 11}\n'
+        first.makefile.return_value.__enter__.return_value.readline.side_effect = TimeoutError()
+        retry.recv.side_effect = [
+            b'{"return": {}}\n\xff{"return": 11}\n\xffinvalid\n',
+            b'\xff{"partial":\xff', b'{"ret', b'urn": 22}\r\n',
+        ]
+        retry.makefile.return_value = io.BytesIO(b'{"return": {}}\n')
+        execute.recv.side_effect = [b'{"return": {}}\n', b'\xff{"return": 33}\n']
+        execute.makefile.return_value = io.BytesIO(b'{"return": {"pid": 42}}\n')
+        with (
+            guest_sockets(first, retry, execute) as transport,
+            patch.object(driver.secrets, "randbits", side_effect=[11, 22, 33]),
+            patch.object(driver.time, "sleep"),
+        ):
+            guest.booted()
+            self.assertEqual(guest.start("test-binary", [], []), 42)
+        self.assertEqual(transport.socket.call_args_list, [call(sentinel.AF_UNIX)] * 3)
+        for conn, token, command in [(first, 11, "guest-ping"), (retry, 22, "guest-ping"), (execute, 33, "guest-exec")]:
+            sync, request = (entry.args[0] for entry in conn.sendall.call_args_list)
+            self.assertTrue(sync.startswith(b"\xff") and sync.endswith(b"\n"))
+            self.assertEqual(json.loads(sync[1:]), {"execute": "guest-sync-delimited", "arguments": {"id": token}})
+            self.assertEqual(json.loads(request)["execute"], command)
+        self.assertEqual(retry.recv.call_count, 4)
+        self.assertEqual(execute.recv.call_count, 2)
+
+    def test_no_command_before_matching_delimited_integer(self):
+        guest = driver.Guest(Mock(**{"poll.return_value": None}), Path("unused.sock"))
+        for failure in (b"", TimeoutError()):
+            with self.subTest(failure=failure):
+                conn = MagicMock()
+                conn.recv.side_effect = [b'{"return": 1}\n\xff{"return": true}\n\xff{"return": 2}\n', failure]
+                with (
+                    guest_sockets(conn),
+                    patch.object(driver.secrets, "randbits", return_value=1),
+                    self.assertRaises(OSError),
+                ):
+                    guest.start("test-binary", [], [])
+                conn.sendall.assert_called_once()
+                conn.makefile.assert_not_called()
+
     def test_matching_marker_authorizes_cut_and_reopens_same_overlay(self):
         writer = driver.Guest(Mock(**{"poll.return_value": None}), Path("unused.sock"))
         writer.status = Mock(return_value={"exited": False})
@@ -49,6 +99,7 @@ class PowerCutDriverTests(unittest.TestCase):
         ])
         writer.process.kill.assert_called_once_with()
         self.assertIn("PCBCRAFT_POWER_CUT_ACTION=verify", reader.start.call_args.args[2])
+        self.assertIn("PCBCRAFT_POWER_CUT_PHASE=journal", reader.start.call_args.args[2])
         reader.complete.assert_called_once_with(reader.start.return_value, fixture=True)
 
     def test_wrong_or_missing_marker_or_exited_writer_refuses_cut_and_only_cleans_up_child(self):

@@ -6,6 +6,7 @@ import base64
 import contextlib
 import json
 from pathlib import Path
+import secrets
 import socket
 import subprocess
 import tempfile
@@ -30,6 +31,42 @@ class Guest:
         self.process = process
         self.endpoint = endpoint
 
+    @staticmethod
+    def _sync(conn):
+        """Discard stale bytes up to this connection's delimited guest-agent echo."""
+        token = secrets.randbits(63)  # QGA uses a signed 64-bit integer.
+        sync = {"execute": "guest-sync-delimited", "arguments": {"id": token}}
+        conn.sendall(b"\xff" + json.dumps(sync).encode() + b"\n")
+        deadline = time.monotonic() + 5
+        pending = bytearray()
+        budget = 1 << 20
+        while budget:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Guest agent synchronization timed out")
+            conn.settimeout(remaining)
+            chunk = conn.recv(min(budget, 8192))
+            if not chunk:
+                raise ConnectionError("Guest agent disconnected during synchronization")
+            budget -= len(chunk)
+            pending.extend(chunk)
+            if b"\n" not in chunk:
+                continue
+            lines = pending.split(b"\n")
+            pending = lines.pop()
+            for line in lines:
+                # A sentinel resets the parser even in the middle of a partial reply.
+                _, sentinel, payload = line.rpartition(b"\xff")
+                if not sentinel:
+                    continue
+                try:
+                    reply = json.loads(payload)
+                except ValueError:
+                    continue
+                if isinstance(reply, dict) and type(reply.get("return")) is int and reply["return"] == token:
+                    return
+        raise ValueError("Guest agent synchronization exceeded the response limit")
+
     def request(self, command, **arguments):
         """Send one synchronous, bounded local guest-agent request."""
         if self.process.poll() is not None:
@@ -37,6 +74,8 @@ class Guest:
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(5)
             conn.connect(str(self.endpoint))
+            self._sync(conn)
+            conn.settimeout(5)
             request = json.dumps({"execute": command, "arguments": arguments}).encode() + b"\n"
             conn.sendall(request)
             with conn.makefile("rb") as reader:

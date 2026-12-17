@@ -80,7 +80,7 @@ fn path(points: &[Point], closed: bool) -> OutlinePath {
 
 impl BoardView<'_> {
     /// Authored Board Outline paths. Footprint-owned paths are absent from the drawing editor.
-    pub(super) fn authored_outline(self) -> Vec<Drawing> {
+    pub(crate) fn authored_outline(self) -> Vec<Drawing> {
         let layers = self.layers();
         self.drawings()
             .into_iter()
@@ -124,7 +124,9 @@ impl BoardView<'_> {
             closed,
             filled: false,
             stroke_nm: None,
+            arcs: Vec::new(),
             text: None,
+            code: None,
         })
     }
 
@@ -140,6 +142,9 @@ impl BoardView<'_> {
 
     /// Resolve the authored profile and footprint-owned paths without consuming either owner.
     pub(super) fn resolve_profile(self, outline: &mut Vec<Drawing>, owned: &[Drawing]) -> Result<(), String> {
+        if !owned.is_empty() && outline.iter().any(|drawing| !drawing.arcs.is_empty()) {
+            return Err("Footprint outline paths do not yet support curved Board Outline drawings.".into());
+        }
         let (cutouts, segments): (Vec<_>, Vec<_>) = owned.iter().cloned().partition(|drawing| drawing.closed);
         if let Some(first) = segments.first().or_else(|| cutouts.first().filter(|_| outline.iter().any(|drawing| !drawing.closed))) {
             let paths: Vec<_> = outline.iter().chain(&segments).map(|drawing| path(&drawing.points, drawing.closed)).collect();
@@ -173,7 +178,9 @@ impl BoardView<'_> {
             closed: true,
             filled: false,
             stroke_nm: None,
+            arcs: Vec::new(),
             text: None,
+            code: None,
         }
     }
 
@@ -267,6 +274,9 @@ impl ProfileSteps {
                 match drawing {
                     Some(outline) => {
                         if let Some(drawing) = outline {
+                            if !self.owned.as_slice().is_empty() && !drawing.arcs.is_empty() {
+                                return Err("Footprint outline paths do not yet support curved Board Outline drawings.".into());
+                            }
                             count_work(drawing.points.len());
                             self.open |= !drawing.closed;
                             self.closed |= drawing.closed;

@@ -35,6 +35,50 @@ pub struct Baseline {
     needs_manifest: bool,
     needs_upgrade: bool,
     deflated: bool,
+    /// The documents of this session's own folder save that failed after publishing its
+    /// recovery journal. The next save also accepts a folder holding exactly these (#1046).
+    committed: Option<Arc<Documents>>,
+}
+
+/// A refused or failed [`Baseline::save`]. The write may be unpublished, already complete,
+/// or pending recovery from a published journal that the next open or save completes.
+#[derive(Debug)]
+pub struct SaveError {
+    message: String,
+    retry: Option<Baseline>,
+}
+
+impl SaveError {
+    /// What went wrong, for the person saving.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The baseline to keep in place of the one that failed, when the failure came after this
+    /// save published its recovery journal. It still pairs with the same `previous` snapshot,
+    /// but its next save also accepts the folder this save's recovery completes. `None` means
+    /// keep the baseline that was used.
+    pub fn retry(&self) -> Option<&Baseline> {
+        self.retry.as_ref()
+    }
+
+    /// Split into the message and the [`Self::retry`] baseline.
+    pub fn into_parts(self) -> (String, Option<Baseline>) {
+        (self.message, self.retry)
+    }
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl From<String> for SaveError {
+    /// A failure that leaves nothing to reconcile: keep the baseline that was used.
+    fn from(message: String) -> Self {
+        Self { message, retry: None }
+    }
 }
 
 impl Baseline {
@@ -79,14 +123,16 @@ impl Baseline {
     /// A folder is published through the journaled folder save and an archive is staged and
     /// atomically replaced; both refuse when the disk no longer matches this baseline, leaving
     /// the files as they were. `checkpoint` is called at each publication phase and an error
-    /// from it stops the save, as an interruption would. This baseline is never changed;
-    /// on failure the caller keeps it.
+    /// from it stops the save, as an interruption would. This baseline is never changed. On
+    /// failure the caller keeps it, or the [`SaveError::retry`] baseline when a folder save
+    /// failed after publishing its journal: recovery then completes that save's documents, and
+    /// the retry baseline lets the next save accept them as this session's own (#1046).
     pub fn save(
         &self,
         snapshot: Arc<Project>,
         previous: Option<&Arc<Project>>,
         checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
-    ) -> Result<(Arc<Project>, Baseline), String> {
+    ) -> Result<(Arc<Project>, Baseline), SaveError> {
         self.save_inner(snapshot, previous, false, checkpoint).map(|(snapshot, target, _)| (snapshot, target))
     }
 
@@ -99,7 +145,7 @@ impl Baseline {
         snapshot: Arc<Project>,
         previous: Option<&Arc<Project>>,
         checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
-    ) -> Result<(Arc<Project>, Baseline, Option<tempfile::TempPath>), String> {
+    ) -> Result<(Arc<Project>, Baseline, Option<tempfile::TempPath>), SaveError> {
         self.save_inner(snapshot, previous, true, checkpoint)
     }
 
@@ -110,10 +156,12 @@ impl Baseline {
         previous: Option<&Arc<Project>>,
         create_witness: bool,
         checkpoint: &mut impl FnMut(&str) -> Result<(), String>,
-    ) -> Result<(Arc<Project>, Baseline, Option<tempfile::TempPath>), String> {
+    ) -> Result<(Arc<Project>, Baseline, Option<tempfile::TempPath>), SaveError> {
         let mut target = self.clone();
-        let snapshot =
-            crate::layout::prepare(snapshot, (target.encoding == Encoding::Json).then_some(target.path.as_path()), target.documents.as_deref())?;
+        // After a published failure the folder holds the committed layout, so plan against it;
+        // retained bytes still come from `documents`, which pairs with `previous`.
+        let layout = target.committed.as_deref().or(target.documents.as_deref());
+        let snapshot = crate::layout::prepare(snapshot, (target.encoding == Encoding::Json).then_some(target.path.as_path()), layout)?;
         let unchanged = previous.is_some_and(|old| Arc::ptr_eq(old, &snapshot));
         let witness = if target.encoding == Encoding::Zip {
             let bytes = if unchanged && !target.needs_upgrade {
@@ -131,9 +179,15 @@ impl Baseline {
             witness
         } else {
             let documents = working_documents(&snapshot, previous, target.documents.as_deref())?;
-            crate::folder::save(&target.path, target.documents.as_deref(), &documents, checkpoint)?;
+            if let Err(failure) =
+                crate::folder::save_after(&target.path, target.documents.as_deref(), target.committed.as_deref(), &documents, checkpoint)
+            {
+                let retry = failure.published.then(|| Baseline { committed: Some(Arc::new(documents)), ..self.clone() });
+                return Err(SaveError { message: failure.message, retry });
+            }
             target.needs_upgrade = false;
             target.documents = Some(Arc::new(documents));
+            target.committed = None;
             None
         };
         Ok((snapshot, target, witness))
@@ -208,6 +262,7 @@ pub fn open(path: &Path) -> Result<(Arc<Project>, Baseline), String> {
         needs_manifest: packed.needs_manifest,
         needs_upgrade,
         deflated: packed.deflated,
+        committed: None,
     };
     Ok((packed.project, baseline))
 }
@@ -225,6 +280,7 @@ fn open_folder(root: &Path) -> Result<(Arc<Project>, Baseline), String> {
         needs_manifest: false,
         needs_upgrade,
         deflated: false,
+        committed: None,
     };
     Ok((snapshot, baseline))
 }
@@ -242,7 +298,8 @@ pub fn create(
     encoding: Encoding,
     deflated: bool,
 ) -> Result<(Arc<Project>, Baseline), String> {
-    let mut target = Baseline { path, bytes: Arc::from([]), encoding, documents: None, needs_manifest: false, needs_upgrade: false, deflated };
+    let mut target =
+        Baseline { path, bytes: Arc::from([]), encoding, documents: None, needs_manifest: false, needs_upgrade: false, deflated, committed: None };
     let snapshot = crate::layout::prepare(snapshot, (target.encoding == Encoding::Json).then_some(target.path.as_path()), None)?;
     let documents = working_documents(&snapshot, previous.map(|(old, _)| old), previous.and_then(|(_, baseline)| baseline.documents()))?;
     if target.encoding == Encoding::Zip {
@@ -322,7 +379,7 @@ fn existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
 /// A lock held by another writer fails at once rather than waiting.
 fn lock_archive(path: &Path) -> Result<File, String> {
     let lock = crate::open_archive_save_lock(path).map_err(|error| format!("Could not open save lock: {error}"))?;
-    lock.try_lock().map_err(|error| format!("Could not lock project for saving: {error}"))?;
+    crate::try_lock(&lock).map_err(|error| format!("Could not lock project for saving: {error}"))?;
     Ok(lock)
 }
 

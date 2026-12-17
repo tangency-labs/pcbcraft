@@ -95,14 +95,21 @@ fn interrupt(root: &Path, mode: &str, phase: &str, old: &Documents, new: Documen
     }
 }
 
-/// Recover and validate through the normal readers. The selected target must hold a whole old
-/// or whole new project; the independent target must still be at the old state.
-fn verify(root: &Path, mode: &str, old: Documents, new: Documents) -> Result<(), String> {
+/// Recover and validate through the normal readers. Committed folder checkpoints must reopen the
+/// new project; earlier folder checkpoints and snapshot checkpoints must hold a whole old or
+/// whole new project. The independent target must still be at the old state.
+fn verify(root: &Path, mode: &str, phase: &str, old: Documents, new: Documents) -> Result<(), String> {
     let folder = encode_documents(crate::open(&root.join("project"))?)?;
     let (_lock, entry) = crate::recovery::offer::recover(&root.join("recovery"), ENTRY)?;
     let recovered = encode_documents(entry.project)?;
     let (affected, independent) = if mode == "folder" { (folder, recovered) } else { (recovered, folder) };
-    assert!(affected == old || affected == new, "affected target contains neither complete state");
+    match (mode, phase) {
+        ("folder", "journal" | "completed") => assert_eq!(affected, new, "committed folder update was lost"),
+        ("folder", "staged") | ("snapshot", "before-pc" | "after-pc" | "before-journal" | "after-journal") => {
+            assert!(affected == old || affected == new, "affected target contains neither complete state");
+        }
+        _ => return Err(format!("Unknown power-cut fixture phase {phase:?} for mode {mode:?}.")),
+    }
     assert_eq!(independent, old, "independent target changed");
     Ok(())
 }
@@ -121,15 +128,15 @@ fn power_cut_fixture() -> Result<(), String> {
     }
     let mode = std::env::var("PCBCRAFT_POWER_CUT_MODE").map_err(|error| error.to_string())?;
     assert!(matches!(mode.as_str(), "folder" | "snapshot"));
+    let phase = std::env::var("PCBCRAFT_POWER_CUT_PHASE").map_err(|error| error.to_string())?;
     let old = oracle(root, "old.pc")?;
     let new = oracle(root, "new.pc")?;
     match action.as_str() {
         "cut" => {
-            let phase = std::env::var("PCBCRAFT_POWER_CUT_PHASE").map_err(|error| error.to_string())?;
             let result = interrupt(root, &mode, &phase, &old, new);
             Err(format!("host did not stop the guest: {result:?}"))
         }
-        "verify" => verify(root, &mode, old, new),
+        "verify" => verify(root, &mode, &phase, old, new),
         _ => Err(format!("Unknown power-cut fixture action: {action}")),
     }
 }

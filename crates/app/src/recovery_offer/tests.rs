@@ -368,3 +368,98 @@ fn home_reopen_clears_prior_error_and_refreshes_after_cancelled_replay() {
     assert!(listed.contains(&id.as_str()));
     assert!(listed.contains(&added.as_str()));
 }
+
+/// If the initial startup scan completes while Preferences or a file picker blocks Home,
+/// keep the offer pending until the user returns to an empty Home, then show it once.
+#[test]
+fn startup_auto_offer_stays_pending_while_home_is_blocked() {
+    let ctx = egui::Context::default();
+    let store = tempfile::tempdir().unwrap();
+    let id = entry(store.path());
+
+    // Case 1: Preferences dialog open while initial scan completes.
+    let mut app = PcbApp { home: true, ..PcbApp::default() };
+    app.dialog = Dialog::Preferences(crate::preferences::PreferencesWindow::new(app.preferences.clone()));
+    app.recovery = Startup::start(Some(store.path().to_owned()), &ctx);
+    app.recovery.wait_for_job();
+    app.poll_startup_recovery(&ctx);
+    assert!(matches!(app.dialog, Dialog::Preferences(_)));
+    assert_eq!(app.recovery.entries.len(), 1);
+    assert_eq!(app.recovery.entries[0].id, id);
+    assert_eq!(app.recovery.auto_offer, AutoOffer::Ready);
+
+    // Closing Preferences returns to an unblocked empty Home and shows the offer once.
+    app.dialog = Dialog::None;
+    app.poll_startup_recovery(&ctx);
+    assert!(matches!(app.dialog, Dialog::Recovery));
+    assert_eq!(app.recovery.auto_offer, AutoOffer::Done);
+
+    // Dismissing the offer does not re-open it on later polls.
+    app.dialog = Dialog::None;
+    app.poll_startup_recovery(&ctx);
+    assert!(matches!(app.dialog, Dialog::None));
+
+    // Case 2: File picker open (`files.busy()`) while initial scan completes, then cancelled.
+    let mut app = PcbApp { home: true, ..PcbApp::default() };
+    let cancel_picker = app.files.stall_open_picker(app.session.revision());
+    assert!(app.files.busy());
+    app.recovery = Startup::start(Some(store.path().to_owned()), &ctx);
+    app.recovery.wait_for_job();
+    app.project_file_tick(&ctx);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(app.recovery.auto_offer, AutoOffer::Ready);
+
+    assert!(cancel_picker());
+    app.project_file_tick(&ctx);
+    assert!(matches!(app.dialog, Dialog::Recovery));
+    assert_eq!(app.recovery.auto_offer, AutoOffer::Done);
+}
+
+/// Clear the pending startup offer when the initial scan finds nothing to show, when the user
+/// opens recovery manually, or when a project is opened before Home unblocks.
+#[test]
+fn startup_auto_offer_clears_on_empty_scan_manual_open_or_opened_project() {
+    let ctx = egui::Context::default();
+
+    // Empty store clears the pending offer when the initial scan finishes.
+    let empty_store = tempfile::tempdir().unwrap();
+    let mut app = PcbApp { home: true, ..PcbApp::default() };
+    app.dialog = Dialog::Preferences(crate::preferences::PreferencesWindow::new(app.preferences.clone()));
+    app.recovery = Startup::start(Some(empty_store.path().to_owned()), &ctx);
+    app.recovery.wait_for_job();
+    app.poll_startup_recovery(&ctx);
+    assert_eq!(app.recovery.auto_offer, AutoOffer::Done);
+    app.dialog = Dialog::None;
+    app.poll_startup_recovery(&ctx);
+    assert!(matches!(app.dialog, Dialog::None));
+
+    // Manual recovery open clears the pending offer even while the initial scan is still running.
+    let store = tempfile::tempdir().unwrap();
+    entry(store.path());
+    let mut app = PcbApp { home: true, ..PcbApp::default() };
+    app.recovery = Startup::start(Some(store.path().to_owned()), &ctx);
+    app.open_recovery_offer(&ctx);
+    assert!(matches!(app.dialog, Dialog::Recovery));
+    assert_eq!(app.recovery.auto_offer, AutoOffer::Done);
+    app.dialog = Dialog::None;
+    app.recovery.wait_for_job();
+    app.poll_startup_recovery(&ctx);
+    assert!(matches!(app.dialog, Dialog::None));
+
+    // Opening a project clears a pending offer so closing that project later never pops up a stale scan.
+    let mut app = PcbApp { home: true, ..PcbApp::default() };
+    app.dialog = Dialog::Preferences(crate::preferences::PreferencesWindow::new(app.preferences.clone()));
+    app.recovery = Startup::start(Some(store.path().to_owned()), &ctx);
+    app.recovery.wait_for_job();
+    app.poll_startup_recovery(&ctx);
+    assert_eq!(app.recovery.auto_offer, AutoOffer::Ready);
+    app.dialog = Dialog::None;
+    app.home = false;
+    app.session.apply("project.new", &json!({"name":"Opened"})).unwrap();
+    app.poll_startup_recovery(&ctx);
+    assert_eq!(app.recovery.auto_offer, AutoOffer::Done);
+    app.session.close_project();
+    app.home = true;
+    app.poll_startup_recovery(&ctx);
+    assert!(matches!(app.dialog, Dialog::None));
+}

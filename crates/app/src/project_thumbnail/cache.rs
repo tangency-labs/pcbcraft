@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 // Bump the recipe when the renderer or image encoding changes.
-const RECIPE: &[u8] = b"pcbcraft-board-thumbnail-v1";
+const RECIPE: &[u8] = b"pcbcraft-board-thumbnail-v2";
 const IMAGE_SIZE: [usize; 2] = crate::render_workspace::Thumbnail::IMAGE_SIZE;
 const PIXELS: usize = IMAGE_SIZE[0] * IMAGE_SIZE[1];
 const CHECKSUM_BYTES: usize = 32;
@@ -31,7 +31,7 @@ pub(super) struct Cache {
 impl Cache {
     /// Derive a stable key from the canonical documents without accessing the project location.
     pub(super) fn for_project(project: &Project) -> Option<Self> {
-        Self::in_directory(project, cache_directory()?)
+        Self::in_directory(project, crate::native_cache::directory()?.join("project-thumbnails"))
     }
 
     /// Use an explicit directory so cache tests never need process-wide environment changes.
@@ -125,22 +125,6 @@ fn is_entry_name(name: &str) -> bool {
         return false;
     };
     hex.len() == CHECKSUM_BYTES * 2 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Use the per-user OS cache location and ignore relative environment overrides.
-fn cache_directory() -> Option<PathBuf> {
-    fn absolute_env(name: &str) -> Option<PathBuf> {
-        std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute())
-    }
-
-    let base = if cfg!(target_os = "windows") {
-        absolute_env("LOCALAPPDATA")?.join("PCBcraft").join("Cache")
-    } else if cfg!(target_os = "macos") {
-        absolute_env("HOME")?.join("Library").join("Caches").join("pcbcraft")
-    } else {
-        absolute_env("XDG_CACHE_HOME").or_else(|| absolute_env("HOME").map(|home| home.join(".cache")))?.join("pcbcraft")
-    };
-    Some(base.join("project-thumbnails"))
 }
 
 #[cfg(test)]
