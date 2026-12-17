@@ -80,6 +80,7 @@ pub const SEEDED_USAGE_ORDER: &[&str] = &[
     "pcb.route_rules",
     "pcb.check_design",
     "pcb.inspect_region",
+    "pcb.find_matching_objects",
     "pcb.delete_items",
     "pcb.measure_routes",
     "pcb.route_quality_report",

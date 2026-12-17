@@ -27,11 +27,37 @@ impl NativeSource {
     }
 }
 
+/// Why no installed library supplied a model's exact bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelAssetError {
+    /// No available library holds the bytes, or reading them failed.
+    Missing(String),
+    /// A library holds bytes for the record, but their size or SHA-256 differs from it.
+    Mismatch(String),
+}
+
+impl std::fmt::Display for ModelAssetError {
+    /// The reason alone, as [`Catalog::model_asset`] reports it.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(message) | Self::Mismatch(message) => formatter.write_str(message),
+        }
+    }
+}
+
 impl Catalog {
     /// Read a model's bytes from the first available library that supplies bytes matching the
     /// record's size and SHA-256. Bytes that differ are refused, never substituted.
     pub fn model_asset(&self, record: &ModelRecord) -> Result<Arc<[u8]>, String> {
+        self.verified_model_asset(record).map_err(|error| error.to_string())
+    }
+
+    /// As [`Catalog::model_asset`], telling a mismatch from missing bytes: when no library
+    /// supplies matching bytes but at least one holds bytes that differ, the error is
+    /// [`ModelAssetError::Mismatch`]; otherwise it is [`ModelAssetError::Missing`].
+    pub fn verified_model_asset(&self, record: &ModelRecord) -> Result<Arc<[u8]>, ModelAssetError> {
         let mut problems = Vec::new();
+        let mut mismatch = false;
         for (_, source) in self.sources.iter().filter(|(id, _)| self.source_available(id)) {
             let Some(ModelReader(read)) = &source.model_reader else { continue };
             match read(record) {
@@ -40,10 +66,14 @@ impl Catalog {
                 {
                     return Ok(Arc::from(bytes));
                 }
-                Ok(_) => problems.push(format!("{} has bytes that differ from the record", source.library())),
+                Ok(_) => {
+                    mismatch = true;
+                    problems.push(format!("{} has bytes that differ from the record", source.library()));
+                }
                 Err(error) => problems.push(format!("{}: {error}", source.library())),
             }
         }
-        Err(if problems.is_empty() { "no installed library folder holds them".into() } else { problems.join("; ") })
+        let message = if problems.is_empty() { "no installed library folder holds them".into() } else { problems.join("; ") };
+        Err(if mismatch { ModelAssetError::Mismatch(message) } else { ModelAssetError::Missing(message) })
     }
 }

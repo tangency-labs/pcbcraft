@@ -46,10 +46,13 @@ pub(crate) const CURRENT_FORMAT: &str = "pcbcraft-footprint/22";
 /// Format 22 plus solid fill on closed silkscreen artwork, which it requires. It is written only
 /// for a definition with such a fill, so every other definition keeps format 22 and its bytes.
 pub(crate) const FILLED_SILK_FORMAT: &str = "pcbcraft-footprint/23";
+/// Format 22 plus rule areas that let the nets of named pads through, which it requires. Filled
+/// silkscreen artwork is optional here. Every definition without such an area keeps its format.
+pub(crate) const PAD_NET_AREA_FORMAT: &str = "pcbcraft-footprint/24";
 /// Highest courtyard height above the board surface that a footprint may record: 100 mm.
 pub(crate) const MAX_HEIGHT_NM: i64 = MAX_OFFSET_NM;
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 13] = [
+pub(crate) const FORMATS: [&str; 14] = [
     LEGACY_FORMAT,
     NPTH_FORMAT,
     SLOT_FORMAT,
@@ -63,9 +66,10 @@ pub(crate) const FORMATS: [&str; 13] = [
     ASSEMBLY_LABEL_FORMAT,
     CURRENT_FORMAT,
     FILLED_SILK_FORMAT,
+    PAD_NET_AREA_FORMAT,
 ];
 const MAX_MECHANICAL_HOLES: usize = 128;
-pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
+pub(crate) const BASIC_COMPONENT_IDS: [&str; 20] = [
     "resistor-0402",
     "resistor-0603",
     "capacitor-0402",
@@ -84,8 +88,10 @@ pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
     "header-1x06-254",
     "header-1x08-254",
     "header-2x03-254",
+    "capacitor-0805",
+    "capacitor-1206",
 ];
-const BASIC_COMPONENTS: [&str; 18] = [
+const BASIC_COMPONENTS: [&str; BASIC_COMPONENT_IDS.len()] = [
     include_str!("../../../../libraries/basic-components/footprints/resistor-0402.json"),
     include_str!("../../../../libraries/basic-components/footprints/resistor-0603.json"),
     include_str!("../../../../libraries/basic-components/footprints/capacitor-0402.json"),
@@ -104,6 +110,8 @@ const BASIC_COMPONENTS: [&str; 18] = [
     include_str!("../../../../libraries/basic-components/footprints/header-1x06-254.json"),
     include_str!("../../../../libraries/basic-components/footprints/header-1x08-254.json"),
     include_str!("../../../../libraries/basic-components/footprints/header-2x03-254.json"),
+    include_str!("../../../../libraries/basic-components/footprints/capacitor-0805.json"),
+    include_str!("../../../../libraries/basic-components/footprints/capacitor-1206.json"),
 ];
 
 /// A physical land relative to its footprint origin. Surface lands bind to the component
@@ -602,11 +610,18 @@ impl Artwork {
     }
 }
 
-/// The oldest write format that holds a definition with this artwork: [`FILLED_SILK_FORMAT`]
-/// when any of it is filled, otherwise [`CURRENT_FORMAT`], so a definition without a fill keeps
-/// writing format 22 byte for byte.
-pub(crate) fn write_format(artwork: &[Artwork]) -> &'static str {
-    if artwork.iter().any(Artwork::filled) { FILLED_SILK_FORMAT } else { CURRENT_FORMAT }
+/// The oldest write format that holds a definition with this artwork and these rule areas:
+/// [`PAD_NET_AREA_FORMAT`] when an area lets pad nets through, [`FILLED_SILK_FORMAT`] when any
+/// artwork is filled, otherwise [`CURRENT_FORMAT`], so a definition without either keeps writing
+/// format 22 byte for byte.
+pub(crate) fn write_format(artwork: &[Artwork], areas: &[super::footprint_rule_area::RuleArea]) -> &'static str {
+    if areas.iter().any(|area| !area.allow_pad_nets.is_empty()) {
+        PAD_NET_AREA_FORMAT
+    } else if artwork.iter().any(Artwork::filled) {
+        FILLED_SILK_FORMAT
+    } else {
+        CURRENT_FORMAT
+    }
 }
 
 /// One unfilled rectangle with physical dimensions and local orientation.
@@ -1393,14 +1408,15 @@ impl FootprintDefinition {
     }
 
     /// Keep historical feature requirements while allowing any supported mix in formats 6 and
-    /// later. Formats 7 through 10, 14, 15 and 21 through 23 allow orientation; format 8 requires
+    /// later. Formats 7 through 10, 14, 15 and 21 through 24 allow orientation; format 8 requires
     /// legacy opposite copper; format 9 requires a per-layer pad stack; format 10 requires convex polygon
     /// geometry; format 14 accepts the extended records and either land representation; format 15
     /// is format 14 that requires separate paste openings on a pad face; format 21 is format 15
     /// content, with paste openings optional and per-layer pad stacks in place of legacy opposite
     /// copper, plus optional assembly label settings. Format 22 is the write format: format 21
     /// plus optional courtyard height bands and courtyard requirements. Format 23 is format 22
-    /// that requires filled artwork, and only format 23 may hold it.
+    /// that requires filled artwork. Format 24 is format 22 that requires a rule area letting pad
+    /// nets through, with filled artwork optional. Only formats 23 and 24 may hold filled artwork.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
         self.validate_format_with(false)
     }
@@ -1412,7 +1428,15 @@ impl FootprintDefinition {
             return Err(format!("unsupported footprint format {}", self.format));
         }
         let has_fill = self.artwork.iter().any(Artwork::filled);
-        if has_fill != (self.format == FILLED_SILK_FORMAT) {
+        let has_pad_net_area = self.rule_areas.iter().any(|area| !area.allow_pad_nets.is_empty());
+        if has_pad_net_area != (self.format == PAD_NET_AREA_FORMAT) {
+            return Err(if has_pad_net_area {
+                format!("a rule area that allows pad nets requires footprint format {PAD_NET_AREA_FORMAT}")
+            } else {
+                format!("footprint format {PAD_NET_AREA_FORMAT} requires a rule area that allows pad nets")
+            });
+        }
+        if has_fill != (self.format == FILLED_SILK_FORMAT) && !has_pad_net_area {
             return Err(if has_fill {
                 format!("filled silkscreen artwork requires footprint format {FILLED_SILK_FORMAT}")
             } else {
@@ -1420,7 +1444,7 @@ impl FootprintDefinition {
             });
         }
         // Each later format holds everything the one before it does.
-        let with_heights = matches!(self.format.as_str(), CURRENT_FORMAT | FILLED_SILK_FORMAT);
+        let with_heights = matches!(self.format.as_str(), CURRENT_FORMAT | FILLED_SILK_FORMAT | PAD_NET_AREA_FORMAT);
         let with_labels = with_heights || self.format == ASSEMBLY_LABEL_FORMAT;
         if (self.has_height_content() || null_height_present) && !with_heights {
             return Err(format!("courtyard height bands and courtyard requirements require {CURRENT_FORMAT}"));
@@ -1483,7 +1507,7 @@ impl FootprintDefinition {
                 return Err(format!("footprint format must be {ORIENTATION_FORMAT} or later for a definition with an orientation statement"));
             }
             MIXED_HOLES_FORMAT | ORIENTATION_FORMAT | PADSTACK_FORMAT | LAYER_PADSTACK_FORMAT => true,
-            ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT | FILLED_SILK_FORMAT => true,
+            ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT | FILLED_SILK_FORMAT | PAD_NET_AREA_FORMAT => true,
             LEGACY_FORMAT => self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             NPTH_FORMAT => !self.non_plated_holes.is_empty() && !self.has_plated_slots(),
             SLOT_FORMAT => self.has_plated_slots(),
@@ -1553,6 +1577,7 @@ impl FootprintDefinition {
             }
         }
         let numbers: BTreeSet<_> = self.pads.iter().map(|pad| pad.number.as_str()).collect();
+        super::footprint_rule_area::validate_pad_nets(&self.rule_areas, &numbers)?;
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {
             return Err("orientation pin_1 names no pad of this footprint".into());
         }
@@ -1578,6 +1603,7 @@ impl FootprintDefinition {
                             | ASSEMBLY_LABEL_FORMAT
                             | CURRENT_FORMAT
                             | FILLED_SILK_FORMAT
+                            | PAD_NET_AREA_FORMAT
                     ) || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())

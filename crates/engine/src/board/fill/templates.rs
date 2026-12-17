@@ -337,19 +337,19 @@ pub(super) fn recount_retained_spokes(
     retained: &[Island],
     canceled: Option<&AtomicBool>,
 ) -> Result<(), String> {
-    let mut gaps = None;
-    for ((thermal, index), count) in thermals.iter().zip(pad_indices).zip(counts) {
+    let gaps = std::sync::OnceLock::new();
+    let pending: Vec<_> = thermals.iter().zip(pad_indices).enumerate().filter(|(i, (_, index))| counts[*i] != 0 && removed.contains(index)).collect();
+    let results = batch::ordered(&pending, |&(_, (thermal, index))| {
         check_cancel(canceled)?;
-        if *count == 0 || !removed.contains(index) {
-            continue;
-        }
         let islands: Vec<_> = retained.iter().filter(|island| island.contacts.contains(index)).map(|island| &island.region).collect();
-        *count = if islands.is_empty() {
-            0
-        } else {
-            let gaps = gaps.get_or_insert_with(|| Cuts::new(thermals.iter().map(|pad| pad.gap.clone()).collect()));
-            retained_spokes(thermal, &islands, gaps, canceled)?
-        };
+        if islands.is_empty() {
+            return Ok(0);
+        }
+        let gaps = gaps.get_or_init(|| Cuts::new(thermals.iter().map(|pad| pad.gap.clone()).collect()));
+        retained_spokes(thermal, &islands, gaps, canceled)
+    });
+    for ((i, _), result) in pending.into_iter().zip(results) {
+        counts[i] = result?;
     }
     Ok(())
 }

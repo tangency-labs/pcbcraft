@@ -297,3 +297,24 @@ fn esc_that_dismisses_the_reference_offer_clears_its_refusal() {
     assert!(h.query_by_label(HINT).is_some());
     assert!(h.state().views.active.board.dimension.tool);
 }
+
+/// Keep layout in the Place menu sets the board's follow mode through `pcb.set_dimension_follow`,
+/// the command MCP clients use, as one undo step; a second click returns to Least movement.
+#[test]
+fn keep_layout_in_the_place_menu_sets_how_turns_keep_dimensions() {
+    let mut h = routable();
+    let keeps = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().keeps_layout()
+    };
+    assert!(!keeps(&h));
+    click_ribbon(&mut h, "Turn parts with their dimension-connected group", "Place", "Keep layout");
+    assert_eq!(h.state().message, None);
+    assert!(keeps(&h));
+    h.state_mut().run("edit.undo", &Value::Null);
+    assert!(!keeps(&h));
+    click_ribbon(&mut h, "Turn parts with their dimension-connected group", "Place", "Keep layout");
+    click_ribbon(&mut h, "Turn parts with their dimension-connected group", "Place", "Keep layout");
+    assert_eq!(h.state().message, None);
+    assert!(!keeps(&h));
+}
