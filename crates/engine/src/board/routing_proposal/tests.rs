@@ -815,6 +815,45 @@ fn source_intent_is_checked_on_final_track_and_via_islands_before_apply() {
 }
 
 #[test]
+fn unchanged_outline_ambiguity_prevents_publication_until_resolved() {
+    use crate::board::drc::tests::outline_square;
+    use crate::board::track::tests::{copper_layers, routed_fixture};
+
+    let mut session = routed_fixture();
+    outline_square(&mut session, -5, -5, 40);
+    outline_square(&mut session, 5, 15, 10);
+    outline_square(&mut session, 25, -5, 20);
+    let target = session.project().unwrap().board_target().unwrap();
+    let start = Point { x_nm: 28_000_000, y_nm: 10_000_000 };
+    let end = Point { x_nm: 32_000_000, y_nm: 10_000_000 };
+    let track = segment(copper_layers(&session)[0], start, end);
+    let propose = |session: &Session| {
+        let query = session.clearance_query_with_rules(target, &json!({})).unwrap();
+        let mut proposal = RoutingProposal::new(&query);
+        proposal.add_track(track.clone(), None, None).unwrap();
+        proposal
+    };
+    let proposal = propose(&session);
+    let report = proposal.check_drc().unwrap();
+    assert!(report.introduces_no_new_findings());
+    for result in [&report.baseline, &report.candidate] {
+        assert_eq!(result.counts.get(&Kind::AmbiguousOutline), Some(&1));
+    }
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    assert!(matches!(session.apply_routing_proposal(&proposal), Err(CommandError::Unavailable(_))));
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+
+    // Remove only the overlapping square and recapture the same segment.
+    session.apply("edit.undo", &json!({})).unwrap();
+    let resolved = propose(&session);
+    session.apply_routing_proposal(&resolved).unwrap();
+}
+
+#[test]
 fn open_outline_disables_edge_checks_and_prevents_publication() {
     use crate::board::{drawing::SET_DRAWING, track::tests::view};
     let mut fixture = routing_fixture();

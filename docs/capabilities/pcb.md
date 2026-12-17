@@ -110,8 +110,9 @@
   before previewing a candidate. Apply checks the final copper against source net intent (not
   display labels). It rejects new net connections to unassigned pads and bridges between separate
   unassigned pad islands, including through existing stubs. It requires current authority, matching
-  board limits, free via centers and a closed outline with resolved footprint cutouts. Shorts, new
-  violations and incomplete DRC comparisons prevent publication.
+  board limits, free via centers and an unambiguous closed outline with resolved footprint cutouts.
+  Shorts, new violations and incomplete DRC comparisons prevent publication, even when the same
+  outline ambiguity appears before and after the proposed edit.
   Diagnostic rule overrides can be previewed but cannot change the limits used for apply.
   Removing pours after apply keeps them off through undo and redo until an explicit refill.
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
