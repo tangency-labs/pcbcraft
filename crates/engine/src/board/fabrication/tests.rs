@@ -4479,7 +4479,7 @@ fn fabrication_variant_changes_only_x3_and_manifest() {
                 (GraphicPurpose::Fabrication, Geometry::Rectangle { min: p(-600_000, -400_000), max: p(600_000, 400_000) }),
                 (GraphicPurpose::Courtyard, Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 }),
             ] {
-                let artwork = Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } };
+                let artwork = Artwork::new(purpose, Graphic { geometry, stroke_nm: 150_000, fill: Fill::None });
                 editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
             }
         },
