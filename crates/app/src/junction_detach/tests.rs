@@ -57,6 +57,9 @@ fn full_registry_tee() -> PcbApp {
     use uuid::Uuid;
 
     let mut app = tee();
+    // Give the schematic an instance document to persist its net identities.
+    let params = json!({"definition":"resistor","x_nm":grid(12,0).x_nm,"y_nm":0,"expected_revision":app.session.revision()});
+    app.session.apply(pcbcraft_engine::PLACE_SYMBOL, &params).unwrap();
     let project = app.session.project().unwrap();
     let end_at = |at: Point| project.junctions().find(|(_, point)| *point == at).map(|(id, _)| format!("junction-{id}")).unwrap();
     let (left, right) = (end_at(grid(-4, 0)), end_at(grid(6, 0)));
@@ -480,13 +483,15 @@ fn enter_waits_for_the_chosen_preview_to_be_drawn() {
         open(&mut h);
         let revision = h.state().session.revision();
         let junction = junction(&h);
+        let first = edit(&h).rows()[0].key.clone();
+        click(&mut h, &first);
         if focus_detach {
             h.get_by_label("Detach").focus();
             h.run();
             assert!(h.get_by_label("Detach").is_focused());
         }
         let previous = chosen(&h);
-        let arrow = if edit(&h).selected == 0 { egui::Key::ArrowDown } else { egui::Key::ArrowUp };
+        let arrow = egui::Key::ArrowDown;
         h.key_down(arrow);
         h.step();
         let wire = chosen(&h);
