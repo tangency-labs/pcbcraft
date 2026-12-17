@@ -116,6 +116,7 @@ pub(crate) struct State {
     key: u64,
     camera: Camera,
     fit: bool,
+    partial_fit: Option<Camera>,
     compass_drag: Drag,
     trace: LiveTrace,
 }
@@ -203,6 +204,7 @@ impl State {
             self.request = None;
             self.displayed = None;
             self.mesh = None;
+            self.partial_fit = None;
             self.error = None;
             if previous.is_some() {
                 self.visibility = Visibility::default();
@@ -606,6 +608,8 @@ impl PcbApp {
                     state.key = state.key.wrapping_add(1);
                     state.displayed = complete.then_some(request);
                     if complete {
+                        // Refit the final bounds only if the user kept the automatic framing.
+                        state.fit |= state.partial_fit.take() == Some(state.camera);
                         state.bodies = mesh.bodies;
                     }
                     state.empty = mesh.scene.tris.is_empty();
@@ -962,6 +966,7 @@ impl PcbApp {
             let pixels = image_rect.size() * pixels_per_point;
             if std::mem::take(&mut state.fit) {
                 fit_clear(&mut state.camera, bounds, canvas, clear);
+                state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
             }
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
             if !navigating
@@ -1611,12 +1616,17 @@ mod tests {
         assert_eq!(state.inspect(None)["status"], "building");
         assert!(app.render_worker.pending.is_some());
         let key = state.key;
+        let state = app.views.active.render.as_mut().unwrap();
+        state.fit = false;
+        state.partial_fit = Some(state.camera);
         frames.send(frame()).unwrap();
         sender.send((Ok(frame()), None)).unwrap();
         app.poll_render(&ctx);
         let state = app.views.active.render.as_ref().unwrap();
         assert_eq!(state.inspect(None)["status"], "ready");
         assert_eq!(state.key, key + 1);
+        assert!(state.fit);
+        assert!(state.partial_fit.is_none());
         assert!(app.render_worker.pending.is_none());
     }
 

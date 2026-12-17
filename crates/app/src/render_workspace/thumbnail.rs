@@ -64,6 +64,11 @@ impl Thumbnail {
         Some(Self(Mutex::new(Picture::Pixels(pixels))))
     }
 
+    /// First pass for Home. Never enter the STEP reader on the ordinary card queue.
+    pub(crate) fn bare(board: BoardView<'_>) -> Option<Self> {
+        Self::build(board, None).ok().map(Self::from_pixels)
+    }
+
     /// Adopt a validated still loaded from the persistent Home cache.
     pub(crate) fn from_pixels(image: ColorImage) -> Self {
         Self(Mutex::new(Picture::Pixels(image)))

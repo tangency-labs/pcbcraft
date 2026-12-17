@@ -33,6 +33,14 @@ impl Thumbnail {
     /// Use the first populated board in saved order. Unsupported 3D geometry falls back to
     /// layout, and projects without usable board content retain their schematic preview.
     pub(crate) fn new(project: &Project) -> Option<Self> {
+        Self::prepare(project, None)
+    }
+
+    /// Signal an optional second pass only for uncached, populated primary boards.
+    pub(super) fn prepare(
+        project: &Project,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] mut defer: Option<&mut bool>,
+    ) -> Option<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         let cache = project.boards().find(|board| layout::has_content(*board)).and_then(|_| cache::Cache::for_project(project));
         for board in project.boards().filter(|board| layout::has_content(*board)) {
@@ -41,7 +49,15 @@ impl Thumbnail {
                 if let Some(image) = cache.as_ref().and_then(|cache| cache.get(board.target.board)) {
                     return Some(Self::ThreeD(crate::render_workspace::Thumbnail::from_pixels(image)));
                 }
-                if let Some(preview) = crate::render_workspace::Thumbnail::new(board, project) {
+                if let Some(upgrade) = defer.as_deref_mut()
+                    && project.board_target() == Some(board.target)
+                    && !project.placed_models().is_empty()
+                {
+                    if let Some(preview) = crate::render_workspace::Thumbnail::bare(board) {
+                        *upgrade = true;
+                        return Some(Self::ThreeD(preview));
+                    }
+                } else if let Some(preview) = crate::render_workspace::Thumbnail::new(board, project) {
                     if let Some(cache) = &cache
                         && let Some(image) = preview.pixels_for_cache()
                     {

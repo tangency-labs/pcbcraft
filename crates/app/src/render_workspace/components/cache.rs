@@ -17,7 +17,10 @@ pub(in crate::render_workspace) struct Cache(pub(in crate::render_workspace) Pat
 
 impl Cache {
     pub(in crate::render_workspace) fn open() -> Option<Self> {
-        Some(Self(crate::native_cache::directory()?.join("step-meshes")))
+        let cache = Self(crate::native_cache::directory()?.join("step-meshes"));
+        // Recover even on a read-only run after a process exit interrupted publication.
+        let _ = cache.prune();
+        Some(cache)
     }
 
     /// Alignment and board placement are applied later. Source frame changes affect local vertices.
@@ -71,7 +74,8 @@ impl Cache {
             data.extend_from_slice(&color.unwrap_or_default());
         }
         fs::create_dir_all(&self.0)?;
-        let mut file = tempfile::NamedTempFile::new_in(&self.0)?;
+        let mut file = tempfile::Builder::new().prefix("pcbcraft-step-").suffix(".partial").tempfile_in(&self.0)?;
+        file.as_file().try_lock()?;
         file.write_all(&Sha256::new().chain_update(key).chain_update(&data).finalize())?;
         file.write_all(&data)?;
         file.persist(self.path(&key))?;
@@ -84,7 +88,18 @@ impl Cache {
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let name = entry.file_name();
-                let hex = name.to_str()?.strip_suffix(".mesh")?;
+                let name = name.to_str()?;
+                if name.starts_with("pcbcraft-step-") && name.ends_with(".partial") && entry.file_type().ok()?.is_file() {
+                    // Leave new files alone during the brief interval between creation and locking.
+                    if entry.metadata().ok()?.modified().ok()?.elapsed().ok()?.as_secs() >= 3600
+                        && let Ok(file) = fs::File::options().write(true).open(entry.path())
+                        && file.try_lock().is_ok()
+                    {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                    return None;
+                }
+                let hex = name.strip_suffix(".mesh")?;
                 if hex.len() != 64 || !hex.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')) || !entry.file_type().ok()?.is_file() {
                     return None;
                 }
@@ -126,6 +141,25 @@ fn decode(bytes: &[u8; STRIDE]) -> Option<Triangle> {
 mod tests {
     use super::*;
     use pcbcraft_engine::library::parts::{SourceFrame, UpAxis};
+
+    #[test]
+    fn recovery_prunes_overflow_and_abandoned_staging_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache(dir.path().to_owned());
+        let old = dir.path().join("pcbcraft-step-abandoned.partial");
+        let active = dir.path().join("pcbcraft-step-active.partial");
+        let other = dir.path().join("unrelated.partial");
+        let over = dir.path().join(format!("{}.mesh", "a".repeat(64)));
+        for path in [&old, &active, &other] {
+            fs::File::create(path).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+        }
+        fs::File::create(&over).unwrap().set_len(BUDGET + 1).unwrap();
+        let locked = fs::File::open(&active).unwrap();
+        locked.try_lock().unwrap();
+        cache.prune().unwrap();
+        assert!(active.exists() && other.exists());
+        assert!(!old.exists() && !over.exists());
+    }
 
     /// Cache keys must follow geometry and source transforms, independent of placements.
     #[test]

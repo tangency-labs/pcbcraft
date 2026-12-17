@@ -24,7 +24,7 @@ can retain component geometry after you close a project. You can delete the
 directory while PCBcraft is closed and the viewer will rebuild it as needed.
 
 The viewer checks the source before reusing a mesh. It skips caching entries
-larger than 16 MiB and prunes older entries to keep the cache within 256 MiB.
+larger than 16 MiB and prunes older entries toward a 256 MiB target. On the next use it also checks for interrupted writes and removes abandoned staging files older than an hour.
 
 This two-sided board uses one embedded STEP model for eight resistors.
 Press `0` for the isometric view and `2` to inspect the two parts underneath.
