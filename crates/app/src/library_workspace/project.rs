@@ -332,7 +332,7 @@ impl PcbApp {
                 toggle(&mut state.opened, id.clone());
             }
             if clicked {
-                let has_parts = entries.iter().any(|entry| entry.item.key.kind == Kind::Part && inventory.imported_part(&entry.item.key).is_none());
+                let has_parts = entries.iter().any(|entry| entry.item.key.kind == Kind::Part);
                 state.select_project(project, Some(library.clone()), if has_parts { kind_index(Kind::Part) } else { 0 });
             }
             if open {

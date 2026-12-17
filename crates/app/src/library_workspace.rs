@@ -1533,6 +1533,31 @@ impl PcbApp {
                 #[cfg(target_arch = "wasm32")]
                 ui.label("STEP previews require the desktop renderer.");
             }
+            if let (Some(details), Some(inv)) = (imported, inventory.as_ref())
+                && !details.models.is_empty()
+            {
+                chrome::section(ui, "3D models");
+                for key in &details.models {
+                    let Some(model) = inv.item(key) else { continue };
+                    let clicked = ui
+                        .horizontal_wrapped(|ui| {
+                            let clicked = controls::small_button(ui, &model.name).clicked();
+                            ui.weak(self.project_source_status(inv, model));
+                            clicked
+                        })
+                        .inner;
+                    if clicked {
+                        state.project_library = Some(inv.project_collection(&key.library).into());
+                        state.kind = kind_index(Kind::Model);
+                        state.query.clear();
+                        state.selected = Some(key.clone());
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if details.models.len() == 1 && state.selected.as_ref() == Some(&item.key) {
+                    self.library_model_preview(ui, _view, state);
+                }
+            }
             chrome::detail(ui, "License", &item.license);
             let mut references = Vec::new();
             if let Some(part) = item.part() {
@@ -1574,24 +1599,7 @@ impl PcbApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.library_model_preview(ui, _view, state);
             }
-            if let (Some(details), Some(inv)) = (imported, inventory.as_ref()) {
-                if !details.models.is_empty() {
-                    chrome::section(ui, "3D models");
-                    for key in &details.models {
-                        if let Some(model) = inv.item(key)
-                            && controls::small_button(ui, &model.name).clicked()
-                        {
-                            state.project_library = Some(inv.project_collection(&key.library).into());
-                            state.kind = kind_index(Kind::Model);
-                            state.query.clear();
-                            state.selected = Some(key.clone());
-                        }
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if details.models.len() == 1 && state.selected.as_ref() == Some(&item.key) && state.preview_binding.is_none() {
-                        self.library_model_preview(ui, _view, state);
-                    }
-                }
+            if let Some(details) = imported {
                 for (name, value) in &details.fields {
                     chrome::detail(ui, name, value);
                 }

@@ -4,7 +4,7 @@ use crate::board::user_artwork::{Artwork, Content, Field, FieldRole, TextStyle};
 use crate::library::parts::{MANUFACTURER_PART_FORMAT, ManufacturerPart, Package, PartDefinition};
 use sha2::{Digest, Sha256};
 
-/// Fields and embedded model links for an imported component group.
+/// Fields and model references for an imported component group.
 #[derive(Debug, Default)]
 pub struct ImportedPart {
     pub fields: BTreeMap<String, String>,
@@ -121,7 +121,7 @@ impl Inventory {
                 derived_id("part", &(&symbol_ref, &footprint, &component.value, &generic_fields, &assignment.mapping, &assignment.unconnected_pads))?;
             let part_key = Key { kind: Kind::Part, library: library.to_owned(), id: part_id.clone(), revision: 1 };
             let name = format!("{} · {}", component.value, fp.name);
-            let links: Vec<_> = crate::persistence::assets::footprint_models(&fp).filter_map(|a| models.get(&a.sha256).cloned()).collect();
+            let links: Vec<_> = super::step_bodies(&fp).filter_map(|a| models.get(&a.sha256)).collect::<BTreeSet<_>>().into_iter().cloned().collect();
             if let Some(row) = self.entries.get_mut(&part_key) {
                 row.used_by.insert(component.reference.clone());
             } else {

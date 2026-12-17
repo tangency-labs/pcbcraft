@@ -31,6 +31,14 @@ pub struct Inventory {
     imported_collections: BTreeMap<String, &'static str>,
 }
 
+/// Model rows and part previews must follow the same footprint bindings, whether linked or embedded.
+fn step_bodies(fp: &FootprintDefinition) -> impl Iterator<Item = &crate::board::footprint_assets::Asset> {
+    fp.assets.iter().filter(|asset| {
+        asset.media_type == crate::board::footprint_assets::MediaType::Step
+            && fp.imported_body_models.iter().any(|body| body.asset.as_ref() == Some(&asset.id))
+    })
+}
+
 impl Inventory {
     /// A temporary lookup for editing a project copy. The session and publication
     /// catalog never acquire these sources. Keep normal conflict quarantine.
@@ -130,11 +138,8 @@ impl Inventory {
         let retained = project.local_library.footprints().map(|fp| (fp, &unused));
         for (fp, used_by) in pinned.chain(retained) {
             let fp = fp?;
-            for asset in &fp.assets {
-                use crate::board::footprint_assets::{MediaType, Storage};
-                if asset.media_type != MediaType::Step || !fp.imported_body_models.iter().any(|b| b.asset.as_ref() == Some(&asset.id)) {
-                    continue;
-                }
+            for asset in step_bodies(&fp) {
+                use crate::board::footprint_assets::Storage;
                 let Some(size) = (match asset.storage {
                     Storage::Packaged => project.asset_payload(&asset.path).map(|b| b.len() as u64),
                     Storage::LibraryRelative => project.linked_model_size(&asset.sha256),

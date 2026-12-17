@@ -207,7 +207,9 @@ copper layer order is refused. Missing physical dimensions stay unspecified.
 ### Project library
 
 **Project → KiCad import** groups symbols, footprints, generic parts,
-orderable parts and linked or embedded 3D models by type. For each assigned component,
+orderable parts and linked or embedded 3D models by type. Selecting the
+collection shows **Generic parts** when available. Choose **All** in the
+type filter to see every record. For each assigned component,
 the generic part links the symbol, package and pin map. When the imported
 fields identify both a manufacturer and a part number, an orderable part
 links that purchasing information to the generic part and package. An
@@ -269,7 +271,9 @@ parent traversal and symbolic links below the selected roots remain unresolved.
 This also applies to reference-only imports, even for links pointing inside
 the folder. Use a direct path to the file instead.
 
-Open **Project → KiCad import → 3D models** to preview linked or embedded
+Selecting a generic or orderable part with one resolved STEP model shows
+its preview and whether the model is linked or embedded. Select a filename
+to inspect that model. Open **Project → KiCad import → 3D models** to preview
 files and see which footprints use them. The project lists identical files
 once, while each placement retains its own scale, rotation and offset.
 In the import report, **Expand** makes room for longer entries and

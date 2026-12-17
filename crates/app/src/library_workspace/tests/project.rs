@@ -245,10 +245,13 @@ fn builtin_footprint_context_menu_opens_model_on_copy() {
 
 #[test]
 fn imported_part_previews_its_project_assets() {
-    use pcbcraft_engine::kicad_import::{
-        board::{ModelFile, import_with_assets},
-        import,
-    };
+    for embed in [false, true] {
+        check_imported_preview(embed);
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+fn check_imported_preview(embed: bool) {
     let sheet = r#"(kicad_sch (version 20231120)
         (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
@@ -258,17 +261,29 @@ fn imported_part_previews_its_project_assets() {
         (footprint "Test:Body" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
            (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
            (model "body.step")))"#;
-    let project = import_with_assets(import(sheet, "Linked").unwrap(), board, None, &mut |_| {
-        Some(ModelFile::Step(include_bytes!("../../../../geometry/tests/fixtures/step/box.step").to_vec()))
-    })
-    .unwrap()
-    .project;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path().join("Preview.kicad_sch");
+    let pcb = path.with_extension("kicad_pcb");
+    std::fs::write(&path, sheet).unwrap();
+    std::fs::write(&pcb, board).unwrap();
+    std::fs::write(source.path().join("body.step"), include_bytes!("../../../../geometry/tests/fixtures/step/box.step")).unwrap();
+    let options = pcbcraft_storage::kicad::ModelOptions { embed, directory: None };
+    let project = pcbcraft_storage::kicad::import_with_models(&path, Some(&pcb), None, Some(&options)).unwrap().project;
     let mut h = fixture(1800.);
     h.state_mut().session.open_snapshot(project.clone());
     h.run();
     click(&mut h, "Project library KiCad import");
     let inv = h.state().project_library_inventory().unwrap();
     assert!(inv.entries().all(|e| inv.project_collection(&e.item.key.library) == "KiCad import"));
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+    let generic = &inv.entries().find(|e| e.item.key.kind == Kind::Part).unwrap().item.key;
+    click(&mut h, &format!("Project Generic part {}/{} r1", generic.library, generic.id));
+    let status = if embed { "Embedded" } else { "Linked" };
+    h.get_by_label(status);
+    assert_step_geometry(&mut h);
+    h.state_mut().views.active.library.as_mut().unwrap().opened.insert("project/KiCad import".into());
+    h.run();
+    click(&mut h, "Project Orderable parts in KiCad import");
     let entry = inv.entries().find(|e| e.item.manufacturer_part().is_some()).unwrap();
     let record = entry.item.manufacturer_part().unwrap();
     record.validate_part(inv.resolve_part(&record.part).unwrap()).unwrap();
@@ -276,6 +291,8 @@ fn imported_part_previews_its_project_assets() {
     assert_eq!(record.mpn, "R-1000");
     let key = &entry.item.key;
     click(&mut h, &format!("Project Orderable part {}/{} r1", key.library, key.id));
+    h.get_by_label(status);
+    assert_step_geometry(&mut h);
     h.get_by_label("Pin map");
     let button = egui::accesskit::Role::Button;
     h.get_by_role_and_label(button, "body.step").scroll_to_me();
@@ -307,4 +324,22 @@ fn imported_part_previews_its_project_assets() {
     assert_eq!(inventory.item(&latest).unwrap().manufacturer_part().unwrap().mpn, "R-2000");
     assert_eq!(inventory.item(key).unwrap().manufacturer_part().unwrap().mpn, "R-1000");
     assert!(app.session.libraries().item(&latest).is_err());
+}
+
+/// Wait for the preview worker so a binding without renderable geometry cannot pass.
+#[allow(clippy::unwrap_used)]
+fn assert_step_geometry(h: &mut Harness<'_, PcbApp>) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let preview = h.state().views.active.library.as_ref().unwrap().model_preview.inspect();
+        if preview["status"] != "loading" || Instant::now() >= deadline {
+            assert_eq!(preview["status"], "ready", "{preview}");
+            assert_eq!(preview["selected"]["kind"], "model");
+            assert!(preview["triangles"].as_u64().unwrap() >= 12);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        h.step();
+    }
 }
