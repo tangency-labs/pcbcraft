@@ -42,6 +42,9 @@ impl Inventory {
                 for footprint in resolved.footprints.values() {
                     inventory.insert(Definition::Footprint(footprint.clone()), used_by)?;
                 }
+                for model in resolved.models.values() {
+                    inventory.insert(Definition::Model(model.clone()), used_by)?;
+                }
                 if let Some(manufacturer) = &selection.manufacturer {
                     inventory.insert(Definition::ManufacturerPart(manufacturer.clone()), used_by)?;
                 }
@@ -60,7 +63,7 @@ impl Inventory {
         for footprint in project.board.footprints() {
             if let Some(key) = footprint.key() {
                 let definition = project.board.definitions.get(&key).ok_or("Missing pinned board footprint")?;
-                let reference = project.components.get(&footprint.component).map(|component| component.reference()).unwrap_or("Retained on board");
+                let reference = footprint.reference_on(project).unwrap_or("Retained on board");
                 inventory.insert(Definition::Footprint(definition.clone()), reference)?;
             }
         }
@@ -159,6 +162,7 @@ impl Inventory {
             Definition::ManufacturerPart(value) => {
                 Key { library: value.library.clone(), kind: Kind::ManufacturerPart, id: value.id.clone(), revision: value.revision }
             }
+            Definition::Model(value) => Key { library: value.library.clone(), kind: Kind::Model, id: value.id.clone(), revision: value.revision },
         };
         if let Some(entry) = self.entries.get_mut(&key) {
             if entry.item.definition != definition {
@@ -190,9 +194,10 @@ impl Inventory {
             Definition::Part(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
             Definition::Category(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
             Definition::ManufacturerPart(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
+            Definition::Model(value) => (&value.name, value.license.clone(), serde_json::to_value(value.as_ref())),
         };
         let canonical = canonical.map_err(|error| error.to_string())?;
-        let item = Item { key: key.clone(), name: name.clone(), license, file: String::new(), definition, canonical };
+        let item = Item::new(key.clone(), name.clone(), license, String::new(), definition, canonical);
         self.entries.insert(key, Entry { item, used_by: BTreeSet::from([used_by.into()]) });
         Ok(())
     }

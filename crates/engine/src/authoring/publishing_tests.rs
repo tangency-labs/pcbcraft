@@ -1,6 +1,47 @@
 use super::*;
 use publishing::{new_library, prepare};
 
+/// Publication carries the definition as text. A packaged reference needs project binary custody.
+#[test]
+fn native_library_publication_refuses_packaged_footprint_assets() {
+    use crate::board::footprint_assets::{Asset, MediaType, ReferenceImage, Storage};
+
+    let digest = "a".repeat(64);
+    let mut asset =
+        Asset { id: "drawing".into(), path: format!("assets/{digest}"), sha256: digest, media_type: MediaType::Png, storage: Storage::Packaged };
+    let image = ReferenceImage {
+        asset: "drawing".into(),
+        source_layer: None,
+        center: Point { x_nm: 0, y_nm: 0 },
+        width_nm: 1_000_000,
+        height_nm: 2_000_000,
+        rotation_mdeg: None,
+        opacity_ppm: None,
+        visible: None,
+    };
+    let mut editor = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let set_asset =
+        |asset| Action::SetFootprintAssets { assets: vec![asset], imported_body_models: Vec::new(), reference_images: vec![image.clone()] };
+    editor.execute(0, set_asset(asset.clone())).unwrap();
+    let captured = editor.snapshot();
+    let manifest = new_library("workshop", "Workshop", &captured.license).unwrap();
+    let draft = captured.encode().unwrap();
+    let expected = "Standalone library definitions cannot carry packaged footprint assets. Keep them in the project archive.";
+    assert_eq!(prepare(captured.clone(), &manifest, 0, None, false).unwrap_err(), expected);
+    assert_eq!(publishing::prepare_copy(captured.clone(), &manifest).unwrap_err(), expected);
+    assert_eq!(captured.export_native().unwrap_err(), expected);
+    assert_eq!(captured.encode().unwrap(), draft);
+    assert_eq!(captured.footprint().unwrap().assets[0].storage, Storage::Packaged);
+
+    asset.storage = Storage::LibraryRelative;
+    asset.path = "assets/drawing.png".into();
+    editor.execute(editor.revision(), set_asset(asset)).unwrap();
+    let item = editor.snapshot();
+    assert_eq!(item.export_native().unwrap()["assets"][0]["path"], "assets/drawing.png");
+    let prepared = prepare(item, &manifest, 0, None, false).unwrap();
+    assert_eq!(prepared.item().footprint().unwrap().assets[0].storage, Storage::LibraryRelative);
+}
+
 /// Native source limits remain editable without validating a temporary fork label first.
 #[test]
 fn footprint_reconstruction_preserves_maximum_native_source_text() {
@@ -209,6 +250,105 @@ fn publish_copy_rebinds_history_only_after_confirmation() {
     assert_eq!(session.snapshot().library, "destination");
     assert_eq!(session.snapshot().id, prepared.item().id);
     assert!(session.snapshot().objects.contains_key(&3));
+    // Published revisions have their own counter (#618): the copy's next revision follows r1,
+    // however many content revisions the draft history has allocated.
     let next = prepare(session.snapshot(), &manifest, 1, Some(1), false).unwrap();
-    assert!(next.item().revision > session.snapshot().allocation.revision);
+    assert_eq!(next.item().revision, 2);
+}
+
+/// New items publish as `r1` under a name-derived file, later revisions reuse that stem, a second
+/// item with the same name gets a suffix, and older `item-<id>` files keep their stem (#618).
+#[test]
+fn publication_uses_readable_file_names_and_its_own_revision_counter() {
+    let manifest = new_library("mcu", "MCU", "MIT OR Apache-2.0").unwrap();
+    let draft = |name: &str| {
+        let mut session = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        session.execute(0, Action::Delete { objects: vec![3] }).unwrap();
+        let mut item = (*session.snapshot()).clone();
+        item.name = name.into();
+        assert!(item.revision > 1, "draft edits have consumed content revisions");
+        item
+    };
+    let path = |prepared: &publishing::Prepared| prepared.documents().keys().next().unwrap().clone();
+    let first = prepare(Arc::new(draft("ATmega8")), &manifest, 0, None, false).unwrap();
+    assert_eq!(first.item().revision, 1, "the first publication is r1 after draft edits");
+    assert_eq!(path(&first), "symbols/atmega8-r1.json");
+
+    let mut documents = first.documents().clone();
+    documents.insert("library.json".into(), manifest.clone());
+    let library = crate::library::sources::NativeSource::load(&documents).unwrap();
+    let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library).unwrap();
+    assert_eq!((next.item().revision, path(&next)), (2, "symbols/atmega8-r2.json".into()));
+    let other = prepare(Arc::new(draft("ATmega8")), &manifest, 0, None, false).unwrap().in_library(&library).unwrap();
+    assert_eq!(path(&other), "symbols/atmega8-2-r1.json");
+
+    let legacy = format!("symbols/{}-r1.json", first.item().id);
+    let text = documents.remove("symbols/atmega8-r1.json").unwrap();
+    documents.insert(legacy, text);
+    let library = crate::library::sources::NativeSource::load(&documents).unwrap();
+    let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library).unwrap();
+    assert_eq!(path(&next), format!("symbols/{}-r2.json", first.item().id), "existing items keep their stem");
+}
+
+/// A reused stem whose next file name already belongs to another item falls back to a free
+/// suffixed stem, ignoring case, so both existing files are kept (#618 review).
+#[test]
+fn reused_stem_skips_a_file_name_held_by_another_item() {
+    let manifest = new_library("mcu", "MCU", "MIT OR Apache-2.0").unwrap();
+    let draft = |name: &str| {
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        item.name = name.into();
+        Arc::new(item)
+    };
+    let first = prepare(draft("Widget"), &manifest, 0, None, false).unwrap();
+    let other = prepare(draft("Widget"), &manifest, 0, None, false).unwrap();
+    for held in ["symbols/widget-r2.json", "symbols/Widget-R2.json"] {
+        let mut documents = std::collections::BTreeMap::new();
+        documents.insert("library.json".to_owned(), manifest.clone());
+        documents.insert("symbols/widget-r1.json".to_owned(), first.documents().values().next().unwrap().clone());
+        documents.insert(held.to_owned(), other.documents().values().next().unwrap().clone());
+        let library = crate::library::sources::NativeSource::load(&documents).unwrap();
+        let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&library).unwrap();
+        assert_eq!(next.documents().keys().next().unwrap(), "symbols/widget-2-r2.json", "{held}");
+    }
+}
+
+/// Keep a reused stem at the exact file-name limit and check the final suffix length when
+/// other records occupy the short suffixes.
+#[test]
+fn reused_stem_checks_the_actual_filename_length() {
+    let manifest = new_library("mcu", "MCU", "MIT OR Apache-2.0").unwrap();
+    let draft = |name: &str| {
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        item.name = name.into();
+        Arc::new(item)
+    };
+    let first = prepare(draft("Widget"), &manifest, 0, None, false).unwrap();
+    let first_text = first.documents().values().next().unwrap().clone();
+    let mut documents = crate::library::sources::Documents::from([("library.json".into(), manifest.clone())]);
+    let next_file = |documents: &crate::library::sources::Documents| {
+        let source = crate::library::sources::NativeSource::load(documents).unwrap();
+        assert!(source.problems().is_empty(), "{:?}", source.problems());
+        let next = prepare(first.item().clone(), &manifest, 1, Some(1), false).unwrap().in_library(&source).unwrap();
+        let file = next.documents().keys().next().unwrap();
+        assert!(crate::library::sources::is_document_path(file), "{file}");
+        file.clone()
+    };
+    let longest = "a".repeat(120);
+    let longest_file = format!("symbols/{longest}-r1.json");
+    documents.insert(longest_file.clone(), first_text.clone());
+    assert_eq!(next_file(&documents), format!("symbols/{longest}-r2.json"));
+
+    documents.remove(&longest_file);
+    let stem = "b".repeat(117);
+    documents.insert(format!("symbols/{stem}-r1.json"), first_text);
+    let other_text = || prepare(draft("Other"), &manifest, 0, None, false).unwrap().documents().values().next().unwrap().clone();
+    documents.insert(format!("symbols/{stem}-r2.json"), other_text());
+    documents.insert("symbols/widget-r1.json".into(), other_text());
+    for suffix in 2..99 {
+        documents.insert(format!("symbols/{stem}-{suffix}-r1.json"), other_text());
+    }
+    assert_eq!(next_file(&documents), format!("symbols/{stem}-99-r2.json"));
+    documents.insert(format!("symbols/{stem}-99-r1.json"), other_text());
+    assert_eq!(next_file(&documents), "symbols/widget-2-r2.json");
 }

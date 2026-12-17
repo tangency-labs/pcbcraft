@@ -76,6 +76,8 @@ pub(super) fn check_graph(project: &Project) -> Result<(), String> {
         work = add_work(work, added)?;
         let mut name_bytes = 0usize;
         for name in labels.iter().map(|label| label.name.as_str()).chain(hierarchy.iter().map(|label| label.name.as_str())).chain(powers) {
+            let resolved = project.resolved_net_name(name);
+            let name = resolved.as_ref();
             name_bytes += name.len();
             if let Some(count) = frequencies.get_mut(name) {
                 *count += 1;

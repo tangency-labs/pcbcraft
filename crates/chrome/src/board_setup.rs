@@ -23,16 +23,44 @@ pub enum Page {
     Profiles,
     BoardDefaults,
     NetClasses,
+    #[cfg(not(target_arch = "wasm32"))]
+    ReferencePlanes,
 }
 impl Page {
     /// Preserve existing page identities while listing the shared rule pages last.
-    const ALL: [Self; 7] = [Self::Layers, Self::Stackup, Self::Materials, Self::Silkscreen, Self::Profiles, Self::BoardDefaults, Self::NetClasses];
+    const ALL: &'static [Self] = &[
+        Self::Layers,
+        Self::Stackup,
+        Self::Materials,
+        Self::Silkscreen,
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::ReferencePlanes,
+        Self::Profiles,
+        Self::BoardDefaults,
+        Self::NetClasses,
+    ];
+
+    fn handle(self) -> &'static str {
+        match self {
+            Self::Layers => "board_setup:page:layers",
+            Self::Stackup => "board_setup:page:stackup",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::ReferencePlanes => "board_setup:page:reference_planes",
+            Self::Materials => "board_setup:page:materials",
+            Self::Silkscreen => "board_setup:page:silkscreen",
+            Self::Profiles => "board_setup:page:profiles",
+            Self::BoardDefaults => "board_setup:page:board_defaults",
+            Self::NetClasses => "board_setup:page:net_classes",
+        }
+    }
 
     /// Name physical setup and rule pages consistently across wide and compact navigation.
     pub fn title(self) -> &'static str {
         match self {
             Self::Layers => "Board editor layers",
             Self::Stackup => "Physical stackup",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::ReferencePlanes => "Reference planes",
             Self::Materials => "Materials",
             Self::Silkscreen => "Silkscreen",
             Self::Profiles => "Profiles",
@@ -65,11 +93,11 @@ pub fn pages(ui: &mut Ui, page: &mut Page, error: Option<&str>, rules_available:
         egui::ScrollArea::vertical().id_salt("setup_navigation").auto_shrink([false, false]).show(&mut nav, |nav| {
             crate::workspace::describe_scroll_viewport(nav);
             heading(nav, "Board setup");
-            for value in Page::ALL {
+            for &value in Page::ALL {
                 if value == Page::BoardDefaults {
                     heading(nav, "Design rules");
                 }
-                if nav
+                let response = nav
                     .add_enabled_ui(rules_available || !matches!(value, Page::BoardDefaults | Page::NetClasses), |nav| {
                         nav.add_sized(vec2(nav.available_width(), t.control_height + t.space_8), |ui: &mut Ui| {
                             solidcraft_ui_kit::button(
@@ -80,9 +108,9 @@ pub fn pages(ui: &mut Ui, page: &mut Page, error: Option<&str>, rules_available:
                         })
                     })
                     .inner
-                    .on_disabled_hover_text("Create the board before editing design rules.")
-                    .clicked()
-                {
+                    .on_disabled_hover_text("Create the board before editing design rules.");
+                crate::automation::publish(nav, &response, value.handle());
+                if response.clicked() {
                     *page = value;
                 }
             }
@@ -91,24 +119,27 @@ pub fn pages(ui: &mut Ui, page: &mut Page, error: Option<&str>, rules_available:
     } else {
         let bar = Rect::from_min_size(body.min, vec2(body.width(), t.form_header_height));
         let mut nav = ui.new_child(UiBuilder::new().max_rect(bar.shrink2(vec2(t.space_16, t.space_6))));
-        crate::controls::Choice::from_id_salt("setup_page")
+        let trigger = crate::controls::Choice::from_id_salt("setup_page")
             .selected_text(page.title())
             .width(nav.available_width())
             .show_ui(&mut nav, |ui| {
-                for value in Page::ALL {
+                for &value in Page::ALL {
                     if value == Page::BoardDefaults {
                         ui.separator();
                         ui.label(crate::shell::dim("Design rules"));
                     }
-                    ui.add_enabled_ui(rules_available || !matches!(value, Page::BoardDefaults | Page::NetClasses), |ui| {
-                        ui.selectable_value(page, value, value.title());
-                    })
-                    .response
-                    .on_disabled_hover_text("Create the board before editing design rules.");
+                    let response = ui
+                        .add_enabled_ui(rules_available || !matches!(value, Page::BoardDefaults | Page::NetClasses), |ui| {
+                            ui.selectable_value(page, value, value.title())
+                        })
+                        .inner
+                        .on_disabled_hover_text("Create the board before editing design rules.");
+                    crate::automation::publish(ui, &response, value.handle());
                 }
             })
-            .response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Board setup page"));
+            .response;
+        trigger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Board setup page"));
+        crate::automation::publish(&nav, &trigger, "board_setup:page");
         body.min.y = bar.bottom();
     }
     if *page != previous {
@@ -156,12 +187,12 @@ pub fn silkscreen(ui: &mut Ui, values: [&mut String; 3]) {
     let [height, stroke, clearance] = values;
     crate::properties::section(ui, "Text and graphics");
     card(ui, |ui| {
-        text(ui, "Text height", height);
-        text(ui, "Stroke width", stroke);
+        named_text(ui, "Text height", height, "board_setup:silkscreen:text_height");
+        named_text(ui, "Stroke width", stroke, "board_setup:silkscreen:stroke_width");
     });
     crate::properties::section(ui, "Copper clearance");
     card(ui, |ui| {
-        text(ui, "Pad clearance", clearance);
+        named_text(ui, "Pad clearance", clearance, "board_setup:silkscreen:pad_clearance");
     });
 }
 
@@ -171,7 +202,7 @@ pub fn silkscreen_preview(ui: &mut Ui, paths: &[Vec<[f32; 2]>], pads: &[[f32; 4]
     let t = Tokens::get();
     crate::properties::section(ui, "Preview");
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 6.), Sense::hover());
-    ui.painter().rect_filled(rect, t.radius_md, t.board_canvas);
+    ui.painter().rect_filled(rect, t.radius_md, crate::canvas_scheme::active().background);
     let painter = ui.painter().with_clip_rect(rect.shrink(t.space_12));
     let scale = ((rect.width() - t.space_24) / 8.).min((rect.height() - t.space_24) / 5.);
     let origin = rect.center() + vec2(0., scale * 0.5);
@@ -182,7 +213,10 @@ pub fn silkscreen_preview(ui: &mut Ui, paths: &[Vec<[f32; 2]>], pads: &[[f32; 4]
         painter.rect_stroke(pad.expand(clearance_mm * scale), t.radius_sm, Stroke::new(0.8, t.text_dim), egui::StrokeKind::Inside);
     }
     for path in paths {
-        painter.add(egui::Shape::line(path.iter().copied().map(at).collect(), Stroke::new((stroke_mm * scale).max(0.5), t.board_silkscreen)));
+        painter.add(egui::Shape::line(
+            path.iter().copied().map(at).collect(),
+            Stroke::new((stroke_mm * scale).max(0.5), crate::canvas_scheme::active().silkscreen.front),
+        ));
     }
 }
 
@@ -203,6 +237,43 @@ pub fn text(ui: &mut Ui, label: &str, value: &mut String) -> egui::Response {
     })
 }
 
+/// Name a text field with its physical or draft owner in the Board Setup form.
+pub fn named_text(ui: &mut Ui, label: &str, value: &mut String, handle: impl Into<String>) -> egui::Response {
+    let response = text(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// Name a Board Setup value whose card heading already gives its owner, so `label` can stay
+/// short while `name` remains the complete accessible name. `example` is shown dimmed only
+/// while the field is empty and never becomes its text, so a blank field stays blank. A `unit`
+/// is drawn beside the input at its natural width, reserved before the input is sized, so a
+/// narrow label column or field cannot elide it.
+pub fn named_value(
+    ui: &mut Ui,
+    label: &str,
+    name: &str,
+    value: &mut String,
+    unit: Option<&str>,
+    example: &str,
+    handle: impl Into<String>,
+) -> egui::Response {
+    let t = Tokens::get();
+    let response = field(ui, label, |ui| {
+        let unit = unit.map(|unit| ui.painter().layout_no_wrap(unit.to_owned(), egui::TextStyle::Body.resolve(ui.style()), t.text_dim));
+        let reserved = unit.as_ref().map_or(0., |unit| unit.size().x + ui.spacing().item_spacing.x);
+        let input = crate::properties::input(value).hint_text(example.to_owned());
+        let response = ui.add_sized(vec2((ui.available_width() - reserved).max(0.), t.control_height), input);
+        if let Some(unit) = unit {
+            ui.add(egui::Label::new(unit).extend());
+        }
+        response
+    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// A material's routine card gives its family and usage before optional technical records.
 pub fn material_heading(ui: &mut Ui, name: &str, family: Option<&str>, used: bool) {
     let t = Tokens::get();
@@ -218,13 +289,12 @@ pub fn material_heading(ui: &mut Ui, name: &str, family: Option<&str>, used: boo
 }
 
 /// A compact material choice exposes its family without a characterization form.
-pub fn material_choice(ui: &mut Ui, name: &str, assign: bool) -> bool {
+pub fn material_choice(ui: &mut Ui, name: &str, assign: bool) -> egui::Response {
     let t = Tokens::get();
     ui.add_sized(
         vec2(ui.available_width(), t.control_height + t.space_8),
         crate::catalog::button(&format!("{} {name}", if assign { "Use" } else { "Add" }), false),
     )
-    .clicked()
 }
 
 /// Align summary labels independently of their text width. Dropdowns use the available field
