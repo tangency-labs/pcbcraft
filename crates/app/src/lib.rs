@@ -567,6 +567,8 @@ pub struct PcbApp {
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_package: Option<Box<output_setup::ReplacePackage>>,
     net_inspector: net_inspector::NetInspector,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
@@ -4316,10 +4318,7 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Some((_, Ok(board_outputs::Outcome::PackageExists { view, opening, destination, run, error }))) => {
-                self.message = Some(error.clone());
-                if matches!(self.dialog, Dialog::None) {
-                    self.dialog = Dialog::ReplacePackage(Box::new(output_setup::ReplacePackage::new(view, opening, destination, *run, error)));
-                }
+                self.pending_package = Some(Box::new(output_setup::ReplacePackage::new(view, opening, destination, *run, error)));
             }
             #[cfg(any(test, target_arch = "wasm32"))]
             Some((kind, Ok(board_outputs::Outcome::DownloadRequested))) => {
@@ -4335,6 +4334,7 @@ impl PcbApp {
         self.sync_arrangements(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.offer_package_replacement();
             self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);

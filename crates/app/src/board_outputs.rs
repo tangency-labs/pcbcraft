@@ -215,19 +215,19 @@ impl Exports {
         opening: u64,
         stem: String,
         run: pcbcraft_engine::board::fabrication::GeneratedRun,
-        directory: Option<PathBuf>,
+        project_root: Option<PathBuf>,
     ) -> Result<(), String> {
         self.idle()?;
         let (send, receive) = mpsc::sync_channel(1);
         #[cfg(test)]
         if let Some(chosen) = self.next_package_parent.take() {
-            let _ = directory;
             let ctx = ctx.clone();
             std::thread::Builder::new()
                 .name("fabrication-export".into())
                 .spawn(move || {
+                    let root = project_root.as_deref();
                     let result = match chosen {
-                        Some(parent) => publish_package_at(view, opening, parent.join(&stem), run, package::PackageMode::Create),
+                        Some(parent) => publish_package_at(view, opening, parent.join(stem), run, package::PackageMode::Create, root),
                         None => Ok(Outcome::Cancelled),
                     };
                     let _ = send.send(result);
@@ -235,7 +235,7 @@ impl Exports {
                 })
                 .map_err(|e| e.to_string())?;
         } else {
-            let _ = (ctx, view, opening, directory);
+            let _ = (ctx, view, opening, project_root);
             self.captured_package = Some((stem, run, package::PackageMode::Create));
             self.completion = Some(send);
         }
@@ -245,7 +245,7 @@ impl Exports {
             std::thread::Builder::new()
                 .name("fabrication-export".into())
                 .spawn(move || {
-                    let _ = send.send(native_package(view, opening, &stem, run, directory.as_deref()));
+                    let _ = send.send(native_package(view, opening, &stem, run, project_root.as_deref()));
                     ctx.request_repaint();
                 })
                 .map_err(|e| e.to_string())?;
@@ -264,6 +264,7 @@ impl Exports {
         opening: u64,
         destination: PathBuf,
         run: pcbcraft_engine::board::fabrication::GeneratedRun,
+        project_root: Option<PathBuf>,
     ) -> Result<(), String> {
         self.idle()?;
         let (send, receive) = mpsc::sync_channel(1);
@@ -271,7 +272,7 @@ impl Exports {
         std::thread::Builder::new()
             .name("fabrication-export".into())
             .spawn(move || {
-                let _ = send.send(publish_package_at(view, opening, destination, run, package::PackageMode::Replace));
+                let _ = send.send(publish_package_at(view, opening, destination, run, package::PackageMode::Replace, project_root.as_deref()));
                 ctx.request_repaint();
             })
             .map_err(|e| e.to_string())?;
@@ -366,16 +367,31 @@ fn native_package(
     opening: u64,
     stem: &str,
     run: pcbcraft_engine::board::fabrication::GeneratedRun,
-    directory: Option<&Path>,
+    project_root: Option<&Path>,
 ) -> Result<Outcome, String> {
     let mut dialog = rfd::FileDialog::new().set_title("Choose where to publish the fabrication package folder");
-    if let Some(directory) = directory {
+    if let Some(directory) = project_root.and_then(Path::parent) {
         dialog = dialog.set_directory(directory);
     }
     let Some(chosen) = dialog.pick_folder() else {
         return Ok(Outcome::Cancelled);
     };
-    publish_package_at(view, opening, chosen.join(stem), run, package::PackageMode::Create)
+    publish_package_at(view, opening, chosen.join(stem), run, package::PackageMode::Create, project_root)
+}
+
+/// Staging also writes into the chosen parent. Resolve aliases before allowing either write.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_package_destination(destination: &Path, project_root: Option<&Path>) -> Result<(), String> {
+    let Some(root) = project_root else { return Ok(()) };
+    let resolve = |path: &Path| path.canonicalize().map_err(|error| format!("Cannot verify {}: {error}", path.display()));
+    let root = resolve(root)?;
+    let parent = resolve(output_directory(destination))?;
+    let name = destination.file_name().ok_or("Missing package folder name.")?;
+    let exists = destination.try_exists().map_err(|e| e.to_string())?;
+    if parent.join(name).starts_with(&root) || (exists && resolve(destination)?.starts_with(&root)) {
+        return Err("Choose a fabrication package folder outside the open project.".into());
+    }
+    Ok(())
 }
 
 /// Run `publish_package_folder` and classify an existing destination package on `Create` so the
@@ -387,7 +403,9 @@ fn publish_package_at(
     destination: PathBuf,
     run: pcbcraft_engine::board::fabrication::GeneratedRun,
     mode: package::PackageMode,
+    project_root: Option<&Path>,
 ) -> Result<Outcome, String> {
+    check_package_destination(&destination, project_root)?;
     match package::publish_package_folder(&destination, &run, mode) {
         Ok(package::PackagePublication::Published) => Ok(Outcome::Saved(destination)),
         Ok(package::PackagePublication::PublishedWithWarning(warning)) => Ok(Outcome::SavedWithWarning(warning)),

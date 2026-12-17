@@ -283,7 +283,7 @@ fn package_publish_busy_slot_refuses_second_publish_and_reports_outcomes() {
             "Finish the current fabrication export first."
         );
         assert_eq!(
-            exports.start_package_replace(&ctx, view, opening, folder.clone(), run.clone()).unwrap_err(),
+            exports.start_package_replace(&ctx, view, opening, folder.clone(), run.clone(), None).unwrap_err(),
             "Finish the current fabrication export first."
         );
         assert_eq!(
@@ -297,6 +297,22 @@ fn package_publish_busy_slot_refuses_second_publish_and_reports_outcomes() {
         assert!(!exports.busy());
         assert_eq!(exports.latest(&session), Some(zip_path), "folder publishes leave the last saved fabrication ZIP intact");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn package_destinations_exclude_the_working_folder_and_aliases() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("working");
+    let sheets = root.join("sheets");
+    fs::create_dir_all(&sheets).unwrap();
+    let alias = parent.path().join("alias");
+    std::os::unix::fs::symlink(&sheets, &alias).unwrap();
+    for path in [&root, &root.join("pkg"), &sheets.join("pkg"), &alias, &alias.join("pkg")] {
+        assert!(check_package_destination(path, Some(&root)).unwrap_err().contains("outside the open project"));
+    }
+    check_package_destination(&parent.path().join("working-sibling"), Some(&root)).unwrap();
+    check_package_destination(&sheets.join("pkg"), None).unwrap();
 }
 
 /// Output Setup's folder-publish availability disables with the platform stub reason on non-Linux

@@ -566,6 +566,19 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     use std::os::unix::fs::PermissionsExt;
 
     let mut h = board_harness();
+    let parent = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
+    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = parent.path().join("working-project");
+    let app = h.state_mut();
+    app.files.save_to(&app.session, SaveFormat::Folder, root.clone(), &egui::Context::default()).unwrap();
+    for _ in 0..200 {
+        h.run();
+        if !h.state().files.busy() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(h.state().files.archive_source(&h.state().session), Some(root.as_path()));
     let revision = h.state().session.revision();
     h.state_mut()
         .session
@@ -631,8 +644,6 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
 
     let first_revision = h.state().session.revision();
     let stem = h.state().session.project().unwrap().output_recipes()[0].content.file_stem.clone();
-    let parent = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir().unwrap();
-    std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let destination = parent.path().join(&stem);
 
     let wait_idle = |h: &mut Harness<'_, PcbApp>| {
@@ -645,6 +656,21 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
         }
         assert!(!h.state().fabrication_exports.busy(), "export worker did not finish in time");
     };
+
+    // A managed subtree is not an export location, even when the picker returns it directly.
+    let before = pcbcraft_storage::load(&root).unwrap();
+    let sheets = root.join("sheets");
+    assert!(sheets.is_dir());
+    h.state_mut().fabrication_exports.next_package_parent = Some(Some(sheets.clone()));
+    click(&mut h, "Publish as folder…");
+    wait_idle(&mut h);
+    assert!(h.state().message.as_deref().unwrap().contains("outside the open project"));
+    assert!(!sheets.join(&stem).exists());
+    assert_eq!(pcbcraft_storage::load(&root).unwrap(), before);
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
 
     // First publish uses PackageMode::Create into <chosen>/<file_stem>.
     h.state_mut().fabrication_exports.next_package_parent = Some(Some(parent.path().to_path_buf()));
@@ -699,6 +725,35 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     assert_eq!(h.state().file_notice.as_deref(), Some("Saved fabrication package folder"));
     let replaced_manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(replaced_manifest["revision"], json!(second_revision));
+
+    // Deliver a collision while About owns the modal, independently of worker scheduling.
+    click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Publish as folder…");
+    let app = h.state_mut();
+    let (_, run, _) = app.fabrication_exports.captured_package.take().unwrap();
+    app.dialog = Dialog::About;
+    let collision = crate::board_outputs::Outcome::PackageExists {
+        view: app.views.active.id(),
+        opening: app.session.history_root_revision(),
+        destination: destination.clone(),
+        run: Box::new(run),
+        error: "Package already exists".into(),
+    };
+    app.fabrication_exports.complete_captured(Ok(collision)).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::About));
+    assert!(h.state().pending_package.is_some());
+    h.state_mut().dialog = Dialog::None;
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)));
+    assert!(h.state().pending_package.is_none());
+    click(&mut h, "Replace");
+    wait_idle(&mut h);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().file_notice.as_deref(), Some("Saved fabrication package folder"));
 
     // PublishedWithWarning keeps the saved notice plus the warning; Err shows the error.
     click_ribbon(&mut h, "Configure fabrication outputs", "Fabrication", "Output Setup");

@@ -475,6 +475,19 @@ impl PcbApp {
         self.dialog = Dialog::OutputSetup(draft);
     }
 
+    /// A different modal may have opened while the folder picker or worker was running.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn offer_package_replacement(&mut self) {
+        if matches!(self.dialog, Dialog::None)
+            && let Some(replace) = self.pending_package.take()
+            && self.views.owner(replace.view).is_some()
+            && self.session.history_root_revision() == replace.opening
+        {
+            self.message = Some(replace.error.clone());
+            self.dialog = Dialog::ReplacePackage(replace);
+        }
+    }
+
     /// Show the refusal returned when `PackageMode::Create` found an existing destination package
     /// and let the user explicitly confirm `PackageMode::Replace` on the same captured run.
     #[cfg(not(target_arch = "wasm32"))]
@@ -512,7 +525,8 @@ impl PcbApp {
         }
         if confirm {
             self.file_notice = None;
-            match self.fabrication_exports.start_package_replace(ctx, replace.view, replace.opening, replace.destination, replace.run) {
+            let root = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
+            match self.fabrication_exports.start_package_replace(ctx, replace.view, replace.opening, replace.destination, replace.run, root) {
                 Ok(()) => self.message = None,
                 Err(error) => self.message = Some(error),
             }
@@ -575,8 +589,8 @@ impl PcbApp {
         self.file_notice = None;
         let params = json!({"board": draft.board.board, "recipe": recipe});
         let run = self.session.export_fabrication_recipe(&params).map_err(|error| error.to_string())?;
-        let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-        self.fabrication_exports.start_package(ctx, draft.view, draft.opening, content.file_stem.clone(), run, directory)?;
+        let root = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
+        self.fabrication_exports.start_package(ctx, draft.view, draft.opening, content.file_stem.clone(), run, root)?;
         self.message = None;
         Ok(())
     }
