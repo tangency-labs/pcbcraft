@@ -451,6 +451,8 @@ enum Dialog {
     LibraryProperties(u64, ViewId),
     LibraryArray(Box<library_editors::editing::ArrayDraft>),
     LibraryCourtyard(Box<library_editors::courtyard::CourtyardDraft>),
+    #[cfg(not(target_arch = "wasm32"))]
+    FootprintModel(Box<library_editors::footprint_model::Draft>),
     LibraryLandPattern(Box<library_editors::land_pattern::Draft>),
     LibraryPinRemap(Box<library_editors::remap::Draft>),
     LibraryPinTable(Box<library_editors::pin_table::Draft>),
@@ -3738,6 +3740,8 @@ impl PcbApp {
             Dialog::ExternalPasteOptions(draft) => self.external_paste_options_dialog(ctx, draft),
             Dialog::LibraryArray(draft) => self.library_array_dialog(ctx, draft),
             Dialog::LibraryCourtyard(draft) => self.library_courtyard_dialog(ctx, draft),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::FootprintModel(draft) => self.footprint_model_dialog(ctx, draft),
             Dialog::LibraryLandPattern(draft) => self.library_land_pattern_dialog(ctx, draft),
             Dialog::LibraryPinRemap(draft) => self.library_pin_remap_dialog(ctx, draft),
             Dialog::LibraryPinTable(draft) => self.library_pin_table_dialog(ctx, draft),

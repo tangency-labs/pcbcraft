@@ -2,10 +2,10 @@
 mod cache;
 use crate::model_preview::geometry;
 pub(super) use cache::Cache as MeshCache;
-use pcbcraft_engine::library::parts::{ModelRecord, Reference};
+use pcbcraft_engine::library::parts::ModelRecord;
 use pcbcraft_engine::{
     Project,
-    board::model_states::{ModelPlacement, PlacedModel},
+    board::model_states::{ModelGroupKey, ModelPlacement, PlacedModel},
     library::sources::Catalog,
 };
 use pcbcraft_geometry::substrate::BoardMesh;
@@ -26,7 +26,7 @@ struct Group {
 
 #[derive(Default)]
 pub(super) struct Bodies {
-    groups: BTreeMap<Reference, Group>,
+    groups: BTreeMap<ModelGroupKey, Group>,
     center: Option<Vec3>,
     thickness: i64,
     pub(super) skipped: usize,
@@ -41,7 +41,7 @@ fn local_mesh(
     before_import: impl FnOnce(),
 ) -> Option<Arc<Vec<Triangle>>> {
     let bytes = model.read(catalog).ok()?;
-    if let Some(group) = previous.and_then(|old| old.groups.get(&model.record.reference())).filter(|group| group.record == model.record) {
+    if let Some(group) = previous.and_then(|old| old.groups.get(&model.group_key())).filter(|group| group.record == model.record) {
         return Some(Arc::clone(&group.local));
     }
     if let Some(local) = disk.and_then(|cache| cache.get(&model.record)) {
@@ -69,7 +69,7 @@ impl Bodies {
         mut progress: impl FnMut(&Self),
     ) -> Self {
         let mut result = Self::default();
-        let mut models = project.placed_models();
+        let mut models = catalog.map_or_else(|| project.placed_models(), |catalog| project.placed_models_with_catalog(catalog));
         let embedded = |m: &PlacedModel| {
             m.record.redistribution == pcbcraft_engine::library::parts::Redistribution::Allowed
                 && project.model_storage().mode(&m.record.reference()) == pcbcraft_engine::part_instances::model_storage::ModelMode::Embed
@@ -140,7 +140,7 @@ impl Bodies {
                 if kept > 0 {
                     remaining -= kept * local.len();
                     let placements = model.placements[..kept].to_vec();
-                    result.groups.insert(model.record.reference(), Group { record: Arc::clone(&model.record), local, placements });
+                    result.groups.insert(model.group_key(), Group { record: Arc::clone(&model.record), local, placements });
                 }
             }
         });
@@ -167,16 +167,7 @@ impl Bodies {
 /// The reader has applied the source frame. Apply T · Rz · side · alignment
 /// in board/1 millimetres, then recenter exactly as for the substrate.
 fn pose(p: ModelPlacement, thickness: i64, center: Vec3) -> impl Fn(Vec3) -> Vec3 {
-    let translation_nm = p.alignment.and_then(|a| a.offset).map_or([0; 3], |o| [o.x_nm, o.y_nm, o.z_nm]);
-    let rotation = p.alignment.and_then(|a| a.rotation_mdeg).unwrap_or_default();
-    let [(sx, cx), (sy, cy), (sz, cz)] = [rotation.x, rotation.y, rotation.z].map(|v| (f64::from(v) * 0.001).to_radians().sin_cos());
-    // Columns of Rx · Ry · Rz, the images of the model's basis vectors.
-    let axes = [
-        [cy * cz, cx * sz + sx * sy * cz, sx * sz - cx * sy * cz],
-        [-cy * sz, cx * cz - sx * sy * sz, sx * cz + cx * sy * sz],
-        [sy, -sx * cy, cx * cy],
-    ];
-    let alignment = pcbcraft_geometry::Transform { axes, translation_nm };
+    let alignment = crate::model_preview::geometry::alignment_transform(p.alignment);
     let transform = pcbcraft_board_solid::assembly::component_pose(p.position, p.rotation, p.bottom, thickness, &alignment);
     let [x, y, z] = transform.axes.map(|[x, y, z]| Vec3::new(x, y, z));
     let [tx, ty, tz] = transform.translation_nm.map(|v| v as f64 * 1e-6);

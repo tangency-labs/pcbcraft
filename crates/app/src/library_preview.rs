@@ -252,6 +252,7 @@ pub(super) fn workspace_symbol_sized(
     height: Option<f32>,
 ) {
     workspace_geometry(ui, "Symbol preview", false, camera, height, |painter, rect, camera| {
+        let reference = definition.power_terminal().is_none().then(|| format!("{}1", definition.reference_prefix()));
         crate::schematic_canvas::paint_preview_transformed(
             painter,
             definition,
@@ -259,6 +260,7 @@ pub(super) fn workspace_symbol_sized(
             pcbcraft_chrome::Tokens::get().canvas_ink,
             camera.zoom,
             camera.pan,
+            reference.as_deref(),
         );
     });
 }
