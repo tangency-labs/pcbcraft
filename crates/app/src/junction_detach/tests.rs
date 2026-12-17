@@ -57,9 +57,6 @@ fn full_registry_tee() -> PcbApp {
     use uuid::Uuid;
 
     let mut app = tee();
-    // Give the schematic an instance document to persist its net identities.
-    let params = json!({"definition":"resistor","x_nm":grid(12,0).x_nm,"y_nm":0,"expected_revision":app.session.revision()});
-    app.session.apply(pcbcraft_engine::PLACE_SYMBOL, &params).unwrap();
     let project = app.session.project().unwrap();
     let end_at = |at: Point| project.junctions().find(|(_, point)| *point == at).map(|(id, _)| format!("junction-{id}")).unwrap();
     let (left, right) = (end_at(grid(-4, 0)), end_at(grid(6, 0)));
@@ -69,10 +66,10 @@ fn full_registry_tee() -> PcbApp {
         app.session.apply(pcbcraft_engine::net_labels::ADD, &params).unwrap();
     }
     let project = app.session.snapshot().unwrap();
-    let path = project.instances_document_path().unwrap_or_else(|| persistence::ENTRY_POINT.to_owned());
     let mut docs = persistence::encode_documents(project).unwrap();
-    let mut instances: serde_json::Value = serde_json::from_slice(&docs[&path]).unwrap();
-    let records = instances["net_registry"]["records"].as_array_mut().unwrap();
+    // This schematic-only project embeds its instances in the entry point.
+    let mut root: serde_json::Value = serde_json::from_slice(&docs[persistence::ENTRY_POINT]).unwrap();
+    let records = root["schematic_instances"]["net_registry"]["records"].as_array_mut().unwrap();
     let mut retired = records[0].clone();
     retired["state"] = json!({
         "kind":"retired", "reason":"removed", "successors":[],
@@ -84,7 +81,7 @@ fn full_registry_tee() -> PcbApp {
         records.push(retired.clone());
     }
     records.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    docs.insert(path, serde_json::to_vec(&instances).unwrap());
+    docs.insert(persistence::ENTRY_POINT.to_owned(), serde_json::to_vec(&root).unwrap());
     app.session.open_snapshot(persistence::decode_documents(&docs).unwrap());
     app
 }
