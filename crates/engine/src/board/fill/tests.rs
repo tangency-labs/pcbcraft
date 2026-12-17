@@ -215,6 +215,38 @@ fn drc_uses_current_fill_and_stricter_diagnostics_do_not_replace_it() {
 }
 
 #[test]
+fn peer_zones_reserve_both_outlines_and_publish_in_id_order() {
+    let mut session = fixture(Connection::Solid, 0);
+    let v = view(&session);
+    let first = &v.zones()[0];
+    let layer = first.layers[0];
+    let net = first.net;
+    let other = obstacles(v, &BoardGeometry::new(v)).unwrap().into_iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
+    let target = v.net_class_target_for_copper(&other.object.name).unwrap().unwrap();
+    let points =
+        [[8_000_000, 5_000_000], [16_000_000, 5_000_000], [16_000_000, 15_000_000], [8_000_000, 15_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let options = Options { connection: Connection::Solid, remove_unconnected_islands: false, ..Options::default() };
+    session
+        .apply(ADD_ZONE, &json!({"target":target,"layer":layer,"points":points,"options":options,"expected_revision":session.revision()}))
+        .unwrap();
+    let v = view(&session);
+    let mut progress = Vec::new();
+    let result = compute_cancellable(v, None, &mut |n| progress.push(n)).unwrap();
+    assert_eq!(progress, [1, 2]);
+    assert_eq!(result.zones.len(), 2);
+    assert!(result.zones[0].id < result.zones[1].id);
+    // The inner zone lies entirely within its peer's authored outline.
+    // Its own outline excludes copper even though no inner fill survives.
+    assert!(result.zones.iter().find(|z| z.net != net).unwrap().islands.is_empty());
+    let outer = result.zones.iter().find(|z| z.net == net).unwrap();
+    assert!(!outer.islands.is_empty());
+    let inner = zone_material(v.zones().iter().find(|z| z.net != net).unwrap()).unwrap();
+    for island in &outer.islands {
+        assert!(clip(&island.region, &inner, Operation::Intersection).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn higher_priority_foreign_fill_reserves_the_larger_zone_clearance() {
     let mut s = fixture(Connection::Solid, 0);
     let (net, layer) = {

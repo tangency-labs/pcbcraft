@@ -155,7 +155,7 @@ impl Options {
                 return Err("A hatched fill needs a line width and gap of 10000–10000000 nm and an angle from 0 to under 90 degrees.".into());
             }
             if hatch.line_width_nm < self.min_width_nm {
-                return Err("The hatch lines are narrower than the zone's minimum width.".into());
+                return Err("The hatch lines are narrower than the zone's minimum copper width.".into());
             }
         }
         if self.remove_unconnected_islands && self.min_unconnected_island_area_nm2 > 0 {
@@ -193,7 +193,7 @@ impl SettingWarning {
     pub fn message(self) -> &'static str {
         match self {
             Self::MinWidthExceedsSpokeWidth => {
-                "Minimum width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
+                "Minimum copper width is larger than the zone's spoke width, so the fill can remove thermal spokes that no wider pad or footprint override covers. A spoke up to 6 µm narrower than the minimum width can survive when the fill retries an island."
             }
         }
     }
