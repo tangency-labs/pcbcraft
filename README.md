@@ -75,7 +75,7 @@ Privacy on macOS 11 and 12).
   </tr>
   <tr>
     <td><a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files"><img src="docs/book/images/manufacturing-review.png" alt="Manufacturing workspace reviewing a verified fabrication ZIP with layer toggles and drill tools." /></a><br /><sub>Review an exported Gerber and drill ZIP. <a href="docs/pcb-layout-workflow.md#export-and-review-fabrication-files">Fabrication output</a></sub></td>
-    <td><a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d"><img src="docs/book/images/board-3d-bga-finished.png" alt="3D render of a multilayer BGA board with connectors." /></a><br /><sub>3D render workspace on a 10-layer BGA example. <a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d">3D preview</a></sub></td>
+    <td><a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d"><img src="docs/book/images/sensor-node-3d.png" alt="Ray-traced 3D render of the populated Sensor node example, with its USB-C connector facing the camera." /></a><br /><sub>3D render workspace with the populated, ray-traced Sensor node. <a href="docs/pcb-layout-workflow.md#preview-the-board-in-3d">3D preview</a></sub></td>
   </tr>
   <tr>
     <td><a href="docs/libraries/library-workspace.md"><img src="docs/book/images/parts-library.png" alt="Parts Library searching the built-in source for resistor 0603 with a footprint preview." /></a><br /><sub>Parts Library search with footprint preview. <a href="docs/libraries/library-workspace.md">Libraries</a></sub></td>
