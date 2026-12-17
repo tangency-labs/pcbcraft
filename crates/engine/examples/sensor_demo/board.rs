@@ -1,7 +1,8 @@
 //! Explicit package choices and a compact two-layer physical arrangement.
 use super::demo_support::{Demo, copper::mm};
 use pcbcraft_engine::{
-    ADD_DRAWING, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, SET_FOOTPRINT_TRANSFORM, board::setup::LayerPurpose,
+    ADD_DRAWING, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, SET_FOOTPRINT_REFERENCE_TEXT, SET_FOOTPRINT_TRANSFORM,
+    board::setup::LayerPurpose,
 };
 use serde_json::json;
 use std::error::Error;
@@ -58,6 +59,16 @@ pub(super) fn build(d: &mut Demo) -> Result<(), Box<dyn Error>> {
                 &json!({"footprint":footprint,"x_nm":at.x_nm,"y_nm":at.y_nm,"rotation":rotation,"expected_revision":d.session.revision()}),
             )
             .map_err(|e| format!("placement {r}: {e}"))?;
+        // The automatic anchors sit against the outline. Print J3 above the GPIO row and J4 beside SWD.
+        let (offset, angle) = match r {
+            "J3" => (mm(2., 8.), 270),
+            "J4" => (mm(5., 4.), 0),
+            _ => continue,
+        };
+        d.session.apply(
+            SET_FOOTPRINT_REFERENCE_TEXT,
+            &json!({"footprint":footprint,"appearance":{"rotation":angle},"offset":offset,"expected_revision":d.session.revision()}),
+        )?;
     }
     let project = d.session.project().ok_or("missing project")?;
     let target = project.board_target().ok_or("missing board")?;

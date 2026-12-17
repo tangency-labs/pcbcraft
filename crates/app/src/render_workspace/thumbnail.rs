@@ -51,9 +51,22 @@ impl Thumbnail {
 
     /// Prepare a still from an addressed immutable board on a preview worker. Missing or invalid
     /// stock, scene errors, and oversized inputs yield no image so Home can try the layout.
-    pub(crate) fn new(board: BoardView<'_>) -> Option<Self> {
-        let pixels = Self::build(board, None).map_err(|error| log::debug!("3D project thumbnail unavailable: {error}")).ok()?;
+    pub(crate) fn new(board: BoardView<'_>, source: &pcbcraft_engine::Project) -> Option<Self> {
+        // Placed models belong to the primary board. Preserve a bare-board fallback for oversized scenes.
+        let models = (source.board_target() == Some(board.target)).then_some(source);
+        let pixels = Self::build(board, models)
+            .or_else(|error| {
+                models.ok_or(error)?;
+                Self::build(board, None)
+            })
+            .map_err(|error| log::debug!("3D project thumbnail unavailable: {error}"))
+            .ok()?;
         Some(Self(Mutex::new(Picture::Pixels(pixels))))
+    }
+
+    /// First pass for Home. Never enter the STEP reader on the ordinary card queue.
+    pub(crate) fn bare(board: BoardView<'_>) -> Option<Self> {
+        Self::build(board, None).ok().map(Self::from_pixels)
     }
 
     /// Adopt a validated still loaded from the persistent Home cache.
@@ -71,7 +84,7 @@ impl Thumbnail {
     }
 
     /// Preserve the geometry provider or preview budget failure for diagnostics.
-    fn build(board: BoardView<'_>, demo: Option<&pcbcraft_engine::Project>) -> Result<ColorImage, String> {
+    fn build(board: BoardView<'_>, source: Option<&pcbcraft_engine::Project>) -> Result<ColorImage, String> {
         let layers = scene::layers(board);
         let detail = thumbnail_detail(board, &layers).ok_or("board exceeds the preview input budget")?;
         let (stock, thickness) = display_board(board, detail.chord_nm).map_err(|error| format!("board substrate: {error}"))?;
@@ -80,10 +93,9 @@ impl Thumbnail {
         let project = |point: Vec3| Vec3::new(point.dot(right), -point.dot(up), point.dot(back));
         let stock_points = || stock.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * MM_PER_NM);
         let origin = bounds(stock_points()).center();
-        // Only the bundled, single-board examples opt in to parsing known embedded STEP files.
         let mut extent = bounds(stock_points().map(|point| project(point - origin)));
-        let bodies = demo.map(|example| {
-            super::components::Bodies::build(example, &pcbcraft_engine::library::sources::Catalog::bundled(), &stock, thickness.nm(), None)
+        let bodies = source.map(|saved| {
+            super::components::Bodies::build(saved, None, &stock, thickness.nm(), None, super::components::MeshCache::open().as_ref(), |_| {})
         });
         if let Some(parts) = &bodies {
             parts.visit(|points, _, _| {
@@ -439,6 +451,16 @@ mod tests {
             }
         }
     }
+    /// The saved-project path must render the embedded components, even outside the example gallery.
+    #[test]
+    fn recent_project_includes_embedded_models() {
+        let project = crate::example_projects::find("dual-led").unwrap().decode().unwrap();
+        let board = project.boards().next().unwrap();
+        let still = Thumbnail::new(board, &project).unwrap().pixels_for_cache().unwrap();
+        assert_ne!(still.pixels, Thumbnail::build(board, None).unwrap().pixels);
+        assert_eq!(still, Thumbnail::build(board, Some(&project)).unwrap());
+    }
+
     /// Optional local replay for user boards, preserving their saved documents.
     #[test]
     fn local_saved_board_pictures() {
