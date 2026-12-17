@@ -449,6 +449,7 @@ pub enum BindError {
     ReadOnly(&'static str),
     InvalidKey(String),
     Reserved(String),
+    BrowserOwned(String),
     TooManyKeys { id: &'static str, max: usize },
     Conflict { key: String, holders: Vec<&'static str> },
 }
@@ -460,6 +461,7 @@ impl fmt::Display for BindError {
             Self::ReadOnly(id) => write!(f, "shortcut `{id}` cannot be rebound"),
             Self::InvalidKey(key) => write!(f, "unknown shortcut key `{key}`"),
             Self::Reserved(key) => write!(f, "{key} is reserved by PCBCraft"),
+            Self::BrowserOwned(key) => write!(f, "{key} is reserved by the browser"),
             Self::TooManyKeys { id, max } => write!(f, "`{id}` already has the maximum of {max} shortcuts"),
             Self::Conflict { key, holders } => {
                 let names: Vec<&str> = holders.iter().map(|id| find_spec(id).map_or(*id, |spec| spec.label)).collect();
@@ -1238,7 +1240,10 @@ impl Keymap {
         }
         let canonical = if key.is_empty() { String::new() } else { canonical_key(key).ok_or_else(|| BindError::InvalidKey(key.to_owned()))? };
         let key = canonical.as_str();
-        if !key.is_empty() && (reserved_for(spec, key, WINDOWS) || browser_owned(key, web)) {
+        if browser_owned(key, web) {
+            return Err(BindError::BrowserOwned(canonical));
+        }
+        if !key.is_empty() && reserved_for(spec, key, WINDOWS) {
             return Err(BindError::Reserved(canonical));
         }
         let mut list = self.keys(spec.id);
@@ -1797,14 +1802,20 @@ fn browser_owned(key: &str, web: bool) -> bool {
         return false;
     }
     let tabs = matches!(key, "Ctrl+T" | "Ctrl+Shift+T" | "Ctrl+W" | "Ctrl+Shift+W" | "Ctrl+Tab" | "Ctrl+Shift+Tab" | "Ctrl+F4");
-    let cycle_tab = matches!(key, "Ctrl+PageUp" | "Ctrl+PageDown");
+    // Web Command and Option become Ctrl and Alt in canonical chords. Shifted brackets
+    // can arrive as braces depending on the browser's logical key translation.
+    let cycle_tab = matches!(key, "Ctrl+PageUp" | "Ctrl+PageDown" | "Ctrl+Alt+Left" | "Ctrl+Alt+Right");
+    let brackets = key.strip_prefix("Ctrl+Shift+").is_some_and(|name| {
+        ["[", "]", "{", "}"].into_iter().filter_map(egui::Key::from_name).any(|key| key.name() == name)
+    });
     let select_tab = matches!(key, "Ctrl+1" | "Ctrl+2" | "Ctrl+3" | "Ctrl+4" | "Ctrl+5" | "Ctrl+6" | "Ctrl+7" | "Ctrl+8" | "Ctrl+9");
     let windows = matches!(key, "Ctrl+N" | "Ctrl+Shift+N" | "Ctrl+Q" | "Ctrl+Shift+Q" | "Alt+F4");
     let search = matches!(key, "Ctrl+K" | "Ctrl+E" | "Ctrl+L" | "Alt+D" | "Ctrl+F" | "Ctrl+G" | "Ctrl+Shift+G" | "F3" | "Shift+F3");
     let reload = matches!(key, "F5" | "Ctrl+F5" | "Shift+F5" | "Ctrl+Shift+F5" | "Ctrl+R" | "Ctrl+Shift+R");
     let tools = matches!(key, "F12" | "Ctrl+Shift+C" | "Ctrl+Shift+I" | "Ctrl+Shift+J" | "Ctrl+Shift+K");
+    let mac_tools = matches!(key, "Ctrl+Alt+C" | "Ctrl+Alt+I" | "Ctrl+Alt+J" | "Ctrl+Alt+K");
     let clipboard = matches!(key, "Ctrl+C" | "Ctrl+X" | "Ctrl+V" | "Ctrl+Shift+V");
-    tabs || cycle_tab || select_tab || windows || search || reload || tools || clipboard
+    tabs || cycle_tab || brackets || select_tab || windows || search || key == "F6" || reload || tools || mac_tools || clipboard
 }
 
 /// Whether `key` (in canonical form) is reserved and cannot be bound on this platform.
@@ -2501,8 +2512,32 @@ mod tests {
             assert!(browser_owned(key, true));
             assert!(!browser_owned(key, false));
         }
-        for key in ["F6", "R", "Shift+V", "Ctrl+Alt+V", "Ctrl+S"] {
+        for key in ["R", "Shift+V", "Ctrl+Alt+V", "Ctrl+S"] {
             assert!(!browser_owned(key, true));
+        }
+    }
+
+    /// Simulate web Command/Option and Shift chords and address-bar focus. Refuse them
+    /// before conflict resolution, identify the browser, and leave desktop binding intact.
+    #[test]
+    fn browser_shortcuts_cover_mac_tab_and_tool_chords_and_address_focus() {
+        use egui::{Key, Modifiers};
+        let command = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
+        let option = Modifiers { alt: true, ..command };
+        let shift = Modifiers { shift: true, ..command };
+        let mut chords = [Key::C, Key::I, Key::J, Key::K, Key::ArrowLeft, Key::ArrowRight].map(|key| key_name(key, option)).to_vec();
+        chords.extend([Key::OpenBracket, Key::CloseBracket].map(|key| key_name(key, shift)));
+        chords.extend(["{", "}"].into_iter().filter_map(Key::from_name).map(|key| key_name(key, shift)));
+        chords.push(key_name(Key::F6, Modifiers::NONE));
+        for key in chords {
+            let mut km = Keymap::default();
+            let error = BindError::BrowserOwned(key.clone());
+            assert_eq!(error.to_string(), format!("{key} is reserved by the browser"));
+            for replace in [false, true] {
+                assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, replace, true), Err(error.clone()));
+                assert!(km.custom.is_empty());
+            }
+            assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, true, false), Ok(()));
         }
     }
 
@@ -2528,7 +2563,7 @@ mod tests {
             assert_eq!(key, format!("Ctrl+{letter:?}"));
             let mut km = Keymap::default();
             for replace in [false, true] {
-                assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, replace, true), Err(BindError::Reserved(key.clone())));
+                assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, replace, true), Err(BindError::BrowserOwned(key.clone())));
                 assert!(km.custom.is_empty());
             }
             assert_eq!(km.bind_at_on(SCHEMATIC_DRAW_WIRE, Some(0), &key, true, false), Ok(()));
