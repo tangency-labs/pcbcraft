@@ -1208,6 +1208,7 @@ fn validate_with_hierarchy(
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),

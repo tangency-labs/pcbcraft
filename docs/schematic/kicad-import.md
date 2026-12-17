@@ -213,7 +213,19 @@ fields identify both a manufacturer and a part number, an orderable part
 links that purchasing information to the generic part and package. An
 incomplete or conflicting identity stays in the imported fields.
 
-The library rebuilds these read-only relationships from the saved project.
+Select a symbol, footprint, generic part or orderable part and choose **Edit**.
+**Save to project** adds a revision to the project library. Save the project
+to keep those edits on disk. Existing placements keep their original revisions
+until you review compatible updates under **Updates**. Imported generic and
+orderable parts describe the original assignments. Editing those records
+does not change the purchasing fields on placed components.
+
+With **KiCad import** selected, new symbols, footprints and generic parts
+also save to the project. **Edit copy** starts a separate draft for reuse in
+another library. A footprint with one embedded STEP body can switch to another
+embedded model. The chooser leaves multi-body models and unsupported
+appearance settings intact by refusing the edit.
+
 Identical symbols and footprints share a row listing their references under
 **Used by**. Standalone footprint previews turn value and reference labels
 upright while the board retains its original lettering and placement IDs.

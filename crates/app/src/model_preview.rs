@@ -329,12 +329,12 @@ impl PcbApp {
         &mut self,
         ui: &mut Ui,
         state: &mut State,
-        key: Key,
+        (owner, key): (Option<uuid::Uuid>, Key),
         record: Arc<ModelRecord>,
         footprint: Arc<pcbcraft_engine::board::definition::FootprintDefinition>,
         alignment: Option<pcbcraft_engine::library::parts::Alignment>,
     ) {
-        let input = self.package_input(None, key, record, Some(PackagePreview { footprint, alignment }));
+        let input = self.package_input(owner, key, record, Some(PackagePreview { footprint, alignment }));
         state.show(ui, self.views.active.id(), input, &mut self.model_preview_worker);
     }
 

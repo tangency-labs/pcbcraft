@@ -38,6 +38,7 @@ pub(in crate::library::sources) fn run(session: &mut Session, params: &Value, ap
 /// Derive an immutable replacement plan before touching even a candidate snapshot. Reject the
 /// entire batch if a selection cannot be adopted or if its final project pins disagree.
 fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(Project, Vec<Value>), String> {
+    let catalog = &*project.local_library.updates(catalog)?;
     let inventory = Inventory::from_project(project)?;
     let mut replacements = BTreeMap::new();
     let mut changes = Vec::new();

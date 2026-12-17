@@ -421,11 +421,14 @@ impl PcbApp {
         let mut acquisition = None;
         let mut authoring_action = None;
         let selected = self.views.active.library.as_ref().and_then(|state| state.selected.as_ref()).is_some_and(|key| {
-            !(self.views.active.library.as_ref().is_some_and(|s| s.project.is_some())
-                && self.project_library_inventory().is_ok_and(|inv| inv.imported_part(key).is_some()))
-                && matches!(key.kind, Kind::Symbol | Kind::Footprint | Kind::Part | Kind::ManufacturerPart)
+            matches!(key.kind, Kind::Symbol | Kind::Footprint | Kind::Part | Kind::ManufacturerPart)
                 && (self.views.active.library.as_ref().is_some_and(|state| state.project.is_some()) || !self.session.libraries().conflicting(key))
         });
+        let local_edit = idle
+            && self.views.active.library.as_ref().is_some_and(|s| {
+                s.project.is_some()
+                    && s.selected.as_ref().is_some_and(|key| self.project_library_inventory().is_ok_and(|inv| inv.editable_import(key)))
+            });
         let editable = selected && idle && source.is_some_and(|source| self.writable_libraries().iter().any(|(id, _)| id == source));
         // Updates reviews the open project's placed parts. A folder operation names its refusal
         // in the tool's tooltip and accessible name instead of loose text in the pane.
@@ -503,7 +506,7 @@ impl PcbApp {
                             1,
                             "Item",
                             vec![
-                                ("Edit", ToolIcon::Shared("edit"), "Edit published item", editable),
+                                ("Edit", ToolIcon::Shared("edit"), "Edit library item", editable || local_edit),
                                 ("Edit copy", ToolIcon::Shared("copy"), "Edit a copy under a new identity", selected),
                                 (
                                     "Delete part",

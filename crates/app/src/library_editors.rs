@@ -65,6 +65,7 @@ struct Document {
     session: Session,
     publish_source: Option<String>,
     /// The placed part this document was opened from, if any (#1310).
+    local: Option<ProjectDraft>,
     origin: Option<placed::Origin>,
     /// The library reference preview is derived once per authoring revision: the unclipped
     /// strokes and whether the default pad clearance trims them (#613).
@@ -410,6 +411,7 @@ impl Editors {
                 assembly_label_preview: None,
                 session: Session::new(item, saved)?,
                 publish_source: None,
+                local: None,
                 origin: None,
                 bound_view: None,
                 presentations: BTreeMap::new(),
@@ -846,9 +848,15 @@ impl PcbApp {
     /// Create a definition document without requiring or modifying a project.
     pub(super) fn new_library_item(&mut self, kind: Kind) {
         let preferred = self.preferred_library_source();
+        let local = self.new_import_draft();
         self.message = Item::new(kind)
             .and_then(|item| self.library_editors.open(item, false))
-            .inspect(|id| self.library_editors.suggest_destination(*id, preferred))
+            .inspect(|id| {
+                self.library_editors.suggest_destination(*id, preferred);
+                if let Some(doc) = self.library_editors.documents.get_mut(id) {
+                    doc.local = local;
+                }
+            })
             .and_then(|id| self.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here))
             .err();
     }
@@ -1233,7 +1241,11 @@ impl PcbApp {
                     let tools = [
                         (ToolIcon::Sheet, "New", "New definition", true),
                         (ToolIcon::Browser, "Open", "Open library item", !self.library_editors.files.busy()),
-                        (ToolIcon::Shared("save"), "Publish", "Publish item to a native library", can_save && !IN_BROWSER),
+                        if doc.local.is_some() {
+                            (ToolIcon::Shared("save"), "Save to project", "Save a project library revision", can_save)
+                        } else {
+                            (ToolIcon::Shared("save"), "Publish", "Publish item to a native library", can_save && !IN_BROWSER)
+                        },
                         (ToolIcon::Shared("copy"), "Edit copy", "Edit under a new item identity", can_save),
                         (ToolIcon::Sheet, "Save copy", "Save unfinished draft; does not publish to the catalog", can_save),
                         (ToolIcon::Sheet, "Export", "Export native definition", can_save),
@@ -1615,4 +1627,67 @@ fn is_coordinate_only_vertex_edit(old_pts: &[pcbcraft_engine::schematic::Point],
         return old_pts.iter().zip(new_pts).all(|(a, b)| b.x_nm.checked_sub(a.x_nm) == Some(dx) && b.y_nm.checked_sub(a.y_nm) == Some(dy));
     }
     false
+}
+
+/// Destination captured when opening a draft, independent of later pane navigation.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectDraft {
+    pub(crate) owner: uuid::Uuid,
+    revision: u64,
+    pub(crate) base: Option<pcbcraft_engine::library::sources::Key>,
+}
+
+impl PcbApp {
+    pub(crate) fn new_import_draft(&self) -> Option<ProjectDraft> {
+        let owner = self.views.active.library.as_ref()?.import_owner()?;
+        Some(ProjectDraft { owner, revision: self.session.revision(), base: None })
+    }
+
+    pub(crate) fn import_draft(
+        &self,
+        project: Option<uuid::Uuid>,
+        key: &pcbcraft_engine::library::sources::Key,
+        copy: bool,
+    ) -> Result<Option<ProjectDraft>, String> {
+        if !copy
+            && let Some(owner) = project
+            && self.project_library_inventory()?.editable_import(key)
+        {
+            return Ok(Some(ProjectDraft { owner, revision: self.session.revision(), base: Some(key.clone()) }));
+        }
+        Ok(None)
+    }
+
+    /// Commit only applied editor state and retain the document on any validation failure.
+    fn save_import_draft(&mut self, id: u64) -> Result<(), String> {
+        use pcbcraft_engine::library::sources::Kind as Sort;
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        let (target, kind, body) = if let Some(doc) = self.library_editors.parts.get(&id) {
+            if doc.has_unapplied() {
+                return Err("Apply or reset part fields before saving.".into());
+            }
+            let record = doc.session.record();
+            (doc.local.as_ref(), record.kind(), serde_json::to_value(record).map_err(|e| e.to_string())?)
+        } else {
+            let doc = self.library_editors.documents.get(&id).ok_or("Unknown library document.")?;
+            if doc.pending_any() {
+                return Err("Apply or reset property fields before saving.".into());
+            }
+            let item = doc.session.snapshot();
+            let kind = match item.kind {
+                Kind::Symbol => Sort::Symbol,
+                Kind::Footprint => Sort::Footprint,
+            };
+            (doc.local.as_ref(), kind, item.native()?)
+        };
+        let target = target.ok_or("Missing project library destination.")?;
+        let key = self.session.save_import_item(target.owner, target.revision, target.base.as_ref(), kind, body)?;
+        self.library_editors.close(id, true)?;
+        self.file_notice = None;
+        self.views.sync(&self.session);
+        self.library_editors.notice = Some(format!("Saved {} r{} to the project library.", key.id, key.revision));
+        Ok(())
+    }
 }

@@ -115,3 +115,47 @@ fn standalone_value_turns_upright_without_rotating_literal_art() {
     assert_eq!(label.vertical, Some(crate::board::drawing::VerticalAlign::Bottom));
     assert_eq!(artwork, original);
 }
+
+#[test]
+fn imported_revision_survives_reopen_before_reviewed_adoption() {
+    use crate::library::sources::{APPLY_ADOPTION, PREVIEW_ADOPTION};
+    use crate::persistence::{decode_packed, encode_packed};
+    use serde_json::json;
+    let project = crate::kicad_import::import(
+        r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#,
+        "Local",
+    )
+    .unwrap()
+    .project;
+    let mut session = crate::Session::default();
+    session.open_snapshot(project.clone());
+    let inv = Inventory::for_browser(&project).unwrap();
+    let original = &inv.entries().next().unwrap().item;
+    let mut draft = Draft::edit_symbol(&original.symbol().unwrap()).unwrap();
+    draft.name = "Edited resistor".into();
+    let revision = session.revision();
+    let save = |s: &mut crate::Session, r| s.save_import_item(project.id(), r, Some(&original.key), Kind::Symbol, draft.native().unwrap());
+    let key = save(&mut session, revision).unwrap();
+    assert_eq!(key.revision, 2);
+    assert!(save(&mut session, revision).is_err());
+    let current = session.revision();
+    assert!(save(&mut session, current).is_err());
+    assert_eq!(current, session.revision());
+    assert!(session.libraries().item(&key).is_err());
+    let reopen = |s: &crate::Session| decode_packed(&encode_packed(s.snapshot().unwrap()).unwrap()).unwrap().project;
+    let saved = reopen(&session);
+    assert_eq!(Inventory::for_browser(&saved).unwrap().item(&key).unwrap().name, draft.name);
+    let component = saved.components().next().unwrap();
+    assert_eq!(component.definition.revision(), 1);
+    let id = component.id();
+    session.open_snapshot(saved);
+    let mut params = json!({"instances":[id],"expected_revision":session.revision()});
+    params["preview"] = session.execute(PREVIEW_ADOPTION, &params).unwrap()["preview"].clone();
+    session.execute(APPLY_ADOPTION, &params).unwrap();
+    let updated = reopen(&session);
+    assert_eq!(updated.components().next().unwrap().definition.revision(), 2);
+    assert!(Inventory::for_browser(&updated).unwrap().item(&original.key).is_some());
+}

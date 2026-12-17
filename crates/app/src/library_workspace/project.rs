@@ -434,6 +434,9 @@ impl PcbApp {
 
 impl State {
     /// Project selection is bound to the currently open project, independently of source IDs.
+    pub(crate) fn import_owner(&self) -> Option<uuid::Uuid> {
+        self.project.filter(|_| self.project_library.as_deref() == Some("KiCad import"))
+    }
     pub(crate) fn project_id(&self) -> Option<uuid::Uuid> {
         self.project
     }

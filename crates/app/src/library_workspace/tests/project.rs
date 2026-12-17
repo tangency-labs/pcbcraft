@@ -284,4 +284,27 @@ fn imported_part_previews_its_project_assets() {
     h.run();
     assert_eq!(h.state().views.active.library.as_ref().unwrap().selected_key().unwrap().kind, Kind::Model);
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
+
+    // A project edit uses the same form as a published orderable but never needs a folder.
+    let app = h.state_mut();
+    app.views.active.library.as_mut().unwrap().selected = Some(key.clone());
+    app.edit_catalog_selection(&egui::Context::default(), false).unwrap();
+    let id = app.views.active.library.as_ref().unwrap().part_document.unwrap();
+    let doc = &app.library_editors.parts[&id];
+    let mut changed = (*record).clone();
+    changed.mpn = "R-2000".into();
+    app.replace_part_document(id, doc.session.revision(), pcbcraft_engine::part_authoring::Record::Orderable(changed)).unwrap();
+    h.run();
+    h.get_by_role_and_label(button, "Save to project").click();
+    h.run();
+    let app = h.state();
+    let latest = Key { revision: 2, ..key.clone() };
+    let reopened =
+        pcbcraft_engine::persistence::decode_packed(&pcbcraft_engine::persistence::encode_packed(app.session.snapshot().unwrap()).unwrap())
+            .unwrap()
+            .project;
+    let inventory = sources::inventory::Inventory::for_browser(&reopened).unwrap();
+    assert_eq!(inventory.item(&latest).unwrap().manufacturer_part().unwrap().mpn, "R-2000");
+    assert_eq!(inventory.item(key).unwrap().manufacturer_part().unwrap().mpn, "R-1000");
+    assert!(app.session.libraries().item(&latest).is_err());
 }

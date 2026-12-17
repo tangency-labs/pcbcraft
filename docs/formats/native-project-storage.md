@@ -22,6 +22,17 @@ Adopted [lifecycle assessments](#adopted-lifecycle-assessments) are stored in th
 optional `library/lifecycle.json` document under the current project format, with
 no format number of their own; projects without adopted assessments write no
 lifecycle document and keep their byte reuse.
+The first project library edit captures the imported definitions in
+`library/project-items.json` alongside the new revision. The document has
+a `format` field of `pcbcraft-project-library/1` and an `items` array of
+1 to 65,536 records. Each record contains a `key` (library, kind, id and
+revision) and the corresponding native symbol, footprint, part or manufacturer
+part JSON in `body`. Keys must be unique and agree with the definitions.
+A placed revision can share an address only with identical content.
+Footprints reuse the project's existing content-addressed STEP assets.
+Older readers that do not recognize this managed library document refuse
+the project. Projects without library edits omit the document.
+
 Project/22 adds [project parameters](#parameter-records); project/23 adds generated
 net numbers and can also store project parameters.
 Project/24 adds the [part-group catalog](part-groups.md); its expanded
@@ -1179,6 +1190,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/76` or `/78`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
 | `assets/<sha256>.step` | Exact STEP bytes (for a packaged footprint body or with model storage in `project.json` format `pcbcraft-project/72`–`/76` or `/78`) | Embedded geometry. See [3D model storage](#3d-model-storage) |
+| `library/project-items.json` | `pcbcraft-project-library/1` | Optional project-owned KiCad library revisions, including unplaced items. |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's

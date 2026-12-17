@@ -101,6 +101,7 @@ const ASSEMBLY_PROFILE_PROJECT_FORMAT: &str = "pcbcraft-project/36";
 const COMPACT_PART_GROUP_PROJECT_FORMAT: &str = "pcbcraft-project/39";
 const PAIR_PROJECT_FORMAT: &str = "pcbcraft-project/45";
 /// Optional project-owned lifecycle assessments; only the current project format carries them.
+const LOCAL_LIBRARY_PATH: &str = "library/project-items.json";
 const LIFECYCLE_PATH: &str = "library/lifecycle.json";
 // Read-only recipe envelopes from earlier builds.
 const OUTPUT_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/47";
@@ -947,7 +948,7 @@ struct BoardDocument {
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH | SIMULATION_SETUP_PATH)
+    if matches!(path, ENTRY_POINT | "board.json" | LOCAL_LIBRARY_PATH | LIFECYCLE_PATH | SIMULATION_SETUP_PATH)
         || layout::is_board_path(path)
         || layout::is_instances_path(path)
         || layout::is_variant_path(path)
@@ -1128,6 +1129,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
+    let local_library = match documents.get(LOCAL_LIBRARY_PATH) {
+        Some(bytes) if current_format => crate::library::sources::inventory::LocalLibrary::decode(bytes)?,
+        Some(_) => return Err(format!("{LOCAL_LIBRARY_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
+        None => Default::default(),
+    };
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
         Some(bytes) if current_format => {
             crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
@@ -1388,6 +1394,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut used = BTreeSet::from([ENTRY_POINT.to_owned()]);
     if setup_format {
         used.insert(SIMULATION_SETUP_PATH.to_owned());
+    }
+    if !local_library.is_empty() {
+        used.insert(LOCAL_LIBRARY_PATH.to_owned());
     }
     if !lifecycle.is_empty() {
         used.insert(LIFECYCLE_PATH.to_owned());
@@ -1784,6 +1793,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
@@ -2781,11 +2791,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut embedded =
         crate::part_instances::model_storage::embedded_assets(&model_storage, selections.values().flat_map(|part| part.resolved.models.values()));
     let parts = selections.values().chain(assembly_variants.iter().flat_map(|variant| variant.substitutions.values()));
+    let local_footprints = local_library.footprints().collect::<Result<Vec<_>, _>>()?;
     for definition in project_data
         .board
         .definitions
         .values()
         .chain(project_data.schematic_packages.definitions.values())
+        .chain(local_footprints.iter())
         .chain(parts.flat_map(|part| part.resolved.footprints.values()))
     {
         for path in super::assets::footprint_steps(definition) {
@@ -2831,9 +2843,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             }
         }
     }
+    for fp in &local_footprints {
+        super::assets::check_references(fp, &payloads)?;
+    }
     project_data.asset_payloads = Arc::new(payloads);
     project_data.model_storage = Arc::new(model_storage);
     project_data.rejected_model_assets = Arc::new(rejected_model_assets);
+    project_data.local_library = Arc::new(local_library);
+    if !project_data.local_library.is_empty() {
+        crate::library::sources::inventory::Inventory::for_browser(project_data)?;
+    }
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.page_reference_settings = page_references;
@@ -3735,6 +3754,14 @@ impl DocumentsEncoder {
                             })
                         })
                         .collect::<Result<Vec<_>, String>>()?;
+                    if !p.local_library.is_empty() {
+                        for fp in p.local_library.footprints() {
+                            let fp = fp?;
+                            super::assets::check_references(&fp, &p.asset_payloads)?;
+                            self.footprint_steps.extend(super::assets::footprint_steps(&fp).cloned());
+                        }
+                        self.documents.insert(LOCAL_LIBRARY_PATH.into(), p.local_library.encode()?);
+                    }
                     if !p.lifecycle.is_empty() {
                         self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
                     }

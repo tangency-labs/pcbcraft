@@ -120,6 +120,7 @@ pub(crate) fn packaged_steps(project: &crate::Project) -> std::collections::BTre
         .chain(project.schematic_packages.definitions.values())
         .chain(parts.flat_map(|selection| selection.resolved.footprints.values()))
         .flat_map(|definition| footprint_steps(definition).cloned())
+        .chain(project.local_library.footprints().flatten().flat_map(|fp| footprint_steps(&fp).cloned().collect::<Vec<_>>()))
         .collect()
 }
 

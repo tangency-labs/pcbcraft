@@ -1,5 +1,4 @@
-//! Read-only connections inferred from imported component assignments. These
-//! never become part selections, change a pin, or enter the draft catalog.
+//! Infer the initial library records from imported assignments without changing instance pins.
 use super::*;
 use crate::board::user_artwork::{Artwork, Content, Field, FieldRole, TextStyle};
 use crate::library::parts::{MANUFACTURER_PART_FORMAT, ManufacturerPart, Package, PartDefinition};
