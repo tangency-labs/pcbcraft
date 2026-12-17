@@ -86,3 +86,6 @@ bus finding, `@` and the sheet's UUID follow the key.
 
 A project holds up to 1000 waivers. They are
 [saved with the project](../formats/native-project-storage.md), one per line.
+The first waiver changes the project format, so a release without waivers,
+including one that runs [checks in continuous integration](../automation/command-line-checks.md#github-actions),
+refuses the saved project. Update those releases before you save a waiver.
