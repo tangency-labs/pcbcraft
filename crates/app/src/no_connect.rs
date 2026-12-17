@@ -522,6 +522,10 @@ impl PcbApp {
                     + pairing.map_or(0, |report| report.findings.len())
                     + ratings.map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
+                // Unchecked parts are not findings, so their own list says when it is cut short.
+                if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
+                    ui.label(format!("Showing {} of {} parts not checked.", ratings.not_checked.len(), ratings.total_not_checked));
+                }
             }
             let count = rows.len();
             let row_height = Tokens::get().control_height * 2. + Tokens::get().space_8;
