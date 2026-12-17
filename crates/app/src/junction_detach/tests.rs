@@ -472,6 +472,39 @@ fn simultaneous_choice_and_enter_only_changes_the_preview() {
     }
 }
 
+/// Enter on the first pass drawing a new choice cannot confirm it, even via the focused footer.
+#[test]
+fn enter_waits_for_the_chosen_preview_to_be_drawn() {
+    for focus_detach in [false, true] {
+        let mut h = harness();
+        open(&mut h);
+        let revision = h.state().session.revision();
+        let junction = junction(&h);
+        if focus_detach {
+            h.get_by_label("Detach").focus();
+            h.run();
+            assert!(h.get_by_label("Detach").is_focused());
+        }
+        let previous = chosen(&h);
+        let arrow = if edit(&h).selected == 0 { egui::Key::ArrowDown } else { egui::Key::ArrowUp };
+        h.key_down(arrow);
+        h.step();
+        let wire = chosen(&h);
+        assert_ne!(wire, previous);
+        h.key_down(egui::Key::Enter);
+        h.step();
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(chosen(&h), wire);
+        assert!(attached(&h, &wire, junction));
+        h.key_up(arrow);
+        h.key_up(egui::Key::Enter);
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(!attached(&h, &wire, junction));
+    }
+}
+
 /// Enter after a keyboard choice detaches that branch.
 #[test]
 fn enter_detaches_the_branch_chosen_by_keyboard() {
@@ -606,10 +639,9 @@ fn enter_on_a_focused_cancel_still_cancels_when_preview_grows() {
     assert!(down > 0, "the separating down branch follows a looped trunk branch");
     // Start on the branch immediately before `down` so ArrowDown switches to the taller preview
     // while keeping focus on Cancel.
-    while edit(&h).selected != down - 1 {
-        h.key_press(if edit(&h).selected > down - 1 { egui::Key::ArrowUp } else { egui::Key::ArrowDown });
-        h.run();
-    }
+    let trunk = edit(&h).rows()[down - 1].key.clone();
+    click(&mut h, &trunk);
+    assert_eq!(edit(&h).selected, down - 1);
     assert!(edit(&h).preview.as_ref().unwrap().still_connected, "start on a shorter looped preview");
     h.get_by_label("Cancel").focus();
     h.run();

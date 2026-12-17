@@ -121,6 +121,28 @@ fn full_registry_refuses_the_same_split_during_inspection_and_apply() {
     assert_eq!(s.revision(), revision);
 }
 
+/// Only a successful split reports the connected pair losing the trunk's sole name.
+#[test]
+fn detaching_a_connected_pair_reports_the_lost_trunk_name() {
+    let (mut s, junction, branch) = tee();
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(35,12).x_nm,"y_nm":p(35,12).y_nm}));
+    let project = s.project().unwrap();
+    let row = project.junction_branches(junction).into_iter().find(|row| row.wire == branch).unwrap();
+    let WireEndpoint::Terminal(a) = row.far_end else { panic!("expected a pin") };
+    let b = project.symbols()[1].terminals()[0];
+    run(&mut s, crate::CONNECT_PINS, json!({"from":a.inspect(),"to":b.inspect()}));
+    run(&mut s, net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":p(2,0).x_nm,"y_nm":0}));
+    let mut params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":s.revision()});
+    let inspection = s.execute(crate::INSPECT_JUNCTION, &params).unwrap();
+    assert!(inspection.get("net_names_lost").is_none());
+    params["expected_revision"] = json!(s.revision() - 1);
+    assert!(s.execute(DETACH_JUNCTION_BRANCH, &params).is_err());
+    assert!(s.take_net_names_lost().is_empty());
+    params["expected_revision"] = json!(s.revision());
+    let reply = s.execute(DETACH_JUNCTION_BRANCH, &params).unwrap();
+    assert_eq!(reply["net_names_lost"][0]["net"], "SIG", "{reply}");
+}
+
 /// The pin number of a terminal endpoint.
 fn pin_number(end: WireEndpoint) -> String {
     match end {
@@ -250,6 +272,9 @@ fn a_branch_with_another_route_stays_connected() {
         json!({"from":{"junction":format!("junction-{foot}")},"to":{"junction":format!("junction-{corner}")},"bends":[p(10,6)],"auto_heal":false}),
     );
     let project = s.project().unwrap();
+    let rows = project.junction_branches(junction);
+    assert_eq!(rows.iter().filter(|row| row.far_label == "a junction").count(), 2);
+    assert_eq!(rows.iter().filter(|row| row.far_label == "a free end").count(), 1);
     let nets = project.connectivity().nets.len();
     let branch = project
         .wires()

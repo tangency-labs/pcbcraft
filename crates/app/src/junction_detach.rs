@@ -23,6 +23,8 @@ pub(super) struct Edit {
     selected: usize,
     /// The engine's preview of detaching the selected branch, from the captured revision.
     preview: Option<DetachPreview>,
+    /// Wire whose preview was drawn in the previous pass, before this pass's input.
+    drawn: Option<String>,
     /// Why the selected branch has no preview, when the engine refused it.
     error: Option<String>,
     /// Scroll the selected row into view on the next frame.
@@ -111,7 +113,7 @@ impl PcbApp {
             Some(DocumentTarget::Sheet(sheet)) => Some(json!(sheet.id())),
             _ => None,
         };
-        let mut edit = Edit { source, sheet, junction, branches: Vec::new(), selected: 0, preview: None, error: None, reveal: true };
+        let mut edit = Edit { source, sheet, junction, branches: Vec::new(), selected: 0, preview: None, drawn: None, error: None, reveal: true };
         match self.session.inspect_junction(&edit.params(Some(&leg.wire))) {
             Ok(inspection) => edit.absorb(inspection, &leg.wire),
             Err(refusal) => match self.session.inspect_junction(&edit.params(None)) {
@@ -190,7 +192,7 @@ impl PcbApp {
     }
 
     /// Show the chosen branch's preview. Changing branches with Up or Down takes precedence
-    /// over Enter in the same pass. Only a fresh Enter press or Detach can confirm the edit;
+    /// over Enter in the same pass. Only a preview drawn in a prior pass can be confirmed;
     /// Esc or Cancel closes without editing. A closed source view or stale project disables Detach.
     pub(super) fn detach_branch_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         // Focused widgets see Enter as a click, so discard repeats before drawing the form.
@@ -202,6 +204,8 @@ impl PcbApp {
         let rows = edit.rows();
         let last = edit.branches.len().saturating_sub(1);
         let (mut picked, mut enter) = (None, false);
+        let reviewed = edit.preview.as_ref().is_some_and(|preview| edit.drawn.as_ref() == Some(&preview.wire));
+        edit.drawn = None;
         let action = pcbcraft_chrome::catalog::property_form_enabled(
             ctx,
             "detach_junction_branch",
@@ -239,6 +243,7 @@ impl PcbApp {
                     } else {
                         ui.label(format!("Separates with this branch: {}", describe(&preview.separates)));
                     }
+                    edit.drawn = Some(preview.wire.clone());
                 }
                 // Enter detaches unless a dialog chrome button (header Close or footer Cancel/Detach)
                 // has focus: then Enter presses that button, so Enter on a focused Cancel cancels.
@@ -282,6 +287,7 @@ impl PcbApp {
             self.mark_branch(&edit);
             self.repaint_editors(ctx);
         } else if (action.primary || enter)
+            && reviewed
             && current
             && let Some(preview) = &edit.preview
         {

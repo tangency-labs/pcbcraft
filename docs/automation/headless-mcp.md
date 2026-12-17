@@ -671,7 +671,10 @@ ID, so use the IDs the reply returns.
 `revision`, the `junction` ID, its point `at`, and `branches`: one entry per wire
 end there with its `wire`, which `end` (`from` or `to`), the `heading` from the
 junction (`left`, `right`, `up`, `down`, or null), the wire's `far_end` reference,
-its point `far_at` and a readable `far_label`. Given a `wire` too, it adds
+its point `far_at` and a readable `far_label`. If you also supply `wire` and
+another net identity is needed but the net registry is full, inspection returns
+an error without `branches`. Retry without `wire` to list the branches.
+A successful inspection with `wire` adds
 `detach_preview` with that `wire`, the `new_end` junction ID that
 `schematic.detach_junction_branch` will create, `still_connected` when another
 route still joins the branch to the junction (including authored contact markers,

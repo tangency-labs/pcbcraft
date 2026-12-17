@@ -174,6 +174,7 @@ impl Project {
     /// Every wire end at a junction, in wire order, with its heading and far end.
     pub fn junction_branches(&self, junction: u64) -> Vec<Branch> {
         let here = WireEndpoint::Junction(junction);
+        let degrees = self.wire_end_degrees();
         let mut branches = Vec::new();
         for wire in self.wires.iter() {
             for (end, endpoint) in wire.endpoints.iter().enumerate() {
@@ -193,7 +194,7 @@ impl Project {
                     heading,
                     far_end,
                     far_at: self.endpoint_position(far_end),
-                    far_label: self.endpoint_label(far_end),
+                    far_label: self.endpoint_label_with_degree(far_end, |id| degrees.get(&id).copied().unwrap_or_default()),
                 });
             }
         }
@@ -203,6 +204,11 @@ impl Project {
     /// A short display description of an endpoint: a part pin by reference, a label by name, or
     /// a junction or free end.
     pub fn endpoint_label(&self, endpoint: WireEndpoint) -> String {
+        self.endpoint_label_with_degree(endpoint, |id| self.junction_degree(id))
+    }
+
+    /// Use the caller's degree lookup only for junctions, so a branch list can share one index.
+    fn endpoint_label_with_degree(&self, endpoint: WireEndpoint, degree: impl Fn(u64) -> usize) -> String {
         match endpoint {
             WireEndpoint::Terminal(pin) => {
                 let reference = self.symbols.iter().find(|s| s.ordinal == pin.symbol).map(|s| self.reference(s)).unwrap_or_default();
@@ -221,7 +227,7 @@ impl Project {
                 .flat_map(|block| self.sheet_pins(block))
                 .find(|pin| pin.label.id == id)
                 .map_or_else(|| format!("label-{id}"), |pin| format!("sheet pin {}", pin.label.name)),
-            WireEndpoint::Junction(id) if self.junction_degree(id) > 1 => "a junction".to_owned(),
+            WireEndpoint::Junction(id) if degree(id) > 1 => "a junction".to_owned(),
             WireEndpoint::Junction(_) => "a free end".to_owned(),
         }
     }
