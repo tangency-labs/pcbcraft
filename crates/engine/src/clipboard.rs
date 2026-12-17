@@ -323,13 +323,17 @@ impl Fragment {
         Ok(fragment)
     }
 
+    fn retained_footprints(&self) -> impl Iterator<Item = &Arc<crate::board::definition::FootprintDefinition>> {
+        let assigned = self.project.schematic_packages.definitions.values();
+        let variants = self.project.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.footprints.values());
+        assigned.chain(variants)
+    }
+
     /// Include assigned footprints and the exact closure of selected native parts, even
     /// when a hole belongs to an unselected package variant retained for offline paste.
     pub(crate) fn hole_content(&self) -> HoleContent {
-        let assigned = self.project.schematic_packages.definitions.values();
-        let variants = self.project.components.values().filter_map(|part| part.part.as_ref()).flat_map(|part| part.resolved.footprints.values());
         let mut content = HoleContent::Legacy;
-        for footprint in assigned.chain(variants) {
+        for footprint in self.retained_footprints() {
             if footprint.has_plated_slots() {
                 return HoleContent::Slot;
             }
@@ -541,6 +545,14 @@ impl Fragment {
                 Arc::make_mut(&mut next.pin_functions).replace(id, choices.clone()).map_err(invalid)?;
             }
         }
+        for definition in self.retained_footprints() {
+            for asset in crate::persistence::assets::footprint_models(definition) {
+                if let Some(bytes) = self.project.asset_payloads.get(&asset.path) {
+                    crate::persistence::assets::insert_model(Arc::make_mut(&mut next.asset_payloads), &asset.sha256, bytes.clone())
+                        .map_err(invalid)?;
+                }
+            }
+        }
         for assignment in self.project.schematic_packages.assignments.values() {
             if retained_parts.contains(&assignment.component) {
                 continue;
@@ -550,12 +562,6 @@ impl Fragment {
             let definition = self.project.assignment_definition(&copy.key()).ok_or_else(|| invalid("missing copied package"))?;
             if next.assignment_definition(&copy.key()).is_some_and(|existing| existing != definition) {
                 return Err(invalid("copied footprint conflicts with a pinned definition of the same identity/revision"));
-            }
-            for asset in crate::persistence::assets::footprint_models(definition) {
-                if let Some(bytes) = self.project.asset_payloads.get(&asset.path) {
-                    crate::persistence::assets::insert_model(Arc::make_mut(&mut next.asset_payloads), &asset.sha256, bytes.clone())
-                        .map_err(invalid)?;
-                }
             }
             if next.board_target().is_some() {
                 let board = Arc::make_mut(&mut next.board);

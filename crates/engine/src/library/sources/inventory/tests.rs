@@ -200,6 +200,9 @@ fn missing_packaged_step_keeps_project_model_identity() {
     docs.retain(|path, _| !path.ends_with(".step"));
     let loaded = decode_documents(&docs).unwrap();
     assert!(loaded.placed_models().is_empty());
+    let registered = Catalog::default();
+    let updates = loaded.library_updates(&registered).unwrap();
+    assert_eq!(updates.item(&model.item.key).unwrap().model(), model.item.model());
     let reopened = Inventory::for_browser(&loaded).unwrap();
     assert_eq!(reopened.item_digest(&model.item.key), inventory.item_digest(&model.item.key));
 }

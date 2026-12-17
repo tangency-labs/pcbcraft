@@ -37,16 +37,6 @@ impl LocalLibrary {
         self.items.iter().filter(|r| r.key.kind == Kind::Footprint).map(|r| crate::board::definition::read_saved(r.body.to_string().as_bytes()))
     }
 
-    /// Supply project revisions to the existing review workflow without registering a source.
-    pub(crate) fn updates<'a>(&self, catalog: &'a Catalog) -> Result<std::borrow::Cow<'a, Catalog>, String> {
-        if self.items.is_empty() {
-            return Ok(std::borrow::Cow::Borrowed(catalog));
-        }
-        let mut inventory = Inventory::default();
-        inventory.insert_local(self)?;
-        Ok(std::borrow::Cow::Owned(inventory.draft_catalog(catalog)))
-    }
-
     pub(crate) fn encode(&self) -> Result<Vec<u8>, String> {
         serde_json::to_vec(self).map_err(|e| e.to_string())
     }
@@ -216,6 +206,15 @@ impl crate::Session {
 }
 
 impl Project {
+    /// Supply project revisions to the existing review workflow without registering a source.
+    pub(crate) fn library_updates<'a>(&self, catalog: &'a Catalog) -> Result<std::borrow::Cow<'a, Catalog>, String> {
+        if self.local_library.items.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(catalog));
+        }
+        let inventory = Inventory::for_browser(self)?;
+        Ok(std::borrow::Cow::Owned(inventory.draft_catalog(catalog)))
+    }
+
     /// Pin sizes for references actually retained by the importer. A skipped footprint
     /// must not leave a model behind. Keep geometry in a separate, disposable cache.
     pub fn pin_imported_models(&mut self, mut sizes: BTreeMap<String, u64>) {

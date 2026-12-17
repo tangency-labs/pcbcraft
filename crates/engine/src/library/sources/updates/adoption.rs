@@ -214,7 +214,7 @@ impl FootprintRevisionJob {
 
     /// Resolve review, select the package and validate its candidate mapping against the captured project.
     fn candidate(&self, project: &Project, params: &Value) -> Result<(Project, ModelRefusals), CommandError> {
-        let catalog = &*project.local_library.updates(&self.catalog).map_err(CommandError::InvalidParams)?;
+        let catalog = &*project.library_updates(&self.catalog).map_err(CommandError::InvalidParams)?;
         let update = footprint_update(project, catalog, params)?;
         let delta = super::footprint_delta::compare(&project.board, update.placement, update.pinned, &update.candidate, None)?;
         if params["acceptance"].as_str() != Some(update.acceptance(project, catalog, self.source.revision(), &delta).as_str()) {

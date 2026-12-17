@@ -847,19 +847,20 @@ impl Document {
 impl PcbApp {
     /// Create a definition document without requiring or modifying a project.
     pub(super) fn new_library_item(&mut self, kind: Kind) {
+        self.message = self.create_library_definition(&Context::default(), kind).err();
+    }
+
+    fn create_library_definition(&mut self, ctx: &Context, kind: Kind) -> Result<(), String> {
         let preferred = self.preferred_library_source();
         let local = self.new_import_draft();
-        self.message = Item::new(kind)
-            .and_then(|item| self.library_editors.open(item, false))
-            .inspect(|id| {
-                self.library_editors.suggest_destination(*id, preferred);
-                if let Some(doc) = self.library_editors.documents.get_mut(id) {
-                    doc.local = local;
-                }
-            })
-            .and_then(|id| self.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here))
-            .err();
+        let document = self.library_editors.open(Item::new(kind)?, false)?;
+        self.library_editors.suggest_destination(document, preferred);
+        if let Some(doc) = self.library_editors.documents.get_mut(&document) {
+            doc.local = local;
+        }
+        self.place_library_document(ctx, document, pcbcraft_chrome::workspace::Placement::Here)
     }
+
     /// Resolve the selected placement's exact definition for both the command and its ribbon action.
     pub(crate) fn selected_footprint_definition<'a>(
         &self,
@@ -1444,13 +1445,7 @@ impl PcbApp {
                 self.bind_editor_host(self.views.main);
                 result?;
             }
-            "app.library_new" => {
-                let preferred = self.preferred_library_source();
-                let item = Item::new(kind())?;
-                let document = self.library_editors.open(item, false)?;
-                self.library_editors.suggest_destination(document, preferred);
-                self.place_library_document(ctx, document, pcbcraft_chrome::workspace::Placement::Here)?;
-            }
+            "app.library_new" => self.create_library_definition(ctx, kind())?,
             "app.library_fork_selected" => {
                 let view = crate::ViewId(params["view"].as_u64().ok_or("A source view ID is required.")?);
                 let host = self.views.owner(view).ok_or("Unknown source view ID.")?;

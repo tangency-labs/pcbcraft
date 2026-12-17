@@ -344,6 +344,10 @@ fn check_imported_preview(embed: bool) {
         assert!(items.item(&saved).unwrap().part().unwrap().packages.values().any(|package| package.model.is_some()));
         assert!(items.entries().any(|entry| entry.item.model().is_some()));
     }
+    let app = h.state_mut();
+    app.run_window_command(&egui::Context::default(), "app.library_new", &serde_json::json!({"kind":"footprint"})).unwrap();
+    h.run();
+    h.get_by_role_and_label(button, "Save to project");
 }
 
 /// Wait for the preview worker so a binding without renderable geometry cannot pass.

@@ -808,6 +808,13 @@ open. The `:review` action loads a snapshot for `:copy` or `:export`.
 Export opens the native file picker. The `:clear` action stays disabled during
 live automation.
 
+KiCad import and native project open can read linked STEP files under
+host-configured model directories, including network shares. This also applies
+to CLI and live imports with embedding off. Before opening an untrusted design,
+check the model roots in KiCad settings and the environment. On reopen, size
+and digest checks protect against using changed geometry, but the file lookup
+can already have contacted the share.
+
 For a KiCad import, follow the same `operation` across `file.import_kicad`
 events. WARN records the failed stage, error category, input kind, model
 mode and elapsed time. INFO adds stage transitions, source byte counts,

@@ -15,7 +15,7 @@ mod tests;
 /// owning part, not independently replaceable dependencies. Symbol-only instances also expose
 /// their standalone footprint choice. No project, history or source registration is changed.
 pub(super) fn inspect(project: &Project, catalog: &Catalog, revision: u64) -> Result<Value, String> {
-    let catalog = &*project.local_library.updates(catalog)?;
+    let catalog = &*project.library_updates(catalog)?;
     let inventory = Inventory::from_project(project)?;
     let mut reports = BTreeMap::new();
     let mut instances = Vec::new();
@@ -56,7 +56,7 @@ pub(super) fn inspect(project: &Project, catalog: &Catalog, revision: u64) -> Re
 /// Compare a placed instance's pinned geometry against the same update root as discovery.
 /// Native parts retain their selected package ID; a missing package is not replaced with any other.
 pub(super) fn preview_footprint(project: &Project, catalog: &Catalog, revision: u64, params: &Value) -> Result<Value, CommandError> {
-    let catalog = &*project.local_library.updates(catalog).map_err(CommandError::InvalidParams)?;
+    let catalog = &*project.library_updates(catalog).map_err(CommandError::InvalidParams)?;
     let update = footprint_update(project, catalog, params)?;
     let delta = footprint_delta::compare(&project.board, update.placement, update.pinned, &update.candidate, params["pad"].as_str())?;
     let acceptance = params.get("pad").is_none().then(|| update.acceptance(project, catalog, revision, &delta));

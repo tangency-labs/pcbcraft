@@ -11,7 +11,10 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const TOTAL_HASH_BUDGET: u64 = pcbcraft_engine::kicad_import::board::MAX_MODEL_SOURCE_BYTES as u64;
@@ -124,9 +127,45 @@ fn is_step(source: &str) -> bool {
     Path::new(source).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("step") || ext.eq_ignore_ascii_case("stp"))
 }
 
+struct Readers {
+    general: AtomicUsize,
+    project_only: AtomicUsize,
+}
+
+impl Readers {
+    const fn new() -> Self {
+        Self { general: AtomicUsize::new(0), project_only: AtomicUsize::new(0) }
+    }
+
+    fn reserve(&'static self, sources: &mut std::collections::BTreeSet<(String, String, u64)>) -> Option<ReaderPermit> {
+        ReaderPermit::acquire(&self.general, 2).or_else(|| {
+            // Keep a separate slot for project-relative files when configured shares stall.
+            sources.retain(|(source, _, _)| !source.starts_with("${") || source.starts_with("${KIPRJMOD}/") || source.starts_with("${KIPRJMOD}\\"));
+            if sources.is_empty() {
+                return None;
+            }
+            ReaderPermit::acquire(&self.project_only, 1)
+        })
+    }
+}
+
+struct ReaderPermit(&'static AtomicUsize);
+
+impl ReaderPermit {
+    fn acquire(counter: &'static AtomicUsize, limit: usize) -> Option<Self> {
+        counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)).ok().map(|_| Self(counter))
+    }
+}
+
+impl Drop for ReaderPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Recheck linked STEP geometry on an explicit open, never during thumbnail generation.
 pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, directory: Option<&Path>) {
-    let sources = project.linked_step_sources();
+    let mut sources = project.linked_step_sources();
     if sources.is_empty() {
         return;
     }
@@ -134,18 +173,10 @@ pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, d
     let directory = directory.map(Path::to_owned);
     // A disconnected network mount can block even canonicalization. Bound both the
     // wait and the number of outstanding readers. No reader retains a project.
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static READERS: AtomicUsize = AtomicUsize::new(0);
-    if READERS.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 2).then_some(n + 1)).is_err() {
+    static READERS: Readers = Readers::new();
+    let Some(permit) = READERS.reserve(&mut sources) else {
         return;
-    }
-    struct Permit;
-    impl Drop for Permit {
-        fn drop(&mut self) {
-            READERS.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-    let permit = Permit;
+    };
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let _worker = std::thread::Builder::new().name("linked-step".into()).spawn(move || {
@@ -213,6 +244,21 @@ fn open_model(folder: &Path, relative: &str, budget: u64) -> Option<(File, u64)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_stock_readers_leave_a_bounded_project_only_slot() {
+        static POOL: Readers = Readers::new();
+        let mut sources =
+            ["${KICAD10_3DMODEL_DIR}/a.step", "${KIPRJMOD}/b.step", "c.step"].map(|path| (path.to_owned(), String::new(), 1)).into_iter().collect();
+        let first = POOL.reserve(&mut sources).unwrap();
+        let _second = POOL.reserve(&mut sources).unwrap();
+        let _fallback = POOL.reserve(&mut sources).unwrap();
+        assert_eq!(sources.len(), 2);
+        assert!(sources.iter().all(|(path, _, _)| !path.contains("3DMODEL_DIR")));
+        assert!(POOL.reserve(&mut sources).is_none());
+        drop(first);
+        assert!(POOL.reserve(&mut sources).is_some());
+    }
 
     /// A board can mix stock and private directories without granting arbitrary variable access.
     #[test]
