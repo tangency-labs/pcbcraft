@@ -345,13 +345,7 @@ impl Scene {
         let drawn: Vec<Obstacle> = symbols.chain(sheets).collect();
         let firm = drawn.iter().copied().chain(project.net_labels.iter().filter_map(label_glyph)).collect();
         let obstacles = drawn.into_iter().chain(project.net_labels.iter().filter_map(label_box)).collect();
-        let anchors: Vec<Point> = project
-            .net_labels
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| label.at)
-            .chain(project.power_terminals().map(|(_, _, at)| at))
-            .collect();
+        let anchors: Vec<Point> = project.wire_markers().map(|(_, _, at, _)| at).collect();
         // Named anchors are judged by `held` instead: a route through one may stay there.
         let joined: BTreeSet<(i64, i64)> = anchors.iter().map(|at| (at.x_nm, at.y_nm)).collect();
         let contacts = project

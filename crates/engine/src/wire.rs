@@ -398,13 +398,13 @@ impl Project {
         }
         // Label positions are resolved in one pass, and only when one of them may have moved.
         let labels_now: Option<HashMap<WireEndpoint, Point>> = ends.hierarchy.then(|| self.hierarchy_endpoints().collect());
-        let label_fixed = |id: u64, at: Point| labels_now.as_ref().is_none_or(|now| now.get(&WireEndpoint::NetLabel(id)) == Some(&at));
         let anchors: Vec<Point> = before
-            .net_labels()
-            .iter()
-            .filter(|label| label.style.contact() && label_fixed(label.id, label.at))
-            .map(|label| label.at)
-            .chain(before.power_terminals().filter(|&(end, _, _)| !ends.may_move(end)).map(|(_, _, at)| at))
+            .wire_markers()
+            .filter(|&(end, _, at, _)| match end {
+                WireEndpoint::Terminal(_) => !ends.may_move(end),
+                _ => labels_now.as_ref().is_none_or(|now| now.get(&end) == Some(&at)),
+            })
+            .map(|(_, _, at, _)| at)
             .collect();
         if anchors.is_empty() {
             return Ok(self.clone());
@@ -438,13 +438,7 @@ impl Project {
     /// can move onto a leg shared by the old and new routes.
     pub(crate) fn check_followed_wires(&self, before: &Project, moved: &BTreeSet<String>) -> Result<(), CommandError> {
         let nets = before.connectivity();
-        let markers: Vec<_> = self
-            .net_labels()
-            .iter()
-            .filter(|label| label.style.contact())
-            .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at))
-            .chain(self.power_terminals())
-            .collect();
+        let markers: Vec<_> = self.wire_markers().map(|(end, name, at, _)| (end, name, at)).collect();
         // A wire that is unchanged and whose ends cannot have moved keeps its route; only the
         // rest are resolved and compared, so a drag frame does not route every wire twice.
         let ends = MovedEnds::between(before, self);
