@@ -329,7 +329,7 @@ fn a_pending_removal_or_a_foreign_variant_is_refused() {
         apply(s, crate::APPLY_UPDATE, json!({"plan_token":preview["plan_token"]}));
     };
     // Accept the placed parts first: only then does deleting a symbol leave its part placed.
-    update(&mut s);
+    apply(&mut s, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
     let symbol = s.project().unwrap().symbols()[0].id();
     apply(&mut s, crate::DELETE_SYMBOL, json!({"symbol":symbol}));
     let error = view(&s).assembly_drawing(None, None).unwrap_err().to_string();
