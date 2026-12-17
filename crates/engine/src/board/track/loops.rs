@@ -397,7 +397,7 @@ impl<'a> Strand<'a> {
     fn contour(&self) -> PadContour {
         match self {
             Self::Straight(track) => PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.),
-            Self::Circular(_, geometry) => PadContour::from_arc((**geometry).clone()),
+            Self::Circular(_, geometry) => PadContour::from_arc(**geometry),
         }
     }
 
