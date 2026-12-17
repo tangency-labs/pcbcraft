@@ -404,9 +404,13 @@ fn publish_staged(dir: &Path, path: &Path, staged: tempfile::NamedTempFile) -> R
     staged.as_file().sync_all().map_err(|e| before(e.to_string()))?;
     #[cfg(test)]
     tests::snapshot_kills::checkpoint(path, false);
+    #[cfg(all(test, target_os = "linux"))]
+    crate::power_cut_guest::snapshot_checkpoint(dir, path, "before").map_err(before)?;
     let file = staged.persist(path).map_err(|e| before(e.error.to_string()))?;
     #[cfg(test)]
     tests::snapshot_kills::checkpoint(path, true);
+    #[cfg(all(test, target_os = "linux"))]
+    crate::power_cut_guest::snapshot_checkpoint(dir, path, "after").map_err(|message| PublishError { replaced: true, message })?;
     sync_after_rename(dir).map_err(|message| PublishError { replaced: true, message })?;
     Ok(file)
 }

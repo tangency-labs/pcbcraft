@@ -2361,6 +2361,55 @@ These native tests use the same subprocess mechanism on Linux, Windows and
 macOS. A pass applies to the platform that ran it; killing a process preserves
 the OS cache and does not show what survives a power cut.
 
+### Simulated power loss during folder replacement
+
+The storage test records successful file and directory operations in a save of
+an existing synthetic project. It reconstructs the project after each cut:
+file bytes survive a file sync, names survive a sync of their parent directory,
+and the last unsynced write can be lost or leave a prefix if its name survives.
+The normal open path must validate and re-encode exactly the old project before
+the transaction directory is durable, and exactly the new project afterward.
+Scratch cleanup after the journal is durably unlinked is outside the model;
+it cannot change which project opens. The fixture does not cover initial saves,
+archive writes, recovery-snapshot writes, or standalone library saves.
+
+This models explicit sync boundaries on every test platform; it neither models
+all filesystem write orderings nor proves a host implements directory sync.
+
+### Opt-in guest power-cut experiment
+
+The Linux guest test is ignored by default. No real VM power cut has been run.
+Stopping the QEMU process drops the guest's memory, not the host's; this is not
+a physical power-cut test.
+
+To try it on a host where abrupt VM termination is permitted:
+
+1. Prepare an offline, disposable x86-64 Linux qcow2 image with a BIOS-bootable
+   virtio disk, `/run` on tmpfs, and a QEMU guest agent on
+   `org.qemu.guest_agent.0`. Enable `guest-sync-delimited`, `guest-ping`,
+   `guest-exec`, `guest-exec-status` and the guest file operations. The user
+   running the fixture through the agent must have write access to `/run` so the
+   fixture can create `/run/pcbcraft-power-cut-ready`.
+   The image must not contain the guest fixture directory (defined by `ROOT` in
+   `crates/storage/src/power_cut_guest.rs`) or the marker
+   `/run/pcbcraft-power-cut-ready`. Do not use a disk with real data.
+2. In a guest-compatible Linux environment, run
+   `cargo test --locked -p pcbcraft-storage --lib --no-run` and install the test
+   executable reported by Cargo as `/usr/local/bin/pcbcraft-storage-tests` in the
+   image. Shut the image down before using it as backing storage.
+3. With QEMU and `qemu-img` available, run from a short working directory:
+   `python3 /path/to/pcbcraft/scripts/power-cut-qemu.py --disposable-guest --guest-image /absolute/path/to/guest.qcow2`.
+   Optionally use `--mode folder` or `--mode snapshot` to select one target.
+
+Each case boots a fresh copy-on-write overlay without networking or shared
+folders, flushes a synthetic baseline, and waits for an exact save or snapshot
+checkpoint before force-stopping the QEMU process it started. After rebooting
+the same overlay, the test opens and re-encodes both projects. At `journal` and
+`completed`, the folder must reopen as the complete new project. At `staged`
+and all snapshot checkpoints, the affected target must contain either the
+complete old or the complete new project. The other target must be unchanged.
+The driver removes the overlay and stops at the first error or timeout.
+
 ## Unsaved-work recovery store
 
 The save transaction above protects saved files. `pcbcraft_storage::recovery`
