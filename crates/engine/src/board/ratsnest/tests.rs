@@ -314,6 +314,35 @@ fn five_pad_cross_mst_length_and_routed_island_reduction() {
     assert!(ratsnest(session.project().unwrap()).lines.is_empty());
 }
 
+/// Only the midpoint of the 4 mm fillet hits the second pad. The sharp legs and a
+/// reduced radius miss it, even though all three drafts have the same vertices.
+#[test]
+fn rounded_route_joins_a_pad_only_on_the_arc() {
+    let (session, front) = resistor_net(vec![(0, 0), (8_828_427, 1_171_573)], None);
+    let project = session.project().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let copper = view.copper().unwrap();
+    let net = view.ratsnest().unwrap().lines[0].net;
+    let start = Point { x_nm: 0, y_nm: 0 };
+    let corner = Point { x_nm: 10_000_000, y_nm: 0 };
+    let tip = Point { x_nm: 10_000_000, y_nm: 10_000_000 };
+    let sharp = RoutePreview {
+        segments: vec![(front, start, corner, 250_000), (front, corner, tip, 250_000)],
+        arcs: Vec::new(),
+        vias: Vec::new(),
+        tip,
+        tip_layer: Some(front),
+    };
+    let remaining = |route: &RoutePreview| view.ratsnest_live_for_net(&copper, net, route).unwrap().len();
+    assert_eq!(remaining(&sharp), 1);
+    let mut rounded = sharp.clone();
+    rounded.round_corners(4_000_000, &[]);
+    assert_eq!(remaining(&rounded), 0);
+    let mut reduced = sharp;
+    reduced.round_corners(4_000_000, &[(1, 1_000_000)]);
+    assert_eq!(remaining(&reduced), 1);
+}
+
 /// Live routing preview recomputes the active net's MST as the route tip moves, merges islands
 /// once the preview reaches another pad, and re-anchors airwires when the tip moves closer to
 /// another unjoined pad.
@@ -332,6 +361,7 @@ fn live_route_preview_rubber_bands_and_merges_islands() {
             net,
             &RoutePreview {
                 segments: vec![(front, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 5_000_000 }, 250_000)],
+                arcs: Vec::new(),
                 vias: Vec::new(),
                 tip: Point { x_nm: 0, y_nm: 5_000_000 },
                 tip_layer: Some(front),
@@ -348,6 +378,7 @@ fn live_route_preview_rubber_bands_and_merges_islands() {
             net,
             &RoutePreview {
                 segments: vec![(front, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 10_000_000 }, 250_000)],
+                arcs: Vec::new(),
                 vias: Vec::new(),
                 tip: Point { x_nm: 0, y_nm: 10_000_000 },
                 tip_layer: Some(front),
@@ -365,6 +396,7 @@ fn live_route_preview_rubber_bands_and_merges_islands() {
             net,
             &RoutePreview {
                 segments: vec![(front, Point { x_nm: 0, y_nm: 10_000_000 }, Point { x_nm: 5_000_000, y_nm: 5_000_000 }, 250_000)],
+                arcs: Vec::new(),
                 vias: Vec::new(),
                 tip: Point { x_nm: 5_000_000, y_nm: 5_000_000 },
                 tip_layer: Some(front),
@@ -397,7 +429,7 @@ fn live_route_starts_from_accepted_islands_after_explicit_refill() {
         let copper = board.copper_presentation(true).unwrap().copper;
         let preview = |tip| {
             let segments = if tip == start { vec![] } else { vec![(front, start, tip, 250_000)] };
-            let draft = RoutePreview { segments, vias: vec![], tip, tip_layer: Some(front) };
+            let draft = RoutePreview { segments, arcs: vec![], vias: vec![], tip, tip_layer: Some(front) };
             board.ratsnest_live_for_net(&copper, net, &draft).unwrap()
         };
         assert_eq!(preview(start), accepted);
@@ -422,7 +454,7 @@ fn pads_only_route_can_contact_accepted_jumpers() {
     let auxiliary = |id: &str| view.footprint(id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap().center;
     let start = auxiliary(&lines[0].from.footprint);
     let tip = auxiliary(&lines[0].to.footprint);
-    let draft = RoutePreview { segments: vec![(front, start, tip, 100_000)], vias: vec![], tip, tip_layer: Some(front) };
+    let draft = RoutePreview { segments: vec![(front, start, tip, 100_000)], arcs: vec![], vias: vec![], tip, tip_layer: Some(front) };
     assert!(view.ratsnest_live_for_net(&view.copper().unwrap(), lines[0].net, &draft).unwrap().is_empty());
 }
 
@@ -475,7 +507,7 @@ fn live_route_crossing_legacy_marker_keeps_its_airwire() {
     let start = Point { x_nm: 0, y_nm: 0 };
     let tip = Point { x_nm: 0, y_nm: 10_000_000 };
     let front = copper_layers(&session)[0];
-    let preview = RoutePreview { segments: vec![(front, start, tip, DEFAULT_WIDTH_NM)], vias: Vec::new(), tip, tip_layer: Some(front) };
+    let preview = RoutePreview { segments: vec![(front, start, tip, DEFAULT_WIDTH_NM)], arcs: vec![], vias: Vec::new(), tip, tip_layer: Some(front) };
     let live = board.ratsnest_live_for_net(&board.copper().unwrap(), before.lines[0].net, &preview).unwrap();
     assert_eq!(live.len(), 1);
     assert!([live[0].from.position, live[0].to.position].contains(&Point { x_nm: 0, y_nm: 5_000_000 }));
@@ -757,6 +789,7 @@ fn live_route_preview_merges_island_through_zone_fill() {
             net,
             &RoutePreview {
                 segments: vec![(front, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 7_000_000 }, 250_000)],
+                arcs: Vec::new(),
                 vias: Vec::new(),
                 tip: Point { x_nm: 0, y_nm: 7_000_000 },
                 tip_layer: Some(front),
@@ -772,6 +805,7 @@ fn live_route_preview_merges_island_through_zone_fill() {
             net,
             &RoutePreview {
                 segments: vec![(back, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 7_000_000 }, 250_000)],
+                arcs: Vec::new(),
                 vias: Vec::new(),
                 tip: Point { x_nm: 0, y_nm: 7_000_000 },
                 tip_layer: Some(back),
@@ -982,6 +1016,7 @@ fn live_route_preview_merges_non_terminal_land_on_routed_island() {
     // touching the track ending at y = 4.85 mm (half-width 0.05 mm -> max y = 4.90 mm < 4.95 mm).
     let front_preview = RoutePreview {
         segments: vec![(front, Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 0, y_nm: 10_000_000 }, 100_000)],
+        arcs: Vec::new(),
         vias: Vec::new(),
         tip: Point { x_nm: 0, y_nm: 10_000_000 },
         tip_layer: Some(front),
@@ -996,6 +1031,7 @@ fn live_route_preview_merges_non_terminal_land_on_routed_island() {
     // Same draft on Back must not contact the Front-only unmapped land.
     let back_preview = RoutePreview {
         segments: vec![(back, Point { x_nm: 0, y_nm: 5_000_000 }, Point { x_nm: 0, y_nm: 10_000_000 }, 100_000)],
+        arcs: Vec::new(),
         vias: Vec::new(),
         tip: Point { x_nm: 0, y_nm: 10_000_000 },
         tip_layer: Some(back),
