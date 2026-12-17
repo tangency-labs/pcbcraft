@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 pub mod conflict_table;
 pub mod hierarchy_pairing;
+pub mod multiply_driven;
+mod net_pins;
 pub mod undriven_input;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
 
@@ -54,8 +56,11 @@ pub const HIERARCHY_PAIRING: Rule = Rule { id: "hierarchy_pairing", title: "Unma
 /// Warn once per resolved net containing inputs but no driver.
 pub const UNDRIVEN_INPUT: Rule = Rule { id: undriven_input::RULE_ID, title: "Undriven input nets", evaluate: undriven_input_rule };
 
+/// Report conflicting physical drivers once per resolved net.
+pub const MULTIPLY_DRIVEN: Rule = Rule { id: multiply_driven::RULE_ID, title: "Conflicting drivers", evaluate: multiply_driven_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT];
+static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -81,6 +86,10 @@ fn undriven_input_rule(project: &Project, revision: u64) -> RuleResult {
     RuleResult::UndrivenInputCheck(undriven_input::check(project, revision))
 }
 
+fn multiply_driven_rule(project: &Project, revision: u64) -> RuleResult {
+    RuleResult::MultiplyDrivenCheck(multiply_driven::check(project, revision))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +102,8 @@ pub enum RuleResult {
     HierarchyPairing(hierarchy_pairing::Report),
     /// Input nets without a driving terminal.
     UndrivenInputCheck(undriven_input::Report),
+    /// Conflicting physical drivers.
+    MultiplyDrivenCheck(multiply_driven::Report),
 }
 
 impl RuleResult {
@@ -103,6 +114,7 @@ impl RuleResult {
             Self::BusCheck(report) => report.total_findings,
             Self::HierarchyPairing(report) => report.total_findings,
             Self::UndrivenInputCheck(report) => report.total_findings,
+            Self::MultiplyDrivenCheck(report) => report.total_findings,
         }
     }
 
@@ -114,6 +126,7 @@ impl RuleResult {
             Self::BusCheck(report) => report.total_errors,
             Self::HierarchyPairing(report) => report.total_findings,
             Self::UndrivenInputCheck(_) => 0,
+            Self::MultiplyDrivenCheck(report) => report.total_errors,
         }
     }
 
@@ -124,6 +137,7 @@ impl RuleResult {
             Self::BusCheck(report) => report.truncated,
             Self::HierarchyPairing(report) => report.truncated,
             Self::UndrivenInputCheck(report) => report.truncated,
+            Self::MultiplyDrivenCheck(report) => report.truncated,
         }
     }
 
@@ -131,7 +145,7 @@ impl RuleResult {
     pub fn no_connect(&self) -> Option<&no_connect::Report> {
         match self {
             Self::NoConnectCheck(report) => Some(report),
-            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) => None,
+            Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) => None,
         }
     }
 
@@ -139,7 +153,7 @@ impl RuleResult {
     pub fn bus(&self) -> Option<&buses::Report> {
         match self {
             Self::BusCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) => None,
         }
     }
 
@@ -147,7 +161,15 @@ impl RuleResult {
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         match self {
             Self::HierarchyPairing(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::UndrivenInputCheck(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::UndrivenInputCheck(_) | Self::MultiplyDrivenCheck(_) => None,
+        }
+    }
+
+    /// Return the driver contention report for this rule only.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        match self {
+            Self::MultiplyDrivenCheck(report) => Some(report),
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::UndrivenInputCheck(_) => None,
         }
     }
 
@@ -155,7 +177,7 @@ impl RuleResult {
     pub fn undriven_input(&self) -> Option<&undriven_input::Report> {
         match self {
             Self::UndrivenInputCheck(report) => Some(report),
-            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) => None,
+            Self::NoConnectCheck(_) | Self::BusCheck(_) | Self::HierarchyPairing(_) | Self::MultiplyDrivenCheck(_) => None,
         }
     }
 }
@@ -215,6 +237,11 @@ impl Report {
     /// The hierarchy pairing rule's report, which the schematic findings list navigates.
     pub fn hierarchy_pairing(&self) -> Option<&hierarchy_pairing::Report> {
         self.rules.iter().find_map(|run| run.result.hierarchy_pairing())
+    }
+
+    /// The driver contention report, if present in this run.
+    pub fn multiply_driven(&self) -> Option<&multiply_driven::Report> {
+        self.rules.iter().find_map(|run| run.result.multiply_driven())
     }
 
     /// The undriven-input rule's report, if present in this run.

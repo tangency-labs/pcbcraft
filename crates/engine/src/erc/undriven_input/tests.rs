@@ -384,6 +384,16 @@ fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
     // The child-sheet output now drives the parent-sheet input.
     let after = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(after.total_findings, 0);
+    let check = erc::multiply_driven::check(session.project().unwrap(), session.revision());
+    assert_eq!(check.total_findings, 0, "the output interface isn't another physical driver");
+    let part = session.project().unwrap().for_sheet(parent).unwrap().symbols()[0].component_id();
+    apply(&mut session, pin_functions::SET, json!({"target":{"part":part,"terminal":"1"},"function":"Alternate"}));
+    let check = erc::multiply_driven::check(session.project().unwrap(), session.revision());
+    assert_eq!(check.total_findings, 1);
+    let finding = &check.findings[0];
+    assert_eq!(finding.total_drivers, 2);
+    assert_eq!(finding.drivers[0].appearances[0].sheet, parent);
+    assert_eq!(finding.drivers[1].appearances[0].sheet, child);
 }
 
 /// A high-fan-out net retains exact totals even when receiver details are capped.
@@ -425,4 +435,66 @@ fn classification_covers_every_electrical_type_exhaustively() {
     }
     assert_eq!(driver_count, 6);
     assert_eq!(receiver_count, 1);
+}
+
+#[test]
+fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
+    use ElectricalType::{OpenCollector, OpenEmitter, Output, PowerOut, TriState};
+    for (left, right, expected) in [
+        (Output, Output, "error"),
+        (Output, PowerOut, "error"),
+        (Output, TriState, "warning"),
+        (Output, OpenCollector, "error"),
+        (TriState, TriState, "ok"),
+        (TriState, OpenCollector, "warning"),
+        (OpenCollector, OpenCollector, "ok"),
+        (OpenEmitter, OpenEmitter, "ok"),
+    ] {
+        let mut session = session_with_pin_library();
+        let a = place_pin(&mut session, left, 0, 0);
+        let b = place_pin(&mut session, right, 25_400_000, 0);
+        connect(&mut session, &a, "1", &b, "1");
+        let before = session.snapshot().unwrap();
+        let inspected = session.inspect();
+        let reply = session.execute(erc::RUN, &json!({})).unwrap();
+        assert_eq!(reply, session.execute(erc::REPORT, &json!({})).unwrap());
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.inspect(), inspected);
+        let report = session.erc_report().unwrap().0;
+        let check = report.multiply_driven().unwrap();
+        assert_eq!(check.revision, session.revision());
+        assert_eq!(check.total_findings, usize::from(expected != "ok"), "{left:?}:{right:?}");
+        assert_eq!(report.total_errors(), usize::from(expected == "error"));
+        if expected != "ok" {
+            let finding = &check.findings[0];
+            assert_eq!(finding.severity.as_str(), expected);
+            assert_eq!(finding.total_drivers, 2);
+            assert_eq!(finding.conflicting_pairs, [erc::ConflictPair::new(left.into(), right.into()).key()]);
+            assert_eq!(reply["erc_report"]["rules"][4]["result"]["multiply_driven_check"]["findings"][0]["severity"], expected);
+        }
+    }
+}
+
+#[test]
+fn driver_contention_counts_past_the_detail_limit_and_uses_the_worst_severity() {
+    let mut session = session_with_pin_library();
+    let mut previous = place_pin(&mut session, ElectricalType::TriState, 0, 0);
+    for i in 1..=MAX_PINS_PER_FINDING + 1 {
+        let kind = if i > MAX_PINS_PER_FINDING { ElectricalType::Output } else { ElectricalType::TriState };
+        let next = place_pin(&mut session, kind, i as i64 * 5_080_000, 0);
+        connect(&mut session, &previous, "1", &next, "1");
+        previous = next;
+    }
+    let check = erc::multiply_driven::check(session.project().unwrap(), session.revision());
+    assert_eq!(check.total_findings, 1);
+    assert_eq!(check.total_errors, 0);
+    let last = place_pin(&mut session, ElectricalType::Output, (MAX_PINS_PER_FINDING as i64 + 2) * 5_080_000, 0);
+    connect(&mut session, &previous, "1", &last, "1");
+    let check = erc::multiply_driven::check(session.project().unwrap(), session.revision());
+    assert_eq!((check.total_findings, check.total_errors), (1, 1));
+    let finding = &check.findings[0];
+    assert_eq!(finding.total_drivers, MAX_PINS_PER_FINDING + 3);
+    assert_eq!(finding.drivers.len(), MAX_PINS_PER_FINDING);
+    assert!(finding.drivers_truncated);
+    assert_eq!(finding.conflicting_pairs, ["output:output", "output:tri_state"]);
 }

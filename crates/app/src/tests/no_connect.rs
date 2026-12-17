@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1036,6 +1036,15 @@ fn erc_dialog_rerun_refreshes_the_report_on_the_current_revision() {
 /// Two wired inputs produce a navigable warning even when no-connect is clear.
 #[test]
 fn erc_dialog_shows_undriven_warning_without_no_connect_findings() {
+    check_driver_row("input", "No driver for 2 input pin(s) (warning)");
+}
+
+#[test]
+fn erc_dialog_navigates_to_conflicting_outputs() {
+    check_driver_row("output", "2 conflicting drivers (error)");
+}
+
+fn check_driver_row(kind: &str, summary: &str) {
     use pcbcraft_engine::{CONNECT_PINS, library::sources};
 
     let mut app = PcbApp::default();
@@ -1046,7 +1055,7 @@ fn erc_dialog_shows_undriven_warning_without_no_connect_findings() {
     let symbol = json!({
         "format":"pcbcraft-symbol/1","id":"input-pin","revision":1,"name":"Input pin",
         "reference_prefix":"U","default_value":"Input",
-        "terminals":[{"id":"1","electrical_type":"input"}],
+        "terminals":[{"id":"1","electrical_type":kind}],
         "units":[{"id":"main","drawing":[{"type":"circle","center_nm":[0,-1_905_000],"radius_nm":635_000}],
                  "pins":[{"terminal":"1","at_nm":[0,0]}]}]
     });
@@ -1069,9 +1078,13 @@ fn erc_dialog_shows_undriven_warning_without_no_connect_findings() {
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
     assert_eq!(report.no_connect().unwrap().total_findings, 0);
     assert_eq!(report.total_findings, 1);
-    let name = &report.undriven_input().unwrap().findings[0].net_name;
+    let name = if kind == "input" {
+        &report.undriven_input().unwrap().findings[0].net_name
+    } else {
+        &report.multiply_driven().unwrap().findings[0].net_name
+    };
     h.get_by_label("No-connect markers: 0 · Findings: 1");
-    h.get_by_label(&format!("{name} · No driver for 2 input pin(s) (warning)"));
+    h.get_by_label(&format!("{name} · {summary}"));
     assert!(h.query_by_label("No problems found.").is_none());
     click(&mut h, &format!("Show {name}"));
     assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbols[0].as_str()));

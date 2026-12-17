@@ -247,6 +247,13 @@ The rules, in this order, are:
   lists up to 64 receiving terminals with sheet positions, `total_receivers`
   and `receivers_truncated`. The report keeps up to 256 findings with exact
   totals. Unwired pins stay in the no-connect check.
+- `multiply_driven`: `result.multiply_driven_check` checks the same six physical
+  driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
+  A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
+  listing the type pairs. Sheet interfaces connect nets without adding drivers.
+  Each finding lists up to 64 involved `drivers` with sheet positions,
+  `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
+  with exact `total_findings` and `total_errors`.
 
 Two runs on one revision return identical bytes.
 
