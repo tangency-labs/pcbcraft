@@ -132,7 +132,7 @@ pub(crate) fn references_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"anyOf":[{"required":["above"]},{"required":["below"]}],"properties":{"above":target,"below":target}})
 }
 
-/// Capture one and only one selection source; approval to inspect an old profile is not approval
+/// Capture at most one selection source; approval to inspect an old profile is not approval
 /// to reuse its historical net UUID in a new manual comparison.
 fn selection(params: &Value, view: BoardView<'_>, signal_layer: Uuid, allow_unmapped_source: bool) -> Result<(Option<Uuid>, Sides), CommandError> {
     match (params.get("profile"), params.get("references")) {
@@ -151,6 +151,10 @@ fn selection(params: &Value, view: BoardView<'_>, signal_layer: Uuid, allow_unma
                 serde_json::from_value(references.clone()).map_err(|error| CommandError::InvalidParams(format!("`references`: {error}")))?;
             sides.validate_manual(view, signal_layer)?;
             Ok((None, sides))
+        }
+        (None, None) if allow_unmapped_source && view.reference_intent().profiles().is_empty() => {
+            // Let the transition planner report both missing mappings without fabricating coverage rows.
+            Ok((None, Sides { above: None, below: None }))
         }
         _ => Err(CommandError::InvalidParams("Provide exactly one of `profile` or `references`.".into())),
     }

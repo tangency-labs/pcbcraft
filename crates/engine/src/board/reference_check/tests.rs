@@ -830,6 +830,31 @@ fn return_via_requires_both_filled_planes_and_respects_fill_states() {
     assert_eq!(transition["findings"], json!([]));
 }
 
+#[test]
+fn return_via_without_saved_profiles_reports_both_unmapped_layers() {
+    let (mut s, layers, nets, track) = transition_fixture();
+    let mut params = json!({"board":view(&s).target.board,"track":track,"expected_revision":s.revision()});
+    assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(_))));
+
+    params["maximum_return_via_distance_nm"] = json!(1_500_000);
+    let result = s.execute(CHECK, &params).unwrap();
+    let report = &result["reference_copper"];
+    assert!(report.get("profile").is_none());
+    assert_eq!(report["references"], json!([]));
+    let transition = &report["return_via_distance"]["transitions"][0];
+    assert_eq!(transition["status"], "no_reference_set");
+    let findings = transition["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2);
+    for (finding, layer) in findings.iter().zip([layers[0], layers[3]]) {
+        assert_eq!(finding["kind"], "no_reference_set");
+        assert_eq!(finding["signal_layer"], json!(layer));
+    }
+
+    params["profile"] = json!(PROFILE);
+    params["references"] = json!({"below":{"layer":layers[1],"net":nets[0]}});
+    assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(_))));
+}
+
 /// Missing reference profile mappings report a `no_reference_set` finding and never guess a plane
 /// from plane defaults, adjacent copper layers, or unselected board profiles.
 #[test]
@@ -863,6 +888,9 @@ fn return_via_reports_no_reference_set_and_never_guesses_planes() {
         "board":board,"track":track,"profile":PROFILE,
         "expected_revision":s.revision(),"maximum_return_via_distance_nm":1_500_000
     });
+    let mut unselected = params.clone();
+    unselected.as_object_mut().unwrap().remove("profile");
+    assert!(matches!(s.execute(CHECK, &unselected), Err(CommandError::InvalidParams(_))));
     let partial = s.execute(CHECK, &params).unwrap();
     let transition = &partial["reference_copper"]["return_via_distance"]["transitions"][0];
     assert_eq!(transition["status"], "no_reference_set");

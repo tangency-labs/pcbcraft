@@ -120,7 +120,7 @@ const REVIEW_REFERENCE_BINDINGS: Param = Param {
 const REFERENCE_SIDES: Param = Param {
     name: "references",
     required: false,
-    summary: "Chosen above/below copper layer and net pairs for this check only; choose exactly one of profile or references",
+    summary: "Chosen above/below copper layer and net pairs for this check only; mutually exclusive with profile",
     kind: ParamKind::ReferenceSides,
 };
 
@@ -2188,7 +2188,7 @@ impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
     /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
     /// `schematic.set_no_connect` and `pcb.check_reference_copper` publish a top-level `oneOf`
-    /// so exactly one of their exclusive inputs is given, the same rule their handlers enforce.
+    /// describing their mutually exclusive input forms.
     /// `library.review_package_map` publishes a top-level `oneOf` of its two input forms: `record`
     /// alone, or the full catalog reference alone.
     pub fn to_json(&self) -> Value {
@@ -2264,8 +2264,15 @@ impl Command {
             schema["oneOf"] = json!([{"required":["radius_nm"]}, {"required":["radius_widths"]}]);
         }
         if self.id == board::reference_check::CHECK {
-            // Exactly one selection source: a saved profile or explicit manual references.
-            schema["oneOf"] = json!([{"required":["profile"]}, {"required":["references"]}]);
+            // Only the handler can check that the board has no saved profiles for the third form.
+            schema["oneOf"] = json!([
+                {"required":["profile"]},
+                {"required":["references"]},
+                {
+                    "required":["maximum_return_via_distance_nm"],
+                    "not":{"anyOf":[{"required":["profile"]}, {"required":["references"]}]}
+                }
+            ]);
         }
         if self.id == board::fabrication::review::connectivity::CHECK_CONNECTIVITY {
             schema["oneOf"] = json!([{"required":["package"]}, {"required":["files"]}]);
@@ -5725,7 +5732,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "profile",
                 required: false,
-                summary: "Board-local reference profile UUID; choose exactly one of profile or references",
+                summary: "Board-local reference profile UUID; mutually exclusive with references",
                 kind: ParamKind::ReferenceProfileId,
             },
             Param {

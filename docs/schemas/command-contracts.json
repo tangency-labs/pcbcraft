@@ -10442,6 +10442,25 @@
             "required": [
               "references"
             ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "profile"
+                  ]
+                },
+                {
+                  "required": [
+                    "references"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "maximum_return_via_distance_nm"
+            ]
           }
         ],
         "properties": {
