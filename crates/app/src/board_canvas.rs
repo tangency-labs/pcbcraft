@@ -478,6 +478,14 @@ pub(super) fn show(
         && !modifiers.shift
         && !modifiers.ctrl
         && !modifiers.command;
+    // Shift+Space may have selected a footprint below the first hit. M keeps
+    // that choice inside its bounds, even over another part's reference.
+    let selected_move = response.hover_pos().filter(|_| state.move_requested && state.selection.len() == 1).and_then(|pointer| {
+        footprints.iter().zip(&hit_bounds).find_map(|(footprint, bounds)| {
+            (bounds.contains(pointer) && selectable(footprint) && interactive(footprint) && state.selection.contains(&footprint.id))
+                .then_some(footprint)
+        })
+    });
     let reference_enabled = (state.reference_drag.is_some() || pad_hover.is_none())
         && enabled
         && !lost_focus
@@ -493,7 +501,7 @@ pub(super) fn show(
         let pointer = if reference_press || drag_start {
             ui.input(|i| i.pointer.press_origin())
         } else {
-            response.hover_pos().filter(|_| state.move_requested)
+            response.hover_pos().filter(|_| state.move_requested && selected_move.is_none())
         };
         pointer.and_then(|pointer| {
             let hovered = footprints
@@ -727,7 +735,7 @@ pub(super) fn show(
             let picked = if footprint_drag {
                 drag_origin.and_then(hit)
             } else if moving || rotating || flipping {
-                hovered.or_else(|| {
+                selected_move.or(hovered).or_else(|| {
                     (state.selection.len() == 1).then(|| footprints.iter().find(|f| state.selection.contains(&f.id) && interactive(f))).flatten()
                 })
             } else {

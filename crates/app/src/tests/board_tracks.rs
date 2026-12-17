@@ -9857,6 +9857,28 @@ fn overlapping_footprints_follow_active_side() {
         &json!({"footprint":ids[1],"x_nm":0,"y_nm":0,"rotation":0,"side":"back","expected_revision":revision}),
     );
     assert_eq!(h.state().message, None);
+    h.run();
+    let center = at(&h, Point { x_nm: 0, y_nm: 0 });
+    click_canvas_at(&mut h, center);
+    h.hover_at(center);
+    h.run();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run();
+    assert_eq!(h.state().views.active.board.selection, BTreeSet::from([ids[1].clone()]));
+    h.key_press(Key::M);
+    h.run();
+    let target = Point { x_nm: 5_080_000, y_nm: 0 };
+    let destination = at(&h, target);
+    h.hover_at(destination);
+    h.run();
+    click_canvas_at(&mut h, destination);
+    let origins = footprint_origins(&h);
+    assert!(origins.contains(&(ids[0].clone(), Point { x_nm: 0, y_nm: 0 })));
+    assert!(origins.contains(&(ids[1].clone(), target)), "{origins:?}");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
     for (name, expected) in [("Top", 0), ("Bottom", 1), ("Top", 0)] {
         let layer = layer_named(&h, name);
         h.state_mut().views.active.board.set_layer(&layer, true, None);
