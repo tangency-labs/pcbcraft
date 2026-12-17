@@ -207,7 +207,8 @@ fn pending_update(project: &crate::Project, accepted: &Baseline) -> Option<Value
     match changes {
         Ok(changes) if changes.is_noop() => None,
         Ok(changes) => Some(json!({"kind":"pending_update","component_changes":changes.components.len(),
-            "removed_nets":changes.removed_nets.len(),"added_nets":changes.added_nets.len(),"blockers":changes.blockers.len(),
+            "removed_nets":changes.removed_nets.len(),"added_nets":changes.added_nets.len(),
+            "promoted_nets":changes.promoted_nets.len(),"blockers":changes.blockers.len(),
             "message":"The schematic has changes the board has not accepted; pcb.preview_update lists them."})),
         Err(error) => Some(json!({"kind":"update_unavailable",
             "message":format!("The schematic could not be compared with the board's accepted state: {error}")})),

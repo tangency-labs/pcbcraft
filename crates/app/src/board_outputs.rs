@@ -47,6 +47,8 @@ pub(super) enum Kind {
     Statistics,
     /// One DXF drawing, or a ZIP of one drawing per layer.
     Dxf,
+    /// The schematic PDF from the File menu.
+    Schematic,
 }
 
 impl Kind {
@@ -59,6 +61,7 @@ impl Kind {
             Self::Drawing => "assembly drawing",
             Self::Statistics => "board statistics",
             Self::Dxf => "DXF",
+            Self::Schematic => "schematic PDF",
         }
     }
 
@@ -71,6 +74,7 @@ impl Kind {
             Self::Drawing => "assembly drawing export",
             Self::Statistics => "board statistics export",
             Self::Dxf => "DXF export",
+            Self::Schematic => "schematic PDF export",
         }
     }
 }
@@ -252,6 +256,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
         Kind::Statistics => ("Save board statistics", "Report file"),
         Kind::Dxf => ("Save DXF", if extension == "dxf" { "DXF drawing" } else { "Zip archive" }),
+        Kind::Schematic => ("Save schematic PDF", "PDF document"),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {
