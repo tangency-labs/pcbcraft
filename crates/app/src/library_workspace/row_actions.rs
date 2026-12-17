@@ -14,10 +14,14 @@ impl PcbApp {
         let idle = !self.library_sources.busy() && !self.library_mutation_busy();
         let project = state.project.is_some();
         let writable = !project && state.source.as_ref().is_some_and(|s| self.writable_libraries().iter().any(|(id, _)| id == s));
+        let inventory = state.project.and_then(|_| self.project_library_inventory().ok());
         let menus: Vec<_> = items
             .iter()
             .map(|item| {
                 let mut menu = Vec::new();
+                if inventory.as_ref().is_some_and(|inv| inv.imported_part(&item.key).is_some()) {
+                    return menu;
+                }
                 let entry = |key, label, enabled| chrome::RowMenuItem { key, label, shortcut: "", enabled, separated: false, danger: false };
                 let available = idle && (project || !self.session.libraries().conflicting(&item.key));
                 if matches!(item.key.kind, Kind::Symbol | Kind::Footprint | Kind::Part | Kind::ManufacturerPart) {

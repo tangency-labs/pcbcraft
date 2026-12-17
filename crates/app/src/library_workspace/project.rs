@@ -463,9 +463,10 @@ fn project_rows<'a>(state: &State, inventory: &'a Inventory) -> Vec<&'a Entry> {
             let item = &entry.item;
             state.includes_project(&item.key, inventory)
                 && (state.kind == 0 || state.kind == kind_index(item.key.kind))
-                && format!("{} {} {} {}", item.name, item.key.library, item.key.id, entry.used_by.iter().cloned().collect::<Vec<_>>().join(" "))
-                    .to_lowercase()
-                    .contains(&query)
+                && (inventory.imported_part(&item.key).is_some_and(|p| p.fields.values().any(|v| v.to_lowercase().contains(&query)))
+                    || format!("{} {} {} {}", item.name, item.key.library, item.key.id, entry.used_by.iter().cloned().collect::<Vec<_>>().join(" "))
+                        .to_lowercase()
+                        .contains(&query))
         })
         .collect();
     entries.sort_by_key(|entry| (entry.item.name.to_lowercase(), entry.item.key.clone()));

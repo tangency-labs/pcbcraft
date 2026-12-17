@@ -2524,6 +2524,17 @@ mod tests {
             target.apply(PASTE, &json!({"text":text,"x_nm":x,"y_nm":0,"expected_revision":target.revision()})).unwrap();
             assert_eq!(target.project().unwrap().asset_payloads, project.asset_payloads);
             let inventory = crate::library::sources::inventory::Inventory::for_browser(target.project().unwrap()).unwrap();
+            let parts: Vec<_> = inventory.entries().filter(|e| e.item.part().is_some()).collect();
+            assert_eq!(parts.len(), 1);
+            let part = parts[0];
+            assert_eq!(inventory.project_collection(&part.item.key.library), "Parts");
+            assert_eq!(part.used_by.len(), if x == 0 { 1 } else { 2 });
+            let details = inventory.imported_part(&part.item.key).unwrap();
+            assert_eq!(details.models.len(), 1);
+            let resolved = inventory.resolve_part(&part.item.part().unwrap().reference()).unwrap();
+            assert_eq!(resolved.definition.packages["package"].mapping.len(), 2);
+            assert!(resolved.symbol.is_some());
+            assert_eq!(resolved.footprints.len(), 1);
             assert_eq!(inventory.entries().filter(|e| e.item.model().is_some()).count(), 1);
         }
     }

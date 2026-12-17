@@ -242,3 +242,38 @@ fn builtin_footprint_context_menu_opens_model_on_copy() {
         assert!(matches!(h.state().dialog, Dialog::FootprintModel(_)), "{:?}", h.state().message);
     }
 }
+
+#[test]
+fn imported_part_previews_its_project_assets() {
+    use pcbcraft_engine::kicad_import::{
+        board::{ModelFile, import_with_assets},
+        import,
+    };
+    let sheet = r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+           (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")
+           (property "Value" "1k") (property "Manufacturer" "Example") (property "MPN" "R-1000")))"#;
+    let board = r#"(kicad_pcb (version 20260206)
+        (footprint "Test:Body" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+           (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+           (model "body.step")))"#;
+    let project = import_with_assets(import(sheet, "Linked").unwrap(), board, None, &mut |_| {
+        Some(ModelFile::Step(include_bytes!("../../../../geometry/tests/fixtures/step/box.step").to_vec()))
+    })
+    .unwrap()
+    .project;
+    let mut h = fixture(1800.);
+    h.state_mut().session.open_snapshot(project.clone());
+    h.run();
+    click(&mut h, "Project library Parts");
+    let inv = h.state().project_library_inventory().unwrap();
+    let entry = inv.entries().find(|e| e.item.part().is_some()).unwrap();
+    let key = &entry.item.key;
+    assert_eq!(entry.item.name, "1k · R-1000");
+    click(&mut h, &format!("Project Generic part {}/{} r1", key.library, key.id));
+    h.get_by_label("Pin map");
+    click(&mut h, "body.step");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().selected_key().unwrap().kind, Kind::Model);
+    assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
+}

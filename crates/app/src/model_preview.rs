@@ -289,7 +289,15 @@ impl PcbApp {
         }
         if let Some(id) = state.project_id() {
             let key = state.selected_key().ok_or("Choose a project model.")?;
-            let record = self.project_library_inventory()?.item(key).and_then(|item| item.model()).ok_or("Project model unavailable.")?;
+            let inventory = self.project_library_inventory()?;
+            let key = match inventory.imported_part(key) {
+                Some(part) => match part.models.as_slice() {
+                    [only] => only,
+                    _ => return Err("Choose a project model.".into()),
+                },
+                None => key,
+            };
+            let record = inventory.item(key).and_then(|item| item.model()).ok_or("Project model unavailable.")?;
             return self.package_input(Some(id), key.clone(), record, None);
         }
         let (source, key) = state.model_selection().ok_or("Choose a saved model in a library folder.")?;

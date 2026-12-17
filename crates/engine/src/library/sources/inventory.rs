@@ -5,8 +5,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+mod imported;
 #[cfg(test)]
 mod tests;
+pub use imported::ImportedPart;
 
 /// One row per immutable address, with logical references deduplicated across units and uses.
 #[derive(Clone, Debug)]
@@ -21,6 +23,8 @@ pub struct Inventory {
     entries: BTreeMap<Key, Entry>,
     parts: BTreeMap<Reference, Arc<ResolvedPart>>,
     names: BTreeMap<String, String>,
+    aliases: BTreeMap<Key, Key>,
+    imported_parts: BTreeMap<Key, ImportedPart>,
     packaged_library: Option<String>,
     imported_collections: BTreeMap<String, &'static str>,
 }
@@ -31,8 +35,8 @@ impl Inventory {
     pub fn draft_catalog(&self, registered: &Catalog) -> Catalog {
         let mut catalog = registered.clone();
         let mut groups = BTreeMap::<String, Vec<Item>>::new();
-        for entry in self.entries() {
-            if self.packaged_library.as_ref() == Some(&entry.item.key.library) {
+        for entry in self.entries.values() {
+            if self.imported_parts.contains_key(&entry.item.key) || self.packaged_library.as_ref() == Some(&entry.item.key.library) {
                 continue;
             }
             groups.entry(entry.item.key.library.clone()).or_default().push(entry.item.clone());
@@ -156,12 +160,14 @@ impl Inventory {
                 }
             }
         }
+        inventory.group_symbols();
+        inventory.imported_components(project)?;
         Ok(inventory)
     }
 
     /// Iterate exact revisions in stable address order, without collapsing older project pins.
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.entries.values()
+        self.entries.values().filter(|e| !self.aliases.contains_key(&e.item.key))
     }
 
     /// Resolve only this project's saved record, even if a registered source conflicts or is offline.

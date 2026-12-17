@@ -58,3 +58,32 @@ fn exact_revisions_status_and_deliberate_variants_remain_distinct() {
     let variant = inventory.entries().find(|entry| entry.item.key.library == "project-owned-test").unwrap();
     assert_eq!(inventory.status(&variant.item, &catalog), "Project-only");
 }
+
+#[test]
+fn kicad_sheet_libraries_group_only_identical_symbols() {
+    let mut inventory = Inventory::default();
+    let schematic = |more: &str, kind: &str| {
+        format!(
+            r#"(kicad_sch (version 20231120)
+        (lib_symbols
+         (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin {kind} line (at -2.54 0 0) (length 1.27) (name "~") (number "1"))))
+         (symbol "Test:C" (property "Reference" "C") (property "Value" "C")
+            (symbol "C_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")) {more})"#
+        )
+    };
+    let extra = r#"(symbol (lib_id "Test:C") (at 40 40 0) (unit 1) (property "Reference" "C1"))"#;
+    for (r, more, kind) in [("R1", "", "passive"), ("R2", extra, "passive"), ("R3", "", "input")] {
+        let project = crate::kicad_import::import(&schematic(more, kind), "Source").unwrap().project;
+        let component = project.components().find(|c| c.reference() == "R1").unwrap();
+        inventory.insert(Definition::Symbol(component.definition.clone()), r).unwrap();
+    }
+    assert_eq!(inventory.entries().count(), 3);
+    inventory.group_symbols();
+    assert_eq!(inventory.entries().count(), 2);
+    assert!(inventory.entries().any(|e| e.used_by == BTreeSet::from(["R1".into(), "R2".into()])));
+    for key in inventory.aliases.keys() {
+        assert!(inventory.item(key).is_some());
+    }
+}

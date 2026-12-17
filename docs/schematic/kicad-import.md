@@ -204,6 +204,19 @@ thickness. Multi-sublayer dielectrics, coating details, and manufacturing
 options are reported as omissions. A detailed stack that conflicts with the
 copper layer order is refused. Missing physical dimensions stay unspecified.
 
+### Project library
+
+For schematic components with assigned footprints, **Project → Parts** brings
+the symbol, footprint, pin map, imported fields and embedded STEP links
+together. These read-only rows reflect the current project. They group uses
+with matching values, fields, symbol definitions, package geometry and pin
+maps. Board-only footprints remain under **Board footprints**.
+
+**Schematic symbols** combines identical definitions from different sheets
+and lists all their references under **Used by**. Differences in pins or
+drawings keep symbols separate even when they have the same name. Browsing
+these groups leaves the saved definitions and their original IDs intact.
+
 ### STEP models
 
 On desktop, select **Embed STEP models** before choosing a project or board
