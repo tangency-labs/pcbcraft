@@ -766,6 +766,8 @@ impl PcbApp {
         // Home uses custom fonts on its first frame; installing during that frame is too late.
         pcbcraft_chrome::install(&cc.egui_ctx);
         let preferences = cc.storage.and_then(|s| s.get_string(PREFERENCES_KEY)).map(|text| Preferences::parse(&text)).unwrap_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let model_directory = preferences.kicad_step_directory.clone();
         let keymap = cc.storage.and_then(|s| s.get_string(keymap::STORAGE_KEY)).map(|text| keymap::Keymap::parse(&text)).unwrap_or_default();
         let mut views = EditorViews::default();
         views.set_grid_defaults(preferences.schematic_grid_nm, preferences.board_grid_nm);
@@ -805,11 +807,15 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             model_preview_worker: model_preview::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
-            files: project_files::ProjectFiles::with_desktop_history(
-                cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref(),
-                cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
-                cc.storage.and_then(|storage| storage.get_string(TEMPLATE_DIRECTORY_KEY)),
-            ),
+            files: {
+                let mut files = project_files::ProjectFiles::with_desktop_history(
+                    cc.storage.and_then(|storage| storage.get_string(RECENT_PROJECTS_KEY)).as_deref(),
+                    cc.storage.and_then(|storage| storage.get_string(OPEN_PROJECT_DIRECTORY_KEY)),
+                    cc.storage.and_then(|storage| storage.get_string(TEMPLATE_DIRECTORY_KEY)),
+                );
+                files.model_directory = model_directory;
+                files
+            },
             #[cfg(not(target_arch = "wasm32"))]
             recovery: recovery_offer::Startup::start((!cfg!(test)).then(pcbcraft_storage::recovery::default_dir).flatten(), &cc.egui_ctx),
             #[cfg(not(target_arch = "wasm32"))]
@@ -4209,7 +4215,13 @@ impl PcbApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 project_files::Update::Template(project) => self.open_template_form(project),
                 #[cfg(not(target_arch = "wasm32"))]
-                project_files::Update::Imported { report, standalone_board } => self.finish_kicad_import(report, standalone_board),
+                project_files::Update::Imported { report, standalone_board, remember_directory } => {
+                    if let Some(directory) = remember_directory {
+                        self.files.model_directory.clone_from(&directory);
+                        self.preferences.kicad_step_directory = directory;
+                    }
+                    self.finish_kicad_import(report, standalone_board)
+                }
                 project_files::Update::Error(error) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if matches!(self.dialog, Dialog::KiCadImport(kicad_import_ui::Status::Loading)) {
