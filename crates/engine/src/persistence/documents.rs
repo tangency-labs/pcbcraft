@@ -3174,6 +3174,15 @@ pub(crate) fn newest_format(format: &str) -> Option<&'static str> {
     family(format).and_then(|wanted| newest.into_iter().find(|tag| family(tag).as_deref() == Some(wanted.as_str())))
 }
 
+/// The oldest format this version writes of the kind of `format`: the header of a project,
+/// instances, sheet or board document without any record that needs a later one. Formats below
+/// it are only read, some with an older vocabulary. `None` as for [`newest_format`].
+pub(crate) fn oldest_written_format(format: &str) -> Option<&'static str> {
+    let family = |tag: &str| tag.split_once('/').map(|(family, _)| family.to_owned());
+    let oldest = [CURRENT_PROJECT_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_SHEET_FORMAT, CURRENT_BOARD_FORMAT];
+    family(format).and_then(|wanted| oldest.into_iter().find(|tag| family(tag).as_deref() == Some(wanted.as_str())))
+}
+
 /// A project document whose format tag names the release that wrote it.
 trait Versioned {
     /// The newest format of this document's family that this build reads.

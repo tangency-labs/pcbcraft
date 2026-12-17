@@ -29,6 +29,7 @@ pub(crate) use documents::{
 };
 pub(crate) use documents::{
     BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, UNUSED_DOCUMENT, check_board_document_size, document_row_framing_bytes, newest_format,
+    oldest_written_format,
 };
 pub mod layout;
 mod part_group_storage;

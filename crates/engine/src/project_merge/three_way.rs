@@ -84,8 +84,9 @@ impl Merger {
         let object = if key.is_empty() { format!("The file {path}") } else { format!("`{key}` in {path}") };
         match (ours, theirs) {
             // The writer picks the lowest format that holds the records, so the higher one is
-            // needed for what its side added. When both sides' additions need a later format
-            // still, opening the result tries those (see `open_merged`).
+            // needed for what its side added. When the merged records need another format, a
+            // later one for both sides' additions or an earlier one after removals, opening the
+            // result tries those (see `open_merged`).
             (Some(Value::String(left)), Some(Value::String(right))) if key == "format" => Some(Value::String(newer(left, right).to_owned())),
             // Replaced afterwards, see `accepted_state`.
             (Some(Value::Object(left)), Some(Value::Object(right))) if key == "baseline" => Some(self.baseline(base, left, right)),

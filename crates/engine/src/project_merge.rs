@@ -17,7 +17,7 @@ mod three_way;
 use crate::{
     Project,
     board::update::{self, Baseline, Package},
-    persistence::{Documents, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format},
+    persistence::{Documents, UNUSED_DOCUMENT, decode_documents, encode_documents, newest_format, oldest_written_format},
 };
 use serde_json::{Value, json};
 use std::{
@@ -246,34 +246,78 @@ fn mixed_formats(ours: &Parsed, theirs: &Parsed) -> Vec<String> {
         .collect()
 }
 
-/// Open the merged documents. The merge keeps the newer of two formats, but the features each copy
-/// added can together need a later one: a zone minimum width (format 69) and a zone on several
-/// layers (format 70) are both held only by format 75, say. When the first attempt fails, each
-/// document in `mixed` is tried under the later formats of its kind that this version reads, one
-/// document at a time with the others as merged, and the first that opens is kept. Encoding
-/// afterwards writes the lowest format that holds the result. Returns the first error when none
-/// opens.
+/// Open the merged documents. The merge keeps the newer of two formats, but the records of both
+/// copies together can need another one: a zone minimum width (format 69) and a zone on several
+/// layers (format 70) are both held only by format 75, while a sheet whose drawing one copy
+/// deleted and whose wire lock the other removed needs the plain sheet format, older than either.
+///
+/// When the first attempt fails with an error that names a document in `mixed`, by its file name
+/// or its kind of format, that document is tried under the other formats of its kind that this
+/// version writes: later ones first, then earlier ones. The first format under which the error
+/// no longer names the document is kept, and the next error is handled the same way with every
+/// choice so far in place, so several documents can each move to the format they need. Each
+/// document changes at most once, which bounds the attempts. Encoding afterwards writes the
+/// lowest format that holds the result. Returns the first error when no combination opens; then
+/// every header is as merged.
 fn open_merged(documents: &mut Documents, restored: &BTreeSet<String>, mixed: &[String]) -> Result<Arc<Project>, String> {
     let first = match decode_pruned(documents, restored) {
         Ok(project) => return Ok(project),
         Err(error) => error,
     };
-    for path in mixed {
-        let Some(original) = documents.get(path).cloned() else { continue };
-        let Ok(mut document) = serde_json::from_slice::<Value>(&original) else { continue };
-        let number = |format: &str| format.rsplit_once('/').and_then(|(family, number)| Some((family.to_owned(), number.parse::<u64>().ok()?)));
-        let Some((family, from)) = document["format"].as_str().and_then(number) else { continue };
-        let Some((_, newest)) = newest_format(&format!("{family}/{from}")).and_then(number) else { continue };
-        for later in from + 1..=newest {
-            document["format"] = json!(format!("{family}/{later}"));
-            documents.insert(path.clone(), serde_json::to_vec(&document).map_err(|error| format!("{path}: {error}"))?);
-            if let Ok(project) = decode_pruned(documents, restored) {
-                return Ok(project);
+    let originals: Vec<(String, Vec<u8>)> = mixed.iter().filter_map(|path| Some((path.clone(), documents.get(path)?.clone()))).collect();
+    let mut error = first.clone();
+    let mut settled = BTreeSet::new();
+    'next: loop {
+        for (path, original) in &originals {
+            if settled.contains(path) || !names_document(&error, path, original) {
+                continue;
             }
+            let Ok(mut document) = serde_json::from_slice::<Value>(original) else { continue };
+            for format in other_formats(document["format"].as_str().unwrap_or_default()) {
+                document["format"] = json!(format);
+                documents.insert(path.clone(), serde_json::to_vec(&document).map_err(|failure| format!("{path}: {failure}"))?);
+                match decode_pruned(documents, restored) {
+                    Ok(project) => return Ok(project),
+                    Err(next) if !names_document(&next, path, original) => {
+                        settled.insert(path.clone());
+                        error = next;
+                        continue 'next;
+                    }
+                    Err(_) => {}
+                }
+            }
+            documents.insert(path.clone(), original.clone());
         }
-        documents.insert(path.clone(), original);
+        break;
+    }
+    for (path, original) in originals {
+        documents.insert(path, original);
     }
     Err(first)
+}
+
+/// Whether `error` is about the document at `path`, whose bytes are `bytes`: it names the
+/// document's file, such as `board.json`, or its kind of format, such as `pcbcraft-project/`.
+fn names_document(error: &str, path: &str, bytes: &[u8]) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let family = serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|document| document["format"].as_str().and_then(|format| format.split_once('/')).map(|(family, _)| format!("{family}/")));
+    error.contains(file) || family.is_some_and(|family| error.contains(&family))
+}
+
+/// The formats of the kind of `format` that this version writes, other than `format` itself:
+/// the later ones in ascending order, then the earlier ones in descending order. Empty for a
+/// tag without a number or of another kind than the project, instances, sheet and board
+/// documents.
+fn other_formats(format: &str) -> Vec<String> {
+    let number = |tag: &str| tag.rsplit_once('/').and_then(|(family, number)| Some((family.to_owned(), number.parse::<u64>().ok()?)));
+    let (Some((family, from)), Some((_, newest)), Some((_, oldest))) =
+        (number(format), newest_format(format).and_then(number), oldest_written_format(format).and_then(number))
+    else {
+        return Vec::new();
+    };
+    (from + 1..=newest).chain((oldest..from).rev()).map(|number| format!("{family}/{number}")).collect()
 }
 
 /// Collect `library/name.rN` of every record that pins a library item: a placed symbol or

@@ -401,3 +401,102 @@ fn additions_that_need_a_later_format_together_are_merged() {
     assert_eq!(zones.len(), 2);
     assert!(zones.iter().any(|zone| zone.options.min_width_nm == 150_000) && zones.iter().any(|zone| zone.layers.len() == 2), "{zones:?}");
 }
+
+/// The format of the first sheet document.
+fn sheet_format(documents: &Documents) -> Value {
+    parse(documents).unwrap().into_iter().find(|(path, _)| path.starts_with("sheets/")).unwrap().1["format"].clone()
+}
+
+/// Draw a free-ended wire away from the base's parts and return its ID.
+fn free_wire(session: &mut Session) -> String {
+    let at = |x: i64| json!({"x_nm":x * crate::schematic::GRID_NM,"y_nm":20 * crate::schematic::GRID_NM});
+    apply(session, crate::DRAW_WIRE, json!({"from":at(0),"to":at(10),"bends":[],"auto_heal":false}));
+    session.project().unwrap().wires().last().unwrap().id()
+}
+
+/// Lock or unlock one wire.
+fn lock_wire(session: &mut Session, wire: &str, locked: bool) {
+    apply(session, crate::wire::lock::SET_WIRES_LOCKED, json!({"items":{"symbols":[],"wires":[wire]},"locked":locked}));
+}
+
+/// Place a line drawing on the active sheet and return its ID.
+fn drawing(session: &mut Session) -> String {
+    let sheet = session.project().unwrap().sheet_target();
+    let at = |x: i64| json!({"x_nm":x * crate::schematic::GRID_NM,"y_nm":0});
+    apply(session, crate::sheet_graphics::ADD, json!({"sheet":sheet.id(),"shape":{"kind":"line","points":[at(0), at(3)]}}));
+    let graphics = session.project().unwrap().for_sheet(sheet).unwrap().inspect_schematic()["graphics"].clone();
+    graphics.as_array().and_then(|graphics| graphics.last()).unwrap()["id"].as_str().unwrap().to_owned()
+}
+
+/// The base sheet holds a drawing and a locked wire (sheet format 20). One copy deletes the
+/// drawing (format 12) and the other unlocks the wire (format 18). Neither format holds the
+/// merged sheet, which has neither feature, so the merge opens it under the plain sheet format,
+/// earlier than both, and keeps both edits.
+#[test]
+fn removals_that_need_an_earlier_format_together_are_merged() {
+    let plain = edited(&base(), |session| {
+        free_wire(session);
+    });
+    let mut wire = String::new();
+    let mut graphic = String::new();
+    let base = edited(&plain, |session| {
+        wire = session.project().unwrap().wires().last().unwrap().id();
+        lock_wire(session, &wire, true);
+        graphic = drawing(session);
+    });
+    let ours = edited(&base, |session| {
+        let sheet = session.project().unwrap().sheet_target();
+        apply(session, crate::sheet_graphics::DELETE, json!({"sheet":sheet.id(),"id":graphic}));
+    });
+    let theirs = edited(&base, |session| lock_wire(session, &wire, false));
+    assert_eq!(
+        (sheet_format(&base), sheet_format(&ours), sheet_format(&theirs)),
+        (json!("pcbcraft-sheet/20"), json!("pcbcraft-sheet/12"), json!("pcbcraft-sheet/18"))
+    );
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(sheet_format(&merged.documents), sheet_format(&plain));
+    let project = decode_documents(&merged.documents).unwrap();
+    let sheet = project.sheet_target();
+    assert!(project.wires().iter().all(|wire| !wire.locked()));
+    assert!(project.for_sheet(sheet).unwrap().inspect_schematic()["graphics"].as_array().is_none_or(Vec::is_empty));
+}
+
+/// Each copy edits the board and a sheet: one adds a zone minimum width and a sheet drawing
+/// (board format 69, sheet format 18), the other a zone on both copper layers and a wire lock
+/// (board format 70, sheet format 12). The merged records need board format 75 and sheet
+/// format 20 together, and the merge finds that combination.
+#[test]
+fn several_documents_that_need_other_formats_are_merged() {
+    use crate::persistence::{MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT};
+    let base = edited(&base(), |session| {
+        free_wire(session);
+    });
+    let ours = edited(&base, |session| {
+        let id = add_zone(session, false, 0);
+        let zone = session.project().unwrap().board.zones.iter().find(|zone| zone.id == id).unwrap().clone();
+        let options = crate::board::zones::Options { min_width_nm: 150_000, ..zone.options.clone() };
+        apply(session, crate::board::zones::SET_ZONE, json!({"zone":id,"options":options}));
+        drawing(session);
+    });
+    let theirs = edited(&base, |session| {
+        add_zone(session, true, 10_000_000);
+        let wire = session.project().unwrap().wires().last().unwrap().id();
+        lock_wire(session, &wire, true);
+    });
+    let format = |documents: &Documents| board(&parse(documents).unwrap()).unwrap()["format"].clone();
+    assert_eq!(
+        (format(&ours), format(&theirs), sheet_format(&ours), sheet_format(&theirs)),
+        (json!(ZONE_MIN_WIDTH_BOARD_FORMAT), json!(MULTI_LAYER_ZONE_BOARD_FORMAT), json!("pcbcraft-sheet/18"), json!("pcbcraft-sheet/12"))
+    );
+    let merged = merge(&base, &ours, &theirs, None).unwrap();
+    assert_eq!(
+        (format(&merged.documents), sheet_format(&merged.documents)),
+        (json!(MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT), json!("pcbcraft-sheet/20"))
+    );
+    let project = decode_documents(&merged.documents).unwrap();
+    assert_eq!(project.board.zones.len(), 2);
+    assert!(project.wires().iter().any(|wire| wire.locked()));
+    assert!(
+        project.for_sheet(project.sheet_target()).unwrap().inspect_schematic()["graphics"].as_array().is_some_and(|graphics| graphics.len() == 1)
+    );
+}
