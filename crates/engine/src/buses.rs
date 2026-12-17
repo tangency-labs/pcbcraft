@@ -277,6 +277,10 @@ pub struct EntryState {
     /// order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// Every name on the nets its wire end touches, in ascending order, whatever its status: what
+    /// a waiver of its finding depends on beside its bus. Not part of the inspected result.
+    #[serde(skip)]
+    pub wire_names: Vec<String>,
 }
 
 /// Every bus group and entry assignment on one sheet, worked out from one snapshot.
@@ -327,7 +331,7 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
 /// the bus members or labels. The count of names comes first, so moving a name from one list to
 /// the other gives another circuit even when the joined lists are the same.
 pub(crate) fn waiver_circuit(names: &[String], carried: Vec<String>) -> Vec<String> {
-    std::iter::once(names.len().to_string()).chain(names.iter().cloned()).chain(carried).collect()
+    waivers::counted(names, carried)
 }
 
 impl Project {
@@ -488,7 +492,19 @@ impl Project {
                     status: EntryStatus::Connected,
                     member: None,
                     names: Vec::new(),
+                    wire_names: Vec::new(),
                 };
+                // The wire side first, so that every status records the names a waiver depends on.
+                let ends: Vec<WireEndpoint> = routes
+                    .iter()
+                    .filter(|(_, route)| wire::path_contains_point(route, end))
+                    .map(|(first, _)| *first)
+                    .chain(contacts.iter().filter(|(_, at)| *at == end).map(|(contact, _)| *contact))
+                    .collect();
+                let connected = !ends.is_empty();
+                let nets: BTreeSet<usize> = ends.into_iter().filter_map(net_of).collect();
+                let names: BTreeSet<String> = nets.iter().flat_map(|&net| graph.net_names(net).iter().cloned()).collect();
+                state.wire_names = names.iter().cloned().collect();
                 let on = touching(entry.at);
                 let group = match on.as_slice() {
                     [] => {
@@ -502,18 +518,10 @@ impl Project {
                     }
                 };
                 state.group = Some(group);
-                let ends: Vec<WireEndpoint> = routes
-                    .iter()
-                    .filter(|(_, route)| wire::path_contains_point(route, end))
-                    .map(|(first, _)| *first)
-                    .chain(contacts.iter().filter(|(_, at)| *at == end).map(|(contact, _)| *contact))
-                    .collect();
-                if ends.is_empty() {
+                if !connected {
                     state.status = EntryStatus::Unconnected;
                     return state;
                 }
-                let nets: BTreeSet<usize> = ends.into_iter().filter_map(net_of).collect();
-                let names: BTreeSet<String> = nets.iter().flat_map(|&net| graph.net_names(net).iter().cloned()).collect();
                 // Touching several nets, the entry reaches no single member, whatever they carry.
                 if nets.len() > 1 {
                     state.status = EntryStatus::SeveralNets;
@@ -635,7 +643,12 @@ impl Project {
             for entry in analysis.entries {
                 let Some((rule, severity)) = entry.status.finding() else { continue };
                 let at = if matches!(entry.status, EntryStatus::OffBus | EntryStatus::SeveralBuses) { entry.at } else { entry.wire_end };
-                let members = || entry.group.and_then(|group| analysis.groups.get(group)).map(|group| group.members.clone()).unwrap_or_default();
+                // The wire's names and the bus members, each list counted so neither can pass for the other.
+                let wire_names = entry.wire_names.clone();
+                let members = || {
+                    let members = entry.group.and_then(|group| analysis.groups.get(group)).map(|group| group.members.clone()).unwrap_or_default();
+                    waiver_circuit(&wire_names, members)
+                };
                 add(
                     Finding { key: format!("{rule}/{}", entry.id), rule, severity, sheet: sheet.target, object: entry.id, at, names: entry.names },
                     &members,

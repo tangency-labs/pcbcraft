@@ -544,7 +544,8 @@ impl Encoder {
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
     /// drawings, rotation, active footprint and designator locks, test-point marks, board relations,
     /// occurrence IDs, sheet paper, sheet drawings, net classes, part groups, buses and bus
-    /// entries require split documents or an archive; refuse loss.
+    /// entries, simulation setups, ERC waivers, voltage rating rules, page references and binary
+    /// assets require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
         if project.sheets.iter().any(|sheet| !sheet.buses.is_empty() || !sheet.bus_entries.is_empty()) {
             return Err("legacy single-file encoding cannot represent buses or bus entries; use split documents or a packed archive".into());

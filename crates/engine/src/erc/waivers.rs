@@ -153,6 +153,12 @@ impl<'a> Screen<'a> {
     }
 }
 
+/// Join two lists of a circuit description, the first preceded by its length, so that moving an
+/// item from one list to the other gives another circuit even when the joined lists are the same.
+pub(crate) fn counted(first: &[String], second: Vec<String>) -> Vec<String> {
+    std::iter::once(first.len().to_string()).chain(first.iter().cloned()).chain(second).collect()
+}
+
 /// Condense the parts of a circuit description. Each part counts with its length, so moving text
 /// from one part to the next gives another fingerprint.
 pub(crate) fn fingerprint(circuit: &[String]) -> String {
@@ -239,7 +245,9 @@ impl Session {
         let finding = finding_param(params)?;
         let project = self.open_project()?;
         if !project.supports_pin_function_storage() {
-            return Err(CommandError::InvalidParams("ERC waivers require current project storage.".into()));
+            return Err(CommandError::InvalidParams(
+                "ERC waivers require current project storage. Save the project to adopt it, then try again.".into(),
+            ));
         }
         let mut screen = Screen { probe: Some(&finding), ..Screen::default() };
         for rule in super::rules() {

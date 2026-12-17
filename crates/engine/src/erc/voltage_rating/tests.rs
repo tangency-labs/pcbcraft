@@ -101,6 +101,8 @@ fn declare(session: &mut Session, name: &str, volts: &str, basis: &str, referenc
     apply(session, intent::SET, json!({"version":1,"target":target,"intent":{"working_voltage":voltage}})).unwrap();
 }
 
+/// A working voltage declaration: `None` measures it against Earth, `Some(name)` against the
+/// persistent address of the named net.
 fn voltage(session: &Session, volts: &str, basis: &str, reference: Option<&str>) -> Json {
     let reference = reference.map_or(json!({"kind":"earth"}), |name| json!({"kind":"net","address":net(session, name)}));
     json!({"magnitude":{"value":volts,"unit":"V"},"basis":basis,"reference":reference})
@@ -360,4 +362,14 @@ fn a_part_over_its_limit_keeps_its_unknown_pair() {
     let within = compare(volts("63"), 100, &[(0, &high), (1, &ground), (2, &floating)]).unwrap_err();
     assert_eq!(within, (Reason::VoltageUnknown, vec![0, 2]));
     assert!(compare(volts("6.3"), 100, &[(0, &high), (1, &ground)]).unwrap().unknown.is_none());
+}
+
+/// A derated limit keeps the fraction of a quantum that the percentage leaves, and a whole limit
+/// reads as before.
+#[test]
+fn a_derated_limit_is_exact() {
+    let rating = super::quanta("6.300000000000000001").unwrap();
+    assert_eq!(super::hundredths(rating * 50), "3.1500000000000000005");
+    assert_eq!(super::hundredths(super::quanta("6.3").unwrap() * 50), "3.15");
+    assert_eq!(super::hundredths(-150), "-0.0000000000000000015");
 }
