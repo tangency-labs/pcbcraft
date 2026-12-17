@@ -105,30 +105,8 @@ done
 
 
 # ---- signing helpers ---------------------------------------------------------------------------
-sign() {
-  local ts=(--timestamp)
-  [ "$IDENTITY" = "-" ] && ts=(--timestamp=none)
-  local kc=()
-  [ -n "${MACOS_KEYCHAIN:-}" ] && kc=(--keychain "$MACOS_KEYCHAIN")
-  codesign --force --sign "$IDENTITY" ${kc[@]+"${kc[@]}"} "${ts[@]}" "$@"
-}
-
-notarize() {
-  local file="$1" out id status
-  echo "==> notarizing $(basename "$file") (this can take a few minutes)"
-  out="$(xcrun notarytool submit "$file" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
-    --team-id "$APPLE_TEAM_ID" --wait --timeout 1h --output-format json)" || true
-  echo "$out"
-  id="$(printf '%s' "$out" | plutil -extract id raw -o - - 2>/dev/null || true)"
-  status="$(printf '%s' "$out" | plutil -extract status raw -o - - 2>/dev/null || true)"
-  if [ "$status" != "Accepted" ]; then
-    if [ -n "$id" ]; then
-      xcrun notarytool log "$id" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" || true
-    fi
-    echo "error: notarization of $(basename "$file") failed (status: ${status:-unknown})" >&2
-    exit 1
-  fi
-}
+# shellcheck source=packaging/macos/signing.sh
+. "$HERE/signing.sh"
 
 # hdiutil attaches a device while working, which can briefly fail with "Resource busy" in CI.
 hdiutil_retry() {
@@ -203,18 +181,6 @@ if [ "$NOTARIZE" = 1 ]; then
   xcrun stapler staple "$DMG"
   xcrun stapler validate "$DMG"
   spctl --assess --type open --context context:primary-signature -vvv "$DMG"
-fi
-
-# The standalone CLI is outside the signed app. Only export the exact ZIP Apple accepted.
-if [ -n "${PCBCRAFT_STANDALONE_CLI:-}" ] && [ "$NOTARIZE" = 1 ]; then
-  cli="$PCBCRAFT_STANDALONE_CLI/pcbcraft-cli"
-  archive="$(basename "$PCBCRAFT_STANDALONE_CLI").zip"
-  sign --options runtime --identifier "$APP_ID.cli" "$cli"
-  codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$cli"
-  ditto -c -k --keepParent "$PCBCRAFT_STANDALONE_CLI" "$WORK/$archive"
-  notarize "$WORK/$archive"
-  spctl --assess --type execute --verbose "$cli"
-  mv "$WORK/$archive" "$DIST/$archive"
 fi
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "signing=$SIGNING" >>"$GITHUB_OUTPUT"; fi

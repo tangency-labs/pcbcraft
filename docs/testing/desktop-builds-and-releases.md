@@ -19,6 +19,9 @@ installation without the editor, download the separate archive ending in
 is available only when Developer ID signing and notarization succeed for the
 CLI itself. For ad-hoc builds, use the CLI inside the app bundle. Extract
 standalone archives to their own directory to keep the two commands separate.
+If a Windows supervisor disallows nested jobs, use the standalone CLI so the
+supervisor controls the process doing the work directly. On macOS a failed
+standalone signing or notarization check omits only the optional ZIP.
 
 Linux packaging strips the staged binaries and keeps the original Cargo outputs
 intact. The desktop workflow retains matching Linux symbols in a separate

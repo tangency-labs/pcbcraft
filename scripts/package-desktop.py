@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
@@ -31,8 +32,8 @@ REPO_NOTICES = (
 )
 
 
-def command(*args, capture=False, env=None):
-    return subprocess.run(args, cwd=ROOT, check=True, text=True, capture_output=capture, env=env).stdout
+def command(*args, capture=False, env=None, timeout=None):
+    return subprocess.run(args, cwd=ROOT, check=True, text=True, capture_output=capture, env=env, timeout=timeout).stdout
 
 
 def native_dependencies(target, programs=PROGRAMS):
@@ -152,17 +153,33 @@ def smoke_cancellation(cli, work):
             reader.join(timeout=10)
 
 
-def package_macos(work, artifacts, resources, desktop, launcher, standalone):
+def package_macos(work, artifacts, resources, desktop, launcher):
     """Use the existing signed bundle and DMG pipeline with the generated preview resources."""
     target_dir = work / "macos"
     binaries = target_dir / TARGETS["macos-aarch64"] / "release"
     binaries.mkdir(parents=True)
     for binary in (desktop, launcher):
         (binaries / binary.name).symlink_to(binary)
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), DIST=str(artifacts), PCBCRAFT_PACKAGE_RESOURCES=str(resources),
-               PCBCRAFT_STANDALONE_CLI=str(standalone))
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), DIST=str(artifacts), PCBCRAFT_PACKAGE_RESOURCES=str(resources))
     command("bash", "packaging/macos/package.sh", "--arch", "aarch64", "--skip-build", env=env)
     return target_dir / "macos-package/dmg/PCBCraft.app/Contents/MacOS/pcbcraft-cli"
+
+
+def optional_macos_cli(work, artifacts, resources, cli, standalone, version):
+    """Publish only the accepted standalone ZIP. Its failure must leave the verified DMG intact."""
+    if os.environ.get("MACOS_SIGN_IDENTITY", "-") in ("", "-") or not all(
+        os.environ.get(key) for key in ("APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID")
+    ):
+        return
+    try:
+        shutil.copytree(resources, standalone)
+        shutil.copy2(cli, standalone / cli.name)
+        archive = work / (standalone.name + ".zip")
+        command("bash", "packaging/macos/package-cli.sh", standalone, archive, timeout=360)
+        smoke_cli(standalone / cli.name, version, work)
+        archive.rename(artifacts / archive.name)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Warning: omitting optional macOS CLI archive. {error}", file=sys.stderr)
 
 
 def package_linux(artifacts, resources, portable, version):
@@ -246,17 +263,16 @@ def package(platform, bin_dir, output):
         launcher = bin_dir / ("pcbcraft-cli-bundle" + suffix)
         standalone = work / (stem + "-cli")
         archive_format = "zip" if suffix else "gztar"
-        shutil.copytree(resources, standalone)
-        shutil.copy2(cli, standalone / cli.name)
-        if platform.startswith("linux-"):
-            command("strip", "--strip-all", standalone / cli.name)
-        smoke_cli(standalone / cli.name, version, work)
-
         if platform.startswith("macos-"):
-            # Only the macOS signing pipeline may publish a standalone executable.
-            signed_cli = package_macos(work, artifacts, resources, desktop, launcher, standalone)
+            signed_cli = package_macos(work, artifacts, resources, desktop, launcher)
             smoke_cli(signed_cli, version, work)
+            optional_macos_cli(work, artifacts, resources, cli, standalone, version)
         else:
+            shutil.copytree(resources, standalone)
+            shutil.copy2(cli, standalone / cli.name)
+            if platform.startswith("linux-"):
+                command("strip", "--strip-all", standalone / cli.name)
+            smoke_cli(standalone / cli.name, version, work)
             shutil.make_archive(str(artifacts / standalone.name), archive_format, work, standalone.name)
             portable = work / stem
             shutil.copytree(resources, portable)

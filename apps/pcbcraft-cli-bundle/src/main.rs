@@ -69,8 +69,8 @@ mod windows {
     fn bind_lifetime() -> io::Result<()> {
         let mut limits = win32job::ExtendedLimitInfo::default();
         limits.limit_kill_on_job_close();
-        let job = win32job::Job::create_with_limit_info(&limits).map_err(io::Error::other)?;
-        job.assign_current_process().map_err(io::Error::other)?;
+        let job = win32job::Job::create_with_limit_info(&limits).map_err(io::Error::from)?;
+        job.assign_current_process().map_err(io::Error::from)?;
         let _ = job.into_handle();
         Ok(())
     }
@@ -78,7 +78,11 @@ mod windows {
     /// Drain terminal output before exiting. Console input can still be blocked after the
     /// child has exited, so never wait for its reader or consume input for non-MCP commands.
     pub(super) fn launch(mut editor: Command) -> io::Result<()> {
-        bind_lifetime()?;
+        // A supervisor can prohibit nested jobs. Never silently launch an orphanable editor.
+        if let Err(error) = bind_lifetime() {
+            eprintln!("Cannot supervise the bundled CLI ({error}). Use the standalone Windows -cli.zip in restricted environments.");
+            std::process::exit(1);
+        }
         let mut child = editor.stdin(handle(io::stdin())).stdout(handle(io::stdout())).stderr(handle(io::stderr())).spawn()?;
         if let Some(mut input) = child.stdin.take()
             && super::reads_console(std::env::args_os().skip(1))
