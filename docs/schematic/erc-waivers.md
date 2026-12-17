@@ -37,7 +37,9 @@ A stale waiver has one of these statuses:
 | `changed` | The circuit changed, so the finding counts again. Waive it again to accept it as it is now. |
 | `not_found` | The check no longer has this finding. If the finding comes back with the same circuit, the waiver applies again. |
 
-Parts listed as not checked for their voltage rating are not findings and cannot be waived.
+Parts listed as not checked for their voltage rating are not findings and cannot be waived. A part
+can also have an over-limit finding for the nets that could be compared. That finding can be
+waived, and the part stays listed as not checked for the nets that could not.
 
 ## Commands
 
@@ -57,9 +59,11 @@ For a bus finding, add `sheet` with the sheet's UUID from the finding.
 `schematic.run_erc` leaves waived findings out of every rule's list and counts. It lists them in
 `waived`, each with its `id`, `reason` and the `finding`, and stale waivers in `stale_waivers`,
 each with its `status` and `waiver`. Both lists are omitted when empty. `pcbcraft-cli check` uses
-the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs one rule
-on its own and ignores waivers, so it still reports a waived no-connect finding. Use it when a
-decision must ignore waivers, and `schematic.run_erc` when accepted findings should not count.
+the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs only the
+no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
+decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
+hierarchy or voltage rating rules. For a count of every rule that ignores waivers, use
+`schematic.run_erc` and add the entries in `waived` to `total_findings`.
 
 In the ERC dialog, live MCP clients can use these targets, where `KEY` is the finding's key. For a
 bus finding, `@` and the sheet's UUID follow the key.
