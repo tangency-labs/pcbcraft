@@ -37,7 +37,8 @@ Without either option, a project without a board is checked by ERC alone, and
 the summary says so. Asking for `--drc` on such a project fails with status 1,
 alone or with `--erc`.
 
-The summary prints the first 50 findings of each check. The JSON report has:
+The summary prints the first 50 findings of each check, and counts on a line of
+its own the ERC findings that the JSON report leaves out too. The JSON report has:
 
 - `format` (`pcbcraft-check/1`), `pcbcraft` (the program's version) and `project`;
 - `fail_on`, `failed`, and the total number of `errors` and `warnings`;
