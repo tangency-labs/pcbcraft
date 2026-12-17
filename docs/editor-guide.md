@@ -1047,7 +1047,8 @@ Select the laid-out parts with their tracks and vias, choose the blocks in the f
 **Copy Layout**. In each block, the part with the most pads stays in place, so put that part
 where you want the block first. Parts that only shared supplies connect, such as
 decoupling capacitors, are matched by their place in the schematic; clear the checkbox if the
-drawing misleads. The form lists parts without a match, which stay where they are, and any clearance errors the copy would make. The whole copy is one undo step. See
+drawing misleads. The form lists parts without a match, which stay where they are, parts outside the
+chosen blocks that driving dimensions move along, and any clearance errors the copy would make. The whole copy is one undo step. See
 [Match repeated blocks](pcb/match-repeated-blocks.md#copy-the-layout). With one footprint
 selected, Properties edits its **X**, **Y** and
 **Rotation** exactly (in the display units and whole degrees) and switches its **Side**

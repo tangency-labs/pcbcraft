@@ -125,8 +125,8 @@ fn blocks(reply: &Value) -> Vec<Block> {
         .collect()
 }
 
-/// What a dry run's reply says about the copy: what changes, what is left out, and what needs a
-/// look afterwards. Blocks that already match are called done only when nothing was left out.
+/// What a dry run's reply says about the copy: what changes, including parts that dimensions
+/// move outside the chosen blocks, what is left out, and what needs a look afterwards. Blocks that already match are called done only when nothing was left out.
 fn summary(reply: &Value) -> Vec<String> {
     let layout = &reply["block_layout"];
     let count = |value: &Value| value.as_u64().unwrap_or_default();
@@ -146,6 +146,10 @@ fn summary(reply: &Value) -> Vec<String> {
             lines.push(text(count));
         }
     };
+    // Parts outside the chosen blocks can move too, so they are named before the copy.
+    let followed = layout["followed"]["footprints"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let followed = names(followed.iter().filter_map(|part| part["reference"].as_str()));
+    note(&layout["followed"]["count"], &|n| format!("Dimensions also move {}: {followed}", counted(n, "part", "parts")));
     note(&layout["removed"]["count"], &|n| format!("Deletes {}.", counted(n, "track or via", "tracks and vias")));
     note(&layout["skipped_copper"]["count"], &|n| {
         format!("Leaves out {} on nets the blocks do not match.", counted(n, "track or via", "tracks and vias"))
@@ -370,6 +374,9 @@ mod tests {
             assert_eq!(lines_shown.len(), lines);
             assert_eq!(lines_shown[lines - 1], "Vias kept where the copy has another size, protection or chosen net: 2");
         }
+        let followed = json!({"block_layout":{"changed":true,"moved":{"count":2},"added":{"tracks":0,"arcs":0,"vias":0},
+            "followed":{"count":1,"footprints":[{"footprint":"footprint-9","reference":"R7"}]}}});
+        assert_eq!(summary(&followed)[1], "Dimensions also move 1 part: R7");
         let left_out = json!({"block_layout":{"changed":false,"skipped_copper":{"count":1}}});
         assert_eq!(summary(&left_out), ["Leaves out 1 track or via on nets the blocks do not match."]);
     }
