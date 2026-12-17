@@ -16,29 +16,37 @@ of NVIDIA's USD BRep. PCBcraft uses these crates from it:
 
 | Crate | Job |
 | --- | --- |
-| `solidcore` | B-rep solids (already in `Cargo.lock` through the Craft UI crates) |
+| `solidcore` | B-rep solids |
 | `solidcore-ops` | Modelling calls on kernel bodies: primitives, copies and transforms, record conversion, bounding boxes, assembly placement matrices, the session's panic guard |
 | `solidcore-record` | The product structure of a STEP file: parts, assemblies, occurrences and their placements, in millimetres |
 | `solidcore-convert` | Private planar profile conversion |
 | `solidcore-tess` | Display triangulation for analytic zone fill and the derived substrate body |
 | `solidcore-step` | STEP read (AP203, AP214 and AP242 geometry and topology, units) and AP242 write with products, names and colours |
 
-They come from `https://github.com/tangency-labs/solidcraft.git` at
-`de3c68956eebed3aa0ac0ba26e91492fa6adaea8`, the revision the workspace already
-pins for the Craft UI crates. `solidcore` is developed in that repository's
-`solidcore/` folder; `tangency-labs/solidcore` is a read-only mirror of it.
-Taking the crates from the mirror would put a second copy of the kernel in the
-build with types that do not match, and would need another `allow-git` entry in
-`deny.toml`.
+PCBcraft's geometry adapter pins all six kernel crates to
+[SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09`, together with the shared UI and
+renderer dependencies. The release includes the earlier `f8c2d0d` short-edge
+planar-face fix used during copper clearance subtraction. The former split UI
+and kernel pins are no longer needed, so viewport and geometry adapters resolve
+one set of kernel crates. SolidCore is developed in SolidCraft's `solidcore/`
+folder and mirrored to `tangency-labs/solidcore`.
+
+The v0.62.0 kernel includes the upstream
+[round-face STEP import fix](https://github.com/tangency-labs/solidcraft/pull/30063).
+It corrects seam handling when a round face starts a tiny angle off its reference
+frame, a case upstream reports could lose the curved face or require repair.
+The library model preview already calls this adapter's STEP reader, so it uses
+the updated implementation. This does not add SolidCraft's broader exchange
+application or its other import formats to PCBcraft.
 
 STEP transform composition uses the upstream correction from
 [SolidCraft #17776](https://github.com/tangency-labs/solidcraft/pull/17776), which the
 pinned revision includes; the earlier local `solidcore-ops` backport has been removed.
 
-The pin moves only with the workspace's SolidCraft revision. A bump is its own
-change that re-runs the qualification below and lists the kernel changes since
-the previous pin. When the kernel crates are published on crates.io, they move
-to exact crates.io versions.
+Re-run the qualification below when the kernel pin changes. Before moving
+to a tagged revision, replay the short-edge face case and verify a full zone
+refill. Pin all six kernel crates together so their types agree.
 
 Alternatives considered:
 
@@ -57,7 +65,7 @@ Alternatives considered:
 `pcbcraft-geometry` owns the modelling, planar record/conversion and STEP
 adapters. `pcbcraft-engine` uses its kernel-neutral planar API for derived zone
 fill and analytic zone diagnostics; kernel types remain private to geometry.
-The existing UI toolkit's SolidCore dependency remains separate from this boundary.
+The UI toolkit shares the same dependency revision; that does not expose kernel types through PCBcraft's geometry API.
 
 - **Kernel-neutral API.** Callers use `Body`, `BoundingBox`, `Transform`, `Placement`,
   `StepRead`, `RefusedItem`, `planar::Regions`, `ErrorCode` and `GeometryError`, so a
@@ -95,18 +103,21 @@ The existing UI toolkit's SolidCore dependency remains separate from this bounda
 the solid-body adapter. It uses the centre lines of Board
 Outline drawings, mapped into the board/1 frame described below. Open paths can join only at exactly
 coincident endpoints. Nested contours alternate material and void regardless of
-winding; crossings, touches and unfinished contours are refused. Round through
-pad and via drills are removed at their resolved board centres, using drill
-rather than copper-land diameters. Circular footprint non-plated holes are removed
-at their resolved board centres using their finished diameters. This does not
-infer slots, which the board document cannot yet represent.
+winding; crossings, touches and unfinished contours are refused. Board Outline
+drawings with circular-arc edges are refused with `invalid_params` by both
+exact and display substrate generation; graphics on other layers are not
+substrate inputs. Round through pad and via drills are removed at their resolved
+board centres, using drill rather than copper-land diameters. Circular footprint
+non-plated holes are removed at their resolved board centres using their
+finished diameters. The substrate uses the placed profiles of both plated and
+non-plated through slots.
 
 The solid is in the shared board/1 frame: the origin at board zero, +X along
 board X, +Y along board −Y, and Z = 0 at the finished top surface. The body spans
 −t..0, where t is the stackup's declared nominal finished thickness, not its
 minimum or the sum of stock plies. If there is no finished thickness
 declaration, the result carries the explicit nominal fallback of 1.6 mm. The solid and its optional triangle mesh are derived memory objects;
-no document, undo history, file format, viewport or STEP output changes. On a
+no document, undo history, file format, viewport or STEP output changes. The [headless 3D board snapshot renderer](../pcb/board-3d-view.md) draws this solid without changing it. On a
 build without the optional browser kernel, valid substrate inputs return
 `kernel_unavailable`.
 
@@ -178,6 +189,26 @@ Error codes are stable snake_case names that MCP and CLI replies can carry:
 | `kernel_internal` | The kernel panicked; the panic was caught |
 
 ## Qualification
+
+### v0.62.0 follow-up
+
+The release update passed the 100 geometry tests, 19 saved STEP cases,
+standalone board STEP diagnostic and optional WebAssembly kernel compilation.
+The app's 2,465 tests passed without rewriting 3D snapshots, and its hardware
+board-rendering oracle passed. See the
+[source fingerprints, raw results and replay limits](../../tools/performance/baselines/solidcraft-062/README.md).
+
+### v0.61.0 consolidation
+
+The unified release passed all 100 geometry tests and 19 saved STEP cases,
+including the short-edge/zone-clearance regression and existing transform,
+round-trip and refusal checks. The engine suite (3,680 tests) and app suite
+(2,465 tests) passed, covering fill and model previews; committed 3D snapshots
+were not rewritten. The WebAssembly kernel build also passed. The small saved
+STEP replay and its limitations are recorded in
+[the migration evidence](../../tools/performance/baselines/solidcraft-061/README.md).
+
+### Initial qualification
 
 At SolidCraft revision `73bdb6c`. This table records the initial native 3D/STEP
 qualification, before the engine adopted the planar adapter. Its dependency counts
@@ -354,8 +385,7 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
 
 ## Planar adapter for zone fill
 
-For #232 I selected the existing pin's planar geometry instead of adding
-`i_overlay`. `planar::Regions` holds immutable material regions and holes behind
+The planar adapter introduced for #232 uses SolidCore profiles for material and holes. `planar::Regions` holds immutable material regions and holes behind
 an opaque API. Input polygons and circle diameters use integer nanometres,
 including odd diameters with half-nanometre radii. Derived lines, arcs and
 free-form intersections retain their kernel precision through repeated operations;
@@ -372,13 +402,23 @@ coordinate limit. Independently enclosed and separated loops can be assembled
 into one face with up to 32,768 segments in total. The kernel still validates each
 loop, and worker transport and display meshing retain their own bounds.
 
-Boolean call recipes adapt `solidcore-ops/src/prism.rs` at the pin, using the
+SolidCore Boolean call recipes adapt `solidcore-ops/src/prism.rs` at the pin, using the
 kernel's own profile conversion, planar-face construction, Boolean and region
 reader. Each operation owns a fresh kernel and temporary bodies; it does not
 use or configure the process-global ops session, so planar calculation cannot
 change a later STEP operation's fix flags. Regions are joined in balanced rounds,
 with each region's own holes removed before joining separate material islands.
-No clipping or offset algorithm is implemented in PCBcraft.
+The adapter also clips line and circle boundaries directly in two dimensions as described below.
+
+For copper pours, the adapter intersects line and circular-arc segments with Cavalier
+Contours, splits them at crossings and uses material membership on either side to
+select the boundary of the result. A spatial index limits which cutter boundaries
+must be intersected. Subtracting the union of clearance cuts in one operation
+avoids repeatedly building and copying a solid body for the entire plane.
+The adapter checks loop closure, ownership and work limits before accepting a
+result. The solid kernel handles free-form curves and cases where the planar
+operation cannot establish the topology. Display triangles remain separate from
+the geometry used for clearance, connectivity and fabrication.
 
 Each immutable region value retains its prepared operand, including already
 constructed Boolean/union output. Clones share that disposable cache; separate
@@ -421,6 +461,7 @@ worker; cancellation terminates it immediately. The foreground validates the
 request fingerprint, geometry and display indices before publishing into the
 captured source slot. Source/session/view authority separately rejects obsolete
 completion. Native unwinding uses the existing guard; no hard native kernel-call
-timeout or process isolation is claimed. Gerber conversion remains #233 and must
-consume the same authoritative fill. See the [zone guide](../pcb/copper-zone-outlines.md)
+timeout or process isolation is claimed. Gerber output (#233) reads the same
+authoritative fill through `Regions::boundaries`, which reports each boundary as
+exact lines and circular arcs in nanometres without exposing kernel types. See the [zone guide](../pcb/copper-zone-outlines.md)
 for the supported board/rule/connection behavior.

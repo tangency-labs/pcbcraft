@@ -15,12 +15,12 @@ const SIDE: usize = 64;
 
 /// Build one pinned symbol through normal commands, then expand a synthetic in-memory native
 /// fixture in one pass. The production decoder validates every placement and stable ID.
-fn large_project() -> Arc<pcbcraft_engine::Project> {
+fn project_with_alternate(alternate: &str, placements: usize) -> Arc<pcbcraft_engine::Project> {
     let item = Item::new(Kind::Symbol).unwrap();
     let mut primitive = item.objects[&1].clone();
     let Primitive::Pin { name, alternates, .. } = &mut primitive else { panic!("expected starter pin") };
     *name = Some("GPIO".into());
-    *alternates = vec![AlternatePinFunction { name: "ADC_IN".into(), electrical_type: ElectricalType::Input }];
+    *alternates = vec![AlternatePinFunction { name: alternate.into(), electrical_type: ElectricalType::Input }];
     let mut editor = pcbcraft_engine::authoring::Session::new(item, false).unwrap();
     editor.execute(0, Action::Replace { object: 1, primitive }).unwrap();
     let manifest = publishing::new_library("large-fixture", "Synthetic fixture", "MIT OR Apache-2.0").unwrap();
@@ -35,7 +35,11 @@ fn large_project() -> Arc<pcbcraft_engine::Project> {
     let symbol = session.libraries().symbol(&item.library, &item.id, item.revision).unwrap();
     let digest = pcbcraft_engine::library::sources::symbol_digest(&symbol).unwrap();
     session.apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"library":item.library,"definition":item.id,"definition_revision":item.revision,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
-    let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    if placements == 1 {
+        return snapshot;
+    }
+    let mut docs = encode_documents(snapshot).unwrap();
     let mut entry: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
     let path = entry["sheets"][0]["file"].as_str().unwrap().to_owned();
     let mut sheet: Value = serde_json::from_slice(&docs[&path]).unwrap();
@@ -43,7 +47,7 @@ fn large_project() -> Arc<pcbcraft_engine::Project> {
     let symbol = sheet["symbols"][0].clone();
     let reference = component["reference"].as_str().unwrap();
     let prefix = reference.trim_end_matches(|c: char| c.is_ascii_digit());
-    for index in 1..SIDE * SIDE {
+    for index in 1..placements {
         let component_id = 2 * index + 1;
         let mut part = component.clone();
         part["id"] = json!(component_id);
@@ -60,7 +64,7 @@ fn large_project() -> Arc<pcbcraft_engine::Project> {
         placement["y_nm"] = json!(y);
         sheet["symbols"].as_array_mut().unwrap().push(placement);
     }
-    entry["numeric_id_high_water"] = json!(2 * SIDE * SIDE);
+    entry["numeric_id_high_water"] = json!(2 * placements);
     docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
     docs.insert(path, serde_json::to_vec(&sheet).unwrap());
     decode_documents(&docs).unwrap()
@@ -70,7 +74,7 @@ fn large_project() -> Arc<pcbcraft_engine::Project> {
 /// used to paint pin labels produces only one graphic list in a tightly clipped viewport.
 #[test]
 fn pin_functions_modal_and_canvas_project_one_visible_owner_in_large_sheet() {
-    let project = large_project();
+    let project = project_with_alternate("ADC_IN", SIDE * SIDE);
     assert_eq!(project.symbols().len(), SIDE * SIDE);
     let last = project.symbols().last().unwrap();
     let id = last.id();
@@ -113,7 +117,7 @@ fn pin_functions_modal_and_canvas_project_one_visible_owner_in_large_sheet() {
                 (symbol.position.x_nm - target.x_nm) as f32 / GRID_NM as f32,
                 (symbol.position.y_nm - target.y_nm) as f32 / GRID_NM as f32,
             );
-            crate::schematic_canvas::visible_symbol_graphics(project, symbol, center, visible)
+            crate::schematic_canvas::visible_symbol_graphics(&h.ctx, project, symbol, center, visible, 1.)
         })
         .collect();
     assert_eq!(projected.len(), 1);
@@ -122,4 +126,44 @@ fn pin_functions_modal_and_canvas_project_one_visible_owner_in_large_sheet() {
     };
     assert_eq!(names(&projected[0], "ADC_IN"), 1);
     assert_eq!(names(&projected[0], "GPIO"), 0);
+}
+
+/// A selected alternate can reach the viewport while the default drawing and even the
+/// expanded culling rectangle are disjoint. Measuring every candidate name once lets the
+/// same cached unit serve the placement before and after choosing the alternate.
+#[test]
+fn alternate_pin_name_keeps_the_symbol_drawn_at_the_canvas_edge() {
+    let alternate = "M".repeat(32);
+    let project = project_with_alternate(&alternate, 1);
+    let symbol = &project.symbols()[0];
+    let part = symbol.component_id();
+    let step = pcbcraft_chrome::theme::SCHEMATIC_GRID_SPACING;
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 200.));
+    let visible = rect.expand((step * 5.).max(pcbcraft_chrome::theme::SCHEMATIC_FIT_MARGIN));
+    let defaults = crate::schematic_canvas::grid_bounds(symbol.unit_definition(), 0, false);
+    let center = egui::pos2(visible.left() - defaults.right() * step - 1., rect.center().y);
+    assert!(center.x + defaults.right() * step < visible.left());
+
+    let ctx = egui::Context::default();
+    crate::schematic_canvas::UNTURNED_BOUNDS.set(0);
+    assert!(crate::schematic_canvas::visible_symbol_graphics(&ctx, &project, symbol, center, visible, step).is_some());
+
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    session
+        .apply(
+            pcbcraft_engine::pin_functions::SET,
+            &json!({"target":{"part":part,"terminal":"1"},"function":alternate,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let project = session.snapshot().unwrap();
+    let symbol = &project.symbols()[0];
+    let labels = crate::schematic_canvas::visible_symbol_graphics(&ctx, &project, symbol, center, visible, step).unwrap();
+    let ink = labels.into_iter().find_map(|shape| {
+        let Shape::Graphic(graphic) = shape else { return None };
+        matches!(&graphic.geometry, Geometry::Text { text, .. } if text == &alternate).then_some(graphic)
+    });
+    let right = ink.unwrap().paths().into_iter().flatten().map(|point| point.x_nm).max().unwrap();
+    assert!(center.x + right as f32 / GRID_NM as f32 * step > rect.left(), "the alternate name must reach beyond the margin into the canvas");
+    assert_eq!(crate::schematic_canvas::UNTURNED_BOUNDS.get(), 1);
 }

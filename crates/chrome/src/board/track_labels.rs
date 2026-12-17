@@ -5,26 +5,28 @@ use super::*;
 /// as whole shapes, preserving the active layer's visual priority at junctions and crossings.
 pub struct TrackLabels {
     painter: Painter,
+    context: Painter,
     labels: Vec<(Rect, egui::layers::ShapeIdx)>,
 }
 
 impl TrackLabels {
     /// Begin an annotation pass on the same layer and clip rectangle as the copper painter.
     pub fn new(painter: Painter) -> Self {
-        Self { painter, labels: Vec::new() }
+        Self { context: context_painter(&painter, true), painter, labels: Vec::new() }
     }
 
     /// Paint fitting names, omitting candidates that overlap an existing readable name.
-    pub fn track(&mut self, ends: [Pos2; 2], width: f32, name: &str, copper: Color32) {
-        let painter = &self.painter;
+    pub fn track(&mut self, ends: [Pos2; 2], width: f32, name: &str, copper: Color32, dimmed: bool) {
+        let painter = if dimmed { &self.context } else { &self.painter };
         let labels = &mut self.labels;
         track_net_labels(painter, ends, width, name, copper, |shape| Self::register(painter, labels, shape.into()));
     }
 
     /// Paint a via name and its halo as one annotation that later copper can remove in full.
-    pub fn via(&mut self, center: Pos2, diameter: f32, name: &str) {
-        if let Some(shape) = via_net_label_shape(&self.painter, center, diameter, name) {
-            Self::register(&self.painter, &mut self.labels, shape);
+    pub fn via(&mut self, center: Pos2, diameter: f32, name: &str, dimmed: bool) {
+        let painter = if dimmed { &self.context } else { &self.painter };
+        if let Some(shape) = via_net_label_shape(painter, center, diameter, name) {
+            Self::register(painter, &mut self.labels, shape);
         }
     }
 

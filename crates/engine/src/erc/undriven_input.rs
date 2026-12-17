@@ -12,7 +12,7 @@
 
 use crate::{
     Project, SheetTarget, no_connect,
-    schematic::{ElectricalType, PartInstance, SymbolPlacement},
+    schematic::{ElectricalType, PartInstance},
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -86,37 +86,38 @@ struct LogicalPin<'a> {
 pub fn check(project: &Project, revision: u64) -> Report {
     let electrical = project.electrical_connectivity();
     let net_ids = project.persistent_net_ids().unwrap_or_else(|_| vec![None; electrical.nets.len()]);
-    let components: BTreeMap<u64, &PartInstance> = project.components().map(|part| (part.ordinal, part)).collect();
-    let mut locations: BTreeMap<u64, (SheetTarget, SymbolPlacement)> = BTreeMap::new();
+    // Index each definition and placed pin once, rather than scanning a large part's
+    // entire pin list for every terminal on a high-fan-out net.
+    let mut pins = BTreeMap::new();
+    for part in project.components() {
+        for (index, pin) in part.definition.pins().iter().enumerate() {
+            pins.insert((part.ordinal, pin.number.as_str()), (part, index, pin));
+        }
+    }
+    let mut owners = BTreeMap::new();
+    let mut locations: BTreeMap<_, Vec<(SheetTarget, u64, no_connect::Appearance)>> = BTreeMap::new();
     for sheet in project.sheets() {
         let Some(view) = project.for_sheet(sheet.target) else { continue };
         for symbol in view.symbols() {
-            locations.insert(symbol.ordinal, (sheet.target, symbol.clone()));
+            owners.insert(symbol.ordinal, symbol.component);
+            for (pin, at) in symbol.unit_definition().pins().iter().zip(symbol.pins()) {
+                let Some(&(_, index, _)) = pins.get(&(symbol.component, pin.number.as_str())) else { continue };
+                let appearance = no_connect::Appearance { sheet: sheet.target, symbol: symbol.id(), at };
+                locations.entry((symbol.component, index)).or_default().push((sheet.target, symbol.ordinal, appearance));
+            }
         }
     }
 
-    let appearances_for = |component: u64, pin_number: &str| -> Vec<no_connect::Appearance> {
-        let mut items: Vec<_> = project
-            .component_terminals(component, pin_number)
-            .filter_map(|terminal| {
-                let (sheet, symbol) = locations.get(&terminal.symbol)?;
-                let pin_index = symbol.unit_definition().pin_index(pin_number)?;
-                let at = *symbol.pins().get(pin_index)?;
-                Some(((sheet.id(), symbol.ordinal), no_connect::Appearance { sheet: *sheet, symbol: symbol.id(), at }))
-            })
-            .collect();
-        items.sort_by_key(|(order, _)| *order);
-        items.into_iter().map(|(_, appearance)| appearance).collect()
-    };
+    for items in locations.values_mut() {
+        items.sort_by_key(|(sheet, symbol, _)| (sheet.id(), *symbol));
+    }
 
     let mut ranked: Vec<((u64, usize), Finding)> = Vec::new();
     for (index, terminals) in electrical.nets.iter().enumerate() {
         let mut logical_pins: BTreeMap<(u64, usize), LogicalPin<'_>> = BTreeMap::new();
         for terminal in terminals {
-            let Some((_, symbol)) = locations.get(&terminal.symbol) else { continue };
-            let Some(&part) = components.get(&symbol.component) else { continue };
-            let Some(pin_index) = part.definition.pin_index(terminal.number()) else { continue };
-            let Some(pin) = part.definition.pins().get(pin_index) else { continue };
+            let Some(&component) = owners.get(&terminal.symbol) else { continue };
+            let Some(&(part, pin_index, pin)) = pins.get(&(component, terminal.number())) else { continue };
             logical_pins.entry((part.ordinal, pin_index)).or_insert_with(|| LogicalPin {
                 part,
                 pin_number: &pin.number,
@@ -144,11 +145,11 @@ pub fn check(project: &Project, revision: u64) -> Report {
         let receivers = receiver_entries
             .into_iter()
             .take(MAX_PINS_PER_FINDING)
-            .map(|(_, pin)| ReceiverPin {
+            .map(|(order, pin)| ReceiverPin {
                 target: no_connect::Target { part: pin.part.id(), terminal: pin.pin_number.to_owned() },
                 reference: pin.part.reference().to_owned(),
                 electrical_type: pin.electrical_type,
-                appearances: appearances_for(pin.part.ordinal, pin.pin_number),
+                appearances: locations.get(&order).into_iter().flatten().map(|(_, _, appearance)| appearance.clone()).collect(),
             })
             .collect();
 

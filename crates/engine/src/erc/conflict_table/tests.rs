@@ -8,19 +8,19 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `docs/schematic/erc-pin-conflict-table.md`. `.` = `Ok`, `W` = `Warning`, `E` = `Error`.
 const EXPECTED_UPPER_TRIANGLE: [&str; ConnectionKind::COUNT] = [
     //  PAS IN  OUT IO  PIN POU UNS HIZ OC  OE  NC  iIN iOU iIO iHZ iPA
-    /* PAS */ "................",
-    /* IN  */ ".....W...E.....",
-    /* OUT */ "EWW EWWEEE.EWW.",
-    /* IO  */ ".WEW...E.W...",
-    /* PIN */ "..WWWWE.WWW.",
-    /* POU */ "EWEEEE.EEE.",
-    /* UNS */ "WWWWEWWWW.",
+    /* PAS */ "..........E.....",
+    /* IN  */ ".........E.....",
+    /* OUT */ "E..E.WEEE.E.W.",
+    /* IO  */ "..W...WE.....",
+    /* PIN */ "...W..E...W.",
+    /* POU */ "E.EEEE.EWE.",
+    /* UNS */ "....E.....",
     /* HIZ */ ".WWE.W...",
-    /* OC  */ ".WE.E.W.",
-    /* OE  */ ".E.E.W.",
-    /* NC  */ "EEEEE.",
+    /* OC  */ "..E.E.W.",
+    /* OE  */ ".E.EWW.",
+    /* NC  */ "EEEEEE",
     /* iIN */ ".....",
-    /* iOU */ "EWW.",
+    /* iOU */ "E.W.",
     /* iIO */ "...",
     /* iHZ */ "..",
     /* iPA */ ".",
@@ -116,23 +116,54 @@ fn default_table_enumerates_every_cell_and_matches_documented_defaults() {
     assert_eq!(iface_iface_count, 15, "5 interface directions yield 5*6/2 = 15 unordered pairs");
     assert_eq!(seen.len(), ConflictPair::COUNT);
     assert_eq!(ConflictTable::default_cells().count(), ConflictPair::COUNT);
-    assert_eq!((ok_count, warning_count, error_count), (72, 34, 30));
+    assert_eq!((ok_count, warning_count, error_count), (92, 14, 30));
 
     // Explicit checks for key electrical invariants.
     assert_eq!(table.get(ConnectionKind::Pin(ElectricalType::Output), ConnectionKind::Pin(ElectricalType::Output)), ConflictSeverity::Error);
     for kind in ConnectionKind::ALL {
+        let expected_passive = if kind == ConnectionKind::Pin(ElectricalType::NoConnect) { ConflictSeverity::Error } else { ConflictSeverity::Ok };
         assert_eq!(
             table.get(ConnectionKind::Pin(ElectricalType::Passive), kind),
-            ConflictSeverity::Ok,
-            "passive against {} must be ok",
+            expected_passive,
+            "passive against {} must match expected severity",
             kind.as_str()
         );
         assert_eq!(
             table.get(ConnectionKind::Interface(Direction::Passive), kind),
-            ConflictSeverity::Ok,
-            "interface_passive against {} must be ok",
+            expected_passive,
+            "interface_passive against {} mismatch",
             kind.as_str()
         );
+        assert_eq!(
+            table.get(ConnectionKind::Pin(ElectricalType::Unspecified), kind),
+            expected_passive,
+            "unspecified against {} must have no pairwise warning (only wired no_connect errors)",
+            kind.as_str()
+        );
+        assert_eq!(
+            table.get(ConnectionKind::Pin(ElectricalType::NoConnect), kind),
+            ConflictSeverity::Error,
+            "no_connect against {} must be error",
+            kind.as_str()
+        );
+    }
+    for (iface, pin) in [
+        (Direction::Input, ElectricalType::Input),
+        (Direction::Output, ElectricalType::Output),
+        (Direction::Bidirectional, ElectricalType::Bidirectional),
+        (Direction::TriState, ElectricalType::TriState),
+        (Direction::Passive, ElectricalType::Passive),
+    ] {
+        for kind in ConnectionKind::ALL {
+            assert_eq!(
+                table.get(ConnectionKind::Interface(iface), kind),
+                table.get(ConnectionKind::Pin(pin), kind),
+                "interface {} must mirror pin {} against {}",
+                iface.as_str(),
+                pin.as_str(),
+                kind.as_str()
+            );
+        }
     }
     assert_eq!(table.get(ConnectionKind::Pin(ElectricalType::Output), ConnectionKind::Interface(Direction::Input)), ConflictSeverity::Ok);
     assert_eq!(table.get(ConnectionKind::Interface(Direction::Output), ConnectionKind::Interface(Direction::Output)), ConflictSeverity::Error);
@@ -189,9 +220,11 @@ fn synthetic_fixture_pins_and_sheet_interfaces_resolve_against_default_table() {
     let if_tristate = sheet_pins["IF_TRI_STATE"];
     let if_passive = sheet_pins["IF_PASSIVE"];
 
-    // Passive pin with any active pin or sheet interface is ok.
+    // Passive pin or passive interface with ordinary pins/interfaces is ok, but wiring a no_connect pin is an error.
     assert_eq!(table.get(resistor_pin, opamp_output), ConflictSeverity::Ok);
     assert_eq!(table.get(resistor_pin, if_out), ConflictSeverity::Ok);
+    assert_eq!(table.get(resistor_pin, ConnectionKind::Pin(ElectricalType::NoConnect)), ConflictSeverity::Error);
+    assert_eq!(table.get(if_passive, ConnectionKind::Pin(ElectricalType::NoConnect)), ConflictSeverity::Error);
 
     // Output pin driving an input sheet pin is ok; two output pins or two output sheet pins error.
     assert_eq!(table.get(opamp_output, if_in), ConflictSeverity::Ok);
@@ -199,10 +232,11 @@ fn synthetic_fixture_pins_and_sheet_interfaces_resolve_against_default_table() {
     assert_eq!(table.get(opamp_output, if_out), ConflictSeverity::Error);
     assert_eq!(table.get(if_out, if_out), ConflictSeverity::Error);
 
-    // Output pin with bidirectional/tri-state interface or power_in warns; passive interface is ok.
-    assert_eq!(table.get(opamp_output, if_bidir), ConflictSeverity::Warning);
+    // Output pin with tri-state interface warns; bidirectional, power_in and passive interface are ok; power_in with tri-state warns.
+    assert_eq!(table.get(opamp_output, if_bidir), ConflictSeverity::Ok);
     assert_eq!(table.get(opamp_output, if_tristate), ConflictSeverity::Warning);
-    assert_eq!(table.get(opamp_output, opamp_power_in), ConflictSeverity::Warning);
+    assert_eq!(table.get(opamp_output, opamp_power_in), ConflictSeverity::Ok);
+    assert_eq!(table.get(opamp_power_in, if_tristate), ConflictSeverity::Warning);
     assert_eq!(table.get(opamp_output, if_passive), ConflictSeverity::Ok);
     assert_eq!(table.get(opamp_input, if_out), ConflictSeverity::Ok);
 

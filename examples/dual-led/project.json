@@ -1,57 +1,58 @@
 {
-  "format": "pcbcraft-project/17",
-  "id": "19c9b4d6-180f-4c57-bcd1-1b9fd1ababd3",
+  "format": "pcbcraft-project/72",
+  "id": "0591f6d0-f502-4cab-b8bc-a49b9c0c58ed",
   "name": "Dual LED · transistor flasher",
-  "numeric_id_high_water": 142,
+  "numeric_id_high_water": 143,
   "layout_root": ".",
-  "boards": [{"id":"8debb428-8ca1-4d03-8435-8eec9ed98c8f","name":"Board","folder":"board-8debb4288ca1"}],
-  "sheets": [{"id":"842dd612-7afb-4fcd-b503-3c5547e885f0","name":"Main","file":"sheets/842dd612-7afb-4fcd-b503-3c5547e885f0.json"}],
+  "boards": [{"id":"451216a4-b94e-438c-af55-3e37e3e739e5","name":"Board","folder":"board-451216a4b94e"}],
+  "model_storage": {"default":"embed"},
+  "sheets": [{"id":"5c507134-d793-4300-a318-3d38e3926e86","name":"Main","file":"sheets/5c507134-d793-4300-a318-3d38e3926e86.json"}],
   "components": [
-    {"id":2,"library":"basic-components","definition":"connector","definition_revision":4,"reference_number":1,"reference":"J1","value":"3.3 V input"}
+    {"id":3,"library":"basic-components","definition":"connector","definition_revision":4,"reference_number":1,"reference":"J1","value":"3.3 V input","part":{"definition":{"library":"pcbcraft-demos","id":"connector","revision":1},"package":"default"}}
 
     ,
-    {"id":5,"library":"basic-components","definition":"connector","definition_revision":4,"reference_number":2,"reference":"J2","value":"Collector probes"}
+    {"id":6,"library":"basic-components","definition":"connector","definition_revision":4,"reference_number":2,"reference":"J2","value":"Collector probes","part":{"definition":{"library":"pcbcraft-demos","id":"connector","revision":1},"package":"default"}}
 
     ,
-    {"id":7,"library":"basic-components","definition":"resistor","definition_revision":3,"reference_number":1,"reference":"R1","value":"470"}
+    {"id":8,"library":"basic-components","definition":"resistor","definition_revision":3,"reference_number":1,"reference":"R1","value":"470","part":{"definition":{"library":"pcbcraft-demos","id":"resistor","revision":1},"package":"default"}}
 
     ,
-    {"id":9,"library":"basic-components","definition":"led","definition_revision":2,"reference_number":1,"reference":"D1","value":"Green"}
+    {"id":10,"library":"basic-components","definition":"led","definition_revision":2,"reference_number":1,"reference":"D1","value":"Green","part":{"definition":{"library":"pcbcraft-demos","id":"led","revision":1},"package":"default"}}
 
     ,
-    {"id":11,"library":"basic-components","definition":"npn","definition_revision":1,"reference_number":1,"reference":"Q1","value":"PMBT3904"}
+    {"id":12,"library":"basic-components","definition":"npn","definition_revision":1,"reference_number":1,"reference":"Q1","value":"PMBT3904","part":{"definition":{"library":"pcbcraft-demos","id":"npn","revision":1},"package":"default"}}
 
     ,
-    {"id":14,"library":"basic-components","definition":"resistor","definition_revision":3,"reference_number":2,"reference":"R2","value":"470"}
+    {"id":15,"library":"basic-components","definition":"resistor","definition_revision":3,"reference_number":2,"reference":"R2","value":"470","part":{"definition":{"library":"pcbcraft-demos","id":"resistor","revision":1},"package":"default"}}
 
     ,
-    {"id":16,"library":"basic-components","definition":"led","definition_revision":2,"reference_number":2,"reference":"D2","value":"Amber"}
+    {"id":17,"library":"basic-components","definition":"led","definition_revision":2,"reference_number":2,"reference":"D2","value":"Amber","part":{"definition":{"library":"pcbcraft-demos","id":"led","revision":1},"package":"default"}}
 
     ,
-    {"id":18,"library":"basic-components","definition":"npn","definition_revision":1,"reference_number":2,"reference":"Q2","value":"PMBT3904"}
+    {"id":19,"library":"basic-components","definition":"npn","definition_revision":1,"reference_number":2,"reference":"Q2","value":"PMBT3904","part":{"definition":{"library":"pcbcraft-demos","id":"npn","revision":1},"package":"default"}}
 
     ,
-    {"id":20,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":3,"reference":"R3","value":"100k"}
+    {"id":21,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":3,"reference":"R3","value":"100k","part":{"definition":{"library":"pcbcraft-demos","id":"resistor-iec","revision":1},"package":"default"}}
 
     ,
-    {"id":22,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":4,"reference":"R4","value":"100k"}
+    {"id":23,"library":"basic-components","definition":"resistor-iec","definition_revision":1,"reference_number":4,"reference":"R4","value":"100k","part":{"definition":{"library":"pcbcraft-demos","id":"resistor-iec","revision":1},"package":"default"}}
 
     ,
-    {"id":24,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":1,"reference":"C1","value":"4.7uF"}
+    {"id":25,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":1,"reference":"C1","value":"4.7uF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
 
     ,
-    {"id":26,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":2,"reference":"C2","value":"4.7uF"}
+    {"id":27,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":2,"reference":"C2","value":"4.7uF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
 
     ,
-    {"id":28,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":3,"reference":"C3","value":"100nF"}
+    {"id":29,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":3,"reference":"C3","value":"100nF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
 
     ,
-    {"id":30,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":4,"reference":"C4","value":"10uF"}
+    {"id":31,"library":"basic-components","definition":"capacitor","definition_revision":3,"reference_number":4,"reference":"C4","value":"10uF","part":{"definition":{"library":"pcbcraft-demos","id":"capacitor","revision":1},"package":"default"}}
 
     ,
-    {"id":32,"library":"power","definition":"3v3","definition_revision":2,"reference_number":1,"reference":"PWR1","value":"+3V3","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+    {"id":33,"library":"power","definition":"3v3","definition_revision":2,"reference_number":1,"reference":"PWR1","value":"+3V3","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
 
     ,
-    {"id":33,"library":"power","definition":"gnd","definition_revision":1,"reference_number":2,"reference":"PWR2","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
+    {"id":34,"library":"power","definition":"gnd","definition_revision":1,"reference_number":2,"reference":"PWR2","value":"GND","metadata":{"fields":{},"attributes":{"do_not_populate":false,"exclude_from_bom":true,"exclude_from_board":true,"exclude_from_simulation":false,"exclude_from_position_files":true}}}
   ]
 }

@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "--cli" ]; then
+    shift
+    exec "$APPDIR/usr/bin/pcbcraft-cli" "$@"
+fi
+exec "$APPDIR/usr/bin/pcbcraft" "$@"

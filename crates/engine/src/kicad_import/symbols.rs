@@ -46,6 +46,8 @@ const DEFAULT_STROKE_NM: i64 = 152_400;
 const MAX_STROKE_NM: i64 = 2_000_000;
 /// How many straight pieces a Bézier curve is drawn with.
 const CURVE_STEPS: usize = 16;
+/// Filled circular segments are stored as closed native outlines.
+const FILLED_ARC_STEPS: usize = 32;
 /// The longest pin name, in bytes, an alternate body style's pins are compared with.
 const MAX_COMPARED_NAME: usize = 512;
 /// The most bytes one native library file holds.
@@ -93,6 +95,12 @@ struct NativeUnit {
 /// is converted. Reading its units and pins, and every pin, drawing and text converted, is paid
 /// for from `budget`, in points; when it runs short, it is set to zero, conversion stops there,
 /// and the caller refuses the import. Messages show at most 16 characters of a pin number.
+///
+/// Only the normal body (style 1) and the units drawn in every style (style 0) are converted.
+/// A symbol that declares a De Morgan alternate body ([`LibSymbol::de_morgan`]) has that body
+/// (style 2) left out with a note naming the symbol; the caller refuses any part placed in it.
+/// A symbol that has a style-2 drawing without declaring it is converted only when that body
+/// has exactly the normal body's pins, since such a file may not say which body a part shows.
 pub(super) fn convert(
     symbol: &LibSymbol,
     id: String,
@@ -106,17 +114,23 @@ pub(super) fn convert(
     if !pay(budget, symbol.units.len().max(1)) || !pay(budget, symbol.units.iter().map(|unit| unit.pins.len()).sum::<usize>().max(1)) {
         return Err("it has more units and pins than an import converts".into());
     }
-    // Every pin number of the styles read is checked before any is compared or kept.
-    for pin in symbol.units.iter().filter(|unit| unit.style <= 2).flat_map(|unit| &unit.pins) {
+    // Every pin number of the styles read is checked before any is compared or kept. A declared
+    // De Morgan body is neither compared nor kept.
+    let read_styles = if symbol.de_morgan { 1 } else { 2 };
+    for pin in symbol.units.iter().filter(|unit| unit.style <= read_styles).flat_map(|unit| &unit.pins) {
         if !valid_number(&pin.number) {
             return Err(format!("pin number `{}` isn't 1 to 8 letters, digits, +, - or _", shown(&pin.number)));
         }
     }
     // Style 0 is drawn in every body style, 1 is the normal style and 2 the alternate one.
-    // A placed symbol that says it shows another style than the normal one is refused, but a
-    // file may omit the selector, so an alternate style definition is accepted
-    // only when it puts exactly the same pins in the same places.
-    if symbol.units.iter().any(|unit| unit.style == 2) {
+    // A placed symbol that says it shows another style than the normal one is refused. A symbol
+    // that declares its De Morgan body (KiCad 10) has that body left out whatever its pins: only
+    // parts in the normal body are imported, and the import reads only the normal body's pins
+    // and drawing. Otherwise a file may omit the selector, so an alternate style definition is
+    // accepted only when it puts exactly the same pins in the same places.
+    if symbol.de_morgan && symbol.units.iter().any(|unit| unit.style == 2) {
+        report.note(&format!("alternate (De Morgan) body of `{}` left out", symbol.name.chars().take(80).collect::<String>()));
+    } else if symbol.units.iter().any(|unit| unit.style == 2) {
         // Names compare in full, as the file writes them, so names that differ only in spaces
         // or control characters (which the import trims) differ too; a name too long to
         // compare cheaply refuses instead.
@@ -400,6 +414,7 @@ fn appearance(pin: &Pin, at: (i64, i64), symbol: &LibSymbol, reach: &Reach, repo
 fn cost(graphic: &Graphic) -> usize {
     match &graphic.shape {
         Shape::Rectangle { .. } | Shape::Circle { .. } => 2,
+        Shape::Arc { .. } if graphic.fill != Fill::None => FILLED_ARC_STEPS + 2,
         Shape::Arc { .. } => 3,
         Shape::Polyline(points) => points.len().max(1),
         Shape::Bezier(_) => CURVE_STEPS + 1,
@@ -473,6 +488,17 @@ fn drawing(graphic: &Graphic, out: &mut Vec<Value>, reach: &Reach, report: &mut 
                 Some((center, radius, start_degrees, sweep_degrees))
                     if within(&[(center.0 - radius, center.1 - radius), (center.0 + radius, center.1 + radius)]) =>
                 {
+                    if fill != "none" {
+                        let mut points: Vec<_> = (0..=FILLED_ARC_STEPS)
+                            .map(|i| {
+                                let fraction = i as f64 / FILLED_ARC_STEPS as f64;
+                                let angle = (start_degrees as f64 + sweep_degrees as f64 * fraction).to_radians();
+                                (center.0 + (radius as f64 * angle.cos()).round() as i64, center.1 + (radius as f64 * angle.sin()).round() as i64)
+                            })
+                            .collect();
+                        points.push(points[0]);
+                        return polyline(points, fill, &entry, out, reach, report);
+                    }
                     let geometry = json!({"type": "arc", "center": point(center), "radius_nm": radius, "start_degrees": start_degrees, "sweep_degrees": sweep_degrees});
                     out.push(entry(geometry, "none"));
                 }
@@ -573,7 +599,7 @@ fn convex(points: &[(i64, i64)]) -> bool {
 /// The circle through three points in the y-down frame, as center, radius and whole-degree start
 /// and sweep from `a` through `m` to `b`. `None` when the points are (nearly) in a line, the
 /// sweep rounds to nothing or the radius is more than `reach_nm`.
-fn arc(a: (i64, i64), m: (i64, i64), b: (i64, i64), reach_nm: i64) -> Option<((i64, i64), i64, i64, i64)> {
+pub(super) fn arc(a: (i64, i64), m: (i64, i64), b: (i64, i64), reach_nm: i64) -> Option<((i64, i64), i64, i64, i64)> {
     let (ax, ay, mx, my, bx, by) = (a.0 as f64, a.1 as f64, m.0 as f64, m.1 as f64, b.0 as f64, b.1 as f64);
     let d = 2.0 * (ax * (my - by) + mx * (by - ay) + bx * (ay - my));
     if d.abs() < 1.0 {

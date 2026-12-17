@@ -81,12 +81,18 @@ impl fmt::Display for ErrorCode {
 pub struct GeometryError {
     code: ErrorCode,
     message: String,
+    size_limit: bool,
 }
 
 impl GeometryError {
     /// An error with its code and a message that names the reason.
-    pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), size_limit: false }
+    }
+
+    /// An error caused by exceeding an internal planar segment or comparison limit.
+    pub(crate) fn size_limit(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self { code, message: message.into(), size_limit: true }
     }
 
     /// The stable code clients branch on.
@@ -97,6 +103,11 @@ impl GeometryError {
     /// The human-readable explanation. Its wording may change between releases.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Whether the operation stopped because an internal size or work limit was reached.
+    pub fn is_size_limit(&self) -> bool {
+        self.size_limit
     }
 }
 
