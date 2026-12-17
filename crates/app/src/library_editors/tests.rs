@@ -3340,6 +3340,8 @@ fn remapped_save_undo_and_redo_keys_keep_library_and_project_documents_apart() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// Exercise default (`false`) or remapped (`true`) Save, Undo and Redo, checking that
+/// library operations leave project contents and history alone and vice versa.
 fn library_and_project_history_keys_stay_apart(remap: bool) {
     type ProjectState = (u64, Option<Arc<pcbcraft_engine::Project>>, bool, bool, bool);
     type Chord = (egui::Modifiers, egui::Key);

@@ -73,14 +73,17 @@ pub fn custom_rows(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
     search::pop_passthrough(ui);
 }
 
+/// Invisible search probes count matches but must not process input or register rectangles.
 pub fn is_probing(ui: &Ui) -> bool {
     !ui.is_visible()
 }
 
+/// Test text against the shared search syntax without counting a hit.
 pub fn matches_query(query: &str, text: &str) -> bool {
     search::matches_text(query, &[text])
 }
 
+/// Whether the window search field owns keyboard focus instead of a page control.
 pub fn search_focused(ui: &Ui) -> bool {
     ui.memory(|memory| memory.has_focus(prefs_window::search_id(egui::Id::unique("preferences_window"))))
 }
@@ -91,10 +94,13 @@ pub fn record_search_hit(ui: &mut Ui) {
     search::reveal(ui);
 }
 
+/// Whether a result was opened for this row ID, so its group must be expanded.
 pub fn is_revealing(ui: &Ui, id: &str) -> bool {
     search::current_reveal(ui.ctx()).is_some_and(|hit| hit.label == id)
 }
 
+/// After counting a hit with [`record_search_hit`], register its visible rectangle for
+/// cursor navigation. Once search closes, follow the reveal using the same stable ID.
 pub fn outline_custom_row(ui: &mut Ui, id: &str, rect: Rect) {
     if search::querying(ui) {
         search::remember_matched(ui, id, Some(&search::query(ui)), rect);

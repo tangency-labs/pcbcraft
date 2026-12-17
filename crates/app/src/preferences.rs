@@ -5,6 +5,8 @@
 use egui::Ui;
 
 type Overrides = std::collections::BTreeMap<String, Vec<String>>;
+/// Confirmed preferences, last preferences seen by the window (to preserve outside changes),
+/// and shortcut overrides at open or last Apply, never the live shortcut draft.
 pub(crate) type Rollback = (Preferences, Preferences, Overrides);
 use pcbcraft_chrome::canvas_scheme::{self, CanvasScheme};
 use pcbcraft_chrome::{
@@ -771,9 +773,8 @@ fn pages<'a>() -> Vec<Page<PageData<'a>>> {
         restore_page_defaults(data.preferences, NAVIGATION);
     }));
     pages.push(page("prefs_shortcuts", "Shortcuts", None, SHORTCUTS, shortcuts_page, |data| {
-        if data.window.filter.trim().is_empty() {
-            data.keymap.reset_all();
-        }
+        data.keymap.stop_capture();
+        data.keymap.reset_all();
     }));
     #[cfg(not(target_arch = "wasm32"))]
     pages.push(page("prefs_assistant", "AI", Some("Extend"), AI, ai_page, |_| {}));
@@ -842,6 +843,7 @@ impl settings::Host for PageData<'_> {
         self.keymap.stop_capture();
     }
 
+    /// Opening a Shortcuts result clears the local filter so it cannot hide the reveal target.
     fn result_opened(&mut self, page: usize) {
         if matches!(pages().get(page), Some(Page::Host(page)) if page.handle == SHORTCUTS) {
             self.keymap.clear_filter();
@@ -894,6 +896,7 @@ impl PreferencesWindow {
         (self.kept.clone(), self.seen.clone(), self.kept_keymap.clone())
     }
 
+    /// Overrides confirmed at open or last Apply, used for persistence until confirmation.
     pub(crate) fn kept_keymap(&self) -> &Overrides {
         &self.kept_keymap
     }
@@ -1703,6 +1706,8 @@ pub(crate) fn supplementary_shortcut_rows(
     }
 }
 
+/// Stop recording when the visible page leaves global search. Probes only count matches;
+/// they must not clear the local filter or interrupt a recording.
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     let searching = settings::is_searching(ui);
     if !settings::is_probing(ui) {
@@ -1719,7 +1724,7 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     if !searching {
         settings::heading(ui, "Shortcuts", "Click a shortcut to rebind it. Esc cancels recording.");
     }
-    data.keymap.page(ui, searching, &query);
+    let mut matched = data.keymap.page(ui, searching, &query);
     // Fixed keys follow the local filter too; global search filters them through the rows.
     let filter = if searching { String::new() } else { data.keymap.local_filter() };
     for &section in crate::keymap::SECTIONS {
@@ -1730,6 +1735,7 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
         if extra.is_empty() {
             continue;
         }
+        matched = true;
         settings::section(ui, &format!("{section} (fixed keys)"), |ui| {
             for (action, keys) in &extra {
                 settings::row_with_keywords(ui, action, &[keys.as_str()], |ui| {
@@ -1737,6 +1743,9 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
                 });
             }
         });
+    }
+    if !searching && !matched {
+        ui.label("No matching shortcuts");
     }
 }
 

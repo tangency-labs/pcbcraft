@@ -493,6 +493,7 @@ enum ClipboardAction {
 }
 
 impl ClipboardAction {
+    /// Return the user-facing refusal for a translated action without using clipboard contents.
     fn reserved_message(self) -> &'static str {
         match self {
             Self::Copy => "Copy shortcut is reserved by PCBCraft",
@@ -1232,7 +1233,7 @@ impl Keymap {
         }
         let canonical = if key.is_empty() { String::new() } else { canonical_key(key).ok_or_else(|| BindError::InvalidKey(key.to_owned()))? };
         let key = canonical.as_str();
-        if !key.is_empty() && reserved_for(spec, key, WINDOWS) {
+        if !key.is_empty() && (reserved_for(spec, key, WINDOWS) || browser_owned(key, cfg!(target_arch = "wasm32"))) {
             return Err(BindError::Reserved(canonical));
         }
         let mut list = self.keys(spec.id);
@@ -1310,11 +1311,12 @@ impl Keymap {
 
     /// Render the interactive Preferences → Shortcuts editor, or its matching rows inside a
     /// global Preferences search (`searching = true`, `global_query` from Preferences search).
-    pub(crate) fn page(&mut self, ui: &mut egui::Ui, searching: bool, global_query: &str) {
+    /// Return whether the catalog matched so the caller can also consider fixed keys.
+    pub(crate) fn page(&mut self, ui: &mut egui::Ui, searching: bool, global_query: &str) -> bool {
         let ctx = ui.ctx().clone();
         let probing = settings::is_probing(ui);
         let page_matched = searching && settings::page_matched(ui);
-        let local_query = self.filter.trim().to_lowercase();
+        let mut completed = None;
 
         // Probe passes only count search hits and must never mutate capture state or eat input.
         if !probing {
@@ -1366,25 +1368,7 @@ impl Keymap {
                         ctx.request_repaint();
                     }
                     Recording::Complete(name) => {
-                        self.capturing = None;
-                        self.recorder.start();
-                        ctx.request_repaint();
-                        let slot = self.slot;
-                        match self.bind_at(&id, Some(slot), &name, false) {
-                            Ok(()) => {
-                                self.conflict = None;
-                                self.message = None;
-                            }
-                            Err(BindError::Conflict { key, holders }) => {
-                                let message = BindError::Conflict { key: key.clone(), holders: holders.clone() }.to_string();
-                                self.conflict = Some((id, key, slot, holders));
-                                self.message = Some(message);
-                            }
-                            Err(error) => {
-                                self.conflict = None;
-                                self.message = Some(error.to_string());
-                            }
-                        }
+                        completed = Some((id, self.slot, name));
                     }
                 }
                 ctx.input_mut(|input| {
@@ -1403,6 +1387,36 @@ impl Keymap {
             }
         }
 
+        // Consume recording input before drawing the field, but let a click on the settle
+        // frame cancel the candidate before it can change the bindings.
+        if !probing && !searching {
+            shortcuts::scope(ui, |ui| {
+                let filter = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), Tokens::get().control_height),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| shortcuts::search_field(ui, egui::Id::unique("pcbcraft_keymap_filter"), &mut self.filter, "Filter commands or keys"),
+                    )
+                    .inner;
+                automation::publish(ui, &filter, "keymap:filter");
+                if filter.clicked() || (filter.gained_focus() && self.capturing.is_some()) {
+                    self.stop_capture();
+                    completed = None;
+                    ctx.request_repaint();
+                }
+            });
+        }
+        if let Some((id, slot, name)) = completed {
+            self.stop_capture();
+            ctx.request_repaint();
+            if let Err(error) = self.bind_at(&id, Some(slot), &name, false) {
+                self.message = Some(error.to_string());
+                if let BindError::Conflict { key, holders } = error {
+                    self.conflict = Some((id, key, slot, holders));
+                }
+            }
+        }
+        let local_query = self.local_filter();
         // Collect matching commands grouped by section in catalog order after any capture commit
         // so the commit frame itself renders up-to-date keycaps, hints, and row actions.
         let mut groups = Vec::new();
@@ -1421,8 +1435,8 @@ impl Keymap {
                 groups.push((section, rows));
             }
         }
-        if probing || (searching && groups.is_empty()) {
-            return;
+        if probing || groups.is_empty() {
+            return !groups.is_empty();
         }
 
         let query_key = if searching { global_query.trim().to_lowercase() } else { local_query };
@@ -1430,18 +1444,8 @@ impl Keymap {
         settings::custom_rows(ui, |ui| {
             shortcuts::scope(ui, |ui| {
                 let t = Tokens::get();
-                if !searching {
-                    let filter = ui
-                        .allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), t.control_height),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| shortcuts::search_field(ui, egui::Id::unique("pcbcraft_keymap_filter"), &mut self.filter, "Filter commands or keys"),
-                        )
-                        .inner;
-                    automation::publish(ui, &filter, "keymap:filter");
-                    if filter.clicked() || (filter.gained_focus() && self.capturing.is_some()) {
-                        action = Some(RowAction::Cancel);
-                    }
+                if cfg!(target_arch = "wasm32") {
+                    shortcuts::text(ui, "Browser shortcuts such as F5, reload and paste cannot be recorded.", shortcuts::Text::Hint("browser_keys"));
                 }
                 if let Some(chosen) = self.outcome(ui) {
                     action = Some(chosen);
@@ -1548,6 +1552,7 @@ impl Keymap {
             }
             None => {}
         }
+        true
     }
 
     /// Whether binding `slot` renders its own inline per-slot remove icon next to its keycap.
@@ -1777,6 +1782,12 @@ fn row_matches(spec: &ShortcutSpec, keys: &[String], searching: bool, page_match
     } else {
         local_query.is_empty() || candidates().any(|text| text.to_lowercase().contains(local_query))
     }
+}
+
+/// Refuse new web assignments for browser refresh, developer tools and clipboard actions.
+/// Leave desktop assignments and the built-in Paste options binding unchanged.
+fn browser_owned(key: &str, web: bool) -> bool {
+    web && matches!(key, "F5" | "Ctrl+F5" | "Shift+F5" | "Ctrl+R" | "Ctrl+Shift+R" | "Ctrl+Shift+C" | "Ctrl+C" | "Ctrl+X" | "Ctrl+V" | "Ctrl+Shift+V")
 }
 
 /// Whether `key` (in canonical form) is reserved and cannot be bound on this platform.
@@ -2460,6 +2471,18 @@ mod tests {
         assert!(entries_in_section_for_browser("File", true).all(|s| !s.desktop_only));
         assert!(entries_in_section_for_browser("Assistant", true).next().is_none());
         assert!(entries_in_section_for_browser("Assistant", false).next().is_some());
+    }
+
+    /// Simulate web and desktop assignment policy without sending a browser refresh or paste.
+    #[test]
+    fn browser_shortcuts_are_refused_only_for_web_assignments() {
+        for key in ["F5", "Ctrl+F5", "Shift+F5", "Ctrl+R", "Ctrl+Shift+R", "Ctrl+Shift+C", "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+Shift+V"] {
+            assert!(browser_owned(key, true));
+            assert!(!browser_owned(key, false));
+        }
+        for key in ["F6", "R", "Shift+V", "Ctrl+Alt+V", "Ctrl+S"] {
+            assert!(!browser_owned(key, true));
+        }
     }
 
     #[test]

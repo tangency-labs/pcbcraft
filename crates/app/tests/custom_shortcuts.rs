@@ -75,6 +75,7 @@ fn click_target(h: &mut Harness<'_, PcbApp>, name: &str) -> TestResult {
     Ok(())
 }
 
+/// Replace the local query (empty clears it), then run twice to refresh the table and handles.
 fn set_filter(h: &mut Harness<'_, PcbApp>, text: &str) -> TestResult {
     click_target(h, "keymap:filter")?;
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
@@ -87,6 +88,7 @@ fn set_filter(h: &mut Harness<'_, PcbApp>, text: &str) -> TestResult {
     Ok(())
 }
 
+/// Press and release the chord on separate frames, then advance twelve 100 ms frames.
 fn record_and_settle(h: &mut Harness<'_, PcbApp>, modifiers: Modifiers, key: Key) {
     if !modifiers.is_none() {
         h.event(egui::Event::ModifiersChanged(modifiers));
@@ -168,6 +170,43 @@ fn custom_shortcuts_filter_record_settle_ok_persists_and_dispatches_new_key() ->
     Ok(())
 }
 
+/// A filter click on the first eligible commit frame must beat the pending recording.
+#[test]
+fn custom_shortcuts_filter_click_on_settle_frame_cancels() -> TestResult {
+    let mut h = new_harness(PcbApp::default());
+    open_shortcuts_on_schematic(&mut h);
+    set_filter(&mut h, "Draw wire")?;
+    click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+    h.key_press(Key::J);
+    h.step();
+    let pos = require_target(&h, "keymap:filter")?.rect.center();
+    h.hover_at(pos);
+    h.run_steps(9);
+    h.get_by_label("Saving shortcut…");
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.step();
+    h.run_steps(3);
+    assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    assert!(h.query_by_label("Saving shortcut…").is_none());
+    Ok(())
+}
+
+/// A fixed gesture alone is a match; only an empty pair of lists should show the empty state.
+#[test]
+fn custom_shortcuts_filter_includes_fixed_keys() -> TestResult {
+    let mut h = new_harness(PcbApp::default());
+    open_shortcuts_on_schematic(&mut h);
+    set_filter(&mut h, "mouse wheel")?;
+    h.get_by_label("Zoom");
+    assert!(h.query_by_label("No matching shortcuts").is_none());
+    set_filter(&mut h, "no such gesture xyz")?;
+    h.get_by_label("No matching shortcuts");
+    Ok(())
+}
+
+/// Removing an alternate preserves ordered survivors, even at capacity; reset restores defaults.
 #[test]
 fn custom_shortcuts_alternate_chords_up_to_max_remove_reset_and_changed_hint() -> TestResult {
     let mut h = new_harness(PcbApp::default());
@@ -388,6 +427,11 @@ fn custom_shortcuts_escape_cancel_defaults_page_switch_and_global_search_lifecyc
     record_and_settle(&mut h, Modifiers::NONE, Key::J);
     click(&mut h, "Apply");
     assert!(h.get_by_label("Apply").accesskit_node().is_disabled());
+    click_target(&mut h, "preferences:search")?;
+    h.event(egui::Event::Text("Draw wire".to_owned()));
+    h.run();
+    h.run();
+    h.get_by_label("Changed by you");
     click(&mut h, "Restore page defaults");
     assert!(h.state().keymap().custom.is_empty());
     click(&mut h, "Cancel");
@@ -455,6 +499,7 @@ fn custom_shortcuts_mcp_automation_targets_cover_shortcuts_workflow() -> TestRes
     Ok(())
 }
 
+/// Returning to a different page must cancel the search result's pending capture.
 #[test]
 fn custom_shortcuts_exiting_global_search_on_other_page_stops_capture() -> TestResult {
     let mut h = new_harness(PcbApp::default());
@@ -505,6 +550,7 @@ fn custom_shortcuts_exiting_global_search_on_other_page_stops_capture() -> TestR
     Ok(())
 }
 
+/// Closing search must cancel capture even when the underlying page is Shortcuts.
 #[test]
 fn custom_shortcuts_exiting_global_search_on_shortcuts_stops_capture() -> TestResult {
     let mut h = new_harness(PcbApp::default());
@@ -755,6 +801,7 @@ fn custom_shortcuts_timer_settle_updates_row_and_footer_without_extra_input() ->
     Ok(())
 }
 
+/// A long hold cannot shorten the release timer or suppress its scheduled repaint.
 #[test]
 fn custom_shortcuts_settle_period_measures_from_release_after_long_hold() -> TestResult {
     let mut h = new_harness(PcbApp::default());
@@ -795,6 +842,7 @@ fn custom_shortcuts_settle_period_measures_from_release_after_long_hold() -> Tes
     Ok(())
 }
 
+/// Keyboard selection and opening the result both bring the custom row into view.
 #[test]
 fn custom_shortcuts_global_search_cursor_and_enter_reveal_scroll_into_view() -> TestResult {
     let mut h = new_harness(PcbApp::default());
@@ -856,6 +904,7 @@ fn custom_shortcuts_global_search_cursor_and_enter_reveal_scroll_into_view() -> 
     Ok(())
 }
 
+/// Translated clipboard events refuse both fresh and settling captures without changing bindings.
 #[test]
 fn custom_shortcuts_translated_clipboard_events_refused_without_leaking_or_committing() -> TestResult {
     let mut h = new_harness(PcbApp::default());
