@@ -106,6 +106,9 @@ impl PcbApp {
                                 render_rail_node(ui, root, 0);
                             }
                         }
+                        for converter in tree.converters.iter().filter(|c| c.input_rails.is_empty()) {
+                            ui.label(format!("Converter {} ({}) — no connected input", converter.reference, converter.value));
+                        }
                         if !tree.reference_nets.is_empty() {
                             ui.add_space(6.);
                             ui.label(egui::RichText::new("Reference nets").strong());
@@ -204,7 +207,7 @@ fn render_rail_node(ui: &mut Ui, node: &PowerTreeNode, depth: usize) {
 fn format_rail_line(node: &PowerTreeNode) -> String {
     let voltage = match (&node.voltage, node.voltage_status) {
         (Some(info), _) => format_voltage(info),
-        (None, VoltageStatus::ConflictingClasses) => "conflicting class voltages".into(),
+        (None, VoltageStatus::ConflictingClasses) => "unresolved voltage declarations".into(),
         (None, _) => "voltage missing".into(),
     };
     let mut tags = Vec::new();

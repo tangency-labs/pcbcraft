@@ -924,6 +924,7 @@ fn long_chain_round_trips_through_command_json() {
     h.register_part("conv", "Converter", &[pin("1", ElectricalType::PowerIn), pin("2", ElectricalType::PowerOut)]);
     let mut previous = h.place_part("conv", "U1", "Converter");
     for n in 2..=36 {
+        h.next_x = (n - 1) * 5_080_000;
         let next = h.place_part("conv", &format!("U{n}"), "Converter");
         h.connect(&previous, "2", &next, "1");
         previous = next;

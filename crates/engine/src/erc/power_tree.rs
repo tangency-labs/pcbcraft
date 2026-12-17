@@ -516,7 +516,9 @@ impl Project {
                     detail: format!("{} has {issue} working voltage declarations ({scope}: {}).", net.name, names.join(", ")),
                 });
             }
-            if net.voltage.is_zero_dc_earth() && !net.pins.iter().any(|p| p.electrical_type == ElectricalType::PowerOut || p.supply_range.is_some()) {
+            if reference_net_indices.get(&net.index) == Some(&ReferenceReason::Both)
+                && !net.pins.iter().any(|p| p.electrical_type == ElectricalType::PowerOut || p.supply_range.is_some())
+            {
                 continue;
             }
             let has_power_pin =
@@ -546,7 +548,7 @@ impl Project {
         let rail_rank: BTreeMap<usize, usize> = ordered_rails.iter().enumerate().map(|(rank, &idx)| (idx, rank)).collect();
 
         // Step 3: Classify ordinary components strictly by their declared power_in / power_out pins
-        // on supply rails (excluding declared reference nets).
+        // on supply rails, accounting for open power terminals independently.
         struct CompPower {
             in_pins: BTreeMap<usize, Vec<NetPin>>,
             out_pins: BTreeMap<usize, Vec<NetPin>>,
@@ -911,7 +913,8 @@ impl Project {
         let mut reference_nets = Vec::<ReferenceNet>::with_capacity(reference_net_indices.len());
         for (&idx, &reason) in &reference_net_indices {
             let net = &nets[idx];
-            if let NetVoltage::Declared { view, .. } = &net.voltage
+            if !rail_indices.contains(&idx)
+                && let NetVoltage::Declared { view, .. } = &net.voltage
                 && view.review != "current"
             {
                 unresolved.push(UnresolvedItem {
