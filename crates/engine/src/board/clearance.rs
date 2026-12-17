@@ -505,7 +505,7 @@ impl ClearanceQuery {
             .map_or(self.authority.rules.values.clearance_nm, |rules| rules.clearance(Some(left), right, self.authority.rules.values.clearance_nm))
     }
     /// Resolve a disposable membership set against this exact captured source and rule request.
-    fn probe_policy(&self, members: &[usize]) -> Result<Option<super::class_rules::Applied>, CommandError> {
+    pub(super) fn probe_policy(&self, members: &[usize]) -> Result<Option<super::class_rules::Applied>, CommandError> {
         self.net_rules.as_ref().map(|rules| rules.resolve(&self.authority.snapshot, members)).transpose().map(Option::flatten)
     }
     /// Probe and obstacle keep separate class preferences; only their spacing requirements combine.

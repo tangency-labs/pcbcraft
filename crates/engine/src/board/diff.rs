@@ -177,6 +177,18 @@ pub fn compare(before: &Project, after: &Project, board: BoardTarget, limit: usi
     if limit > MAX_REPORTED_CHANGES {
         return Err(BoardDiffError::LimitExceeded);
     }
+    report(before, after, board, limit)
+}
+
+/// [`compare`] with a row for every change, for a view that lists them all. The result grows with
+/// the number of changes, so call it off the interface thread.
+/// Refuses a target missing from either revision.
+pub fn compare_all(before: &Project, after: &Project, board: BoardTarget) -> Result<BoardDiff, BoardDiffError> {
+    report(before, after, board, usize::MAX)
+}
+
+/// Build the report with at most `limit` detailed rows.
+fn report(before: &Project, after: &Project, board: BoardTarget, limit: usize) -> Result<BoardDiff, BoardDiffError> {
     let before = before.board_view(board).ok_or(BoardDiffError::MissingBeforeBoard)?;
     let after = after.board_view(board).ok_or(BoardDiffError::MissingAfterBoard)?;
     let also_changed = other_data(&before.project().board, &after.project().board, before.name() != after.name());
