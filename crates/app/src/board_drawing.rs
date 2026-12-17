@@ -91,6 +91,7 @@ pub(super) struct VertexMenu {
     zone: bool,
     drawing: Drawing,
     action: VertexAction,
+    can_round: bool,
 }
 
 impl VertexMenu {
@@ -101,6 +102,9 @@ impl VertexMenu {
             || state.selected.as_deref() != Some(self.drawing.id.to_string().as_str())
             || hidden.contains(&self.drawing.layer.to_string())
         {
+            return None;
+        }
+        if !self.drawing.arcs.is_empty() {
             return None;
         }
         let mut drawing = self.drawing.clone();
@@ -131,17 +135,48 @@ impl VertexMenu {
             return None;
         }
         use pcbcraft_chrome::{menu::MenuItem, workspace::ToolIcon};
-        if let Some(vertex) = self.action.vertex() {
-            if MenuItem::new("Chamfer corner…").tool_icon(ToolIcon::Chamfer).show(ui) {
-                return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: Some(vec![vertex]) });
+        use pcbcraft_engine::board::drawing::{CornerStyle, eligible_corners};
+        let eligible = eligible_corners(&self.drawing);
+        for (style, icon, one, all, any) in [
+            (CornerStyle::Chamfer, ToolIcon::Chamfer, "Chamfer corner…", "Chamfer all corners…", "Chamfer corners…"),
+            (CornerStyle::Round, ToolIcon::Fillet, "Round corner…", "Round all corners…", "Round corners…"),
+        ] {
+            if style == CornerStyle::Round && !self.can_round {
+                continue;
             }
-            if MenuItem::new("Chamfer all corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
-                return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
+            let vertex = self.action.vertex().filter(|i| eligible.contains(i));
+            if let Some(i) = vertex
+                && MenuItem::new(one).tool_icon(icon).show(ui)
+            {
+                return Some(crate::board_outline_corners::OpenRequest { style, source, drawing: self.drawing.id, corners: Some(vec![i]) });
             }
-        } else if MenuItem::new("Chamfer corners…").tool_icon(ToolIcon::Chamfer).show(ui) {
-            return Some(crate::board_outline_corners::OpenRequest { source, drawing: self.drawing.id, corners: None });
+            if !eligible.is_empty() && MenuItem::new(if vertex.is_some() { all } else { any }).tool_icon(icon).show(ui) {
+                return Some(crate::board_outline_corners::OpenRequest { style, source, drawing: self.drawing.id, corners: None });
+            }
         }
         None
+    }
+}
+
+/// What a drawn outline does to an existing zone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reshape {
+    /// An open line divides it.
+    Split,
+    /// A closed shape is removed from it.
+    Subtract,
+}
+
+/// What a finished outline becomes on a zone layer.
+enum ZoneUse<'a> {
+    Create(&'a pcbcraft_engine::nets::ClassTarget),
+    Change(uuid::Uuid, Reshape),
+}
+
+impl<'a> ZoneUse<'a> {
+    /// The tool's use of its outline: an armed change first, then creation on the chosen net.
+    fn of(reshape: Option<(uuid::Uuid, Reshape)>, target: Option<&'a pcbcraft_engine::nets::ClassTarget>) -> Option<Self> {
+        reshape.map(|(zone, change)| Self::Change(zone, change)).or(target.map(Self::Create))
     }
 }
 
@@ -153,6 +188,8 @@ pub(super) struct State {
     pub(super) zone_target: Option<pcbcraft_engine::nets::ClassTarget>,
     /// A chosen net owns its revision before the first point, and between repeated creations.
     pub(super) zone_source: Option<ViewInput>,
+    /// The existing zone that the line or shape being drawn divides or cuts.
+    reshape: Option<(uuid::Uuid, Reshape)>,
     pub(super) tool: Option<Tool>,
     pub(super) selected: Option<String>,
     selected_many: BTreeSet<uuid::Uuid>,
@@ -280,6 +317,19 @@ impl State {
         self.select(None);
         self.layer = layer;
     }
+    /// Draw a line or shape that changes the selected `zone`, which stays selected. The tool is
+    /// left once the change is made, and a project edit made elsewhere cancels it.
+    pub(super) fn start_reshape(&mut self, zone: uuid::Uuid, reshape: Reshape, source: ViewInput, layer: Option<String>) {
+        self.start(Tool::Lines, layer);
+        self.select(Some(zone.to_string()));
+        self.reshape = Some((zone, reshape));
+        self.zone_source = Some(source);
+    }
+    /// The change that the drawn outline will make to an existing zone.
+    pub(super) fn reshape(&self) -> Option<Reshape> {
+        self.reshape.map(|(_, reshape)| reshape)
+    }
+
     /// Arm the placement of a prepared code. `active` is the view's active layer, which stays
     /// the authority for cancelling although the code goes on its own layer.
     pub(super) fn start_code(&mut self, placement: crate::board_code::Placement, active: Option<String>) {
@@ -297,6 +347,7 @@ impl State {
     pub(super) fn cancel(&mut self) {
         self.dimensions = Default::default();
         self.zone_source = None;
+        self.reshape = None;
         self.tool = None;
         self.code = None;
         self.press = None;
@@ -313,6 +364,7 @@ impl State {
             return true;
         }
         if self.tool.take().is_some() {
+            self.reshape = None;
             // The prepared code belongs to the tool; keeping it would go on showing its preview.
             self.code = None;
             return true;
@@ -373,6 +425,24 @@ fn hit(pointer: Pos2, camera: &Camera, rect: Rect, view: BoardView<'_>, drawing:
         return (pointer.distance(camera.screen(center, rect)) - radius as f32 * scale).abs()
             <= 5. + drawing.stroke_nm.unwrap_or_default() as f32 * scale * 0.5;
     }
+    if !drawing.arcs.is_empty() {
+        let pt = camera.unsnapped(pointer, rect);
+        let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        let tolerance = 5. + drawing.stroke_nm.unwrap_or_default() as f32 * scale * 0.5;
+        return (0..drawing.points.len() - usize::from(!drawing.closed)).any(|i| {
+            if let Ok(j) = drawing.arcs.binary_search_by_key(&i, |a| a.edge) {
+                return drawing
+                    .arc_geometry(&drawing.arcs[j])
+                    .is_ok_and(|a| a.distance_to_point((pt.x_nm as f64, pt.y_nm as f64)) * f64::from(scale) <= f64::from(tolerance));
+            }
+            crate::path_edit::projection(
+                pointer,
+                camera.screen(drawing.points[i], rect),
+                camera.screen(drawing.points[(i + 1) % drawing.points.len()], rect),
+            )
+            .1 <= tolerance
+        });
+    }
     canvas.hit_edge(pointer, path(drawing)) || (drawing.filled && canvas.hit_body(pointer, path(drawing)))
 }
 
@@ -389,7 +459,7 @@ fn drag_target<'a>(
 ) -> Option<(&'a Drawing, Option<Handle>)> {
     let canvas = Canvas { camera, rect };
     let handle = |drawing: &'a Drawing| {
-        if drawing.is_anchored() || drawing.single_arc().is_some() || pcbcraft_engine::board::circular_guide::drawing_geometry(drawing).is_some() {
+        if drawing.is_anchored() || !drawing.arcs.is_empty() {
             return hit(pointer, camera, rect, view, drawing).then_some((drawing, None));
         }
         let handle = canvas.handle(pointer, path(drawing))?;
@@ -416,14 +486,14 @@ pub(super) fn vertex_menu(
 ) -> Option<VertexMenu> {
     let drawing = state.geometry(view, hidden).into_iter().find(|drawing| {
         !drawing.is_anchored()
-            && drawing.arcs.is_empty()
+            && (drawing.arcs.is_empty() || crate::board_outline_corners::can_round(view, drawing))
             && state.selected.as_deref() == Some(drawing.id.to_string().as_str())
             && !hidden.contains(&drawing.layer.to_string())
     })?;
     let action = VertexAction::at(Canvas { camera, rect }, pointer, path(&drawing), pcbcraft_engine::board::zones::MAX_POINTS, |points| {
         !state.zone || pcbcraft_engine::board::zones::validate_outline(points).is_ok()
     })?;
-    Some(VertexMenu { source, zone: state.zone, drawing, action })
+    Some(VertexMenu { source, zone: state.zone, can_round: crate::board_outline_corners::can_round(view, &drawing), drawing, action })
 }
 
 /// Use one placement rule for the provisional segment and its eventual click.
@@ -477,7 +547,8 @@ pub(super) fn update_path(source: ViewInput, zone: bool, drawing: &Drawing) -> C
 
 /// Choose the existing typed command for the active material. Copper paths become atomic
 /// track segments, including closure; other layers retain a graphic with its physical stroke.
-/// Zones instead create nonconductive intent with their captured net target. An over-limit
+/// Zones instead create nonconductive intent with their captured net target, or divide or cut an
+/// existing zone. An over-limit
 /// copper closure or incomplete zone returns None so the editable draft is retained.
 fn create_path(
     source: ViewInput,
@@ -486,9 +557,16 @@ fn create_path(
     points: &[Point],
     closed: bool,
     width_nm: i64,
-    target: Option<&pcbcraft_engine::nets::ClassTarget>,
+    zone: Option<ZoneUse<'_>>,
 ) -> Option<Command> {
-    if let Some(target) = target {
+    use pcbcraft_engine::board::zones::reshape::{SPLIT_ZONE, SUBTRACT_FROM_ZONE};
+    if let Some(ZoneUse::Change(zone, change)) = zone {
+        return match change {
+            Reshape::Split => (points.len() >= 2).then(|| command(source, SPLIT_ZONE, json!({"zone":zone,"line":points}))),
+            Reshape::Subtract => (closed && points.len() >= 3).then(|| command(source, SUBTRACT_FROM_ZONE, json!({"zone":zone,"points":points}))),
+        };
+    }
+    if let Some(ZoneUse::Create(target)) = zone {
         if !closed || points.len() < 3 {
             return None;
         }
@@ -509,7 +587,8 @@ fn create_path(
 }
 
 /// Route canvas-only drawing/selection/vertex and whole-graphic movement. Release over chrome,
-/// right-click, stale input or a hidden/changed layer cannot commit an unfinished edit.
+/// right-click, stale input or a hidden/changed layer cannot commit an unfinished edit. A line or
+/// shape that changes a zone needs that zone in view, not the active layer.
 /// `selectable` gates existing graphics; explicitly chosen creation tools remain available.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn interact(
@@ -604,11 +683,22 @@ pub(super) fn interact(
     }
     if let Some(tool) = state.tool {
         out.consumed = true;
-        if !can_draw(view, active, hidden)
-            || (matches!(tool, Tool::Circle | Tool::Arc) && !outline_active(view, active))
-            || (state.zone
-                && !view.layers().iter().any(|layer| Some(layer.id.to_string()).as_deref() == active && layer.purpose == LayerPurpose::Copper))
-        {
+        let allowed = match state.reshape {
+            // The shape goes to the zone's own layers, so only the zone has to be in view.
+            Some((zone, _)) => {
+                let shown = |layer: &uuid::Uuid| !hidden.contains(&layer.to_string());
+                view.zones().iter().any(|record| record.id == zone && record.layers.iter().any(shown))
+            }
+            None => {
+                let copper = |layer: &pcbcraft_engine::board::setup::Layer| {
+                    Some(layer.id.to_string()).as_deref() == active && layer.purpose == LayerPurpose::Copper
+                };
+                can_draw(view, active, hidden)
+                    && (!matches!(tool, Tool::Circle | Tool::Arc) || outline_active(view, active))
+                    && (!state.zone || view.layers().iter().any(copper))
+            }
+        };
+        if !allowed {
             state.cancel();
             return out;
         }
@@ -623,7 +713,15 @@ pub(super) fn interact(
         }
         if std::mem::take(&mut state.finish_requested) {
             if let Some(draft) = state.draft.as_ref().filter(|draft| draft.points.len() >= 2) {
-                out.command = create_path(draft.source, view, &draft.layer, &draft.points, state.zone, width_nm, state.zone_target.as_ref());
+                out.command = create_path(
+                    draft.source,
+                    view,
+                    &draft.layer,
+                    &draft.points,
+                    state.zone,
+                    width_nm,
+                    ZoneUse::of(state.reshape, state.zone_target.as_ref()),
+                );
                 if let Some(command) = &mut out.command {
                     command.retry = state.draft.take();
                 }
@@ -664,19 +762,36 @@ pub(super) fn interact(
                     }
                 } else if tool == Tool::Rectangle {
                     if let Some(points) = rectangle(draft.points[0], at) {
-                        out.command = create_path(draft.source, view, &draft.layer, &points, true, width_nm, state.zone_target.as_ref());
+                        out.command = create_path(
+                            draft.source,
+                            view,
+                            &draft.layer,
+                            &points,
+                            true,
+                            width_nm,
+                            ZoneUse::of(state.reshape, state.zone_target.as_ref()),
+                        );
                         if let Some(command) = &mut out.command {
                             command.retry = state.draft.take();
                         }
                     }
                 } else {
-                    let close = draft.points.len() >= 3 && camera.screen(draft.points[0], rect).distance(pointer) <= 8.;
+                    let close = !matches!(state.reshape, Some((_, Reshape::Split)))
+                        && draft.points.len() >= 3
+                        && camera.screen(draft.points[0], rect).distance(pointer) <= 8.;
                     if !close && draft.points.last() != Some(&at) && draft.points.len() < 256 {
                         draft.points.push(at);
                     }
                     if (close || response.double_clicked()) && draft.points.len() >= 2 {
-                        out.command =
-                            create_path(draft.source, view, &draft.layer, &draft.points, close || state.zone, width_nm, state.zone_target.as_ref());
+                        out.command = create_path(
+                            draft.source,
+                            view,
+                            &draft.layer,
+                            &draft.points,
+                            close || state.zone,
+                            width_nm,
+                            ZoneUse::of(state.reshape, state.zone_target.as_ref()),
+                        );
                         if let Some(command) = &mut out.command {
                             command.retry = state.draft.take();
                         }
@@ -777,11 +892,27 @@ pub(super) fn interact(
             if !state.zone
                 && let Some(at) = pointer
                 && let Some(drawing) = drawings.iter().find(|d| Some(d.id) == selected)
-                && drawing.arcs.is_empty()
                 && !drawing.is_anchored()
-                && let Some(handle) = (Canvas { camera, rect }).handle(at, path(drawing))
             {
-                state.dimensions.pick(source, handle);
+                if drawing.arcs.is_empty() {
+                    if let Some(handle) = (Canvas { camera, rect }).handle(at, path(drawing)) {
+                        state.dimensions.pick(source, handle);
+                    }
+                } else if drawing.closed && drawing.points.len() >= 4 {
+                    let p = camera.unsnapped(at, rect);
+                    let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+                    let tolerance = 5. / scale + drawing.stroke_nm.unwrap_or_default() as f32 * 0.5;
+                    if let Some(arc) = drawing.arcs.iter().find(|arc| {
+                        drawing.arc_geometry(arc).is_ok_and(|a| a.distance_to_point((p.x_nm as f64, p.y_nm as f64)) <= f64::from(tolerance))
+                    }) {
+                        state.dimensions.pick(source, Handle::Edge(arc.edge));
+                    } else if response.double_clicked()
+                        && let Some(Handle::Vertex(i)) = (Canvas { camera, rect }).handle(at, path(drawing))
+                        && pcbcraft_engine::board::drawing::eligible_corners(drawing).contains(&i)
+                    {
+                        state.dimensions.pick(source, Handle::Vertex(i));
+                    }
+                }
             }
         }
         out.consumed = selected.is_some();
@@ -854,6 +985,7 @@ pub(super) fn paint(
             && ((drawing.closed && drawing.arcs.is_empty())
                 || (layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline)
                     && (drawing.arcs.is_empty()
+                        || drawing.closed
                         || drawing.single_arc().is_some()
                         || pcbcraft_engine::board::circular_guide::drawing_geometry(&drawing).is_some())))
             && !drawing.is_anchored()
@@ -916,6 +1048,31 @@ pub(super) fn paint(
             let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
             let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
             paint_arc(painter, &arc, camera, rect, egui::Stroke::new((drawing.stroke_nm.unwrap_or_default() as f32 * scale).max(1.), color));
+            continue;
+        }
+        if !drawing.arcs.is_empty() {
+            let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+            let color = if selected { pcbcraft_chrome::canvas_scheme::active().selection } else { color };
+            let stroke = egui::Stroke::new(drawing.stroke_nm.map_or(1.5, |w| w as f32 * scale).max(1.), color);
+            for i in 0..drawing.points.len() - usize::from(!drawing.closed) {
+                if let Ok(j) = drawing.arcs.binary_search_by_key(&i, |a| a.edge) {
+                    if let Ok(arc) = drawing.arc_geometry(&drawing.arcs[j]) {
+                        paint_arc(painter, &arc, camera, rect, stroke);
+                    }
+                } else {
+                    painter.line_segment(
+                        [camera.screen(drawing.points[i], rect), camera.screen(drawing.points[(i + 1) % drawing.points.len()], rect)],
+                        stroke,
+                    );
+                }
+            }
+            if selected {
+                pcbcraft_chrome::board::vertex_handles(
+                    painter,
+                    pcbcraft_engine::board::drawing::eligible_corners(&drawing).iter().map(|&i| camera.screen(drawing.points[i], rect)),
+                    color,
+                );
+            }
             continue;
         }
         let screen: Vec<_> = drawing.points.iter().map(|point| camera.screen(*point, rect)).collect();

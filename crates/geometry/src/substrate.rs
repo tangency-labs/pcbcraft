@@ -329,6 +329,25 @@ pub fn tessellate(body: &Body, chord_nm: i64) -> Result<BoardMesh> {
     kernel::substrate_mesh(&body.solid, chord_nm)
 }
 
+/// Display mesh with opaque STEP surface colors. Unstyled faces use the viewer default.
+pub struct ColoredMesh {
+    /// Triangle indices and positions in nanometres.
+    pub mesh: BoardMesh,
+    /// One optional RGBA per triangle, empty for entirely unstyled geometry.
+    pub colors: Vec<Option<[u8; 4]>>,
+}
+
+/// Tessellate an imported model while retaining direct STEP body and face colors.
+///
+/// # Errors
+/// Returns the same tolerance and meshing errors as [`tessellate`].
+pub fn tessellate_colored(body: &Body, chord_nm: i64) -> Result<ColoredMesh> {
+    if !(1..=MAX_LENGTH_NM).contains(&chord_nm) {
+        return Err(invalid("mesh chord tolerance must be positive and within the geometry range"));
+    }
+    kernel::colored_mesh(&body.solid, chord_nm)
+}
+
 /// Simple contours with explicitly classified exterior/interior loops for the kernel adapter.
 #[derive(Debug)]
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "wasm-kernel")), allow(dead_code))]

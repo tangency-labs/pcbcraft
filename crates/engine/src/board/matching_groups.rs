@@ -593,8 +593,18 @@ pub(crate) fn validate_members_param(value: &Value) -> Result<(), &'static str> 
 pub(crate) fn validate_member_param(value: &Value) -> Result<(), &'static str> {
     match named::<_, Member>(value.clone()) {
         Ok(Member::Net { .. } | Member::Path { .. }) => Ok(()),
-        Ok(Member::Pair { .. }) => Err("cannot tune one side of a differential pair because it would add skew"),
+        Ok(Member::Pair { .. }) => {
+            Err("cannot tune one side of a differential pair because it would add skew; tune both tracks with pcb.tune_pair_length")
+        }
         Err(_) => Err("must be a net or path member object"),
+    }
+}
+
+/// Only a pair member can be tuned with both of its tracks together.
+pub(crate) fn validate_pair_member_param(value: &Value) -> Result<(), &'static str> {
+    match named::<_, Member>(value.clone()) {
+        Ok(Member::Pair { .. }) => Ok(()),
+        _ => Err("must be a pair member object {\"kind\":\"pair\",\"pair\":\"<uuid>\"}"),
     }
 }
 
@@ -636,6 +646,11 @@ pub(crate) fn member_schema() -> Value {
     json!({"oneOf": tunable_variants()})
 }
 
+/// A single pair member, for the pair length tuner.
+pub(crate) fn pair_member_schema() -> Value {
+    json!({"oneOf": member_variants().split_off(tunable_variants().len())})
+}
+
 /// Schema of the `members` parameter.
 pub(crate) fn members_schema() -> Value {
     json!({"type":"array","minItems":MIN_MEMBERS,"maxItems":MAX_MEMBERS,"uniqueItems":true,"items":{"oneOf":member_variants()}})
@@ -673,7 +688,7 @@ pub(crate) fn group_id(params: &Value) -> Result<Uuid, CommandError> {
     serde_json::from_value(params["group"].clone()).map_err(|_| CommandError::InvalidParams("`group` must be a matching group UUID.".into()))
 }
 
-/// Parse the `member` parameter: one member object with named fields, net or path.
+/// Parse the `member` parameter: one member object with named fields, net, path or pair.
 pub(crate) fn member_param(params: &Value) -> Result<Member, CommandError> {
     named::<_, Member>(params["member"].clone())
         .map_err(|error| CommandError::InvalidParams(format!("`member` must be a matching-group member object: {error}")))

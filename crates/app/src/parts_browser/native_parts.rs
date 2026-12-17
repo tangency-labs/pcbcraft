@@ -83,7 +83,8 @@ fn initial(part: Arc<ResolvedPart>) -> Selection {
     let package = (part.definition.packages.len() == 1).then(|| part.definition.packages.keys().next().cloned()).flatten();
     Selection { resolved: part, package, manufacturer: None, requirements: Default::default() }
 }
-/// List actual reusable parts while preserving symbol-only sources and avoiding duplicate backing-symbol rows.
+/// Basic components also offers schematic-only placement before a package is chosen.
+/// Keep other libraries' backing symbols out of their part lists.
 pub(super) fn entries(query: &str, catalog: &Catalog) -> Vec<Entry> {
     let mut entries: Vec<_> = catalog
         .search(query, Some(Kind::Part))
@@ -98,7 +99,9 @@ pub(super) fn entries(query: &str, catalog: &Catalog) -> Vec<Entry> {
     entries.extend(
         super::matches_sources(query, catalog)
             .into_iter()
-            .filter(|symbol| !represented.contains(&(symbol.library.clone(), symbol.id.clone(), symbol.revision())))
+            .filter(|symbol| {
+                symbol.library == "basic-components" || !represented.contains(&(symbol.library.clone(), symbol.id.clone(), symbol.revision()))
+            })
             .map(Entry::symbol),
     );
     entries

@@ -116,6 +116,7 @@ pub(crate) struct State {
     key: u64,
     camera: Camera,
     fit: bool,
+    partial_fit: Option<Camera>,
     compass_drag: Drag,
     trace: LiveTrace,
 }
@@ -203,6 +204,7 @@ impl State {
             self.request = None;
             self.displayed = None;
             self.mesh = None;
+            self.partial_fit = None;
             self.error = None;
             if previous.is_some() {
                 self.visibility = Visibility::default();
@@ -322,7 +324,7 @@ impl State {
             "layout_copper_colors": self.use_layout_copper,
             "orientation": self.orientation(),
             "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed},
-            "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
+            "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.request.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
             "ray_tracing": if !self.trace.enabled {"off"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
@@ -345,6 +347,7 @@ type Built = Result<(Mesh, Option<gpu::Pipeline>), String>;
 struct PreviewJob {
     request: Request,
     receiver: mpsc::Receiver<(Built, Option<gpu::PreviewCache>)>,
+    partial: mpsc::Receiver<(Mesh, Option<gpu::Pipeline>)>,
     progress: Progress,
 }
 
@@ -372,12 +375,21 @@ impl Worker {
     }
 
     /// Start one job if the worker is idle. A busy pane retries against the latest snapshot.
-    fn start(&mut self, ctx: &Context, host: HostId, request: Request, input: SceneInput, needs_pipeline: bool) -> Result<bool, String> {
+    fn start(
+        &mut self,
+        ctx: &Context,
+        host: HostId,
+        request: Request,
+        input: SceneInput,
+        needs_pipeline: bool,
+        first_frame: bool,
+    ) -> Result<bool, String> {
         if self.pending.is_some() {
             ctx.request_repaint_after(Duration::from_millis(80));
             return Ok(false);
         }
         let (tx, rx) = mpsc::channel();
+        let (frames, partial) = mpsc::sync_channel(1);
         let render = self.render.clone().filter(|_| needs_pipeline);
         let progress = Progress::new(ctx, host, "Building board preview…");
         let background = progress.clone();
@@ -386,11 +398,17 @@ impl Worker {
             .name("pcbcraft-board-preview".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mesh = build(&input, request, &mut cache)?;
                     let pipeline = render.as_ref().map(|render| {
                         background.report("Preparing 3D preview shaders…");
                         gpu::pipeline(render)
                     });
+                    background.report("Building board preview…");
+                    let mut publish = |mesh| {
+                        if frames.try_send((mesh, pipeline.clone())).is_ok() {
+                            background.report("Loading 3D components…");
+                        }
+                    };
+                    let mesh = build_progressive(&input, request, &mut cache, first_frame.then_some(&mut publish))?;
                     Ok((mesh, pipeline))
                 }))
                 .unwrap_or_else(|_| Err("The board render stopped before it completed.".into()));
@@ -398,7 +416,7 @@ impl Worker {
                 background.repaint();
             })
             .map_err(|error| format!("Could not start 3D rendering. {error}"))?;
-        self.pending = Some(PreviewJob { request, receiver: rx, progress });
+        self.pending = Some(PreviewJob { request, receiver: rx, partial, progress });
         Ok(true)
     }
 
@@ -408,43 +426,73 @@ impl Worker {
     }
 
     /// Release the worker after success, failure, or a job that exited before returning a result.
-    fn poll(&mut self) -> Option<(Request, Built)> {
+    fn poll(&mut self) -> Option<(Request, Built, bool)> {
         let pending = self.pending.as_ref()?;
         let result = match pending.receiver.try_recv() {
             Ok((result, cache)) => {
                 self.cache = cache;
                 result
             }
-            Err(mpsc::TryRecvError::Empty) => return None,
+            // A finished scene always wins over a queued intermediate frame.
+            Err(mpsc::TryRecvError::Empty) => return pending.partial.try_recv().ok().map(|frame| (pending.request, Ok(frame), false)),
             Err(mpsc::TryRecvError::Disconnected) => Err("The board render stopped before it completed.".into()),
         };
         let request = pending.request;
         self.pending = None;
-        Some((request, result))
+        Some((request, result, true))
     }
 }
 
-/// Resolve the captured board and keep SolidCore errors local to this preview.
-/// Pack the board and optional verified package models into one depth-tested scene.
+#[cfg(test)]
 fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCache>) -> Result<Mesh, String> {
+    build_progressive(input, request, cache, None)
+}
+
+/// Keep the complete scene in the worker. Partial frames own their upload buffers and
+/// never enter the geometry cache or become eligible for ray tracing.
+fn build_progressive(
+    input: &SceneInput,
+    request: Request,
+    cache: &mut Option<gpu::PreviewCache>,
+    mut publish: Option<&mut dyn FnMut(Mesh)>,
+) -> Result<Mesh, String> {
     let project = &input.project;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
     if cache.as_ref().is_none_or(|cache| !cache.matches(project, request)) {
         *cache = Some(gpu::PreviewCache::new(project, board, request.revision)?);
     }
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
-    let (mut bounds, mut scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
-    let bodies = request.visibility.components.then(|| cache.components(project, &input.catalog, input.bodies.as_deref()));
+    let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
+    let thickness = cache.thickness;
+    let mut last: Option<Instant> = None;
+    let bodies = request.visibility.components.then(|| {
+        cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
+            let Some(send) = publish.as_mut() else { return };
+            if last.is_some_and(|time| time.elapsed() < Duration::from_millis(150)) {
+                return;
+            }
+            send(pack_scene(bounds, thickness, scene.clone(), Some(partial)));
+            last = Some(Instant::now());
+        })
+    });
+    let mut mesh = pack_scene(bounds, thickness, scene, bodies.as_deref());
+    mesh.bodies = bodies;
+    Ok(mesh)
+}
+
+/// Append component geometry in the same order for intermediate and complete frames.
+fn pack_scene(mut bounds: Bounds, thickness: Thickness, mut scene: GpuScene, bodies: Option<&Bodies>) -> Mesh {
     if let Some(bodies) = &bodies {
         let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
-        bodies.visit(|points, normal| {
+        bodies.visit(|points, normal, color| {
+            let slot = color.map_or(slot, |rgba| scene.color(rgba));
             for p in points {
                 bounds.add(p);
                 scene.tri(gpu::vector(p), gpu::vector(normal), slot);
             }
         });
     }
-    Ok(Mesh { bodies, bounds, thickness: cache.thickness, scene })
+    Mesh { bodies: None, bounds, thickness, scene }
 }
 
 impl PcbApp {
@@ -549,7 +597,7 @@ impl PcbApp {
     /// Adopt only geometry that still matches the viewer and session. Retain camera on edits and undo.
     pub(crate) fn poll_render(&mut self, ctx: &Context) {
         self.poll_board_image(ctx);
-        let Some((request, result)) = self.render_worker.poll() else { return };
+        let Some((request, result, complete)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
             && state.request == Some(request)
         {
@@ -558,8 +606,12 @@ impl PcbApp {
                 _ if !request.source_is_current(&self.session) => state.request = None,
                 Ok((mesh, pipeline)) => {
                     state.key = state.key.wrapping_add(1);
-                    state.displayed = Some(request);
-                    state.bodies = mesh.bodies;
+                    state.displayed = complete.then_some(request);
+                    if complete {
+                        // Refit the final bounds only if the user kept the automatic framing.
+                        state.fit |= state.partial_fit.take() == Some(state.camera);
+                        state.bodies = mesh.bodies;
+                    }
                     state.empty = mesh.scene.tris.is_empty();
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
                     state.error = None;
@@ -875,7 +927,7 @@ impl PcbApp {
             if state.displayed == current {
                 state.request = current;
             } else {
-                match self.render_worker.start(ui.ctx(), host, request, input.clone(), state.pipeline.is_none()) {
+                match self.render_worker.start(ui.ctx(), host, request, input.clone(), state.pipeline.is_none(), state.mesh.is_none()) {
                     Ok(true) => state.request = current,
                     Ok(false) => {}
                     Err(error) => {
@@ -914,6 +966,7 @@ impl PcbApp {
             let pixels = image_rect.size() * pixels_per_point;
             if std::mem::take(&mut state.fit) {
                 fit_clear(&mut state.camera, bounds, canvas, clear);
+                state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
             }
             let pose = raytrace::Pose::for_viewport(state.camera, pixels);
             if !navigating
@@ -1543,6 +1596,40 @@ mod tests {
         assert_eq!(state.empty, expected_empty);
     }
 
+    /// Intermediate uploads keep the worker busy and never signal readiness to live clients.
+    #[test]
+    fn progressive_preview_prefers_the_complete_frame() {
+        let mut h = crate::tests::fill_harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        wait_for_preview_matching(&mut h, |request| request.fill_generation.is_some());
+        let app = h.state_mut();
+        let request = app.views.active.render.as_ref().unwrap().request.unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (frames, partial) = mpsc::sync_channel(1);
+        app.render_worker.pending =
+            Some(PreviewJob { request, receiver, partial, progress: Progress::new(&ctx, app.views.host, "Loading 3D components…") });
+        let frame = || (Mesh { bodies: None, bounds: Bounds::EMPTY, thickness: Thickness::NominalFallback, scene: GpuScene::default() }, None);
+        frames.send(frame()).unwrap();
+        app.poll_render(&ctx);
+        let state = app.views.active.render.as_ref().unwrap();
+        assert_eq!(state.inspect(None)["status"], "building");
+        assert!(app.render_worker.pending.is_some());
+        let key = state.key;
+        let state = app.views.active.render.as_mut().unwrap();
+        state.fit = false;
+        state.partial_fit = Some(state.camera);
+        frames.send(frame()).unwrap();
+        sender.send((Ok(frame()), None)).unwrap();
+        app.poll_render(&ctx);
+        let state = app.views.active.render.as_ref().unwrap();
+        assert_eq!(state.inspect(None)["status"], "ready");
+        assert_eq!(state.key, key + 1);
+        assert!(state.fit);
+        assert!(state.partial_fit.is_none());
+        assert!(app.render_worker.pending.is_none());
+    }
+
     /// A stale result must release its request even when fill state returns to that request before the pane draws.
     #[test]
     fn rejected_fill_preview_can_be_requested_again() {
@@ -1557,8 +1644,12 @@ mod tests {
         state.request = Some(request);
         let (sender, receiver) = mpsc::channel();
         sender.send((Err("superseded preview".into()), None)).unwrap();
-        app.render_worker.pending =
-            Some(PreviewJob { request, receiver, progress: Progress::new(&ctx, app.views.host, "Building board preview…") });
+        app.render_worker.pending = Some(PreviewJob {
+            request,
+            receiver,
+            partial: mpsc::channel().1,
+            progress: Progress::new(&ctx, app.views.host, "Building board preview…"),
+        });
         app.poll_render(&ctx);
         app.queue_zone_unfill(&ctx, &json!({"board":request.target.board})).unwrap();
         assert!(request.source_is_current(&app.session));

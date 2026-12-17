@@ -37,6 +37,22 @@ edit, the usual unsaved-changes question applies. The copy has no location: the 
 browser, **Download Project…** saves it as a `.pc`), and the bundled example is
 never changed. Opening the same example again starts from the original.
 
+## New project from a template
+
+Any saved project can be a template. On desktop, choose **New from Template…** on Home and pick its
+`project.json` or `.pc` file. Enter a name for the new project and the **Revision**, **Date**,
+**Company** and **Drawn by** shown in the title block, then choose **Create**. Company and Drawn by
+start as in the template; the other two start empty.
+
+The new project has the template's sheets, parts, board, rules, net classes and output recipes, and
+its own project ID. It is not linked to the template, whose files are only read. Its references to
+its own nets and board use the new ID, while text such as a parameter value that records the
+template's project ID is copied as written. Like any new project it has no location until the first
+**Save**.
+
+The file picker starts in the folder the last template came from, so a team can keep its templates
+together in one folder, for example in Git.
+
 ## Net labels and power symbols
 
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
@@ -166,6 +182,8 @@ stays open and says why. The window fills in what its own controls would: the cu
 revision, the focused view and sheet, and the wire auto-heal preference. A match marked
 **{ }** needs other values, typed as JSON after its ID: **Enter** on **Rename Project** fills
 in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames the project.
+For example, enter `schematic.export_pdf {}` to save the schematic. PDF and BOM files,
+fabrication ZIPs and assembly ZIPs open a save dialog on desktop or download in the browser.
 
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
@@ -1195,17 +1213,16 @@ remain cut-outs.
 Board Outline is also available without a copper setup. Fit and layer visibility
 include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
-cut-out edge like the outer board edge. To bevel corners on an outer contour or
-cut-out, use **Draw → Corners → Chamfer**, **Properties → Chamfer corners…**, or
-right-click a selected corner or edge. Each chosen corner is replaced by a straight
-segment at the entered distance in the board's display units (remembered locally
-for the next use), with live preview before commit and one undo step; invalid
-distances, overlapping chamfers on one edge, non-straight corners and open chains
-are refused without editing the board. To size an outline numerically, select it: the
-canvas shows its width, height and edge lengths, and **Properties** edits them
-and each corner position, one undo step per entry. Edits that would make the
-outline cross itself or another outline are refused, keeping the last accepted
-outline.
+cut-out edge like the outer board edge. To edit a closed outer contour
+or cutout, choose **Draw → Corners → Round** or **Chamfer**. You can also
+right-click a corner to edit just that join. Round fits a tangent arc of the
+entered radius between two straight edges. Chamfer cuts back both edges by
+the entered distance. Preview the selected corners before applying them in
+one undo step. Leave some straight length between adjacent edits.
+
+Click a rounded corner and edit its radius on the canvas to move both tangent
+points along the adjoining edges. The board stores the resulting arc. Curved
+outlines currently prevent fabrication export and whole-board pours.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1612,6 +1629,11 @@ board and saved symbol documents. **Save** keeps the opened form, and
 Commit the folder to Git; use the archive to share the complete project.
 
 [![Save Project As offers Project folder and Packed project (.pc).](book/images/save-as.png)](book/images/save-as.png)
+
+**File → Export Schematic PDF…** saves a [PDF](manufacturing/schematic-pdf.md)
+in black and white or colour. To export one sheet from a multi-sheet project,
+open it in the Schematic workspace first, then choose it under **Sheets**.
+From PCB Layout, the dialog omits **Sheets** and exports all sheets.
 
 To archive an open working folder to a compressed `.pc`, use
 **File → Archive Project Folder…**. Choose a path outside the working folder.
