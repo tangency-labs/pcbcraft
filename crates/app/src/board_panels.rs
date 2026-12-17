@@ -13,11 +13,24 @@ pub(super) mod properties;
 use properties::{copper_properties, footprint_transform};
 
 impl PcbApp {
+    /// Let the guest show the ordinary numeric outline properties when a closed outline is selected.
+    pub(super) fn embedded_outline_selected(&self) -> bool {
+        let state = &self.views.active.board;
+        let Some(id) = state.drawing.selected.as_deref() else { return false };
+        let Some(board) = self.session.project().and_then(|project| state.target.and_then(|target| project.board_view(target)))
+        else { return false };
+        board.drawings().iter().any(|drawing| {
+            drawing.id.to_string() == id && drawing.closed && drawing.arcs.is_empty()
+                && board.layers().iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline)
+        })
+    }
+
     /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
     /// Browsing explicitly selects and centers a placement; layer and collapse changes are local.
     /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
     /// Dock slots keep Layers, Properties, Router Settings and Selection filters separate on either edge.
     pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect) -> ([Rect; 4], Rect) {
+        let embedded = self.embedded_canvas_only();
         let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
         let Some(project) = self.session.snapshot() else {
             return ([Rect::NOTHING; 4], Rect::NOTHING);
@@ -78,7 +91,7 @@ impl PcbApp {
             area,
             browser,
             &slot_panels,
-            [true, true, self.views.active.filters_open, state.router_settings_open],
+            [!embedded, true, self.views.active.filters_open && !embedded, state.router_settings_open],
             false,
         );
         let compact = self.preferences.panel_style == workspace::PanelStyle::Compact;
@@ -87,7 +100,10 @@ impl PcbApp {
         let mut net_colors_visible = state.net_colors_visible();
         let mut net_names_visible = !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY);
         let mut dim_inactive = state.dim_inactive_layers();
-        let (layers, collapse) = self.views.active.panels[crate::workspace_panels::LAYERS].show_with_toolbar(
+        let (layers, collapse) = if embedded {
+            (Rect::NOTHING, false)
+        } else {
+            self.views.active.panels[crate::workspace_panels::LAYERS].show_with_toolbar(
             ui,
             host.with("layers"),
             "Layers",
@@ -137,7 +153,8 @@ impl PcbApp {
                 );
                 layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
             },
-        );
+            )
+        };
         if collapse {
             state.layers_collapsed = !state.layers_collapsed;
         }

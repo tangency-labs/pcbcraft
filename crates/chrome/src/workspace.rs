@@ -234,6 +234,14 @@ pub(crate) fn panel_frame(ctx: &egui::Context, floating: bool) -> Frame {
     }
 }
 
+/// Compose a runtime contributed surface with the existing Craft panel container.
+/// The caller retains identity, lifecycle, focus and all domain behavior.
+pub fn contributed_pane<R>(ui: &mut Ui, id: &str, area: Rect, draw: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut pane = ui.new_child(egui::UiBuilder::new().id_salt(("contributed_pane", id)).max_rect(area));
+    pane.set_clip_rect(area.intersect(ui.clip_rect()));
+    panel_frame(pane.ctx(), false).show(&mut pane, draw).inner
+}
+
 /// Which sides of a compact surface face the canvas and receive a one-line divider. Sides
 /// against the window edge or another compact surface are left open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

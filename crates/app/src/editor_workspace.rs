@@ -1796,10 +1796,27 @@ impl PcbApp {
         self.editor_workspace_with_click(ui, workspace, None);
     }
 
+    /// Reserve contributed content before painting either normal or same-frame routed input.
+    /// Contribution placement remains outside document view identity and authored history.
+    pub(super) fn editor_workspace_with_click(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
+        #[cfg(all(feature = "experimental-host-pane", not(target_arch = "wasm32")))]
+        if self.views.host == HostId::ROOT && self.hosted_panes.visible() {
+            let enabled = matches!(self.dialog, crate::Dialog::None) && !self.files.busy() && !self.project_action_pending();
+            let area = ui.add_enabled_ui(enabled, |ui| self.hosted_panes.paint(ui, workspace)).inner;
+            if area != workspace {
+                let mut editor = ui.new_child(egui::UiBuilder::new().id_salt("hosted_pane_editors").max_rect(area));
+                editor.set_clip_rect(area.intersect(ui.clip_rect()));
+                self.editor_workspace_contents(&mut editor, area, click);
+                return;
+            }
+        }
+        self.editor_workspace_contents(ui, workspace, click);
+    }
+
     /// Paint the source before delivering a same-frame click that followed its drop.
     /// A net picked in the Net Inspector on another sheet opens that sheet in the same pane
     /// before its net is highlighted.
-    pub(super) fn editor_workspace_with_click(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
+    fn editor_workspace_contents(&mut self, ui: &mut Ui, workspace: Rect, click: Option<RoutedClick>) {
         let has_auxiliary = self
             .views
             .hosts
@@ -1825,7 +1842,8 @@ impl PcbApp {
         let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
         let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
         let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
-        let board_panel = board.then(|| self.board_panels(ui, area));
+        let show_board_panel = board && (!self.embedded_canvas_only() || self.embedded_outline_selected());
+        let board_panel = show_board_panel.then(|| self.board_panels(ui, area));
         let mut pick = if board || !project_focus { None } else { self.editor_panels(ui, area) };
         let mut slot_panels = self.views.active.panels.clone();
         if self.net_inspector.open {
@@ -1895,7 +1913,7 @@ impl PcbApp {
         };
         // Filters are drawn before DRC so a Compact DRC card can start below a right-docked
         // Selection filters card, which stacks directly under Properties.
-        let filters_rect = if project_focus && self.views.active.filters_open {
+        let filters_rect = if project_focus && self.views.active.filters_open && !self.embedded_canvas_only() {
             let rect = self.selection_filters(ui, area, filters_area);
             covered.push(rect);
             rect
@@ -2022,7 +2040,7 @@ impl PcbApp {
                     let held_elsewhere = !active
                         && self.views.active.board.movement.held_source().is_some_and(|source| self.views.active.accepts(source, &self.session));
                     let detached = self.views.host != self.views.main;
-                    let (clicked, action) = editor::pane_header(ui, &path, &scope, active, !crate::IN_BROWSER, detached, !held_elsewhere);
+                    let (clicked, action) = editor::pane_header(ui, &path, &scope, active, self.supports_native_windows(), detached, !held_elsewhere);
                     if clicked {
                         self.activate_editor(ui.ctx(), id);
                     }

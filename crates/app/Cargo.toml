@@ -11,7 +11,12 @@ publish.workspace = true
 workspace = true
 
 [features]
+experimental-host-pane = []
 performance-harness = ["dep:sha2", "dep:web-sys"]
+
+[[example]]
+name = "hosted_pane"
+required-features = ["experimental-host-pane"]
 
 [[example]]
 name = "board_perf"

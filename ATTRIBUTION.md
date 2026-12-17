@@ -2264,3 +2264,41 @@ copper preparation and existing Craft menu/field/painter adapters. The demonstra
 fixture is built through PCBcraft authoring/library/project commands. No external
 EDA implementation, artwork, dependency or native format was added; curved board
 drawing authoring reuses the model merged in #1097.
+
+## Desktop embedding compatibility probe
+
+The isolated probe prepared by `scripts/embedding-probe.py` uses
+`tangency-labs/solidcraft` at revision
+`e58290896d382104135a7dac1c67c860f14a9cd3`, specifically
+`crates/craft-embed` (source, examples and tests). Copyright (c) 2026
+SolidCraft contributors, MIT OR Apache-2.0. The preparation retains the upstream
+`LICENSE-MIT` and `LICENSE-APACHE` texts beside the extracted crate and records
+source hashes. Its runtime source is unchanged; the generated manifest supplies
+PCBcraft's renderer pins, and a test-only RenderState initializer gains the three
+fields those pins require. No upstream crate is added to PCBcraft's application
+dependency graph, and the mock apps contain no external PCB library data/assets.
+The Python orchestration and documentation are original PCBcraft work.
+
+The opt-in hosted-pane contribution descriptor, bounded provider adapter, original
+checkerboard mock, lifecycle/input guards and regressions are original PCBcraft
+MIT OR Apache-2.0 work. Their presentation composes the existing chrome split,
+Craft panel container, buttons and ribbon fitting. No custom generic control,
+external asset or runtime dependency was added. The mock is an in-process worker,
+not a port of SolidCraft's host or a cross-process GPU implementation.
+
+The cross-process pane runner and preparation script are original PCBcraft
+MIT OR Apache-2.0 work. They prepare the previously inspected SolidCraft prototype
+revision noted above, retaining its licenses and recording a diagnostic child
+PID accessor and Unix host-write timeout in the extracted runtime. The runner
+uses its original MockCAE example unchanged and publishes host-owned GPU copies
+through the pane's frame-lease seam. No external EDA source, asset or library data
+was used; no upstream embedding crate enters the normal app dependency graph.
+
+## Desktop docking guest
+
+The isolated guest built by `scripts/dock-guest.py` links the desktop
+`crates/craft-dock` from the local SolidCraft test checkout based on
+`tangency-labs/solidcraft` revision `6ebf930e57638b7fc6b53d6da2dc590fc2ed7a80`
+(MIT OR Apache-2.0, SolidCraft contributors). Its license texts remain in
+that checkout. The preview host adds a panel focus helper for the native
+ribbon. The normal PCBcraft workspace does not depend on this crate.
