@@ -1450,7 +1450,7 @@ impl Keymap {
             shortcuts::scope(ui, |ui| {
                 let t = Tokens::get();
                 if cfg!(target_arch = "wasm32") {
-                    shortcuts::text(ui, "Browser keys for tabs, search, reload (F5) and paste are unavailable.", shortcuts::Text::Hint("browser_keys"));
+                    shortcuts::text(ui, "Browser shortcuts (tabs, search, F5, paste) are unavailable.", shortcuts::Text::Hint("browser_keys"));
                 }
                 if let Some(chosen) = self.outcome(ui) {
                     action = Some(chosen);
@@ -2494,6 +2494,10 @@ mod tests {
     #[test]
     fn browser_shortcuts_are_refused_only_for_web_assignments() {
         for key in ["F5", "Ctrl+F5", "Shift+F5", "Ctrl+R", "Ctrl+Shift+R", "Ctrl+Shift+C", "Ctrl+C", "Ctrl+X", "Ctrl+V", "Ctrl+Shift+V"] {
+            assert!(browser_owned(key, true));
+            assert!(!browser_owned(key, false));
+        }
+        for key in ["Ctrl+Shift+W", "Ctrl+Shift+T", "Ctrl+Tab", "Ctrl+PageDown", "Ctrl+9", "Ctrl+Shift+N", "Ctrl+L", "Alt+D", "Ctrl+Shift+G"] {
             assert!(browser_owned(key, true));
             assert!(!browser_owned(key, false));
         }
