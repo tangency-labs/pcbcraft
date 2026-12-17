@@ -309,6 +309,17 @@ impl Coverage {
             let inspect = matches!(mode, Read | Edit | EditWith(_) | ParameterEdit | VariantEdit | CaptureEdit | PreparedClipboard { .. });
             let request = json!({"command":id,"params":params,"inspect":inspect});
             let (mut reply, captured_after) = match mode {
+                Payload("draft") if id == "library.generate_symbol_from_pin_table" => {
+                    let (mut headless, mut live) = pair.replies("engine.execute", &request);
+                    // Each new symbol gets a fresh authoring ID. Compare everything else.
+                    for reply in [&mut headless, &mut live] {
+                        let item = engine::authoring::Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+                        assert!(item.id.starts_with("item-"));
+                        reply["item"]["id"] = json!("<new-symbol>");
+                    }
+                    assert_eq!(headless, live, "{id} reply");
+                    (headless, None)
+                }
                 Payload(payload @ ("radius_route" | "guide_route")) => {
                     let (mut headless, mut live) = pair.replies("engine.execute", &request);
                     // A dry run allocates a disposable arc UUID. Compare every geometric and
@@ -438,6 +449,54 @@ impl Coverage {
             assert!(self.0.insert(id), "duplicate parity case: {id}");
         }
     }
+}
+
+fn project_library_case(coverage: &mut Coverage) {
+    use engine::library::sources::inventory::Inventory;
+
+    const SAVE: &str = "library.save_project_item";
+    let project = engine::kicad_import::import(
+        r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#,
+        "Parity",
+    )
+    .unwrap()
+    .project;
+    let inventory = Inventory::for_browser(&project).unwrap();
+    let original = &inventory.entries().next().unwrap().item;
+    let mut draft = engine::authoring::Item::edit_symbol(&original.symbol().unwrap()).unwrap();
+    draft.name = "Edited resistor".into();
+    let mut expected = original.key.clone();
+    expected.revision += 1;
+    let mut session = Session::default();
+    session.open_snapshot(project.clone());
+    let mut pair = Pair::open(&session);
+    let before = pair.inspect();
+    let params = json!({"expected_revision":before["revision"], "draft":{
+        "owner":project.id(), "base":original.key, "kind":"symbol", "body":draft.native().unwrap()
+    }});
+    // Project inspection shows the placed symbol, which stays pinned to its original revision.
+    // Check the new library revision in both snapshots instead.
+    let check_saved = |pair: &Pair, name: Option<&str>| {
+        for snapshot in [pair.headless.project().unwrap(), pair.live.0.snapshot().unwrap()] {
+            let items = Inventory::for_browser(&snapshot).unwrap();
+            assert_eq!(items.item(&expected).map(|item| item.name.as_str()), name);
+        }
+    };
+    let reply = pair.same_reply("engine.execute", json!({"command":SAVE,"params":params,"inspect":false}));
+    let after = pair.inspect();
+    assert_eq!(reply, json!({"revision":after["revision"],"key":expected}));
+    assert_eq!(after["revision"], before["revision"].as_u64().unwrap() + 1);
+    assert_eq!(after["project"], before["project"]);
+    assert_eq!(after["can_undo"], true);
+    check_saved(&pair, Some(&draft.name));
+    let undone = pair.same_reply("engine.execute", json!({"command":"edit.undo","params":{}}));
+    assert_eq!(undone["can_undo"], false);
+    assert_eq!(undone["project"], before["project"]);
+    check_saved(&pair, None);
+    assert!(coverage.0.insert(SAVE));
 }
 
 /// Use a wired pair and a separate resistor for clipboard cases that don't allocate wire ends.
@@ -1291,6 +1350,7 @@ fn command_parity_catalog_and_successful_cases() {
     assert!(uncovered.iter().all(|id| !is_window_command(id)), "window command in the project catalog");
     let mut coverage = Coverage::default();
     schematic_cases(&mut coverage);
+    project_library_case(&mut coverage);
     classification_cases(&mut coverage);
     hierarchy_cases(&mut coverage);
     board_cases(&mut coverage);

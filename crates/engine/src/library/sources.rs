@@ -454,7 +454,7 @@ pub(crate) const COMMANDS: [Command; 24] = [
     Command {
         id: GENERATE_SYMBOL_FROM_PIN_TABLE,
         title: "Generate symbol from pin table",
-        summary: "Lay out a pin table as symbol units without saving. Takes the same input and runs the same validation as library.preview_pin_table, then the same unit layout as the Symbol Editor's Generate symbol: one unit per table unit, each with its body and its pins on their stated sides. A table with findings returns them and no draft; a side with more pins than a unit can place is refused with the unit and side named. Creates no document and writes no file.",
+        summary: "Generate an unsaved symbol item from a pin table. Takes the same input and runs the same validation as library.preview_pin_table, then the Symbol Editor's Generate symbol action. Returns the authoring item in item and the unit layout in draft, with each body and its pins on their stated sides. A table with findings returns them with null item and draft; a side with more pins than a unit can place is refused with the unit and side named. Creates no document and writes no file.",
         params: &[
             Param {
                 name: "text",

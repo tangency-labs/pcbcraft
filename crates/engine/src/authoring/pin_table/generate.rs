@@ -11,7 +11,7 @@
 //! pitch with 2.54 mm leads, then a 1.27 mm pitch with 1.27 mm leads for the densest units.
 //!
 //! The Symbol Editor's Generate symbol and the headless `library.generate_symbol_from_pin_table`
-//! command share this layout: the command returns the units as a draft and writes nothing.
+//! command share the same action: the command returns the unsaved item and its layout.
 
 use super::{MAX_PIN_NAME_CHARS, MAX_UNITS, PinSide, PlannedPin, Preview, preview_params};
 use crate::{
@@ -126,11 +126,13 @@ pub fn layout_units(pins: &[PlannedPin]) -> Result<Vec<GeneratedUnit>, String> {
 /// `library.preview_pin_table` does, stage its pins as the Symbol Editor does, and lay them out
 /// with [`layout_units`], the layout of the editor's Generate symbol. Nothing is written.
 ///
-/// A table with findings answers with those findings and a null `draft`. A table without rows,
-/// or one with a side over its capacity, is refused with the same message the editor shows.
+/// `item` is the unsaved authoring symbol; `draft` describes its layout. Both are null on
+/// preview findings. A side over capacity is refused with the same message the editor shows.
 pub fn generate_from_params(params: &Value) -> Result<Value, String> {
+    use crate::authoring::{Action, Item, Kind, Session};
+
     let preview = preview_params(params)?;
-    let header = |draft: Value, pin_count: usize, unit_count: usize| {
+    let header = |draft: Value, item: Option<&Item>, pin_count: usize, unit_count: usize| {
         json!({
             "delimiter": preview.delimiter.as_str(),
             "has_header": preview.has_header,
@@ -140,12 +142,13 @@ pub fn generate_from_params(params: &Value) -> Result<Value, String> {
             "pin_count": pin_count,
             "unit_count": unit_count,
             "draft": draft,
+            "item": item,
             "created": false,
             "saved": false,
         })
     };
     if !preview.findings.is_empty() {
-        return Ok(header(Value::Null, 0, 0));
+        return Ok(header(Value::Null, None, 0, 0));
     }
     let plan = preview.into_import_plan(0)?;
     let units = layout_units(&plan.pins)?;
@@ -155,7 +158,10 @@ pub fn generate_from_params(params: &Value) -> Result<Value, String> {
         "unit_order": unit_order,
         "units": units,
     });
-    Ok(header(draft, plan.pins.len(), units.len()))
+    let pin_count = plan.pins.len();
+    let mut editor = Session::new(Item::new(Kind::Symbol)?, false)?;
+    editor.execute(editor.revision(), Action::GenerateFromPinTable { pins: plan.pins })?;
+    Ok(header(draft, Some(&editor.snapshot()), pin_count, units.len()))
 }
 
 /// Pins of one unit grouped by side, each group in table order with its table index.

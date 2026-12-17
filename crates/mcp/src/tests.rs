@@ -6050,7 +6050,19 @@ fn preview_pin_table_composed_number_and_guessed_columns_over_mcp() {
 /// the project and its history unchanged.
 #[test]
 fn generate_symbol_from_pin_table_drafts_units_over_mcp() {
-    use pcbcraft_engine::authoring::pin_table::{Delimiter, layout_units, preview};
+    use pcbcraft_engine::authoring::{
+        Action, Item, Kind, Session as Editor,
+        pin_table::{Delimiter, layout_units, preview},
+    };
+    let check_item = |reply: &Value, pins| {
+        assert_eq!(reply["saved"], false);
+        let item = Item::decode(&serde_json::to_vec(&reply["item"]).unwrap()).unwrap();
+        let mut original = Item::new(Kind::Symbol).unwrap();
+        original.id.clone_from(&item.id);
+        let mut editor = Editor::new(original, false).unwrap();
+        editor.execute(editor.revision(), Action::GenerateFromPinTable { pins }).unwrap();
+        assert_eq!(item.native().unwrap(), editor.snapshot().native().unwrap());
+    };
     let table = |units: usize, per_side: usize| {
         let mut csv = String::from("Number,Name,Type,Unit,Side\n");
         let mut number = 0;
@@ -6083,6 +6095,8 @@ fn generate_symbol_from_pin_table_drafts_units_over_mcp() {
     let pins = preview(&csv, Delimiter::Auto, true, None).into_import_plan(0).unwrap().pins;
     assert_eq!(reply["draft"]["units"], serde_json::to_value(layout_units(&pins).unwrap()).unwrap());
 
+    check_item(&reply, pins);
+
     let crowded = generate(&mut s, &table(1, 32));
     assert_eq!(crowded["isError"], true, "{crowded}");
     let message = crowded["content"][0]["text"].as_str().unwrap();
@@ -6090,6 +6104,7 @@ fn generate_symbol_from_pin_table_drafts_units_over_mcp() {
 
     let findings = body(&generate(&mut s, "Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n1,GND,power_in,main,bottom\n"));
     assert_eq!(findings["draft"], Value::Null);
+    assert_eq!(findings["item"], Value::Null);
     assert!(findings["findings"].as_array().is_some_and(|rows| !rows.is_empty()), "{findings}");
 
     // Multi-unit table with composed pin numbers (A1, B1) preserves composed numbers and order.
@@ -6110,6 +6125,9 @@ fn generate_symbol_from_pin_table_drafts_units_over_mcp() {
     let composed_draft = body(&call(&mut s, "execute", json!({"command": "library.generate_symbol_from_pin_table", "params": composed_params})));
     assert_eq!(composed_draft["findings"], json!([]));
     assert_eq!(composed_draft["guessed_columns"], json!({}));
+    let mapping = serde_json::from_value(composed_params["mapping"].clone()).unwrap();
+    let pins = preview(composed_tsv, Delimiter::Auto, true, Some(mapping)).into_import_plan(0).unwrap().pins;
+    check_item(&composed_draft, pins);
     assert_eq!(composed_draft["draft"]["unit_order"], json!(["bank-a", "bank-b"]));
     let bank_a = composed_draft["draft"]["units"][0]["pins"].as_array().unwrap();
     let bank_b = composed_draft["draft"]["units"][1]["pins"].as_array().unwrap();
