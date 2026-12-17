@@ -48,9 +48,10 @@ With a zone selected, **Properties** edits its net, copper layers, priority,
 clearance override, thermal gap, spoke width, connection style and
 [island removal](#island-removal). When a plane zone is tied to the Board
 Outline, **Properties** also shows its **Outline pullback** and a **Break
-outline tie** action. While tied, any Board Outline edit regenerates the zone
-with the same pullback in the same undo step, and direct edits to the zone's
-outline or independent moves are refused until you break the tie. Breaking the
+outline tie** action. While tied, an accepted Board Outline edit regenerates the zone
+with the same pullback in the same undo step. An edit the zone cannot follow is
+[refused in full](reference-planes.md#generate-a-full-board-zone). Direct edits to the
+zone's outline or independent moves are refused until you break the tie. Breaking the
 tie is one undoable edit (`pcb.set_zone` with `outline_tie: null`), after which
 the zone behaves like an ordinary fixed polygon and future outline edits leave
 it unchanged. Lengths use the selected display units and accept explicit unit suffixes.

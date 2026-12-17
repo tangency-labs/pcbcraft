@@ -985,25 +985,35 @@ fn tied_plane_decode_checks_stored_geometry_and_record_shape() {
     accept(&mut s, args, &review);
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let path = crate::persistence::test_board_path(&saved);
-    let decode = |edit: fn(&mut Value)| {
+    let decode = |edit: &dyn Fn(&mut Value)| {
         let mut docs = saved.clone();
         let mut board: Value = serde_json::from_slice(&docs[&path]).unwrap();
         edit(&mut board);
         docs.insert(path.clone(), serde_json::to_vec(&board).unwrap());
         decode_documents(&docs)
     };
-    decode(|b| b["zones"][0]["points"].as_array_mut().unwrap().rotate_left(1)).unwrap();
-    decode(|b| b["zones"][0]["points"].as_array_mut().unwrap().reverse()).unwrap();
-    let mismatch = decode(|b| b["zones"][0]["outline_tie"]["pullback_nm"] = json!(1_000_000)).unwrap_err();
+    decode(&|b| b["zones"][0]["points"].as_array_mut().unwrap().rotate_left(1)).unwrap();
+    decode(&|b| b["zones"][0]["points"].as_array_mut().unwrap().reverse()).unwrap();
+    let mut point = view(&s).zones()[0].points[0];
+    for drift_nm in 1..=3 {
+        point.x_nm += 1;
+        let result = decode(&|b| b["zones"][0]["points"][0] = json!(point));
+        if drift_nm <= 2 {
+            assert_eq!(result.unwrap().board.zones[0].points[0], point);
+        } else {
+            assert!(result.unwrap_err().contains("points do not match"));
+        }
+    }
+    let mismatch = decode(&|b| b["zones"][0]["outline_tie"]["pullback_nm"] = json!(1_000_000)).unwrap_err();
     assert!(mismatch.contains("points do not match"), "{mismatch}");
-    let missing = decode(|b| {
+    let missing = decode(&|b| {
         b.as_object_mut().unwrap().remove("graphics");
     })
     .unwrap_err();
     assert!(missing.contains("closed Board Outline"), "{missing}");
-    let positional = decode(|b| b["zones"][0]["outline_tie"] = json!([500_000])).unwrap_err();
+    let positional = decode(&|b| b["zones"][0]["outline_tie"] = json!([500_000])).unwrap_err();
     assert!(positional.contains("outline_tie object"), "{positional}");
-    assert!(decode(|b| b["zones"][0]["outline_tie"] = Value::Null).is_err());
+    assert!(decode(&|b| b["zones"][0]["outline_tie"] = Value::Null).is_err());
 }
 
 /// Pullback inset handles L-shaped concave outlines, collapsed short edges via planar fallback,

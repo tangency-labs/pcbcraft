@@ -774,9 +774,11 @@ records need.
 
 Boards with at least one [outline-tied plane](../pcb/reference-planes.md#generate-a-full-board-zone)
 use `pcbcraft-board/94`. This format takes precedence over format 93 and accepts all its records
-optionally. A tied zone stores `outline_tie` as an object with `pullback_nm` (0 to 100,000,000)
-and its generated polygon. The points must match the inset of the straight Board Outline, up to
-starting vertex and winding. Earlier headers refuse `outline_tie`. Breaking the last tie keeps
+optionally. A tied zone stores only `pullback_nm` (0 to 100,000,000 nm) in the `outline_tie`
+object. The zone's `points` store its generated polygon. They must match the inset of the straight
+Board Outline, ignoring starting vertex and winding. For positive pullbacks, loading allows up to
+2 nm of rounding per vertex and retains the stored points. Zero pullback requires an exact match.
+Earlier headers refuse `outline_tie`. Breaking the last tie keeps
 the polygon and returns the board to the format its remaining records need.
 
 ### Straight-via teardrop intents

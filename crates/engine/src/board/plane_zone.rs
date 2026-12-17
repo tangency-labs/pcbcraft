@@ -202,6 +202,30 @@ pub(super) fn outline_polygon_for_pullback(view: BoardView<'_>, pullback_nm: i64
     inset_exterior_polygon(&exterior, pullback_nm)
 }
 
+const INSET_ROUNDING_NM: i64 = 2;
+
+/// Offset kernels can round a vertex differently across builds. Only allow this on load,
+/// and only for positive offsets: a zero pullback copies integer outline coordinates.
+fn stored_inset_matches(stored: &[Point], expected: &[Point], pullback_nm: i64) -> bool {
+    if pullback_nm == 0 {
+        return same_polygon(stored, expected);
+    }
+    let n = stored.len();
+    if n != expected.len() || n == 0 {
+        return false;
+    }
+    let close = |a: Point, b: Point| {
+        let dx = i128::from(a.x_nm) - i128::from(b.x_nm);
+        let dy = i128::from(a.y_nm) - i128::from(b.y_nm);
+        dx * dx + dy * dy <= i128::from(INSET_ROUNDING_NM).pow(2)
+    };
+    // Nearby vertices can both match the first point, so try each possible alignment.
+    (0..n).any(|start| {
+        let forward = (0..n).all(|i| close(stored[i], expected[(start + i) % n]));
+        forward || (0..n).all(|i| close(stored[i], expected[(start + n - i) % n]))
+    })
+}
+
 /// Check stored points against the complete native board, not against an intermediate edit or
 /// during stepped per-zone validation. A tie must never silently change copper on reopen.
 pub(crate) fn validate_stored_ties(project: &Project) -> Result<(), String> {
@@ -210,7 +234,7 @@ pub(crate) fn validate_stored_ties(project: &Project) -> Result<(), String> {
     for zone in &project.board.zones {
         if let Some(tie) = zone.outline_tie {
             let expected = inset_exterior_polygon(&exterior, tie.pullback_nm)?;
-            if !same_polygon(&zone.points, &expected) {
+            if !stored_inset_matches(&zone.points, &expected, tie.pullback_nm) {
                 return Err(format!("Zone {} points do not match its outline_tie pullback from the Board Outline.", zone.id));
             }
         }
@@ -372,7 +396,8 @@ fn disjoint_segment_dist_sq(a: Point, b: Point, c: Point, d: Point) -> f64 {
 
 /// Direct straight-edge miter inset for a positively oriented simple polygon. Returns `Some`
 /// only when every edge preserves direction, stays strictly inside the exterior, does not touch
-/// or cross itself or the exterior, and respects the pullback distance across every edge pair.
+/// or cross itself or the exterior, and respects the pullback distance across every edge pair
+/// with a 2 nm allowance for vertex rounding.
 fn try_direct_miter_inset(exterior: &[Point], pullback_nm: i64) -> Option<Vec<Point>> {
     let n = exterior.len();
     if !(3..=zones::MAX_POINTS).contains(&n) {
@@ -385,7 +410,8 @@ fn try_direct_miter_inset(exterior: &[Point], pullback_nm: i64) -> Option<Vec<Po
         let b = exterior[(i + 1) % n];
         let dx = (b.x_nm - a.x_nm) as f64;
         let dy = (b.y_nm - a.y_nm) as f64;
-        let len = dx.hypot(dy);
+        // Board coordinates are bounded; use correctly rounded sqrt rather than platform hypot.
+        let len = (dx * dx + dy * dy).sqrt();
         if !len.is_finite() || len <= 0.0 {
             return None;
         }
@@ -457,7 +483,7 @@ fn try_direct_miter_inset(exterior: &[Point], pullback_nm: i64) -> Option<Vec<Po
     if candidate.iter().any(|&q| !strictly_inside(exterior, q)) {
         return None;
     }
-    let min_dist_nm = pullback_nm.saturating_sub(2) as f64;
+    let min_dist_nm = (pullback_nm - INSET_ROUNDING_NM).max(0) as f64;
     let min_dist_sq = min_dist_nm * min_dist_nm;
     for i in 0..n {
         let (qa, qb) = (candidate[i], candidate[(i + 1) % n]);
