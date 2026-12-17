@@ -1018,6 +1018,7 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 /// Paint the draft: the tracks of the latest validated preview with their clearance halo (dimmed while
 /// a newer request is pending or was refused), the centerline, markers on the picked and the end pads,
 /// the box of a drag, and the routing crosshair.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &egui::Painter,
     response: &Response,
@@ -1026,6 +1027,7 @@ pub(super) fn paint(
     state: &State,
     active: Option<&str>,
     appearance: &Appearance,
+    hatch: bool,
 ) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
@@ -1047,8 +1049,12 @@ pub(super) fn paint(
             let color = layer_color(view, appearance, &draft.layer);
             for clearance in [Some(clearance), None] {
                 for (track, width_nm) in &shown.tracks {
-                    let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
-                    pcbcraft_chrome::board::routing_path(p, path, width_px(camera, rect, *width_nm), clearance, color);
+                    let path: Vec<_> = track.iter().map(|point| camera.screen(*point, rect)).collect();
+                    if hatch && current && clearance.is_none() && state.preparation.committing_params().is_none() {
+                        pcbcraft_chrome::preview_style::hatched_polyline(p, &path, false, width_px(camera, rect, *width_nm), color);
+                    } else {
+                        pcbcraft_chrome::board::routing_path(p, path, width_px(camera, rect, *width_nm), clearance, color);
+                    }
                 }
             }
         }

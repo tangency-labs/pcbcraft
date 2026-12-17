@@ -983,6 +983,42 @@ mod tests {
         assert!(p.current_path().is_none());
     }
 
+    #[test]
+    fn first_section_probe_distinguishes_vias_on_each_leg() {
+        use pcbcraft_chrome::board::PreviewState;
+        let pt = |x_nm, y_nm| Point { x_nm, y_nm };
+        for (at, first) in [(pt(3_000_000, -300_000), true), (pt(6_300_000, 3_000_000), false)] {
+            let (mut s, view, mut draft) = fixture();
+            s.apply(pcbcraft_engine::ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()}))
+                .unwrap();
+            draft.source = view.input(&s).unwrap();
+            draft.mode = Mode::ShoveVias;
+            let mut p = Planning::default();
+            let sizes = (250_000, 600_000, 300_000);
+            let goal = pt(6_000_000, 6_000_000);
+            p.request(&draft, view.board.target.unwrap(), goal, Bend { posture: Posture::Orthogonal, flipped: false }, sizes, None);
+            for _ in 0..1000 {
+                p.poll(&s, view.input(&s), Some(&draft.layer), sizes, None);
+                if p.current_ready() {
+                    break;
+                }
+            }
+            assert_eq!(p.current_path().unwrap(), [draft.points[0], pt(6_000_000, 0), goal]);
+            for _ in 0..1000 {
+                if !p.probe_first() {
+                    break;
+                }
+            }
+            assert!(matches!(p.first_result, Some(Some(_))));
+            let full = p.immediate(&draft, sizes.0, false).1;
+            let now = p.immediate(&draft, sizes.0, true).1;
+            assert_eq!(full.len(), 1);
+            assert_eq!(now.len(), usize::from(first));
+            let ink = shove_ink(full, now, &[], |m| m.via, true);
+            assert_eq!(ink[&full[0].via].last().unwrap().1, if first { PreviewState::CommitHatched } else { PreviewState::DeferredDimmed });
+        }
+    }
+
     /// NextSection on a multi-section preview retargets to only the first leg, discards
     /// full-path validation until the single-section path validates, and keeps routing open.
     #[test]

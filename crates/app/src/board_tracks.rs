@@ -3175,11 +3175,11 @@ pub(super) fn paint_draft(
     hatch_unconfirmed_previews: bool,
 ) {
     if state.pair.tool {
-        pair::paint(painter, response, camera, view, state, appearance);
+        pair::paint(painter, response, camera, view, state, appearance, hatch_unconfirmed_previews);
         return;
     }
     if state.bundle.tool {
-        bundle::paint(painter, response, camera, view, state, active, appearance);
+        bundle::paint(painter, response, camera, view, state, active, appearance, hatch_unconfirmed_previews);
         return;
     }
     if state.radius.active {
@@ -3278,6 +3278,19 @@ pub(super) fn paint_draft(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn shove_replacements_compare_geometry_and_preserve_the_fixed_prefix() {
+        use pcbcraft_chrome::board::PreviewState::*;
+        let replacement = |id, x_nm| Replacement { track: Uuid::from_u128(id), points: vec![Point { x_nm, y_nm: 0 }] };
+        let fixed = [replacement(1, 1)];
+        let now = [replacement(1, 1), replacement(2, 2)];
+        let full = [replacement(1, 1), replacement(2, 3), replacement(3, 4)];
+        let ink = shove_ink(&full, &now, &fixed, |r| r.track, true);
+        assert_eq!(ink[&full[0].track], [(&now[0], Solid)]);
+        assert_eq!(ink[&full[1].track], [(&full[1], DeferredDimmed), (&now[1], CommitHatched)]);
+        assert_eq!(ink[&full[2].track], [(&full[2], DeferredDimmed)]);
+    }
 
     #[test]
     fn large_arc_clips_to_visible_sweep_in_both_directions() {

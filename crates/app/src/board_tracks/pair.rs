@@ -1459,7 +1459,15 @@ pub(super) fn prepare_preview(response: &Response, camera: &Camera, view: BoardV
 /// crosshair at the target. Before a route starts, only the crosshair follows the pointer. A corner
 /// radius that was just stepped shows beside the pointer for a moment, and so does the reason why the
 /// pad there cannot end the route, for as long as the pointer is on it.
-pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
+pub(super) fn paint(
+    painter: &egui::Painter,
+    response: &Response,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &State,
+    appearance: &Appearance,
+    hatch: bool,
+) {
     let rect = response.rect;
     let anchor = menu_anchor(response);
     let pointer = anchor.or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
@@ -1477,12 +1485,16 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
             let clearance = width_px(camera, rect, draft.clearance_nm);
             for clearance in [Some(clearance), None] {
                 for (layer, track) in &shown.sections {
-                    let path = track.iter().map(|point| camera.screen(*point, rect)).collect();
-                    pcbcraft_chrome::board::routing_path(p, path, width, clearance, layer_color(view, appearance, layer));
+                    let path: Vec<_> = track.iter().map(|point| camera.screen(*point, rect)).collect();
+                    if hatch && current && clearance.is_none() && state.preparation.committing_params().is_none() {
+                        pcbcraft_chrome::preview_style::hatched_polyline(p, &path, false, width, layer_color(view, appearance, layer));
+                    } else {
+                        pcbcraft_chrome::board::routing_path(p, path, width, clearance, layer_color(view, appearance, layer));
+                    }
                 }
             }
             for at in &shown.vias {
-                pcbcraft_chrome::board::via(
+                pcbcraft_chrome::board::via_with_state(
                     p,
                     camera.screen(*at, rect),
                     width_px(camera, rect, shown.via_diameter_nm) / 2.,
@@ -1490,6 +1502,7 @@ pub(super) fn paint(painter: &egui::Painter, response: &Response, camera: &Camer
                     false,
                     true,
                     None,
+                    pcbcraft_chrome::board::PreviewState::commit(hatch && current && state.preparation.committing_params().is_none()),
                 );
             }
         }

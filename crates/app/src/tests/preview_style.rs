@@ -353,10 +353,10 @@ fn pcb_drawing_edit_move_preserves_legacy_color_when_off_and_hatches_when_on() {
             .count()
     };
 
-    // Select the committed drawing (not editing): 4 edges * (halo + core) + 2 outline dimension lines = 10 accent segments.
+    // Select the committed drawing (not editing): four edges, each with an accent halo and core.
     click_canvas_at(&mut h, a);
     let baseline_accent = count_segments_with_color(&h, accent);
-    assert_eq!(baseline_accent, 10, "selected stroked rectangle paints halo, core, and outline dimensions in accent");
+    assert_eq!(baseline_accent, 8, "selected stroked rectangle paints halo and core in accent");
     assert_eq!(count_segments_with_color(&h, lightened_accent), 0);
 
     // Start M move preview while preference is OFF (default).
