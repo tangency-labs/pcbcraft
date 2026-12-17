@@ -260,7 +260,7 @@ fn pin_map_covers_sixteen_banks_on_one_bga() {
         );
     }
     let terminals: Vec<_> = plan.pins.iter().map(|p| json!({"id":p.number,"name":p.name,"electrical_type":p.electrical_type})).collect();
-    let native = json!({"format":"pcbcraft-symbol/4","id":"banked","revision":1,"name":"Banked BGA","reference_prefix":"U",
+    let native = json!({"format":"pcbcraft-symbol/6","id":"banked","revision":1,"name":"Banked BGA","reference_prefix":"U",
         "default_value":"BGA1024","terminals":terminals,"units":units});
     let symbol = crate::library::parse_symbol(&native.to_string()).unwrap();
     let package = Package {

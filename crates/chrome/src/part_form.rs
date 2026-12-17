@@ -55,9 +55,10 @@ pub fn terminal_map(ui: &mut Ui, rows: &[[&str; 4]], selected: &str) -> Option<u
         kit::Column::new("Electrical type", 1.).flex().min_content_width(120.),
         kit::Column::new("Mapped pads", 2.).flex().min_content_width(155.),
     ];
-    // Keep the table in the form's existing vertical scroller; the kit clips offscreen rows.
+    // Keep the selected row's details and remap controls within reach even on large packages.
     let mut chosen = None;
-    egui::ScrollArea::horizontal().id_salt("terminal_map_columns").show(ui, |ui| {
+    let scroll = if rows.len() > 12 { egui::ScrollArea::both().max_height(320.) } else { egui::ScrollArea::horizontal() };
+    scroll.id_salt("terminal_map_columns").show(ui, |ui| {
         ui.set_min_width(500.);
         kit::table_custom(ui, "terminal_map", &columns, "No terminals", |ui, table| {
             table.headers(ui, |_, _| false);
