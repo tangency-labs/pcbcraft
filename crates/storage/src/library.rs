@@ -26,7 +26,9 @@ pub fn load(root: &Path) -> Result<NativeSource, String> {
     let mut source = NativeSource::load(&documents)?;
     source.add_adapter_problems(problems);
     source.load_reference_images(|relative, limit| read_reference_image(root, relative, limit));
-    Ok(source)
+    // Embed reads a model's exact bytes from this folder's `models/assets/` when asked.
+    let root = root.to_path_buf();
+    Ok(source.with_model_reader(move |record| model_assets::read(&root, record)))
 }
 
 /// Traverse only the declared relative path from a bound library directory.

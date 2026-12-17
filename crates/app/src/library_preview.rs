@@ -147,7 +147,12 @@ fn footprint_projection(rect: egui::Rect, definition: &FootprintDefinition, path
 
 /// Draw the pinned physical geometry and return the projection for any selection overlay.
 fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &FootprintDefinition, zoom: f32, pan: egui::Vec2) -> FootprintProjection {
-    let paths: Vec<_> = user_artwork::paths(&definition.layer_artwork, &definition.fields, None, |_| true).map(|(_, path)| path).collect();
+    let mut artwork = std::borrow::Cow::Borrowed(definition.layer_artwork.as_slice());
+    let mut fields = std::borrow::Cow::Borrowed(definition.fields.as_slice());
+    if definition.source.kind == "kicad-board" && definition.library.starts_with("kicad-") {
+        pcbcraft_engine::library::sources::inventory::upright_import_labels(artwork.to_mut(), fields.to_mut());
+    }
+    let paths: Vec<_> = user_artwork::paths(&artwork, &fields, None, |_| true).map(|(_, path)| path).collect();
     let projection = footprint_projection(rect, definition, &paths, zoom, pan);
     let scale = projection.scale;
     let at = |point| projection.at(point);
@@ -205,7 +210,7 @@ fn paint_footprint(painter: &egui::Painter, rect: egui::Rect, definition: &Footp
     for artwork in &definition.artwork {
         for points in artwork.graphic.paths() {
             graphics.push(board::GraphicDrawing {
-                triangles: Vec::new(),
+                triangles: artwork.fill_triangles(&points),
                 color: None,
                 points: points.into_iter().map(at).collect(),
                 style: match artwork.purpose {
@@ -252,6 +257,7 @@ pub(super) fn workspace_symbol_sized(
     height: Option<f32>,
 ) {
     workspace_geometry(ui, "Symbol preview", false, camera, height, |painter, rect, camera| {
+        let reference = definition.power_terminal().is_none().then(|| format!("{}1", definition.reference_prefix()));
         crate::schematic_canvas::paint_preview_transformed(
             painter,
             definition,
@@ -259,6 +265,7 @@ pub(super) fn workspace_symbol_sized(
             pcbcraft_chrome::Tokens::get().canvas_ink,
             camera.zoom,
             camera.pan,
+            reference.as_deref(),
         );
     });
 }

@@ -3,7 +3,7 @@ use pcbcraft_chrome::{Tokens, theme};
 use pcbcraft_engine::{
     Project,
     nets::Appearance,
-    schematic::{Point, SymbolPlacement, WireEndpoint, orthogonal_path},
+    schematic::{Point, SymbolPlacement, Wire, WireEndpoint, orthogonal_path},
     wire::{Anchor, Reshape},
 };
 
@@ -369,11 +369,19 @@ fn emphasis_strokes(color: Color32, width: f32) -> [(f32, Color32); 2] {
     [(width + 2.0 * EMPHASIS_HALO, outline), (width, color)]
 }
 
-/// Whether `color` equals either surface a schematic wire can be drawn on. A route may cross the
-/// canvas/paper boundary, so checking both the canvas and the paper fill covers every portion; with
-/// a uniform paper [`Appearance::fill`] is the canvas, making this a single comparison.
+/// Whether `color` equals any surface a schematic wire can be drawn on: the canvas, the paper
+/// fill, or the surround outside a sheet's page. A route may cross the page edge, so checking all
+/// three covers every portion. Under a shared theme the surround differs from the canvas even on a
+/// uniform page, so a wire matching only the surround still needs its underlay.
 fn matches_any_surface(color: Color32, paper: pcbcraft_chrome::paper::Appearance) -> bool {
-    color == paper.canvas || color == paper.fill()
+    color == paper.canvas || color == paper.fill() || color == paper.surround
+}
+
+/// The wider stroke to paint under unselected `ink` that matches a surface it may cross, by the
+/// rule for wires ([`matches_any_surface`]), or `None` when the ink needs no cue.
+pub(crate) fn surface_underlay(ink: Stroke, paper: pcbcraft_chrome::paper::Appearance) -> Option<Stroke> {
+    let [(width, outline), _] = emphasis_strokes(ink.color, ink.width);
+    matches_any_surface(ink.color, paper).then(|| Stroke::new(width, outline))
 }
 
 /// Paint a model-space polyline with the emphasis underlay and ink from [`emphasis_strokes`].
@@ -392,6 +400,12 @@ fn wire_width(camera: &Camera, appearance: Option<&Appearance>) -> f32 {
     (nominal * camera.zoom()).max(0.75)
 }
 
+/// Size the dot from the visible wire width at every zoom level.
+fn junction_radius(width: f32) -> f32 {
+    let emphasis = (width * 0.75).min(1.25);
+    width * theme::SCHEMATIC_JUNCTION_RADIUS_RATIO + emphasis
+}
+
 /// Outline active wires without changing their saved ink or width. A surface-colored cue gets
 /// a contrasting fallback, while its border remains thin relative to the wire itself.
 fn paint_active(
@@ -408,13 +422,15 @@ fn paint_active(
     paint_stroke(painter, rect, camera, points, ink);
 }
 
-/// Count the wire ends on each junction. One end is a free point, two read as one continuous
-/// route and three or more are drawn as a junction dot.
-pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64, usize> {
+/// Count the wire ends on each junction and retain one wire to resolve the net's appearance.
+/// One end is a free point, two read as a continuous route and three or more get a dot.
+pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64, (usize, &Wire)> {
     let mut ends = std::collections::BTreeMap::new();
-    for endpoint in project.wires().iter().flat_map(|wire| wire.endpoints()) {
-        if let WireEndpoint::Junction(id) = endpoint {
-            *ends.entry(id).or_default() += 1;
+    for wire in project.wires() {
+        for endpoint in wire.endpoints() {
+            if let WireEndpoint::Junction(id) = endpoint {
+                ends.entry(id).and_modify(|(count, _)| *count += 1).or_insert((1, wire));
+            }
         }
     }
     ends
@@ -426,9 +442,9 @@ pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64
 /// junction dot.
 /// Local selection takes precedence over a counterpart highlight for the thin outline color;
 /// neither changes connectivity or replaces the wire's saved ink and thickness.
-/// Ink matching either resolved surface gets a contrasting underlay, including when its route crosses
-/// the canvas/paper boundary (see [`matches_any_surface`]), so no portion disappears into the
-/// background in any paper mode.
+/// Ink matching any resolved surface (canvas, paper or surround) gets a contrasting underlay,
+/// including when its route crosses the page edge (see [`matches_any_surface`]), so no portion
+/// disappears into the background in any paper mode.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
@@ -465,8 +481,8 @@ pub(super) fn paint(
         let color = wire_color(override_);
         let width = wire_width(camera, override_);
         let route = pcbcraft_engine::wire::wire_path(wire, from, to);
-        // A routed wire can cross the canvas/paper boundary; match against both resolved surfaces
-        // so no portion can vanish into a same-coloured background.
+        // A routed wire can cross the page edge; match against every resolved surface so no
+        // portion can vanish into a same-coloured background.
         let matches_surface = matches_any_surface(color, paper);
         if is_selected || is_highlighted {
             paint_active(
@@ -487,21 +503,30 @@ pub(super) fn paint(
     let ends = junction_ends(project);
     for (id, point) in project.junctions() {
         let pos = camera.screen(point, rect);
-        if !rect.contains(pos) {
-            continue;
-        }
-        match ends.get(&id).copied().unwrap_or_default() {
-            2 => {}
+        match ends.get(&id).copied() {
+            Some((2, _)) => {}
             // A wire ending on a bus entry is not dangling; the entry draws its own open end.
-            0 | 1
-                if !project.net_labels().iter().any(|label| label.style.contact() && label.at == point)
-                    && !project.bus_entry_wire_ends().any(|end| end == point) =>
-            {
-                paint_dangling(painter, pos, tokens.schematic_wire)
+            None | Some((1, _)) => {
+                if rect.contains(pos)
+                    && !project.net_labels().iter().any(|label| label.style.contact() && label.at == point)
+                    && !project.bus_entry_wire_ends().any(|end| end == point)
+                {
+                    paint_dangling(painter, pos, tokens.schematic_wire);
+                }
             }
-            0 | 1 => {}
-            _ => {
-                painter.circle_filled(pos, theme::SCHEMATIC_JUNCTION_RADIUS, tokens.schematic_wire);
+            Some((_, wire)) => {
+                let appearance = (!appearances.is_empty()).then(|| appearances.get(&wire.id())).flatten();
+                let ink = Stroke::new(wire_width(camera, appearance), wire_color(appearance));
+                let radius = junction_radius(ink.width);
+                let underlay = surface_underlay(ink, paper);
+                let outer_radius = underlay.map_or(radius, |stroke| radius + (stroke.width - ink.width) / 2.0);
+                if !rect.expand(outer_radius).contains(pos) {
+                    continue;
+                }
+                if let Some(underlay) = underlay {
+                    painter.circle_filled(pos, outer_radius, underlay.color);
+                }
+                painter.circle_filled(pos, radius, ink.color);
             }
         }
     }
@@ -662,11 +687,12 @@ fn describe_join(report: &serde_json::Value) -> String {
 /// the edit will add.
 pub(super) fn paint_join_preview(painter: &Painter, rect: Rect, camera: &Camera, join: &JoinTarget) {
     let tokens = Tokens::drawing();
+    let width = wire_width(camera, None);
     for route in &join.routes {
-        paint_emphasized(painter, rect, camera, route.clone(), tokens.accent, 2.0 * theme::SCHEMATIC_SYMBOL_STROKE);
+        paint_emphasized(painter, rect, camera, route.clone(), tokens.accent, width);
     }
     if let Some(at) = join.at {
-        painter.circle_filled(camera.screen(at, rect), theme::SCHEMATIC_JUNCTION_RADIUS, tokens.accent);
+        painter.circle_filled(camera.screen(at, rect), junction_radius(width), tokens.accent);
     }
 }
 

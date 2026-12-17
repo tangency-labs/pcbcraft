@@ -37,6 +37,22 @@ edit, the usual unsaved-changes question applies. The copy has no location: the 
 browser, **Download Project…** saves it as a `.pc`), and the bundled example is
 never changed. Opening the same example again starts from the original.
 
+## New project from a template
+
+Any saved project can be a template. On desktop, choose **New from Template…** on Home and pick its
+`project.json` or `.pc` file. Enter a name for the new project and the **Revision**, **Date**,
+**Company** and **Drawn by** shown in the title block, then choose **Create**. Company and Drawn by
+start as in the template; the other two start empty.
+
+The new project has the template's sheets, parts, board, rules, net classes and output recipes, and
+its own project ID. It is not linked to the template, whose files are only read. Its references to
+its own nets and board use the new ID, while text such as a parameter value that records the
+template's project ID is copied as written. Like any new project it has no location until the first
+**Save**.
+
+The file picker starts in the folder the last template came from, so a team can keep its templates
+together in one folder, for example in Git.
+
 ## Net labels and power symbols
 
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
@@ -141,14 +157,21 @@ keeps it; **Close** or Escape discards it. A project open that finishes while th
 draft and updates the generated details, and a held project action such as a delayed close waits until the
 form is closed. Neither action changes the open project.
 
-On the desktop, the **Search commands** control at the right end of the ribbon, **File → Search
-Commands…** or **Ctrl+K** (also in the Parts Library and the definition editors) expands the
-control in place into a field that finds any command by its name, ID, summary or EDA synonyms
+On desktop, expand **Local diagnostics** in the report form and set **Log file** to **INFO** before
+reproducing an issue. **Review / refresh** loads recent events, including the previous logged session.
+You can copy, export or clear the local logs. They stay separate from the report draft.
+See [desktop diagnostic logs](mcp.md#desktop-diagnostic-logs) for launch settings and retention.
+
+The **Search commands** control at the right end of the ribbon, **File → Search
+Commands…** or, on the desktop, **Ctrl+K** (also in the Parts Library and the definition editors)
+expands the control in place into a field that finds any command by its name, ID, summary or EDA synonyms
 (such as `trace`, `pour`, `airwire`, `drc` or `gerber`), with the ranked matches directly
 below it. **Fit** stays beside the control in the schematic and PCB editors at every window width;
 the Net Inspector toggle is on **View → Panels**. It shares the same ranked search core and
 command list that `list_commands` offers an AI assistant over the [live connection](mcp.md), view
-and window commands included. Type part of a name, move through the matches with **Up** and
+and window commands included. In the browser, which keeps Ctrl+K for itself, the ribbon control and
+the File menu row open it; it runs in the page with no connection and lists the project commands,
+without the desktop's view and window commands. Type part of a name, move through the matches with **Up** and
 **Down**, then
 press **Enter** or click a match to run it; **Shift+Enter** runs it and keeps the box open, and
 **Tab** fills in the match's ID. **Esc** or a click outside closes the box without running
@@ -159,6 +182,8 @@ stays open and says why. The window fills in what its own controls would: the cu
 revision, the focused view and sheet, and the wire auto-heal preference. A match marked
 **{ }** needs other values, typed as JSON after its ID: **Enter** on **Rename Project** fills
 in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames the project.
+For example, enter `schematic.export_pdf {}` to save the schematic. PDF and BOM files,
+fabrication ZIPs and assembly ZIPs open a save dialog on desktop or download in the browser.
 
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
@@ -169,7 +194,12 @@ card to use it; the window changes at once, **Cancel** goes back to the theme yo
 had and **Apply** or **OK** keeps it. A theme colours the interface, the
 workspace behind the panels, and the schematic and symbol editor drawings:
 their background, wires, symbols and highlights take the theme's colours,
-adjusted so they stay readable. The PCB canvas and footprint editor use the
+adjusted so they stay readable. Under a shared Craft theme the schematic paper,
+the symbol editor and the Parts Library symbol preview draw on the theme's
+opaque sheet paper with its sheet ink: white paper in a light theme and dark
+paper in a dark one. The schematic paper and the library preview cast a soft
+shadow over the theme's backdrop, which is moved lighter or darker when it is
+too close to the paper for the page edge to show. The PCB canvas and footprint editor use the
 canvas colour schemes described below. **System** follows your desktop or browser
 with Dark and Light. **Import theme file…** reads a `solidcraft-theme/1` JSON file
 (at most 256 KiB) and uses it; a file that does not read is refused with the
@@ -192,8 +222,8 @@ Filters only change which cards show, never the theme in use, and they are not
 saved.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
-dialogs. The schematic and stackup material colours keep PCBCraft's own, picked
-by the theme's light or dark base. PCB canvas colours have their own section on
+dialogs. It also sets the schematic canvas, paper and drawing colours. The stackup material colours keep PCBCraft's own, picked by the
+theme's light or dark base. PCB canvas colours have their own section on
 the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
@@ -214,8 +244,11 @@ for a clean surround. A new schematic starts with its whole sheet fitted into
 the editor viewport.
 
 Under **Appearance → Schematic canvas**, **Paper background** defaults to
-**Uniform**, with the same canvas colour on both sides of the page outline and
-no paper shadow. **Shaded** uses
+**Uniform**: the page is the canvas colour. With **Dark** and **Light** the
+surround is that colour too and there is no paper shadow; under a shared Craft
+theme the surround is the theme's backdrop and the page casts a shadow, unless
+a custom **Canvas color** is set: that colour then fills the surround too and
+the page has no shadow. A line under the setting says which of the two applies. **Shaded** uses
 the theme's paper fill; **Custom** enables the **Sheet color** picker. **Canvas
 color** changes the schematic editing surface. Both colours follow the active
 theme until overridden, with separate light/dark choices. **Use theme** clears
@@ -235,6 +268,13 @@ with Y increasing down), the **Grid** button and the display unit. Click the uni
 **Ctrl+U** (**⌘U** on macOS), to switch between **mil** and **mm**; the Appearance page
 chooses it too. Switching only changes how lengths read: geometry, grid spacing and the
 project stay exactly as they were, with no undo step. 100 mil is exactly 2.54 mm.
+
+Length fields take simple arithmetic with `+`, `-`, `*`, `/` and round brackets, and units can be
+mixed: `25.4/2`, `3*50 mil`, `1 in + 2 mm`, `(1.6 - 0.2) mm` or `1/16 in`. A number without a
+unit is in the field's unit, also in a sum: in a mil field, `1.6 - 0.2 mm` starts from 1.6 mil.
+The field then shows the result, not the formula. Arithmetic that gives no length, such as
+`5 mm * 2 mm` or `1/0`, is refused with the reason. Commands over MCP take whole nanometres.
+
 The **Grid** button sets the focused pane's snap spacing:
 100, 50 (the schematic default, where symbol pins sit), 25, 10 (the PCB default)
 or 5 mil, or any other spacing
@@ -458,8 +498,11 @@ including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
 The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
 dialog hides its rows and says the schematic changed until you choose **Run again**.
-MCP reads the same report. The no-connect rule is the only ERC rule so far; it
-does not implement type-conflict or power-driver checks.
+MCP reads the same report. ERC checks no-connect markers and open endpoints,
+[bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
+and [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md).
+Choose **Show** to navigate to an unmatched label finding. Parent sheet-pin mismatch,
+boundary direction, type-conflict and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
@@ -512,8 +555,8 @@ dropping it back onto those contacts reconnects them, including within the same 
 Ordinary drags of connected segments still anchor pins and shared junctions.
 **Delete Segment** removes just that leg,
 and **Delete Wire** the whole route. Hovering a row previews what it changes. An unconnected wire end shows a small square, a
-point where three or more wires meet shows a dot, and two wires meeting end to end read as one
-line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
+point where three or more wires meet shows a dot sized to the connected wire. Two wires meeting
+end to end read as one line. Agents use `schematic.slice_wire`, `schematic.break_wire` and
 `schematic.delete_wire_segment` with a point on the wire.
 
 To connect two wires where they cross, select both (click one, Shift-click the other),
@@ -605,6 +648,15 @@ A note has no electrical meaning. Click its lettering to select it and edit it
 in Properties; **E**, **M**, **R** and **Delete** work on a hovered or selected
 note. See [text notes](schematic/sheet-text.md).
 
+## Lines and rectangles
+
+**Capture → Line** adds a point per click; a double click, **Enter** or **Esc**
+finishes the line. **Capture → Rectangle** draws from two opposite corners.
+Drawings have no electrical meaning and sit beneath the circuit, which keeps
+picking priority over them. Drag a drawing's line to move it or a handle of the
+selected drawing to reshape it, and edit points, width and dashed or dotted
+style in Properties. See [lines and rectangles](schematic/sheet-graphics.md).
+
 ## Symbol properties and selection
 
 The **Selection filters** card sits below Properties in schematic and PCB views.
@@ -641,8 +693,9 @@ and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking
 controls and panel style for Properties. **Preferences → Appearance → Panel placement**
 chooses where the focused PCB Layout, schematic or 3D workspace anchors its panels
-in a split view. **Window edges** uses the full window, while **Focused pane** keeps
-the panels inside the focused pane.
+in a split view. The default is **Focused pane** so Properties stays
+with its editor. Choose **Window edges** to use the full window. Hover over the
+focused view’s label for its pane controls.
 
 The schematic **Properties** card shows the focused selection's reference,
 value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
@@ -692,8 +745,10 @@ exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
 its component. **Exclude from bill of materials** leaves the part out of both
 [BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
-the placement file only; the
-simulation flag is retained intent for a future consumer.
+the placement file only. **Exclude from simulation** leaves the part's model out of
+[Simulation](schematic/simulation.md) while its wires still define their nets. Power symbols
+such as GND and VCC still join their nets with this setting enabled, and GND can still set the
+reference net.
 
 **Reset changes** discards the compact draft, and **Cancel** discards the
 expanded draft. Attached wires follow coordinate changes through the same contact
@@ -735,9 +790,15 @@ mirror as above, wires and net labels are reflected, and wires to unselected
 parts stay on their pins. A move, rotation or mirror that would run such a
 following wire through a net label or power symbol of another net is refused
 with a message instead of joining the two nets; reroute that wire first. With a
-symbol selected, **E** opens its expanded properties and **Delete** removes it
-with its wires. Right-click a symbol for the same actions, and press **Esc** to
-clear the selection.
+symbol selected, **E** opens its expanded properties and **Delete** removes it.
+Each attached wire stays and ends where the symbol's pin was, still connected at
+its other end, so a replacement can be placed without redrawing the wiring.
+Wires that met on that pin stay joined. Wires you selected along with the symbol
+are deleted with it, and one Undo restores the symbol and its connections. To
+delete attached wires with their symbol, turn off **Preferences → Schematic →
+Keep wires on delete**. The setting applies to the Delete key, the Modify menu
+and the symbol's right-click menu. Right-click a symbol for the same
+actions, and press **Esc** to clear the selection.
 New generic resistor and capacitor placements show neutral `R` and `C` values.
 Set their actual ratings in Properties; existing projects and pinned library
 revisions keep their original values.
@@ -789,18 +850,15 @@ in the PCB Layout Analyze tab.
 
 ## Project Browser and sheets
 
-The **Browser** floats over the left of the canvas and shows the project as
-**Sheets → Main → Symbols / Nets** and **Boards → Board → Footprints** under the
-project, using the same tree in schematic and PCB workspaces. Ordinary clicks
-never change workspaces: document rows navigate within the current workspace,
-or fold a branch belonging to the other workspace. Disclosure arrows only fold.
-Right-click a document for **Open in Schematic** or **Open in PCB layout**.
-Unfold **Symbols**, **Nets** or **Footprints** to inspect objects. An object click
-selects and centers within its workspace; **Show in…** in its context menu opens
-it explicitly in another workspace. A net row selects one of its wires. With one view open, the document path and count
-sit directly on the canvas beside the Browser, without a tab strip.
-Split views have one closable header above each canvas showing its document path, such as
-**Power controller › Main**. The chevron at the right of the Browser's header folds it.
+The **Browser** follows the focused pane. In Schematic, expand **Sheets → Main**
+to browse symbols and nets. Selecting a net centers one of its wires when available.
+In PCB Layout, expand **Boards → Board** to select a footprint, highlight a net
+connected to a pad or set the active layer. The **Layers** panel also controls visibility.
+
+Use the workspace picker to switch editors or select an open view in the title bar.
+Split schematic headers show the workspace and sheet name, such as **Schematic · Main**.
+Each tree remembers which branches you expanded. The chevron at the right of the
+Browser header folds the panel.
 With a Browser row focused, the Left and Right arrow keys fold and unfold it,
 and editor shortcuts still work for the active pane. Browsing never changes the
 project, and the canvas keeps its full size. **Fit** keeps the drawing clear of
@@ -926,8 +984,9 @@ or primary following other views. Following reveals out-of-view items once while
 preserving zoom. When you select a PCB footprint, a following schematic pane
 can switch to the sheet containing its linked symbol. The pane does not take
 focus or select that symbol for editing. An inspected pin or pad highlights its exact
-[counterparts](schematic/pin-pad-selection.md#counterparts-in-other-views) in the other views
-without following them, and the status bar names one that has none. Primary is the original view even if detached, and its
+[counterparts](schematic/pin-pad-selection.md#counterparts-in-other-views) in the other views,
+and Follow selection or Reveal [moves to them](schematic/pin-pad-selection.md#reveal-and-follow-selection);
+the status bar names one that has none. Primary is the original view even if detached, and its
 pane keeps the role whichever sheet it shows; closing it transfers that role to the main window's focused view. Delete acts only on the
 focused view's own selection, and clearing the source selection clears its
 highlights.
@@ -951,7 +1010,8 @@ The PCB ribbon separates **Layout**, **Draw**, **Analyze**, **Manufacture**,
 **Libraries** and **View**. Layout contains footprint placement, Route, clipboard,
 Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
-Analyze contains checks, measurement, cross-probing and the BOM report; Manufacture contains
+Analyze contains checks, measurement, cross-probing, the BOM report and
+[Compare](pcb/board-object-diff.md), which shows changes since an earlier copy; Manufacture contains
 fabrication outputs; Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
@@ -978,8 +1038,12 @@ bounds (pads, courtyard and fabrication outlines, not silkscreen): **Align to Le
 (the middle of the selection). With three or more, **Distribute Horizontally** or
 **Vertically** keeps the physical outermost parts fixed and makes the gaps between
 them equal to nanometer precision. Overlapping selections are refused if distribution
-would move an outermost part or change the selection's span. Each is one
-undo step. With one footprint selected, Properties edits its **X**, **Y** and
+would move an outermost part or change the selection's span. **Arrange on Circle…** puts
+them at even angles around a point ([details](pcb/arrange-on-circle.md)). Each is one
+undo step. With exactly two selected, **Swap Parts** exchanges their positions, rotations
+and sides in one undo step: each part's origin lands where the other's was. Attached track
+ends follow their pads as in a move, so a swap that would join two nets is refused, and so
+is one with a locked part. With one footprint selected, Properties edits its **X**, **Y** and
 **Rotation** exactly (in the display units and whole degrees) and switches its **Side**
 between Top and Bottom; each change is one undo step through the same transform command
 as M, R and F, keeping the other values. **F** (or **Layout → Modify → Flip**) moves the hovered or selected
@@ -1063,6 +1127,10 @@ board placements. **Layout → Modify menu → Delete** provides the same action
 package assignments are retained for re-placement, and undo restores the original
 placements. Active drawing tools and movement previews keep keyboard ownership.
 
+The **Layers** panel groups board setup and layer actions above the visibility
+checkboxes. In narrow panes the controls stack in one column. If the panel is
+short, scroll up in the layer list to reach the checkboxes.
+
 **Layers → Net names** shows readable pad, via and track names when they fit the
 copper. Each view keeps its own overlay choice; document history is unchanged.
 Accepted PCB names wait for reviewed Update PCB when the schematic has changed.
@@ -1083,7 +1151,9 @@ other layers, so a pad on the far side cannot cover a track you are routing.
 **Dim inactive layers** fades fills, tracks and single-layer pads that are not on the
 active layer. They stay visible and selectable, and vias and through-hole pads, which
 reach the active layer, keep full strength. Each view keeps its own choice; silkscreen,
-mask and other technical layers are not dimmed. Click a layer color swatch to open the
+mask and other technical layers are not dimmed. **View presets** switches to a built-in or
+saved set of layers, overlays, selection filters and active layer in one click; see
+[View presets](pcb/view-presets.md). Click a layer color swatch to open the
 themed color form. Choose a color or enter **#RRGGBB**,
 then **Apply color**; **Cancel** discards the draft, and **Reset to default** removes
 that layer's override. Colors are local settings shared by every view of this
@@ -1121,13 +1191,15 @@ Board drawings also support exact circular-arc edges (such as rounded corners or
 two-arc circular cut-outs), authored through MCP or command calls. DRC measures
 edge clearance against the circular arcs, not their chords. For containment it
 uses the same sweeps and closes quantized joins with a radial step of at most
-1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
-currently displays, hit-tests and fits curved drawings using their straight
-chords and moves them as whole shapes, preserving and translating their arc
-centers. Fabrication export refuses curved drawings on any layer. Exact and
-display 3D substrate generation refuse curved **Board Outline** drawings only;
-curved artwork elsewhere does not block a valid straight substrate, and 3D
-solder-mask and silkscreen surfaces render curved strokes along their circular arcs.
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas displays and picks standalone circular arcs
+and circles along their curves. Compound paths with arcs still use straight
+chords on the canvas. Moving a curved drawing translates its arc centers.
+The 3D viewer samples curved board outlines for the substrate and clips mask
+and silkscreen to the same profile. A circle inside a larger outline leaves
+a through cutout. Boards that combine footprint-owned outline paths and
+curved board outlines still require a straight profile. Exact STEP substrate
+generation refuses curved board outlines, and fabrication export refuses
+curved drawings on any layer.
 Copper zone fill is unavailable with a curved closed **Board Outline**, including
 curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
@@ -1141,13 +1213,16 @@ remain cut-outs.
 Board Outline is also available without a copper setup. Fit and layer visibility
 include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
-cut-out edge like the outer board edge. To bevel corners on an outer contour or
-cut-out, use **Draw → Corners → Chamfer**, **Properties → Chamfer corners…**, or
-right-click a selected corner or edge. Each chosen corner is replaced by a straight
-segment at the entered distance in the board's display units (remembered locally
-for the next use), with live preview before commit and one undo step; invalid
-distances, overlapping chamfers on one edge, non-straight corners and open chains
-are refused without editing the board.
+cut-out edge like the outer board edge. To edit a closed outer contour
+or cutout, choose **Draw → Corners → Round** or **Chamfer**. You can also
+right-click a corner to edit just that join. Round fits a tangent arc of the
+entered radius between two straight edges. Chamfer cuts back both edges by
+the entered distance. Preview the selected corners before applying them in
+one undo step. Leave some straight length between adjacent edits.
+
+Click a rounded corner and edit its radius on the canvas to move both tangent
+points along the adjoining edges. The board stores the resulting arc. Curved
+outlines currently prevent fabrication export and whole-board pours.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1172,8 +1247,18 @@ left-click without **Shift** still places all previewed sections. Because route
 previews stay on the active copper layer and vias are added only on **V** / **PgUp** /
 **PgDn**, **Place next section** never places a via or layer change after the first
 section. Use **/**
-to flip whether the diagonal comes first. Click a copper connection, double-click
+to flip whether the diagonal comes first. **Ctrl+/** switches between 45° and 90° corners for the
+sections that follow, also within a route; at 90°, **/** flips whether the vertical leg comes
+first. The routing menu has the same switch as **90° corners**, and **Router Settings** as **Track
+corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
+
+**Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
+**.** and **,** make it larger and smaller, and so does the wheel over the canvas with
+**Alt** held. Every corner of
+the route gets the radius, also those already placed. A corner without room or clearance for it gets
+the largest radius that fits, or stays sharp. On boards with teardrops, set the radius to zero before routing bends
+([how it is chosen](pcb/route-planning.md#rounded-corners)).
 
 The route preview uses a lighter shade of each segment's copper layer color. A
 halo shows the default copper clearance (0.2 mm) around the draft tracks and vias.
@@ -1186,7 +1271,7 @@ width field sets the pad diameter and drill (0.6 mm and 0.3 mm by default).
 **Backspace** removes the last via, returning to the previous layer, or else the
 last vertex. Right-click a point on the board and choose **Finish track** to
 validate and finish the route at that target. The menu also offers Place next
-section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, and Cancel. **Esc** or **Cancel**
+section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, 90° corners, the two corner radius steps, and Cancel. **Esc** or **Cancel**
 drops the unfinished route, and a second **Esc** exits the tool. The whole route
 is one Undo step. When copper
 joins two terminals of a net, their airwire disappears. A route that would connect
@@ -1200,7 +1285,11 @@ cut-out (the finding also names the cut-out drawing, and the same applies to non
 holes), copper within 0.3 mm of any
 edge, and overlapping footprint courtyards. When Board defaults set the optional
 [drill-spacing rules](pcb/board-rules.md#drill-spacing), it also reports holes too close
-to each other or to copper of another net. Courtyards on the same side are
+to each other or to copper of another net. With the optional
+[minimum solder mask sliver](pcb/board-rules.md#solder-mask-sliver) set, it reports
+neighbouring mask openings on one side that leave too narrow a strip of mask between
+them. With [parallel run limits](pcb/board-rules.md#parallel-runs), it reports nets that run side
+by side, closer than a gap, for too long. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are
@@ -1248,13 +1337,13 @@ not a manufacturing sign-off.
 
 Open **Output Setup** from PCB Layout's **Layout → Board** or **Manufacture →
 Fabrication** group, or from **Manufacturing → Review → Package**. Choose the
-Gerber layers, whether to include Excellon drill files, whether to add Gerber X3
-assembly layers, the output name and
-the coordinate origin. The ZIP filename updates as you type. The same portable
+Gerber layers, whether to include Excellon drill files, whether to add the
+[bare-board test netlist](manufacturing/test-netlist.md) or Gerber X3 assembly
+layers, the output name and the coordinate origin. The ZIP filename updates as you type. The same portable
 name prefixes the Gerber and drill files inside the archive. Select a saved recipe to reuse its settings. **Save
 recipe** updates the project in one Undo step, and **Generate ZIP** uses the
 current choices without editing the project. The default selection includes
-copper, mask, paste, silkscreen, Board Outline and drill, without assembly layers. Circular non-plated
+copper, mask, paste, silkscreen, Board Outline and drill, without the test netlist or assembly layers. Circular non-plated
 holes go in a separate `-NPTH.drl` when drill is selected. See
 [fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files).
 Coordinates are in millimeters with Y up, as seen from the top,
@@ -1288,7 +1377,10 @@ paste, silkscreen, outline and drill hits. Drill layers list tool diameters
 and hit counts. Preflight checks the included files and reports empty outlines
 and open ends. Packages generated with the default export command are also
 checked for required copper, outline and plated drill files. Select an open
-outline finding to center on an endpoint.
+outline finding to center on an endpoint. **Check connectivity** compares the package's copper with
+the schematic nets and lists opens, shorts and missing pads; select one to center on its
+first pad, when that pad has plotted copper marks. The check needs the desktop app; in the
+browser the command is disabled. See [connectivity checking](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic).
 
 The review uses the exported coordinates and checks that frame identifiers agree
 when present. The workspace is read-only. Its bottom status bar names the project
@@ -1389,6 +1481,16 @@ empty canvas to clear the probe. An edit, Undo or Redo also clears it so a probe
 Starting a route temporarily emphasizes its contact's net or copper island. The net
 probe returns when the route draft ends.
 
+To route both tracks of a saved differential pair together, choose **Layout → Route → Pair**
+or press **6**. Click a pad of the pair, click centerline vertices, and click a pad of the pair
+at the far end to finish there, or press **Enter**, **End** or double-click to finish at the last
+vertex. **Pair width**, **Pair gap** and **Corner radius** sit in the ribbon while the tool is
+armed. A radius of at least half the track width bends both tracks about one centre if it fits. If a bend is too tight, reduce the radius or lengthen the legs. A radius of 0
+keeps the corners sharp. **.** and **,**, or the wheel over the canvas with **Alt** held, change the radius while
+you route. **O** shifts the route sideways without changing its direction, and back. The preview is
+the command's dry run, and a refusal is explained in the status bar; see
+[Interactive pair routing](pcb/route-planning.md#interactive-pair-routing).
+
 **Analyze → Measure** (**Ctrl+Shift+M**) is a ruler that never edits the board.
 Click a start point, then an end point; both snap to a nearby pad center, track end or
 via, otherwise to the grid. The ruler shows the length and its horizontal and vertical
@@ -1441,6 +1543,9 @@ including changes carried by a footprint move or alignment. Unlock it first.
 Copy/duplicate/paste retain locks on the new objects; Cut refuses protected
 objects. Undo/redo and native saves preserve lock state.
 
+To change every via of one size or every track of one width, right-click one and choose
+**Select matching…**; see [Select objects that match](pcb/select-matching.md).
+
 Repeated edits can leave a straight run split into several segments, or one
 segment stacked on another. Select the segments and choose **Layout → Modify →
 Merge Tracks**, or use the `pcb.merge_tracks` command through live commands or
@@ -1450,7 +1555,7 @@ end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
 
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments (and any now-redundant
+`remove_loops: true` deletes the redundant old segments, arcs included (and any now-redundant
 internal vias, reporting any removed authored teardrops in `removed_teardrops`)
 of the cycle closed by the new route in the same undo step, leaving pad
 connectivity and copper outside the cycle unchanged; a ring that already had two
@@ -1490,6 +1595,10 @@ selection. Closing a pane retains the definition and any unapplied fields.
 Definition placements currently last for the session, with the last saved project
 arrangement retained while definition panes are open.
 
+On the desktop, the picker also offers **Simulation** for a schematic view: DC, AC and
+transient analyses with current flow, probes and waveforms on the open sheet. See
+[Simulate a schematic](schematic/simulation.md).
+
 In either library canvas, select a polyline or polygon to show its vertices.
 Right-click an edge to add a vertex or right-click a corner to remove one.
 Drag a corner to reshape it or a closed edge to resize that side. Drag inside
@@ -1503,10 +1612,12 @@ Use the Footprint Editor's **Courtyard** controls for courtyard outlines.
 Open `project.json`, its project folder, or a `.pc` archive from **File → Open…**.
 On desktop, `pcbcraft <path>` opens one such target as the app starts, including
 through a symlink to a project folder or archive; a failed
-open reports in the status bar and leaves Home usable. `pcbcraft` takes no
-options and at most one path, and a usage error exits before the window opens.
+open reports in the status bar and leaves Home usable. Use `pcbcraft --help` to see the launch
+options. For example, `pcbcraft --log-level debug --log-file info board.pc` opens one project
+with [desktop diagnostics](mcp.md#desktop-diagnostic-logs). Invalid options or multiple
+project paths cause the launcher to exit before opening a window.
 Quote paths containing spaces, for example `pcbcraft "C:\boards\my board\project.json"`
-on Windows. Startup errors also go to stderr when a handle is available. Windows
+on Windows. The desktop logs startup failures to stderr by default and keeps the full error in the app. Windows
 release builds use the GUI subsystem and do not attach to the launching console;
 redirect stderr with `2>startup-error.txt` to capture diagnostics. A failed open
 still appears in the status bar.
@@ -1518,6 +1629,11 @@ board and saved symbol documents. **Save** keeps the opened form, and
 Commit the folder to Git; use the archive to share the complete project.
 
 [![Save Project As offers Project folder and Packed project (.pc).](book/images/save-as.png)](book/images/save-as.png)
+
+**File → Export Schematic PDF…** saves a [PDF](manufacturing/schematic-pdf.md)
+in black and white or colour. To export one sheet from a multi-sheet project,
+open it in the Schematic workspace first, then choose it under **Sheets**.
+From PCB Layout, the dialog omits **Sheets** and exports all sheets.
 
 To archive an open working folder to a compressed `.pc`, use
 **File → Archive Project Folder…**. Choose a path outside the working folder.
