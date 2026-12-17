@@ -48,18 +48,32 @@ const REQUIRED_TOLERANCE_HEADER: &str = "Required Tolerance";
 /// Standard fields that are the Manufacturer and MPN columns.
 const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
 
-/// The suggested archive name, using the same portable name rules as its members: the
-/// project name, then the variant's name when one is exported.
-pub fn archive_name(project: &str, variant: Option<&str>) -> String {
+/// The suggested archive name uses the same build stem as its members.
+pub fn archive_name(project: &Project, variant: Option<&Variant>) -> String {
     format!("{}-assembly.zip", stem(project, variant))
 }
 
-/// The file-name stem of one export: `<project>` for Base, `<project>-<variant>` for a variant.
-pub(crate) fn stem(project: &str, variant: Option<&str>) -> String {
-    match variant {
-        Some(variant) => format!("{}-{}", file_part(project), file_part(variant)),
-        None => file_part(project),
+pub(crate) fn stem(project: &Project, variant: Option<&Variant>) -> String {
+    format!("{}{}", file_part(&project.name), variant_suffix(project, variant))
+}
+
+/// Only disambiguate names that collide on a case-insensitive filesystem.
+/// A literal ~ in either name becomes an underscore in file_part, so an
+/// authored name can never impersonate a generated suffix.
+pub(crate) fn variant_suffix(project: &Project, variant: Option<&Variant>) -> String {
+    let Some(variant) = variant else { return String::new() };
+    let part = file_part(&variant.name);
+    let mut collisions =
+        project.assembly_variants().iter().filter(|other| other.id != variant.id && file_part(&other.name).eq_ignore_ascii_case(&part)).peekable();
+    let mut suffix = format!("-{part}");
+    if collisions.peek().is_some() {
+        let id = variant.id.simple().to_string();
+        let short = &id[24..];
+        let shared = collisions.any(|other| other.id.simple().to_string().ends_with(short));
+        suffix.push('~');
+        suffix.push_str(if shared { &id } else { short });
     }
+    suffix
 }
 
 impl Session {
@@ -101,7 +115,7 @@ impl Session {
         let project = view.project();
         let variant = project.selected_variant(params)?;
         unsynchronized(project)?;
-        let stem = stem(&project.name, variant.map(|variant| variant.name.as_str()));
+        let stem = stem(project, variant);
         let files = Tables::new(project, variant)?.files(&stem, origin, profile);
         Ok((origin, files))
     }
@@ -282,7 +296,7 @@ impl<'a> Tables<'a> {
         headers.extend(alternates.iter().map(|header| header.to_lowercase()));
         for header in custom.values_mut() {
             while !headers.insert(cell(header).to_lowercase()) {
-                header.push_str(" (custom field)");
+                header.push_str(CUSTOM_FIELD_MARK);
             }
         }
         let placed: BTreeMap<_, _> =
@@ -376,6 +390,28 @@ impl<'a> Tables<'a> {
             .chain(SUBSTITUTION_COLUMNS.into_iter().filter(|_| self.substituted))
     }
 
+    /// The custom field columns' lower-case names, whatever marks their headers carry.
+    pub(crate) fn custom_names(&self) -> impl Iterator<Item = &str> {
+        self.custom.keys().map(String::as_str)
+    }
+
+    /// What each column of the per-part BOM holds, in order: for a custom field its name without
+    /// the marks its header may carry.
+    fn contents(&self) -> Vec<Contents> {
+        let generated = 4 + self.alternates.len() + NAMED.len() + usize::from(self.tolerance) + usize::from(self.required);
+        let custom = self.custom.iter().map(|(key, header)| {
+            let mut name = header.as_str();
+            while name.to_lowercase() != *key {
+                let Some(unmarked) = name.strip_suffix(CUSTOM_FIELD_MARK) else { break };
+                name = unmarked;
+            }
+            Contents::Custom(name.to_owned())
+        });
+        let notes = SUBSTITUTION_COLUMNS.iter().filter(|_| self.substituted).map(|_| Contents::Note);
+        // Reference first, and DNP, Component ID and Quantity last.
+        (0..=generated).map(|_| Contents::Generated).chain(custom).chain(notes).chain([const { Contents::Generated }; 3]).collect()
+    }
+
     fn bom(&self, parts: &[Part]) -> Grid {
         let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]).map(str::to_owned).collect();
         let rows = parts
@@ -388,11 +424,16 @@ impl<'a> Tables<'a> {
         Grid { header, rows }
     }
 
-    /// Populated parts with equal cells share a row; references keep their natural order.
+    /// Populated parts with equal cells share a row; references keep their natural order. A
+    /// reference with a comma has a row of its own, so that the references of a row can be told apart.
     fn grouped(&self, parts: &[Part]) -> Grid {
         let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
         let mut index = BTreeMap::<&[String], usize>::new();
         for Part { part, cells } in parts.iter().filter(|part| self.fitted(part.part)) {
+            if part.reference().contains(',') {
+                groups.push((cells, vec![part.reference()]));
+                continue;
+            }
             match index.entry(cells.as_slice()) {
                 Entry::Occupied(entry) => groups[*entry.get()].1.push(part.reference()),
                 Entry::Vacant(entry) => {
@@ -451,6 +492,20 @@ fn required_tolerance(part: &PartInstance) -> Option<String> {
     part.part.as_ref()?.required_tolerance()
 }
 
+/// What one column of a BOM holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Contents {
+    /// A column PCBCraft names.
+    Generated,
+    /// A note about substituted parts, which does not describe the part itself.
+    Note,
+    /// The custom field of this name.
+    Custom(String),
+}
+
+/// Added to a custom field's header that a fixed column already uses.
+const CUSTOM_FIELD_MARK: &str = " (custom field)";
+
 /// Whether a field ID is a custom field rather than one with a fixed column.
 fn is_custom(id: &str) -> bool {
     !ORDERING.contains(&id) && !NAMED.iter().any(|(named, _)| *named == id)
@@ -467,15 +522,18 @@ fn csv(lines: impl Iterator<Item = String>) -> String {
 /// RFC 4180: quote a cell that holds a comma, a double quote or a line break, doubling quotes.
 /// A cell a spreadsheet would read as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a
 /// carriage return, CWE-1236) gets a leading single quote first. A plain decimal number, such
-/// as a negative coordinate, is not a formula and keeps its sign.
+/// as a negative coordinate, is not a formula and keeps its sign. Authored text that already looks
+/// guarded gets one more quote, so that taking one off always gives the authored text.
 fn cell(text: &str) -> Cow<'_, str> {
     let text = guard(text);
     if text.contains([',', '"', '\r', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")).into() } else { text }
 }
 
-/// Give a cell a spreadsheet would read as a formula a leading single quote (see [`cell`]).
+/// Give a cell a spreadsheet would read as a formula, or that already looks guarded, a leading
+/// single quote (see [`cell`]).
 pub(crate) fn guard(text: &str) -> Cow<'_, str> {
-    if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text) { format!("'{text}").into() } else { text.into() }
+    let formula = text.trim_start_matches('\'');
+    if formula.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(formula) { format!("'{text}").into() } else { text.into() }
 }
 
 /// An optionally signed decimal number: digits with at most one interior decimal point.

@@ -1,5 +1,5 @@
 //! Read-only saved STEP previews, with per-pane camera/result authority and one app worker.
-mod geometry;
+pub(crate) mod geometry;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -19,10 +19,18 @@ use std::{
 /// Capture source location and exact immutable record, never the descriptive import locator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Input {
+    package: Option<PackagePreview>,
     source: String,
     root: PathBuf,
+    embedded: Option<Arc<[u8]>>,
     key: Key,
     record: Arc<ModelRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PackagePreview {
+    footprint: Arc<pcbcraft_engine::board::definition::FootprintDefinition>,
+    alignment: Option<pcbcraft_engine::library::parts::Alignment>,
 }
 
 struct Ready {
@@ -74,13 +82,18 @@ impl State {
     /// Invalidate the former ticket and picture while retaining independently compiled shaders.
     fn select(&mut self, input: Option<Input>) {
         if self.input != input {
+            let moving = self.input.as_ref().zip(input.as_ref()).is_some_and(|(old, new)| {
+                old.key == new.key && old.package.as_ref().zip(new.package.as_ref()).is_some_and(|(a, b)| a.footprint == b.footprint)
+            });
             self.input = input;
             self.ticket = None;
             self.displayed = None;
             self.error = None;
-            self.camera = Camera::default();
-            self.camera.set_view(StandardView::Iso);
-            self.fit = true;
+            if !moving {
+                self.camera = Camera::default();
+                self.camera.set_view(StandardView::Iso);
+                self.fit = true;
+            }
         }
     }
 
@@ -104,7 +117,6 @@ impl State {
                 if ready.pipeline.is_some() {
                     self.pipeline = ready.pipeline;
                 }
-                self.fit = true;
                 self.error = None;
             }
             Err(error) => self.error = Some(error),
@@ -235,6 +247,14 @@ impl PcbApp {
     /// location still match. A closed pane or a changed selection receives no old geometry.
     pub(crate) fn poll_model_previews(&mut self, ctx: &egui::Context) {
         let Some((view, ticket, input, result)) = self.model_preview_worker.poll() else { return };
+        if let crate::Dialog::FootprintModel(draft) = &mut self.dialog
+            && draft.preview.ticket == Some(ticket)
+        {
+            let current = draft.preview.input.clone();
+            draft.preview.complete(ticket, &input, current.as_ref(), result);
+            self.repaint_editors(ctx);
+            return;
+        }
         let current = self.model_preview_input(view).ok();
         if let Some(state) = self.views.view_mut(view).and_then(|view| view.library.as_mut()).map(|state| &mut state.model_preview) {
             state.complete(ticket, &input, current.as_ref(), result);
@@ -249,8 +269,29 @@ impl PcbApp {
     }
 
     /// The Library workspace temporarily owns its state while drawing, so resolve that captured
-    /// state directly rather than consulting the temporarily empty view slot.
+    /// state directly rather than consulting the temporarily empty view slot. Part drafts
+    /// outlive their project and can still resolve their bindings from installed libraries.
     fn model_preview_input_from_state(&self, state: &crate::library_workspace::State) -> Result<Input, String> {
+        let (project, binding) = if let Some(id) = state.part_document {
+            let doc = self.library_editors.parts.get(&id).ok_or("The part document closed.")?;
+            let project = doc.project.filter(|id| self.session.project().is_some_and(|p| p.id() == *id));
+            (project, Some(doc.preview_binding().ok_or("Select a package model.")?))
+        } else {
+            (state.project_id(), state.preview_binding.clone())
+        };
+        if let Some((model, footprint, alignment)) = binding {
+            let key = Key { kind: pcbcraft_engine::library::sources::Kind::Model, library: model.library, id: model.id, revision: model.revision };
+            let draft = self.draft_catalog(project);
+            let catalog = draft.as_deref().unwrap_or_else(|| self.session.libraries());
+            let record = catalog.item(&key)?.model().ok_or("Model unavailable.")?;
+            let footprint = catalog.footprint(&footprint.library, &footprint.id, footprint.revision).ok_or("Package footprint unavailable.")?;
+            return self.package_input(project, key, record, Some(PackagePreview { footprint, alignment }));
+        }
+        if let Some(id) = state.project_id() {
+            let key = state.selected_key().ok_or("Choose a project model.")?;
+            let record = self.project_library_inventory()?.item(key).and_then(|item| item.model()).ok_or("Project model unavailable.")?;
+            return self.package_input(Some(id), key.clone(), record, None);
+        }
         let (source, key) = state.model_selection().ok_or("Choose a saved model in a library folder.")?;
         if self.session.libraries().conflicting(key) {
             return Err("This model revision is quarantined because its content conflicts.".into());
@@ -263,6 +304,9 @@ impl PcbApp {
             .find(|item| &item.key == key)
             .and_then(|item| item.model())
             .ok_or("The selected model revision is unavailable.")?;
+        if source == "bundled-basic-components" {
+            return self.package_input(None, key.clone(), record, None);
+        }
         let root = self
             .library_sources
             .registered
@@ -270,6 +314,47 @@ impl PcbApp {
             .find(|registration| &registration.source == source)
             .map(|registration| PathBuf::from(&registration.path))
             .ok_or("The selected library has no local geometry folder.")?;
-        Ok(Input { source: source.clone(), root, key: key.clone(), record })
+        Ok(Input { embedded: None, source: source.clone(), root, key: key.clone(), record, package: None })
+    }
+
+    pub(crate) fn footprint_model_preview(
+        &mut self,
+        ui: &mut Ui,
+        state: &mut State,
+        key: Key,
+        record: Arc<ModelRecord>,
+        footprint: Arc<pcbcraft_engine::board::definition::FootprintDefinition>,
+        alignment: Option<pcbcraft_engine::library::parts::Alignment>,
+    ) {
+        let input = self.package_input(None, key, record, Some(PackagePreview { footprint, alignment }));
+        state.show(ui, self.views.active.id(), input, &mut self.model_preview_worker);
+    }
+
+    fn package_input(
+        &self,
+        project: Option<uuid::Uuid>,
+        key: Key,
+        record: Arc<ModelRecord>,
+        package: Option<PackagePreview>,
+    ) -> Result<Input, String> {
+        if let Some(id) = project {
+            let snapshot = self.session.project().filter(|p| p.id() == id).ok_or("Project changed.")?;
+            if let Some(bytes) = snapshot.embedded_model_bytes(&record) {
+                return Ok(Input { source: format!("project:{id}"), root: PathBuf::new(), embedded: Some(bytes), key, record, package });
+            }
+        }
+        let catalog = self.session.libraries();
+        let builtin = "bundled-basic-components";
+        if catalog.source_items(builtin).iter().any(|i| i.key == key && i.model().as_ref() == Some(&record)) {
+            let bytes = pcbcraft_engine::library::bundled_model_bytes(&record).ok_or("Bundled model data unavailable.")?;
+            return Ok(Input { source: builtin.into(), root: PathBuf::new(), embedded: Some(bytes), key, record, package });
+        }
+        let registration = self
+            .library_sources
+            .registered
+            .iter()
+            .find(|r| catalog.source_items(&r.source).iter().any(|item| item.key == key && item.model().as_ref() == Some(&record)))
+            .ok_or("Open the model’s folder library to preview this package.")?;
+        Ok(Input { source: registration.source.clone(), root: PathBuf::from(&registration.path), embedded: None, key, record, package })
     }
 }

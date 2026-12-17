@@ -116,4 +116,33 @@ impl Sheet<'_> {
         crate::sheet_text::paint(painter, rect, camera, project, tool, overlay.text_at, selected);
         crate::hierarchy::paint(painter, rect, camera, project, tool, overlay.pointer, overlay.selected_hierarchy);
     }
+
+    /// Paint the saved sheet alone, as the editor shows it with nothing selected and no tool.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn saved(&self) {
+        let (selection, wires) = (Selection::default(), BTreeSet::new());
+        let sources = crate::circuit_flow::source_labels(self.project, None);
+        let overlay = Overlay {
+            tool: None,
+            moved: None,
+            moves_wires: false,
+            selected: &selection,
+            highlighted: &selection,
+            selected_wires: &wires,
+            highlighted_wires: &wires,
+            selected_bus: None,
+            selected_hierarchy: None,
+            net: None,
+            editing: None,
+            sources: &sources,
+            graphic_at: None,
+            bus_at: None,
+            label_at: None,
+            text_at: None,
+            pointer: None,
+        };
+        self.wiring(&overlay);
+        self.symbols(&overlay, |_| ());
+        self.annotations(&overlay, |_| ());
+    }
 }
