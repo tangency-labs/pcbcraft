@@ -313,7 +313,7 @@ fn waivers_can_be_edited_on_a_board_with_a_teardrop() {
     assert_eq!(view(&s).teardrops(), &[record]);
 
     let id = waive(&mut s, &ring, "Agreed with the fabricator").unwrap();
-    assert_eq!(s.project().unwrap().board.waivers.iter().map(|waiver| waiver.id.to_string()).collect::<Vec<_>>(), [id.clone()]);
+    assert_eq!(s.project().unwrap().board.waivers.iter().map(|waiver| waiver.id.to_string()).collect::<Vec<_>>(), std::slice::from_ref(&id));
     s.apply(REMOVE_WAIVER, &json!({"board":board,"waiver":id,"expected_revision":s.revision()})).unwrap();
     assert!(s.project().unwrap().board.waivers.is_empty());
     assert_eq!(view(&s).teardrops(), &[record]);
