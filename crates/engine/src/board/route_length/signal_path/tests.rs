@@ -291,6 +291,22 @@ fn a_part_pending_removal_is_never_a_series_part() {
     assert_eq!(found["series_selection"], "automatic");
 }
 
+/// A series part waiting for removal still joins the nets a path can run on, so its copper
+/// stays protected until Update PCB removes it.
+#[test]
+fn chain_nets_keep_a_part_pending_removal() {
+    let Chain { mut session, footprints, from, to, .. } = chain(false);
+    let name = |pad: &Value| format!("{}:{}", pad["footprint"].as_str().unwrap(), pad["pad"].as_str().unwrap());
+    let nets = |session: &Session| super::PlacedFootprints::new(view(session)).chain_nets(&name(&from.0), &name(&to.0)).unwrap();
+    let before = nets(&session);
+    assert_eq!(before.len(), 2, "the two nets either side of the series part: {before:?}");
+    let symbol = session.project().unwrap().symbols[1].id();
+    session.apply(crate::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    assert!(view(&session).footprints().find(|placed| placed.id == footprints[1]).unwrap().pending_removal);
+    let ends = [&footprints[0], &footprints[2]].map(|footprint| netted_pad(&session, footprint).1);
+    assert_eq!(nets(&session), std::collections::BTreeSet::from(ends), "the end nets, joined through the part");
+}
+
 /// A segment whose net awaits a board update cannot match its zones, so
 /// it is `unsupported` with that reason while the other segment is measured.
 #[test]

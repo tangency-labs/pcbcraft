@@ -552,11 +552,13 @@ impl<'a> PlacedFootprints<'a> {
     }
 
     /// The nets that a path between two `footprint:pad` geometry names can run on: those of both
-    /// pads and of every series part on any chain between them, however many there are. Fails as
-    /// [`signal_path`] does for equal, unplaced and unconnected pads, and when no chain joins the pads.
+    /// pads and of every series part on any chain between them, however many there are. A part
+    /// waiting for removal by Update PCB still counts, by the board's pad nets, since its copper
+    /// is still on the board. Fails as [`signal_path`] does for equal, unplaced and unconnected
+    /// pads, and when no chain joins the pads.
     pub(crate) fn chain_nets(&self, from: &str, to: &str) -> Result<BTreeSet<usize>, CommandError> {
         let [from_net, to_net] = self.end_nets(from, to)?;
-        let parts = self.automatic_parts(from, to);
+        let parts = self.automatic_parts(from, to, true);
         let between = parts_between(&parts, from_net, to_net);
         if between.is_empty() && from_net != to_net {
             return Err(CommandError::Unavailable("No chain of two-pad series parts joins the pads.".into()));
@@ -583,12 +585,13 @@ impl<'a> PlacedFootprints<'a> {
     }
 
     /// Every part that an automatic chain between two pads can use: those that qualify as series
-    /// parts, without the parts that carry the end pads or wait for removal.
-    fn automatic_parts(&self, from: &str, to: &str) -> Vec<SeriesPart> {
+    /// parts, without the parts that carry the end pads, and without the parts that wait for
+    /// removal unless `pending` keeps them.
+    fn automatic_parts(&self, from: &str, to: &str, pending: bool) -> Vec<SeriesPart> {
         let ends = [split_pad(from).0, split_pad(to).0];
         self.footprints
             .iter()
-            .filter(|placed| !placed.pending_removal && !ends.contains(&placed.id.as_str()))
+            .filter(|placed| (pending || !placed.pending_removal) && !ends.contains(&placed.id.as_str()))
             .filter_map(|placed| match classify(placed) {
                 Qualifies::Yes(part) => Some(part),
                 Qualifies::No(_) => None,
@@ -629,7 +632,7 @@ impl<'a> PlacedFootprints<'a> {
                 }
             }
         } else {
-            parts = self.automatic_parts(from, to);
+            parts = self.automatic_parts(from, to, false);
         }
         let chain = match refusal {
             Some((status, reasons)) => Chain::Refused(status, reasons, Vec::new()),
