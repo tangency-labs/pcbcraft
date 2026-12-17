@@ -26,6 +26,10 @@ pub(crate) struct LocalLibrary {
 
 impl LocalLibrary {
     const FORMAT: &'static str = "pcbcraft-project-library/1";
+    pub(super) fn owned_libraries(&self) -> impl Iterator<Item = &str> {
+        self.items.iter().map(|revision| revision.key.library.as_str())
+    }
+
     pub(super) fn packaged_size(&self, digest: &str) -> Option<u64> {
         self.packaged_sizes.get(digest).copied()
     }

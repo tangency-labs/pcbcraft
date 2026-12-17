@@ -92,6 +92,13 @@ placements reject the entire operation. The envelope is bounded to 8 MiB before
 JSON parsing; native project budgets still apply after insertion. Clipboard text
 never grants authority to write a file or execute a command.
 
+When a retained STEP file contains bytes outside UTF-8, the schematic clipboard
+uses `pcbcraft-clipboard/16`. The `binary_steps` map carries those files as
+base64 under their content-addressed STEP paths. Text documents keep their
+usual representation. The 8 MiB limit applies to the encoded envelope.
+This version supports flat and hierarchical selections, including locks,
+ratings and holes. Older builds reject these fragments.
+
 A schematic fragment that pins a part with [device supply ranges](../libraries/part-schema.md#device-supply-range)
 uses `pcbcraft-clipboard/8`, or `/10` when the fragment also carries plated slots.
 Both allow flat or rooted hierarchy content and can carry designator locks.

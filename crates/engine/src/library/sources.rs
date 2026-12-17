@@ -994,6 +994,9 @@ pub struct Catalog {
     assertions: BTreeMap<Reference, Arc<lifecycle::Assertion>>,
     /// Exact available definitions are indexed once per source generation.
     index: BTreeMap<Key, (String, usize)>,
+    /// Before a project overlay adds dependency pins, retain the actual registrations
+    /// for update discovery. Synthetic records may resolve dependencies only.
+    registered_index: Option<BTreeMap<Key, (String, usize)>>,
     field_conflicts: BTreeSet<String>,
     /// Read-only resolution is cached by exact identity and invalidated on every catalog mutation.
     resolved_parts: BTreeMap<Key, OnceLock<Result<ResolvedPart, String>>>,

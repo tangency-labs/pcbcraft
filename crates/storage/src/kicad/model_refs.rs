@@ -15,6 +15,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Instant,
 };
 
 const TOTAL_HASH_BUDGET: u64 = pcbcraft_engine::kicad_import::board::MAX_MODEL_SOURCE_BYTES as u64;
@@ -40,14 +41,14 @@ impl ModelFiles {
         let source = source.replace('\\', "/");
         let directory = embed.and_then(|o| o.directory.as_deref());
         let copy = embed.is_some_and(|o| o.embed) && is_step(&source);
-        let (root, relative) = self.location(&source, directory, copy)?;
+        let (root, relative) = self.location(&source, directory, copy, None)?;
         let key = source.strip_prefix("${KIPRJMOD}/").unwrap_or(&source);
         if !copy && let Some(found) = self.known.get(key) {
             return found.clone().map(ModelFile::Reference);
         }
         if copy {
-            let (file, size) = open_model(&root, relative, self.remaining.min(MAX_STEP_BYTES as u64))?;
-            let data = read_model(file, size, &mut self.remaining)?;
+            let (file, size) = open_model(&root, relative, self.remaining.min(MAX_STEP_BYTES as u64), None)?;
+            let data = read_model(file, size, &mut self.remaining, None)?;
             return data.trim_ascii_start().starts_with(b"ISO-10303-21;").then_some(ModelFile::Step(data));
         }
         let asset = self.identify(&root, relative, key);
@@ -55,7 +56,7 @@ impl ModelFiles {
         asset.map(ModelFile::Reference)
     }
     /// Only stock variables can use the override or the process environment.
-    fn location<'a>(&mut self, source: &'a str, directory: Option<&Path>, custom: bool) -> Option<(PathBuf, &'a str)> {
+    fn location<'a>(&mut self, source: &'a str, directory: Option<&Path>, custom: bool, deadline: Option<Instant>) -> Option<(PathBuf, &'a str)> {
         let (root, relative) = if let Some(relative) = source.strip_prefix("${KIPRJMOD}/") {
             (self.folder.clone()?, relative)
         } else if let Some((name, relative)) = source.strip_prefix("${").and_then(|s| s.split_once("}/")) {
@@ -68,7 +69,7 @@ impl ModelFiles {
                 .map(Path::to_owned)
                 .or_else(|| self.directories.get_or_insert_with(super::model_dirs::discover).get(name).cloned())
                 .or_else(|| if stock { std::env::var_os(name).map(PathBuf::from) } else { None })?;
-            if !root.is_absolute() {
+            if !root.is_absolute() || expired(deadline) {
                 return None;
             }
             (root.canonicalize().ok()?, relative)
@@ -91,8 +92,8 @@ impl ModelFiles {
             "idf" | "emn" => MediaType::Idf,
             _ => return None,
         };
-        let (file, size) = open_model(root, relative, self.remaining)?;
-        let bytes = read_model(file, size, &mut self.remaining)?;
+        let (file, size) = open_model(root, relative, self.remaining, None)?;
+        let bytes = read_model(file, size, &mut self.remaining, None)?;
         let sha256 = format!("{:x}", Sha256::digest(&bytes));
         let path = if key == relative && is_portable_path(relative) { relative.into() } else { format!("models/assets/{sha256}.{ext}") };
         let id = format!("model-{:x}", Sha256::digest(key.as_bytes()));
@@ -181,8 +182,14 @@ pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, d
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let _worker = std::thread::Builder::new().name("linked-step".into()).spawn(move || {
         let _permit = permit;
+        if Instant::now() >= deadline {
+            return;
+        }
         let mut files = ModelFiles::new(&path);
-        if path.is_dir() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        if path.is_dir() && Instant::now() < deadline {
             files.folder = path.canonicalize().ok();
         }
         let mut found = std::collections::BTreeSet::new();
@@ -194,10 +201,10 @@ pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, d
             if found.contains(&digest) || !is_step(&source) || size > MAX_STEP_BYTES as u64 {
                 continue;
             }
-            if let Some((root, relative)) = files.location(&source, directory.as_deref(), false)
-                && let Some((file, actual)) = open_model(&root, relative, files.remaining)
+            if let Some((root, relative)) = files.location(&source, directory.as_deref(), false, Some(deadline))
+                && let Some((file, actual)) = open_model(&root, relative, files.remaining, Some(deadline))
                 && size == actual
-                && let Some(bytes) = read_model(file, size, &mut files.remaining)
+                && let Some(bytes) = read_model(file, size, &mut files.remaining, Some(deadline))
                 && format!("{:x}", Sha256::digest(&bytes)) == digest
             {
                 if tx.send((digest.clone(), bytes)).is_err() {
@@ -214,24 +221,59 @@ pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, d
     }
 }
 
+// A filesystem operation can outlive the open request. Recheck the deadline
+// before starting another operation, including each chunk of a large file.
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|limit| Instant::now() >= limit)
+}
+
 /// Charge actual bytes, including failed or changing inputs.
-fn read_model(file: File, size: u64, budget: &mut u64) -> Option<Vec<u8>> {
-    let mut data = Vec::with_capacity(size as usize);
-    let result = file.take(size + 1).read_to_end(&mut data);
-    *budget = budget.saturating_sub(data.len() as u64);
-    result.ok()?;
-    (data.len() as u64 == size).then_some(data)
+fn read_model(mut file: File, size: u64, budget: &mut u64, deadline: Option<Instant>) -> Option<Vec<u8>> {
+    if expired(deadline) {
+        return None;
+    }
+    let mut data = vec![0; size as usize + 1];
+    let mut offset = 0;
+    while offset < data.len() {
+        if expired(deadline) {
+            return None;
+        }
+        let end = (offset + 65536).min(data.len());
+        match file.read(&mut data[offset..end]) {
+            Ok(0) => break,
+            Ok(n) => {
+                *budget = budget.saturating_sub(n as u64);
+                offset += n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    data.truncate(offset);
+    (offset as u64 == size).then_some(data)
 }
 
 /// Check containment and size before reading any source bytes.
-fn open_model(folder: &Path, relative: &str, budget: u64) -> Option<(File, u64)> {
+fn open_model(folder: &Path, relative: &str, budget: u64, deadline: Option<Instant>) -> Option<(File, u64)> {
+    if expired(deadline) {
+        return None;
+    }
     let mut directory = crate::bound::Directory::open(folder).ok()?;
     let mut parts = relative.split('/');
     let name = parts.next_back()?;
     for part in parts {
+        if expired(deadline) {
+            return None;
+        }
         directory = directory.child(part, false).ok()??;
     }
+    if expired(deadline) {
+        return None;
+    }
     let file = directory.open_file(name).ok()??;
+    if expired(deadline) {
+        return None;
+    }
     let metadata = file.metadata().ok()?;
     let limit = budget.min(MAX_MODEL_BYTES);
     if !metadata.is_file() || !(1..=limit).contains(&metadata.len()) {
@@ -244,6 +286,19 @@ fn open_model(folder: &Path, relative: &str, budget: u64) -> Option<(File, u64)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_lookup_stops_before_leaf_open_or_read() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("body.step");
+        std::fs::write(&path, b"abc").unwrap();
+        let (file, size) = open_model(root.path(), "body.step", 10, None).unwrap();
+        let deadline = Some(Instant::now());
+        assert!(open_model(root.path(), "body.step", 10, deadline).is_none());
+        let mut budget = 10;
+        assert!(read_model(file, size, &mut budget, deadline).is_none());
+        assert_eq!(budget, 10);
+    }
 
     #[test]
     fn blocked_stock_readers_leave_a_bounded_project_only_slot() {

@@ -44,6 +44,9 @@ impl Inventory {
     /// catalog never acquire these sources. Keep normal conflict quarantine.
     pub fn draft_catalog(&self, registered: &Catalog) -> Catalog {
         let mut catalog = registered.clone();
+        if catalog.registered_index.is_none() {
+            catalog.registered_index = Some(std::mem::take(&mut catalog.index));
+        }
         let mut groups = BTreeMap::<String, Vec<Item>>::new();
         for entry in self.entries.values() {
             groups.entry(entry.item.key.library.clone()).or_default().push(entry.item.clone());
@@ -73,6 +76,9 @@ impl Inventory {
     /// accepted board history. Unreferenced definition-cache entries are deliberately excluded.
     pub fn from_project(project: &Project) -> Result<Self, String> {
         let mut inventory = Self::default();
+        for library in project.local_library.owned_libraries() {
+            inventory.imported_collections.insert(library.to_owned(), "KiCad import");
+        }
         for component in project.components() {
             let used_by = component.reference();
             inventory.insert(Definition::Symbol(component.definition.clone()), used_by)?;
@@ -241,7 +247,7 @@ impl Inventory {
             let end = source.items.partition_point(|item| item.key <= last);
             return source.items[..end].last().filter(|item| item.key >= first).map(|item| &item.key);
         }
-        catalog.index.range(first..=last).next_back().map(|(key, _)| key)
+        catalog.registered_index.as_ref().unwrap_or(&catalog.index).range(first..=last).next_back().map(|(key, _)| key)
     }
 
     /// Distinguish deliberate project variants, source absence and same-address content conflicts.
@@ -264,12 +270,9 @@ impl Inventory {
         if catalog.conflicting(&item.key) {
             return "Conflict";
         }
-        let mut first = item.key.clone();
-        first.revision = 0;
-        let mut last = item.key.clone();
-        last.revision = u32::MAX;
-        let highest = catalog.index.range(first..=last).next_back().map_or(0, |(key, _)| key.revision);
-        let exact = catalog.index.get(&item.key).and_then(|(source, index)| catalog.sources.get(source)?.items.get(*index));
+        let highest = self.latest_key(&item.key, catalog).map_or(0, |key| key.revision);
+        let registered = catalog.registered_index.as_ref().unwrap_or(&catalog.index);
+        let exact = registered.get(&item.key).and_then(|(source, index)| catalog.sources.get(source)?.items.get(*index));
         if let Some(candidate) = exact {
             let matches = match (&item.definition, &candidate.definition) {
                 (Definition::Symbol(pinned), Definition::Symbol(source)) => matches_pinned(pinned, source),

@@ -5,6 +5,7 @@ use crate::{
     schematic::{Point, Terminal, WireEndpoint},
     selection::Selection,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -27,6 +28,7 @@ const NPTH_FORMAT: &str = "pcbcraft-clipboard/6";
 const SLOT_FORMAT: &str = "pcbcraft-clipboard/7";
 const RATED_PART_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/10";
+const BINARY_STEP_FORMAT: &str = "pcbcraft-clipboard/16";
 
 /// Capability of the copied footprint definitions, ordered by the envelope they require.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -48,6 +50,10 @@ struct Envelope {
     kind: String,
     anchor: Point,
     documents: BTreeMap<String, String>,
+    /// Only non-UTF-8 STEP payloads need a binary transport. Ordinary fragments
+    /// keep the original text representation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    binary_steps: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_sheet: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -284,20 +290,36 @@ impl Fragment {
         }
         let envelope: Envelope =
             serde_json::from_str(text).map_err(|_| invalid("Clipboard does not contain a supported PCBcraft design fragment."))?;
-        let lock_capable =
-            matches!(envelope.format.as_str(), DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT);
+        let lock_capable = matches!(
+            envelope.format.as_str(),
+            DESIGNATOR_LOCK_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_PART_FORMAT | RATED_SLOT_FORMAT | BINARY_STEP_FORMAT
+        );
         if !(lock_capable || matches!(envelope.format.as_str(), FORMAT | HIERARCHY_FORMAT))
             || envelope.kind != "schematic"
             || !crate::wire::valid_point(&envelope.anchor)
         {
             return Err(invalid("Unsupported clipboard format or editor kind."));
         }
-        let documents = envelope.documents.into_iter().map(|(path, text)| (path, text.into_bytes())).collect();
+        let binary = envelope.format == BINARY_STEP_FORMAT;
+        if binary == envelope.binary_steps.is_empty() {
+            return Err(invalid("Binary STEP payloads require clipboard format 16."));
+        }
+        let mut documents: BTreeMap<_, _> = envelope.documents.into_iter().map(|(path, text)| (path, text.into_bytes())).collect();
+        for (path, encoded) in envelope.binary_steps {
+            if !crate::persistence::assets::is_model_asset_path(&path) || documents.contains_key(&path) {
+                return Err(invalid("Invalid or duplicate clipboard STEP path"));
+            }
+            let bytes = STANDARD.decode(encoded).map_err(invalid)?;
+            if std::str::from_utf8(&bytes).is_ok() {
+                return Err(invalid("Text STEP payloads belong in clipboard documents."));
+            }
+            documents.insert(path, bytes);
+        }
         let project = crate::persistence::decode_documents(&documents).map_err(invalid)?;
         let has_locks = project.components.values().any(|part| part.designator_locked);
         if (envelope.format == DESIGNATOR_LOCK_FORMAT && !has_locks) || (has_locks && !lock_capable) {
             return Err(invalid(
-                "Designator locks require clipboard format 3, 6, 7, 8 or 10, and format 3 requires at least one locked part instance.",
+                "Designator locks require clipboard format 3, 6, 7, 8, 10 or 16, and format 3 requires at least one locked part instance.",
             ));
         }
         let hierarchical = envelope.format == HIERARCHY_FORMAT || (lock_capable && envelope.root_sheet.is_some());
@@ -316,7 +338,7 @@ impl Fragment {
             project
         };
         let fragment = Self { project, anchor: envelope.anchor, cut_sheets: envelope.cut_sheets };
-        if envelope.format != fragment.native_format(hierarchical) {
+        if !binary && envelope.format != fragment.native_format(hierarchical) {
             return Err(invalid("clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
         fragment.validate_scope(hierarchical)?;
@@ -360,16 +382,25 @@ impl Fragment {
     /// Serialize just the fragment; no paths, credentials, unused definitions or source files travel.
     /// Feature envelopes preserve ratings and hole definitions, including their combination.
     pub fn to_text(&self) -> Result<String, CommandError> {
-        let documents = crate::persistence::encode_documents(self.project.clone())
-            .map_err(invalid)?
-            .into_iter()
-            .map(|(path, bytes)| String::from_utf8(bytes).map(|text| (path, text)).map_err(invalid))
-            .collect::<Result<_, _>>()?;
+        let mut documents = BTreeMap::new();
+        let mut binary_steps = BTreeMap::new();
+        for (path, bytes) in crate::persistence::encode_documents(self.project.clone()).map_err(invalid)? {
+            match String::from_utf8(bytes) {
+                Ok(text) => {
+                    documents.insert(path, text);
+                }
+                Err(error) if crate::persistence::assets::is_model_asset_path(&path) => {
+                    binary_steps.insert(path, STANDARD.encode(error.as_bytes()));
+                }
+                Err(error) => return Err(invalid(error)),
+            }
+        }
         let text = serde_json::to_string(&Envelope {
-            format: self.native_format(self.has_hierarchy()).into(),
+            format: if binary_steps.is_empty() { self.native_format(self.has_hierarchy()) } else { BINARY_STEP_FORMAT }.into(),
             kind: "schematic".into(),
             anchor: self.anchor,
             documents,
+            binary_steps,
             cut_sheets: self.cut_sheets,
             root_sheet: self.has_hierarchy().then(|| self.project.sheet_target().id()),
         })
