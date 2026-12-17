@@ -43,6 +43,10 @@ one versioned release entry point, and CI does not stage releases.
   the intended workspace version changes. Update the initial `pkgver` in
   `PKGBUILD` to match, with underscores in place of any hyphens for Arch.
   A release candidate can use a workspace version such as `0.3.0-rc.1`.
+- Summarize the major changes and compatibility notes under `### X.Y.Z highlights`
+  in the Unreleased section of [CHANGELOG.md](../CHANGELOG.md). New GitHub drafts
+  use that section, including for `X.Y.Z-rc.N` builds. Links starting with `docs/`
+  point to the release tag. A missing, empty or duplicate section stops draft creation.
 - Record the reviewed commit and confirm it is the revision to qualify.
 
 ## Build and review the draft
@@ -76,7 +80,7 @@ presentation smoke test on a GitHub-hosted desktop. Pushing `release` does not
 also start duplicate CI. Normal `main` and pull-request CI retain their existing
 runner configuration.
 
-The job refreshes assets only for a draft targeting the same commit. Review any
+Rerunning the job for the same commit refreshes draft assets and preserves edits to the notes. Review any
 existing draft targeting an older commit before staging a replacement. Published
 releases and tags are protected from replacement by the workflow.
 
