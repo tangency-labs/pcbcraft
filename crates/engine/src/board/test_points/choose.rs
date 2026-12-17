@@ -215,8 +215,15 @@ impl Survey {
                 let (Some(membership), Some(target)) = (pad.net_membership, Pad::parse(&footprint.id, &pad.number)) else { continue };
                 let net = survey.nets.entry(membership).or_default();
                 let open = |side: Side| pad.solder_mask_opening(side, probed(side));
+                // A kept mark counts only where its mask opening reaches the pad's copper on that
+                // face; an opening moved off the copper leaves nothing to probe. The request's
+                // land, spacing and clearance limits are not applied to a kept mark.
+                let exposed = |side: Side| match (open(side), probed(side).and_then(|layer| pad.copper_land_on(layer))) {
+                    (Some(opening), Some(copper)) => opening.contour().touches(&copper.contour()),
+                    _ => false,
+                };
                 if let Some(sides) = mark
-                    && [Side::Front, Side::Back].into_iter().any(|side| covers(sides, side) && open(side).is_some())
+                    && [Side::Front, Side::Back].into_iter().any(|side| covers(sides, side) && exposed(side))
                 {
                     if counted.insert(pad.number.as_str()) {
                         net.kept += 1;

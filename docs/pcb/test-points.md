@@ -24,8 +24,10 @@ A pad or via is chosen only if all of this holds on the probed `side`:
   drilled hole is not subtracted.
 - For `assembly`, no part on that side covers it or is closer than
   `part_clearance_nm`, measured from the edge of the copper to the courtyard. A
-  part without a courtyard counts by its pads. Pads of a part on the probed side
-  are never used, unless the part is a single pad, such as a test pad.
+  part without a courtyard counts by one rectangle round all its pads, so a
+  point in the gap between two distant pads of that part is near it too. Pads
+  of a part on the probed side are never used, unless the part is a single pad,
+  such as a test pad.
   `fabrication` tests the bare board, so parts are ignored.
 - The copper is inside the board outline and at least `edge_clearance_nm` from it.
   This is not checked while the board has no closed outline, so draw one first.
@@ -45,7 +47,8 @@ lands come first within each kind.
 By default every net with two or more pads gets one point. `nets` limits the
 choice to the named nets, and `per_net` asks for more points on each. Points that
 are already marked stay marked. Only marks of the requested `purpose` count. Such a mark
-counts, on either side, when the solder mask leaves a side it covers open. On a
+counts, on either side, when the solder mask leaves copper open on a side it
+covers; a pad whose mask opening is moved off its copper does not count. On a
 via tented on one side, only a mark that covers the open side counts. To use both
 sides, run the command for one side and then for the other: the second run only
 fills the nets that the first one left short.
@@ -57,7 +60,7 @@ fills the nets that the first one left short.
 | Field | Meaning |
 | --- | --- |
 | `nets`, `per_net` | Nets covered and points wanted on each |
-| `kept` | Marks of the requested purpose that were already there and count: the solder mask leaves a side they cover open |
+| `kept` | Marks of the requested purpose that were already there and count: the solder mask leaves copper open on a side they cover |
 | `added` | For each new point: the `net`, the `target` as `pcb.set_test_point` takes it, its center `at` and the diameter `land_nm` of its open copper |
 | `short` | Each net that has fewer points than wanted, with how many it `has` and `refused`: how many of its pads and vias failed, by `reason` |
 
