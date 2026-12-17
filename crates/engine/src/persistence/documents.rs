@@ -2016,9 +2016,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ));
     }
     let has_pair_matching = board.matching_groups.as_deref().is_some_and(crate::board::matching_groups::has_pair_matching);
-    if (pair_member_format && !has_pair_matching) || (has_pair_matching && !pair_member_format && !readable_text_format) {
+    if pair_member_format && !has_pair_matching {
+        return Err(format!("board.json: missing pair member or pair skew limit in {PAIR_MEMBER_BOARD_FORMAT}; that format requires one."));
+    }
+    if has_pair_matching && !pair_member_format && !readable_text_format {
         return Err(format!(
-            "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT} or {READABLE_TEXT_BOARD_FORMAT}; for {PAIR_MEMBER_BOARD_FORMAT}, that format requires one."
+            "board.json: matching-group pair members and pair skew limits require board format {PAIR_MEMBER_BOARD_FORMAT} or {READABLE_TEXT_BOARD_FORMAT}."
         ));
     }
     if board.setup.is_none() && has_stitch_groups {
