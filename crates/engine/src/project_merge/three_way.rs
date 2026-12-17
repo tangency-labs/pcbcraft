@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const FIELDWISE: &[&str] = &["components", "footprints", "symbols"];
 /// Lists of plain object numbers.
 const NUMBERS: &[&str] = &["no_connect_ends"];
+/// Lists that the writer omits when empty and the reader refuses as an empty array, such as a
+/// board's tracks and a sheet's drawings. Other lists, such as a sheet's wires, are always written.
+const OMITTED_WHEN_EMPTY: &[&str] = &["zones", "arcs", "teardrops", "tracks", "vias", "graphics", "texts", "no_connect_ends", "buses", "bus_entries"];
 /// Fields that together say where an object is. They are taken from one side.
 const POSE: &[&str] = &["x_nm", "y_nm", "rotation", "bottom", "mirrored"];
 
@@ -76,7 +79,8 @@ impl Merger {
         self.settled(ours, theirs).cloned()
     }
 
-    /// Merge the value of `key` in the document at `path`.
+    /// Merge the value of `key` in the document at `path`. `None` omits the field: it is absent
+    /// after the merge, or a list in [`OMITTED_WHEN_EMPTY`] that the merge emptied.
     fn fields(&mut self, path: &str, key: &str, base: Option<&Value>, ours: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
         if let Some(value) = one_side(base, ours, theirs) {
             return value.cloned();
@@ -103,7 +107,12 @@ impl Merger {
                 let empty = Vec::new();
                 let before = base.and_then(Value::as_array).unwrap_or(&empty);
                 match (records(key, before), records(key, left), records(key, right)) {
-                    (Some(before), Some(left), Some(right)) => Some(Value::Array(self.list(key, &before, &left, &right))),
+                    (Some(before), Some(left), Some(right)) => {
+                        let merged = self.list(key, &before, &left, &right);
+                        // Both sides deleted the last records between them: omit the list as
+                        // the writer does.
+                        (!merged.is_empty() || !OMITTED_WHEN_EMPTY.contains(&key)).then_some(Value::Array(merged))
+                    }
                     _ => self.unit(&object, base, ours, theirs),
                 }
             }

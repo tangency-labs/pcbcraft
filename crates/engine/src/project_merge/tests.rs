@@ -527,3 +527,24 @@ fn several_documents_that_need_other_formats_are_merged() {
         project.for_sheet(project.sheet_target()).unwrap().inspect_schematic()["graphics"].as_array().is_some_and(|graphics| graphics.len() == 1)
     );
 }
+
+/// The board has two tracks and each copy deletes a different one. The merged board has no
+/// tracks and omits the list, as the writer does, instead of storing an empty one.
+#[test]
+fn deleting_the_last_tracks_on_both_sides_omits_the_list() {
+    let base = edited(&base(), |session| {
+        add_track(session, 4_000_000);
+        add_track(session, 8_000_000);
+    });
+    let tracks: Vec<_> = open(&base).project().unwrap().boards().next().unwrap().tracks().iter().map(|track| track.id).collect();
+    assert_eq!(tracks.len(), 2);
+    let delete = |track: uuid::Uuid| {
+        edited(&base, move |session| {
+            let board = session.project().unwrap().board_target().unwrap().board;
+            apply(session, crate::DELETE_TRACKS, json!({"board":board,"tracks":[track]}));
+        })
+    };
+    let merged = merge(&base, &delete(tracks[0]), &delete(tracks[1]), None).unwrap();
+    assert!(board(&parse(&merged.documents).unwrap()).unwrap().get("tracks").is_none());
+    assert!(decode_documents(&merged.documents).unwrap().boards().next().unwrap().tracks().is_empty());
+}
