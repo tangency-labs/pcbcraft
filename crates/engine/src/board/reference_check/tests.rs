@@ -935,7 +935,7 @@ fn return_via_reports_no_reference_set_and_never_guesses_planes() {
 /// bindings on the destination layer report unavailable rather than guessing.
 #[test]
 fn return_via_handles_arc_tracks_ambiguous_vias_and_unresolved_bindings() {
-    use crate::{ADD_VIA, REFILL_ZONES, SET_BOARD_SETUP};
+    use crate::{REFILL_ZONES, SET_BOARD_SETUP};
     let (mut s, layers, nets, track) = transition_fixture();
     let gnd = nets[0];
     let setup = json!(view(&s).setup().unwrap());
@@ -989,19 +989,17 @@ fn return_via_handles_arc_tracks_ambiguous_vias_and_unresolved_bindings() {
         .unwrap();
     assert_eq!(empty["reference_copper"]["return_via_distance"], json!({"status":"evaluated","required_nm":1_500_000,"transitions":[]}));
 
-    // A second coincident via at the signal endpoint makes the transition unavailable.
-    edit(&mut s, ADD_VIA, json!({"at":{"x_nm":10_000_000,"y_nm":10_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
-    let dup = s
-        .execute(
-            CHECK,
-            &json!({"board":board,"track":track,"profile":PROFILE,"expected_revision":s.revision(),"maximum_return_via_distance_nm":1_500_000}),
-        )
-        .unwrap();
-    assert_eq!(dup["reference_copper"]["return_via_distance"]["status"], "unavailable");
-    assert!(dup["reference_copper"]["return_via_distance"]["reason"].as_str().unwrap().contains("More than one through via"));
+    // ADD_VIA rejects coincident centers. Exercise the detector on a malformed snapshot instead.
+    let board_view = view(&s);
+    let signal = board_view.tracks().iter().find(|t| t.id == track).unwrap();
+    let mut vias = board_view.vias().to_vec();
+    let mut duplicate = vias.iter().find(|via| via.at == signal.end).unwrap().clone();
+    duplicate.id = Uuid::from_u128(0x239a);
+    vias.push(duplicate);
+    let reason = return_via::transitions(&vias, board_view.tracks(), signal).unwrap_err();
+    assert!(reason.contains("More than one through via"));
 
-    // Undo the extra via, then retire the destination layer's saved reference net -> unavailable.
-    s.apply("edit.undo", &Value::Null).unwrap();
+    // Retire the destination layer's saved reference net -> unavailable.
     let vcc = nets[1];
     let setup = json!(view(&s).setup().unwrap());
     edit(

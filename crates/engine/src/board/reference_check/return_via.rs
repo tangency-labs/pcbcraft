@@ -148,7 +148,7 @@ impl Plan {
         required_nm: i64,
         fill: &mut Option<(Arc<()>, FillObservation)>,
     ) -> Self {
-        let transitions = match transitions(view, track) {
+        let transitions = match transitions(view.vias(), view.tracks(), track) {
             Ok(transitions) => transitions,
             Err(reason) => return Self(PlanKind::Unavailable { required_nm, reason: reason.into() }),
         };
@@ -376,17 +376,16 @@ fn no_reference_message(profile: Option<Uuid>, signal_layer: Uuid) -> String {
 
 /// Enumerate centered straight-route layer changes at either end of the selected track.
 /// An endpoint with several coincident through vias is ambiguous, not a passing transition.
-fn transitions<'a>(view: BoardView<'a>, track: &Track) -> Result<Vec<(&'a Via, Uuid)>, &'static str> {
+pub(super) fn transitions<'a>(vias: &'a [Via], tracks: &[Track], track: &Track) -> Result<Vec<(&'a Via, Uuid)>, &'static str> {
     let mut result = Vec::new();
     let endpoints = if track.start == track.end { vec![track.start] } else { vec![track.start, track.end] };
     for endpoint in endpoints {
-        let mut at = view.vias().iter().filter(|via| via.at == endpoint);
+        let mut at = vias.iter().filter(|via| via.at == endpoint);
         let Some(via) = at.next() else { continue };
         if at.next().is_some() {
             return Err("More than one through via occupies a signal endpoint.");
         }
-        let other_layers: BTreeSet<_> = view
-            .tracks()
+        let other_layers: BTreeSet<_> = tracks
             .iter()
             .filter(|other| other.layer != track.layer && (other.start == endpoint || other.end == endpoint))
             .map(|other| other.layer)
