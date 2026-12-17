@@ -7,7 +7,7 @@ use super::{
 use crate::{
     CommandError, Project, Session,
     board::{self, update},
-    persistence::{Documents, decode_documents, encode_documents, test_board_path},
+    persistence::{Documents, decode_documents, decode_documents_with_relation_policy, encode_documents, test_board_path},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -438,11 +438,11 @@ fn a_format_relations_select_board_94_and_reopen() {
     assert_eq!(bytes(&reopened), plain);
 }
 
-/// The production reader upgrades #506-era boards without losing their dimensions. Disabling
+/// The compatibility reader upgrades #506-era boards without losing their dimensions. Disabling
 /// compatibility refuses the same records; neither policy permits pre-59 or future headers.
 #[test]
 fn a_format_early_relation_headers_follow_the_one_switch() {
-    use crate::persistence::{CURRENT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT, decode_documents_with_relation_policy};
+    use crate::persistence::{CURRENT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, RELATIONS_BOARD_FORMAT};
     let mut s = fixture(false);
     let plain = bytes(&s);
     let a = pick(&mut s, 0, "fp.origin", None);
@@ -460,7 +460,7 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         documents.insert(path.clone(), serde_json::to_vec_pretty(&value).unwrap());
         documents
     };
-    let refused = |format: &str| format!("{path}: reference-only relations require board format 94; {format} cannot carry a relations record");
+    let refused = |format: &str| format!("{path}: reference-only relations require board format 94; {format} cannot carry a reference-only record");
     let early_plain = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/59"));
     let early_flagged = edited(&docs, &|board| board["format"] = json!("pcbcraft-board/60"));
     let early_protected = edited(&docs, &|board| {
@@ -469,7 +469,8 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
     });
 
     for early in [&early_plain, &early_flagged, &early_protected] {
-        let project = decode_documents(early).unwrap();
+        assert_eq!(decode_documents(early).is_ok(), READ_EARLY_RELATION_HEADERS);
+        let project = decode_documents_with_relation_policy(early, true).unwrap();
         assert!(!crate::persistence::has_current_write_formats(early, &project));
         let mut reopened = Session::default();
         reopened.open_snapshot(project);
@@ -488,7 +489,7 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let error = decode_documents_with_relation_policy(early, false).unwrap_err();
         assert_eq!(error, refused(early_board["format"].as_str().unwrap()));
     }
-    let project = decode_documents(&early_plain).unwrap();
+    let project = decode_documents_with_relation_policy(&early_plain, true).unwrap();
     let mut reopened = Session::default();
     reopened.open_snapshot(project);
     assert_eq!(bytes(&reopened), docs);
@@ -929,13 +930,13 @@ fn a_format_intact_f1_fixture_for_baseline_reader_qualification() {
     assert_eq!(fixture_board["format"], "pcbcraft-board/1");
     assert_eq!(
         decode_documents(&docs).unwrap_err(),
-        "board.json: reference-only relations require board format 94; pcbcraft-board/1 cannot carry a relations record"
+        "board.json: reference-only relations require board format 94; pcbcraft-board/1 cannot carry a reference-only record"
     );
     let mut docs = docs;
     let raised = String::from_utf8(docs["board.json"].clone()).unwrap().replacen("pcbcraft-board/1", "pcbcraft-board/59", 1);
     docs.insert("board.json".into(), raised.into_bytes());
     let mut s = Session::default();
-    s.open_snapshot(decode_documents(&docs).unwrap());
+    s.open_snapshot(decode_documents_with_relation_policy(&docs, true).unwrap());
     let saved = bytes(&s);
     assert_eq!(
         serde_json::from_slice::<Value>(&saved[crate::persistence::ENTRY_POINT]).unwrap()["format"],

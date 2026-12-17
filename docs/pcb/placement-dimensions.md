@@ -261,6 +261,7 @@ as `pcbcraft-board/86`, then drawing arcs as `pcbcraft-board/85`, then
 reference intent as `pcbcraft-board/83` (or `pcbcraft-board/84` with exact
 lineage), ahead of the driving formats. Otherwise a board with a driving dimension
 saves as board format `pcbcraft-board/80`, or `pcbcraft-board/82` when a zone
-also sets an unconnected-island area limit. Boards with reference dimensions only
-and no slanted edge keep their earlier format and bytes. See
+also sets an unconnected-island area limit. Boards with only reference dimensions
+save as `pcbcraft-board/94` unless a feature above selects formats 83–93.
+Boards without dimensions keep their earlier format and bytes. See
 [native project storage](../formats/native-project-storage.md#reference-only-board-relations).

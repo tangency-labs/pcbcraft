@@ -303,9 +303,8 @@ pub(crate) const STITCH_GROUP_BOARD_FORMAT: &str = "pcbcraft-board/86";
 /// Format 86 vocabulary with every record optional (drawing arcs, reference intent, exact review
 /// lineage, zone minimum widths, island area limits, multi-layer zones, matching groups, solder
 /// mask entries, driving relations and via stitch groups) plus relation display witnesses on
-/// slanted edges. Written only when a stored relation witness is an edge on neither board axis, so
-/// boards whose dimensions use axis edges keep their earlier format. This format requires such a
-/// witness.
+/// slanted edges. Format 87 requires a witness on neither board axis. Reference-only dimensions
+/// on axis edges select format 94 unless another feature selects formats 83–93.
 pub(crate) const SLANTED_RELATION_BOARD_FORMAT: &str = "pcbcraft-board/87";
 /// Format 87 vocabulary with every record optional (slanted relation witnesses, via stitch groups
 /// and drawing arcs included) plus the `solder_mask` object in `rules`. Written whenever the board
@@ -346,7 +345,7 @@ pub(crate) const PAIR_MEMBER_BOARD_FORMAT: &str = "pcbcraft-board/93";
 /// features, including slanted witnesses. Driving rows use their existing formats.
 pub(crate) const RELATIONS_BOARD_FORMAT: &str = "pcbcraft-board/94";
 /// Keep reading reference dimensions under the headers written before format 94.
-const READ_EARLY_RELATION_HEADERS: bool = true;
+pub(crate) const READ_EARLY_RELATION_HEADERS: bool = true;
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -2603,10 +2602,6 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         return Err("board.json: board format 79 requires matching_groups or a front or back solder mask entry".into());
     }
     let path = board_path.as_deref().unwrap_or("board.json");
-    let accepts_legacy_relations = read_early_relations && has_island_policy;
-    if board.relations.is_some() && !supports_relations && !accepts_legacy_relations {
-        return Err(format!("{path}: reference-only relations require board format 94; {} cannot carry a relations record", board.format));
-    }
     if relations_format && board.relations.is_none() {
         return Err(format!("{path}: board format 94 requires a relations record"));
     }
@@ -2626,6 +2621,11 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             "board.json: driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93, and format 80 requires a driving relation"
                 .into(),
         );
+    }
+    // Format 82 still carries driving rows, but reference-only records there predate format 94.
+    let supports_reference_only = relations_format || reference_format || curved_vocabulary || (read_early_relations && has_island_policy);
+    if relations.is_some() && !has_driving && !supports_reference_only {
+        return Err(format!("{path}: reference-only relations require board format 94; {} cannot carry a reference-only record", board.format));
     }
     let has_slanted = relations.as_deref().is_some_and(crate::board::relations::Relations::has_slanted);
     if (slanted_format && !has_slanted) || (has_slanted && !slanted_format && !mask_rule_format && !path_member_vocabulary) {

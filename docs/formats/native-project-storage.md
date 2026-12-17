@@ -1044,9 +1044,10 @@ driving rows, slanted witnesses and a missing or empty `relations` record.
 Deleting the last dimension drops the record and restores the header selected
 by the board's other features.
 
-Boards saved since #506 may have reference dimensions under formats 59–73, 75,
-79 or 81. These open with their dimensions intact and upgrade on the next save.
-Format 82 also accepts reference dimensions alongside its required zone records.
+For compatibility with boards saved since #506, the reader accepts reference-only
+records under formats 59–73, 75, 79, 81 and 82. Format 82 still requires an island
+area limit and a zone minimum width when no row is driving. These boards open
+with their dimensions intact and upgrade on the next save.
 Headers before 59 refuse `relations`; a reader supporting only formats through
 93 reports format 94 as saved by a newer release. The single-document diagnostic
 encoder still refuses relations. As with other non-teardrop board edits, relation
