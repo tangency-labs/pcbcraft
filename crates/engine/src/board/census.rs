@@ -24,9 +24,6 @@ mod tests;
 /// Inspect board counts by kind, layer, net and lock state, plus canonical SHA-256 digests.
 pub const CENSUS: &str = "pcb.census";
 
-/// Bucket label for copper or pads that resolve to no unambiguous net.
-pub const NO_NET: &str = "no net";
-
 /// Total authored object counts on one board snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct KindCounts {
@@ -48,7 +45,7 @@ pub struct LayerCounts {
     pub zones: usize,
 }
 
-/// Counts of copper objects resolved to one net name (or [`NO_NET`] when unconnected or ambiguous).
+/// Counts for one named net or the separate unresolved bucket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct NetCounts {
     pub pads: usize,
@@ -83,7 +80,10 @@ pub struct Census {
     pub revision: u64,
     pub by_kind: KindCounts,
     pub by_layer: BTreeMap<String, LayerCounts>,
+    /// Only resolved names, including a literal `no net` if present.
     pub by_net: BTreeMap<String, NetCounts>,
+    /// Objects with no unambiguous net name.
+    pub unresolved: NetCounts,
     pub locked: LockedCounts,
     pub digests: KindDigests,
 }
@@ -143,7 +143,8 @@ impl BoardView<'_> {
 
         let mut by_kind = KindCounts::default();
         let mut by_layer: BTreeMap<String, LayerCounts> = BTreeMap::new();
-        let mut by_net: BTreeMap<String, NetCounts> = BTreeMap::new();
+        let mut by_net = BTreeMap::new();
+        let mut unresolved = NetCounts::default();
         let mut locked = LockedCounts::default();
 
         for footprint in self.footprints() {
@@ -158,8 +159,7 @@ impl BoardView<'_> {
                         by_layer.entry(layer.to_string()).or_default().pads += 1;
                     }
                 }
-                let net_key = pad.net.as_deref().unwrap_or(NO_NET);
-                by_net.entry(net_key.to_owned()).or_default().pads += 1;
+                net_counts(&mut by_net, &mut unresolved, pad.net.as_ref()).pads += 1;
             }
         }
 
@@ -170,8 +170,7 @@ impl BoardView<'_> {
                 locked.tracks += 1;
             }
             by_layer.entry(track.layer.to_string()).or_default().tracks += 1;
-            let net_key = copper_nets.get(&track.id).map_or(NO_NET, String::as_str);
-            by_net.entry(net_key.to_owned()).or_default().tracks += 1;
+            net_counts(&mut by_net, &mut unresolved, copper_nets.get(&track.id)).tracks += 1;
         }
 
         let vias = self.vias();
@@ -183,8 +182,7 @@ impl BoardView<'_> {
             for layer in &copper_layers {
                 by_layer.entry(layer.to_string()).or_default().vias += 1;
             }
-            let net_key = copper_nets.get(&via.id).map_or(NO_NET, String::as_str);
-            by_net.entry(net_key.to_owned()).or_default().vias += 1;
+            net_counts(&mut by_net, &mut unresolved, copper_nets.get(&via.id)).vias += 1;
         }
 
         let drawings = self.drawings();
@@ -201,14 +199,11 @@ impl BoardView<'_> {
                 by_layer.entry(layer.to_string()).or_default().zones += 1;
             }
             let net_key = if self.zone_net_state(zone.net) == "active" {
-                zone_intent
-                    .as_ref()
-                    .and_then(|intent| intent.ids.get(&zone.net).and_then(|member| intent.names.get(member)))
-                    .map_or(NO_NET, String::as_str)
+                zone_intent.as_ref().and_then(|intent| intent.ids.get(&zone.net).and_then(|member| intent.names.get(member)))
             } else {
-                NO_NET
+                None
             };
-            by_net.entry(net_key.to_owned()).or_default().zones += 1;
+            net_counts(&mut by_net, &mut unresolved, net_key).zones += 1;
         }
 
         locked.total = locked.footprints + locked.tracks + locked.vias;
@@ -221,7 +216,14 @@ impl BoardView<'_> {
             zones: digest_zones(zones),
         };
 
-        Ok(Census { board: self.target, revision, by_kind, by_layer, by_net, locked, digests })
+        Ok(Census { board: self.target, revision, by_kind, by_layer, by_net, unresolved, locked, digests })
+    }
+}
+
+fn net_counts<'a>(by_net: &'a mut BTreeMap<String, NetCounts>, unresolved: &'a mut NetCounts, name: Option<&String>) -> &'a mut NetCounts {
+    match name {
+        Some(name) => by_net.entry(name.clone()).or_default(),
+        None => unresolved,
     }
 }
 

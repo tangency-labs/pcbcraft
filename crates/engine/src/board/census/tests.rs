@@ -73,6 +73,15 @@ fn census_fixture() -> Fixture {
             }),
         )
         .unwrap();
+    // A real name must not collide with the fallback for unconnected objects.
+    let project = session.project().unwrap();
+    let at = project.terminal_position(project.symbols[0].terminals()[0]).unwrap();
+    session
+        .apply(
+            crate::net_labels::ADD,
+            &json!({"name":"no net","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}),
+        )
+        .unwrap();
     session
         .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
         .unwrap();
@@ -209,8 +218,9 @@ fn census_matches_hand_counts_across_kinds_layers_nets_and_locks() {
     assert_eq!(census["by_layer"][&back_key], json!({"pads": 0, "tracks": 1, "vias": 1, "drawings": 0, "zones": 0}));
     assert_eq!(census["by_layer"][&outline_key], json!({"pads": 0, "tracks": 0, "vias": 0, "drawings": 1, "zones": 0}));
 
-    assert_eq!(census["by_net"][&fixture.net_name], json!({"pads": 2, "tracks": 2, "vias": 1, "zones": 0}));
-    assert_eq!(census["by_net"][NO_NET], json!({"pads": 2, "tracks": 1, "vias": 0, "zones": 0}));
+    assert_eq!(fixture.net_name, "no net");
+    assert_eq!(census["by_net"], json!({"no net": {"pads": 2, "tracks": 2, "vias": 1, "zones": 0}}));
+    assert_eq!(census["unresolved"], json!({"pads": 2, "tracks": 1, "vias": 0, "zones": 0}));
 }
 
 /// SHA-256 content digests detect moved or re-locked objects even when every count stays identical.
@@ -253,6 +263,7 @@ fn census_digests_detect_geometry_and_lock_changes_with_equal_counts() {
     assert_eq!(after_move.census.by_kind, before.census.by_kind);
     assert_eq!(after_move.census.by_layer, before.census.by_layer);
     assert_eq!(after_move.census.by_net, before.census.by_net);
+    assert_eq!(after_move.census.unresolved, before.census.unresolved);
     assert_eq!(after_move.census.locked, before.census.locked);
     assert_ne!(after_move.census.digests.tracks, before.census.digests.tracks);
     assert_eq!(after_move.census.digests.footprints, before.census.digests.footprints);

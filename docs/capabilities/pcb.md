@@ -124,7 +124,9 @@
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
 - `pcb.census` counts footprints, pads, tracks, vias, drawings and zones without editing the board.
   Layer counts cover pads, tracks, vias, drawings and zones; net counts cover pads, tracks, vias
-  and zones. Track and via nets ignore poured copper. Lock counts cover footprints, tracks and vias.
+  and zones. `by_net` contains only resolved names, including a literal `no net`; `unresolved`
+  counts objects with no unambiguous name. Track and via nets ignore poured copper.
+  Lock counts cover footprints, tracks and vias.
   SHA-256 digests cover footprint, track, via, drawing and zone records, not individual pads,
   pour keepouts, fill results or board settings. Arc tracks and via teardrops are unsupported.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and

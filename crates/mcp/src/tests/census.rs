@@ -2,11 +2,7 @@
 
 use pcbcraft_engine::{
     ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, SET_COPPER_LOCKED, Session, SessionScope,
-    board::{
-        census::{CENSUS, NO_NET},
-        setup::LayerPurpose,
-        track::DEFAULT_WIDTH_NM,
-    },
+    board::{census::CENSUS, setup::LayerPurpose, track::DEFAULT_WIDTH_NM},
 };
 use serde_json::{Value, json};
 
@@ -88,7 +84,8 @@ fn headless_and_live_mcp_expose_matching_board_census() {
     assert_eq!(headless_reply, expected);
     assert_eq!(headless_reply["census"]["by_kind"], json!({"footprints": 0, "pads": 0, "tracks": 1, "vias": 1, "drawings": 0, "zones": 0}));
     assert_eq!(headless_reply["census"]["locked"], json!({"footprints": 0, "tracks": 1, "vias": 0, "total": 1}));
-    assert_eq!(headless_reply["census"]["by_net"][NO_NET], json!({"pads": 0, "tracks": 1, "vias": 1, "zones": 0}));
+    assert_eq!(headless_reply["census"]["by_net"], json!({}));
+    assert_eq!(headless_reply["census"]["unresolved"], json!({"pads": 0, "tracks": 1, "vias": 1, "zones": 0}));
     assert_eq!(body(&call(&mut headless, "inspect_project", json!({}))), before);
 
     let mut live_session = Session::default();
