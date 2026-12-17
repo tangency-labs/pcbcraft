@@ -1,5 +1,5 @@
 //! Prepare one all-or-nothing edit for a selection of library updates that keep every connection.
-use super::{Catalog, Inventory, Key, Kind, inspect_revision, latest_key};
+use super::{Catalog, Inventory, Key, Kind, inspect_revision};
 use crate::{CommandError, Project, Session, board::assignment::component_ids, part_instances::Selection, schematic::SymbolDefinition};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -65,7 +65,7 @@ fn prepare(project: &Project, catalog: &Catalog, mut ids: Vec<u64>) -> Result<(P
         if discovery["status"] != "Update available" {
             return Err(invalid(discovery["diagnostic"].as_str().or_else(|| discovery["status"].as_str()).unwrap_or("No update available.")));
         }
-        let target = latest_key(&key, catalog).ok_or("No loaded revision to adopt.")?;
+        let target = inventory.latest_key(&key, catalog).ok_or("No loaded revision to adopt.")?;
         let loaded = catalog.item(target)?;
         if let Some(existing) = inventory.item(target)
             && existing.canonical != loaded.canonical

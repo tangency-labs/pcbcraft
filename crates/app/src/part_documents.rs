@@ -318,6 +318,17 @@ impl PcbApp {
                     let source = state.source_id().filter(|source| self.writable_libraries().iter().any(|(id, _)| id == source)).map(str::to_owned);
                     match Record::new_part(None).and_then(|record| self.library_editors.open_part(record, false, source)) {
                         Ok(id) => {
+                            if let Some(owner) = state.import_owner()
+                                && let Some(doc) = self.library_editors.parts.get_mut(&id)
+                            {
+                                doc.project = Some(owner);
+                                doc.local = Some(crate::library_editors::ProjectDraft {
+                                    owner,
+                                    revision: self.session.revision(),
+                                    base_digest: None,
+                                    base: None,
+                                });
+                            }
                             state.part_document = Some(id);
                             state.compact = 1;
                         }

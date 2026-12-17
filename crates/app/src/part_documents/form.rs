@@ -239,11 +239,13 @@ impl PcbApp {
         match next {
             Ok(Some(next)) => {
                 if let Some(mut local) = local_target
+                    && let Ok(inventory) = self.project_library_inventory()
                     && let Some(doc) = self.library_editors.parts.get_mut(&next)
                 {
                     let r = doc.session.record().reference();
                     local.base =
                         (r.library != "user").then_some(Key { kind: Kind::ManufacturerPart, library: r.library, id: r.id, revision: r.revision });
+                    local.base_digest = local.base.as_ref().and_then(|k| inventory.item_digest(k));
                     doc.project = Some(local.owner);
                     doc.local = Some(local);
                 }

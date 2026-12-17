@@ -141,7 +141,16 @@ impl PcbApp {
                     .ok()
                     .into_iter()
                     .flat_map(|inv| {
-                        inv.entries().filter_map(|e| e.item.model().map(|r| (label(&r.reference()), (e.item.key.clone(), r)))).collect::<Vec<_>>()
+                        inv.entries()
+                            .filter_map(|e| {
+                                let r = e.item.model()?;
+                                let project = self.session.project()?;
+                                if project.embedded_model_bytes(&r).is_none() && project.linked_model_size(&r.geometry.sha256).is_none() {
+                                    return None;
+                                }
+                                Some((label(&r.reference()), (e.item.key.clone(), r)))
+                            })
+                            .collect::<Vec<_>>()
                     })
                     .collect()
             } else {
@@ -154,6 +163,10 @@ impl PcbApp {
                     .collect()
             };
             let mut options = vec![("", "No default".into())];
+            if !draft.selected.is_empty() && !choices.contains_key(&draft.selected) {
+                draft.selected = "unresolved".into();
+                options.push(("unresolved", "Unavailable model".into()));
+            }
             options.extend(choices.iter().map(|(key, (_, r))| (key.as_str(), format!("{} · {} r{}", r.name, r.library, r.revision))));
             properties::named_choice(ui, "3D model", "footprint_model", &mut draft.selected, &options, "footprint_model:choose");
             let binding = if draft.selected.is_empty() {
@@ -225,16 +238,35 @@ fn project_binding(fp: &FootprintDefinition, inv: &sources::inventory::Inventory
     {
         return Err("This model has appearance settings that the chooser cannot preserve.".into());
     }
-    let asset = fp.assets.iter().find(|a| Some(&a.id) == body.asset.as_ref()).ok_or("Footprint model has no file binding.")?;
-    let model = inv.entries().filter_map(|e| e.item.model()).find(|m| m.geometry.sha256 == asset.sha256).ok_or("Project model unavailable.")?;
+    let selected = fp
+        .assets
+        .iter()
+        .find(|a| Some(&a.id) == body.asset.as_ref())
+        .and_then(|asset| inv.entries().filter_map(|e| e.item.model()).find(|m| m.geometry.sha256 == asset.sha256))
+        .map_or_else(|| "unresolved".to_owned(), |m| label(&m.reference()));
     let rotation_mdeg =
         body.rotation_mdeg.map(|r| pcbcraft_engine::library::parts::RotationMdeg { x: inverse(r.x), y: inverse(r.y), z: inverse(r.z) });
-    Ok((label(&model.reference()), Some(Alignment { offset: body.offset, rotation_mdeg })))
+    Ok((selected, Some(Alignment { offset: body.offset, rotation_mdeg })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn unresolved_body_allows_replacement_with_existing_offset() {
+        let board = r#"(kicad_pcb (version 20260206)
+            (footprint "Test:Part" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+                (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+                (model "absent.step" (offset (xyz 0 0 0.25)))))"#;
+        let project = pcbcraft_engine::kicad_import::board::import_standalone_with_assets("Body", board, &mut |_| None).unwrap().project;
+        let inv = sources::inventory::Inventory::for_browser(&project).unwrap();
+        let fp = inv.entries().find_map(|entry| entry.item.footprint()).unwrap();
+        let (choice, alignment) = project_binding(&fp, &inv).unwrap();
+        assert_eq!(choice, "unresolved");
+        assert_eq!(alignment.unwrap().offset.unwrap().z_nm, 250_000);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

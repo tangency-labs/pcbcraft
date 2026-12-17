@@ -138,16 +138,37 @@ fn imported_revision_survives_reopen_before_reviewed_adoption() {
     draft.name = "Edited resistor".into();
     let revision = session.revision();
     let save = |s: &mut crate::Session, r| s.save_import_item(project.id(), r, Some(&original.key), Kind::Symbol, draft.native().unwrap());
+    #[derive(Debug, Default)]
+    struct Events(std::sync::Mutex<Vec<String>>);
+    impl crate::edits::EditObserver for Events {
+        fn opened(&self, _: Arc<crate::Project>) {}
+        fn committed(&self, edit: crate::edits::CommittedEdit) {
+            self.0.lock().unwrap().push(edit.command);
+        }
+    }
+    let events = Arc::new(Events::default());
+    session.observe_edits(Some(events.clone()));
     let key = save(&mut session, revision).unwrap();
     assert_eq!(key.revision, 2);
     assert!(save(&mut session, revision).is_err());
     let current = session.revision();
     assert!(save(&mut session, current).is_err());
     assert_eq!(current, session.revision());
+    assert_eq!(*events.0.lock().unwrap(), [super::super::SAVE_PROJECT_ITEM]);
+    session.observe_edits(None);
     assert!(session.libraries().item(&key).is_err());
     let reopen = |s: &crate::Session| decode_packed(&encode_packed(s.snapshot().unwrap()).unwrap()).unwrap().project;
     let saved = reopen(&session);
     assert_eq!(Inventory::for_browser(&saved).unwrap().item(&key).unwrap().name, draft.name);
+    let mut selection = crate::selection::Selection::default();
+    selection.symbols.insert(saved.all_symbols().next().unwrap().id());
+    let text = crate::clipboard::Fragment::capture(&saved, &selection).unwrap().to_text().unwrap();
+    assert!(!text.contains("project-items.json") && !text.contains("Edited resistor"));
+    let browser = Inventory::for_browser(&saved).unwrap();
+    let mut overlay = browser.draft_catalog(session.libraries());
+    overlay.index.insert(Key { revision: 3, ..key.clone() }, ("external".into(), 0));
+    assert_eq!(browser.latest_key(&original.key, &overlay), Some(&key));
+    assert_eq!(browser.status(original, &overlay), "Update available");
     let component = saved.components().next().unwrap();
     assert_eq!(component.definition.revision(), 1);
     let id = component.id();
@@ -158,4 +179,27 @@ fn imported_revision_survives_reopen_before_reviewed_adoption() {
     let updated = reopen(&session);
     assert_eq!(updated.components().next().unwrap().definition.revision(), 2);
     assert!(Inventory::for_browser(&updated).unwrap().item(&original.key).is_some());
+}
+
+#[test]
+fn missing_packaged_step_keeps_project_model_identity() {
+    use crate::kicad_import::board::{ModelFile, import_standalone_with_assets};
+    use crate::persistence::{decode_documents, encode_documents};
+    let source = r#"(kicad_pcb (version 20260206)
+        (footprint "Test:Part" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+            (model "body.step")))"#;
+    let project = import_standalone_with_assets("Body", source, &mut |_| Some(ModelFile::Step(b"ISO-10303-21; body".to_vec()))).unwrap().project;
+    let inventory = Inventory::for_browser(&project).unwrap();
+    let model = inventory.entries().find(|e| e.item.model().is_some()).unwrap();
+    let fp = &inventory.entries().find(|e| e.item.footprint().is_some()).unwrap().item;
+    let mut session = crate::Session::default();
+    session.open_snapshot(project.clone());
+    session.save_import_item(project.id(), session.revision(), Some(&fp.key), Kind::Footprint, fp.canonical.clone()).unwrap();
+    let mut docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    docs.retain(|path, _| !path.ends_with(".step"));
+    let loaded = decode_documents(&docs).unwrap();
+    assert!(loaded.placed_models().is_empty());
+    let reopened = Inventory::for_browser(&loaded).unwrap();
+    assert_eq!(reopened.item_digest(&model.item.key), inventory.item_digest(&model.item.key));
 }

@@ -181,7 +181,7 @@ pub(super) fn inspect_revision(inventory: &Inventory, pinned: &super::Item, cata
 /// Conflicting or unresolved latest revisions do not fall back to an older candidate.
 fn revision_details<'a>(inventory: &Inventory, pinned: &super::Item, catalog: &'a Catalog) -> (&'static str, Option<&'a Key>, Value, Option<String>) {
     let mut status = inventory.status(pinned, catalog);
-    let latest = (status != "Project-only").then(|| latest_key(&pinned.key, catalog)).flatten();
+    let latest = (status != "Project-only").then(|| inventory.latest_key(&pinned.key, catalog)).flatten();
     let mut diagnostics = Vec::new();
     if status == "Conflict" {
         diagnostics.push("Pinned content conflicts with its loaded immutable address.".to_owned());
@@ -214,13 +214,6 @@ fn revision_details<'a>(inventory: &Inventory, pinned: &super::Item, catalog: &'
     }
     let diagnostic = (!diagnostics.is_empty()).then(|| diagnostics.join(" "));
     (status, latest, digest, diagnostic)
-}
-
-/// Highest loaded address of exactly this item; conflicts never fall back to older revisions.
-fn latest_key<'a>(pinned: &Key, catalog: &'a Catalog) -> Option<&'a Key> {
-    let first = Key { revision: 0, ..pinned.clone() };
-    let last = Key { revision: u32::MAX, ..pinned.clone() };
-    catalog.index.range(first..=last).next_back().map(|(key, _)| key)
 }
 
 /// Identify changed content at an exact address shared by this candidate and the saved project.

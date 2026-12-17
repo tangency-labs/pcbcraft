@@ -311,6 +311,7 @@ fn check_imported_preview(embed: bool) {
     let mut changed = (*record).clone();
     changed.mpn = "R-2000".into();
     app.replace_part_document(id, doc.session.revision(), pcbcraft_engine::part_authoring::Record::Orderable(changed)).unwrap();
+    app.session.apply("project.rename", &serde_json::json!({"name":"Renamed during edit"})).unwrap();
     h.run();
     h.get_by_role_and_label(button, "Save to project").click();
     h.run();
@@ -324,6 +325,25 @@ fn check_imported_preview(embed: bool) {
     assert_eq!(inventory.item(&latest).unwrap().manufacturer_part().unwrap().mpn, "R-2000");
     assert_eq!(inventory.item(key).unwrap().manufacturer_part().unwrap().mpn, "R-1000");
     assert!(app.session.libraries().item(&latest).is_err());
+    assert_eq!(app.project_source_status(&inventory, inventory.item(key).unwrap()), "Update available");
+    if embed {
+        let model = inventory.entries().find_map(|entry| entry.item.model()).unwrap();
+        let mut part = (*inventory.item(generic).unwrap().part().unwrap()).clone();
+        part.format = pcbcraft_engine::library::parts::BOUND_PART_FORMAT.into();
+        part.packages.values_mut().next().unwrap().model =
+            Some(pcbcraft_engine::library::parts::ModelBinding::Library { definition: model.reference(), alignment: None });
+        let mut session = pcbcraft_engine::Session::default();
+        session.open_snapshot(reopened.clone());
+        let saved =
+            session.save_import_item(reopened.id(), session.revision(), Some(generic), Kind::Part, serde_json::to_value(part).unwrap()).unwrap();
+        let mut docs = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+        docs.retain(|path, _| !path.ends_with(".step"));
+        let offline = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+        let items = sources::inventory::Inventory::for_browser(&offline).unwrap();
+        assert_eq!(items.item(&latest).unwrap().manufacturer_part().unwrap().mpn, "R-2000");
+        assert!(items.item(&saved).unwrap().part().unwrap().packages.values().any(|package| package.model.is_some()));
+        assert!(items.entries().any(|entry| entry.item.model().is_some()));
+    }
 }
 
 /// Wait for the preview worker so a binding without renderable geometry cannot pass.

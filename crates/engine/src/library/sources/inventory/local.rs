@@ -19,12 +19,18 @@ pub(crate) struct LocalLibrary {
     /// Byte counts keyed by digest for external footprint assets. Locators stay on the bodies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     linked_sizes: BTreeMap<String, u64>,
+    /// Preserve the exact identity required by a local part if optional STEP bytes are lost.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    packaged_sizes: BTreeMap<String, u64>,
 }
 
 impl LocalLibrary {
     const FORMAT: &'static str = "pcbcraft-project-library/1";
+    pub(super) fn packaged_size(&self, digest: &str) -> Option<u64> {
+        self.packaged_sizes.get(digest).copied()
+    }
     pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.linked_sizes.is_empty()
+        self.items.is_empty() && self.linked_sizes.is_empty() && self.packaged_sizes.is_empty()
     }
     /// Retain packaged geometry even when no placed component uses the edited revision.
     pub(crate) fn footprints(&self) -> impl Iterator<Item = Result<Arc<FootprintDefinition>, String>> + '_ {
@@ -50,7 +56,8 @@ impl LocalLibrary {
             || records.is_empty()
             || records.items.len() > 65536
             || records.linked_sizes.len() > 65536
-            || records.linked_sizes.iter().any(|(digest, size)| {
+            || records.packaged_sizes.len() > 65536
+            || records.linked_sizes.iter().chain(&records.packaged_sizes).any(|(digest, size)| {
                 digest.len() != 64
                     || !digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                     || !(1..=crate::library::parts::MAX_MODEL_BYTES).contains(size)
@@ -63,6 +70,11 @@ impl LocalLibrary {
 }
 
 impl Inventory {
+    /// Identify the exact definition a project editor started with across unrelated edits.
+    pub fn item_digest(&self, key: &Key) -> Option<String> {
+        self.item(key).map(|item| format!("{:x}", item.digest))
+    }
+
     /// Only project-owned import records can be edited in place.
     pub fn editable_import(&self, key: &Key) -> bool {
         self.entries.contains_key(key)
@@ -129,9 +141,21 @@ impl crate::Session {
     ///
     /// # Errors
     /// A stale draft, invalid dependency or failed storage round trip leaves history unchanged.
-    pub fn save_import_item(&mut self, owner: uuid::Uuid, expected: u64, base: Option<&Key>, kind: Kind, mut body: Value) -> Result<Key, String> {
+    pub fn save_import_item(&mut self, owner: uuid::Uuid, expected: u64, base: Option<&Key>, kind: Kind, body: Value) -> Result<Key, String> {
+        let params = serde_json::json!({"expected_revision":expected, "draft":{"owner":owner,"base":base,"kind":kind,"body":body}});
+        let result = self.execute(super::super::SAVE_PROJECT_ITEM, &params).map_err(|e| e.to_string())?;
+        serde_json::from_value(result["key"].clone()).map_err(|e| e.to_string())
+    }
+
+    pub(in crate::library::sources) fn commit_import_item(
+        &mut self,
+        owner: uuid::Uuid,
+        base: Option<&Key>,
+        kind: Kind,
+        mut body: Value,
+    ) -> Result<Key, String> {
         let mut project = self.open_project().map_err(|e| e.to_string())?.clone();
-        if project.id() != owner || self.revision() != expected {
+        if project.id() != owner {
             return Err("The project changed. Reopen the library item before saving.".into());
         }
         let inventory = Inventory::for_browser(&project)?;
@@ -160,7 +184,16 @@ impl crate::Session {
         }
         body["revision"] = json!(key.revision);
         body["library"] = json!(key.library);
+        let packaged_sizes: Vec<_> = inventory
+            .entries()
+            .filter_map(|entry| {
+                let model = entry.item.model()?;
+                project.embedded_model_bytes(&model)?;
+                Some((model.geometry.sha256.clone(), model.geometry.size_bytes))
+            })
+            .collect();
         let local = Arc::make_mut(&mut project.local_library);
+        local.packaged_sizes.extend(packaged_sizes);
         // Snapshot the imported closure once. Later removal or revision adoption can
         // release the last placement pin without orphaning a locally authored part.
         if local.items.is_empty() {

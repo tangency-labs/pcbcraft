@@ -296,6 +296,7 @@ enum ParamKind {
     PinRemaps,
     RemapBaseRevision,
     PartDraft,
+    ProjectLibraryDraft,
     /// The lifecycle stage whose library check rules run.
     CheckStage,
     /// Library check severities keyed by rule ID.
@@ -736,6 +737,7 @@ impl ParamKind {
                 }]},
                 "additionalProperties":{"type":"string","maxLength":library::sources::MAX_FILE_BYTES}
             }),
+            Self::ProjectLibraryDraft => json!({"type":"object"}),
             Self::PartDraft => {
                 json!({"type":"object","description":"Bounded native reusable or manufacturer part draft record"})
             }
@@ -1332,6 +1334,8 @@ impl ParamKind {
             Self::LifecyclePolicy if library::sources::lifecycle::Policy::from_value(value.clone()).is_ok() => Ok(()),
             Self::LifecyclePolicy => Err("must contain a valid exact lifecycle scheme and state mapping"),
             Self::LibraryDocuments | Self::CheckDocuments if library::sources::valid_documents_value(value) => Ok(()),
+            Self::ProjectLibraryDraft if value.is_object() && serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= library::sources::MAX_FILE_BYTES) => Ok(()),
+            Self::ProjectLibraryDraft => Err("must contain a bounded project library draft"),
             Self::PartDraft
                 if serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= library::sources::MAX_FILE_BYTES)
                     && serde_json::from_value::<part_authoring::Record>(value.clone()).is_ok() =>
@@ -4249,6 +4253,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[19],
     library::sources::COMMANDS[20],
     library::sources::COMMANDS[21],
+    library::sources::COMMANDS[22],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -7959,6 +7964,7 @@ impl Session {
             | library::sources::AVAILABLE_REVISIONS
             | library::sources::PREVIEW_ADOPTION
             | library::sources::APPLY_ADOPTION
+            | library::sources::SAVE_PROJECT_ITEM
             | library::sources::WHERE_USED
             | library::sources::PREVIEW_FOOTPRINT_REVISION
             | library::sources::lifecycle::ADOPT

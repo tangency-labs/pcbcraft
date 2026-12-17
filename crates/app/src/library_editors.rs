@@ -920,6 +920,7 @@ impl PcbApp {
             && (main || !self.home);
         let active = self.library_editors.active;
         let available = active.and_then(|id| self.library_editors.documents.get(&id));
+        let local = available.is_some_and(|doc| doc.local.is_some());
         let can_save = available.is_some_and(|doc| !doc.pending_any()) && !self.library_editors.busy();
         let can_undo = available.is_some_and(|doc| !doc.pending() && doc.session.can_undo());
         let can_redo = available.is_some_and(|doc| !doc.pending() && doc.session.can_redo());
@@ -1016,7 +1017,11 @@ impl PcbApp {
                     {
                         intents.borrow_mut().push(Intent::LandPattern);
                     }
-                    if pcbcraft_chrome::MenuItem::new("Publish…").named("definition_library:publish").enabled(can_save && !IN_BROWSER).show(ui) {
+                    if pcbcraft_chrome::MenuItem::new(if local { "Save to project" } else { "Publish…" })
+                        .named("definition_library:publish")
+                        .enabled(can_save && !IN_BROWSER)
+                        .show(ui)
+                    {
                         intents.borrow_mut().push(Intent::Publish);
                     }
                     if pcbcraft_chrome::MenuItem::new("Edit copy").named("definition_library:edit_copy").enabled(can_save).show(ui) {
@@ -1026,7 +1031,13 @@ impl PcbApp {
                 if menu::quick_action(
                     ui,
                     MenuIcon::Save,
-                    if IN_BROWSER { "Download Library Item" } else { "Publish Library Item" },
+                    if IN_BROWSER {
+                        "Download Library Item"
+                    } else if local {
+                        "Save to project"
+                    } else {
+                        "Publish Library Item"
+                    },
                     &publish_shortcut,
                     can_save,
                 )
@@ -1633,14 +1644,15 @@ fn is_coordinate_only_vertex_edit(old_pts: &[pcbcraft_engine::schematic::Point],
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectDraft {
     pub(crate) owner: uuid::Uuid,
-    revision: u64,
+    pub(crate) revision: u64,
+    pub(crate) base_digest: Option<String>,
     pub(crate) base: Option<pcbcraft_engine::library::sources::Key>,
 }
 
 impl PcbApp {
     pub(crate) fn new_import_draft(&self) -> Option<ProjectDraft> {
         let owner = self.views.active.library.as_ref()?.import_owner()?;
-        Some(ProjectDraft { owner, revision: self.session.revision(), base: None })
+        Some(ProjectDraft { owner, revision: self.session.revision(), base_digest: None, base: None })
     }
 
     pub(crate) fn import_draft(
@@ -1653,7 +1665,12 @@ impl PcbApp {
             && let Some(owner) = project
             && self.project_library_inventory()?.editable_import(key)
         {
-            return Ok(Some(ProjectDraft { owner, revision: self.session.revision(), base: Some(key.clone()) }));
+            return Ok(Some(ProjectDraft {
+                owner,
+                revision: self.session.revision(),
+                base_digest: self.project_library_inventory()?.item_digest(key),
+                base: Some(key.clone()),
+            }));
         }
         Ok(None)
     }
@@ -1683,7 +1700,14 @@ impl PcbApp {
             (doc.local.as_ref(), kind, item.native()?)
         };
         let target = target.ok_or("Missing project library destination.")?;
-        let key = self.session.save_import_item(target.owner, target.revision, target.base.as_ref(), kind, body)?;
+        let current = self.session.revision();
+        if current != target.revision
+            && let Some(base) = &target.base
+            && (target.base_digest.is_none() || self.project_library_inventory()?.item_digest(base) != target.base_digest)
+        {
+            return Err("The original definition changed. Your draft remains open.".into());
+        }
+        let key = self.session.save_import_item(target.owner, current, target.base.as_ref(), kind, body)?;
         self.library_editors.close(id, true)?;
         self.file_notice = None;
         self.views.sync(&self.session);

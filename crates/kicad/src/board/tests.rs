@@ -554,6 +554,10 @@ fn dielectric_sublayers_share_a_gap_but_validate_fields_separately() {
     for bad in [format!("{ply} {ply}"), format!("{ply} addsublayer {ply} (thickness 0.2)"), format!("{ply} addsublayer (thickness -1)")] {
         assert!(parse(&bad).unwrap_err().to_string().contains("invalid or repeated thickness"));
     }
+    let varied = parse(&format!("{ply} addsublayer {}", ply.replace("0.009", "0.011"))).unwrap();
+    assert!(
+        matches!(&varied.stackup.layers[..], [StackLayer::Dielectric {material: Some(name), dk_millionths: Some(3_750_000), df_millionths: None, ..}] if name == "Laminate")
+    );
     let mixed = parse(&format!("{ply} addsublayer (material Other) (thickness 0.1)")).unwrap();
     assert!(matches!(
         mixed.stackup.layers[..],

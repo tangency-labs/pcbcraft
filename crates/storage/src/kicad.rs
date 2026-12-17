@@ -330,6 +330,11 @@ mod tests {
         );
         assert!(imported.report.notes().any(|(note, count)| note.contains("references retained without resolving model files") && count == 1));
 
+        let root = folder.join("saved");
+        crate::save(&root, None, &encode_documents(imported.project.clone()).unwrap(), &mut |_| Ok(())).unwrap();
+        std::fs::write(root.join("body.step"), model_bytes).unwrap();
+        assert!(!root.join("project.pc").exists());
+        assert_eq!(crate::open(&root.join("project.pc")).unwrap().placed_models().len(), 1);
         let archive = encode_packed(imported.project).unwrap();
         source.close().unwrap();
         let project = decode_packed(&archive).unwrap().project;

@@ -37,6 +37,14 @@ impl PcbApp {
         {
             return if project.linked_step_bytes(&model).is_some() { "Linked" } else { "Linked file missing or changed" };
         }
+        if item.model().is_some() && inventory.project_collection(&item.key.library) == "KiCad import" {
+            return "Embedded file unavailable";
+        }
+        if inventory.editable_import(&item.key)
+            && let Some(catalog) = self.draft_catalog(self.session.project().map(|p| p.id()))
+        {
+            return inventory.status(item, &catalog);
+        }
         inventory.status(item, self.session.libraries())
     }
     /// Run the shared query only on request; hide stale results after document or catalog changes.
@@ -129,9 +137,11 @@ impl PcbApp {
         let mut value = state.inspect();
         if state.project.is_some() && state.project == self.session.project().map(|project| project.id()) {
             match self.project_library_inventory() {
-                Ok(inventory) => value["items"] = json!(project_rows(state, &inventory).into_iter().map(|entry| {
-                    json!({"item":entry.item.inspect(),"used_by":entry.used_by,"source_status":inventory.status(&entry.item,self.session.libraries())})
-                }).collect::<Vec<_>>()),
+                Ok(inventory) => {
+                    value["items"] = json!(project_rows(state, &inventory).into_iter().map(|entry| {
+                    json!({"item":entry.item.inspect(),"used_by":entry.used_by,"source_status":self.project_source_status(&inventory, &entry.item)})
+                }).collect::<Vec<_>>())
+                }
                 Err(error) => value["error"] = json!(error),
             }
         }

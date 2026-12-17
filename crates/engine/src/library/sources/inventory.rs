@@ -141,7 +141,9 @@ impl Inventory {
             for asset in step_bodies(&fp) {
                 use crate::board::footprint_assets::Storage;
                 let Some(size) = (match asset.storage {
-                    Storage::Packaged => project.asset_payload(&asset.path).map(|b| b.len() as u64),
+                    Storage::Packaged => {
+                        project.asset_payload(&asset.path).map(|b| b.len() as u64).or_else(|| project.local_library.packaged_size(&asset.sha256))
+                    }
                     Storage::LibraryRelative => project.linked_model_size(&asset.sha256),
                 }) else {
                     continue;
@@ -229,6 +231,19 @@ impl Inventory {
             .footprint()
     }
 
+    /// Project overlays are built in key order from the inventory. Look up their
+    /// own highest revision even if another registration shadows that address.
+    pub(super) fn latest_key<'a>(&self, pinned: &Key, catalog: &'a Catalog) -> Option<&'a Key> {
+        let first = Key { revision: 0, ..pinned.clone() };
+        let last = Key { revision: u32::MAX, ..pinned.clone() };
+        if self.imported_collections.contains_key(&pinned.library) {
+            let source = catalog.sources.get(&format!("project:{}", pinned.library))?;
+            let end = source.items.partition_point(|item| item.key <= last);
+            return source.items[..end].last().filter(|item| item.key >= first).map(|item| &item.key);
+        }
+        catalog.index.range(first..=last).next_back().map(|(key, _)| key)
+    }
+
     /// Distinguish deliberate project variants, source absence and same-address content conflicts.
     /// Newer source revisions are information only; this method never adopts an update.
     /// Exact and latest-revision lookups use the catalog index without scanning unrelated records.
@@ -239,10 +254,7 @@ impl Inventory {
         if self.imported_collections.contains_key(&item.key.library) {
             // Imported identifiers are project scoped. An external source with a matching
             // name cannot propose an update to one of these definitions.
-            let mut last = item.key.clone();
-            last.revision = u32::MAX;
-            if let Some((latest, (source, _))) = catalog.index.range(item.key.clone()..=last).next_back()
-                && source == &format!("project:{}", item.key.library)
+            if let Some(latest) = self.latest_key(&item.key, catalog)
                 && latest.revision > item.key.revision
             {
                 return if catalog.conflicting(latest) || catalog.conflicting(&item.key) { "Conflict" } else { "Update available" };

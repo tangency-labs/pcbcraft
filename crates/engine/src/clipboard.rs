@@ -204,6 +204,9 @@ impl Fragment {
         let components: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.component)).collect();
         let symbols: BTreeSet<_> = sheets.iter().flat_map(|s| s.symbols.iter().map(|s| s.ordinal)).collect();
         let mut fragment = project.clone();
+        // A clipboard fragment owns selected pins, never the project's revision history.
+        fragment.local_library = Arc::default();
+        fragment.linked_steps = Arc::default();
         fragment.net_registry = Arc::default();
         fragment.part_groups = Arc::default();
         fragment.part_group_memberships = Arc::default();

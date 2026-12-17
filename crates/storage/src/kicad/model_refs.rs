@@ -130,25 +130,56 @@ pub fn restore_links(project: &mut Arc<pcbcraft_engine::Project>, path: &Path, d
     if sources.is_empty() {
         return;
     }
-    let mut files = ModelFiles::new(path);
-    if path.is_dir() {
-        files.folder = path.canonicalize().ok();
+    let path = path.to_owned();
+    let directory = directory.map(Path::to_owned);
+    // A disconnected network mount can block even canonicalization. Bound both the
+    // wait and the number of outstanding readers. No reader retains a project.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static READERS: AtomicUsize = AtomicUsize::new(0);
+    if READERS.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 2).then_some(n + 1)).is_err() {
+        return;
     }
-    let project = Arc::make_mut(project);
-    let mut found = std::collections::BTreeSet::new();
-    for (source, digest, size) in sources {
-        let source = source.replace('\\', "/");
-        if found.contains(&digest) || !is_step(&source) || size > MAX_STEP_BYTES as u64 {
-            continue;
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            READERS.fetch_sub(1, Ordering::Relaxed);
         }
-        if let Some((root, relative)) = files.location(&source, directory, false)
-            && let Some((file, actual)) = open_model(&root, relative, files.remaining)
-            && size == actual
-            && let Some(bytes) = read_model(file, size, &mut files.remaining)
-            && project.cache_linked_step(&digest, bytes.into())
-        {
-            found.insert(digest);
+    }
+    let permit = Permit;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let _worker = std::thread::Builder::new().name("linked-step".into()).spawn(move || {
+        let _permit = permit;
+        let mut files = ModelFiles::new(&path);
+        if path.is_dir() {
+            files.folder = path.canonicalize().ok();
         }
+        let mut found = std::collections::BTreeSet::new();
+        for (source, digest, size) in sources {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            let source = source.replace('\\', "/");
+            if found.contains(&digest) || !is_step(&source) || size > MAX_STEP_BYTES as u64 {
+                continue;
+            }
+            if let Some((root, relative)) = files.location(&source, directory.as_deref(), false)
+                && let Some((file, actual)) = open_model(&root, relative, files.remaining)
+                && size == actual
+                && let Some(bytes) = read_model(file, size, &mut files.remaining)
+                && format!("{:x}", Sha256::digest(&bytes)) == digest
+            {
+                if tx.send((digest.clone(), bytes)).is_err() {
+                    break;
+                }
+                found.insert(digest);
+            }
+        }
+    });
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+        && let Ok((digest, bytes)) = rx.recv_timeout(remaining)
+    {
+        Arc::make_mut(project).cache_linked_step(&digest, bytes.into());
     }
 }
 

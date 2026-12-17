@@ -93,9 +93,16 @@ fn dielectric(layer: &Node<'_>, notes: &mut Notes) -> Result<StackLayer, &'stati
             construction = None;
             mixed = true;
         }
-        if properties(ply)? != common {
-            common = (None, None, None);
+        let (material, dk, df) = properties(ply)?;
+        if common.0 != material {
+            common.0 = None;
             mixed = true;
+        }
+        for (shared, value) in [(&mut common.1, dk), (&mut common.2, df)] {
+            if *shared != value {
+                *shared = None;
+                mixed = true;
+            }
         }
     }
     if combined {
