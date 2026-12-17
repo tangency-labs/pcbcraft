@@ -10,7 +10,8 @@
 //! names and bus entry assignments ([`Project::check_buses`]). The third rule reports
 //! hierarchical labels on sheets without a parent sheet-symbol placement ([`hierarchy_pairing::check`]).
 //! The fourth compares part voltage ratings with declared net voltages ([`voltage_rating::check`]).
-//! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]).
+//! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
+//! `schematic.check_no_connects` ignores waivers and still reports them.
 
 use crate::{CommandError, Project, Session, buses, no_connect};
 use serde::Serialize;
