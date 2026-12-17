@@ -64,8 +64,8 @@ pub(super) fn measure(artifact: &Artifact, iterations: usize, samples: &mut BTre
     let query = author.clearance_query_with_rules(board, &json!({})).map_err(|e| e.to_string())?;
     let index = RoutingProposal::source_index_at(&query, front, start).ok_or("missing route source")?;
     let name = &query.objects()[index].name;
-    let target = || source.board_view(board).ok_or("missing source board");
-    let net = target()?.net_class_target_for_copper(name).map_err(|e| e.to_string())?.ok_or("missing route net")?;
+    let target = source.board_view(board).ok_or("missing source board")?;
+    let net = target.net_class_target_for_copper(name).map_err(|e| e.to_string())?.ok_or("missing route net")?;
     fixture::apply(&mut author, "net_classes.create", json!({"name":"Wide","rules":{"clearance_nm":500000}}))?;
     let class = author.project().and_then(|p| p.net_classes().definitions.first()).ok_or("missing class")?.id;
     fixture::apply(&mut author, "nets.set_classes", json!({"target":net,"classes":[class]}))?;
@@ -101,7 +101,8 @@ pub(super) fn measure(artifact: &Artifact, iterations: usize, samples: &mut BTre
         let applied = timed(samples, "proposal.apply", || session.apply_routing_proposal(&proposal)).map_err(|e| e.to_string())?;
         let result = session.project().and_then(|p| p.board_view(board)).ok_or("missing proposal result")?;
         if applied != revision + 1
-            || result.tracks().len() != target()?.tracks().len() + 5
+            || result.tracks().len() != target.tracks().len() + 5
+            || !target.tracks().iter().all(|t| result.tracks().contains(t))
             || result.vias().len() != 2
             || !proposal.tracks().all(|t| result.tracks().contains(t))
             || !proposal.vias().all(|v| result.vias().contains(v))
