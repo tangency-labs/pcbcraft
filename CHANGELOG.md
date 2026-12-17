@@ -4,28 +4,42 @@
 
 ### 0.3.0 highlights
 
-#### Workspaces and projects
+PCBcraft 0.3.0 brings interactive SPICE simulation to the desktop schematic and adds curved traces, differential-pair routing and length tuning to PCB Layout. The new split workspace lets you keep the schematic, board and populated 3D view open together.
+
+#### Interactive SPICE simulation with Dune
+
+- Run a DC operating point, DC sweep, AC response or transient analysis on the open sheet in the desktop [Simulation workspace](docs/schematic/simulation.md). The bundled Simulation library includes voltage and current sources, diodes and NPN and PNP transistors.
+- Place voltage, differential voltage and current probes directly on the schematic. Watch current flow along the wires as you play back a transient, or scrub to a point on the waveform to see the readings at that instant.
+- Save probes, playback speed and analysis settings with the project, or export a separate `.pcsim` setup for the same sheet.
+
+#### Interface and workspace updates
 
 - Open workspaces in tabs or split the window to work on a schematic, layout and 3D view side by side. Follow a schematic pin to its matching pads on the board or go back from a pad to its pin.
+- The ribbon folds commands into menus as the window narrows. Dialogs can be dragged by their title bars, and the Layers panel keeps its controls readable in narrow panes.
+- The refreshed dark theme and shared themes extend to schematic drawings and icons. Import and export custom color schemes for PCB and footprint canvases. Schematic text stays more legible when zoomed out.
 - Start from a project template or explore the new STM32 LED Controller example. All three bundled examples include embedded 3D components.
 - Compare the current board with an earlier copy of the project and see the changes on the canvas.
 - Save PCB view presets, dim inactive layers and hide individual nets’ airwires independently in each pane. Length fields accept expressions such as `1/16 in` and `1 in + 2 mm`.
 - Desktop recovery can restore edits too large for a single journal entry. New diagnostic logs help investigate editor stalls, saves and MCP requests.
 
-#### Schematics and simulation
+#### Schematic editing
 
-- Run DC operating point, DC sweep, AC and transient analyses in the desktop [Simulation workspace](docs/schematic/simulation.md). Probe pins and wires, compare waveforms and save probes, playback speed and analysis settings with the project.
 - Draw buses and bus entries, follow page references beside labels and sheet pins, or merge a child sheet back into its parent. Annotation supports per-sheet numbering and configurable ordering.
 - Align and distribute symbols, add multiline notes, lines and rectangles, and export schematic PDFs with print styles independent of the editor theme.
 - Wire drags reuse nearby geometry, and labels follow wires as they stretch. Deleting a symbol keeps its wires by default. The editor warns when an edit removes a named net’s last label.
 - Run electrical checks from Analyze to find pin conflicts, unmatched hierarchical labels and no-connect errors.
 
-#### PCB layout and routing
+#### Curved traces, differential pairs and length tuning
 
-- Route differential pairs together, change layers with paired vias and adjust how the tracks leave the pads. Route groups of nets side by side and finish on existing open ends.
-- Switch between 45° and 90° turns or round corners while routing. Select and edit circular tracks, or turn existing straight-track corners into tangent arcs.
+- Route single tracks and differential pairs with rounded bends, adjust the radius as you route or switch between 45° and 90° corners. Select and edit existing arcs or round a sharp corner into a tangent arc.
+- Choose where two traces leave their pads and start running as a pair. Shift the pair sideways, switch layers with paired vias or route from both ends and meet in the middle.
+- Route a group of nets side by side. The canvas highlights valid destination pads and lets you finish on the group’s open track ends.
 - Measure routed length between pads and tune a track with a meander. Length-matching groups can span series components and set skew limits for differential pairs.
 - Walkaround routing can narrow a track through a tight pad gap within the board and net-class limits. Dragging a via stretches its connected tracks, and rerouting can remove redundant loops.
+
+#### Board layout and placement
+
+- When footprints overlap, selection favors the active side. Track edits stay visible through pads, and **Select matching** helps select similar objects across the board.
 - Import SVG or DXF artwork and outlines, resize board edges and curves on the canvas, and chamfer or round corners. Add QR codes to silkscreen.
 - Place reference dimensions or use driving dimensions to keep footprints spaced as you move and rotate a group. You can also swap two parts or arrange footprints in a circle.
 
