@@ -1,5 +1,5 @@
 //! Read-only saved STEP previews, with per-pane camera/result authority and one app worker.
-mod geometry;
+pub(crate) mod geometry;
 #[cfg(test)]
 mod tests;
 mod worker;

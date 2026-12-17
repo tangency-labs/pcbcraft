@@ -21,7 +21,7 @@ pub(crate) struct Snap {
 
 /// Segment projection in screen coordinates. Calls with coincident pixels treat the segment
 /// as one point, which can happen when the canvas is zoomed out.
-fn projection(pointer: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
+pub(crate) fn projection(pointer: Pos2, a: Pos2, b: Pos2) -> (f32, f32) {
     let delta = b - a;
     let t = if delta.length_sq() > 0. { ((pointer - a).dot(delta) / delta.length_sq()).clamp(0., 1.) } else { 0. };
     (t, pointer.distance(a + t * delta))

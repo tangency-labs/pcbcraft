@@ -12,7 +12,7 @@ use super::work::{Progress, Source};
 use crate::{
     Command, CommandError, Param, Project, Session,
     library::{
-        parts::{ModelBinding, ModelRecord, Redistribution, Reference},
+        parts::{Alignment, ModelBinding, ModelRecord, Redistribution, Reference},
         sources::{Catalog, ModelAssetError},
     },
     part_instances::model_storage::ModelMode,
@@ -137,7 +137,32 @@ enum Bytes {
 }
 
 /// A pinned record still to read, where its bytes come from, and the rows it decides.
-type PendingRead = (Arc<ModelRecord>, Bytes, Vec<usize>);
+pub struct PlacedModel {
+    pub record: Arc<ModelRecord>,
+    bytes: Bytes,
+    pub placements: Vec<ModelPlacement>,
+}
+
+/// Board coordinates and package alignment for one occurrence of a pinned model.
+#[derive(Clone, Copy)]
+pub struct ModelPlacement {
+    row: usize,
+    pub position: super::Point,
+    pub rotation: u16,
+    pub bottom: bool,
+    pub alignment: Option<Alignment>,
+}
+
+impl PlacedModel {
+    /// Read on a worker. Embedded assets were verified on adoption and linked bytes
+    /// are verified against this exact record every time they are requested.
+    pub fn read(&self, catalog: &Catalog) -> Result<Arc<[u8]>, ModelAssetError> {
+        match &self.bytes {
+            Bytes::Embedded(bytes) => Ok(Arc::clone(bytes)),
+            Bytes::Library => catalog.verified_model_asset(&self.record),
+        }
+    }
+}
 
 /// A captured, read-only check of one board's model states. Only its host publishes the report.
 pub struct Job {
@@ -146,12 +171,18 @@ pub struct Job {
     cache: ReadCache,
     rows: Vec<Row>,
     /// Records still to read, each with the rows it decides.
-    pending: std::vec::IntoIter<PendingRead>,
+    pending: std::vec::IntoIter<PlacedModel>,
     total: usize,
     canceled: Arc<AtomicBool>,
 }
 
 impl Project {
+    /// Resolve the board's package bindings once per exact record. Missing records
+    /// and unavailable embedded assets have no geometry to draw.
+    pub fn placed_models(&self) -> Vec<PlacedModel> {
+        self.model_rows().1
+    }
+
     /// Remember embedded model assets an open found with bytes that differ from the record.
     pub(crate) fn reject_model_assets(&mut self, paths: BTreeSet<String>) {
         Arc::make_mut(&mut self.rejected_model_assets).extend(paths);
@@ -160,9 +191,9 @@ impl Project {
     /// Classify each placed footprint as far as the snapshot can: every state except those that
     /// need bytes read. Returns the rows and, for each pinned record whose bytes must be read,
     /// where they come from and the rows that wait for it.
-    fn model_rows(&self) -> (Vec<Row>, Vec<PendingRead>) {
+    fn model_rows(&self) -> (Vec<Row>, Vec<PlacedModel>) {
         let mut rows = Vec::new();
-        let mut reads: BTreeMap<Reference, PendingRead> = BTreeMap::new();
+        let mut reads: BTreeMap<Reference, PlacedModel> = BTreeMap::new();
         for footprint in self.board.footprints() {
             let owner = footprint.schematic_owner();
             // A footprint whose component was deleted keeps its owner and accepted reference
@@ -183,7 +214,7 @@ impl Project {
                 rows.push(row);
                 continue;
             };
-            let Some(model) = binding.definition() else {
+            let ModelBinding::Library { definition: model, alignment } = binding else {
                 debug_assert_eq!(binding, &ModelBinding::NoBody {});
                 row.state = State::NoBody;
                 rows.push(row);
@@ -198,12 +229,21 @@ impl Project {
             };
             let embedded = self.model_storage.mode(model) == ModelMode::Embed && record.redistribution == Redistribution::Allowed;
             row.mode = Some(if embedded { ModelMode::Embed } else { ModelMode::Link });
-            let index = rows.len();
+            let mut place = |bytes| {
+                let group = reads.entry(model.clone()).or_insert_with(|| PlacedModel { record: record.clone(), bytes, placements: Vec::new() });
+                group.placements.push(ModelPlacement {
+                    row: rows.len(),
+                    position: super::Point { x_nm: footprint.x_nm, y_nm: footprint.y_nm },
+                    rotation: footprint.rotation,
+                    bottom: footprint.bottom,
+                    alignment: *alignment,
+                });
+            };
             if embedded {
                 let path = assets::model_asset_path(&record.geometry.sha256);
                 match self.asset_payloads.get(&path) {
                     Some(bytes) if bytes.len() as u64 == record.geometry.size_bytes => {
-                        reads.entry(model.clone()).or_insert_with(|| (record.clone(), Bytes::Embedded(bytes.clone()), Vec::new())).2.push(index);
+                        place(Bytes::Embedded(bytes.clone()));
                     }
                     // Another record with the same SHA-256 adopted these bytes; their size
                     // differs from this record's, so only this record reports a mismatch.
@@ -221,7 +261,7 @@ impl Project {
                     }
                 }
             } else {
-                reads.entry(model.clone()).or_insert_with(|| (record.clone(), Bytes::Library, Vec::new())).2.push(index);
+                place(Bytes::Library);
             }
             rows.push(row);
         }
@@ -230,6 +270,11 @@ impl Project {
 }
 
 impl Session {
+    /// Share the installed sources with a background model reader.
+    pub fn model_catalog(&self) -> Arc<Catalog> {
+        Arc::clone(&self.libraries)
+    }
+
     /// Capture the board's model states for a worker. Nothing is read here: the job reads
     /// library bytes and runs the STEP reader in its steps.
     pub fn model_states_job(&self, params: &Value) -> Result<Job, CommandError> {
@@ -291,10 +336,10 @@ impl Job {
         if self.canceled.load(Ordering::Acquire) {
             return true;
         }
-        let Some((record, bytes, rows)) = self.pending.next() else { return true };
-        let verdict = verdict(&self.catalog, &self.cache, &record, bytes);
-        for index in rows {
-            if let Some(row) = self.rows.get_mut(index) {
+        let Some(model) = self.pending.next() else { return true };
+        let verdict = verdict(&self.catalog, &self.cache, &model);
+        for placement in model.placements {
+            if let Some(row) = self.rows.get_mut(placement.row) {
                 row.state = verdict.state;
                 row.reason.clone_from(&verdict.reason);
             }
@@ -318,16 +363,12 @@ impl Job {
 
 /// The state of a pinned record's bytes: missing or different library bytes, else the STEP
 /// reader's verdict on the exact bytes, from the cache when it has one.
-fn verdict(catalog: &Catalog, cache: &ReadCache, record: &ModelRecord, bytes: Bytes) -> Verdict {
-    let sha256 = &record.geometry.sha256;
-    let bytes = match bytes {
-        Bytes::Embedded(bytes) => bytes,
-        // Libraries are verified first, even with a cached verdict: their bytes can change.
-        Bytes::Library => match catalog.verified_model_asset(record) {
-            Ok(bytes) => bytes,
-            Err(ModelAssetError::Missing(reason)) => return Verdict { state: State::GeometryUnavailable, reason: Some(reason) },
-            Err(ModelAssetError::Mismatch(reason)) => return Verdict { state: State::HashMismatch, reason: Some(reason) },
-        },
+fn verdict(catalog: &Catalog, cache: &ReadCache, model: &PlacedModel) -> Verdict {
+    let sha256 = &model.record.geometry.sha256;
+    let bytes = match model.read(catalog) {
+        Ok(bytes) => bytes,
+        Err(ModelAssetError::Missing(reason)) => return Verdict { state: State::GeometryUnavailable, reason: Some(reason) },
+        Err(ModelAssetError::Mismatch(reason)) => return Verdict { state: State::HashMismatch, reason: Some(reason) },
     };
     if let Some(verdict) = cache.get(sha256) {
         return verdict;
