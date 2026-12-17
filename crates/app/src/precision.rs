@@ -62,14 +62,16 @@ pub(super) fn polar(
             if !draft.board_zero {
                 ui.label(if board.placement_origin().is_ok() { "From placement origin" } else { "Placement origin unavailable" });
             }
-            ui.add(egui::TextEdit::singleline(&mut draft.radius).desired_width(100.).hint_text("Radius"));
-            ui.add(egui::TextEdit::singleline(&mut draft.degrees).desired_width(100.).hint_text("Angle (°)"));
+            for (label, text) in [("Polar radius", &mut draft.radius), ("Polar angle (°)", &mut draft.degrees)] {
+                let response = ui.add(egui::TextEdit::singleline(text).desired_width(100.).hint_text(label));
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), label));
+            }
             let pending = draft.command(board, footprint, unit);
             ui.horizontal(|ui| {
-                if ui.add_enabled(pending.is_some(), egui::Button::new("Move")).clicked() {
+                if ui.add_enabled(pending.is_some(), egui::Button::new("Apply polar")).clicked() {
                     command = pending;
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button("Cancel polar").clicked() {
                     draft = Polar::default();
                 }
             });
@@ -85,6 +87,7 @@ pub(super) fn search(ui: &mut egui::Ui, view: ViewId) -> Option<String> {
     let mut query = ui.data_mut(|data| data.get_temp::<String>(id)).unwrap_or_default();
     let submit = ui.horizontal(|ui| {
         let edit = ui.add(egui::TextEdit::singleline(&mut query).id(id).desired_width(130.).hint_text("Go to part or pin"));
+        edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Go to part or pin"));
         ui.button("Go").clicked() || (edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
     });
     ui.data_mut(|data| data.insert_temp(id, query.clone()));
@@ -101,7 +104,8 @@ impl PcbApp {
         let Some(crate::editor_view::DocumentTarget::Board(target)) = view.target() else {
             return Err("Choose a PCB Layout view".into());
         };
-        let board = self.session.project().and_then(|project| project.board_view(target)).ok_or("Board unavailable")?;
+        let project = self.session.snapshot().ok_or("Open a project first")?;
+        let board = project.board_view(target).ok_or("Board unavailable")?;
         let mut matches = board.footprints().filter_map(|footprint| {
             let reference = footprint.reference.as_ref();
             let suffix = query.get(reference.len()..)?;

@@ -83,6 +83,14 @@
 - Footprint reference text can be selected and moved with owner highlighting and airwires.
   Properties can set board-local text appearance or rename the shared designator. The changes
   appear in silkscreen output.
+- With one unlocked footprint selected, enter a polar radius (for example `100mil`)
+  and angle in degrees in Properties. Apply polar moves its anchor from the saved
+  placement origin or board zero. Zero degrees points along +X; 90° points along +Y.
+  The footprint keeps its rotation and side. Cancel polar discards both inputs.
+- In the PCB Browser, type a reference (`U1`) or reference and pad (`U1-6`) in
+  Go to part or pin and press Enter. `view.go_to_part_or_pin` takes `view` and `query`
+  for the same read-only navigation. Enable Pads in Selection Filters for pin inspection;
+  hidden or filtered pads aren't selected.
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
