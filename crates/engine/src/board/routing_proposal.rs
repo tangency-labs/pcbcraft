@@ -530,6 +530,7 @@ impl Session {
                 matches!(
                     kind,
                     Kind::NoOutline
+                        | Kind::AmbiguousOutline
                         | Kind::UnsupportedGeometry
                         | Kind::UnsupportedNetClasses
                         | Kind::NetClassConflict
