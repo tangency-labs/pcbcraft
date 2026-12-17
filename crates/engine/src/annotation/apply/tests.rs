@@ -25,8 +25,8 @@ fn archive(session: &Session) -> Vec<u8> {
     encode_packed(session.snapshot().unwrap()).unwrap()
 }
 
-/// Applying a batch leaves the locked part untouched, preserves native uniqueness even when a
-/// manually edited designator occupied the requested internal number, and undoes in one step.
+/// Applying a batch leaves the locked part untouched, retains placement numbers, and undoes in
+/// one step even when the new display name uses another part's placement number.
 #[test]
 fn annotation_apply_commits_once_and_undo_restores_identical_archive_bytes() {
     let mut session = Session::default();
@@ -112,7 +112,7 @@ fn annotation_apply_checks_the_final_designators_not_intermediate_names() {
     let ids: Vec<_> = project.components.keys().copied().collect();
     let edits = BTreeMap::from([(ids[0], "R2"), (ids[1], "R3"), (ids[2], "R1")]);
     let rotated = with_designators(project, &edits).unwrap();
-    assert_eq!(rotated.components().map(|part| (part.reference(), part.reference_number)).collect::<Vec<_>>(), [("R2", 2), ("R3", 3), ("R1", 1)]);
+    assert_eq!(rotated.components().map(|part| (part.reference(), part.reference_number)).collect::<Vec<_>>(), [("R2", 1), ("R3", 2), ("R1", 3)]);
     assert!(
         matches!(with_designators(project, &BTreeMap::from([(ids[0], "R2")])), Err(CommandError::InvalidParams(message)) if message.contains("duplicate reference"))
     );

@@ -278,6 +278,11 @@ impl Page {
         }
     }
 
+    /// The zone of the sheet's frame that holds `at`; none without zones or outside the frame.
+    pub fn zone(self, at: Point) -> Option<template::Zone> {
+        self.template?.zone(self, at)
+    }
+
     /// The JSON shape used by inspection and the sheet file.
     pub(crate) fn record(self) -> Record {
         Record {
@@ -340,8 +345,10 @@ impl Project {
     }
 
     /// The top-left and bottom-right corners of everything drawn on the current sheet: symbol
-    /// pins and strokes after their pose, wire routes, net and hierarchical labels and sheet
-    /// symbols. Text that extends past its anchor is not measured. `None` for an empty sheet.
+    /// pins and strokes after their pose, wire routes, net and hierarchical labels, the anchor of
+    /// each text note line, the full extent of standalone drawings including half their line
+    /// width, buses and bus entries, and sheet symbols. Text that extends past its anchor is not
+    /// measured. `None` for an empty sheet.
     pub fn drawing_bounds(&self) -> Option<[Point; 2]> {
         let mut bounds: Option<[Point; 2]> = None;
         let mut add = |p: Point| {
@@ -372,6 +379,10 @@ impl Project {
             self.wire_path(wire).into_iter().for_each(&mut add);
         }
         self.net_labels().iter().map(|label| label.at).chain(self.hierarchical_labels().iter().map(|label| label.at)).for_each(&mut add);
+        self.texts().iter().flat_map(|text| text.lines().into_iter().map(|(at, _)| at)).for_each(&mut add);
+        self.graphics().iter().flat_map(|graphic| graphic.extent()).for_each(&mut add);
+        self.buses().iter().flat_map(|bus| bus.points.iter().copied()).for_each(&mut add);
+        self.bus_entries().iter().flat_map(|entry| [entry.at, entry.wire_end()]).for_each(&mut add);
         for block in self.sheet_symbols() {
             let size = self.sheet_symbol_size(block);
             add(block.at);
@@ -395,14 +406,53 @@ pub(crate) fn adopt(mut project: Arc<Project>) -> Arc<Project> {
         .zip(project.sheets())
         .map(|(sheet, info)| sheet.page.unwrap_or_else(|| Page::around(project.for_sheet(info.target).and_then(|sheet| sheet.drawing_bounds()))))
         .collect();
+    let before = (!project.net_registry.records.is_empty()).then(|| project.clone());
     let candidate = Arc::make_mut(&mut project);
     for (sheet, page) in Arc::make_mut(&mut candidate.sheets).iter_mut().zip(pages) {
         sheet.page = Some(page);
+    }
+    if let Some(before) = before {
+        candidate.carry_net_proof_after_paper_adoption(&before);
     }
     project
 }
 
 impl Session {
+    /// Add `off_sheet` to an object reply when a symbol-placing command (`schematic.place_symbol`,
+    /// `schematic.place_resistor`, `schematic.place_unit`, `schematic.place_part`) put its center
+    /// outside the paper of the sheet it addressed: `sheet` when given, else the only sheet, as
+    /// [`Project::resolve_sheet`] resolves it for the placement. With `units`, only the anchor (`x_nm`, `y_nm`) is checked. The edit is kept: this only tells the caller where the paper lies, because
+    /// sheet coordinates have no top-left origin and an agent may assume one. Other commands and
+    /// replies are unchanged.
+    pub(crate) fn attach_off_sheet(&self, id: &str, params: &Value, reply: &mut Value) {
+        if !matches!(id, crate::PLACE_SYMBOL | crate::PLACE_RESISTOR | crate::PLACE_UNIT | crate::part_instances::PLACE_PART) {
+            return;
+        }
+        let page = self.project.as_ref().and_then(|project| {
+            let target = project.resolve_sheet(params["sheet"].as_str()).ok()?;
+            let index = project.sheets().position(|sheet| sheet.target == target)?;
+            project.sheets.get(index)?.page()
+        });
+        let (Some(x_nm), Some(y_nm), Some(page)) = (params["x_nm"].as_i64(), params["y_nm"].as_i64(), page) else {
+            return;
+        };
+        let [top_left, bottom_right] = page.corners();
+        if (top_left.x_nm..=bottom_right.x_nm).contains(&x_nm) && (top_left.y_nm..=bottom_right.y_nm).contains(&y_nm) {
+            return;
+        }
+        if let Some(fields) = reply.as_object_mut() {
+            fields.insert(
+                "off_sheet".into(),
+                json!({
+                    "x_nm": x_nm,
+                    "y_nm": y_nm,
+                    "paper": {"top_left_nm": [top_left.x_nm, top_left.y_nm], "bottom_right_nm": [bottom_right.x_nm, bottom_right.y_nm]},
+                    "message": "The symbol was placed outside the sheet's paper. Sheet coordinates have no top-left origin: x_nm and y_nm are absolute, and the paper's top-left corner is paper.top_left_nm. Move it with schematic.move_symbol, or read the sheet's page.at_nm from inspect_project.",
+                }),
+            );
+        }
+    }
+
     /// Change one sheet's paper as one undo step. Without `at` the top-left corner stays put, so
     /// the drawing keeps its place on the paper. Setting the current paper changes nothing.
     pub(crate) fn set_page(&mut self, params: &Value) -> Result<(), CommandError> {
