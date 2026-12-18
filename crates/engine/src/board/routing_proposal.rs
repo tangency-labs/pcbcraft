@@ -534,10 +534,14 @@ impl Session {
         proposal: &RoutingProposal,
         transform: impl FnOnce(&mut Project),
     ) -> Result<ProposalApplyReport, CommandError> {
-        self.apply_routing_proposal_inner(proposal, || {}, |mut prepared| {
-            transform(Arc::make_mut(&mut prepared.snapshot));
-            prepared
-        })
+        self.apply_routing_proposal_inner(
+            proposal,
+            || {},
+            |mut prepared| {
+                transform(Arc::make_mut(&mut prepared.snapshot));
+                prepared
+            },
+        )
     }
 
     fn apply_routing_proposal_inner(

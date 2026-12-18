@@ -1407,9 +1407,8 @@ fn census_gate_proves_existing_copper_untouched_across_apply_undo_redo_and_reope
 
     // Save and reopen preserves the exact accepted census and refuses replaying the old proposal.
     let saved = encode_documents(fixture.session.snapshot().unwrap()).unwrap();
-    let decoded = decode_documents(&saved).unwrap();
     let mut reopened = Session::default();
-    reopened.open_snapshot(Arc::new(decoded.project));
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
     let reopened_census = reopened.snapshot_census(target).unwrap().census;
     assert_eq!(reopened_census.by_kind, applied.census.after.by_kind);
     assert_eq!(reopened_census.by_layer, applied.census.after.by_layer);

@@ -175,10 +175,7 @@ impl BoardCensusCapture {
             if !proposed_track_ids.insert(track.id) {
                 return Err(CommandError::Unavailable("Census gate refused apply: duplicate proposed track identity.".into()));
             }
-            if self.existing_track_ids.contains(&track.id)
-                || self.existing_via_ids.contains(&track.id)
-                || self.existing_arc_ids.contains(&track.id)
-            {
+            if self.existing_track_ids.contains(&track.id) || self.existing_via_ids.contains(&track.id) || self.existing_arc_ids.contains(&track.id) {
                 return Err(CommandError::Unavailable("Census gate refused apply: proposed track overwrites existing copper identity.".into()));
             }
         }
@@ -284,8 +281,7 @@ impl BoardCensusCapture {
         if after.census.unresolved.pads != self.census.unresolved.pads || after.census.unresolved.zones != self.census.unresolved.zones {
             return Err(CommandError::Unavailable("Census gate refused apply: unresolved pad or zone counts changed.".into()));
         }
-        let total_net_tracks: usize =
-            after.census.by_net.values().map(|counts| counts.tracks).sum::<usize>() + after.census.unresolved.tracks;
+        let total_net_tracks: usize = after.census.by_net.values().map(|counts| counts.tracks).sum::<usize>() + after.census.unresolved.tracks;
         let total_net_vias: usize = after.census.by_net.values().map(|counts| counts.vias).sum::<usize>() + after.census.unresolved.vias;
         if total_net_tracks != expected_by_kind.tracks || total_net_vias != expected_by_kind.vias {
             return Err(CommandError::Unavailable("Census gate refused apply: net copper totals disagree with kind counts.".into()));
