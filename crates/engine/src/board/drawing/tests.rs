@@ -1232,11 +1232,12 @@ fn selected_line_beside_a_shared_arc_vertex_is_a_simple_loop() {
     let center = Point { x_nm: -400 * MM, y_nm: -400 * MM };
     let arcs = json!([{"edge":0,"center":center,"direction":"counterclockwise"}]);
     s.apply(SET_DRAWING, &json!({"drawing":ids[2],"points":points,"closed":false,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    let ring = [p, u, e].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
     let revision = s.revision();
     for dry_run in [true, false] {
         let params = json!({"drawings":ids,"expected_revision":revision,"dry_run":dry_run});
         let result = s.execute(SET_OUTLINE_FROM_DRAWINGS, &params).unwrap();
-        assert_eq!(result["outline_from_drawings"]["loops"], json!([[p, u, e].map(|(x_nm, y_nm)| Point { x_nm, y_nm })]));
+        assert_eq!(result["outline_from_drawings"]["loops"], json!([ring]));
         assert_eq!(result["outline_from_drawings"]["arcs"], json!([[{"edge":2,"center":center,"direction":"counterclockwise"}]]));
     }
     assert_eq!(s.revision(), revision + 1);
