@@ -68,7 +68,7 @@ pub use board::assembly::variants::{
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION};
 pub use board::drc::CHECK_DESIGN;
-pub use board::fabrication::EXPORT_FABRICATION;
+pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
@@ -6805,6 +6805,16 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: INSPECT_PAD_OPENINGS,
+        title: "Inspect Pad Openings",
+        summary: "Inspect a pad's mask and paste openings. Reports provenance, geometry, area and paste coverage for one board side. Edits nothing.",
+        params: &[
+            BOARD,
+            Param { name: "target", required: true, summary: "Placed footprint ID and physical pad number", kind: ParamKind::PadAddress },
+            Param { name: "side", required: true, summary: "Physical board side: front or back", kind: ParamKind::BoardSide },
+        ],
+    },
+    Command {
         id: netlist::EXPORT_BOARD_NETLIST,
         title: "Export Board Netlist",
         summary: "Generate the board's accepted components, packages, terminal pads and nets as versioned JSON. Unapplied connectivity changes are reported as findings; reference and value follow the live component. Edits nothing; execute returns the file's name and text and any findings.",
@@ -8612,6 +8622,7 @@ impl Session {
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
+            | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
@@ -9028,6 +9039,10 @@ impl Session {
         if id == EXPORT_FABRICATION {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"fabrication":self.fabrication_report(params)?}));
+        }
+        if id == INSPECT_PAD_OPENINGS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"openings":self.pad_opening_report(params)?}));
         }
         if id == EXPORT_ASSEMBLY {
             self.validate_project_command(id, params)?;
@@ -9879,6 +9894,7 @@ impl Session {
                     | CHECK_ASSEMBLY
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
+                    | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
@@ -9997,6 +10013,7 @@ impl Session {
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
+                | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
@@ -10636,6 +10653,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            INSPECT_PAD_OPENINGS => {
+                self.pad_opening_report(params)?;
             }
             EXPORT_ASSEMBLY => {
                 self.export_assembly(params)?;

@@ -48,10 +48,24 @@ pub fn deferred_preview_painter(painter: &Painter) -> Painter {
     painter
 }
 
+/// Resolved airwire stroke colour: a custom class colour drawn semi-transparent behind copper,
+/// or the canvas scheme's default ratsnest colour when no class override applies.
+pub fn airwire_color(custom: Option<Color32>) -> Color32 {
+    match custom {
+        Some(color) => color.gamma_multiply(0.75),
+        None => canvas_scheme::active().ratsnest.gamma_multiply(0.55),
+    }
+}
+
 /// Paint an accepted logical connection behind copper without suggesting routed geometry, in the
 /// canvas scheme's ratsnest colour drawn see-through.
 pub fn airwire(p: &Painter, from: Pos2, to: Pos2) {
-    p.line_segment([from, to], Stroke::new(1., canvas_scheme::active().ratsnest.gamma_multiply(0.55)));
+    airwire_with_color(p, from, to, None);
+}
+
+/// Paint an accepted logical connection behind copper with an optional per-net-class colour.
+pub fn airwire_with_color(p: &Painter, from: Pos2, to: Pos2, color: Option<Color32>) {
+    p.line_segment([from, to], Stroke::new(1., airwire_color(color)));
 }
 
 /// Emphasize an existing unrouted connection belonging to the selected reference's component.
@@ -1119,6 +1133,12 @@ pub fn layer_visibility(ui: &mut egui::Ui, name: &str, visible: bool) -> egui::R
 /// the view's ratsnest filter through its shared handler.
 pub fn ratsnest_net_visibility(ui: &mut egui::Ui, net: &str, visible: bool) -> egui::Response {
     visibility(ui, &format!("ratsnest for {net}"), visible)
+}
+
+/// The eye toggle for one net class's airwires: open when drawn, crossed out when hidden.
+/// Its accessible name is "Show ratsnest for class CLASS".
+pub fn ratsnest_class_visibility(ui: &mut egui::Ui, class: &str, visible: bool) -> egui::Response {
+    visibility(ui, &format!("ratsnest for class {class}"), visible)
 }
 
 /// Shared eye toggle for authored field visibility and canvas layers, with explicit accessibility.
