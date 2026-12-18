@@ -60,6 +60,19 @@ pub(super) struct Editors {
 }
 /// Generated reference strokes in footprint coordinates, shared between frames.
 type ReferencePaths = std::sync::Arc<[Vec<pcbcraft_engine::schematic::Point>]>;
+/// Approval is specific to the draft, project revision and lost contacts shown to the user.
+#[derive(Debug)]
+pub(super) struct LooseEndReview {
+    document: u64,
+    draft_revision: u64,
+    project_revision: u64,
+    rows: Vec<String>,
+}
+
+fn live_instance(project: &pcbcraft_engine::Project, address: &str) -> bool {
+    project.components().any(|component| component.id() == address)
+}
+
 /// Remembered project part instance when a footprint draft was forked from the layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalTarget {
@@ -915,7 +928,7 @@ impl PcbApp {
                 let target = self.views.active.board.target.or_else(|| project.board_target()).and_then(|target| {
                     let id = self.views.active.board.selection.iter().next()?;
                     let footprint = project.board_view(target)?.footprint(id)?;
-                    (!footprint.component.is_empty()).then(|| LocalTarget {
+                    live_instance(&project, &footprint.component).then(|| LocalTarget {
                         project: project.id(),
                         part_instance: footprint.component,
                         reference: footprint.reference.into_owned(),
@@ -1000,7 +1013,9 @@ impl PcbApp {
             && self.library_editors.documents.get(&id).is_some_and(|doc| {
                 !doc.pending_any()
                     && doc.session.snapshot().kind == Kind::Footprint
-                    && doc.local_target.as_ref().is_some_and(|target| self.session.project().is_some_and(|project| project.id() == target.project))
+                    && doc.local_target.as_ref().is_some_and(|target| {
+                        self.session.project().is_some_and(|project| project.id() == target.project && live_instance(project, &target.part_instance))
+                    })
             })
     }
 
@@ -1008,6 +1023,40 @@ impl PcbApp {
     /// to Layout, even in a detached window. Keep drafts with unconfirmed publications open for
     /// verification. On desktop, report the committed edit's duration to recovery scheduling.
     pub(super) fn apply_local_footprint_document(&mut self, ctx: &Context, id: u64, expected_revision: Option<u64>) -> Result<(), String> {
+        self.review_local_footprint(ctx, id, expected_revision, None)
+    }
+
+    pub(super) fn loose_end_dialog(&mut self, ctx: &Context, review: LooseEndReview) {
+        let (mut apply, mut cancel) = (false, false);
+        let dismissed = shell::dialog(ctx, "local_footprint", "Review loose ends", |ui| {
+            ui.label("These connections will be lost. The copper will not move with the pads.");
+            egui::ScrollArea::both().max_height(300.).show(ui, |ui| {
+                for row in &review.rows {
+                    ui.label(row);
+                }
+            });
+            ui.horizontal(|ui| {
+                apply =
+                    pcbcraft_chrome::controls::named_button(ui, true, "Apply anyway", crate::dialog_target!("local_footprint", "apply")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("local_footprint", "cancel")).clicked();
+            });
+        });
+        if apply {
+            if let Err(error) = self.review_local_footprint(ctx, review.document, Some(review.draft_revision), Some(&review)) {
+                self.message = Some(error);
+            }
+        } else if !(cancel || dismissed) {
+            self.dialog = Dialog::LocalFootprint(review);
+        }
+    }
+
+    fn review_local_footprint(
+        &mut self,
+        ctx: &Context,
+        id: u64,
+        expected_revision: Option<u64>,
+        confirmed: Option<&LooseEndReview>,
+    ) -> Result<(), String> {
         if !matches!(self.dialog, Dialog::None) {
             return Err("Finish the active dialog before applying a local footprint variant.".into());
         }
@@ -1063,6 +1112,30 @@ impl PcbApp {
             "item": item,
             "expected_revision": revision,
         });
+        let preview = self.session.execute(pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;
+        let mut rows = Vec::new();
+        for pad in preview["delta"]["pads"].as_array().into_iter().flatten() {
+            for end in pad["loose_ends"].as_array().into_iter().flatten() {
+                rows.push(format!(
+                    "Pad {}: {} {} at ({}, {}) nm",
+                    pad["number"].as_str().unwrap_or_default(),
+                    end["kind"].as_str().unwrap_or_default(),
+                    end["id"].as_str().unwrap_or_default(),
+                    end["at"]["x_nm"],
+                    end["at"]["y_nm"]
+                ));
+            }
+        }
+        if let Some(review) = confirmed {
+            if revision != review.project_revision || rows != review.rows {
+                return Err("The project changed. Apply again to review the current connections.".into());
+            }
+        } else if !rows.is_empty() {
+            self.dialog =
+                Dialog::LocalFootprint(LooseEndReview { document: id, draft_revision: doc.session.revision(), project_revision: revision, rows });
+            self.repaint_editors(ctx);
+            return Ok(());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let started = std::time::Instant::now();
         let applied = self.session.execute(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;

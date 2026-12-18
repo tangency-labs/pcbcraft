@@ -232,6 +232,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Rules(_) => ("rules", Some("Rules"), fixed(dialog_target!("rules", "cancel"))),
         Dialog::Pairs(_) => ("differential_pairs", Some("Differential pairs"), fixed(dialog_target!("differential_pairs", "cancel"))),
         Dialog::EditFields(_) => ("symbol_properties", None, fixed("edit_fields:cancel")),
+        Dialog::LocalFootprint(_) => ("local_footprint", Some("Review loose ends"), fixed(dialog_target!("local_footprint", "cancel"))),
         Dialog::LibraryClose(id) => (
             "library_close",
             Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }),
@@ -437,6 +438,7 @@ mod tests {
             | Dialog::EditFields(_)
             | Dialog::LibraryArray(_)
             | Dialog::LibraryCourtyard(_)
+            | Dialog::LocalFootprint(_)
             | Dialog::LibraryPinRemap(_)
             | Dialog::LibraryPinTable(_)
             | Dialog::LibraryPinList(_)

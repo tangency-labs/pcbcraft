@@ -354,6 +354,13 @@ draft stays open. Renaming the instance does not invalidate the copy.
 If this draft has an unconfirmed external publication, use **Publish** again to
 verify the captured revision before applying the draft to the part instance.
 
+If the part instance was deleted but its footprint is still on the board pending
+**Update PCB**, you can edit a copy but cannot apply it to the deleted instance.
+The editor previews the change before applying. If pads will lose contact with
+routing, review the listed loose ends and choose **Apply anyway** to leave that
+copper disconnected or **Cancel** to keep editing. Preview and Apply both refuse
+changes that exceed the project's document limit.
+
 On success, **Apply to part instance** closes the draft and leaves Home,
 returning to the original Layout pane even if it is detached. If that pane
 closed, the editor prefers a surviving Layout pane, then a pane showing the

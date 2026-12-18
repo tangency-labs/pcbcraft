@@ -16,7 +16,7 @@ use uuid::Uuid;
 // This is a reply budget, not a board capacity. Each compact endpoint row uses less than
 // 256 bytes; the two definitions together contribute at most 256 lands (each with up to
 // 64 layer IDs). That leaves headroom for metadata and the MCP JSON text wrapper.
-const MAX_LOOSE_ENDS: usize = 10_240;
+pub(crate) const MAX_LOOSE_ENDS: usize = 10_240;
 
 /// Deterministic pad rows with no inferred mapping for added or removed identifiers.
 #[derive(Serialize)]

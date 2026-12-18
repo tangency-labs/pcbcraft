@@ -155,7 +155,13 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     };
 
     let delta = if let Some(placement) = placement {
-        let comparison = footprint_delta::compare(&project.board, placement, &pinned, &derived, None)?;
+        let comparison = footprint_delta::compare(&project.board, placement, &pinned, &derived, None).map_err(|error| match error {
+            CommandError::CapExceeded(_) => CommandError::CapExceeded(format!(
+                "The {} loose-end row limit was exceeded. Restore pad contacts or reroute affected copper before retrying; no partial report was returned.",
+                footprint_delta::MAX_LOOSE_ENDS
+            )),
+            other => other,
+        })?;
         Some(serde_json::to_value(comparison).map_err(|error| CommandError::InvalidParams(error.to_string()))?)
     } else {
         None
@@ -169,17 +175,6 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     next_assignment.library = derived.library.clone();
     next_assignment.definition = derived.id.clone();
     next_assignment.definition_revision = derived.revision;
-
-    let mut closure = crate::persistence::Documents::new();
-    if let Some(next_selection) = &derived_selection {
-        let mut encoding = crate::part_instances::storage::DependencyEncoding::default();
-        let mut footprint_steps = BTreeSet::new();
-        while !encoding.step(next_selection, &project.asset_payloads, &mut closure, &mut footprint_steps).map_err(CommandError::InvalidParams)? {}
-    } else {
-        let path = format!("library/footprints/{}/{}.r{}.json", derived.library, derived.id, derived.revision);
-        let bytes = crate::board::definition::write_saved(&derived).map_err(CommandError::InvalidParams)?;
-        crate::part_instances::storage::insert(&mut closure, path, bytes).map_err(CommandError::InvalidParams)?;
-    }
 
     let mut candidate = project.clone();
     if let Some(next_selection) = derived_selection {
@@ -211,6 +206,9 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     }
     crate::part_instances::storage::validate_project(&candidate).map_err(CommandError::InvalidParams)?;
     Inventory::from_project(&candidate).map_err(CommandError::InvalidParams)?;
+    // Count the actual saved set, including shared definitions, baseline pins and retained assets.
+    // The encoder also validates the derived dependency closure and collects its STEP references.
+    crate::persistence::encode_documents(Arc::new(candidate.clone())).map_err(CommandError::InvalidParams)?;
 
     if apply {
         session.change(candidate)?;

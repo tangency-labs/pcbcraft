@@ -3482,6 +3482,7 @@ fn apply_local_footprint_restores_board_camera_and_hidden_layers_after_schematic
 /// Returning to a layout view that opened an auxiliary overlay (Manufacturing or 3D Render) or
 /// Home while the footprint draft was open must clear those overlays through `EditorView::switch`
 /// and show the board layout again without losing board layer visibility.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn apply_local_footprint_clears_auxiliary_overlays_on_return_view() {
     let mut app = PcbApp::default();
@@ -3607,6 +3608,75 @@ fn two_local_footprint_drafts() -> (PcbApp, Context, u64, u64) {
     let second_doc = app.library_editors.active.unwrap();
     assert_ne!(first_doc, second_doc);
     (app, ctx, first_doc, second_doc)
+}
+
+/// An accepted baseline retains the old placement until Update PCB, not its deleted component.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn local_footprint_requires_a_live_component_before_and_after_fork() {
+    let (mut app, ctx, _, id) = two_local_footprint_drafts();
+    let view = app.library_editors.documents[&id].local_target.as_ref().unwrap().return_view;
+    let symbol = app.session.project().unwrap().symbols().last().unwrap().id();
+    app.session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":app.session.revision()})).unwrap();
+    assert!(app.can_apply_local_footprint(id));
+    app.session.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":app.session.revision()})).unwrap();
+    assert!(!app.can_apply_local_footprint(id));
+    let footprint = app.session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().id;
+    app.run_window_command(&ctx, "app.library_focus", &json!({})).unwrap();
+    app.run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[footprint]})).unwrap();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":view.0})).unwrap();
+    let copy = app.library_editors.active.unwrap();
+    assert!(app.library_editors.documents[&copy].local_target.is_none());
+    assert!(!app.can_apply_local_footprint(copy));
+}
+
+/// Moving a connected pad leaves the draft open until the displayed loss is approved.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn local_footprint_loose_ends_require_confirmation() {
+    let (mut app, ctx, _, id) = two_local_footprint_drafts();
+    let (object, mut pad) = app.library_editors.documents[&id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pad { pad } if pad.number == "1" => Some((id, pad.clone())),
+            _ => None,
+        })
+        .unwrap();
+    app.session
+        .apply(
+            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+            &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":app.session.revision()}),
+        )
+        .unwrap();
+    let top = app.session.project().unwrap().boards().next().unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id;
+    let mut end = pad.center;
+    end.y_nm -= 3_000_000;
+    app.session
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"layer":top,"width_nm":100_000,"points":[pad.center,end],"expected_revision":app.session.revision()}),
+        )
+        .unwrap();
+    pad.center.y_nm += 3_000_000;
+    let revision = app.library_editors.documents[&id].session.revision();
+    app.library_editors.edit(id, revision, Action::Replace { object, primitive: pcbcraft_engine::authoring::Primitive::Pad { pad } }).unwrap();
+    let before = app.session.snapshot().unwrap();
+    for confirm in [false, true] {
+        app.apply_local_footprint_document(&ctx, id, None).unwrap();
+        let Dialog::LocalFootprint(review) = std::mem::take(&mut app.dialog) else { panic!("missing loose-end review") };
+        assert_eq!(review.rows.len(), 1);
+        assert!(review.rows[0].contains("Pad 1:"));
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert!(app.library_editors.documents.contains_key(&id));
+        if confirm {
+            app.review_local_footprint(&ctx, id, Some(review.draft_revision), Some(&review)).unwrap();
+        }
+    }
+    assert!(!app.library_editors.documents.contains_key(&id));
+    assert!(!Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
 }
 
 /// Local Apply must leave an uncertain external publication verifiable. Only the other draft can

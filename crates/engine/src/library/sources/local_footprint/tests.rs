@@ -757,6 +757,77 @@ fn configured_connector_board() -> (Session, String, uuid::Uuid) {
     (session, first, front)
 }
 
+/// Both local commands need a complete report and neither accepts a pad filter.
+#[test]
+fn local_footprint_dense_contacts_offer_supported_recovery() {
+    let (mut session, first, front) = configured_connector_board();
+    let mut draft = forked_widened_footprint(&session, &first, 0);
+    let pad = draft
+        .objects
+        .values_mut()
+        .find_map(|primitive| match primitive {
+            Primitive::Pad { pad } if pad.number == "1" => Some(pad),
+            _ => None,
+        })
+        .unwrap();
+    let center = pad.center;
+    pad.center.y_nm += 3_000_000;
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).tracks = (1..=5121_u32)
+        .map(|i| crate::board::track::Track {
+            id: uuid::Uuid::from_u128(u128::from(i)),
+            locked: false,
+            layer: front,
+            width_nm: 100_000,
+            start: center,
+            end: crate::schematic::Point { x_nm: center.x_nm + i64::from(i), ..center },
+        })
+        .collect();
+    let before = session.snapshot().unwrap();
+    let params = json!({"part_instance":first,"item":draft,"expected_revision":session.revision()});
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let err = session.execute(command, &params).unwrap_err();
+        assert!(
+            matches!(&err, CommandError::CapExceeded(msg) if msg.contains("10240") && msg.contains("reroute") && !msg.contains("pad parameter")),
+            "{err}"
+        );
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+}
+
+/// With another instance retaining the original footprint, the new pin costs exactly one document.
+#[test]
+fn local_footprint_respects_saved_document_limit() {
+    use crate::persistence::{MAX_DOCUMENTS, assets};
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 20_000_000] {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let id = session.project().unwrap().components().last().unwrap().id();
+        session.apply(ASSIGN_FOOTPRINT, &json!({"component":id,"library":"basic-components","definition":"resistor-0603","definition_revision":4,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()})).unwrap();
+        session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":id,"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let id = session.project().unwrap().components().next().unwrap().id();
+    let draft = forked_widened_footprint(&session, &id, 250_000);
+    let params = json!({"part_instance":id,"item":draft,"expected_revision":session.revision()});
+    let count = encode_documents(session.snapshot().unwrap()).unwrap().len();
+    let payloads = Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).asset_payloads);
+    for i in count..MAX_DOCUMENTS {
+        assets::store(payloads, i.to_le_bytes().to_vec()).unwrap();
+    }
+    let before = session.snapshot().unwrap();
+    assert_eq!(encode_documents(before.clone()).unwrap().len(), MAX_DOCUMENTS);
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let err = session.execute(command, &params).unwrap_err();
+        assert!(err.to_string().contains("document count"), "{err}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).asset_payloads).pop_first();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap().len(), MAX_DOCUMENTS - 1);
+    session.execute(PREVIEW_LOCAL_FOOTPRINT, &params).unwrap();
+    session.execute(APPLY_LOCAL_FOOTPRINT, &params).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap().len(), MAX_DOCUMENTS);
+}
+
 /// An unrelated circular track stays in place across preview, the one-step footprint edit and Undo.
 #[test]
 fn preview_and_apply_preserve_an_unrelated_arc() {
