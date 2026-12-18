@@ -1933,3 +1933,6 @@ pub use incremental_copper::CopperCheck;
 
 mod incremental_placement;
 pub use incremental_placement::{PlacementCheck, PlacementReuse};
+
+#[cfg(test)]
+mod live_equivalence_tests;
