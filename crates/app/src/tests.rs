@@ -1764,7 +1764,7 @@ fn preferences_restore_defaults_for_the_open_page() {
 fn preferences_list_pages_by_group_under_a_title_bar_search() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    let tops: Vec<f32> = ["Appearance", "Views", "Schematic", "Libraries", "Saving", "Navigation", "Shortcuts", "AI"]
+    let tops: Vec<f32> = ["Appearance", "Views", "Schematic", "PCB Editor", "Libraries", "Saving", "Navigation", "Shortcuts", "AI"]
         .into_iter()
         .map(|page| harness.get_by_role_and_label(egui::accesskit::Role::Button, page).rect().top())
         .collect();
@@ -1773,7 +1773,7 @@ fn preferences_list_pages_by_group_under_a_title_bar_search() {
     // first page of its group (Work, Input, Extend), and pages within a group sit one row apart.
     let row = tops[1] - tops[0];
     for (index, gap) in tops.windows(2).map(|pair| pair[1] - pair[0]).enumerate().skip(1) {
-        let heading = [1, 4, 6].contains(&index);
+        let heading = [1, 5, 7].contains(&index);
         assert_eq!(gap > row + 4.0, heading, "gap above {} in {tops:?}", index + 1);
     }
     let search = harness.get_by_label("Search preferences").rect();
