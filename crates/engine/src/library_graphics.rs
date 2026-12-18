@@ -127,6 +127,7 @@ impl Graphic {
                     text_height_nm: *height_nm,
                     stroke_width_nm: self.stroke_nm.min(*height_nm / 3).max(1),
                     pad_clearance_nm: 0,
+                    ..Default::default()
                 };
                 let mut paths = crate::board::silkscreen::lettering(text, 0, style);
                 let left = paths.iter().flatten().map(|p| p.x_nm).min().unwrap_or(0);

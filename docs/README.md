@@ -47,7 +47,7 @@ before treating an older plan as implemented behavior.
 | Sheet hierarchy and interfaces | [Hierarchical sheets](schematic/hierarchical-sheets.md) |
 | Show the other pages of a signal beside its labels | [Page references](schematic/page-references.md) |
 | Review reference designators | [Schematic annotation preview](schematic/annotation.md) |
-| Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) |
+| Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) · [Reusable schematic blocks](schematic/reusable-blocks.md) |
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |
 | Redraw selected wires around obstacles | [Wire cleanup](schematic/wire-cleanup.md) |
 | Line up or space out symbols with their wiring | [Align and distribute symbols](schematic/align-distribute.md) |

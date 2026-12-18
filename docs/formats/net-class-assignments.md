@@ -113,11 +113,13 @@ contributions plus original assignment sources. An explicit complete-set edit ca
 resolve the choice. Identity ambiguity is separate: resolving it adopts the
 selected branch's current assignments, including edits made after the split.
 
-Removing a referenced definition with `net_classes.remove` is refused, including
-references retained in historical records. An optional `rebind` UUID replaces
-every current and historical reference with a different existing class and
-removes the old definition atomically. Undo/Redo restores the exact definitions,
-bindings, origins and identities.
+`net_classes.remove` refuses to remove a class with current or retained net
+assignments unless an optional `rebind` UUID names a different existing class.
+With `rebind`, those assignments are moved to that class and the old definition
+is removed atomically. It does not rewrite `clearance_to`: removal is refused
+even with `rebind` if another class names the old class in a
+[class-to-class clearance entry](net-classes.md#class-to-class-clearance).
+Undo/Redo restores the exact definitions, bindings, origins and identities.
 
 ## Storage and consumer boundary
 
