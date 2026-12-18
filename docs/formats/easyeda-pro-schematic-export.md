@@ -51,10 +51,9 @@ ten `SCH_PAGE` documents, 65 `SYMBOL` documents, their `DEVICE`/`FOOTPRINT` docu
 `BLOB` document. Shapes below are copied from those rows; ids and values are synthetic.
 
 - **Units and axes.** An A4 frame symbol is 1170 x 825 units (297 x 210 mm), so one unit
-  is 0.01 inch (0.254 mm) and a 2.54 mm pin pitch is 10 units. Y grows downward: a sheet
-  frame spans y = 0 down to -825 with its title block near y = 0 to -190 drawn at the
-  bottom of the sheet only because the frame origin is its lower left corner, and pin 1 of
-  a header symbol sits at the most negative y. Sheet coordinates are the component position
+  is 0.01 inch (0.254 mm) and a 2.54 mm pin pitch is 10 units. The Y direction is **not yet confirmed**: a sheet frame spans y = 0 to -825 and its
+  title block sits at y = -190 to -10, so the sign of "up" depends on which corner the frame
+  origin is; a rendered screenshot of the same sheet is needed. Sheet coordinates are the component position
   plus the symbol coordinate with no extra inversion (pin tip at 525,-510 for a header at
   540,-510 whose pin is at -15,0).
 - **`SCH`**: `DOCHEAD`, one `META` (`title`, `source`, `board`, `zIndex`) and `RULE` rows.
@@ -90,8 +89,9 @@ ten `SCH_PAGE` documents, 65 `SYMBOL` documents, their `DEVICE`/`FOOTPRINT` docu
 2. How ticket numbering, `ELE_PLACEHOLDER` `max` values and `firstTicket` must be assigned
    when writing rows from scratch.
 3. Whether `DEVICE` documents need a footprint, and what the minimal `DEVICE` `META` is.
-4. Where bus, bus-entry, no-connect and junction markers appear; the sample has no bus.
-5. Fidelity: which native objects (hierarchy, multi-unit parts, simulation setup) must be
+4. Y direction of sheet coordinates (see above).
+5. Where bus, bus-entry, no-connect and junction markers appear; the sample has no bus.
+6. Fidelity: which native objects (hierarchy, multi-unit parts, simulation setup) must be
    refused or reported, mirroring the importer's refusal policy.
 
 ## Proposed slice, once the questions are answered
