@@ -49,6 +49,17 @@ pub(super) struct Draft {
     user_layers: Vec<Layer>,
     /// The chosen notes layer; never saved in a recipe.
     notes: Option<Uuid>,
+    /// The board's saved print sets, by ID and name.
+    print_sets: Vec<(Uuid, String)>,
+    /// The print set **Generate print set PDF** draws.
+    print_set: Option<Uuid>,
+}
+
+/// Which single-file output the form asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Document {
+    AssemblyDrawing,
+    PrintSet,
 }
 
 impl Draft {
@@ -120,9 +131,9 @@ fn output_stem(name: &str) -> Result<String, String> {
     output_recipe::file_stem_from_name(name_without_extension)
 }
 
-/// Draw the fields using the existing Craft form and selection controls. Returns whether
-/// **Generate assembly drawing** was clicked; it is enabled only when `idle`.
-fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
+/// Draw the fields using the existing Craft form and selection controls. Returns the document
+/// whose Generate button was clicked; those buttons are enabled only when `idle`.
+fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Document> {
     let mut picked = draft.recipe;
     let recipe_keys: Vec<_> = draft.recipes.iter().map(|entry| entry.id.to_string()).collect();
     let options: Vec<_> = std::iter::once((None, "new", "New recipe"))
@@ -210,12 +221,31 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
         .chain(draft.user_layers.iter().zip(&keys).map(|(layer, key)| (Some(layer.id), key.as_str(), layer.name.as_str())))
         .collect();
     settings::named_choice(ui, "Notes layer", &mut draft.notes, &notes, &format!("{scope}:notes_layer"));
-    let generate = ui.horizontal_wrapped(|ui| {
+    let drawing = ui.horizontal_wrapped(|ui| {
         let clicked = controls::named_button(ui, idle, "Generate assembly drawing", format!("{scope}:assembly_drawing")).clicked();
         ui.label(shell::dim("One PDF page per side with parts"));
         clicked
     });
-    generate.inner
+    ui.separator();
+    ui.label(egui::RichText::new("Print set").strong());
+    if draft.print_sets.is_empty() {
+        ui.label(shell::dim("This board has no saved print sets. Save one with pcb.set_print_set."));
+        return drawing.inner.then_some(Document::AssemblyDrawing);
+    }
+    let keys: Vec<_> = draft.print_sets.iter().map(|(id, _)| id.to_string()).collect();
+    let sets: Vec<_> = draft.print_sets.iter().zip(&keys).map(|((id, name), key)| (Some(*id), key.as_str(), name.as_str())).collect();
+    settings::named_choice(ui, "Print set", &mut draft.print_set, &sets, &format!("{scope}:print_set"));
+    let print = ui.horizontal_wrapped(|ui| {
+        let clicked =
+            controls::named_button(ui, idle && draft.print_set.is_some(), "Generate print set PDF", format!("{scope}:print_set_pdf")).clicked();
+        ui.label(shell::dim("One vector PDF page per saved page"));
+        clicked
+    });
+    if drawing.inner {
+        Some(Document::AssemblyDrawing)
+    } else {
+        print.inner.then_some(Document::PrintSet)
+    }
 }
 
 /// Group the physical board and surface films, keeping both groups reachable in narrow windows.
@@ -307,6 +337,8 @@ impl PcbApp {
         let Some(board) = project.board_view(target) else { return };
         let ordered = crate::board_panels::ordered_layers(board);
         let user_layers = ordered.iter().filter(|layer| layer.purpose == LayerPurpose::User).cloned().collect();
+        let print_sets: Vec<_> =
+            project.print_sets().iter().filter(|set| set.content.board == target.board).map(|set| (set.id, set.content.name.clone())).collect();
         let mut layers: Vec<_> = ordered.into_iter().filter(supports_gerber_layer).collect();
         // Keep copper in stack order and pair front/back for each surface process.
         layers.sort_by_key(|layer| {
@@ -350,6 +382,8 @@ impl PcbApp {
             feedback: None,
             user_layers,
             notes: None,
+            print_set: print_sets.first().map(|(id, _)| *id),
+            print_sets,
         }));
     }
 
@@ -362,14 +396,14 @@ impl PcbApp {
         let stale = self.session.revision() != draft.revision;
         let idle = !stale && !self.fabrication_exports.busy();
         let mut action = shell::FormAction::None;
-        let mut drawing = false;
+        let mut document = None;
         let closing = shell::form_dialog_width(
             ctx,
             "output_setup",
             "Output Setup",
             540.0,
             &mut draft,
-            |ui, draft| drawing = form(ui, draft, idle),
+            |ui, draft| document = form(ui, draft, idle),
             |ui, draft| {
                 let validation = draft.validated_content();
                 let supported = draft.content.units == Units::Mm && draft.content.assembly_profile.is_none();
@@ -401,8 +435,12 @@ impl PcbApp {
         if closing || action == shell::FormAction::Cancel {
             return;
         }
-        if drawing {
-            match self.generate_assembly_drawing(ctx, &draft) {
+        if let Some(document) = document {
+            let generated = match document {
+                Document::AssemblyDrawing => self.generate_assembly_drawing(ctx, &draft),
+                Document::PrintSet => self.generate_print_set(ctx, &draft),
+            };
+            match generated {
                 Ok(()) => return,
                 Err(error) => self.message = Some(error),
             }
@@ -469,6 +507,27 @@ impl PcbApp {
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
         self.fabrication_exports.start_file(ctx, board_outputs::Kind::Drawing, drawing.name, drawing.bytes, directory)?;
+        self.message = None;
+        Ok(())
+    }
+
+    /// Draw the chosen saved print set through `BoardView::print_set`, the function behind the
+    /// `pcb.export_print_set` command, then hand the PDF to the export slot. A refusal, such as
+    /// a page naming a layer the board no longer has, returns the engine's reason; nothing is
+    /// saved or edited.
+    fn generate_print_set(&mut self, ctx: &Context, draft: &Draft) -> Result<(), String> {
+        let project = self.session.project().ok_or("Open a project first.")?;
+        let id = draft.print_set.ok_or("Choose a print set.")?;
+        let set = project
+            .print_sets()
+            .iter()
+            .find(|set| set.id == id && set.content.board == draft.board.board)
+            .ok_or("The print set is no longer saved for this board.")?;
+        let board = project.board_view(draft.board).ok_or("The board is no longer available.")?;
+        let printed = board.print_set(set).map_err(|error| error.to_string())?;
+        let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+        self.file_notice = None;
+        self.fabrication_exports.start_file(ctx, board_outputs::Kind::PrintSet, printed.name, printed.bytes, directory)?;
         self.message = None;
         Ok(())
     }

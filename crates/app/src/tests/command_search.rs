@@ -558,6 +558,25 @@ fn command_search_saves_drawing_and_bom_bytes_with_the_requested_options() {
     }
 }
 
+/// Command search runs `pcb.export_print_set` for a saved set and saves the command's PDF.
+#[test]
+fn command_search_saves_the_print_set_pdf() {
+    use base64::Engine as _;
+    let mut h = super::board_views::board_harness();
+    super::manufacturing::assembly_drawing_board(&mut h, true);
+    let set = super::manufacturing::save_print_set(&mut h, None);
+    let params = json!({"print_set":set});
+    let id = pcbcraft_engine::EXPORT_PRINT_SET;
+    let reply = h.state_mut().session.execute(id, &params).unwrap();
+    let expected = base64::engine::general_purpose::STANDARD.decode(reply["file"]["contents"].as_str().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    run_export(&mut h, id, &params);
+    let (name, bytes) = h.state().fabrication_exports.captured_file.as_ref().unwrap();
+    assert_eq!(name, reply["file"]["name"].as_str().unwrap());
+    assert_eq!(bytes, &expected);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 #[test]
 fn command_search_saves_board_archives_without_editing() {
     for id in [pcbcraft_engine::EXPORT_FABRICATION, pcbcraft_engine::EXPORT_ASSEMBLY] {

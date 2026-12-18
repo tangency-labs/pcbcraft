@@ -134,7 +134,9 @@ when a sheet has a saved Simulation setup, `pcbcraft-project/75` while a net cla
 [thermal settings](net-classes.md#class-thermal-settings), with every earlier record optional, or
 `pcbcraft-project/78` while the project shows
 [page references](../schematic/page-references.md), with the thermal settings optional too and a
-required `page_references` object holding `limit`, 1 to 20),
+required `page_references` object holding `limit`, 1 to 20, or `pcbcraft-project/81` while the
+project has saved [print sets](#print-sets), with every project/78 record optional, page
+references included, and a required nonempty `print_sets` list),
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
@@ -982,6 +984,21 @@ runs a saved recipe when given its UUID in the optional `recipe` parameter
 through a [captured recipe run](../design/multiboard-assembly-and-outputs.md#captured-fabrication-recipe-runs).
 Running a recipe does not change this format: export paths, generated files,
 run records and release records are separate from the recipe.
+
+### Print sets
+
+Saved [print sets](../manufacturing/print-sets.md) are stored in `print_sets`, written
+after `output_recipes`: a nonempty array of at most 32 `{id, content}` records, one per
+line in print set UUID order. `pcbcraft-project/81` is project/78 with every record
+optional, `page_references` included, plus the required `print_sets` array; earlier
+project formats refuse the field, so an older release reports the file as newer.
+IDs must be unique and non-nil, and every set's `board` must be the registered board.
+`content` follows the [print set fields](../manufacturing/print-sets.md#saving-a-print-set);
+unknown members and null values inside a record are refused. Layer UUIDs record intent
+and are not resolved when the project is read. With no print sets, a save omits the
+field and writes the format the other records select, with unchanged bytes. The
+diagnostic single-file writer and the schematic block clipboard refuse print sets
+rather than losing them.
 
 ### Assembly profiles and stack fields
 

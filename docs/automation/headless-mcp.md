@@ -169,6 +169,8 @@ courtyards pass. When unsupported courtyard geometry (circles, arcs, open paths)
 the finding by bounds, its message says the comparison is conservative.
 
 See [fabrication through MCP](../manufacturing/fabrication-mcp.md) for board output.
+`pcb.set_print_set` saves a named list of board layer pages and `pcb.export_print_set` draws one
+as a vector PDF; see [print sets](../manufacturing/print-sets.md).
 
 `project.export_netlist` generates the project's netlist without editing it;
 `execute` returns `netlist.files`, one `<project name>-netlist.json` (the project name made portable as for the

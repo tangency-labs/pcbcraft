@@ -45,6 +45,8 @@ pub(super) enum Kind {
     Drawing,
     /// The schematic PDF from the File menu.
     Schematic,
+    /// One saved print set PDF from Output Setup.
+    PrintSet,
 }
 
 impl Kind {
@@ -56,6 +58,7 @@ impl Kind {
             Self::Bom => "BOM file",
             Self::Drawing => "assembly drawing",
             Self::Schematic => "schematic PDF",
+            Self::PrintSet => "print set PDF",
         }
     }
 
@@ -67,6 +70,7 @@ impl Kind {
             Self::Bom => "BOM export",
             Self::Drawing => "assembly drawing export",
             Self::Schematic => "schematic PDF export",
+            Self::PrintSet => "print set PDF export",
         }
     }
 }
@@ -245,6 +249,7 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::Bom => ("Save BOM", "BOM file"),
         Kind::Drawing => ("Save assembly drawing", "PDF document"),
         Kind::Schematic => ("Save schematic PDF", "PDF document"),
+        Kind::PrintSet => ("Save print set PDF", "PDF document"),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {

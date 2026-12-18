@@ -1,5 +1,4 @@
 use super::*;
-use base64::Engine as _;
 use crate::{
     board::{
         drc::tests::outline,
@@ -363,6 +362,9 @@ fn print_set_envelope_is_required_and_checked() {
     assert_eq!(serde_json::from_slice::<Value>(&saved_again[ENTRY_POINT]).unwrap()["format"], FORMAT);
 }
 
+/// One change to a valid print set.
+type Edit = Box<dyn Fn(&mut Value)>;
+
 /// Malformed print sets are refused without an edit; a ratio too large for the paper is refused
 /// at export with the ratio and paper named, and fit on other paper succeeds.
 #[test]
@@ -372,7 +374,7 @@ fn invalid_sets_and_oversized_ratios_are_refused() {
     let revision = s.revision();
     let first_layer = content["pages"][0]["layers"][0].clone();
     let upper = first_layer.as_str().unwrap().to_uppercase();
-    let mut edits: Vec<Box<dyn Fn(&mut Value)>> = vec![
+    let mut edits: Vec<Edit> = vec![
         Box::new(|v: &mut Value| v["pages"] = json!([])),
         Box::new(|v: &mut Value| v["name"] = json!("")),
         Box::new(|v: &mut Value| v["name"] = json!(" Review")),

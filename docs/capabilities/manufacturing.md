@@ -33,6 +33,10 @@
   one vector PDF with a page per side with parts, showing the board outline, that side's fabrication
   outlines, reference designators as searchable text and notes from one chosen User layer. The bottom
   page is mirrored and titled as the view from below.
+- **Print sets** saved with the project through [`pcb.set_print_set`](../manufacturing/print-sets.md)
+  and drawn from **Output Setup**, command search and `pcb.export_print_set`: one vector PDF with a
+  page per entry, each with its own board layers, top view or mirrored bottom view, explicit
+  `drawing:board` ratio or fit, and title block. The same project gives the same bytes.
 - [`pcb.check_fabrication_connectivity`](../manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
   reads a fabrication package's copper plots, board profile and drill files and compares the
   pads they connect with the board's accepted nets. It reports opens, shorts and pads missing

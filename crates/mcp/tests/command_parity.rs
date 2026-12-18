@@ -848,6 +848,12 @@ fn board_cases(coverage: &mut Coverage) {
     let items = json!({"footprints":[footprint]});
     let mut setup = state["project"]["board"]["setup"].clone();
     setup["layers"].as_array_mut().unwrap().iter_mut().find(|layer| layer["id"] == *copper).unwrap()["name"] = json!("Signal copper");
+    let print_set = "00000000-0000-0000-0000-000000000051";
+    let page = json!({"layers":[copper],"side":"bottom","scale":"1:1","title_block":{"title":"Copper"}});
+    let content = json!({"name":"Review","board":board,"paper":"a4","orientation":"landscape","pages":[page]});
+    seed(&mut s, "pcb.set_print_set", json!({"print_set":print_set,"content":content}));
+    let mut renamed = content.clone();
+    renamed["name"] = json!("Review copy");
     coverage.run(
         &s,
         &[
@@ -865,6 +871,7 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_assembly_drawing", Payload("file"), json!({})),
             ("pcb.export_fabrication", Payload("fabrication"), json!({})),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
+            ("pcb.export_print_set", Payload("file"), json!({"print_set":print_set})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
             (
                 "pcb.check_capability",
@@ -942,6 +949,7 @@ fn board_cases(coverage: &mut Coverage) {
                 Edit,
                 json!({"board":board,"origin":{"kind":"point","x_nm":1_000_000,"y_nm":1_000_000},"expected_revision":null}),
             ),
+            ("pcb.set_print_set", Edit, json!({"print_set":print_set,"content":renamed,"expected_revision":null})),
             ("pcb.set_rules", Edit, json!({"board":board,"rules":null,"expected_revision":null})),
             (
                 "pcb.set_silkscreen",
