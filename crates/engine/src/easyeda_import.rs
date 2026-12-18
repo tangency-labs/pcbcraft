@@ -2512,4 +2512,71 @@ mod tests {
         assert!(error.to_string().contains("copper fill"), "{error}");
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     }
+
+    /// Append one record line to the minimal board.
+    fn with_record(record: &str) -> String {
+        format!("{MINIMAL_BOARD}{record}\n")
+    }
+
+    #[test]
+    fn unsupported_via_type_is_refused_and_named() {
+        let text = with_record(
+            r#"{"type":"VIA","ticket":13,"id":"via-bad"}||{"netName":"SIG","ruleName":"","centerX":60,"centerY":25,"holeDiameter":12,"viaDiameter":24,"viaType":"BLIND"}|"#,
+        );
+        let error = import_standalone("Bad", &text).unwrap_err().to_string();
+        assert!(error.contains("board via via-bad: unsupported via type BLIND"), "{error}");
+    }
+
+    #[test]
+    fn unsupported_pad_function_is_refused_and_named() {
+        let text = MINIMAL_BOARD.replace(r#""padType":"NORMAL""#, r#""padType":"TEST""#);
+        let error = import_standalone("Bad", &text).unwrap_err().to_string();
+        assert!(error.contains("board pad pad-main: pad function TEST is unsupported"), "{error}");
+    }
+
+    #[test]
+    fn unknown_record_types_are_reported_not_refused() {
+        let text = with_record(r#"{"type":"FUTURE_THING","ticket":13,"id":"x"}||{"a":1}|"#);
+        let imported = import_standalone("Future", &text).unwrap();
+        let notes: BTreeMap<&str, usize> = imported.report.notes().collect();
+        assert_eq!(notes.get("unsupported EasyEDA board record type \"FUTURE_THING\" left out"), Some(&1));
+        assert_eq!(imported.project.boards().next().unwrap().tracks().len(), 1);
+    }
+
+    #[test]
+    fn unreadable_and_oversized_text_is_rejected() {
+        assert!(matches!(import_standalone("Bad", "not a row"), Err(CommandError::InvalidParams(_))));
+        let huge = " ".repeat(MAX_TEXT_BYTES + 1);
+        assert!(matches!(import_standalone("Big", &huge), Err(CommandError::CapExceeded(_))));
+        assert!(matches!(import_archive("Bad", b"not a zip"), Err(CommandError::InvalidParams(_))));
+    }
+
+    #[test]
+    fn archive_import_matches_the_row_database_import() {
+        use std::io::Write;
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        writer.start_file("project2.json", options).unwrap();
+        writer.write_all(br#"{"title":"Minimal Board"}"#).unwrap();
+        writer.start_file("Minimal.epru", options).unwrap();
+        writer.write_all(MINIMAL_BOARD.as_bytes()).unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        let imported = import_archive("Minimal", &bytes).unwrap();
+        let view = imported.project.boards().next().unwrap();
+        assert_eq!(view.tracks().len(), 1);
+        assert_eq!(view.vias().len(), 1);
+        assert!(view.outline_bounds().is_some());
+    }
+
+    #[test]
+    fn the_command_replaces_the_project_as_one_undoable_change() {
+        let mut session = Session::default();
+        session.execute("project.new", &serde_json::json!({"name":"Before"})).unwrap();
+        let result = session.execute(IMPORT, &serde_json::json!({"name":"Minimal","text":MINIMAL_BOARD})).unwrap();
+        assert!(result["report"].is_object(), "{result}");
+        assert_eq!(session.snapshot().unwrap().name, "Minimal");
+        session.execute("edit.undo", &serde_json::Value::Null).unwrap();
+        assert_eq!(session.snapshot().unwrap().name, "Before");
+    }
 }

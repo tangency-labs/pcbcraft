@@ -185,4 +185,95 @@ mod tests {
         assert_eq!(project.documents.len(), 1);
         assert_eq!(project.documents[0].doc_type, "PCB");
     }
+
+    /// A `DELETE_DOC` row with `isDelete: true` removes its whole document; other documents stay.
+    #[test]
+    fn deleted_documents_are_dropped() {
+        let text = concat!(
+            r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"aaaaaaaaaaaaaaaa"}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":2,"id":"a"}||{"layerId":1,"width":10}|"#,
+            "\n",
+            r#"{"type":"DELETE_DOC","ticket":3}||{"isDelete":true}|"#,
+            "\n",
+            r#"{"type":"DOCHEAD","ticket":4}||{"docType":"PCB","uuid":"bbbbbbbbbbbbbbbb"}|"#,
+            "\n",
+        );
+        let project = read_epru(text).unwrap();
+        assert_eq!(project.documents.len(), 1);
+        assert_eq!(project.documents[0].uuid, "bbbbbbbbbbbbbbbb");
+    }
+
+    #[test]
+    fn framing_errors_name_their_line() {
+        let head = concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n");
+        let before_head = read_epru(r#"{"type":"LINE","ticket":1,"id":"a"}||{"layerId":1}|"#).unwrap_err();
+        assert!(matches!(before_head, Error::Syntax { line: 1, .. }), "{before_head}");
+        let no_id = read_epru(&format!("{head}{}", r#"{"type":"LINE","ticket":2}||{"layerId":1}|"#)).unwrap_err();
+        assert!(matches!(no_id, Error::Syntax { line: 2, .. }), "{no_id}");
+        let bad_json = read_epru(&format!("{head}{}", r#"{"type":"LINE","ticket":2,"id":"a"}||{not json|"#)).unwrap_err();
+        assert!(matches!(bad_json, Error::Syntax { line: 2, .. }), "{bad_json}");
+        let no_doc_type = read_epru(r#"{"type":"DOCHEAD","ticket":1}||{"uuid":"x"}|"#).unwrap_err();
+        assert!(matches!(no_doc_type, Error::InvalidRecord(_)), "{no_doc_type}");
+    }
+
+    #[test]
+    fn oversized_input_is_refused_before_parsing() {
+        let text = " ".repeat(MAX_EPRU_BYTES + 1);
+        assert!(matches!(read_epru(&text), Err(Error::TooLarge(_))));
+        assert!(matches!(read_epro2(text.as_bytes()), Err(Error::TooLarge(_))));
+    }
+
+    /// Build a stored ZIP from `(name, bytes)` members.
+    fn archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write;
+        use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, bytes) in members {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn epro2_rejects_damaged_or_incomplete_archives() {
+        let head = concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n").as_bytes();
+        assert!(matches!(read_epro2(b"not a zip"), Err(Error::Archive(_))));
+        let no_rows = archive(&[("project2.json", br#"{"title":"Demo"}"#)]);
+        assert!(matches!(read_epro2(&no_rows), Err(Error::Archive(_))));
+        let two_rows = archive(&[("A.epru", head), ("B.epru", head)]);
+        assert!(matches!(read_epro2(&two_rows), Err(Error::Archive(_))));
+        let bad_metadata = archive(&[("project2.json", b"{"), ("A.epru", head)]);
+        assert!(matches!(read_epro2(&bad_metadata), Err(Error::Archive(_))));
+        let not_utf8 = archive(&[("A.epru", &[0xff, 0xfe])]);
+        assert!(matches!(read_epro2(&not_utf8), Err(Error::InvalidRecord(_))));
+    }
+
+    #[test]
+    fn epro2_ignores_auxiliary_members_and_names_untitled_projects_after_the_row_database() {
+        let head = concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n").as_bytes();
+        let bytes = archive(&[("thumb.png", &[0, 1, 2]), ("Board.epru", head)]);
+        let project = read_epro2(&bytes).unwrap();
+        assert_eq!(project.info.title, "Board");
+        assert_eq!(project.documents.len(), 1);
+    }
+
+    #[test]
+    fn board_records_reject_fractional_and_missing_fields() {
+        let doc = |body: &str| {
+            let text = format!(
+                "{}{}\n",
+                concat!(r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#, "\n"),
+                format_args!(r#"{{"type":"LINE","ticket":2,"id":"l"}}||{body}|"#)
+            );
+            let project = read_epru(&text).unwrap();
+            pcb::board_document(&project.documents[0])
+        };
+        assert!(doc(r#"{"layerId":1,"netName":"S","startX":0,"startY":0,"endX":1,"endY":0,"width":1}"#).is_ok());
+        assert!(doc(r#"{"layerId":1.5,"netName":"S","startX":0,"startY":0,"endX":1,"endY":0,"width":1}"#).is_err());
+        assert!(doc(r#"{"layerId":1,"netName":"S","startX":0,"startY":0,"endX":1,"width":1}"#).is_err());
+        assert!(doc(r#"[1,2]"#).is_err());
+    }
 }
