@@ -34,16 +34,26 @@ pub(super) struct Net {
     pub total: usize,
 }
 
+pub(super) enum NetScope {
+    All,
+    WiredOrNamed,
+}
+
 /// Classify once per net, then materialize only the requested terminals.
 pub(super) fn findings<C, F>(
     project: &Project,
     rule: &str,
     limit: usize,
+    scope: NetScope,
     classify: impl Fn(&BTreeMap<Order, LogicalPin<'_>>) -> Option<C>,
     include: impl Fn(&C, ElectricalType) -> bool,
     build: impl Fn(C, Net) -> F,
 ) -> Vec<F> {
-    let electrical = project.electrical_connectivity();
+    let electrical = project.borrowed_electrical_connectivity();
+    let wired = match scope {
+        NetScope::All => None,
+        NetScope::WiredOrNamed => Some(project.wired_nets(electrical)),
+    };
     let net_ids = project.persistent_net_ids().unwrap_or_else(|_| vec![None; electrical.nets.len()]);
     // Index each definition and placed pin once, rather than scanning a large part's
     // entire pin list for every terminal on a high-fan-out net.
@@ -73,6 +83,10 @@ pub(super) fn findings<C, F>(
 
     let mut ranked: Vec<(Order, String, F)> = Vec::new();
     for (index, terminals) in electrical.nets.iter().enumerate() {
+        // Shared contacts alone form a net, but no_connect still treats them as unwired.
+        if wired.as_ref().is_some_and(|nets| !nets.contains(&index) && electrical.net_names(index).is_empty()) {
+            continue;
+        }
         let mut logical_pins: BTreeMap<(u64, usize), LogicalPin<'_>> = BTreeMap::new();
         for terminal in terminals {
             let Some(&component) = owners.get(&terminal.symbol) else { continue };

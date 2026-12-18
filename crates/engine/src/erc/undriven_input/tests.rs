@@ -71,6 +71,10 @@ fn one_pin_symbol_json(id: &str, electrical_type: ElectricalType) -> String {
 
 /// Create a fresh session with a synthetic library containing one-pin symbols for all 11 pin types.
 fn session_with_pin_library() -> Session {
+    session_with_input(one_pin_symbol_json("pin-input", ElectricalType::Input))
+}
+
+fn session_with_input(input: String) -> Session {
     let mut docs = BTreeMap::new();
     docs.insert(
         "library.json".into(),
@@ -83,9 +87,13 @@ fn session_with_pin_library() -> Session {
         .to_string(),
     );
     for electrical_type in erc::ConnectionKind::PIN_TYPES {
+        if electrical_type == ElectricalType::Input {
+            continue;
+        }
         let id = format!("pin-{}", electrical_type.as_str().replace('_', "-"));
         docs.insert(format!("symbols/{id}.json"), one_pin_symbol_json(&id, electrical_type));
     }
+    docs.insert("symbols/pin-input.json".into(), input);
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
     session.execute(library::sources::LOAD, &json!({"source": "custom", "documents": docs})).unwrap();
@@ -311,6 +319,38 @@ fn unconnected_input_pin_is_not_duplicated_by_undriven_input() {
     let report = erc::run(session.project().unwrap(), session.revision());
     assert_eq!(report.no_connect().unwrap().total_findings, 5);
     assert_eq!(report.undriven_input().unwrap().total_findings, 0);
+}
+
+#[test]
+fn shared_inputs_need_a_wire_or_name_to_be_undriven() {
+    let mut symbol: Value = serde_json::from_str(&one_pin_symbol_json("pin-input", ElectricalType::Input)).unwrap();
+    symbol["format"] = json!("pcbcraft-symbol/7");
+    symbol["terminals"] = json!([{"id": "1", "electrical_type": "input"}, {"id": "2", "electrical_type": "input"}]);
+    symbol["units"][0]["pins"] = json!([{"terminal": "1", "at_nm": [0, 0]}, {"terminal": "2", "at_nm": [0, 0]}]);
+    let mut session = session_with_input(symbol.to_string());
+    let input = place_pin(&mut session, ElectricalType::Input, 0, 0);
+    let project = session.project().unwrap();
+    assert_eq!(project.borrowed_electrical_connectivity().nets[0].len(), 2);
+    let report = erc::run(project, session.revision());
+    assert_eq!(report.no_connect().unwrap().total_findings, 2);
+    assert_eq!(report.undriven_input().unwrap().total_findings, 0);
+
+    let from = json!({"symbol": input, "terminal": "1"});
+    apply(&mut session, DRAW_WIRE, json!({"from": from, "to": {"x_nm": -25_400_000, "y_nm": 0}, "bends": []}));
+    let wired = session.project().unwrap().check_undriven_inputs(session.revision());
+    assert_eq!(wired.total_findings, 1);
+    assert_eq!(wired.findings[0].total_receivers, 2);
+    assert!(wired.findings[0].net_names.is_empty());
+}
+
+#[test]
+fn named_input_without_a_wire_is_undriven() {
+    let mut session = session_with_pin_library();
+    place_pin(&mut session, ElectricalType::Input, 0, 0);
+    apply(&mut session, crate::net_labels::ADD, json!({"name": "SIG", "style": "local", "x_nm": 0, "y_nm": 0}));
+    let report = session.project().unwrap().check_undriven_inputs(session.revision());
+    assert_eq!(report.total_findings, 1);
+    assert_eq!(report.findings[0].net_names, ["SIG"]);
 }
 
 /// Multiple distinct undriven nets are each reported once, in deterministic order with stable keys.

@@ -6,8 +6,8 @@
 //! Classification uses each logical pin's selected function, or its primary type when unselected.
 //!
 //! Defaults stay quiet on passive-only and `power_in`-only nets so passive-heavy power designs
-//! are not flooded with false positives. Unwired pins remain reported by the `no_connect` rule
-//! rather than duplicated here. [`super::multiply_driven`] checks contention separately.
+//! are not flooded with false positives. Only wired or named nets qualify; bare shared contacts
+//! stay with `no_connect`. [`super::multiply_driven`] checks contention separately.
 
 use crate::{Project, schematic::ElectricalType};
 use serde::Serialize;
@@ -69,6 +69,7 @@ pub fn check(project: &Project, revision: u64) -> Report {
         project,
         RULE_ID,
         MAX_PINS_PER_FINDING,
+        super::net_pins::NetScope::WiredOrNamed,
         |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(()),
         |(), kind| is_receiver(kind),
         |(), net| Finding {

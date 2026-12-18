@@ -74,6 +74,7 @@ pub fn check(project: &Project, revision: u64) -> Report {
         project,
         RULE_ID,
         MAX_PINS_PER_FINDING,
+        net_pins::NetScope::All,
         |pins| contention(&table, pins.values().map(|pin| pin.electrical_type)),
         |conflict, kind| conflict.involved[ConnectionKind::Pin(kind).index()],
         |conflict, net| Finding {

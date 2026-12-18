@@ -240,13 +240,13 @@ The rules, in this order, are:
   position. The result includes at most 256 detailed findings, with the exact
   `total_findings` and a `truncated` flag.
 
-- `undriven_input`: `result.undriven_input_check` warns once per resolved net
+- `undriven_input`: `result.undriven_input_check` warns once per wired or named net
   with an `input` but no `output`, `bidirectional`, `tri_state`, `open_collector`,
   `open_emitter` or `power_out` driver. The selected function determines the
   type, falling back to the primary type. Each finding names the net and
   lists up to 64 receiving terminals with sheet positions, `total_receivers`
   and `receivers_truncated`. The report keeps up to 256 findings with exact
-  totals. Unwired pins stay in the no-connect check.
+  totals. Pins sharing a contact without a wire or name stay in the no-connect check.
 - `multiply_driven`: `result.multiply_driven_check` checks the same six physical
   driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
   A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
