@@ -5640,6 +5640,9 @@
           "remove_loops": {
             "type": "boolean"
           },
+          "remove_vias": {
+            "type": "boolean"
+          },
           "replacements": {
             "items": {
               "additionalProperties": false,
@@ -10842,6 +10845,19 @@
         "type": "object"
       }
     },
+    "pcb.census": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.check_assembly": {
       "params": {
         "additionalProperties": false,
@@ -13957,6 +13973,20 @@
               "const": "00000000-0000-0000-0000-000000000000"
             },
             "type": "string"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
           }
         },
         "required": [],

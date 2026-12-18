@@ -479,7 +479,7 @@ impl BoardView<'_> {
         let project = self.project();
         assembly::unsynchronized(project)?;
         let mut plots = Vec::new();
-        let fabrication = self.plotted_fabrication(Selection::default(), Some(&mut plots)).map_err(CommandError::Unavailable)?;
+        let fabrication = self.plotted_fabrication(Selection::default(), variant, Some(&mut plots)).map_err(CommandError::Unavailable)?;
         let frame = fabrication.origin.frame();
         let profile = self.one_piece(frame).map_err(CommandError::Unavailable)?;
         let tables = Tables::new(project, variant)?;
