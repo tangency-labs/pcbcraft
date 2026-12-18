@@ -367,6 +367,12 @@ only the selected profile layers determine the corner. If no outline layer is
 selected, the corner follows the board-wide profile. Omitting `configuration`
 keeps the board's usual placement origin.
 
+When upgrading, regenerate `Placement.csv` and fabrication files together.
+Earlier versions included omitted open paths in `outline_lower_left` bounds,
+so replacing only the CSV can misalign an unchanged board even without a
+recipe. To retain older files, [reproduce their resolved origin](fabrication-mcp.md)
+with an explicit point rather than reusing the lower-left setting.
+
 `pcb.export_assembly` takes an optional `board` and an optional `variant`, the
 variant ID; absent or `null` exports Base. An unknown variant is refused as
 `invalid_params`, and a variant with choices for deleted parts as unavailable,

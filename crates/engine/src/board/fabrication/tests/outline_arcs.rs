@@ -340,6 +340,45 @@ fn outline_lower_left_ignores_open_arcs_outside_the_profile() {
     assert_eq!(after.files, before.files);
 }
 
+#[test]
+fn straight_open_path_can_be_excluded_or_its_legacy_origin_reproduced() {
+    let mut s = blank_board();
+    outline(&mut s);
+    let board = view(&s).target.board;
+    let layer = outline_layer(&s);
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": layer,
+            "points": [pt_json(-20_000_000, 40_000_000), pt_json(-17_000_000, 43_000_000)],
+            "closed": false,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(SET_PLACEMENT_ORIGIN, &json!({"board":board,"expected_revision":s.revision(),"origin":{"kind":"outline_lower_left"}})).unwrap();
+    add_assembly_resistor(&mut s, 0, pt(7_000_000, 9_000_000), 0);
+
+    // Older exports measured the raw drawing bounds, including the omitted line.
+    let (min, max) = view(&s).outline_bounds().unwrap();
+    assert_eq!(pt(min.x_nm, max.y_nm), pt(-20_000_000, 43_000_000));
+    let legacy = json!({"configuration": {
+        "board": board, "name": "Profile", "units": "mm", "file_stem": "legacy", "gerber_layers": [layer], "drill": true,
+        "origin": {"kind": "point", "x_nm": min.x_nm, "y_nm": max.y_nm},
+    }});
+    for (params, at, placement) in [
+        (json!({}), pt_json(-5_000_000, 35_000_000), ",12.0000,26.0000,0,top,"),
+        (legacy, pt_json(-20_000_000, 43_000_000), ",27.0000,34.0000,0,top,"),
+    ] {
+        let fab = s.execute(EXPORT_FABRICATION, &params).unwrap();
+        let assembly = s.execute(crate::EXPORT_ASSEMBLY, &params).unwrap();
+        assert_eq!(fab["fabrication"]["origin"]["at"], at);
+        assert_eq!(assembly["assembly"]["origin"]["at"], at);
+        let files: Vec<Output> = serde_json::from_value(assembly["assembly"]["files"].clone()).unwrap();
+        assert!(file(&files, "-Placement.csv").contains(placement));
+    }
+}
+
 fn two_profile_board() -> (Session, Value) {
     let mut s = blank_board();
     outline(&mut s);
