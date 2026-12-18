@@ -40,6 +40,8 @@ Its `rows` list every tool of each returned drill file, plated file first, in
 declaration order: `plating` (`plated` or `non_plated`), the file's `tool` number,
 `diameter_nm` and `size_mm`, the tool's diameter as the declaration writes it (holes that round
 to the same 0.001 mm size share one tool) and the hole `count`.
+A tool for holes with a tolerance or press-fit also has
+[`finished_hole`](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
 The rows are built from the same holes as the drill files, so their counts always
 match the files' hits. `fabrication.outline` describes the board edge the outline
 file draws, in the same output frame: `contours` lists every closed Board Outline
@@ -63,6 +65,17 @@ Board Outline requires a closed loop, and selecting copper uses the board's
 current zone fill. Only requested files are returned, with an empty drill chart
 or a null outline when those outputs were left out.
 
+Pass optional `variant` (an [assembly variant](bom-and-placement.md#assembly-variants)
+UUID from `project.inspect_variants`) to export fabrication outputs for that build.
+Absent or `null` exports Base, byte-identical to a variant-free export. An unknown
+variant is refused as `invalid_params`, and a variant with choices for deleted parts
+as unavailable, naming them. Parts without an explicit choice in the variant follow
+Base. The selection applies to this run, including when using a saved `recipe`.
+The report and ZIP manifest record the selected UUID as `variant` even when no
+assembly layers are requested. Base omits this field. Only Gerber X3 assembly
+layers omit unfitted parts. Silkscreen (including reference designators), paste
+openings, copper, solder mask, outline and drill files stay unchanged.
+
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and
 `<stem>-Assembly_Bottom.gbr`, after the drill files and in the same integrity
@@ -70,8 +83,15 @@ manifest. They are written from the same board snapshot, origin and coordinate
 frame as the Gerber X2 and Excellon files, so every file shares one
 `.SameCoordinates` identity. Each layer flashes a main outline and the pins of
 every placed part with a schematic owner, draws the pinned footprint's closed
-body and courtyard contours, and omits parts marked do not populate; a side
-without such parts has no file. The switch is additive: the recipe still selects
+body and courtyard contours, and omits parts that are not fitted (Base do not
+populate, or the selected `variant`'s choice); a side without such parts has no file.
+X3 values follow the same substitutions and field overrides as the BOM and placement
+CSV. X3 includes the package name only if the selected build's package matches
+the placed footprint. A variant can override the manufacturer, the manufacturer
+part number (MPN), or both, even on a generic part. For each field without an
+override, X3 uses the selected manufacturer record only if it is compatible
+and the package matches the placed footprint.
+The switch is additive: the recipe still selects
 at least one Gerber layer or drill, and a recipe that pins an `assembly_profile`
 is refused as before. If an assembly layer cannot be generated, for example when
 two placements share a reference or a placed, populated component has no
@@ -110,6 +130,53 @@ no longer reported. Member records are independent of the ZIP filename. They
 support byte checks. Source identity and design-check freshness are reported in
 `fabrication.run` for saved `recipe` runs and remain unavailable on default or
 inline-`configuration` runs. See [desktop/browser publication limits](../editor-guide.md).
+
+## Inspect a pad's openings
+
+Call `pcb.inspect_pad_openings` with `target: {"footprint":"footprint-1","pad":"1"}`
+(using the IDs from board inspection), `side: "front"` or `"back"`, and `board`
+when needed. The command requires a board setup but does not require a
+manufacturable outline or generate files. It works in read-only sessions without
+changing the revision or undo history, and uses the same opening resolver as
+Gerber fabrication output.
+
+`openings.mask` and `openings.paste` each report:
+
+- `mode`: `"windows"` (2–64 separate paste openings), `"shape"` (explicit single
+  shape override), `"omitted"` (explicitly omitted or closed to empty by a negative
+  process margin/ratio), `"expansion"` (derived from nonzero process mask/paste
+  margin or paste ratio), `"default"` (unexpanded copper-derived default), or
+  `null` when not applicable on that side or for that output kind.
+- `source`: `"board_override"` (from `Footprint.pad_overrides`), `"pad_stack"`
+  (from `RectPad.pad_stack`), `"pad_process"` (from `RectPad.process`),
+  `"footprint_process"` (inherited from `FootprintDefinition.process`), `"default"`
+  (0 nm copper-derived default), or `null` when not applicable. Removing a
+  library omission, shape or window pattern on the board also counts as
+  `"board_override"`, even when the resulting mode is `"default"`.
+- `openings`: an ordered array of resolved opening objects (`[]` when omitted,
+  closed, or not applicable; 1 element for single openings; 2–64 elements for
+  windowed paste), each with `shape` (including variant metadata for polygon and
+  analytic shapes), `center`, `width_nm`, `height_nm`, `corner_radius_nm`, and
+  `bounds` in board nanometers. Analytic openings also include `boundaries`
+  in placed board coordinates, one `outer` loop and an array of `holes` per
+  region. Each edge runs from its `[x,y]` `start_nm` to the next start (wrapping
+  to the first). Arcs also give `center_nm`, `radius_nm` and signed `sweep_rad`
+  (positive counterclockwise).
+- `area_nm2`: integer total opening area in square nanometers (`0` when `openings`
+  is empty; sum of window areas for `"windows"`).
+
+`openings.paste_coverage_ppm` reports paste opening area as integer parts per
+million of the resolved copper land area on that side (`1_000_000` is 100%,
+uncapped for positive expansion, `0` when paste is omitted or closed, and `null`
+when paste does not apply or no copper land exists on that side). Connected
+pad-owned copper artwork counts toward the land area without enlarging inherited
+openings. Ratios above the unsigned 64-bit range use an exact decimal string
+in an object, e.g. `{"status":"overflow","decimal":"25000000000000000000"}`.
+On a copperless side, explicit openings retain their mode and source; empty
+outputs (including explicit omissions) have both fields `null`. Areas use exact
+analytic contours across all pad shapes before rounding, and reflect pad-derived
+openings before Gerber grid quantization; separate authored mask/paste artwork is
+not included.
 
 ## Review a fabrication ZIP
 

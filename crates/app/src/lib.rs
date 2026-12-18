@@ -44,6 +44,7 @@ mod board_reference_check;
 mod board_rules;
 mod board_select_matching;
 mod board_setup;
+mod board_straighten;
 mod board_tracks;
 mod board_update;
 mod board_view_presets;
@@ -131,6 +132,7 @@ mod render_workspace;
 mod schematic_pdf_export;
 #[cfg(not(target_arch = "wasm32"))]
 pub use render_workspace::snapshot as board_snapshot;
+mod replace_text;
 mod requirement_input;
 mod ribbon;
 mod rule_diagram;
@@ -404,6 +406,8 @@ enum Dialog {
     MergeSheet(Box<sheet_split::MergeEdit>),
     /// A captured before/after review of rerouting the selected schematic wires.
     WireCleanup(Box<wire_cleanup::Edit>),
+    /// A search through schematic text with the changes it would make, before they are applied.
+    ReplaceText(Box<replace_text::Edit>),
     /// Labels for the pins of one symbol, reviewed before they are added.
     LabelPins(Box<label_pins::Edit>),
     NetLabel(Box<net_labels::Edit>),
@@ -427,12 +431,16 @@ enum Dialog {
     ViewPreset(board_view_presets::Edit),
     /// Board outline corner chamfer preview and commit dialog.
     OutlineCorners(Box<board_outline_corners::Edit>),
+    /// The length and corner change of each net before Straighten Tracks is applied.
+    StraightenTracks(Box<board_straighten::Edit>),
     /// Choice of the properties other board objects must share to be selected.
     SelectMatching(Box<board_select_matching::Edit>),
     /// Settings of a new QR code, before the click that places it.
     Code(Box<board_code::Edit>),
     /// SVG or DXF artwork import onto a board layer, previewed by the engine before commit.
     ArtworkImport(Box<board_artwork_import::Edit>),
+    /// Matching blocks to place and route like the selected one, before they change.
+    CopyLayout(Box<copy_layout::Edit>),
     /// Places around a circle for the selected footprints, before they are applied.
     ArrangeCircle(Box<arrange_circle::Edit>),
     /// Disposable layer/stackup edits retain their originating board and revision.
@@ -1569,8 +1577,10 @@ impl PcbApp {
             Dialog::Report(draft) => Some(draft.host),
             Dialog::LibrarySimulationModel(draft) => self.views.owner(draft.view),
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
+            Dialog::CopyLayout(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
+            Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -1588,6 +1598,7 @@ impl PcbApp {
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
                 Dialog::SelectMatching(edit) => self.views.owner(edit.source.view()),
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),
+                Dialog::ReplaceText(edit) => self.views.owner(edit.source.view()),
                 Dialog::LabelPins(edit) => self.views.owner(edit.source.view()),
                 Dialog::ViewPreset(edit) => self.views.owner(edit.view),
                 _ => None,
@@ -2296,14 +2307,15 @@ impl PcbApp {
             } else {
                 format!(" · {} missing endpoint{}", ratsnest.missing.len(), if ratsnest.missing.len() == 1 { "" } else { "s" })
             };
-            // The count stays unfiltered; a per-net filter says how many of them this view hides.
+            // The count stays unfiltered; per-net and per-class filters say how many of them this view hides.
             let board = &self.views.active.board;
-            let filtered = if board.ratsnest_nets.is_default() {
+            let filtered = if board.ratsnest_nets.is_default() && !board.ratsnest_classes.has_hidden_filter() {
                 String::new()
             } else {
-                board
-                    .airwire_nets
-                    .hidden(ratsnest, &board.ratsnest_nets)
+                self.session
+                    .project()
+                    .and_then(|project| project.board_view(ratsnest.board))
+                    .and_then(|view| board.airwire_nets.hidden(ratsnest, view, &board.ratsnest_nets, &board.ratsnest_classes))
                     .map_or_else(|| " · ratsnest filtered".to_owned(), |n| format!(" · {n} hidden"))
             };
             board_status = Some(format!(
@@ -3490,6 +3502,10 @@ impl PcbApp {
                 self.leave_sheet();
                 return;
             }
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_FIND_REPLACE) {
+                self.begin_replace_text();
+                return;
+            }
             if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_GLOBAL_LABEL) {
                 self.begin_net_label(pcbcraft_engine::net_labels::Style::Global);
                 return;
@@ -3780,11 +3796,13 @@ impl PcbApp {
             Dialog::RoutingSize(edit) => self.routing_size_dialog(ctx, edit),
             Dialog::ViewPreset(edit) => self.view_preset_dialog(ctx, edit),
             Dialog::OutlineCorners(edit) => self.outline_corners_dialog(ctx, edit),
+            Dialog::StraightenTracks(edit) => self.straighten_tracks_dialog(ctx, edit),
             Dialog::SelectMatching(edit) => self.select_matching_dialog(ctx, edit),
             Dialog::Code(edit) => self.code_dialog(ctx, edit),
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::Template(edit) => self.template_dialog(ctx, edit),
             Dialog::ArtworkImport(edit) => self.artwork_import_dialog(ctx, edit),
+            Dialog::CopyLayout(edit) => self.copy_layout_dialog(ctx, edit),
             Dialog::ArrangeCircle(edit) => self.arrange_circle_dialog(ctx, edit),
             Dialog::BoardSetup(edit) => self.board_setup_dialog(ctx, edit),
             Dialog::OutputSetup(draft) => self.output_setup_dialog(ctx, draft),
@@ -3798,6 +3816,7 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
             Dialog::MergeSheet(edit) => self.merge_sheet_dialog(ctx, edit),
             Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
+            Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
             Dialog::LabelPins(edit) => self.label_pins_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),
@@ -3962,7 +3981,7 @@ impl PcbApp {
         }
         // Following resolves to the interface theme's scheme or the base's; `apply` changes
         // nothing when the same scheme is already in use.
-        pcbcraft_chrome::canvas_scheme::apply(Some(self.preferences.resolved_canvas_scheme(dark)));
+        pcbcraft_chrome::canvas_scheme::apply(Some(&self.preferences.resolved_canvas_scheme(dark)));
     }
 
     /// Open the colour scheme import or export dialog the Preferences window `session` asked for;
@@ -3970,7 +3989,7 @@ impl PcbApp {
     fn start_canvas_scheme_file(&mut self, ctx: &egui::Context, session: u64, request: preferences::SchemeFile) {
         let export = (request == preferences::SchemeFile::Export).then(|| {
             let scheme = self.preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark());
-            (canvas_scheme_files::file_name(&scheme.name), pcbcraft_chrome::canvas_scheme::export(scheme))
+            (canvas_scheme_files::file_name(&scheme.name), pcbcraft_chrome::canvas_scheme::export(&scheme))
         });
         if let Err(e) = self.canvas_scheme_files.start(ctx, session, export) {
             self.message = Some(format!("Color scheme: {e}"));
@@ -4710,3 +4729,4 @@ impl eframe::App for PcbApp {
 mod tests;
 
 mod board_net_choice;
+mod copy_layout;

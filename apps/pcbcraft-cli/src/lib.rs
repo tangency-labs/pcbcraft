@@ -58,6 +58,12 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Open an unsaved recovery copy and serve MCP on stdin and stdout.
        pcbcraft-cli recovery discard ENTRY_ID
                         Permanently remove just the specified recovery entry.
+       pcbcraft-cli project.list_history PROJECT_UUID
+                        List previous saves as JSON, most recent first.
+       pcbcraft-cli project.restore_history PROJECT_UUID VERSION_ID DESTINATION
+                        Restore the original format to an unused destination.
+       pcbcraft-cli project.export_history PROJECT_UUID VERSION_ID DESTINATION
+                        Export the version as a new project folder.
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
@@ -131,6 +137,14 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             recovery_command(action)
         }
         [command, flag] if command == "mcp" && flag == "--recovery" => recovery::Workspace::new().and_then(|workspace| serve(Box::new(workspace))),
+        [command, project] if command == "project.list_history" => history_store(project).and_then(|store| {
+            let entries = serde_json::to_string(&store.list()?).map_err(|error| error.to_string())?;
+            println!("{entries}");
+            Ok(())
+        }),
+        [command, project, id, destination] if command == "project.restore_history" || command == "project.export_history" => {
+            materialize_history(command, project, id, Path::new(destination))
+        }
         [command, flag, target, options @ ..] if command == "mcp" && (flag == "--connect" || flag == "--connection-file") => {
             let explicit_port = flag == "--connect";
             match connect_options(options, explicit_port) {
@@ -581,6 +595,23 @@ fn recovery_command(action: RecoveryAction<'_>) -> Result<(), String> {
     }
 }
 
+/// Use the same per-project store and retention as desktop Save.
+fn history_store(project: &std::ffi::OsStr) -> Result<pcbcraft_storage::history::Store, String> {
+    pcbcraft_storage::history::Store::configured(project.to_str().ok_or("Expected a project UUID.")?)
+}
+
+/// Restore or export an explicit version without opening or altering a live session.
+fn materialize_history(command: &std::ffi::OsStr, project: &std::ffi::OsStr, id: &std::ffi::OsStr, destination: &Path) -> Result<(), String> {
+    let store = history_store(project)?;
+    let id = id.to_str().ok_or("Expected a history version ID.")?;
+    if command == "project.restore_history" {
+        store.restore(id, destination)?;
+    } else {
+        store.export(id, destination)?;
+    }
+    println!("History version written to {}", destination.display());
+    Ok(())
+}
 /// Read headless options in either order, refusing duplicates and all live-only options.
 fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&Path>)> {
     let (mut scope, mut path) = (SessionScope::Edit, None);

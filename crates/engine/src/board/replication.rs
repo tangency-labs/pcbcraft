@@ -18,6 +18,9 @@
 //! could pair with any matching part on the board, so it is reported as undecided instead of
 //! being paired by footprint order. Separate sub-blocks joined only by shared nets should be
 //! matched in separate calls.
+pub(crate) mod layout;
+pub use layout::MAX_TARGETS;
+mod suggest;
 #[cfg(test)]
 mod tests;
 
@@ -622,6 +625,8 @@ impl crate::Session {
             .collect::<Option<_>>()
             .ok_or_else(|| CommandError::Unavailable("a source footprint has no accepted component; update the board first".into()))?;
         let targets = graph.match_targets(&source)?;
+        let owners: Vec<Option<u64>> = footprints.iter().map(|id| placed.get(id).copied().flatten()).collect();
+        let suggested = suggest::suggest(project, &graph, &owners, &source, &targets);
         let baseline = project.board.baseline.as_deref();
         let reference = |part: usize| {
             placed
@@ -649,8 +654,13 @@ impl crate::Session {
         // Check the exact encoded size of every target before expanding target or undecided rows.
         let source_id_bytes: Vec<usize> = source_ids.iter().map(json_bytes).collect();
         let source_ref_bytes: Vec<usize> = source_refs.iter().map(json_bytes).collect();
-        let undecided_row_bytes: Vec<usize> =
-            source_ids.iter().zip(&source_refs).map(|(id, reference)| json_bytes(&json!({"source":id,"reference":reference}))).collect();
+        let undecided_row = |position: usize, suggestion: Option<usize>| {
+            let mut row = json!({"source":source_ids[position],"reference":source_refs[position]});
+            if let Some(part) = suggestion {
+                (row["suggested"], row["suggested_reference"]) = (json!(name(part)), json!(reference(part)));
+            }
+            row
+        };
         let empty_target_bytes = json_bytes(&json!({"parts":[],"undecided":[],"ambiguous":[]}));
         let part_row_overhead = json_bytes(&json!({"source":"","target":"","source_reference":"","target_reference":""})).saturating_sub(8);
         let ambiguous_group_overhead = json_bytes(&json!({"source":[],"references":[],"targets":[],"target_references":[]}));
@@ -668,7 +678,8 @@ impl crate::Session {
                     budget.reserve(usize::from(!first_part).saturating_add(row_bytes))?;
                     first_part = false;
                 } else {
-                    budget.reserve(usize::from(!first_undecided).saturating_add(undecided_row_bytes[position]))?;
+                    let row_bytes = json_bytes(&undecided_row(position, suggested[target_index][position]));
+                    budget.reserve(usize::from(!first_undecided).saturating_add(row_bytes))?;
                     first_undecided = false;
                 }
             }
@@ -691,7 +702,8 @@ impl crate::Session {
 
         let found: Vec<Value> = targets
             .iter()
-            .map(|found| {
+            .zip(&suggested)
+            .map(|(found, suggested)| {
                 let parts: Vec<Value> = source_ids
                     .iter()
                     .zip(&source_refs)
@@ -701,12 +713,9 @@ impl crate::Session {
                         json!({"source":from_id,"target":name(to),"source_reference":from_ref,"target_reference":reference(to)})
                     })
                     .collect();
-                let undecided: Vec<Value> = source_ids
-                    .iter()
-                    .zip(&source_refs)
-                    .zip(&found.parts)
-                    .filter(|(_, to)| to.is_none())
-                    .map(|((from_id, from_ref), _)| json!({"source":from_id,"reference":from_ref}))
+                let undecided: Vec<Value> = (0..source_ids.len())
+                    .filter(|&position| found.parts[position].is_none())
+                    .map(|position| undecided_row(position, suggested[position]))
                     .collect();
                 let ambiguous: Vec<Value> = found
                     .ambiguous

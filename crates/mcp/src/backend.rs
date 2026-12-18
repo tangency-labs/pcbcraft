@@ -781,13 +781,16 @@ fn read_command_keeps_result(id: &str) -> bool {
 }
 
 /// Whether an `engine.execute` call with `inspect: false` suppresses the trailing inspection
-/// and runs [`Session::execute_without_inspection`].
+/// and runs [`Session::execute_without_inspection`], which replies with the revision only.
+/// Previews, read commands and the commands listed below answer with their own report, such as
+/// [`pcbcraft_engine::STRAIGHTEN_TRACKS`]'s per-net change, so `inspect: false` keeps that report.
 fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
     let pair_preview = matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
         && params["params"]["dry_run"].as_bool() == Some(true);
     params["inspect"].as_bool() == Some(false)
         && !pair_preview
         && !pcbcraft_engine::is_document_preview(id, &params["params"])
+        && !(id == pcbcraft_engine::clipboard::blocks::INSERT && params["params"]["dry_run"].as_bool() == Some(true))
         && !pcbcraft_engine::schematic::align::is_preview(id, &params["params"])
         && !(id == pcbcraft_engine::ADD_TRACKS
             && (params["params"]["remove_loops"].as_bool() == Some(true) || params["params"]["dry_run"].as_bool() == Some(true)))
@@ -838,6 +841,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
                 | pcbcraft_engine::schematic::place_fields::PLACE_FIELDS
+                | pcbcraft_engine::schematic::replace_text::REPLACE_TEXT
                 | pcbcraft_engine::schematic::label_pins::LABEL_PINS
                 | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
@@ -849,14 +853,17 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::UNFILL_ZONES
                 | pcbcraft_engine::board::fill::INSPECT_FILL
                 | pcbcraft_engine::EXPORT_FABRICATION
+                | pcbcraft_engine::INSPECT_PAD_OPENINGS
                 | pcbcraft_engine::board::arc::SET_ARCS
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::board::round_corners::ROUND_CORNERS
                 | pcbcraft_engine::MERGE_TRACKS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
+                | pcbcraft_engine::CHOOSE_TEST_POINTS
                 | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
                 | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
+                | pcbcraft_engine::STRAIGHTEN_TRACKS
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
                 | pcbcraft_engine::TUNE_PAIR_LENGTH
                 | pcbcraft_engine::ROUTE_PAIR

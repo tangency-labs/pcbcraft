@@ -126,7 +126,7 @@ impl Session {
 
 /// Refuse a board whose placed parts no longer match the schematic: the BOM would then list
 /// parts the board does not carry, or packages it does not have. Update PCB resolves each.
-fn unsynchronized(project: &Project) -> Result<(), CommandError> {
+pub(super) fn unsynchronized(project: &Project) -> Result<(), CommandError> {
     let reasons = pending_parts(project);
     if reasons.is_empty() {
         return Ok(());
@@ -240,6 +240,17 @@ struct Part<'s> {
     cells: Vec<String>,
     quantity: usize,
     bom_only: bool,
+}
+
+/// One part of the BOM, unformatted.
+pub(super) struct BomRow {
+    /// The component's identity, as [`Footprint::schematic_owner`] names it.
+    pub(super) ordinal: u64,
+    pub(super) reference: String,
+    /// Whether the exported build fits it.
+    pub(super) fitted: bool,
+    /// Column header and raw text, in BOM column order.
+    pub(super) cells: Vec<(String, String)>,
 }
 
 /// A BOM as raw cell text: the header, then one row per part or group.
@@ -442,6 +453,26 @@ impl<'a> Tables<'a> {
     fn grid_unchecked(&self, grouped: bool) -> Grid {
         let bom = self.bom_rows(false);
         if grouped { self.grouped(&bom) } else { self.bom(&bom) }
+    }
+
+    /// The ordinals of the parts this build fits, also of those left out of the BOM.
+    pub(super) fn fitted_parts(&self) -> std::collections::BTreeSet<u64> {
+        self.parts.iter().filter(|part| self.fitted(part)).map(|part| part.ordinal).collect()
+    }
+
+    /// The parts of the per-part BOM with the cells that tell ordered parts apart, for formats
+    /// that write the BOM themselves.
+    pub(super) fn bom_rows(&self) -> Vec<BomRow> {
+        let headers: Vec<_> = self.columns().map(str::to_owned).collect();
+        let listed = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom);
+        listed
+            .map(|part| BomRow {
+                ordinal: part.ordinal,
+                reference: part.reference().to_owned(),
+                fitted: self.fitted(part),
+                cells: headers.iter().cloned().zip(self.bom_part(part).cells).collect(),
+            })
+            .collect()
     }
 
     /// Value, Footprint, Manufacturer, MPN, the alternates' manufacturer, MPN and note by rank,
