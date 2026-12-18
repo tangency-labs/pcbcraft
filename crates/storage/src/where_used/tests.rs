@@ -79,9 +79,7 @@ fn registered_where_used_counts_the_selected_package_model_at_its_exact_revision
     let library = tmp.path().join("lib");
     let mut session = crate::model_storage_tests::embedded_project(&library, b"ISO-10303-21;\nEND-ISO-10303-21;\n");
     let component = session.project().unwrap().components().next().unwrap().id();
-    session
-        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let file = tmp.path().join("placed.pc");
     fs::write(&file, encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
     fs::remove_dir_all(library).unwrap();
