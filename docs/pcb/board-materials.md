@@ -45,12 +45,34 @@ No electrical value, supplier property or manufacturing qualification is inferre
 [solder mask](#solder-mask-entries) entries for an outer-layer microstrip estimate.
 The [read-only `pcb.calculate_impedance` interface](../capabilities/pcb.md) shares
 the [report envelope](impedance.md#report), not every estimate field, and can
-resolve inputs from pinned reports, but does not yet register a numeric solver.
+resolve inputs from pinned reports for [single-ended stripline](#single-ended-stripline).
 Other impedance calculations and manufacturing-profile/rule editors remain follow-up work.
 The standalone [fabrication profile document and codec](../formats/fabrication-profiles.md)
 are available. Attaching, adopting and pinning profiles on a board remain planned. See
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
 for their import, pinning and update contract.
+
+## Single-ended stripline
+
+`pcb.calculate_impedance` estimates `estimate.z0_ohms` from `width_nm` (`forward`), or
+returns `estimate.width_nm` and the achieved impedance for a `target_z0_milliohm`
+(`inverse_width`). For example, use an inner trace of 35,000 nm copper in a uniform
+Dk 4.2 laminate between adjacent planes, with 150,000 nm of dielectric on each side
+(`symmetric_stripline`) or 150,000 and 250,000 nm (`asymmetric_stripline`). Try a
+300,000 nm width. Buried traces omit `inputs.cover` and `cross_section.cover`;
+`method.cover_rule` is `not applicable: buried`.
+
+The lossless TEM model uses [Cohn's centred stripline](https://doi.org/10.1109/TMTT.1954.1124875)
+and, for offset traces, the [two half-capacitance approximation](https://www.aavico.com/academy/toolkits/stripline-impedance):
+the harmonic mean of the two centred impedances. For each dielectric height `h` and
+positive finished copper thickness `t`, the reflected spacing is `B = 2h + t`.
+Both sides must satisfy `0.35 ≤ W/B ≤ 2` and `t/B ≤ 0.25`, with `1 ≤ Dk ≤ 128`
+and far/near height at most 2. Outside this envelope or the reachable target range,
+`status` is `unsupported` and `method.validity.in_range` is false. A whole-nanometer
+width missing the target by more than 0.1% also returns no estimate, but is in range.
+This residual is not an accuracy guarantee. Cohn's centred accuracy statement does not
+bound offset error. Neither geometry has a guaranteed numeric error limit; the result
+is an unverified estimate, not a field solution or proof of plane continuity.
 
 ## Review a setup edit
 
