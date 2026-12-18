@@ -133,6 +133,7 @@ mod render_workspace;
 mod schematic_pdf_export;
 #[cfg(not(target_arch = "wasm32"))]
 pub use render_workspace::snapshot as board_snapshot;
+mod replace_text;
 mod requirement_input;
 mod ribbon;
 mod rule_diagram;
@@ -406,6 +407,8 @@ enum Dialog {
     MergeSheet(Box<sheet_split::MergeEdit>),
     /// A captured before/after review of rerouting the selected schematic wires.
     WireCleanup(Box<wire_cleanup::Edit>),
+    /// A search through schematic text with the changes it would make, before they are applied.
+    ReplaceText(Box<replace_text::Edit>),
     /// Labels for the pins of one symbol, reviewed before they are added.
     LabelPins(Box<label_pins::Edit>),
     NetLabel(Box<net_labels::Edit>),
@@ -1678,6 +1681,7 @@ impl PcbApp {
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
                 Dialog::SelectMatching(edit) => self.views.owner(edit.source.view()),
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),
+                Dialog::ReplaceText(edit) => self.views.owner(edit.source.view()),
                 Dialog::LabelPins(edit) => self.views.owner(edit.source.view()),
                 Dialog::ViewPreset(edit) => self.views.owner(edit.view),
                 _ => None,
@@ -3591,6 +3595,10 @@ impl PcbApp {
                 self.leave_sheet();
                 return;
             }
+            if self.keymap.consume(ctx, keymap::SCHEMATIC_FIND_REPLACE) {
+                self.begin_replace_text();
+                return;
+            }
             if self.keymap.consume(ctx, keymap::SCHEMATIC_ADD_GLOBAL_LABEL) {
                 self.begin_net_label(pcbcraft_engine::net_labels::Style::Global);
                 return;
@@ -3902,6 +3910,7 @@ impl PcbApp {
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
             Dialog::MergeSheet(edit) => self.merge_sheet_dialog(ctx, edit),
             Dialog::WireCleanup(edit) => self.wire_cleanup_dialog(ctx, edit),
+            Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
             Dialog::LabelPins(edit) => self.label_pins_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),
