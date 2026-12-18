@@ -123,6 +123,18 @@
   outline ambiguity appears before and after the proposed edit.
   Diagnostic rule overrides can be previewed but cannot change the limits used for apply.
   Removing pours after apply keeps them off through undo and redo until an explicit refill.
+- `Session::routing_job_report` takes ownership of the proposal. For a finished run it records
+  baseline and candidate DRC (including resolved rules, parallel-run limits and unavailable
+  checks), remaining airwires before and after, added through vias and added track centerline
+  length in nanometres. Missing or incomplete checks give no completion comparison. Canceled
+  and failed runs can report partial geometry counts but cannot apply. Only the live report
+  handle can apply its reviewed proposal; a serialized report cannot authorize edits.
+  The caller supplies run time, optional peak memory, workload details and reviewed limits.
+  `within_reference` is null without a complete comparison, configuration, measurements or
+  named limits. A match requires zero candidate findings, no unmet milestones and all four
+  measured values at or below their limits. This comparison is not a package qualification,
+  a measurement of interactive performance or a fabrication sign-off. The report lists
+  unsupported checks separately; no HDI or large-package workload is qualified by this API.
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
   selected tracks, or from a whole net through the command, between the points a route must keep.
   The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
