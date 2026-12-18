@@ -39,13 +39,20 @@ impl PcbApp {
     /// Bind views to the newly adopted board project and show the conversion report.
     pub(super) fn finish_easyeda_import(&mut self, report: Report) {
         self.views.bind_opened_project(&self.session);
-        self.views.switch_workspace(self.views.active.id(), crate::Workspace::Board, &self.session);
+        // A schematic import stays in the schematic workspace; a board opens in the board one.
+        let has_symbols = self
+            .session
+            .snapshot()
+            .is_some_and(|project| project.sheets().any(|sheet| project.for_sheet(sheet.target).is_some_and(|view| !view.symbols().is_empty())));
+        if !has_symbols {
+            self.views.switch_workspace(self.views.active.id(), crate::Workspace::Board, &self.session);
+        }
         for view in self.views.all_mut() {
             view.fit_opened_project();
         }
         self.home = false;
         self.message = None;
-        self.file_notice = Some("EasyEDA Pro board imported".into());
+        self.file_notice = Some("EasyEDA Pro project imported".into());
         self.dialog = Dialog::EasyEDAImport(Status::Imported(report));
     }
 
