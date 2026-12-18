@@ -563,7 +563,13 @@ fn working_voltage_page_authors_inspects_and_flags_review() {
     app.run(intent::SET, &json!({"version":1,"expected_revision":app.session.revision(),"target":target,"intent":{"working_voltage":declared}}));
     app.run(net_labels::DELETE, &json!({"id":labels[1],"expected_revision":app.session.revision()}));
     assert!(app.message.is_none());
+    let reviewed = app.session.project().unwrap().inspect_electrical_intent(&target).unwrap();
+    assert_eq!(reviewed["requirement"]["reasons"], json!(["reference_retired"]));
+    app.views.active.schematic.selection.net_labels.insert(labels[0].clone());
     app.begin_net_rules();
+    h.run();
+    // Editing the lower sizing fields can leave this scroll area below the tabs.
+    h.get_by_role_and_label(egui::Role::Button, "Working voltage").scroll_to_me();
     h.run();
     h.get_by_role_and_label(egui::Role::Button, "Working voltage").click();
     h.run();
