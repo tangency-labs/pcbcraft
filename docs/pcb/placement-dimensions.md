@@ -254,7 +254,8 @@ dimension-connected group as one rigid body:
 For boards with dimensions, the first applicable feature in this list selects
 the board format:
 
-- Pair members in matching groups (93), parallel run rules (92), or code drawings (91).
+- Pair members or pair skew limits in matching groups (93), parallel run
+  rules (92), or code drawings (91).
 - [Keep layout](#keep-layout) (90) or path members in matching groups (89).
   Least movement does not store a setting or change the format or bytes.
 - A minimum solder mask sliver (88), a dimension on a slanted edge (87),
