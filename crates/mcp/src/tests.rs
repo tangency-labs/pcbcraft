@@ -829,6 +829,17 @@ fn board_rules_mcp_discovery_authorship_and_diagnostics_agree() {
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), changed);
     let description = call(&mut s, "describe_command", json!({"command":pcbcraft_engine::SET_RULES}));
     assert_ne!(description["isError"], true, "{description}");
+    // Clients can edit the inspected object directly, with both built-in and authored hole limits.
+    let edit_clearance = |server: &mut Server, clearance: i64| {
+        let inspected = body(&call(server, "inspect_project", json!({})));
+        let mut rules = inspected["project"]["boards"][0]["rules"]["effective"]["values"].clone();
+        rules["clearance_nm"] = json!(clearance);
+        let params = json!({"board":board,"expected_revision":inspected["revision"],"rules":rules});
+        let result = body(&call(server, "execute", json!({"command":pcbcraft_engine::SET_RULES,"params":params})));
+        assert_eq!(result["project"]["boards"][0]["rules"]["effective"]["values"], rules);
+        result
+    };
+    let changed = edit_clearance(&mut s, 410_000);
     // Top-level per-hole-kind drill limits work through MCP set_rules and check_design without editing on check.
     let drill_params = json!({
         "board": board,
@@ -877,6 +888,7 @@ fn board_rules_mcp_discovery_authorship_and_diagnostics_agree() {
     let weaken_slot =
         call(&mut s, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{"board":board,"min_non_plated_slot_width_nm":500_000}}));
     assert_eq!(weaken_slot["isError"], true);
+    edit_clearance(&mut s, 420_000);
 }
 
 /// Real JSON-RPC tool dispatch preserves class query data when full inspection is suppressed.

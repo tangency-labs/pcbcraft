@@ -750,19 +750,14 @@ pub(crate) fn field_schema(name: &str) -> Value {
     json!({"type":"integer","minimum":min,"maximum":max})
 }
 
-/// The shared catalog accepts the version-1 core values or explicit null to restore built-in
-/// behavior; optional per-hole-kind drill limits are supplied as top-level command parameters.
+/// Effective values can be passed back unchanged. Only the version-1 core is required.
 pub(crate) fn schema() -> Value {
-    let properties: BTreeMap<_, _> = CORE_LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).map(|name| (*name, field_schema(name))).collect();
+    let properties: BTreeMap<_, _> = LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).map(|name| (*name, field_schema(name))).collect();
     json!({"oneOf":[{"type":"null"},{"type":"object","properties":properties,"required":CORE_LIMIT_FIELDS.iter().chain(PREFERENCE_FIELDS).collect::<Vec<_>>(),"additionalProperties":false}]})
 }
 
-// The command's closed core is narrower than the persisted Values record.
 pub(crate) fn command_values(value: &Value) -> Result<Values, &'static str> {
-    let fields = value.as_object().ok_or("rules must be an object")?;
-    if fields.keys().any(|key| !CORE_LIMIT_FIELDS.contains(&key.as_str()) && !PREFERENCE_FIELDS.contains(&key.as_str())) {
-        return Err("rules accepts only core fields; supply drill range extensions at top level");
-    }
+    value.as_object().ok_or("rules must be an object")?;
     serde_json::from_value(value.clone()).map_err(|_| "must contain complete board rule values")
 }
 
@@ -886,6 +881,9 @@ impl Session {
             let mut values = command_values(&params["rules"]).map_err(|e| CommandError::InvalidParams(e.into()))?;
             for name in HOLE_DRILL_LIMIT_FIELDS {
                 if let Some(given) = params.get(*name) {
+                    if params["rules"].get(*name).is_some() {
+                        return Err(CommandError::InvalidParams(format!("Supply {name} either in rules or at top level, not both.")));
+                    }
                     let value = given.as_i64().ok_or_else(|| CommandError::InvalidParams(format!("{name} must be integer nanometres.")))?;
                     match *name {
                         "min_plated_drill_nm" => values.min_plated_drill_nm = value,

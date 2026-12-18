@@ -144,11 +144,13 @@ board supplies the scope. DRC reports the values and sources it actually used.
 `pcb.set_rules` requires `board`, `expected_revision` and `rules`. The latter is
 a complete object containing the eight core limit fields and three
 `PREFERENCE_FIELDS` listed by command discovery, or explicit `null` to remove
-authored defaults. Optional top-level parameters (`min_plated_drill_nm`,
+authored defaults. You can edit `rules.effective.values` from project inspection
+and pass that object directly as `rules`. The optional limits (`min_plated_drill_nm`,
 `max_plated_drill_nm`, `min_plated_slot_width_nm`, `max_plated_slot_width_nm`,
 `min_non_plated_drill_nm`, `max_non_plated_drill_nm`,
 `min_non_plated_slot_width_nm`, `max_non_plated_slot_width_nm`) set per-hole-kind
-drill size ranges alongside `rules` (and are refused when `rules` is `null`).
+drill size ranges. Supply each limit inside `rules` or at the top level, not
+both. Omitted limits revert to built-ins. A `null` reset accepts no limits.
 The optional `hole_spacing` parameter holds the drill-spacing
 minimums `hole_to_hole_nm` and `hole_to_copper_nm`, integer nanometres from 0 to the
 board coordinate range. A given `hole_spacing` replaces both: an omitted field (or

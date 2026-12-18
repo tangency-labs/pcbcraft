@@ -1954,7 +1954,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("solder_mask").is_some());
                 assert!(props.remove("parallel_runs").is_some());
                 for field in board::rules::HOLE_DRILL_LIMIT_FIELDS {
-                    assert!(props.remove(*field).is_some(), "{field}");
+                    let limit = props.remove(*field).unwrap();
+                    let nested = props["rules"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                    assert_eq!(nested.remove(*field), Some(limit), "{field}");
                 }
             }
             board::fabrication::EXPORT_FABRICATION => {
