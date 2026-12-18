@@ -3962,7 +3962,7 @@ impl PcbApp {
         }
         // Following resolves to the interface theme's scheme or the base's; `apply` changes
         // nothing when the same scheme is already in use.
-        pcbcraft_chrome::canvas_scheme::apply(Some(self.preferences.resolved_canvas_scheme(dark)));
+        pcbcraft_chrome::canvas_scheme::apply(Some(&self.preferences.resolved_canvas_scheme(dark)));
     }
 
     /// Open the colour scheme import or export dialog the Preferences window `session` asked for;
@@ -3970,7 +3970,7 @@ impl PcbApp {
     fn start_canvas_scheme_file(&mut self, ctx: &egui::Context, session: u64, request: preferences::SchemeFile) {
         let export = (request == preferences::SchemeFile::Export).then(|| {
             let scheme = self.preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark());
-            (canvas_scheme_files::file_name(&scheme.name), pcbcraft_chrome::canvas_scheme::export(scheme))
+            (canvas_scheme_files::file_name(&scheme.name), pcbcraft_chrome::canvas_scheme::export(&scheme))
         });
         if let Err(e) = self.canvas_scheme_files.start(ctx, session, export) {
             self.message = Some(format!("Color scheme: {e}"));

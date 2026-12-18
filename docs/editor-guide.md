@@ -313,7 +313,10 @@ holes, airwires, the footprint origin, selection, hover, route clearance markers
 and design rule markers. Each card pictures a
 small board in its colours. The first card, **Follow interface theme**, uses the
 scheme made for the interface theme in use, or **Classic** with a dark interface
-and **Light** with a light one when the theme has none. The built-in schemes are
+and **Light** with a light one when the theme has none. An imported theme that
+sets its own 3D viewport colour, directly or through an option it turns on by
+default, gets a scheme drawn from its colours the same
+way; a colour the file leaves out comes from its light or dark base. The built-in schemes are
 Classic, Dark, Light, Realistic and Colour-blind safe, then one for each of the
 interface themes 1-bit, 1-bit Dark, Akari, Amber Phosphor, Blueprint,
 Catppuccin Mocha, CGA, Clay, Clay Dark, Cupertino, Graphite, Green Phosphor,
