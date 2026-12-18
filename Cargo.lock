@@ -951,7 +951,7 @@ dependencies = [
 
 [[package]]
 name = "craft-agents"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "log",
  "nix 0.31.3",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "craft-control"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.4.3",
  "serde_json",
@@ -3904,7 +3904,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pcbcraft"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "pcbcraft-app",
@@ -3914,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-altium-ascii"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pcbcraft-units",
  "serde",
@@ -3923,7 +3923,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "cad-values",
@@ -3972,7 +3972,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-appimage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "backhand",
  "tempfile",
@@ -3980,7 +3980,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-board-solid"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pcbcraft-engine",
  "pcbcraft-geometry",
@@ -3992,7 +3992,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-chrome"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "egui",
  "egui_extras",
@@ -4011,7 +4011,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pcbcraft-app",
  "pcbcraft-engine",
@@ -4023,14 +4023,14 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-cli-bundle"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "win32job",
 ]
 
 [[package]]
 name = "pcbcraft-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "craft-plugin",
@@ -4057,7 +4057,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-geometry"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cad-geom",
  "cad-values",
@@ -4077,22 +4077,23 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-kicad"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "pcbcraft-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "craft-control",
  "pcbcraft-engine",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
 name = "pcbcraft-simulation"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dune-core",
  "dune-netlist",
@@ -4105,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dunce",
  "pcbcraft-engine",
@@ -4119,18 +4120,18 @@ dependencies = [
 
 [[package]]
 name = "pcbcraft-text"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "pcbcraft-units"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "pcbcraft-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "js-sys",

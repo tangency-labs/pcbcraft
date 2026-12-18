@@ -58,7 +58,7 @@ To move the entire outline, select it and press **M**.
 Choose **Draw → Corners → Round** for a tangent arc or **Chamfer** for a flat
 cut. Both commands also appear in Properties. Right-click a selected outline’s
 sharp corner to target just that corner. In the dialog you can select several
-corners or the whole outline. Enter the round radius or chamfer distance, check
+corners or the whole outline. Enter the **Fillet** radius or **Chamfer** distance, check
 [the live preview](book/images/outline-round-preview.png), and click **Apply**. One Undo restores the previous outline.
 
 Click a rounded corner on the canvas and edit its [**R** measurement](book/images/outline-round-radius.png) to move
@@ -205,7 +205,9 @@ waits for the preview to finish loading.
 
 [![The 3D renderer showing the LED flasher with the Browser on the left and Layers and Visibility filters below the compass.](book/images/board-3d.png)](book/images/board-3d.png)
 
-Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass or the
+Drag to orbit past either face, middle-drag to pan, and scroll to zoom.
+Select **Flip board view** at the upper right of the compass to see the
+opposite side while keeping the same zoom and center. Use the compass or the
 number keys (`1` Top, `2` Bottom, `3` Front, `4` Back, `5` Left, `6` Right, `0`
 Isometric) to look along a board axis or return to the isometric view. **Fit**
 (`F`) frames the board in the current orientation, above the navigation bar at

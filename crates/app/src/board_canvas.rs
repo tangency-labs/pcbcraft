@@ -211,6 +211,8 @@ pub(super) struct Overlays<'a> {
     pub(super) counterparts: &'a [pcbcraft_engine::board::correspondence::Source],
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
+    /// The new routes of an open Straighten Tracks review.
+    pub(super) straighten: Option<&'a crate::board_straighten::Edit>,
     /// Changes since an earlier version of the board.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) compare: Option<crate::board_compare::Overlay>,
@@ -1144,6 +1146,9 @@ pub(super) fn show(
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
+    }
+    if let Some(review) = overlays.straighten {
+        review.paint_canvas(&p, rect, camera, &state.hidden_layers);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(compare) = &overlays.compare {
@@ -2840,7 +2845,7 @@ mod tests {
     }
 
     const OFFSET_HOLE: CircularNpth =
-        CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000, machining: Vec::new() };
+        CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000, machining: Vec::new(), finished_hole: None };
 
     /// Publish and place a footprint with a hole; optionally center a later footprint's pad over it.
     fn offset_hole_fixture(overlap: bool) -> pcbcraft_engine::Session {
