@@ -408,7 +408,7 @@ enum ParamKind {
     BoardDrawingText,
     BoardDrawingCode,
     DrawingId,
-    /// Corner treatment style for closed outline editing (`chamfer` or `round`).
+    /// Corner treatment style for closed outline editing (`chamfer`, `round` or its alias `fillet`).
     OutlineCornerStyle,
     /// Positive corner distance/size in integer nanometres.
     OutlineCornerSize,
@@ -850,7 +850,7 @@ impl ParamKind {
             }
             Self::BoardDrawingCode => board::drawing::code::schema(),
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
-            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer","round"]}),
+            Self::OutlineCornerStyle => json!({"type":"string","enum":["chamfer","round","fillet"]}),
             Self::CircularGuide => board::circular_guide::address_schema(),
             Self::CircularRoutePrefix => {
                 let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
@@ -2011,7 +2011,7 @@ impl ParamKind {
                 .map_err(|_| "must contain a code's symbology, content and module_nm, with supported settings"),
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
-            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer or round)"),
+            Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer, round or fillet)"),
             Self::CircularRoutePrefix => {
                 if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops"].iter().any(|name| value.get(name).is_some()) {
                     return Err("must be an ordinary route prefix scoped by the outer board and revision");
@@ -4698,7 +4698,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             BOARD,
             EXPECTED_REVISION,
             Param { name: "drawing", required: true, summary: "Drawing UUID of a closed outline chain from inspection", kind: ParamKind::DrawingId },
-            Param { name: "style", required: true, summary: "Corner treatment style (chamfer or round)", kind: ParamKind::OutlineCornerStyle },
+            Param {
+                name: "style",
+                required: true,
+                summary: "Corner treatment style (chamfer, round or fillet)",
+                kind: ParamKind::OutlineCornerStyle,
+            },
             Param {
                 name: "size_nm",
                 required: true,

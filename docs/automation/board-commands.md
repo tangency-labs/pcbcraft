@@ -651,8 +651,8 @@ The project netlist and `effective_fields` stay in project inspection.
 
 `pcb.edit_outline_corners` takes a closed `drawing` UUID, `expected_revision`,
 `style` and a positive integer `size_nm`. For `"chamfer"` the size is the
-distance along each line. For `"round"` it is the tangent arc radius on
-Board Outline. Supply an optional `board` UUID and zero-based `corners` array
+distance along each line. For `"fillet"` (also accepted as `"round"`) it is
+the tangent arc radius on Board Outline. The response echoes the supplied style. Supply an optional `board` UUID and zero-based `corners` array
 or omit the array to edit every join between straight edges.
 
 With `dry_run: true` the command previews the edit without changing history.

@@ -12748,7 +12748,8 @@
           "style": {
             "enum": [
               "chamfer",
-              "round"
+              "round",
+              "fillet"
             ],
             "type": "string"
           }
