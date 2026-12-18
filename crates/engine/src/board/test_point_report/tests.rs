@@ -287,13 +287,7 @@ fn test_point_report_counts_split_lands_before_the_via_walk() {
             layer: CopperSelector::Opposite,
             feature: LayerFeature::Shape {
                 land: OffsetLand {
-                    geometry: LandGeometry {
-                        width_nm: 1_900_000,
-                        height_nm: 1_900_000,
-                        rotation: 0,
-                        shape: PadShape::Circle,
-                        corner_radius_nm: 0,
-                    },
+                    geometry: LandGeometry { width_nm: 1_900_000, height_nm: 1_900_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 },
                     offset: Point { x_nm: 0, y_nm: 0 },
                 },
             },
