@@ -630,7 +630,8 @@ fn escape_pads_reserves_native_bytes_in_order() {
     let refused = &preview["escape"]["refused"][0];
     assert_eq!(refused["pad"], pads[1]);
     assert_eq!(refused["reason"], "capacity");
-    assert!(refused["message"].as_str().unwrap().contains("16 MiB"));
+    let limit = format!("{} MiB", MAX_DOCUMENT_BYTES / (1024 * 1024));
+    assert!(refused["message"].as_str().unwrap().contains(&limit), "{refused}");
     assert!(view(&s).tracks().is_empty());
     params["dry_run"] = json!(false);
     let applied = run(&mut s, ESCAPE_PADS, params);
