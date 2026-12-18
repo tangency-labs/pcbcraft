@@ -3167,7 +3167,7 @@ fn bus_only_and_mixed_block_sheets_keep_drawings_and_page_context() {
     let mixed = saved_block(&mut source, root);
     let view = source.project().unwrap();
     for (bus, entry) in [(true, false), (false, true), (true, true)] {
-        let mut block = capture(view, &json!({"items":{"symbols":[view.symbols()[0].id()]}})).unwrap();
+        let mut block = capture(view, &json!({"items":{"symbols":[view.symbols()[0].id()],"wires":[]}})).unwrap();
         let flat = Arc::make_mut(&mut block.fragment.project).sheet_mut();
         if bus {
             flat.buses = view.buses.clone();
