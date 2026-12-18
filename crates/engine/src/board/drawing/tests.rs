@@ -1090,7 +1090,7 @@ fn invalid_outline_topology_is_refused_without_replacing_the_board() {
         (vec![ids[0]], "crosses or overlaps itself"),
         (vec![ids[1]], "crosses or overlaps itself"),
         (vec![ids[2], ids[3]], "exactly one outer outline"),
-        (vec![ids[2], ids[4]], "cross, touch or overlap"),
+        (vec![ids[2], ids[4]], "cross, touch or overlap at edges 4 and 1"),
         (vec![ids[2], ids[5], ids[6]], "cross, touch or overlap"),
         (vec![ids[2], ids[5], ids[7]], "cannot enclose another cut-out"),
     ] {

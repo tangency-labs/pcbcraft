@@ -134,8 +134,17 @@ impl Session {
         data.items.retain(|item| !replaced.contains(&item.id));
         let mut outlines = Vec::with_capacity(loops.len());
         for ring in loops {
-            let drawing =
-                Drawing { id: crate::fresh_id()?, layer, points: ring.points, closed: true, filled: false, stroke_nm, text: None, code: None, arcs: ring.arcs };
+            let drawing = Drawing {
+                id: crate::fresh_id()?,
+                layer,
+                points: ring.points,
+                closed: true,
+                filled: false,
+                stroke_nm,
+                text: None,
+                code: None,
+                arcs: ring.arcs,
+            };
             drawing.validate().map_err(CommandError::InvalidParams)?;
             outlines.push(drawing);
         }

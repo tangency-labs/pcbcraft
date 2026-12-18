@@ -1222,6 +1222,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "project.new",
             "nets.promote",
             "pcb.add_zone",
+            "pcb.set_outline_from_drawings",
             "pcb.apply_plane_zone",
             "pcb.create_board",
             "pcb.initialize_board_setup",

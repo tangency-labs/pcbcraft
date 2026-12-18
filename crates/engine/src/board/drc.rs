@@ -1607,8 +1607,12 @@ pub(super) fn validate_selected_outline(drawings: &[Drawing]) -> Result<(), Stri
             }
         }
         for (j, other) in contours.iter().enumerate().take(i) {
-            if contours_meet(contour, other) {
-                return Err(format!("outline loops {} and {} cross, touch or overlap", j + 1, i + 1));
+            if bounds_meet(contour.bounds, other.bounds) {
+                for (k, &edge) in other.edges.iter().enumerate() {
+                    if let Some(l) = contour.edges.iter().position(|&candidate| contour_edges_meet(edge, candidate)) {
+                        return Err(format!("outline loops {} and {} cross, touch or overlap at edges {} and {}", j + 1, i + 1, k + 1, l + 1));
+                    }
+                }
             }
             depth[i] += usize::from(in_contour(drawings[i].points[0], other));
             depth[j] += usize::from(in_contour(drawings[j].points[0], contour));
