@@ -1450,15 +1450,20 @@ fn undersized_ring_nm(land: &Contour, center: Point, diameter: i64, minimum: i64
     })
 }
 
+fn relative_to_land(point: Point, origin: Point) -> Point {
+    Point { x_nm: point.x_nm - origin.x_nm, y_nm: point.y_nm - origin.y_nm }
+}
+
 /// Minimum margin around the whole plated opening on one external copper contour. A slot's cap
 /// discs bound the ring of its connecting strip too, because a supported slotted land is convex.
-fn undersized_plated_ring_nm(pad: &RectPad, land: &Contour) -> Option<i64> {
+fn undersized_plated_ring_nm(pad: &RectPad, (origin, land): &(Point, Contour)) -> Option<i64> {
+    let ring = |center, diameter| undersized_ring_nm(land, relative_to_land(center, *origin), diameter, MIN_PLATED_RING_NM);
     if let Some(slot) = pad.plated_slot {
         let slot = slot.resolve(pad.center, 0, false)?;
-        return slot.cap_centres().into_iter().filter_map(|center| undersized_ring_nm(land, center, slot.width_nm(), MIN_PLATED_RING_NM)).min();
+        return slot.cap_centres().into_iter().filter_map(|center| ring(center, slot.width_nm())).min();
     }
     let drill = pad.drill_nm.filter(|drill| (1..=MAX_OFFSET_NM).contains(drill))?;
-    undersized_ring_nm(land, pad.center, drill, MIN_PLATED_RING_NM)
+    ring(pad.center, drill)
 }
 
 /// Annular-ring, paste area-ratio, courtyard, silkscreen and pin-1 findings for one footprint,
@@ -1506,8 +1511,13 @@ fn geometry_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &
         let bounded_lands: Vec<_> = lands
             .iter()
             .flatten()
-            .map(|land| (land, land.bounds()))
-            .filter(|(_, [min_x, min_y, max_x, max_y])| *max_x > h_min_x && *min_x < h_max_x && *max_y > h_min_y && *min_y < h_max_y)
+            .map(|(origin, land)| {
+                // Only the broad-phase envelope is in footprint coordinates.
+                let [left, top, right, bottom] = land.bounds();
+                let (x, y) = (origin.x_nm as f64, origin.y_nm as f64);
+                (land, *origin, [left + x, top + y, right + x, bottom + y])
+            })
+            .filter(|(_, _, [min_x, min_y, max_x, max_y])| *max_x > h_min_x && *min_x < h_max_x && *max_y > h_min_y && *min_y < h_max_y)
             .collect();
         if bounded_lands.is_empty() {
             continue;
@@ -1519,9 +1529,10 @@ fn geometry_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &
             let (hx, hy) = (hole.hole.center.x_nm as f64, hole.hole.center.y_nm as f64);
             let ring = bounded_lands
                 .iter()
-                .filter(|(_, [min_x, min_y, max_x, max_y])| hx > *min_x && hx < *max_x && hy > *min_y && hy < *max_y)
-                .filter(|(land, _)| land.cmp_local_boundary_margin(hole.hole.center, 0) == Ordering::Greater)
-                .filter_map(|(land, _)| undersized_ring_nm(land, hole.hole.center, hole.hole.diameter_nm, MIN_NON_PLATED_RING_NM))
+                .filter(|(_, _, [min_x, min_y, max_x, max_y])| hx > *min_x && hx < *max_x && hy > *min_y && hy < *max_y)
+                .map(|(land, origin, _)| (*land, relative_to_land(hole.hole.center, *origin)))
+                .filter(|(land, center)| land.cmp_local_boundary_margin(*center, 0) == Ordering::Greater)
+                .filter_map(|(land, center)| undersized_ring_nm(land, center, hole.hole.diameter_nm, MIN_NON_PLATED_RING_NM))
                 .min();
             if let Some(ring) = ring {
                 let key =
@@ -1684,7 +1695,7 @@ impl MeasuredLand {
             }
             PadShape::Polygon { .. } => {
                 work.charge(land_build_work(&geometry.shape))?;
-                let Some(contour) = geometry.native_contour(center) else {
+                let Some(contour) = geometry.footprint_contour(center) else {
                     return Ok(None);
                 };
                 let vertices: Vec<(f64, f64)> = contour.vertices().iter().map(|p| (p.x_nm as f64, p.y_nm as f64)).collect();
@@ -1695,7 +1706,7 @@ impl MeasuredLand {
             }
             PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
                 work.charge(land_build_work(&geometry.shape))?;
-                let Some(contour) = geometry.native_contour(center) else {
+                let Some(contour) = geometry.footprint_contour(center) else {
                     return Ok(None);
                 };
                 let Some(regions) = contour.resolved_regions().cloned() else {

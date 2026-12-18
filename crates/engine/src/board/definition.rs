@@ -1098,8 +1098,8 @@ impl RectPad {
         [self.mounting_land(), opposite]
     }
 
-    /// Bounded native contours of the same authored external copper lands.
-    pub(crate) fn external_copper_contours(&self) -> [Option<super::geometry::Contour>; 2] {
+    /// Centers and land-local contours of the same authored external copper lands.
+    pub(crate) fn external_copper_contours(&self) -> [Option<(Point, super::geometry::Contour)>; 2] {
         self.external_copper_lands().map(|land| land.and_then(|land| land.geometry.native_contour(land.center(self.center)?)))
     }
 
