@@ -57,6 +57,17 @@ fn polar_radius_in_mm_accepts_mils_and_discards_stale_input() {
 #[test]
 fn polar_move_refuses_mixed_selection_and_locked_part() {
     let mut h = routable();
+    let id = first_footprint(&h);
+    let track = add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
+    h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
+        footprints: [id].into(),
+        tracks: [track].into(),
+        ..Default::default()
+    });
+    h.run();
+    assert!(h.query_by_label("Polar radius").is_none());
+
+    let mut h = routable();
     let path = h.state().session.project().unwrap().board_document_path().unwrap();
     let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
@@ -138,14 +149,26 @@ fn go_to_part_or_pin_is_read_only() {
     let board = project.boards().next().unwrap();
     let part = board.footprints().find(|part| part.reference == "R2").unwrap();
     let pad = part.pads.iter().find(|pad| pad.number == "2").unwrap();
+    enter(&mut h, "Go to part or pin", "R2-999");
+    assert_eq!(h.state().message.as_deref(), Some("No matching part or pin on this board"));
+    h.get_by_label("Go to part or pin").click();
+    h.run();
+    clear_name(&mut h);
     enter(&mut h, "Go to part or pin", "R2");
+    assert!(h.state().message.is_none());
     assert_eq!(h.state().views.active.board.selection, [part.id.clone()].into());
     let centered = |center: Point, target: Point| {
         assert!(center.x_nm.abs_diff(target.x_nm) < 100 && center.y_nm.abs_diff(target.y_nm) < 100, "{center:?} vs {target:?}");
     };
     centered(h.state().views.active.camera.center(), part.position);
     let ctx = h.ctx.clone();
-    h.state_mut().run_window_command(&ctx, "view.go_to_part_or_pin", &json!({"view":view.0,"query":"R2-2"})).unwrap();
+    for query in [String::new(), format!("{:>81}", "R2")] {
+        let params = json!({"view":view.0,"query":query});
+        let error = h.state_mut().run_window_command(&ctx, "view.go_to_part_or_pin", &params).unwrap_err();
+        assert!(error.contains("must be 1 to 80 characters"), "{error}");
+    }
+    let params = json!({"view":view.0,"query":format!("{:>80}", "R2-2")});
+    h.state_mut().run_window_command(&ctx, "view.go_to_part_or_pin", &params).unwrap();
     h.run();
     let address = Pad::parse(&part.id, "2").unwrap().on_board(board.target.board);
     assert_eq!(h.state().views.active.inspection, [Source::Pad(PadTarget { board: board.target, pad: address })]);

@@ -1597,7 +1597,10 @@ mod live {
             id: "view.go_to_part_or_pin",
             title: "Go to Part or Pin",
             summary: "Select and center a part or pad in a PCB Layout view without editing the board.",
-            params: &[VIEW, Param { name: "query", summary: "Part reference or reference-pad, e.g. U1 or U1-6", required: true, kind: Kind::Name }],
+            params: &[
+                VIEW,
+                Param { name: "query", summary: "Part reference or reference-pad, e.g. U1 or U1-6", required: true, kind: Kind::Text(80) },
+            ],
         },
         WindowCommand {
             id: "view.select_inspection",

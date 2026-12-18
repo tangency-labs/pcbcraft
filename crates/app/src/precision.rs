@@ -96,10 +96,10 @@ pub(super) fn search(ui: &mut egui::Ui, view: ViewId) -> Option<String> {
 
 impl PcbApp {
     pub(super) fn go_to_part_or_pin(&mut self, id: ViewId, query: &str) -> Result<(), String> {
-        let query = query.trim();
-        if query.is_empty() || query.chars().count() > 80 {
+        if query.chars().nth(80).is_some() || query.trim().is_empty() {
             return Err("Enter a part or pin such as U1 or U1-6 (up to 80 characters)".into());
         }
+        let query = query.trim();
         let view = self.views.view(id).ok_or("The addressed view closed")?;
         let Some(crate::editor_view::DocumentTarget::Board(target)) = view.target() else {
             return Err("Choose a PCB Layout view".into());
