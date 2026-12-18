@@ -663,7 +663,81 @@ fn bom_recipe_switches_reset_overrides_and_label_the_profile_used_by_preview_and
     assert!(h.query_by_label_contains("not adopted by this board").is_some());
     select(&mut h, "profile", profile);
     edit(&mut h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":stale,"content":null}));
+    // The deleted recipe stays chosen with its override and refuses the preview until None.
+    assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Recipe").value().as_deref(), Some("Missing recipe"));
+    check(&h, "Bottom view (revision 1)", &json!(""));
+    assert!(h.query_by_label_contains(&format!("Output recipe {stale} was not found for this board.")).is_some());
+    select(&mut h, "recipe", "");
     check(&h, "None (generic rows)", generic);
+}
+
+/// A recipe deleted while chosen, with the table closed or open, stays chosen as Missing recipe:
+/// the preview and ZIP show the engine's refusal and Save to recipe is hidden until None or
+/// another recipe is chosen explicitly. A new project does not inherit the missing choice.
+#[test]
+fn bom_export_requires_an_explicit_recipe_after_recipe_deletion() {
+    let mut h = live_harness();
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let id = "00000000-0000-0000-0000-000000001277";
+    let content = json!({
+        "name":"layout","board":board,"units":"mm","file_stem":"layout","gerber_layers":[],"drill":true,
+        "placement_columns":[{"field":"reference","title":"Part"},{"field":"side","title":"Layer"}]
+    });
+    edit(&mut h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":id,"content":content}));
+    let preview = |h: &Harness<'_, PcbApp>| {
+        let Dialog::Bom(table) = &h.state().dialog else { panic!("expected BOM dialog") };
+        table.placement_preview_csv.clone()
+    };
+    let recipe = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Recipe").value();
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:recipe");
+    live_click(&mut h, &format!("dialog:bom:recipe:{id}"));
+    assert!(preview(&h).starts_with("Part,Layer\r\n"));
+    assert!(h.query_by_label("Save to recipe").is_some());
+    live_click(&mut h, "dialog:bom:close");
+
+    edit(&mut h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":id,"content":null}));
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(recipe(&h).as_deref(), Some("Missing recipe"));
+    assert_eq!(preview(&h), "");
+    let refusal = format!("Output recipe {id} was not found for this board.");
+    assert!(h.query_by_label_contains(&refusal).is_some(), "the preview shows the engine's refusal");
+    assert!(h.query_by_label("Save to recipe").is_none());
+    live_click(&mut h, "dialog:bom:assembly");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains(&refusal)), "{:?}", h.state().message);
+    h.state_mut().message = None;
+    live_click(&mut h, "dialog:bom:close");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(recipe(&h).as_deref(), Some("Missing recipe"), "reopening keeps the missing choice");
+
+    let generic = command(&mut h, EXPORT_ASSEMBLY, json!({"dry_run":true})).unwrap();
+    let base = mcp_archive(&mut h);
+    live_click(&mut h, "dialog:bom:recipe");
+    live_click(&mut h, "dialog:bom:recipe:");
+    assert_eq!(recipe(&h).as_deref(), Some("None (default / custom)"));
+    assert_eq!(preview(&h), generic["assembly"]["placement_preview"]["contents"].as_str().unwrap());
+    live_click(&mut h, "dialog:bom:assembly");
+    assert_eq!(captured(&h).1, base);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    // Save the recipe again and choose it, delete it with the table open, then start a new project.
+    edit(&mut h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":id,"content":content}));
+    live_click(&mut h, "dialog:bom:recipe");
+    live_click(&mut h, &format!("dialog:bom:recipe:{id}"));
+    assert!(preview(&h).starts_with("Part,Layer\r\n"));
+    edit(&mut h, pcbcraft_engine::SET_OUTPUT_RECIPE, json!({"recipe":id,"content":null}));
+    assert_eq!(recipe(&h).as_deref(), Some("Missing recipe"), "a deletion with the table open is kept too");
+    assert_eq!(preview(&h), "");
+    live_click(&mut h, "dialog:bom:close");
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(recipe(&h).as_deref(), Some("None (default / custom)"));
 }
 
 #[test]

@@ -173,14 +173,20 @@ pub fn validate_placement_columns(columns: &[PlacementColumn]) -> Result<(), Str
 }
 
 /// JSON Schema for a placement CSV column layout, shared by `pcb.set_output_recipe` and
-/// `pcb.export_assembly`.
+/// `pcb.export_assembly`. `uniqueItems` compares whole columns, so the `not` clause also refuses
+/// a field listed twice with different titles, as [`validate_placement_columns`] does.
 pub(crate) fn placement_columns_schema() -> Value {
     let fields: Vec<&str> = PlacementField::ALL.into_iter().map(PlacementField::key).collect();
+    let repeated: Vec<Value> = fields
+        .iter()
+        .map(|field| json!({"contains": {"required": ["field"], "properties": {"field": {"const": field}}}, "minContains": 2}))
+        .collect();
     json!({
         "type": "array",
         "minItems": 1,
         "maxItems": MAX_PLACEMENT_COLUMNS,
         "uniqueItems": true,
+        "not": {"anyOf": repeated},
         "items": {
             "type": "object",
             "additionalProperties": false,

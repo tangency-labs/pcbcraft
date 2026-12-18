@@ -146,7 +146,8 @@ pub(super) struct Table {
     project_opening: Option<Opened>,
     /// Base (empty) or a variant ID.
     build: String,
-    /// No recipe (empty) or the ID of a saved output recipe for this board.
+    /// No recipe (empty) or the ID of a saved output recipe for this board. A recipe deleted while
+    /// it is chosen stays chosen, shown as missing, until None or another recipe is chosen.
     recipe: String,
     /// The recipe whose column layout was last loaded into `columns`.
     loaded_recipe: String,
@@ -233,10 +234,12 @@ impl Table {
         // Only an explicit Base selection is null. Let the engine reject a deleted variant.
         let variant = (!self.build.is_empty()).then_some(&self.build);
         let mut params = json!({"board": board.board, "variant": variant});
-        let saved_recipe = (!self.recipe.is_empty()).then(|| find_recipe(project, board, &self.recipe)).flatten();
-        if let Some(recipe) = saved_recipe {
-            params["recipe"] = json!(recipe.id.to_string());
+        // Likewise a deleted recipe is still sent, so the engine refuses it instead of the
+        // preview and ZIP silently falling back to the board's origin and standard columns.
+        if !self.recipe.is_empty() {
+            params["recipe"] = json!(self.recipe);
         }
+        let saved_recipe = (!self.recipe.is_empty()).then(|| find_recipe(project, board, &self.recipe)).flatten();
         if !self.profile.is_empty() {
             params["assembly_profile"] = json!(self.profile);
         }
@@ -254,14 +257,18 @@ impl Table {
     }
 
     /// Switching recipes clears overrides. Changes to the selected recipe (including undo)
-    /// update inherited columns without replacing unsaved edits.
+    /// update inherited columns without replacing unsaved edits. A missing recipe keeps the
+    /// columns and profile as they are until None or another recipe is chosen.
     fn sync_recipe(&mut self, project: &Project, board: Option<BoardTarget>) {
+        let recipe = board.and_then(|board| find_recipe(project, board, &self.recipe));
+        if recipe.is_none() && !self.recipe.is_empty() {
+            return;
+        }
         let switched = self.recipe != self.loaded_recipe;
         if switched {
             self.loaded_recipe.clone_from(&self.recipe);
             self.profile.clear();
         }
-        let recipe = board.and_then(|board| find_recipe(project, board, &self.recipe));
         let saved = ColumnRow::from_layout(recipe.and_then(|recipe| recipe.content.placement_columns.as_deref()));
         if switched || (saved != self.loaded_columns && self.columns == self.loaded_columns) {
             self.columns.clone_from(&saved);
@@ -411,7 +418,8 @@ impl PcbApp {
         let Some(project) = self.session.snapshot() else { return };
         let bom_board = self.bom_board();
         let current = opened(&self.session);
-        if table.project_opening.replace(current).is_some_and(|previous| previous != current) {
+        let reopened = table.project_opening.replace(current).is_some_and(|previous| previous != current);
+        if reopened {
             table.build.clear();
             // Start clean so sync_recipe can load the new project's layout even for the same recipe ID.
             table.loaded_columns = ColumnRow::defaults();
@@ -422,10 +430,17 @@ impl PcbApp {
         if !builds.iter().any(|(id, _)| *id == table.build) {
             builds.push((table.build.clone(), "Missing variant".to_owned()));
         }
-        let recipes = recipe_choices(&project, bom_board);
+        let mut recipes = recipe_choices(&project, bom_board);
         if !recipes.iter().any(|(id, _)| *id == table.recipe) {
-            table.recipe.clear();
+            // Like a deleted build, a recipe deleted in this project opening stays chosen and
+            // blocks the placement preview and ZIP until None or another recipe is chosen.
+            if reopened {
+                table.recipe.clear();
+            } else {
+                recipes.push((table.recipe.clone(), "Missing recipe".to_owned()));
+            }
         }
+        let recipe_found = bom_board.is_some_and(|board| find_recipe(&project, board, &table.recipe).is_some());
         let profiles = profile_choices(&project, bom_board, &table.recipe);
         if !profiles.iter().any(|(id, _)| *id == table.profile) {
             table.profile.clear();
@@ -512,7 +527,7 @@ impl PcbApp {
             .unwrap_or_default()
             .to_owned();
         let (idle, board) = (self.bom_save_idle(), bom_board.is_some());
-        let can_save_recipe = !table.recipe.is_empty() && self.session.scope() == SessionScope::Edit && !self.project_action_pending();
+        let can_save_recipe = recipe_found && self.session.scope() == SessionScope::Edit && !self.project_action_pending();
         let (mut export, mut assembly, mut close, mut choose, mut save_recipe) = (false, false, false, false, false);
         let choosing = self.bom_file.is_some();
         let mut chosen = None;

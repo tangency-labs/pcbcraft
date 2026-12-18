@@ -29,8 +29,11 @@ format, recipe, profile, placement columns and sort. Creating or opening a
 project starts **Build** at **Base** and discards unsaved placement edits.
 The table loads the selected recipe’s saved columns or the standard columns
 if no layout is saved. If the selected variant was deleted, **Build** shows **Missing variant**. Choose **Base** or
-another variant to preview and export again. A deleted recipe or a profile the
-board no longer adopts goes back to None.
+another variant to preview and export again. Likewise, if the selected recipe was
+deleted, **Recipe** shows **Missing recipe**, and the placement preview and
+**Export assembly ZIP** show the engine's refusal until you choose
+**None (default / custom)** or another recipe. **Save to recipe** is hidden
+meanwhile. A profile the board no longer adopts goes back to None.
 
 **Export file** suggests `<project>-BOM.<format>` (`<project>-BOM_Grouped.<format>`
 when grouped, with `-<variant>` after the project name for a variant). In file names

@@ -194,11 +194,37 @@ class OutputRecipeSchemaTests(unittest.TestCase):
             {"placement_columns": [{"field": "reference", "title": " Designator"}]},
             {"placement_columns": [{"field": "reference", "title": "A" * 65}]},
             {"placement_columns": [{"field": "reference", "extra": 1}]},
+            {"placement_columns": [{"field": "reference"}, {"field": "reference"}]},
             {"recipe": "00000000-0000-0000-0000-000000000000"},
             {"dry_run": "yes"},
         ]:
             with self.subTest(rejected=invalid):
                 self.assertFalse(self.export_assembly_validator.is_valid(invalid))
+
+    def test_published_placement_columns_schema_refuses_repeated_fields(self):
+        """A field listed twice is refused even with different titles, as the engine refuses it."""
+        recipe_columns = Draft202012Validator(self.placement_columns_schema)
+        export_columns = Draft202012Validator(
+            self.export_assembly_validator.schema["properties"]["placement_columns"]
+        )
+        fields = self.placement_columns_schema["items"]["properties"]["field"]["enum"]
+        self.assertEqual(len(fields), 8)
+        for validator in (recipe_columns, export_columns):
+            self.assertTrue(validator.is_valid([{"field": "reference"}, {"field": "x_mm", "title": "Mid X"}]))
+            self.assertTrue(validator.is_valid([{"field": field} for field in fields]))
+            for field in fields:
+                for layout in [
+                    [{"field": field}, {"field": field, "title": "Second"}],
+                    [{"field": field, "title": "First"}, {"field": field, "title": "Second"}],
+                    [{"field": field, "title": "First"}, {"field": "reference" if field != "reference" else "value"}, {"field": field}],
+                ]:
+                    with self.subTest(field=field, rejected=layout):
+                        self.assertFalse(validator.is_valid(layout))
+        self.assertFalse(
+            self.export_assembly_validator.is_valid(
+                {"placement_columns": [{"field": "reference"}, {"field": "reference", "title": "Ref2"}]}
+            )
+        )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is needed for the JavaScript pattern check")
     def test_published_patterns_match_ecmascript_regex(self):

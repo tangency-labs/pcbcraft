@@ -769,6 +769,22 @@ fn invalid_placement_columns_and_recipes_are_refused() {
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// The published layout schema limits each field to one column, whatever the titles, alongside
+/// `uniqueItems`: one `minContains: 2` clause per field under `not`.
+#[test]
+fn published_placement_columns_schema_limits_each_field_to_one_column() {
+    let schema = super::placement_columns_schema();
+    assert_eq!(schema["uniqueItems"], true);
+    let repeated = schema["not"]["anyOf"].as_array().unwrap();
+    let expected: Vec<Value> = super::PlacementField::ALL
+        .into_iter()
+        .map(|field| json!({"contains":{"required":["field"],"properties":{"field":{"const":field.key()}}},"minContains":2}))
+        .collect();
+    assert_eq!(repeated, &expected);
+    let published = crate::board::output_recipe::schema();
+    assert_eq!(published["oneOf"][1]["properties"]["placement_columns"], schema);
+}
+
 /// Rewrite selected component references in native project documents and reopen them through the
 /// file reader, simulating an external merge that introduced duplicate references.
 pub(super) fn reopen_with_rewritten_references(s: &Session, rewrites: &[(usize, &str)]) -> Session {
