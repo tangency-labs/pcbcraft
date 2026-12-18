@@ -589,6 +589,9 @@ impl PcbApp {
             Dialog::OutlineCorners(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::StraightenTracks(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::SelectMatching(edit) => {
                 self.views.bind(edit.source.view());
             }
