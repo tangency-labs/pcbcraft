@@ -855,7 +855,7 @@ pub(crate) fn call_editor_with_commit_limit(
 
 /// Timed counterpart to [`call_editor_with_commit_limit`] used only when live timing is active.
 #[cfg(not(target_arch = "wasm32"))]
-fn call_editor_with_commit_limit_timed(
+pub(crate) fn call_editor_with_commit_limit_timed(
     editor: &mut dyn Editor,
     request: &Value,
     reply_limit: usize,
@@ -1085,7 +1085,12 @@ fn call_editor_with_commit_limit_timed(
                         ));
                     }
                 }
-                if matches!(id, pcbcraft_engine::board::fill::INSPECT_FILL | pcbcraft_engine::schematic_pdf::EXPORT_PDF) {
+                if matches!(
+                    id,
+                    pcbcraft_engine::board::fill::INSPECT_FILL
+                        | pcbcraft_engine::schematic_pdf::EXPORT_PDF
+                        | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
+                ) {
                     let size_start = Instant::now();
                     let checked = check_report_reply_size(id, request, &result, reply_limit);
                     timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));

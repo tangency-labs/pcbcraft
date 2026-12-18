@@ -1722,11 +1722,20 @@ fn part_group_field_preview_keeps_live_and_headless_payload() {
     let wire = json!({"method":"engine.execute","params":request});
     let frame_len = serde_json::to_vec(&crate::live::success_reply(&wire, result.clone())).unwrap().len();
     let before = editor.session.inspect();
-    let fits = crate::live::call_editor_with_commit_limit(&mut editor, &wire, frame_len, || panic!("preview requested a commit")).unwrap();
-    assert_eq!(fits, result);
-    let error = crate::live::call_editor_with_commit_limit(&mut editor, &wire, frame_len - 1, || panic!("preview requested a commit")).unwrap_err();
-    assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
-    assert!(error.message().contains("narrower"));
+    for timed in [false, true] {
+        let mut run = |limit| {
+            let authorize = || panic!("preview requested a commit");
+            if timed {
+                crate::live::call_editor_with_commit_limit_timed(&mut editor, &wire, limit, &mut crate::timing::EditorTiming::default(), authorize)
+            } else {
+                crate::live::call_editor_with_commit_limit(&mut editor, &wire, limit, authorize)
+            }
+        };
+        assert_eq!(run(frame_len).unwrap(), result);
+        let error = run(frame_len - 1).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
+        assert!(error.message().contains("narrower"));
+    }
     assert_eq!(before, editor.session.inspect());
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     assert_eq!(editor.session.revision(), revision);
