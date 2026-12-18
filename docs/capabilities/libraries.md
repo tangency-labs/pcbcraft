@@ -89,6 +89,12 @@ selected, export stops with an error, and writes no files, when a slot's width r
 its width has both cap centres on the same point of the 1 nm board grid. A round slot, whose
 length equals its width, is written as a single drill hit.
 
+Plated pad holes and slots can have a
+[tolerance and a press-fit mark](../libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit),
+and round non-plated holes a tolerance. Holes of one size with different
+requirements are separate tools in the drill files and separate rows in the
+drill chart.
+
 Typed quantities accept and display engineering prefixes from atto (`a`) through
 exa (`E`), including femto (`f`) and peta (`P`), with exact canonical values and
 round-trip editing. See the [quantity contract](../libraries/part-schema.md). Generic parts can author

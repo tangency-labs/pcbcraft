@@ -586,7 +586,13 @@ impl PcbApp {
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::DetachBranch(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::OutlineCorners(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::StraightenTracks(edit) => {
                 self.views.bind(edit.source.view());
             }
             Dialog::SelectMatching(edit) => {

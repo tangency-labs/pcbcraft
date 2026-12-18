@@ -55,6 +55,70 @@ pub(super) fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
         .collect()
 }
 
+/// Bounded CPU probe for comparing the same accepted board and route gesture across revisions.
+/// Time only the frame that adopts each changed tip. Count painted tip-to-pad lines outside
+/// the timer: the static baseline keeps its pad-to-pad line instead of rebuilding a live tree.
+#[test]
+fn ratsnest_tree_and_changed_route_samples() {
+    use std::{hint::black_box, time::Instant};
+
+    let (mut h, _) = super::board_ratsnest_nets::two_nets();
+    let (start, end) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let pads: Vec<_> = board.footprints().map(|fp| fp.pads.iter().find(|pad| pad.number == "2").unwrap().center).collect();
+        assert_eq!(board.ratsnest().unwrap().lines.len(), 2);
+        let mut samples = Vec::new();
+        for batch in 0..24 {
+            let now = Instant::now();
+            for _ in 0..100 {
+                black_box(board.ratsnest().unwrap());
+            }
+            let ns = now.elapsed().as_nanos();
+            if batch >= 4 {
+                samples.push(ns / 100);
+            }
+        }
+        println!("board.ratsnest ns/build (100 per batch): {samples:?}");
+        (pads[0], pads[1])
+    };
+    let rect = h.get_by_label("PCB canvas").rect();
+    let from = h.state().views.active.camera.screen(start, rect);
+    let to = h.state().views.active.camera.screen(end, rect);
+    h.key_press(Key::X);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[start]);
+    let mut samples = Vec::new();
+    let mut live = 0;
+    let mut previous = start;
+    for index in 0..24 {
+        let fraction = if index % 2 == 0 { 0.35 } else { 0.65 };
+        h.hover_at(from.lerp(to, fraction));
+        let (elapsed, tip) = (0..40)
+            .find_map(|_| {
+                let now = Instant::now();
+                h.step();
+                let elapsed = now.elapsed().as_nanos();
+                let tip = *h.state().views.active.board.tracks.preview_route_points()?.last()?;
+                (tip != previous && tip != start).then_some((elapsed, tip))
+            })
+            .expect("the accepted route must adopt a different tip");
+        previous = tip;
+        if index >= 4 {
+            samples.push(elapsed);
+            let at = h.state().views.active.camera.screen(tip, rect);
+            if airwires(&h).iter().any(|[a, b]| (a.distance(at) < 1.5 && b.distance(to) < 1.5) || (b.distance(at) < 1.5 && a.distance(to) < 1.5)) {
+                live += 1;
+            }
+        }
+    }
+    println!("changed route ns/frame: {samples:?}; painted changed tip to destination: {live}/20");
+}
+
 /// Replace a draft text field through its actual input control.
 fn type_field(h: &mut Harness<'_, PcbApp>, label: &str, value: &str) {
     use egui::accesskit::Role;
