@@ -902,6 +902,13 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
         )
 }
 
+/// Explicit saved projects need the native filesystem rather than the open session.
+#[cfg(not(target_arch = "wasm32"))]
+fn saved_where_used(id: &str, params: &Value) -> Option<Result<Value, Failure>> {
+    let saved = id == pcbcraft_engine::library::sources::WHERE_USED && params.get("project_paths").is_some();
+    saved.then(|| crate::search_saved_where_used(params, || false))
+}
+
 /// Dispatch with the serving backend's version before invoking engine handlers.
 /// Symbol-field, net-label, pair, symbol-arrangement and variant override/substitution previews
 /// return the engine result even when inspection is disabled (the engine's
@@ -930,8 +937,8 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 Ok(result)
             } else {
                 #[cfg(not(target_arch = "wasm32"))]
-                if id == pcbcraft_engine::library::sources::WHERE_USED && params["params"].get("project_paths").is_some() {
-                    return crate::search_saved_where_used(&params["params"], || false);
+                if let Some(result) = saved_where_used(id, &params["params"]) {
+                    return result;
                 }
                 session.execute(id, &params["params"]).map_err(Failure::from)
             }
@@ -1020,6 +1027,10 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
                 Ok(result)
             } else {
                 let exec_start = Instant::now();
+                if let Some(result) = saved_where_used(id, &params["params"]) {
+                    timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                    return result;
+                }
                 let mut inspect_ns: u64 = 0;
                 let result = session
                     .execute_with_inspector(id, &params["params"], |session| {

@@ -37,15 +37,25 @@ type Answer = Option<WorkerOutcome>;
 static PICKER: Mutex<()> = Mutex::new(());
 
 /// The worker holds a weak result slot; dropping the pane or changing item cancels delivery.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Search {
     Pending(Arc<Mutex<Answer>>),
     Complete(Result<Arc<Report>, String>),
 }
 
 /// Disposable UI state is never written to project files, history, settings or Recent Projects.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(super) struct SavedUses(Option<Search>);
+
+impl Clone for SavedUses {
+    /// A fork can display finished results but must not keep the original pane's worker alive.
+    fn clone(&self) -> Self {
+        match &self.0 {
+            Some(Search::Complete(result)) => Self(Some(Search::Complete(result.clone()))),
+            Some(Search::Pending(_)) | None => Self::default(),
+        }
+    }
+}
 
 impl SavedUses {
     /// Detect completion without waiting for a filesystem operation or keeping the window awake.
@@ -247,6 +257,19 @@ mod tests {
         for (path, entry) in paths.iter().zip(recent.entries()) {
             assert_eq!(std::path::Path::new(path), entry.path);
         }
+    }
+
+    /// A fork stays idle and cannot prevent cancellation when the owning pane closes.
+    #[test]
+    fn fork_does_not_retain_pending_saved_search() {
+        let slot = Arc::new(Mutex::new(None));
+        let worker = Arc::downgrade(&slot);
+        let owner = SavedUses(Some(Search::Pending(slot)));
+        let fork = owner.clone();
+        assert_eq!(worker.strong_count(), 1);
+        drop(owner);
+        assert_eq!(worker.strong_count(), 0);
+        assert!(fork.0.is_none());
     }
 
     /// Dismissing the native chooser clears pending state so no empty Clear button remains.

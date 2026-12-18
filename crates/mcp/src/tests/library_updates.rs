@@ -346,6 +346,9 @@ fn saved_where_used_adapter_matches_headless_for_explicit_inputs() {
     args["version"] = json!(version);
     let report = live(&mut editor, args.clone()).unwrap();
     assert_eq!(headless.call("engine.execute", args.clone()).unwrap(), report);
+    headless.set_timing_enabled(true);
+    assert_eq!(headless.call("engine.execute", args.clone()).unwrap(), report);
+    assert_eq!(headless.take_timing().unwrap().post_edit_inspect_ns, 0);
     assert_eq!(report["inputs"][0]["name"], "Saved Fixture");
     assert_eq!(report["inputs"][0]["status"], "searched");
     assert_eq!(report["inputs"][1]["status"], "unreadable");
