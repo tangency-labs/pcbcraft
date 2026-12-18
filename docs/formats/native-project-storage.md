@@ -2549,6 +2549,12 @@ there; recovery can read the previous recorded state, or the new snapshot
 already holds the state supplied for publication. The writer tries another
 snapshot at the next edit.
 
+Before replacing a recovery snapshot, the writer reads back the staged file
+and loads it with the same snapshot decoder used at restart. The packed bytes,
+publication generation and loaded documents must match the intended snapshot.
+If verification fails, the previous snapshot and journal stay in place. This
+check does not protect against later damage to files already published.
+
 A single edit can exceed the 64 MiB frame payload limit, for example when
 embedding 3D models. In that case the writer publishes the edited project as a
 new recovery snapshot and starts an empty journal. If publication fails before
