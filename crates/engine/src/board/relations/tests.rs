@@ -1895,6 +1895,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Composed pin-number column list and optional separator (#916).
             crate::library::sources::PREVIEW_PIN_TABLE => {
+                // Optional captured symbol for the pin-table re-import difference preview.
+                assert_eq!(props.remove("item"), Some(json!({"type": "object"})), "{name}");
                 let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
                 assert_eq!(mapping.remove("number_separator"), Some(json!({"type": "string", "maxLength": 8})));
                 let col = json!({"type": "integer", "minimum": 0, "maximum": 63});
