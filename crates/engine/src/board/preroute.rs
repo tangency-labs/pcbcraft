@@ -30,7 +30,7 @@ pub const PREROUTE_CHECK: &str = "pcb.preroute_check";
 pub const BLOCKED_CHECKS: &[&str] = &[
     "net.width_exceeds_layer_max (per-layer maximum track width rules are not yet supported)",
     "Local convex pad enclosures only; nonconvex or analytic lands, traces, via obstacles and global pathfinding are not checked",
-    "pad.layer_enclosed: via escapes inside the barrier are not checked for legality; a warning does not establish via feasibility",
+    "pad.layer_enclosed: multi-layer via escapes inside a barrier (including between differing per-layer barriers) are not checked for legality; a warning does not establish via feasibility",
 ];
 
 /// Finding severity reported by `pcb.preroute_check`.
@@ -121,9 +121,21 @@ struct CheckedPad {
 const MAX_LISTED: usize = 1000;
 const MAX_LANDS: usize = 32_768;
 
+fn barrel_contour(pad: &super::view::PadView) -> Option<Contour> {
+    if let Some(slot) = pad.plated_slot {
+        return Some(slot.contour());
+    }
+    let drill = pad.drill_nm.filter(|&drill| drill > 0)?;
+    Some(Contour::capsule(pad.center, pad.center, drill as f64 / 2.))
+}
+
 fn resolved_lands(pad: &super::view::PadView) -> Vec<(Uuid, Contour)> {
     let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { return Vec::new() };
-    layers.iter().filter_map(|&layer| pad.copper_land_on(layer).map(|land| (layer, land.contour()))).collect()
+    let barrel = barrel_contour(pad);
+    layers
+        .iter()
+        .filter_map(|&layer| pad.copper_land_on(layer).map(|land| land.contour()).or_else(|| barrel.clone()).map(|contour| (layer, contour)))
+        .collect()
 }
 
 fn collect_checked_pads(view: BoardView<'_>) -> Result<Vec<CheckedPad>, CommandError> {

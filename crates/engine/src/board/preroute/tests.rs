@@ -367,6 +367,267 @@ fn bga_layer_enclosure_is_only_an_error_when_vias_cannot_fit() {
 }
 
 #[test]
+fn through_hole_omitted_inner_lands_keep_plated_barrels_for_contacts_and_obstacles() {
+    use crate::board::{
+        definition::{CopperBinding, LAYER_PADSTACK_FORMAT, PadShape, RectPad, write_saved},
+        padstack::{CopperOverride, CopperSelector, LayerFeature, PadStack},
+        rules::{SET_RULES, Values},
+    };
+
+    let mut definition = (*definition::basic_components("header-1x02-254").unwrap()).clone();
+    definition.library = "preroute-tht".into();
+    definition.id = "pin-grid-3x3".into();
+    definition.revision = 1;
+    definition.format = LAYER_PADSTACK_FORMAT.into();
+    definition.pads.clear();
+    let omit_inner = PadStack {
+        copper: vec![
+            CopperOverride { layer: CopperSelector::Inner { index: 1 }, feature: LayerFeature::Omitted },
+            CopperOverride { layer: CopperSelector::Inner { index: 2 }, feature: LayerFeature::Omitted },
+        ],
+        ..PadStack::default()
+    };
+    for (index, (x, y)) in (-1..=1).flat_map(|y| (-1..=1).map(move |x| (x, y))).enumerate() {
+        definition.pads.push(RectPad {
+            number: (index + 1).to_string(),
+            center: Point { x_nm: x * 800_000, y_nm: y * 800_000 },
+            width_nm: 400_000,
+            height_nm: 400_000,
+            rotation: 0,
+            shape: PadShape::Circle,
+            copper: CopperBinding::AllCopper,
+            corner_radius_nm: 0,
+            drill_nm: Some(200_000),
+            plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: None,
+            pad_stack: Some(Box::new(omit_inner.clone())),
+            process: None,
+            finished_hole: None,
+        });
+    }
+    definition.validate().unwrap();
+    let footprint_json = String::from_utf8(write_saved(&definition).unwrap()).unwrap();
+    let manifest = json!({"format": crate::library::LIBRARY_FORMAT, "id": definition.library, "name": "Preroute THT", "license": definition.license});
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "THT barrel preroute", "create_board": true})).unwrap();
+    session
+        .execute(
+            "library.load_source",
+            &json!({"source": "preroute-tht", "documents": {"library.json": manifest.to_string(), "footprints/pin-grid-3x3.json": footprint_json}}),
+        )
+        .unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 4, "expected_revision": session.revision()})).unwrap();
+    for index in 0..2 {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm": index * 10_000_000, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let res0805 = definition::basic_components("resistor-0805").unwrap();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({
+                "component": format!("component-{}", symbols[0].1),
+                "library": definition.library,
+                "definition": definition.id,
+                "definition_revision": definition.revision,
+                "mapping": {"1": "5", "2": "1"},
+                "unconnected_pads": ["2", "3", "4", "6", "7", "8", "9"],
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component": format!("component-{}", symbols[0].1), "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({
+                "component": format!("component-{}", symbols[1].1),
+                "library": res0805.library,
+                "definition": res0805.id,
+                "definition_revision": res0805.revision,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+    session
+        .apply(
+            PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component": format!("component-{}", symbols[1].1), "x_nm": 12_000_000, "y_nm": 0, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    for pin in ["1", "2"] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({
+                    "from": {"symbol": symbols[0].0, "terminal": pin},
+                    "to": {"symbol": symbols[1].0, "terminal": pin},
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+    }
+    session.apply(INITIALIZE_BASELINE, &json!({"expected_revision": session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let view = project.board_view(target).unwrap();
+    let outline = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let subject = view.footprints().next().unwrap().pads.into_iter().find(|pad| pad.number == "5").unwrap();
+    let copper: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    assert_eq!(copper.len(), 4);
+    assert!(subject.copper_land_on(copper[1]).is_none());
+    assert!(subject.copper_land_on(copper[2]).is_none());
+    let resolved = resolved_lands(&subject);
+    assert_eq!(resolved.len(), 4);
+    let barrel = Contour::capsule(subject.center, subject.center, 100_000.);
+    assert!(resolved.contains(&(copper[1], barrel.clone())));
+    assert!(resolved.contains(&(copper[2], barrel)));
+
+    session
+        .apply(
+            ADD_DRAWING,
+            &json!({
+                "board": target.board,
+                "layer": outline,
+                "points": [
+                    {"x_nm": -10_000_000, "y_nm": -10_000_000},
+                    {"x_nm": 25_000_000, "y_nm": -10_000_000},
+                    {"x_nm": 25_000_000, "y_nm": 10_000_000},
+                    {"x_nm": -10_000_000, "y_nm": 10_000_000}
+                ],
+                "closed": true,
+                "expected_revision": session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Top and bottom 0.4 mm lands (0.4 mm gap) enclose pad 5 and exclude 0.9 mm vias, but the
+    // 0.2 mm inner barrels leave a 0.6 mm gap that clears a 0.15 mm track + 2 x 0.2 mm spacing.
+    let set_rules = |session: &mut Session, values: Values| {
+        session.apply(SET_RULES, &json!({"board": target.board, "expected_revision": session.revision(), "rules": values})).unwrap();
+    };
+    set_rules(
+        &mut session,
+        Values {
+            clearance_nm: 200_000,
+            min_track_width_nm: 150_000,
+            preferred_track_width_nm: 150_000,
+            min_via_diameter_nm: 900_000,
+            preferred_via_diameter_nm: 900_000,
+            ..Values::default()
+        },
+    );
+    assert!(session.preroute_check(None, None, None).unwrap().is_clean());
+
+    // Foreign barrels on omitted inner layers still act as obstacles once the required gap (0.65 mm)
+    // exceeds the 0.6 mm barrel gap: Warning when 0.9 mm vias are not excluded on inner layers,
+    // Error when 1.1 mm vias are excluded on all four layers.
+    set_rules(
+        &mut session,
+        Values {
+            clearance_nm: 200_000,
+            min_track_width_nm: 250_000,
+            preferred_track_width_nm: 250_000,
+            min_via_diameter_nm: 900_000,
+            preferred_via_diameter_nm: 900_000,
+            ..Values::default()
+        },
+    );
+    let warning = session.preroute_check(None, None, None).unwrap();
+    assert_eq!(warning.counts, SeverityCounts { error: 0, warning: 1, info: 0, total: 1 });
+    assert_eq!(warning.findings[0].rule_id, "pad.layer_enclosed");
+
+    set_rules(
+        &mut session,
+        Values {
+            clearance_nm: 200_000,
+            min_track_width_nm: 250_000,
+            preferred_track_width_nm: 250_000,
+            min_via_diameter_nm: 1_100_000,
+            preferred_via_diameter_nm: 1_100_000,
+            ..Values::default()
+        },
+    );
+    let error = session.preroute_check(None, None, None).unwrap();
+    assert_eq!(error.counts, SeverityCounts { error: 1, warning: 0, info: 0, total: 1 });
+    assert_eq!(error.findings[0].rule_id, "pad.unreachable");
+}
+
+#[test]
+fn full_stack_pad_with_differing_per_layer_barriers_allows_via_escape_between_them() {
+    let front = Uuid::from_u128(1);
+    let back = Uuid::from_u128(2);
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    let build = |subject_layers: [Uuid; 2], min_via_nm: i64| {
+        let mut pads = vec![CheckedPad {
+            object_id: "subject".into(),
+            center: origin,
+            lands: subject_layers.into_iter().map(|layer| (layer, Contour::capsule(origin, origin, 100_000.))).collect(),
+            net: Some("Sig".into()),
+            membership: Some(1),
+            width_nm: 350_000,
+            clearance_nm: 200_000,
+            min_via_nm,
+        }];
+        // Wide top ring on `front` (radius ~1.45 mm, gap ~0.71 mm < 0.75 mm required).
+        let wide = [(1450, 0), (1025, 1025), (0, 1450), (-1025, 1025), (-1450, 0), (-1025, -1025), (0, -1450), (1025, -1025)];
+        for (index, (x, y)) in wide.into_iter().enumerate() {
+            let center = Point { x_nm: x * 1_000, y_nm: y * 1_000 };
+            pads.push(CheckedPad {
+                object_id: format!("top:{index}"),
+                center,
+                lands: vec![(front, Contour::capsule(center, center, 200_000.))],
+                net: None,
+                membership: Some(0),
+                width_nm: 350_000,
+                clearance_nm: 200_000,
+                min_via_nm,
+            });
+        }
+        // Tight bottom ring on `back` (0.4 mm pitch, gap 0.2 mm < 0.75 mm; excludes 0.3 mm vias inside it).
+        for (index, (x, y)) in (-1..=1).flat_map(|y| (-1..=1).map(move |x| (x, y))).filter(|&(x, y)| x != 0 || y != 0).enumerate() {
+            let center = Point { x_nm: x * 400_000, y_nm: y * 400_000 };
+            pads.push(CheckedPad {
+                object_id: format!("bot:{index}"),
+                center,
+                lands: vec![(back, Contour::capsule(center, center, 100_000.))],
+                net: None,
+                membership: Some(0),
+                width_nm: 350_000,
+                clearance_nm: 200_000,
+                min_via_nm,
+            });
+        }
+        let mut findings = Vec::new();
+        enclosure::check(&pads, 2, &mut findings).unwrap();
+        assert_eq!(findings.len(), 1);
+        findings.pop().unwrap()
+    };
+
+    // A 0.3 mm through via at (0.88, 0) mm fits inside the wide top ring and outside the tight bottom ring.
+    for order in [[front, back], [back, front]] {
+        let warning = build(order, 300_000);
+        assert_eq!(warning.object_ids[0], "subject");
+        assert_eq!(warning.rule_id, "pad.layer_enclosed");
+        assert_eq!(warning.severity, Severity::Warning);
+    }
+
+    // Only when vias are excluded inside every occupied layer's barrier does it become an Error.
+    let error = build([front, back], 2_300_000);
+    assert_eq!(error.object_ids[0], "subject");
+    assert_eq!(error.rule_id, "pad.unreachable");
+    assert_eq!(error.severity, Severity::Error);
+}
+
+#[test]
 fn excessive_local_density_returns_an_error_instead_of_a_clean_report() {
     let mut pads = ring();
     pads.swap(0, 4);

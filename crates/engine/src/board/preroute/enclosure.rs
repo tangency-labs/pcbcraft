@@ -162,7 +162,7 @@ pub(super) fn check(pads: &[CheckedPad], copper_layers: usize, findings: &mut Ve
             }
             witness = barrier(pad, source, &neighbors, &mut steps)?;
             let Some(closed) = &witness else { continue 'pads };
-            if pad.lands.len() < copper_layers && !excludes_vias(pad, &neighbors, closed.bounds) {
+            if copper_layers > 1 && !possible_escape && !excludes_vias(pad, &neighbors, closed.bounds) {
                 possible_escape = true;
             }
         }
