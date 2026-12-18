@@ -16,7 +16,8 @@ zone markers and a title block. The title block shows parameter values such as
 ## Current state
 
 - Sheets have paper (PR 1): a size, orientation and top-left corner, stored as
-  sheet/9. The schematic range stays ±1 m around the origin (`MAX_CENTER_NM` in
+  the [native sheet document](../formats/native-project-storage.md#sheet-paper-records).
+  The schematic range stays ±1 m around the origin (`MAX_CENTER_NM` in
   `crates/engine/src/schematic.rs`), and paper must fit inside it.
 - Sheets have a frame (PR 3): the page record names a template by library, name
   and revision, or none for a plain border 5 mm inside the edge. New sheets and
@@ -50,7 +51,7 @@ zone markers and a title block. The title block shows parameter values such as
 | Frame chooser | A **Frame** submenu (None, Default) beside **Paper** in the Browser's sheet menu. |
 | Existing sheets | On open, a sheet without paper gets the Default frame and the smallest A size whose placed paper holds its drawing and margin, with the title block covering none of the drawing, falling back to A0 landscape. Paper is placed around the drawing, with its top-left corner snapped to the grid and clamped to the schematic coordinate range. Near those limits it may not be centered; a size is chosen only if the clamped paper still holds the drawing, so drawing extends outside the paper only with the A0 fallback. Nothing moves. Like the bundled-library migration, adoption happens in memory without an undo step; the next save writes paper to older sheet files. |
 | Parameter syntax | Coline's `@scope.Name`, ported as a baseline. |
-| Paper colour | Uniform by default: paper and surround use the same theme-following canvas colour, with no paper shadow. Appearance preferences offer Shaded paper or a Custom sheet colour, plus a canvas colour. Overrides are opaque and remembered separately for light and dark themes; Use theme clears an override. Symbols and wires retain the theme palette. Custom symbol colours and print styling remain deferred. |
+| Paper colour | Uniform by default: the paper uses the theme-following canvas colour. In PCBcraft's own palettes the surround uses the same colour, with no paper shadow; a shared Craft theme's canvas is its opaque sheet paper, so the paper casts a shadow over the theme's backdrop. A personal canvas colour fills the surround as well, so a Uniform page with that override has no shadow under any theme. Appearance preferences offer Shaded paper or a Custom sheet colour, plus a canvas colour. Overrides are opaque and remembered separately for light and dark themes; Use theme clears an override. Symbols and wires retain the theme palette. Custom symbol colours and print styling remain deferred. |
 | Canvas | The paper outline marks the default export area; it is not an editing boundary. Parts can be placed and moved outside it, for example while rearranging circuits. The canvas around the paper keeps the theme's colour wherever the drawing lies. |
 | Grid | **Appearance → Show grid outside paper**, on by default, continues the schematic grid across the canvas. Turned off, the grid is drawn on the paper only. There is no mode that hides the paper or its outline. |
 
@@ -104,8 +105,9 @@ the value, and **New** adds an empty parameter by name.
 ## Storage sketch
 
 The `page` record, including the `template` reference, and both `parameters`
-objects are final as of sheet/9 and project/22. The template document schema is
-final for bundled templates; project template copies are still a sketch.
+objects follow the [native storage contract](../formats/native-project-storage.md#parameter-records).
+The template document schema is final for bundled templates. Project template copies
+remain a proposal.
 Coordinates are in nanometres, like the rest of the format.
 
 ```jsonc

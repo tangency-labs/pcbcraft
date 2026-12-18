@@ -230,21 +230,30 @@ impl Panel {
                         self.drag(&response, rect, canvas);
                         response.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to float. Release at the left or right edge to dock.");
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            action.close = icon_button(ui, "Close Parts Catalog", HeaderIcon::Close).clicked();
-                            action.expand = icon_button(ui, "Expand Parts Catalog", HeaderIcon::Full).clicked();
+                            let close = icon_button(ui, "Close Parts Catalog", HeaderIcon::Close);
+                            crate::automation::publish(ui, &close, "catalog:close");
+                            action.close = close.clicked();
+                            let expand = icon_button(ui, "Expand Parts Catalog", HeaderIcon::Full);
+                            crate::automation::publish(ui, &expand, "catalog:expand");
+                            action.expand = expand.clicked();
                             let label = if self.collapsed { "Expand catalog panel" } else { "Collapse catalog panel" };
-                            if icon_button(ui, label, HeaderIcon::Collapse(self.collapsed)).clicked() {
+                            let collapse = icon_button(ui, label, HeaderIcon::Collapse(self.collapsed));
+                            crate::automation::publish(ui, &collapse, "catalog:collapse");
+                            if collapse.clicked() {
                                 self.collapsed = !self.collapsed;
                                 ui.ctx().request_repaint();
                             }
                             let more = icon_button(ui, "Parts Catalog position", HeaderIcon::More);
+                            crate::automation::publish(ui, &more, "catalog:position");
                             egui::Popup::menu(&more).frame(menu::frame()).show(|ui| {
                                 ui.set_width(180.0);
                                 ui.label(crate::shell::dim("PANEL POSITION"));
-                                for (position, label) in
-                                    [(Position::Floating, "Float"), (Position::Left, "Dock left"), (Position::Right, "Dock right")]
-                                {
-                                    if MenuItem::new(label).choice(self.position == position).show(ui) {
+                                for (position, label, key) in [
+                                    (Position::Floating, "Float", "float"),
+                                    (Position::Left, "Dock left", "left"),
+                                    (Position::Right, "Dock right", "right"),
+                                ] {
+                                    if MenuItem::new(label).named(&format!("catalog:position:{key}")).choice(self.position == position).show(ui) {
                                         self.position = position;
                                         self.at = None;
                                         self.dragging = None;
@@ -352,7 +361,9 @@ pub fn source(ui: &mut Ui, label: &str, count: usize) {
 
 /// Shared full-width parts search. The caller manages query changes, focus and Enter.
 pub fn search(ui: &mut Ui, query: &mut String) -> Response {
-    solidcraft_ui_kit::search_field(ui, ui.make_persistent_id("parts_search"), query, "Search parts")
+    let response = solidcraft_ui_kit::search_field(ui, ui.make_persistent_id("parts_search"), query, "Search parts");
+    crate::automation::publish(ui, &response, "catalog:search");
+    response
 }
 
 /// Shared equal-width density segments. Short panes use List while retaining the saved choice.
@@ -362,12 +373,18 @@ pub fn view_picker(ui: &mut Ui, view: &mut View, compact: bool) -> View {
     }
     let views = [View::Small, View::Medium, View::Large, View::List];
     let mut selected = views.iter().position(|candidate| candidate == view).unwrap_or_default();
+    let targets = ["catalog:density:small", "catalog:density:medium", "catalog:density:large", "catalog:density:list"];
     solidcraft_ui_kit::segmented(
         ui,
         &mut selected,
         &["Small", "Medium", "Large", "List"],
-        solidcraft_ui_kit::Segments { small: true, compact: true, ..Default::default() },
+        solidcraft_ui_kit::Segments { small: true, compact: true, targets: &targets, ..Default::default() },
     );
+    for target in targets {
+        if let Some(rect) = solidcraft_ui_registry::rect_of(target) {
+            crate::automation::region(ui, target, rect, true);
+        }
+    }
     *view = views[selected];
     *view
 }

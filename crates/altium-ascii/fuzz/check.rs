@@ -1,14 +1,18 @@
 //! The property every input must satisfy, shared by the fuzz target and the regression tests.
 //!
 //! The first byte of an input picks the framing dialect and small limits, so that the fuzzer
-//! reaches the limit paths quickly; the rest is the file. [`check`] frames the file, decodes
-//! every property with every decoder, takes the inventory twice and asserts that what comes
-//! back is consistent. A failing assertion, a panic, a hang or an oversized allocation is a
+//! reaches the limit paths quickly; the rest is the file. [`check`] frames the file, exercises
+//! the byte decoders on every property and the named wrappers on first matches, takes the
+//! inventory twice and asserts that what comes back is consistent. A failing assertion, a panic, a hang or an oversized allocation is a
 //! finding.
+
+use std::hint::black_box;
 
 use pcbcraft_altium_ascii::framing::{Dialect, Limits, Record, Records};
 use pcbcraft_altium_ascii::inventory::{Catalog, Coverage, InventoryBuilder, take_inventory};
-use pcbcraft_altium_ascii::values::{Angle, Length};
+use pcbcraft_altium_ascii::values::{
+    Angle, Length, ValueProblem, decode_angle, decode_char_codes, decode_fine_length, decode_flag, decode_integer, decode_length, decode_word,
+};
 use pcbcraft_units::MAX_LENGTH_NM;
 
 /// The largest angle the decoder accepts, in microdegrees.
@@ -46,6 +50,11 @@ pub fn catalog() -> Catalog {
 
 /// Checks one input; panics when the reader breaks one of its promises.
 pub fn check(data: &[u8]) {
+    check_with_lengths(data, |_, _| {});
+}
+
+/// Runs the same check and exposes each raw mil-length result to the deterministic tests.
+pub fn check_with_lengths(data: &[u8], mut observe: impl FnMut(&[u8], &Result<Length, ValueProblem>)) {
     let (dialect, limits, file) = split(data);
     let catalog = catalog();
     let mut builder = InventoryBuilder::new(&catalog, &dialect);
@@ -57,7 +66,7 @@ pub fn check(data: &[u8]) {
         match item {
             Ok(record) => {
                 assert!(!failed, "a record came after an error");
-                check_record(&record, &limits, file.len());
+                check_record(&record, &limits, file.len(), &mut observe);
                 assert!(last_offset < Some(record.offset()), "record offsets must increase");
                 last_offset = Some(record.offset());
                 builder.add(&record);
@@ -84,8 +93,8 @@ pub fn check(data: &[u8]) {
     }
 }
 
-/// Checks one record against the limits, and decodes each property in every form.
-fn check_record(record: &Record, limits: &Limits, file_len: usize) {
+/// Checks a record's bounds and decodes every raw value before checking the named wrappers.
+fn check_record(record: &Record, limits: &Limits, file_len: usize, observe: &mut impl FnMut(&[u8], &Result<Length, ValueProblem>)) {
     assert!(record.offset() < file_len as u64, "a record must start inside the file");
     assert!(record.line() >= 1);
     assert!(record.properties().len() <= limits.max_properties);
@@ -95,30 +104,56 @@ fn check_record(record: &Record, limits: &Limits, file_len: usize) {
         assert!(!name.is_empty() && name.len() <= limits.max_name_bytes);
         assert!(property.offset() >= record.offset() && property.line() >= record.line());
         bytes += name.len() + property.value().len();
-        let Ok(name) = std::str::from_utf8(name) else {
-            continue;
-        };
-        if let Ok(Some(length)) = record.length(name) {
-            assert!(length.to_nm().abs() <= MAX_LENGTH_NM);
-            assert_eq!(record.length(name), Ok(Some(Length::from_internal_units(length.internal_units()))));
-        }
-        if let Ok(Some(fine)) = record.fine_length(name) {
-            assert!(fine.to_nm().abs() <= MAX_LENGTH_NM);
-        }
-        if let Ok(Some(angle)) = record.angle(name) {
-            assert!(angle.microdegrees().abs() <= MAX_ANGLE_MICRODEGREES);
-            assert_ne!(angle, Angle::from_microdegrees(i64::MIN));
-        }
-        let _ = record.flag(name);
-        let _ = record.integer(name);
-        let _ = record.word(name, WORDS);
-        let _ = record.text(name);
-        let _ = record.char_codes(name);
-        if let Err(error) = record.length(name) {
-            // Each quoted byte becomes at most one character, a replacement character when invalid.
-            assert!(error.value.chars().count() <= 64, "an error quotes at most 64 bytes of the value");
-            assert!(!error.to_string().is_empty());
+        let length = check_raw_value(property.value());
+        observe(name, &length);
+
+        // The named APIs require UTF-8 and only see the first ASCII-case-insensitive match.
+        if let Ok(name) = std::str::from_utf8(name)
+            && record.property(name).is_some_and(|first| std::ptr::eq(first, property))
+        {
+            check_named_value(record, name, length);
         }
     }
-    assert!(bytes <= limits.max_record_bytes, "a record must stay within its byte limit");
+    assert!(bytes <= limits.max_record_bytes, "name and value bytes must fit within the record limit");
+}
+
+/// Exercises the standalone byte decoders without needing a property name.
+fn check_raw_value(value: &[u8]) -> Result<Length, ValueProblem> {
+    let length = decode_length(value);
+    if let Ok(length) = length {
+        assert!(length.to_nm().abs() <= MAX_LENGTH_NM);
+        assert_eq!(length, Length::from_internal_units(length.internal_units()));
+    }
+    if let Ok(fine) = decode_fine_length(value) {
+        assert!(fine.to_nm().abs() <= MAX_LENGTH_NM);
+    }
+    if let Ok(angle) = decode_angle(value) {
+        assert!(angle.microdegrees().abs() <= MAX_ANGLE_MICRODEGREES);
+        assert_ne!(angle, Angle::from_microdegrees(i64::MIN));
+    }
+    // These decoders have no range invariant here; keep their evaluation in optimized fuzz builds.
+    let _ = black_box(decode_flag(value));
+    let _ = black_box(decode_integer(value));
+    let _ = black_box(decode_word(value, WORDS));
+    let _ = black_box(std::str::from_utf8(value));
+    let _ = black_box(decode_char_codes(value));
+    length
+}
+
+/// Checks the named APIs on the property that first-match lookup actually returns.
+fn check_named_value(record: &Record, name: &str, length: Result<Length, ValueProblem>) {
+    let named = record.length(name);
+    if let Err(error) = &named {
+        // Each quoted byte becomes at most one character, a replacement character when invalid.
+        assert!(error.value.chars().count() <= 64, "an error quotes at most 64 bytes of the value");
+        assert!(!error.to_string().is_empty());
+    }
+    assert_eq!(named.map_err(|error| error.problem), length.map(Some));
+    let _ = black_box(record.fine_length(name));
+    let _ = black_box(record.angle(name));
+    let _ = black_box(record.flag(name));
+    let _ = black_box(record.integer(name));
+    let _ = black_box(record.word(name, WORDS));
+    let _ = black_box(record.text(name));
+    let _ = black_box(record.char_codes(name));
 }

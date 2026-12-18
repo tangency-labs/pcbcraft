@@ -442,3 +442,233 @@ fn accepted_display_metadata_requires_its_version_and_a_nonempty_record() {
         assert!(Baseline::decode(&serde_json::to_vec(&invalid).unwrap()).is_err());
     }
 }
+
+/// A baseline saved before accepted display names shows a named net under its authored
+/// name, so reopening it proposes only nets whose shown name or membership would change.
+#[test]
+fn legacy_named_nets_without_display_names_are_not_proposed_again() {
+    let mut session = fixture();
+    for (from, to) in [("2", "1"), ("1", "2")] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":"symbol-2","terminal":from},"to":{"symbol":"symbol-3","terminal":to},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    let project = session.project().unwrap();
+    let at = project.terminal_position(project.symbols[0].terminals()[0]).unwrap();
+    session
+        .apply(crate::net_labels::ADD, &json!({"name":"BUS","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()}))
+        .unwrap();
+    let current = capture(session.project().unwrap(), 1);
+    let named: Vec<_> = current.nets.iter().filter(|net| !net.names.is_empty()).collect();
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].display_name.as_deref(), Some("BUS"));
+    let mut record = serde_json::to_value(&current).unwrap();
+    record["format"] = json!(FORMAT);
+    for net in record["nets"].as_array_mut().unwrap() {
+        net.as_object_mut().unwrap().remove("display_name");
+    }
+    let legacy = Baseline::decode(&serde_json::to_vec(&record).unwrap()).unwrap();
+    let changes = preview(&legacy, &capture(session.project().unwrap(), 2)).unwrap();
+    let unnamed = legacy.nets.iter().position(|net| net.names.is_empty()).unwrap();
+    assert_ne!(legacy.net_name(unnamed).as_deref(), current.nets[unnamed].display_name.as_deref());
+    assert!(changes.removed_nets.is_empty() && changes.added_nets.is_empty());
+    let [promoted] = changes.promoted_nets.as_slice() else { panic!("{changes:?}") };
+    assert_eq!(promoted.terminals, legacy.nets[unnamed].terminals);
+    assert_eq!(Some(&promoted.from), legacy.net_name(unnamed).as_ref());
+    assert_eq!(Some(&promoted.to), current.nets[unnamed].display_name.as_ref());
+    assert_eq!(promoted.records_origin, None);
+    assert!(changes.components.is_empty() && changes.blockers.is_empty() && !changes.is_noop());
+
+    // A stored name that changes, and a net that gets an authored name, are ordinary changes.
+    let mut stored = current.clone();
+    stored.nets[unnamed].display_name = Some("Net-0099".into());
+    let mut labelled = current.clone();
+    labelled.nets[unnamed].names = vec!["SIG".into()];
+    for (accepted, proposed) in [(&stored, &current), (&legacy, &labelled)] {
+        let changes = preview(accepted, proposed).unwrap();
+        assert_eq!((changes.removed_nets.len(), changes.added_nets.len(), changes.promoted_nets.len()), (1, 1, 0));
+    }
+}
+
+/// Opening and previewing a board with legacy names writes nothing. Apply renames the net in one
+/// undo step and leaves its identity, its routing and its terminals alone.
+#[test]
+fn applying_a_promotion_keeps_the_net_and_its_tracks() {
+    let mut session = fixture();
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":"symbol-2","terminal":"2"},"to":{"symbol":"symbol-3","terminal":"1"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    // A track, so the comparisons below would notice Apply or Undo losing routing.
+    session
+        .apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let front = session
+        .project()
+        .unwrap()
+        .board_setup()
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let points = [crate::schematic::Point { x_nm: 2_000_000, y_nm: 5_000_000 }, crate::schematic::Point { x_nm: 6_000_000, y_nm: 5_000_000 }];
+    session.apply(crate::ADD_TRACKS, &json!({"layer":front,"width_nm":200_000,"points":points,"expected_revision":session.revision()})).unwrap();
+    let mut project = session.project().unwrap().clone();
+    let mut accepted = capture(&project, 1);
+    accepted.format = FORMAT.into();
+    for net in &mut accepted.nets {
+        net.display_name = None;
+    }
+    Arc::make_mut(&mut project.board).baseline = Some(Arc::new(accepted.clone()));
+    let saved = encode_documents(Arc::new(project)).unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(crate::persistence::decode_documents(&saved).unwrap());
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let state = |session: &Session| {
+        let project = session.project().unwrap();
+        (project.net_registry.clone(), project.board.footprints.clone(), project.board.tracks.clone())
+    };
+    let before = state(&session);
+    assert!(!before.2.is_empty(), "the fixture has a track to keep");
+
+    session.apply(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":session.revision()})).unwrap();
+    let report = session.board_update_report().unwrap();
+    assert_eq!(report["changes"]["promoted_nets"].as_array().unwrap().len(), 1);
+    assert_eq!((&report["changes"]["removed_nets"], &report["changes"]["added_nets"]), (&json!([]), &json!([])));
+    assert_eq!(report["can_apply"], true);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+
+    let (revision, token) = (session.revision(), report["plan_token"].clone());
+    session.apply(APPLY_UPDATE, &json!({"board":board,"plan_token":token,"expected_revision":revision})).unwrap();
+    assert_eq!(session.revision(), revision + 1);
+    assert_eq!(state(&session), before);
+    let baseline = session.project().unwrap().board.baseline.clone().unwrap();
+    assert_eq!(baseline.nets[0].terminals, accepted.nets[0].terminals);
+    assert_eq!(baseline.nets[0].display_name.as_deref(), report["changes"]["promoted_nets"][0]["to"].as_str());
+    let reopened = crate::persistence::decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap();
+    assert!(preview(reopened.board.baseline.as_ref().unwrap(), &capture(&reopened, 3)).unwrap().is_noop());
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// An older unnamed net with one terminal does not say whether the schematic connected it. The
+/// preview says so and names the origin Apply would record, whichever it is now.
+#[test]
+fn an_unknown_singleton_origin_is_reported_before_it_is_recorded() {
+    use crate::library::parts::PadIds;
+    let session = fixture();
+    let mut baseline = capture(session.project().unwrap(), 1);
+    let (&component, part) = baseline.components.iter_mut().next().unwrap();
+    part.package.as_mut().unwrap().mapping.insert("2".into(), PadIds::Many(vec!["2".into(), "9".into()]));
+    let terminals = vec![TerminalKey { component, terminal: "2".into() }];
+    let net = |name: Option<&str>, origin| NetState { display_name: name.map(Into::into), terminals: terminals.clone(), names: Vec::new(), origin };
+    let with = |format: &str, net: NetState| {
+        let mut record = baseline.clone();
+        (record.format, record.nets) = (format.into(), vec![net]);
+        record.validate().unwrap();
+        record
+    };
+    let fallback = with(MULTIPAD_FORMAT, net(None, None)).net_name(0).unwrap();
+    for origin in [NetOrigin::Schematic, NetOrigin::PadOnly] {
+        let name = if origin == NetOrigin::Schematic { "Net-0001" } else { "Unconnected" };
+        let proposed = with(NET_ORIGIN_FORMAT, net(Some(name), Some(origin)));
+        for (accepted, from) in [(with(MULTIPAD_FORMAT, net(None, None)), fallback.as_str()), (with(DISPLAY_FORMAT, net(Some(name), None)), name)] {
+            let changes = preview(&accepted, &proposed).unwrap();
+            let expected = NetPromotion { terminals: terminals.clone(), from: from.into(), to: name.into(), records_origin: Some(origin) };
+            assert_eq!(changes.promoted_nets, [expected]);
+            assert!(changes.removed_nets.is_empty() && changes.added_nets.is_empty() && !changes.is_noop());
+        }
+        assert!(preview(&proposed, &proposed).unwrap().is_noop());
+    }
+    // A known origin that changes is a connection change.
+    let known = |name: &str, origin| with(NET_ORIGIN_FORMAT, net(Some(name), Some(origin)));
+    let changes = preview(&known("Unconnected", NetOrigin::PadOnly), &known("Net-0001", NetOrigin::Schematic)).unwrap();
+    assert_eq!((changes.removed_nets.len(), changes.added_nets.len(), changes.promoted_nets.len()), (1, 1, 0));
+}
+
+/// Pad reduction must refuse removing a schematic-origin unnamed singleton while still
+/// retiring pad-only singletons and refusing unknown-origin singletons.
+#[test]
+fn replace_reviewed_package_refuses_removing_schematic_origin_singleton() {
+    use crate::library::parts::PadIds;
+    use crate::schematic::Point;
+
+    let session = fixture();
+    let project = session.project().unwrap();
+    let mut baseline = capture(project, 92);
+    let (&component, part) = baseline.components.iter_mut().next().unwrap();
+    let two_pad = super::super::assignment::Assignment {
+        component,
+        library: part.package.as_ref().unwrap().library.clone().unwrap(),
+        definition: part.package.as_ref().unwrap().definition.clone(),
+        definition_revision: part.package.as_ref().unwrap().revision,
+        mapping: BTreeMap::from([("1".into(), PadIds::One("1".into())), ("2".into(), PadIds::Many(vec!["2".into(), "9".into()]))]),
+        unconnected_pads: Vec::new(),
+    };
+    let one_pad = super::super::assignment::Assignment {
+        mapping: BTreeMap::from([("1".into(), PadIds::One("1".into())), ("2".into(), PadIds::One("2".into()))]),
+        ..two_pad.clone()
+    };
+    let previous = two_pad.footprint(1, Point { x_nm: 0, y_nm: 0 });
+    part.package = Some(Package::from_assignment(&two_pad));
+
+    // Schematic-origin unnamed singleton must be refused when reducing from two pads to one.
+    let mut schematic_baseline = baseline.clone();
+    schematic_baseline.format = NET_ORIGIN_FORMAT.into();
+    schematic_baseline.nets = vec![NetState {
+        display_name: Some("Net-0001".into()),
+        terminals: vec![TerminalKey { component, terminal: "2".into() }],
+        names: Vec::new(),
+        origin: Some(NetOrigin::Schematic),
+    }];
+    schematic_baseline.validate().unwrap();
+    let before_schematic = schematic_baseline.clone();
+    let error = schematic_baseline.replace_reviewed_package(&previous, &one_pad).unwrap_err();
+    assert_eq!(error, "Cannot remove an accepted schematic connection through a footprint revision.");
+    assert_eq!(schematic_baseline, before_schematic);
+
+    // Keeping two pads on that terminal preserves the schematic-origin singleton intact.
+    let still_two_pad = super::super::assignment::Assignment {
+        mapping: BTreeMap::from([("1".into(), PadIds::One("1".into())), ("2".into(), PadIds::Many(vec!["2".into(), "10".into()]))]),
+        ..two_pad.clone()
+    };
+    let mut kept_schematic = before_schematic.clone();
+    kept_schematic.replace_reviewed_package(&previous, &still_two_pad).unwrap();
+    assert_eq!(kept_schematic.nets, before_schematic.nets);
+
+    // Unknown-origin unnamed singleton remains refused with the existing error.
+    let mut unknown_baseline = baseline.clone();
+    unknown_baseline.format = DISPLAY_FORMAT.into();
+    unknown_baseline.nets = vec![NetState {
+        display_name: Some("Net-0001".into()),
+        terminals: vec![TerminalKey { component, terminal: "2".into() }],
+        names: Vec::new(),
+        origin: None,
+    }];
+    unknown_baseline.validate().unwrap();
+    let before_unknown = unknown_baseline.clone();
+    let error = unknown_baseline.replace_reviewed_package(&previous, &one_pad).unwrap_err();
+    assert_eq!(error, "Cannot remove an accepted connection without explicit net origin.");
+    assert_eq!(unknown_baseline, before_unknown);
+
+    // Pad-only unnamed singleton is still retired when reducing from two pads to one.
+    let mut pad_only_baseline = baseline;
+    pad_only_baseline.format = NET_ORIGIN_FORMAT.into();
+    pad_only_baseline.nets = vec![NetState {
+        display_name: Some("Unconnected".into()),
+        terminals: vec![TerminalKey { component, terminal: "2".into() }],
+        names: Vec::new(),
+        origin: Some(NetOrigin::PadOnly),
+    }];
+    pad_only_baseline.validate().unwrap();
+    pad_only_baseline.replace_reviewed_package(&previous, &one_pad).unwrap();
+    assert!(pad_only_baseline.nets.is_empty());
+    assert_eq!(pad_only_baseline.format, DISPLAY_FORMAT);
+}

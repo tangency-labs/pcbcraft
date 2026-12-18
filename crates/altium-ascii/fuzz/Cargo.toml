@@ -1,6 +1,7 @@
-# The fuzz harness of pcbcraft-altium-ascii. It is its own workspace, outside the main one, so
-# `cargo test --workspace` and the main lock file are unchanged; it needs a nightly toolchain
-# and cargo-fuzz, and runs on a schedule (.github/workflows/fuzz.yml).
+# This fuzz package has its own workspace. Main workspace commands do not build it,
+# and the main lock file is unchanged. `cargo test --workspace` now runs the reader's
+# regression tests in ../tests/fuzz_regressions.rs.
+# The scheduled harness needs nightly Rust and cargo-fuzz (.github/workflows/fuzz.yml).
 [package]
 name = "pcbcraft-altium-ascii-fuzz"
 version = "0.0.0"

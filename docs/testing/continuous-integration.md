@@ -1,10 +1,20 @@
 # Continuous integration
 
 PRs use staged validation so development pushes do not repeat the complete suite.
-Drafts skip CI jobs. Ready code PRs run repository checks, formatting and a quick
-native workspace compile. Adding `approved-for-ci` enables Clippy and native tests
-for the affected packages and their dependents. A passing selected stage reports
-`checks` as successful; missing approval is not an error.
+Drafts skip CI jobs. Ready code PRs run repository checks, formatting and Clippy
+across all native workspace targets, including test code. The quick job treats
+warnings as errors without running the tests. Adding `approved-for-ci` enables the `linux-tests` job
+with Clippy and tests for the affected packages and their dependents. The
+aggregate `checks` result reports whether the selected stage passed.
+
+## README badge
+
+The badge tracks the latest push to `main`. Yellow indicates a queued or
+running build. Click the badge for the live run list if the image is cached.
+The **Update main CI badge** workflow queries Actions at each transition so
+an older build finishing cannot overwrite the latest result. It publishes
+only `ci.svg` on the dedicated `ci-badge` branch. To refresh the image after
+a publication failure, run that workflow manually from `main`.
 
 ## What runs when
 
@@ -12,13 +22,20 @@ for the affected packages and their dependents. A passing selected stage reports
 | --- | --- |
 | Draft PR | No CI jobs |
 | Documentation-only PR | Markdown, schemas and Python/Node repository checks |
-| Code PR without `approved-for-ci` | Repository checks, formatting and quick native compile |
+| Code PR without `approved-for-ci` | Repository checks, formatting and workspace Clippy with `--all-targets` |
 | Code PR with `approved-for-ci` | Repository checks, formatting, affected-package Clippy and unit/integration tests, plus command-contract comparison |
 | PR changing Cargo manifests, Cargo.lock or deny.toml | Dependency license/source/ban checks in addition to its selected stage |
-| Main code push, merge group, nightly or manual workflow | Full native workspace suite, doctests and opt-in harness; Windows, browser packaging, WASI and dependency checks |
+| Main code push, merge group or manual CI run | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
+| Manual CI run on `release` | Full CI on Blacksmith, with the native Windows presentation smoke test on a GitHub-hosted desktop |
+| Manual Release PCBcraft run | Blacksmith native workspace tests and packages in parallel; all must pass before a draft or publication and version tag |
 | Unrelated label change on an approved PR | Repository checks and reuse of an actual approved native pass for the identical head and merge commit; no new native build |
 
-Windows, browser packaging, WASI, doctests and the opt-in performance harness do
+Automatic PR triage labels run when GitHub requests PR CI. The triage workflow
+uses GitHub's API to match the open PR to the source branch and exact revision.
+It reads PR metadata without checking out contributor code or using CI
+artifacts. New and reopened issues trigger triage directly.
+
+Windows and macOS tests, browser packaging, WASI, doctests and the opt-in performance harness do
 not run on ordinary PR events, even after approval. Removing `approved-for-ci`
 returns later pushes to quick feedback. Adding it enables affected native tests;
 it does not start the broad platform suite. Use Actions → CI → Run workflow on a
@@ -26,7 +43,7 @@ branch when a full run is needed before merge.
 
 A green PR result means its selected checks passed, not that every platform was
 qualified. PCBcraft currently has no merge queue or branch protection. Full
-coverage therefore runs after code lands on main and nightly, unless requested
+coverage therefore runs after code lands on main, unless requested
 manually beforehand. If a merge queue is enabled later, the existing merge-group
 trigger runs the full suite before its group lands. This policy reduces PR work;
 it does not establish a faster full cold build or enforce a GitHub merge rule.
@@ -56,55 +73,79 @@ existing run, never starts a build, and fails closed on API errors, revoked
 approval, stale revisions or missing results. Approval-label events and new
 pushes supersede prior PR work; unrelated labels cannot cancel a real build.
 
-## Full builds, Windows and caches
+## Full builds, desktop platforms and caches
 
-Pages builds and deploys run inside CI after the aggregate `checks` job succeeds
-in full-validation mode. Only public-repository main pushes and manual CI runs
-on main can deploy; PR, nightly and documentation-only runs do not publish the
-site. The build checks out the exact tested commit, and deployment checks main
-again before publishing so a superseded revision is skipped. An API failure
-prevents deployment. The separate push-triggered Pages workflow has been removed,
-so manual deployment also goes through the full CI workflow.
-
-Both Pages jobs use explicit status conditions so the quick-compile job's
-intentional skip during full CI does not suppress publication. Cancellation
-still stops publication, and deployment requires both the aggregate checks and
-the Pages build to succeed.
+The `web` job builds the release site once from the exact tested commit. It
+stages that output for Pages on public-repository main pushes and manual full
+CI runs on main. Deployment requires both the web build and the aggregate
+`checks` job to succeed, and checks main again before publishing so a
+superseded revision is skipped. A Pages artifact upload failure surfaces in
+deployment while desktop nightlies can continue. PR, scheduled, and
+documentation-only runs skip publication.
 
 Full runs retain the complete Windows workspace suite, both Windows Clippy
 passes, Python/Node regressions and the opt-in harness. Windows checkouts keep
 `core.autocrlf=true`; Git attributes protect recorded evidence bytes. The build
-job stages the existing native-window lifecycle test from Cargo's JSON output.
+job stages the native-window lifecycle executable reported by Cargo during
+the workspace tests, so the desktop smoke job uses that build.
 A separate GitHub Windows desktop runs that normally opt-in test with DX12/FXC
 and a 180-second deadline. Zero tests or a nonzero exit fail, and only the owned
 process is killed on timeout. This checks frame delivery, window lifetimes and
 close cancellation, not endurance or physical input latency.
 
+The macOS job runs the Rust workspace suite, including the desktop launcher and
+app title-bar tests. Visual and pointer-interaction checks on a macOS desktop
+still require a separate run.
+
 The Cargo `ci` profile retains assertions and overflow checks, disables incremental
 builds, and uses reduced debug metadata with optimized dependencies. Shipping
-release and ordinary development profiles are unchanged. Platforms have separate
-cache keys; only main saves caches and PRs restore them. New keys initially build
-cold. Default runners remain `ubuntu-latest` and `windows-latest`; `CI_RUNNER` and
-`CI_RUNNER_WINDOWS` can select provisioned runners. Custom Windows builds must be
-x64 MSVC executables compatible with the presenting `windows-latest` desktop.
-`CI_BUILD_JOBS` defaults to four, and `CI_BUILD_JOBS_WINDOWS` to two. No runner
-subscriptions, credentials or branch settings are changed here.
+release and ordinary development profiles are unchanged. Native Linux, Windows,
+macOS and browser WebAssembly restore one shared Cargo source snapshot. The
+Linux test job refreshes it weekly on successful main runs. The snapshot contains
+registry downloads and Git objects, so Cargo can fetch any new locked inputs
+from the restored snapshot. The archive unpacks into a Cargo home outside the
+checkout so Cargo resolves nested Git dependency workspaces independently.
+
+Each platform and target has a 1 GiB local sccache for libraries from the SolidCraft
+Git repository, including SolidCore. The action selects those packages from
+`Cargo.lock`. A pin change can restore the previous compiler archive for the same
+platform and toolchain. sccache matches individual compiler inputs before reuse,
+and successful main builds can publish under the new key. GitHub handles eviction
+of older archives. Linux quick and native checks share a cache, and PRs restore
+without publishing. WASI retains its separate compiled dependency cache.
+
+In full CI, the Linux, Windows and macOS test jobs each have 150 minutes for
+compilation, tests and cache upload. Quick Linux checks have 30 minutes and
+affected-package Linux checks have 90 minutes to allow for cold runs. The default
+runners are `ubuntu-latest`, `windows-latest` and `macos-latest`.
+`CI_RUNNER`, `CI_RUNNER_WINDOWS` and `CI_RUNNER_MACOS` select provisioned runners.
+Custom Windows builds must be x64 MSVC executables compatible with the presenting
+`windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
+`CI_BUILD_JOBS_WINDOWS` and `CI_BUILD_JOBS_MACOS` default to two.
 
 ## Scheduled fuzzing
 
 The separate `Fuzz` workflow fuzzes the Altium ASCII reader
 (`crates/altium-ascii`) for one hour each week, and for a chosen number of seconds
 when started by hand. It never runs on pull requests. The harness in
-`crates/altium-ascii/fuzz` is its own Cargo workspace, so the main lock file and
-workspace tests are unchanged; it needs nightly Rust and `cargo-fuzz`. A run fails
-on a panic, a broken reader property, an input that takes over 10 seconds, a single
+`crates/altium-ascii/fuzz` has its own Cargo workspace and needs nightly Rust and
+`cargo-fuzz`. Main workspace commands do not build the fuzz package, and the main
+lock file is unchanged. `cargo test --workspace` now runs the reader's regression
+tests in `crates/altium-ascii/tests/fuzz_regressions.rs`.
+
+A fuzz run fails on a panic, a broken reader property, an input that takes over 10 seconds, a single
 allocation over 256 MiB or more than 2 GiB in use, and uploads the failing input.
 The seed corpus is synthetic. Failing inputs belong in
 `crates/altium-ascii/fuzz/regressions`, where the ordinary test run checks them
 with the same property, together with the seeds and their cut and changed copies.
 Locally, from `crates/altium-ascii`:
-`cargo +nightly fuzz run ascii_reader fuzz/corpus/ascii_reader fuzz/seeds`
-(new inputs go to the first, ignored, directory).
+
+```sh
+mkdir -p fuzz/corpus/ascii_reader
+cargo +nightly fuzz run ascii_reader fuzz/corpus/ascii_reader fuzz/seeds
+```
+
+New inputs go to the first, ignored, directory.
 
 ## Evidence and scope
 
@@ -121,3 +162,15 @@ This work is separate from the investigation/container work in
 stages, package consumers, label changes, unknown inputs, strict completion and
 exact-revision reuse. Actual full Windows desktop qualification requires a full
 hosted run; local Linux results do not establish it.
+
+The [desktop builds guide](desktop-builds-and-releases.md) covers the manual
+preview workflow and the standalone Nightly workflow. Nightly builds and
+publishes desktop packages from `main` independently of the full CI suite.
+
+Versioned releases use the standalone **Release PCBcraft** workflow. It selects
+and pins the current `release` commit, tests the native workspace on all three
+Blacksmith platforms, builds the packages and stages or publishes only when all
+those jobs pass. Release branch pushes do not trigger a duplicate CI run, and CI
+does not stage releases or gate that workflow. The release tests do not run the
+desktop-only Windows window presentation smoke test. See
+[Releasing PCBcraft](../releasing.md) for versioning and publication.

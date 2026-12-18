@@ -1,13 +1,13 @@
 //! Objects an ASCII save is known to lose, routed to the source that still holds them.
 //!
-//! A plain-text save keeps some objects incompletely: a TrueType text keeps its font name but
-//! no font data, and a board-shape region keeps its kind but none of its outline vertices.
+//! The synthetic examples model incomplete objects: a TrueType text with its font name but
+//! no font data, and a board-shape region with its kind but none of its outline vertices.
 //! Such an object is never taken from the ASCII save. [`LossRules`] recognise the records that
 //! hold one, and [`route`] asks each [`ReplacementSource`] in turn for it: the binary board, or
 //! the Gerber X2 or STEP export of it. When no source supplies an object it is reported as
 //! *source lossy*, and a report that holds one cannot be signed off.
 //!
-//! Every other record, a multi-line text included, is read from the ASCII save as usual.
+//! The caller supplies the rules and handles unmatched records as usual.
 
 use std::fmt;
 

@@ -101,6 +101,18 @@ fn length_range_accepts_the_last_unit_and_refuses_the_next() {
     assert!(matches!(decode_length(b"-39370078.7402mil"), Err(ValueProblem::OutOfRange { .. })));
 }
 
+/// Scaling large but syntactically valid mantissas returns a typed range error, not a panic.
+#[test]
+fn length_scaling_overflow_is_a_range_error() {
+    let range = Err(ValueProblem::OutOfRange { range: "at most 1 km either side of zero" });
+    for length in [&b"999999999999999999999999999999999999mil"[..], b"-999999999999999999999999999999999999mil"] {
+        assert_eq!(decode_length(length), range);
+    }
+    for length in [&b"999999999999999999999999999999999999"[..], b"-999999999999999999999999999999999999"] {
+        assert!(matches!(decode_fine_length(length), Err(ValueProblem::OutOfRange { range: "at most 1 km either side of zero" })));
+    }
+}
+
 /// Length precision accepts four decimals and refuses a fifth.
 #[test]
 fn length_precision_accepts_four_decimals_and_refuses_a_fifth() {
@@ -125,8 +137,11 @@ fn malformed_lengths_are_refused() {
 fn fine_lengths_keep_six_decimals_and_refuse_a_seventh() {
     assert_eq!(decode_fine_length(b"83992890.000000"), Ok(FineLength::from_micro_units(83_992_890_000_000)));
     assert_eq!(decode_fine_length(b"0.0000001"), Err(ValueProblem::TooPrecise { max_decimals: 6 }));
-    assert!(matches!(decode_fine_length(b"393700787401.000001"), Err(ValueProblem::OutOfRange { .. })));
-    assert_eq!(decode_fine_length(b"393700787401"), Ok(FineLength::from_micro_units(393_700_787_401_000_000)));
+    // Floor the exact engine bound at the precision of the fine unit, not whole units.
+    assert_eq!(decode_fine_length(b"393700787401.574803"), Ok(FineLength::from_micro_units(393_700_787_401_574_803)));
+    assert_eq!(decode_fine_length(b"-393700787401.574803"), Ok(FineLength::from_micro_units(-393_700_787_401_574_803)));
+    assert!(matches!(decode_fine_length(b"393700787401.574804"), Err(ValueProblem::OutOfRange { .. })));
+    assert!(matches!(decode_fine_length(b"-393700787401.574804"), Err(ValueProblem::OutOfRange { .. })));
 }
 
 /// Angles decode with and without an exponent.
@@ -139,17 +154,25 @@ fn angles_decode_with_and_without_an_exponent() {
     // One third of a degree rounds once to the nearest microdegree.
     assert_eq!(decode_angle(b"3.33333333333333E-0001"), Ok(Angle::from_microdegrees(333_333)));
     assert_eq!(decode_angle(b"1.0E-0064"), Ok(Angle::from_microdegrees(0)));
+    for zero in [&b"0E+64"[..], b"-0E+64", b"+0.0E-64"] {
+        assert_eq!(decode_angle(zero), Ok(Angle::default()));
+    }
+    assert_eq!(decode_angle(b"0.0000005"), Ok(Angle::from_microdegrees(1)));
+    assert_eq!(decode_angle(b"-0.0000005"), Ok(Angle::from_microdegrees(-1)));
 }
 
 /// Angle range accepts 360 degrees and refuses more.
 #[test]
 fn angle_range_accepts_360_degrees_and_refuses_more() {
     assert_eq!(decode_angle(b"3.60000000000000E+0002"), Ok(Angle::from_microdegrees(360_000_000)));
-    assert!(matches!(decode_angle(b"3.600001E+0002"), Err(ValueProblem::OutOfRange { .. })));
-    // A step below one microdegree rounds back onto the limit.
-    assert_eq!(decode_angle(b"3.600000001E+0002"), Ok(Angle::from_microdegrees(360_000_000)));
-    assert!(matches!(decode_angle(b"1.0E+0064"), Err(ValueProblem::OutOfRange { .. })));
-    for value in [&b"9.0E"[..], b"9.0E+65", b"9.0E1.5", b"E+0002", b"nan", b""] {
+    assert_eq!(decode_angle(b"-360"), Ok(Angle::from_microdegrees(-360_000_000)));
+    assert_eq!(decode_angle(b"359.9999999"), Ok(Angle::from_microdegrees(360_000_000)));
+    assert_eq!(decode_angle(b"-359.9999999"), Ok(Angle::from_microdegrees(-360_000_000)));
+    // Rounding cannot move an out-of-range value onto the limit.
+    for value in [&b"3.600000001E+0002"[..], b"-360.0000001", b"361", b"-361", b"1.0E+0064"] {
+        assert!(matches!(decode_angle(value), Err(ValueProblem::OutOfRange { .. })), "{:?}", String::from_utf8_lossy(value));
+    }
+    for value in [&b"9.0E"[..], b"9.0E+65", b"9.0E1.5", b"0E+65", b"E+0002", b"nan", b""] {
         assert!(matches!(decode_angle(value), Err(ValueProblem::Malformed { .. })), "{:?}", String::from_utf8_lossy(value));
     }
 }
@@ -163,7 +186,32 @@ fn flags_words_and_integers_refuse_other_values() {
     assert_eq!(pad.word("PASTEMODE", PASTE_MODES).unwrap_err().problem, ValueProblem::UnknownWord { allowed: vec!["Rule", "Manual", "None"] });
     assert_eq!(pad.integer("COUNT").unwrap_err().problem, ValueProblem::Malformed { expected: "a whole number" });
     assert!(matches!(pad.integer("BIG").unwrap_err().problem, ValueProblem::OutOfRange { .. }));
+}
+
+/// Whole numbers contain only an optional sign and digits, even if a fraction would be zero.
+#[test]
+fn whole_numbers_reject_decimal_points() {
+    for value in [&b"7."[..], b"7.0", b".0", b"-7.000", b"7e0", b"+", b" 7"] {
+        assert_eq!(decode_integer(value), Err(ValueProblem::Malformed { expected: "a whole number" }));
+    }
+    assert_eq!(decode_integer(b"+007"), Ok(7));
     assert_eq!(decode_integer(b"-9223372036854775808"), Ok(i64::MIN));
+    assert_eq!(decode_integer(b"9223372036854775807"), Ok(i64::MAX));
+}
+
+/// Presence and error quoting follow the framed bytes, not the rendered UTF-8 length.
+#[test]
+fn empty_missing_and_truncated_text_are_distinct() {
+    let mut source = b"|KIND=Note|EMPTY=|BAD=".to_vec();
+    source.extend([b'a'; 63]);
+    source.extend_from_slice(b"\xffTAIL\r\n");
+    let framed = records(&source);
+    let record = &framed[0];
+    assert_eq!(record.text("EMPTY").unwrap().as_deref(), Some(""));
+    assert_eq!(record.text("MISSING").unwrap(), None);
+    let error = record.text("BAD").unwrap_err();
+    assert_eq!(error.problem, ValueProblem::NotUtf8);
+    assert_eq!(error.value, format!("{}\u{fffd}", "a".repeat(63)));
 }
 
 /// Text and character codes refuse invalid input.

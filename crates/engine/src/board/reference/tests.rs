@@ -32,7 +32,7 @@ fn local_stroke_keeps_the_automatic_anchor_above_the_actual_body() {
     let original = bottom(definition.reference_paths("R1", style, super::super::DEFAULT_REFERENCE_OFFSET), style.stroke_width_nm);
     for stroke in [50_000, 150_000] {
         let text = Text { size: Some(Size { height_nm: 1_500_000, stroke_width_nm: stroke }), ..Default::default() };
-        let paths = definition.reference_paths_with("R1", style, super::super::DEFAULT_REFERENCE_OFFSET, Some(&text));
+        let paths = definition.reference_paths_with("R1", style, super::super::DEFAULT_REFERENCE_OFFSET, Some(&text), definition.pads.iter());
         assert_eq!(bottom(paths, stroke), original);
     }
 }
@@ -67,7 +67,10 @@ fn printed_words_and_style_are_local_and_reset_restores_inheritance() {
     assert_eq!(changed_files.len(), 1);
     assert!(changed_files[0].ends_with("-Silkscreen_Top.gbr"));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&saved[&crate::persistence::test_board_path(&saved)]).unwrap()["format"], "pcbcraft-board/15");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved[&crate::persistence::test_board_path(&saved)]).unwrap()["format"],
+        crate::persistence::CURRENT_BOARD_FORMAT
+    );
     assert_eq!(
         saved.iter().filter(|(path, bytes)| original.get(*path) != Some(*bytes)).map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
         [crate::persistence::test_board_path(&saved)]
@@ -200,4 +203,47 @@ fn fontless_footprints_keep_editor_labels_until_local_ink_is_enabled() {
         let loaded = reopened.board_view(reopened.board_target().unwrap()).unwrap().footprints().find(|f| f.id == id).unwrap();
         assert_eq!(loaded.physical_reference, ink);
     }
+}
+
+/// Cached print geometry follows parameter edits and immutable history without flattening data.
+#[test]
+fn expression_print_updates_cache_and_manufacturing_after_parameter_edits() {
+    let mut session = routed_fixture();
+    crate::board::drc::tests::outline(&mut session);
+    let id = view(&session).footprints().next().unwrap().id.clone();
+    set(&mut session, &id, json!({"text":"${PRINT}","font":"pcbcraft-technical-1"})).unwrap();
+    let parameter = |session: &mut Session, value| {
+        session
+            .apply(crate::parameters::SET, &json!({"scope":"project","name":"PRINT","value":value,"expected_revision":session.revision()}))
+            .unwrap();
+    };
+    parameter(&mut session, "~{RESET}");
+    assert_eq!(view(&session).footprints().find(|f| f.id == id).unwrap().reference_appearance.text, "~{RESET}");
+    let before = session.snapshot().unwrap();
+    let target = view(&session).target;
+    let paths = |project: &crate::Project| {
+        project
+            .board_view(target)
+            .unwrap()
+            .footprint(&id)
+            .unwrap()
+            .graphics
+            .iter()
+            .filter(|graphic| graphic.reference)
+            .flat_map(|graphic| graphic.points.clone())
+            .collect::<Vec<_>>()
+    };
+    let old_paths = paths(&before);
+    let old_outputs = view(&session).fabrication_outputs().unwrap();
+    parameter(&mut session, "A much longer print");
+    assert_ne!(paths(session.project().unwrap()), old_paths);
+    assert_ne!(view(&session).fabrication_outputs().unwrap(), old_outputs);
+    assert_eq!(paths(&before), old_paths);
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(paths(session.project().unwrap()), old_paths);
+    assert_eq!(view(&session).fabrication_outputs().unwrap(), old_outputs);
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&docs).unwrap();
+    assert_eq!(paths(&reopened), old_paths);
+    assert_eq!(encode_documents(reopened).unwrap(), docs);
 }

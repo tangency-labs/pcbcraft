@@ -1,8 +1,11 @@
 //! An inventory of what a file holds and how much of it the importer reads.
 //!
-//! Every record and property is classified against a [`Catalog`] as read, known but not read,
-//! or unknown, and counted by record kind and property name. Nothing is dropped silently: a
-//! record kind or property the catalog does not list is counted as unknown under its own name.
+//! Every record with a kind is classified against a [`Catalog`] as read, known but not read,
+//! or unknown; records without a kind are counted separately. On read kinds, every property is
+//! classified the same way, while properties of records whose kind is not read are not
+//! inspected or counted. Record kinds and unread properties of read kinds are listed
+//! individually when they fit the inventory's name budgets; occurrences that do not fit are
+//! still counted in overflow totals.
 //!
 //! The [`Inventory`] is a plain value that serialises with serde, ready to be embedded in an
 //! import report.
@@ -14,10 +17,12 @@ use serde::Serialize;
 
 use crate::framing::{Dialect, FrameError, Limits, Record, Records};
 
-/// The most distinct names an inventory lists in each of its name tables. Further distinct
-/// names are still counted, in the inventory's overflow counters, so memory stays bounded on
-/// a damaged or hostile file.
+/// The maximum number of entries in each of the inventory's two name tables.
 pub const MAX_LISTED_NAMES: usize = 4096;
+
+/// The shared byte budget for retained names in both tables, including folded keys and
+/// original spellings. This excludes framing buffers and temporary lookup keys.
+pub const MAX_LISTED_NAME_BYTES: usize = 1024 * 1024;
 
 /// How the importer treats a record kind or property it knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -88,12 +93,54 @@ impl Catalog {
 
     /// How the catalog classifies a record kind.
     pub fn classify_kind(&self, kind: &[u8]) -> Class {
-        self.kinds.get(&fold(kind)).map_or(Class::Unknown, |entry| entry.coverage.into())
+        self.kind_entry(&fold(kind)).map_or(Class::Unknown, |entry| entry.coverage.into())
     }
 
     /// How the catalog classifies a property of a record kind.
     pub fn classify_property(&self, kind: &[u8], property: &[u8]) -> Class {
-        self.kinds.get(&fold(kind)).and_then(|entry| entry.properties.get(&fold(property))).map_or(Class::Unknown, |coverage| (*coverage).into())
+        self.kind_entry(&fold(kind)).map_or(Class::Unknown, |entry| entry.classify_property(&fold(property)))
+    }
+
+    /// Looks up a kind using a key already folded to ASCII upper case.
+    fn kind_entry(&self, key: &[u8]) -> Option<&KindEntry> {
+        self.kinds.get(key)
+    }
+}
+
+impl KindEntry {
+    /// Classifies a property using a key already folded to ASCII upper case.
+    fn classify_property(&self, key: &[u8]) -> Class {
+        self.properties.get(key).map_or(Class::Unknown, |&coverage| coverage.into())
+    }
+}
+
+/// A source identifier, with no replacement of invalid UTF-8 bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Name {
+    /// Valid UTF-8, serialized as a string.
+    Text(String),
+    /// Invalid UTF-8, serialized as an object with the original bytes in order.
+    Raw {
+        /// The original bytes, serialized as an array of integers in JSON.
+        bytes: Vec<u8>,
+    },
+}
+
+impl From<Vec<u8>> for Name {
+    /// Keeps all the input bytes, using a string only for valid UTF-8.
+    fn from(bytes: Vec<u8>) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::Text(text),
+            Err(error) => Self::Raw { bytes: error.into_bytes() },
+        }
+    }
+}
+
+impl From<&str> for Name {
+    /// Copies an already valid UTF-8 identifier.
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
     }
 }
 
@@ -101,7 +148,7 @@ impl Catalog {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct KindCount {
     /// The record kind, as first written in the file.
-    pub kind: String,
+    pub kind: Name,
     /// How the kind was classified.
     pub class: Class,
     /// The number of records of this kind.
@@ -111,14 +158,36 @@ pub struct KindCount {
 /// The count of one property on one record kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PropertyCount {
-    /// The record kind, as first written in the file.
-    pub kind: String,
-    /// The property name, as first written in the file.
-    pub property: String,
+    /// The record kind as written at the first occurrence of this kind/property pair.
+    pub kind: Name,
+    /// The property name as written at the first occurrence of this kind/property pair.
+    pub property: Name,
     /// How the property was classified.
     pub class: Class,
     /// The number of times it occurs.
     pub count: u64,
+}
+
+/// Record totals by kind class, excluding records without a kind and including unlisted names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ClassCounts {
+    /// Records of read kinds.
+    pub read: u64,
+    /// Records of recognized kinds that are not read.
+    pub known_not_read: u64,
+    /// Records of unknown kinds.
+    pub unknown: u64,
+}
+
+impl ClassCounts {
+    /// Counts one record of the given kind class, regardless of name retention.
+    fn add(&mut self, class: Class) {
+        match class {
+            Class::Read => self.read += 1,
+            Class::KnownNotRead => self.known_not_read += 1,
+            Class::Unknown => self.unknown += 1,
+        }
+    }
 }
 
 /// What a file holds, classified and counted.
@@ -128,7 +197,9 @@ pub struct Inventory {
     pub records: u64,
     /// Records with no record-kind property; none of them is read.
     pub records_without_kind: u64,
-    /// Records per kind, ordered by kind name.
+    /// All records with a kind, broken down by class even if their names were not listed.
+    pub records_by_class: ClassCounts,
+    /// Records per kind, ordered by ASCII-folded kind name.
     pub kinds: Vec<KindCount>,
     /// Properties of read record kinds that are not read (known but not read, or unknown),
     /// ordered by kind and property name. Read properties are counted in `properties_read`.
@@ -137,14 +208,18 @@ pub struct Inventory {
     pub properties_read: u64,
     /// Records whose kind did not fit in the `kinds` list.
     pub unlisted_records: u64,
-    /// Properties not read whose name did not fit in the `properties_not_read` list.
+    /// Unread properties of read record kinds whose name did not fit in the `properties_not_read` list.
     pub unlisted_properties: u64,
 }
 
 impl Inventory {
-    /// The records of kinds with the given class.
+    /// Counts all records of kinds with the given class, including those in `unlisted_records`.
     pub fn records_of_class(&self, class: Class) -> u64 {
-        self.kinds.iter().filter(|kind| kind.class == class).map(|kind| kind.count).sum()
+        match class {
+            Class::Read => self.records_by_class.read,
+            Class::KnownNotRead => self.records_by_class.known_not_read,
+            Class::Unknown => self.records_by_class.unknown,
+        }
     }
 }
 
@@ -167,7 +242,9 @@ pub struct InventoryBuilder<'a> {
     kind_property: Option<Vec<u8>>,
     records: u64,
     records_without_kind: u64,
+    records_by_class: ClassCounts,
     properties_read: u64,
+    name_bytes_left: usize,
     unlisted_records: u64,
     unlisted_properties: u64,
     kinds: BTreeMap<Vec<u8>, Named>,
@@ -177,12 +254,19 @@ pub struct InventoryBuilder<'a> {
 impl<'a> InventoryBuilder<'a> {
     /// Starts an inventory against `catalog`, for files framed with `dialect`.
     pub fn new(catalog: &'a Catalog, dialect: &Dialect) -> Self {
+        Self::with_name_byte_budget(catalog, dialect, MAX_LISTED_NAME_BYTES)
+    }
+
+    /// Starts with the given shared budget for retained name bytes.
+    fn with_name_byte_budget(catalog: &'a Catalog, dialect: &Dialect, name_bytes_left: usize) -> Self {
         Self {
             catalog,
             kind_property: dialect.kind_property().map(fold),
             records: 0,
             records_without_kind: 0,
+            records_by_class: ClassCounts::default(),
             properties_read: 0,
+            name_bytes_left,
             unlisted_records: 0,
             unlisted_properties: 0,
             kinds: BTreeMap::new(),
@@ -197,25 +281,27 @@ impl<'a> InventoryBuilder<'a> {
             self.records_without_kind += 1;
             return;
         };
-        let kind_class = self.catalog.classify_kind(kind);
         let kind_key = fold(kind);
+        let kind_entry = self.catalog.kind_entry(&kind_key);
+        let kind_class = kind_entry.map_or(Class::Unknown, |entry| entry.coverage.into());
+        self.records_by_class.add(kind_class);
         if let Some(named) = self.kinds.get_mut(&kind_key) {
             named.count += 1;
-        } else if self.kinds.len() < MAX_LISTED_NAMES {
+        } else if self.kinds.len() < MAX_LISTED_NAMES && reserve_name_bytes(&mut self.name_bytes_left, kind.len()) {
             self.kinds.insert(kind_key.clone(), Named { name: kind.to_vec(), class: kind_class, count: 1 });
         } else {
             self.unlisted_records += 1;
         }
-        if kind_class != Class::Read {
+        let Some(kind_entry) = kind_entry.filter(|entry| entry.coverage == Coverage::Read) else {
             return;
-        }
+        };
         for property in record.properties() {
             let property_key = fold(property.name());
             if self.kind_property.as_deref() == Some(&property_key[..]) {
                 self.properties_read += 1;
                 continue;
             }
-            let class = self.catalog.classify_property(kind, property.name());
+            let class = kind_entry.classify_property(&property_key);
             if class == Class::Read {
                 self.properties_read += 1;
                 continue;
@@ -223,7 +309,9 @@ impl<'a> InventoryBuilder<'a> {
             let key = (kind_key.clone(), property_key);
             if let Some((_, named)) = self.properties.get_mut(&key) {
                 named.count += 1;
-            } else if self.properties.len() < MAX_LISTED_NAMES {
+            } else if self.properties.len() < MAX_LISTED_NAMES
+                && reserve_name_bytes(&mut self.name_bytes_left, kind.len().saturating_add(property.name().len()))
+            {
                 let named = Named { name: property.name().to_vec(), class, count: 1 };
                 self.properties.insert(key, (kind.to_vec(), named));
             } else {
@@ -234,15 +322,15 @@ impl<'a> InventoryBuilder<'a> {
 
     /// The finished inventory, with every list ordered by name.
     pub fn finish(self) -> Inventory {
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         Inventory {
             records: self.records,
             records_without_kind: self.records_without_kind,
-            kinds: self.kinds.into_values().map(|named| KindCount { kind: text(&named.name), class: named.class, count: named.count }).collect(),
+            records_by_class: self.records_by_class,
+            kinds: self.kinds.into_values().map(|named| KindCount { kind: named.name.into(), class: named.class, count: named.count }).collect(),
             properties_not_read: self
                 .properties
                 .into_values()
-                .map(|(kind, named)| PropertyCount { kind: text(&kind), property: text(&named.name), class: named.class, count: named.count })
+                .map(|(kind, named)| PropertyCount { kind: kind.into(), property: named.name.into(), class: named.class, count: named.count })
                 .collect(),
             properties_read: self.properties_read,
             unlisted_records: self.unlisted_records,
@@ -260,6 +348,16 @@ pub fn take_inventory<R: BufRead>(input: R, dialect: Dialect, limits: Limits, ca
         builder.add(&record?);
     }
     Ok(builder.finish())
+}
+
+/// Reserves space for an entry's original identifier bytes and equally long folded keys.
+/// An entry that does not fit leaves the budget unchanged for future, smaller entries.
+fn reserve_name_bytes(bytes_left: &mut usize, original_len: usize) -> bool {
+    if original_len > *bytes_left / 2 {
+        return false;
+    }
+    *bytes_left -= original_len * 2;
+    true
 }
 
 /// A name folded to ASCII upper case, the key under which names compare equal.

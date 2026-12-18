@@ -84,7 +84,10 @@ fn layer_group_controls_apply_and_undo_one_complete_candidate() {
     assert_eq!(setup.stackup().layer_groups[0].layers, vec![top.layer]);
     let grouped = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let board_path = h.state().session.project().unwrap().board_document_path().unwrap();
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&grouped[&board_path]).unwrap()["format"], "pcbcraft-board/41");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&grouped[&board_path]).unwrap()["format"],
+        pcbcraft_engine::persistence::CURRENT_BOARD_FORMAT
+    );
     click(&mut h, "Board setup");
     page(&mut h, "Physical stackup");
     h.get_by_label("Remove group").scroll_to_me();
@@ -93,7 +96,10 @@ fn layer_group_controls_apply_and_undo_one_complete_candidate() {
     click(&mut h, "Apply board setup");
     assert!(h.state().session.project().unwrap().board_setup().unwrap().stackup().layer_groups.is_empty());
     let cleared = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&cleared[&board_path]).unwrap()["format"], "pcbcraft-board/23");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cleared[&board_path]).unwrap()["format"],
+        pcbcraft_engine::persistence::CURRENT_BOARD_FORMAT
+    );
     click(&mut h, "Undo");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), grouped);
     click(&mut h, "Undo");
@@ -945,4 +951,115 @@ fn first_board_setup_rejects_invalid_fields_without_creating_ownership() {
     assert_eq!(h.state().session.revision(), revision + 1);
     let target = h.state().session.project().unwrap().board_target().unwrap();
     assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().silkscreen().text_height_nm, 2_000_000);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod reference;
+
+/// At a compact Board Setup width, each solder mask card keeps its short labels, the thickness
+/// unit beside the input and the empty-field examples unelided and inside their clip. The
+/// examples are presentation only: applying the untouched cards stores no mask entry.
+#[test]
+fn solder_mask_cards_keep_labels_unit_and_examples_readable_when_narrow() {
+    let mut h = harness(700.);
+    click(&mut h, "Board setup");
+    page(&mut h, "Physical stackup");
+    // Return the visible text shapes for `text` on the row of `input`, failing if any is elided.
+    let shown = |h: &Harness<'_, PcbApp>, text: &str, input: egui::Rect| -> Vec<egui::Rect> {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(drawn) if drawn.galley.job.text == text => {
+                    let rect = egui::Rect::from_min_size(drawn.pos, drawn.galley.size());
+                    let on_row = rect.center().y > input.top() && rect.center().y < input.bottom();
+                    (on_row && shape.clip_rect.contains_rect(rect)).then(|| {
+                        assert!(!drawn.galley.elided, "{text} must not be elided");
+                        rect
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let unit = h.state().preferences.units;
+    for side in ["Front", "Back"] {
+        for (field, label, example) in [
+            ("thickness", "Thickness", solder_mask::thickness_example(unit)),
+            ("Dk", "Dk", "e.g. 3.8"),
+            ("loss tangent", "Loss tangent", "Optional, e.g. 0.02"),
+        ] {
+            let name = format!("{side} solder mask {field}");
+            h.get_by_role_and_label(egui::Role::TextInput, &name).scroll_to_me();
+            h.run();
+            assert!(h.query_by_label_contains("Leave a side blank when its mask is unknown").is_some());
+            let node = h.get_by_role_and_label(egui::Role::TextInput, &name);
+            assert!(node.value().is_none_or(|value| value.is_empty()), "{name} must start blank");
+            let input = node.rect();
+            assert!(shown(&h, label, input).iter().any(|rect| rect.right() <= input.left()), "{name}: label {label} beside the input");
+            assert!(shown(&h, example, input).iter().any(|rect| input.contains_rect(*rect)), "{name}: example inside the input");
+            if field == "thickness" {
+                assert!(shown(&h, unit.symbol(), input).iter().any(|rect| rect.left() >= input.right()), "{name}: unit beside the input");
+            }
+        }
+    }
+    click(&mut h, "Apply board setup");
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    assert!(setup.solder_mask(Side::Front).is_none() && setup.solder_mask(Side::Back).is_none());
+}
+
+/// The Silkscreen page lets the user choose reference-designator readability (Off, Bottom or
+/// right, Bottom or left), applies it atomically with Undo, and carries it across profile imports.
+#[test]
+fn silkscreen_text_readability_selector_applies_undoes_and_imports_from_profile() {
+    use pcbcraft_engine::board::{
+        setup::profile::SetupProfile,
+        silkscreen::{Settings, TextReadability},
+    };
+
+    let mut h = harness(1200.);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click(&mut h, "Board setup");
+    page(&mut h, "Silkscreen");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Keep readable").click();
+    h.run();
+    click(&mut h, "Bottom or right");
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let current = |h: &Harness<'_, PcbApp>| {
+        let project = h.state().session.project().unwrap();
+        project.board_view(project.board_target().unwrap()).unwrap().silkscreen().text_readability
+    };
+    assert_eq!(current(&h), TextReadability::BottomOrRight);
+
+    // Reopening shows the saved choice, switching to Bottom or left applies, and Undo steps back.
+    click(&mut h, "Board setup");
+    page(&mut h, "Silkscreen");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Keep readable").click();
+    h.run();
+    click(&mut h, "Bottom or left");
+    click(&mut h, "Apply board setup");
+    assert_eq!(current(&h), TextReadability::BottomOrLeft);
+
+    click(&mut h, "Undo");
+    assert_eq!(current(&h), TextReadability::BottomOrRight);
+    click(&mut h, "Undo");
+    assert_eq!(current(&h), TextReadability::Off);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Profile import adopts text_readability into the staged draft and shows it in the summary.
+    click(&mut h, "Board setup");
+    let source = h.state().session.project().unwrap().boards().next().unwrap().setup_draft(2).unwrap();
+    let profile =
+        SetupProfile::new("Readable profile".into(), source, Settings { text_readability: TextReadability::BottomOrRight, ..Settings::default() })
+            .unwrap();
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::Imported(Box::new(profile)))).unwrap();
+    h.run();
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    assert_eq!(edit.text_readability, TextReadability::BottomOrRight);
+    click(&mut h, "Apply board setup");
+    assert_eq!(current(&h), TextReadability::BottomOrRight);
 }

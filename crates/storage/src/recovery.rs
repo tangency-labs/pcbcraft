@@ -27,6 +27,8 @@
 //! ordinary save path and never through this module.
 
 use crate::open_lock_file;
+pub mod offer;
+
 use pcbcraft_engine::{
     Project,
     edits::{CommittedEdit, EditObserver},
@@ -59,7 +61,7 @@ const REMOVED_ENTRY: &str = "The recovery journal was removed; start a new recov
 pub const DIR_VARIABLE: &str = "PCBCRAFT_RECOVERY_DIR";
 /// Version recorded for every command until the catalog versions commands individually.
 const COMMAND_VERSION: u32 = 1;
-/// A frame holds at most a whole project's documents plus the command and its parameters.
+/// Larger edits, including embedded models outside the document budget, need a snapshot.
 const MAX_FRAME_BYTES: usize = MAX_DOCUMENTS_BYTES + 16 * 1024 * 1024;
 const MAX_ID_LEN: usize = 64;
 /// A journal is replaced by a new snapshot once it holds more than this many times the bytes of
@@ -303,15 +305,30 @@ fn read_frame_bounded(reader: &mut impl Read, max_bytes: usize) -> Result<Option
 }
 
 /// Encode an edit as metadata followed by the bytes of each written document. Documents equal
-/// in `before` and `after` are left out.
-fn encode_record(edit: &CommittedEdit, before: &Documents, before_sha256: &str, after: &Documents, after_sha256: &str) -> Result<Vec<u8>, String> {
+/// in `before` and `after` are left out. Return `None` if the payload needs a snapshot,
+/// before copying potentially large model assets into a buffer the reader would reject.
+fn encode_record(
+    edit: &CommittedEdit,
+    before: &Documents,
+    before_sha256: &str,
+    after: &Documents,
+    after_sha256: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, String> {
     let changed: Vec<(&String, &Vec<u8>)> = after.iter().filter(|(path, bytes)| before.get(*path) != Some(*bytes)).collect();
+    let data_len = changed.iter().fold(4usize, |len, (_, bytes)| len.saturating_add(bytes.len()));
+    if data_len > limit {
+        return Ok(None);
+    }
     let mut params = edit.params.clone();
-    // Setup review authority is session-local and already spent. Recovery replays the documents, not this capability.
-    if edit.command == pcbcraft_engine::SET_BOARD_SETUP
-        && let Some(params) = params.as_object_mut()
-    {
-        params.remove("plan_token");
+    // Review authority is session-local and already spent. Recovery replays documents, not commands.
+    let spent_token = match edit.command.as_str() {
+        pcbcraft_engine::SET_BOARD_SETUP => Some("plan_token"),
+        pcbcraft_engine::annotation::APPLY => Some("token"),
+        _ => None,
+    };
+    if let (Some(field), Some(params)) = (spent_token, params.as_object_mut()) {
+        params.remove(field);
     }
     let record = Record {
         command: edit.command.clone(),
@@ -324,14 +341,17 @@ fn encode_record(edit: &CommittedEdit, before: &Documents, before_sha256: &str, 
         removed: before.keys().filter(|path| !after.contains_key(*path)).cloned().collect(),
     };
     let meta = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+    if meta.len() > limit - data_len {
+        return Ok(None);
+    }
     let meta_length = u32::try_from(meta.len()).map_err(|_| "Recovery record exceeds its size limit.".to_owned())?;
-    let mut payload = Vec::with_capacity(4 + meta.len() + changed.iter().map(|(_, bytes)| bytes.len()).sum::<usize>());
+    let mut payload = Vec::with_capacity(data_len + meta.len());
     payload.extend_from_slice(&meta_length.to_le_bytes());
     payload.extend_from_slice(&meta);
     for (_, bytes) in changed {
         payload.extend_from_slice(bytes);
     }
-    Ok(payload)
+    Ok(Some(payload))
 }
 
 /// Paths and bytes of the documents a record writes, in record order.
@@ -382,7 +402,15 @@ fn publish_staged(dir: &Path, path: &Path, staged: tempfile::NamedTempFile) -> R
         return Err(before("The recovery file could not be staged.".to_owned()));
     }
     staged.as_file().sync_all().map_err(|e| before(e.to_string()))?;
+    #[cfg(test)]
+    tests::snapshot_kills::checkpoint(path, false);
+    #[cfg(all(test, target_os = "linux"))]
+    crate::power_cut_guest::snapshot_checkpoint(dir, path, "before").map_err(before)?;
     let file = staged.persist(path).map_err(|e| before(e.error.to_string()))?;
+    #[cfg(test)]
+    tests::snapshot_kills::checkpoint(path, true);
+    #[cfg(all(test, target_os = "linux"))]
+    crate::power_cut_guest::snapshot_checkpoint(dir, path, "after").map_err(|message| PublishError { replaced: true, message })?;
     sync_after_rename(dir).map_err(|message| PublishError { replaced: true, message })?;
     Ok(file)
 }
@@ -412,6 +440,8 @@ mod faults {
     /// What a switch makes fail.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub enum Fault {
+        /// Force a changed edit to exceed its journal frame budget.
+        Oversize,
         /// A publish, before its rename.
         Publish,
         /// The folder flush after a rename.
@@ -481,6 +511,16 @@ fn stage_snapshot(dir: &Path, base: &Documents, packed: &[u8]) -> Result<(tempfi
     let metadata = frame(&serde_json::to_vec(&header).map_err(|e| e.to_string())?)?;
     staged.write_all(MAGIC).and_then(|()| staged.write_all(&metadata)).and_then(|()| staged.write_all(packed)).map_err(|e| e.to_string())?;
     let size = MAGIC.len().saturating_add(metadata.len()).saturating_add(packed.len());
+    // Load the actual staged envelope through the restart decoder before replacing the
+    // last usable pair. Even a well-formed archive may describe the wrong project.
+    let bytes = read_bounded(staged.path(), MAX_ARCHIVE_BYTES + SNAPSHOT_OVERHEAD_BYTES)?;
+    if bytes.len() != size || !bytes.ends_with(packed) {
+        return Err("The staged recovery archive differs from the one written.".to_owned());
+    }
+    let (loaded, documents) = decode_snapshot(&bytes)?;
+    if loaded.generation != header.generation || &documents != base {
+        return Err("The staged recovery snapshot does not match the intended state.".to_owned());
+    }
     Ok((staged, header, u64::try_from(size).unwrap_or(u64::MAX)))
 }
 
@@ -508,9 +548,9 @@ pub struct EditJournal {
     id: String,
     /// Kept open and locked; released when the journal is dropped or the process ends.
     _lock: File,
-    /// The journal, open for appending. `None` before the first snapshot, after an append
-    /// failed part-way or the journal was removed, and after a rebase failed once something was
-    /// renamed into place; the next edit then starts a new snapshot instead of appending.
+    /// The journal, open for appending. `None` while a snapshot is required, including after
+    /// an oversized record, a partial write or a partially published rebase. Entry removal
+    /// also closes the journal and prevents reuse.
     file: Option<File>,
     /// A removed entry may have lost its lock path too; never reuse it after detecting removal.
     removed: bool,
@@ -566,7 +606,7 @@ impl EditJournal {
             }
         }
         let lock = open_entry_lock(&entry_file(dir, id, "lock"), fresh).map_err(|e| e.to_string())?;
-        lock.try_lock().map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
+        crate::try_lock(&lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
         Ok(Self {
             dir: dir.to_path_buf(),
             id: id.to_owned(),
@@ -775,6 +815,7 @@ impl EditJournal {
     }
 
     /// Record that `edit` produced `documents`, and flush the record to disk before returning.
+    /// If one record exceeds the frame limit, publish its result directly as a snapshot.
     /// After a failed append or post-write verification error, the journal is closed so the next
     /// call starts a new snapshot rather than appending past it. Detected removal disables the
     /// entry, since its lock path may have been removed too. An edit that changed no document is
@@ -782,14 +823,27 @@ impl EditJournal {
     /// snapshot. If rebasing fails after a successful append, that edit remains in either the old
     /// journal or the new snapshot, depending on the publication stage, and the error is returned.
     pub fn append(&mut self, edit: &CommittedEdit, documents: Documents) -> Result<(), String> {
+        self.append_with_frame_limit(edit, documents, MAX_FRAME_BYTES).map(drop)
+    }
+
+    /// Return true only when this edit published a complete snapshot.
+    fn append_with_frame_limit(&mut self, edit: &CommittedEdit, documents: Documents, limit: usize) -> Result<bool, String> {
         let Some(file) = self.file.as_mut() else {
-            return self.rebase(documents);
+            return self.rebase(documents).map(|()| true);
         };
         let sha256 = documents_sha256(&documents);
         if sha256 == self.sha256 {
-            return Ok(());
+            return Ok(false);
         }
-        let bytes = frame(&encode_record(edit, &self.documents, &self.sha256, &documents, &sha256)?)?;
+        #[cfg(test)]
+        let limit = if faults::fails(&self.dir, faults::Fault::Oversize) { 0 } else { limit };
+        let Some(payload) = encode_record(edit, &self.documents, &self.sha256, &documents, &sha256, limit)? else {
+            // Nothing reached the journal. Rebase keeps the locked pair usable until
+            // the snapshot rename, then closes the old journal even on a flush error.
+            return self.rebase(documents).map(|()| true);
+        };
+        let bytes = frame(&payload)?;
+        drop(payload);
         if let Err(error) = write_record(&self.dir, file, &bytes) {
             // The journal may now end in a torn record; close it so nothing is appended past it.
             self.file = None;
@@ -817,9 +871,9 @@ impl EditJournal {
         self.documents = documents;
         self.sha256 = sha256;
         if self.journal_bytes > self.rebase_after {
-            return self.rebase(self.documents.clone()).map_err(|e| format!("The recovery snapshot could not be renewed: {e}"));
+            return self.rebase(self.documents.clone()).map(|()| true).map_err(|e| format!("The recovery snapshot could not be renewed: {e}"));
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1366,7 +1420,7 @@ fn try_lock_candidate(dir: &Path, id: &str) -> Option<Option<File>> {
     match fs::symlink_metadata(&lock_path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Some(None),
         Ok(metadata) if metadata.file_type().is_file() => match open_candidate_lock(dir, &lock_path) {
-            Ok(lock) if lock.try_lock().is_ok() => Some(Some(lock)),
+            Ok(lock) if crate::try_lock(&lock).is_ok() => Some(Some(lock)),
             Ok(_) => None,
             Err(error) if error.kind() == ErrorKind::NotFound => Some(None),
             Err(_) => None,
@@ -1387,6 +1441,12 @@ where
     prune_with_hooks(dir, retention, scan_limit, discover, |_| {}, |_| {})
 }
 
+/// [`prune`] under the folder gate, with test hooks: `on_scan` runs for each candidate while its
+/// entry lock is held, and `before_delete` just before a selected entry is locked again. Keeps the
+/// `retention.max_entries` newest entries that are not older than `retention.max_age` and deletes
+/// the rest; returns how many were deleted. Only the first `scan_limit` names from `discover` are
+/// considered. A missing folder or a busy gate deletes nothing. An entry is skipped when its lock is
+/// held by a session, it is not a recovery entry, or its files changed between scan and delete.
 fn prune_with_hooks<I>(
     dir: &Path,
     retention: Retention,
@@ -1407,7 +1467,7 @@ where
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.to_string()),
     };
-    if gate.try_lock().is_err() {
+    if crate::try_lock(&gate).is_err() {
         return Ok(0);
     }
     let mut ids = std::collections::BTreeSet::new();
@@ -1488,7 +1548,7 @@ fn remove_unlocked(dir: &Path, id: &str, lock: Option<File>) -> Result<(), Strin
 /// that old lock and then lose its path. Contention is refused without waiting.
 fn entry_gate(dir: &Path) -> std::io::Result<File> {
     let gate = open_lock_file(&dir.join(".entries.lock"))?;
-    gate.try_lock().map_err(|_| std::io::Error::other("Recovery entries are being opened or removed."))?;
+    crate::try_lock(&gate).map_err(|_| std::io::Error::other("Recovery entries are being opened or removed."))?;
     Ok(gate)
 }
 
@@ -1553,7 +1613,7 @@ pub fn remove_entry(dir: &Path, id: &str) -> Result<(), String> {
     let lock_path = entry_file(dir, id, "lock");
     match open_entry_lock(&lock_path, false) {
         Ok(lock) => {
-            lock.try_lock().map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
+            crate::try_lock(&lock).map_err(|_| format!("Recovery entry `{id}` is in use by another session."))?;
             remove_unlocked(dir, id, Some(lock))
         }
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -1591,7 +1651,7 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
             Ok(item) => item,
             Err(stop) => break stop,
         };
-        let full = matches!(&message, Message::Opened(_) | Message::Snapshot(_) | Message::Compacted { .. });
+        // A committed edit can also publish a full snapshot and repair an earlier fault.
         let result = match message {
             Message::Sync(reply) => {
                 let _ = reply.send(error.take().map_or(Ok(()), Err));
@@ -1609,7 +1669,7 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
             }
             Message::Compacted { project, fallbacks } => match encode_snapshot(project) {
                 Ok((documents, packed)) => {
-                    let result = write_snapshot(&mut journal, dir, id, documents, &packed);
+                    let result = write_snapshot(&mut journal, dir, id, documents, &packed).map(|()| true);
                     if result.is_err()
                         && let Some(journal) = &mut journal
                     {
@@ -1630,7 +1690,7 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
             // the last state written; the journal closes itself after a failed write.
             Message::Committed(edit) if journal.as_ref().is_none_or(|journal| journal.file.is_none()) => {
                 match encode_snapshot(edit.project.clone()) {
-                    Ok((documents, packed)) => write_snapshot(&mut journal, dir, id, documents, &packed),
+                    Ok((documents, packed)) => write_snapshot(&mut journal, dir, id, documents, &packed).map(|()| true),
                     Err(encode_error) => {
                         let _ = record_fallback(&mut journal, dir, id, fallbacks, false);
                         Err(encode_error)
@@ -1645,7 +1705,7 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
                 }
             },
             Message::Snapshot(project) => encode_documents(project).and_then(|documents| match journal.as_mut() {
-                Some(journal) => journal.snapshot(documents).map(drop),
+                Some(journal) => journal.snapshot(documents).map(|_| true),
                 None => write(&mut journal, dir, id, None, documents),
             }),
         };
@@ -1656,8 +1716,8 @@ fn record(dir: &Path, id: &str, mailbox: &Mailbox, wake: &impl Fn(), mut error: 
                 error.get_or_insert_with(|| message.clone());
                 pending.fault = Some(RecordingFault { removed: journal.as_ref().is_some_and(|journal| journal.removed), message });
             }
-            Ok(()) if full => pending.fault = None,
-            Ok(()) => {}
+            Ok(true) => pending.fault = None,
+            Ok(false) => {}
         }
         let changed = pending.fault != before;
         drop(pending);
@@ -1692,7 +1752,7 @@ fn record_fallback(journal: &mut Option<EditJournal>, dir: &Path, id: &str, fall
                 Err(_) => continue,
             },
             Message::Committed(edit) => match encode_documents(edit.project.clone()) {
-                Ok(documents) => write(journal, dir, id, Some(&edit), documents),
+                Ok(documents) => write(journal, dir, id, Some(&edit), documents).map(drop),
                 Err(_) => continue,
             },
             Message::Snapshot(project) => match journal.as_mut() {
@@ -1729,13 +1789,13 @@ fn write_snapshot(journal: &mut Option<EditJournal>, dir: &Path, id: &str, docum
 }
 
 /// Record `documents` as the result of `edit`, or as a new snapshot when there is no edit. The
-/// first state creates the entry, so it becomes the snapshot whatever produced it.
-fn write(journal: &mut Option<EditJournal>, dir: &Path, id: &str, edit: Option<&CommittedEdit>, documents: Documents) -> Result<(), String> {
+/// first state creates the entry, so it becomes the snapshot whatever produced it. Return true for a snapshot.
+fn write(journal: &mut Option<EditJournal>, dir: &Path, id: &str, edit: Option<&CommittedEdit>, documents: Documents) -> Result<bool, String> {
     match (journal.as_mut(), edit) {
-        (Some(journal), Some(edit)) => journal.append(edit, documents),
-        (Some(journal), None) => journal.rebase(documents),
+        (Some(journal), Some(edit)) => journal.append_with_frame_limit(edit, documents, MAX_FRAME_BYTES),
+        (Some(journal), None) => journal.rebase(documents).map(|()| true),
         // The lock is kept even if this first snapshot fails; the next state tries again.
-        (None, _) => journal.insert(EditJournal::lock(dir, id, true)?).rebase(documents),
+        (None, _) => journal.insert(EditJournal::lock(dir, id, true)?).rebase(documents).map(|()| true),
     }
 }
 

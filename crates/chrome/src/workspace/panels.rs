@@ -1,7 +1,7 @@
 //! Movable contextual cards share the workspace frame and Parts' edge-docking gestures.
 use super::{FLOATING_GAP, FLOATING_HEADER, FLOATING_RADIUS};
 use crate::{MenuItem, Tokens, menu};
-use egui::{Align2, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Id, Pos2, Rect, Response, Stroke, StrokeKind, Ui, pos2, vec2};
 
 /// Hosts below this width stack a full-width inspector beneath Browser.
 pub const COMPACT_HOST_WIDTH: f32 = 600.0;
@@ -156,9 +156,11 @@ impl Panel {
                 ui,
                 id.with(("resize", horizontal, leading)),
                 bounds,
+                bounds,
                 &label,
-                horizontal,
+                if horizontal { solidcraft_ui_kit::SashAxis::Horizontal } else { solidcraft_ui_kit::SashAxis::Vertical },
                 if horizontal { rect.height() } else { rect.width() },
+                true,
             );
             if response.clicked() || response.drag_started() {
                 response.request_focus();
@@ -363,6 +365,7 @@ impl Panel {
         );
         let body_height = body_height.min((bounds.bottom() - at.y - margins.y - FLOATING_HEADER - Tokens::get().space_8).max(0.0));
         let t = Tokens::get();
+        let scope = format!("panel:{title}");
         let shown = egui::Area::new(id)
             .enabled(ui.is_enabled())
             .order(egui::Order::Middle)
@@ -384,18 +387,37 @@ impl Panel {
                         let remaining = (header_width - 44.0 - 2.0 * ui.spacing().item_spacing.x).max(1.0);
                         let (id, header) = ui.allocate_space(vec2(remaining, FLOATING_HEADER));
                         let response = super::panel_header_control(ui, id, header, title, true);
+                        crate::automation::publish(ui, &response, format!("{scope}:drag"));
                         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("Move {title}")));
                         self.drag_header(&response, Rect::from_min_size(at, vec2(width, height)), canvas);
                         response.on_hover_cursor(egui::CursorIcon::Grab);
-                        let (more_rect, more) = ui.allocate_exact_size(vec2(22.0, FLOATING_HEADER), Sense::click());
-                        if more.hovered() || more.has_focus() {
-                            ui.painter().rect_filled(more_rect, t.radius_sm, t.hover);
-                        }
-                        ui.painter().text(more_rect.center(), Align2::CENTER_CENTER, "…", egui::FontId::proportional(t.font_button), t.text_dim);
-                        more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("{title} position")));
+                        let (more_id, more_rect) = ui.allocate_space(vec2(22.0, FLOATING_HEADER));
+                        let more_label = format!("{title} position");
+                        let more = solidcraft_ui_kit::panel_host_control(
+                            ui,
+                            more_id,
+                            more_rect,
+                            solidcraft_ui_kit::HostChrome {
+                                label: &more_label,
+                                icon: Some("dots"),
+                                icon_only: true,
+                                attention: false,
+                                selected: false,
+                                enabled: ui.is_enabled(),
+                                drag: false,
+                                title: false,
+                                grip_only: false,
+                                rtl: false,
+                            },
+                        );
+                        crate::automation::publish(ui, &more, format!("{scope}:position"));
                         egui::Popup::menu(&more).frame(menu::frame()).show(|ui| {
-                            for (position, label) in [(Position::Floating, "Float"), (Position::Left, "Dock left"), (Position::Right, "Dock right")] {
-                                if MenuItem::new(label).choice(self.state.position == position).show(ui) {
+                            for (position, label, key) in [
+                                (Position::Floating, "Float", "float"),
+                                (Position::Left, "Dock left", "left"),
+                                (Position::Right, "Dock right", "right"),
+                            ] {
+                                if MenuItem::new(label).named(&format!("{scope}:position:{key}")).choice(self.state.position == position).show(ui) {
                                     let offset = at - canvas.min;
                                     self.set_position(position, Some([offset.x, offset.y]));
                                     ui.close();
@@ -404,12 +426,12 @@ impl Panel {
                             }
                             if slot && floating {
                                 menu::separator(ui);
-                                if MenuItem::new(&format!("Expand {title}")).show(ui) {
+                                if MenuItem::new(&format!("Expand {title}")).named(&format!("{scope}:expand")).show(ui) {
                                     self.state.size = Some([bounds.width(), bounds.height()]);
                                     self.state.at = Some([FLOATING_GAP, FLOATING_GAP]);
                                     ui.ctx().request_repaint();
                                 }
-                                if MenuItem::new(&format!("Reset {title} size")).show(ui) {
+                                if MenuItem::new(&format!("Reset {title} size")).named(&format!("{scope}:reset_size")).show(ui) {
                                     self.state.size = None;
                                     ui.ctx().request_repaint();
                                 }
@@ -418,6 +440,7 @@ impl Panel {
                         let (id, rect) = ui.allocate_space(vec2(22.0, FLOATING_HEADER));
                         let label = format!("{} {title}", if collapsed { "Expand" } else { "Collapse" });
                         let response = solidcraft_ui_kit::panel_host_disclosure(ui, id, rect, &label, ui.is_enabled(), collapsed, true);
+                        crate::automation::publish(ui, &response, format!("{scope}:collapse"));
                         collapse = response.clicked();
                     });
                     if !collapsed && body_height > 0.0 {

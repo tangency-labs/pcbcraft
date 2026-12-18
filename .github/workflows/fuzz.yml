@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       seconds:
-        description: Fuzzing time in seconds
+        description: Fuzzing time in seconds (1–3600)
         required: false
         default: '3600'
 
@@ -42,6 +42,10 @@ jobs:
         # Inputs up to 64 KiB; a run fails on any panic, on an input that takes more than
         # 10 s, on a single allocation over 256 MiB or on more than 2 GiB of memory in use.
         run: |
+          if ! [[ "$FUZZ_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] || (( FUZZ_SECONDS > 3600 )); then
+            echo 'Fuzzing time must be a whole number of seconds from 1 to 3600.' >&2
+            exit 2
+          fi
           mkdir -p fuzz/corpus/ascii_reader
           cargo fuzz run ascii_reader fuzz/corpus/ascii_reader fuzz/seeds fuzz/regressions -- \
             -max_total_time="$FUZZ_SECONDS" -max_len=65536 -timeout=10 \

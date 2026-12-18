@@ -18,37 +18,19 @@ impl Default for Layout {
     }
 }
 
+/// Windows device names refused in portable single-segment paths and file stems.
+pub const RESERVED_PORTABLE_SEGMENTS: &[&str] = &[
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
+    "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
 /// Bound one lowercase portable segment, including Windows device-name restrictions.
 pub fn portable_segment(segment: &str) -> bool {
     (1..=96).contains(&segment.len())
         && segment.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !segment.starts_with('-')
         && !segment.ends_with('-')
-        && !matches!(
-            segment,
-            "con"
-                | "prn"
-                | "aux"
-                | "nul"
-                | "com1"
-                | "com2"
-                | "com3"
-                | "com4"
-                | "com5"
-                | "com6"
-                | "com7"
-                | "com8"
-                | "com9"
-                | "lpt1"
-                | "lpt2"
-                | "lpt3"
-                | "lpt4"
-                | "lpt5"
-                | "lpt6"
-                | "lpt7"
-                | "lpt8"
-                | "lpt9"
-        )
+        && !RESERVED_PORTABLE_SEGMENTS.contains(&segment)
 }
 
 /// A layout root is the project root or one portable non-system directory segment.
@@ -57,7 +39,7 @@ pub fn valid_root(root: &str) -> bool {
 }
 
 /// Derive a bounded ASCII slug without transliterating or assigning identity from a name.
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     let mut slug = String::new();
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -100,6 +82,15 @@ pub(crate) fn is_board_path(path: &str) -> bool {
 /// Classify portable instance paths without granting ownership to unregistered neighboring files.
 pub(crate) fn is_instances_path(path: &str) -> bool {
     path.strip_suffix("instances.json").is_some_and(|prefix| is_board_path(&format!("{prefix}board.json")))
+}
+
+/// Classify portable variant document paths, `variants/<uuid>.json` beside the entry point,
+/// without granting ownership: only variants registered in the entry point are read.
+pub(crate) fn is_variant_path(path: &str) -> bool {
+    path.strip_prefix("variants/")
+        .and_then(|name| name.strip_suffix(".json"))
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .is_some_and(|id| path == format!("variants/{id}.json"))
 }
 
 impl Project {

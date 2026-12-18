@@ -1,12 +1,12 @@
 //! Decoding of property values into exact lengths, angles, flags, words and text.
 //!
-//! An ASCII save writes each kind of value in its own form:
+//! Callers choose the decoder that matches the property's encoding:
 //!
-//! - Object lengths and positions are mils with a `mil` suffix and at most four decimals, for
+//! - Mil lengths have a `mil` suffix and are exact to four decimal places, for
 //!   example `5940.942mil`, `1000mil` or `-25mil`. The smallest step is one internal unit of
 //!   1/10,000 mil (2.54 nm), so these decode exactly to [`Length`].
-//! - Region and pour-fill vertices and grid settings are raw internal units with up to six
-//!   decimals and no suffix, for example `37548426.765643`. They decode exactly to
+//! - Raw internal-unit lengths have up to six significant fractional places, ignoring trailing zero
+//!   digits, and no suffix, for example `37548426.765643`. They decode exactly to
 //!   [`FineLength`], which keeps the fraction of an internal unit.
 //! - Angles are decimal numbers, usually in exponent form such as `2.70000000000000E+0002`.
 //!   They decode to whole microdegrees, rounded once.
@@ -34,18 +34,21 @@ const MIL_DECIMALS: u32 = 4;
 const FINE_DECIMALS: u32 = 6;
 /// Decimal places of the microdegrees an angle decodes to.
 const ANGLE_DECIMALS: u32 = 6;
-/// The largest angle magnitude accepted, in degrees.
-const MAX_ANGLE_DEGREES: i128 = 360;
-/// The most significant digits a number may have; longer numbers are refused as malformed.
+/// The largest accepted angle magnitude, expressed in microdegrees.
+const MAX_ANGLE_MICRODEGREES: i128 = 360 * 10i128.pow(ANGLE_DECIMALS);
+/// The maximum number of written digits, including leading and trailing zeros.
 const MAX_DIGITS: usize = 36;
 /// The largest exponent magnitude accepted in an angle.
 const MAX_EXPONENT: i32 = 64;
-/// The longest value quoted back in an error message, in bytes.
+/// The maximum source bytes included in an error quote before lossy UTF-8 decoding.
 const QUOTE_BYTES: usize = 64;
 
 /// The largest length magnitude in internal units: the shared engine limit of
 /// [`MAX_LENGTH_NM`], converted down.
 const MAX_LENGTH_UNITS: i128 = MAX_LENGTH_NM as i128 * UNITS_PER_MIL as i128 / NM_PER_MIL as i128;
+/// The engine limit rounded down directly to millionths of an internal unit.
+const MAX_LENGTH_MICRO_UNITS: i128 = MAX_LENGTH_NM as i128 * UNITS_PER_MIL as i128 * 10i128.pow(FINE_DECIMALS) / NM_PER_MIL as i128;
+const LENGTH_RANGE: ValueProblem = ValueProblem::OutOfRange { range: "at most 1 km either side of zero" };
 
 /// An object length or coordinate, exactly, in internal units of 1/10,000 mil.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -168,7 +171,7 @@ pub struct ValueError {
     pub record_line: u64,
     /// The property's name.
     pub property: String,
-    /// The start of the value as written, at most 64 bytes.
+    /// A lossy UTF-8 rendering of the first 64 source bytes of the value, or fewer.
     pub value: String,
     /// What is wrong with it.
     pub problem: ValueProblem,
@@ -250,28 +253,21 @@ impl Record {
     }
 }
 
-/// Decodes a length in mil with at most four decimals into internal units.
+/// Decodes a length in mil into internal units; digits after four decimals must be zero.
 pub fn decode_length(value: &[u8]) -> Result<Length, ValueProblem> {
     const EXPECTED: ValueProblem = ValueProblem::Malformed { expected: "a length in mil, such as 10.5mil" };
     let number = strip_suffix_ignore_case(value, b"mil").ok_or(EXPECTED)?;
-    let units = parse_decimal(number, MIL_DECIMALS).ok_or(EXPECTED)??;
-    if units.abs() > MAX_LENGTH_UNITS {
-        return Err(ValueProblem::OutOfRange { range: "at most 1 km either side of zero" });
-    }
-    i64::try_from(units).map(Length::from_internal_units).map_err(|_| ValueProblem::OutOfRange { range: "at most 1 km either side of zero" })
+    parse_length_decimal(number, MIL_DECIMALS, MAX_LENGTH_UNITS).ok_or(EXPECTED)?.map(Length::from_internal_units)
 }
 
-/// Decodes a raw internal-unit value with at most six decimals.
+/// Decodes a raw internal-unit value; digits after six decimals must be zero.
 pub fn decode_fine_length(value: &[u8]) -> Result<FineLength, ValueProblem> {
     const EXPECTED: ValueProblem = ValueProblem::Malformed { expected: "a number of internal units, such as 1250.5" };
-    let micro = parse_decimal(value, FINE_DECIMALS).ok_or(EXPECTED)??;
-    if micro.abs() > MAX_LENGTH_UNITS * 10i128.pow(FINE_DECIMALS) {
-        return Err(ValueProblem::OutOfRange { range: "at most 1 km either side of zero" });
-    }
-    i64::try_from(micro).map(FineLength::from_micro_units).map_err(|_| ValueProblem::OutOfRange { range: "at most 1 km either side of zero" })
+    parse_length_decimal(value, FINE_DECIMALS, MAX_LENGTH_MICRO_UNITS).ok_or(EXPECTED)?.map(FineLength::from_micro_units)
 }
 
-/// Decodes an angle in degrees, with or without an exponent, rounded once to microdegrees.
+/// Decodes an angle in degrees, with or without an exponent. The exact input must be in
+/// [-360°, 360°] before it is rounded once to the nearest microdegree, halves away from zero.
 pub fn decode_angle(value: &[u8]) -> Result<Angle, ValueProblem> {
     const EXPECTED: ValueProblem = ValueProblem::Malformed { expected: "an angle in degrees, such as 9.0E+0001" };
     const RANGE: ValueProblem = ValueProblem::OutOfRange { range: "at most 360 degrees either side of zero" };
@@ -284,22 +280,30 @@ pub fn decode_angle(value: &[u8]) -> Result<Angle, ValueProblem> {
         None => 0,
     };
     let (digits, decimals) = parse_digits(mantissa).ok_or(EXPECTED)?;
+    if digits == 0 {
+        return Ok(Angle::default());
+    }
     // The value is digits * 10^(exponent - decimals); scale it to microdegrees.
     let shift = exponent + ANGLE_DECIMALS as i32 - decimals as i32;
-    let micro = if shift >= 0 {
-        let factor = 10i128.checked_pow(shift.unsigned_abs()).ok_or(RANGE)?;
-        digits.checked_mul(factor).ok_or(RANGE)?
-    } else {
-        match 10i128.checked_pow(shift.unsigned_abs()) {
-            Some(divisor) => i128::from(round_div(digits, divisor)),
-            // A divisor beyond i128 makes any value of at most 36 digits round to zero.
-            None => 0,
+    let scale = 10i128.checked_pow(shift.unsigned_abs());
+    if shift >= 0 {
+        let micro = digits.checked_mul(scale.ok_or(RANGE)?).ok_or(RANGE)?;
+        if !(-MAX_ANGLE_MICRODEGREES..=MAX_ANGLE_MICRODEGREES).contains(&micro) {
+            return Err(RANGE);
         }
+        return i64::try_from(micro).map(Angle::from_microdegrees).map_err(|_| RANGE);
+    }
+    let Some(divisor) = scale else {
+        // A divisor beyond i128 makes any value of at most 36 digits round to zero.
+        return Ok(Angle::default());
     };
-    if micro.abs() > MAX_ANGLE_DEGREES * 10i128.pow(ANGLE_DECIMALS) {
+    // Compare the exact magnitude without multiplying the limit by a potentially huge divisor.
+    let magnitude = digits.abs();
+    let whole = magnitude / divisor;
+    if whole > MAX_ANGLE_MICRODEGREES || (whole == MAX_ANGLE_MICRODEGREES && magnitude % divisor != 0) {
         return Err(RANGE);
     }
-    i64::try_from(micro).map(Angle::from_microdegrees).map_err(|_| RANGE)
+    Ok(Angle::from_microdegrees(round_div(digits, divisor)))
 }
 
 /// Decodes `TRUE` or `FALSE`, ignoring ASCII case.
@@ -310,7 +314,7 @@ pub fn decode_flag(value: &[u8]) -> Result<bool, ValueProblem> {
 /// Decodes a whole decimal number with an optional sign.
 pub fn decode_integer(value: &[u8]) -> Result<i64, ValueProblem> {
     const EXPECTED: ValueProblem = ValueProblem::Malformed { expected: "a whole number" };
-    let number = parse_decimal(value, 0).ok_or(EXPECTED)?.map_err(|_| EXPECTED)?;
+    let number = parse_whole_digits(value).ok_or(EXPECTED)?;
     i64::try_from(number).map_err(|_| ValueProblem::OutOfRange { range: "a 64-bit whole number" })
 }
 
@@ -370,23 +374,35 @@ fn parse_digits(text: &[u8]) -> Option<(i128, u32)> {
     Some((if negative { -digits } else { digits }, decimals))
 }
 
-/// Parses a decimal into an integer count of `10^-decimals` steps. Returns `None` when the
-/// text is not a decimal, and `Some(Err)` when it has more nonzero decimals than allowed.
-fn parse_decimal(text: &[u8], decimals: u32) -> Option<Result<i128, ValueProblem>> {
+/// Parses a length into `10^-decimals` steps, rejecting unrepresentable fractions and
+/// magnitudes above `limit`. `None` denotes malformed text; overflow is a typed range error.
+fn parse_length_decimal(text: &[u8], decimals: u32, limit: i128) -> Option<Result<i64, ValueProblem>> {
     let (digits, written) = parse_digits(text)?;
-    Some(if written <= decimals {
-        Ok(digits * 10i128.pow(decimals - written))
+    let scaled = if written <= decimals {
+        digits.checked_mul(10i128.pow(decimals - written))
     } else {
         // Trailing zeros beyond the allowed decimals change nothing.
         let excess = 10i128.pow(written - decimals);
-        if digits % excess == 0 { Ok(digits / excess) } else { Err(ValueProblem::TooPrecise { max_decimals: decimals }) }
-    })
+        if digits % excess != 0 {
+            return Some(Err(ValueProblem::TooPrecise { max_decimals: decimals }));
+        }
+        Some(digits / excess)
+    };
+    Some(scaled.filter(|value| (-limit..=limit).contains(value)).and_then(|value| i64::try_from(value).ok()).ok_or(LENGTH_RANGE))
+}
+
+/// Parses an optional sign followed by digits only, within [`MAX_DIGITS`].
+fn parse_whole_digits(text: &[u8]) -> Option<i128> {
+    if text.contains(&b'.') {
+        return None;
+    }
+    parse_digits(text).map(|(digits, _)| digits)
 }
 
 /// Parses an exponent such as `+0002` or `-3`, at most [`MAX_EXPONENT`] in magnitude.
 fn parse_exponent(text: &[u8]) -> Option<i32> {
-    let (digits, decimals) = parse_digits(text)?;
-    if decimals != 0 || text.contains(&b'.') || digits.abs() > i128::from(MAX_EXPONENT) {
+    let digits = parse_whole_digits(text)?;
+    if digits.abs() > i128::from(MAX_EXPONENT) {
         return None;
     }
     i32::try_from(digits).ok()
