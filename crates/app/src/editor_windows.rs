@@ -580,6 +580,9 @@ impl PcbApp {
                     self.views.bind(view);
                 }
             }
+            Dialog::ReplaceText(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::LabelPins(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -602,6 +605,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::ArtworkImport(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::CopyLayout(edit) => {
                 self.views.bind(edit.view);
             }
             Dialog::SchematicPdf(edit) => {

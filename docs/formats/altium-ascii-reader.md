@@ -202,3 +202,23 @@ in [Continuous integration](../testing/continuous-integration.md#scheduled-fuzzi
 The ordinary tests run the same check on synthetic seeds, their cut and changed
 copies, and every input kept in `fuzz/regressions`. A focused test distinguishes
 raw decoding of duplicate and non-UTF-8-named properties from named lookup.
+
+## Size and speed
+
+`crates/altium-ascii/tests/ascii_board_size.rs` generates a synthetic workload
+in memory, not an exported `.PcbDoc` or a test of board import. It uses a test
+`KIND` dialect with tracks, arcs, pads, vias, two-line texts, regions with
+vertices, components sharing a line with an unknown record, and records without
+a leading `|`. The test frames the records, decodes the selected properties,
+takes the inventory and serialises it as JSON. It checks the counts, including
+unknown records and unread track properties.
+
+By default the target size is 2 MB and only correctness is checked. Setting
+`PCBCRAFT_ALTIUM_ASCII_BOARD_MB` (1–200 decimal MB, rounded up to whole groups)
+also requires at least 20 MB/s, at most 60 seconds for reading including the
+report, and at most 2 GB peak resident memory including the input. The latter
+requires Linux `/proc/self/status`. Run the full size in an optimised build:
+
+```sh
+PCBCRAFT_ALTIUM_ASCII_BOARD_MB=200 cargo test --release -p pcbcraft-altium-ascii --test ascii_board_size -- --nocapture
+```
