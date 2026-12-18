@@ -103,7 +103,9 @@
 - Reviewable routing proposals (engine API `board::routing_proposal::RoutingProposal`) project added tracks
   and through vias onto the shared disposable clearance overlay, compare candidate DRC findings
   against the captured snapshot without editing, and commit all added copper in a single undo
-  step. The overlay report follows declared and contacted nets through both new and existing
+  step. Each proposal can add up to 8,192 tracks and through vias combined, subject to the
+  remaining board limits. Existing circular arcs stay in place and participate in clearance and
+  connectivity checks. The overlay report follows declared and contacted nets through both new and existing
   routes and checks class spacing even for the first assigned via on an unplaced net. A via
   inside an authored zone on any layer needs an explicit net unless the completed route already
   gives it one. A source hint alone cannot supply that connection. Recapture after removing or refilling pours
