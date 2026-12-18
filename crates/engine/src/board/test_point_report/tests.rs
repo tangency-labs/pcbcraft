@@ -314,7 +314,8 @@ fn report_bounds_file_names_for_long_project_and_board_names() {
         for raw_csv in [false, true] {
             let request = json!({"board":board,"purpose":"fabrication","raw_csv":raw_csv});
             let full = session.execute(EXPORT_TEST_POINTS, &request).unwrap();
-            let listed: Vec<_> = full["test_points"]["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap().to_owned()).collect();
+            let listed: Vec<_> =
+                full["test_points"]["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap().to_owned()).collect();
             let mut dry_request = request;
             dry_request["dry_run"] = json!(true);
             let dry = session.execute(EXPORT_TEST_POINTS, &dry_request).unwrap();
