@@ -485,7 +485,8 @@ fn synced_manufacturing_board() -> Session {
 
 /// Proof: placement CSV exported with the placement origin plus assembly drawing exported with the
 /// board origin produces exactly one `mixed_origins` finding naming both outputs and both origins;
-/// matching origins produce none; the check is read-only and deterministic.
+/// a drawing made from the placement origin (a different file: its printed datum moves) produces
+/// none; the check is read-only and deterministic.
 #[test]
 fn placement_csv_and_assembly_drawing_mixed_and_matching_origins() {
     use base64::Engine as _;
@@ -510,7 +511,7 @@ fn placement_csv_and_assembly_drawing_mixed_and_matching_origins() {
     assert_eq!(assembly_manifest.origin_record, Some(expected_placement_origin));
     assert_eq!(assembly["manifest"]["origin_record"], json!(expected_placement_origin));
 
-    let drawing_board = ro.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({})).unwrap();
+    let drawing_board = ro.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({"origin": "board_origin"})).unwrap();
     let drawing_name = drawing_board["file"]["name"].as_str().unwrap().to_owned();
     assert_eq!(drawing_board["origin"], json!(OriginRecord::board_origin()));
 
@@ -536,9 +537,12 @@ fn placement_csv_and_assembly_drawing_mixed_and_matching_origins() {
     assert!(message.contains(&placement_name) && message.contains(&drawing_name), "{message}");
     assert!(message.contains("placement_origin") && message.contains("board_origin"), "{message}");
 
-    // Same origin across placement CSV and assembly drawing: zero findings.
-    let drawing_placement = ro.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({"origin": "placement_origin"})).unwrap();
+    // Same origin across placement CSV and assembly drawing: zero findings. The default drawing
+    // is made from the placement origin, like the default placement file, and its PDF differs
+    // from the board-origin drawing because each prints its own datum.
+    let drawing_placement = ro.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({})).unwrap();
     assert_eq!(drawing_placement["origin"], json!(expected_placement_origin));
+    assert_ne!(drawing_placement["file"]["contents"], drawing_board["file"]["contents"]);
     let matched = ro
         .execute(
             CHECK_OUTPUT_ORIGINS,

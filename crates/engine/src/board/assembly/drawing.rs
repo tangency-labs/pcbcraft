@@ -2,8 +2,10 @@
 //! one board snapshot with the schematic PDF writer. A page carries the closed Board Outline, that
 //! side's footprint fabrication outlines, each part's reference designator at its footprint's
 //! assembly label position as searchable text, and the paths of one chosen User layer. The bottom
-//! page is the view from below, mirrored left to right, and its title says so. Ink, line weights
-//! and paper are fixed, so the editor theme, selection and view never change the document.
+//! page is the view from below, mirrored left to right, and its title says so. Every page prints
+//! the coordinate origin the drawing was made from: a datum cross at its point and a legend with
+//! its kind and board coordinates. Ink, line weights and paper are fixed, so the editor theme,
+//! selection and view never change the document.
 
 use crate::{
     Command, CommandError, Param, ParamKind, Session,
@@ -32,7 +34,7 @@ pub const EXPORT_ASSEMBLY_DRAWING: &str = "pcb.export_assembly_drawing";
 pub(crate) const COMMAND: Command = Command {
     id: EXPORT_ASSEMBLY_DRAWING,
     title: "Generate Assembly Drawing",
-    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), and the paths of an optional User layer as notes. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline, without placed parts, or when placed parts have duplicate references. Returns the suggested file name, its base64 contents, the sides drawn and the recorded coordinate origin; the caller writes the file.",
+    summary: "Draw a board's assembly drawing as one vector PDF without editing the project. It has one page per side with placed parts, top first: the closed Board Outline, that side's footprint fabrication outlines, each part's reference designator at its footprint's assembly label position as searchable text (at the origin, along the part's rotation, for a placement without a pinned definition), the paths of an optional User layer as notes, and the coordinate origin the drawing is made from: a datum cross at its point and a legend with its kind and board coordinates. The bottom page is the view from below, mirrored left to right, and its title says so. Refused without a closed Board Outline, without placed parts, or when placed parts have duplicate references. Returns the suggested file name, its base64 contents, the sides drawn and the origin printed on the drawing; the caller writes the file.",
     params: &[
         crate::BOARD,
         Param {
@@ -44,7 +46,7 @@ pub(crate) const COMMAND: Command = Command {
         Param {
             name: "origin",
             required: false,
-            summary: "Coordinate origin to record for the drawing: board_origin (default) or placement_origin (the board's placement origin)",
+            summary: "Coordinate origin the drawing prints and records: placement_origin (default; the board's placement origin, which is board zero when none is saved, as for the placement file) or board_origin (board zero)",
             kind: ParamKind::AssemblyDrawingOrigin,
         },
     ],
@@ -61,6 +63,11 @@ const PART_WIDTH: f64 = 0.5;
 const NOTE_WIDTH: f64 = 0.5;
 /// Reference designators never print smaller than this, so a large board stays readable.
 const MIN_TEXT: f64 = 4.;
+/// Half the arm length of the printed origin datum cross, in points.
+const DATUM: f64 = 6.;
+const DATUM_WIDTH: f64 = 0.75;
+/// Text height of the origin legend in the title band.
+const LEGEND: f64 = 8.;
 
 /// One generated assembly drawing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,7 +76,7 @@ pub struct AssemblyDrawing {
     pub name: String,
     /// The sides drawn, one page each, in page order.
     pub sides: Vec<Side>,
-    /// The canonical coordinate origin recorded for this drawing.
+    /// The coordinate origin the drawing prints (datum cross and legend) and records.
     pub origin: OriginRecord,
     /// The PDF document.
     pub bytes: Vec<u8>,
@@ -225,12 +232,16 @@ impl BoardView<'_> {
     /// Draw this board's assembly drawing as one PDF, as [`EXPORT_ASSEMBLY_DRAWING`] describes.
     /// `notes_layer` must be a User layer of this board; its drawings print on every page.
     /// Refuses a board without a closed Board Outline, without placed parts, or with
-    /// ambiguous schematic labels, including footprints pending removal.
+    /// ambiguous schematic labels, including footprints pending removal. The drawing is made from
+    /// the board's placement origin, the frame of its default placement file.
     pub fn assembly_drawing(self, notes_layer: Option<Uuid>) -> Result<AssemblyDrawing, CommandError> {
-        self.assembly_drawing_with_origin(notes_layer, OriginRecord::board_origin())
+        let origin = self.placement_origin().map_err(CommandError::Unavailable)?.record();
+        self.assembly_drawing_with_origin(notes_layer, origin)
     }
 
-    /// Draw this board's assembly drawing as one PDF, recording `origin` on the returned drawing.
+    /// Draw this board's assembly drawing as one PDF made from `origin`: every page prints a datum
+    /// cross at its point and a legend naming its kind and board coordinates, and the page fit
+    /// includes the point, so the returned record describes what the file shows.
     pub fn assembly_drawing_with_origin(self, notes_layer: Option<Uuid>, origin: OriginRecord) -> Result<AssemblyDrawing, CommandError> {
         origin.validate().map_err(CommandError::InvalidParams)?;
         let notes: Vec<_> = match notes_layer {
@@ -260,6 +271,7 @@ impl BoardView<'_> {
             .chain(parts.iter().flat_map(|part| part.outlines.iter().map(|(points, _)| points)))
             .flatten()
             .copied()
+            .chain([origin.at])
             .collect();
         let mut frame = Frame::new(&fixed);
         // Text keeps a minimum size in points, so its board extent depends on the scale; each
@@ -276,6 +288,7 @@ impl BoardView<'_> {
         }
         let name = &self.project().name;
         let heading_name = name.replace(['\r', '\n'], " ");
+        let legend = format!("Origin: {}", origin.describe());
         let mut document = Document::new();
         let mut sides = Vec::new();
         let mut titles = Vec::new();
@@ -286,11 +299,18 @@ impl BoardView<'_> {
             let mirrored = side == Side::Back;
             let mut page = Page::new(PAPER);
             let title_y = PAPER[1] - MARGIN;
-            page.text([MARGIN, title_y], TITLE, 0., TextAlign::Start, &format!("Assembly drawing, {title}")).map_err(pdf)?;
+            let heading = format!("Assembly drawing, {title}");
+            page.text([MARGIN, title_y], TITLE, 0., TextAlign::Start, &heading).map_err(pdf)?;
             let name_width = page.text_width(TITLE, &heading_name).map_err(pdf)?;
             let available_width = PAPER[0] - 2. * MARGIN;
             let name_size = if name_width > available_width { TITLE * available_width / name_width } else { TITLE };
             page.text([MARGIN, title_y - 14.], name_size, 0., TextAlign::Start, &heading_name).map_err(pdf)?;
+            // The origin legend ends at the right margin of the title line, shrunk to keep a gap
+            // after the title.
+            let room = (available_width - page.text_width(TITLE, &heading).map_err(pdf)? - 2. * TITLE).max(1.);
+            let legend_width = page.text_width(LEGEND, &legend).map_err(pdf)?;
+            let legend_size = if legend_width > room { LEGEND * room / legend_width } else { LEGEND };
+            page.text([PAPER[0] - MARGIN, title_y], legend_size, 0., TextAlign::End, &legend).map_err(pdf)?;
             for drawing in &outline {
                 page.path(drawing.points.iter().map(|&point| frame.map(point, mirrored)), OUTLINE_WIDTH, true, Fill::None);
             }
@@ -308,6 +328,11 @@ impl BoardView<'_> {
                     page.text(at, height, angle, TextAlign::Middle, &label.text).map_err(pdf)?;
                 }
             }
+            // The datum cross as one stroke through its centre: left to right, back to the
+            // centre, then up and down.
+            let [x, y] = frame.map(origin.at, mirrored);
+            let cross = [[x - DATUM, y], [x + DATUM, y], [x, y], [x, y + DATUM], [x, y - DATUM]];
+            page.path(cross, DATUM_WIDTH, false, Fill::None);
             document.add_page(page);
             sides.push(side);
             titles.push(title);
@@ -320,7 +345,7 @@ impl BoardView<'_> {
 
 impl Session {
     /// Answer [`EXPORT_ASSEMBLY_DRAWING`] for the addressed board with the PDF as base64, the
-    /// sides drawn and the recorded coordinate origin. Edits nothing.
+    /// sides drawn and the coordinate origin the PDF prints. Edits nothing.
     pub(crate) fn assembly_drawing_report(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -331,8 +356,8 @@ impl Session {
             .transpose()
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
         let origin = match params.get("origin").and_then(Value::as_str) {
-            None | Some("board_origin") => OriginRecord::board_origin(),
-            Some("placement_origin") => view.placement_origin().map_err(CommandError::Unavailable)?.record(),
+            Some("board_origin") => OriginRecord::board_origin(),
+            None | Some("placement_origin") => view.placement_origin().map_err(CommandError::Unavailable)?.record(),
             Some(_) => return Err(CommandError::InvalidParams("`origin` must be board_origin or placement_origin.".into())),
         };
         let drawing = view.assembly_drawing_with_origin(notes, origin)?;

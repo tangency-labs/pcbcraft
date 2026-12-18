@@ -126,6 +126,7 @@ impl State {
                 "filename": opened.name,
                 "generator_version": opened.package.generator_version,
                 "selected_outputs": opened.package.selected_outputs,
+                "origin_record": opened.package.origin_record,
                 "layers": opened.package.layers.iter().zip(&self.visible).map(|(layer, visible)| serde_json::json!({
                     "filename": layer.name, "role": layer.role, "visible": visible, "drill_tools": layer.tools,
                 })).collect::<Vec<_>>(),

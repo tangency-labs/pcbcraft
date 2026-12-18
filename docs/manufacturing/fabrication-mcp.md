@@ -220,7 +220,10 @@ Manufacturing flattens circular strokes into display chords against its shared
 1,000,000-mark review budget, so a bare-board ZIP without assembly layers can
 still be refused on open if its total review marks exceed that budget.
 Inspect `views[].manufacturing` for the pending read, verified layer and drill-tool
-details, preflight findings, or an error. The review displays native circular
+details, preflight findings, or an error. `views[].manufacturing.package.origin_record`
+is the coordinate origin recorded in the package's `manifest.json` (`kind` and `at`),
+or null for a package made before origins were recorded; the details panel shows it
+as **Origin: …** or **Origin not recorded**. The review displays native circular
 Gerber strokes with short segments. A failed read preserves the previous package.
 Use `app.set_fabrication_layer` with the exact member filename to set visibility
 in that pane, and `view.fit` to frame the package.
@@ -342,9 +345,11 @@ is true while that pane's check runs.
 
 Every manufacturing output records its canonical coordinate origin (`kind` — `board_origin`,
 `placement_origin`, `drill_origin` or `absolute` — and exact board point `at` in nanometres):
-fabrication and assembly ZIPs carry `origin_record` in `manifest.json` (and in `manifest` of
-`pcb.export_fabrication` / `pcb.export_assembly`), `pcb.export_assembly_drawing` reports `origin`,
-and `pcb.export_ipc2581` reports `ipc2581.origin`.
+fabrication, assembly and saved-recipe ZIPs carry `origin_record` in `manifest.json` (and in
+`manifest` of `pcb.export_fabrication` / `pcb.export_assembly`). The assembly drawing PDF prints
+its origin as a datum cross and legend, and `pcb.export_assembly_drawing` reports it as `origin`.
+`pcb.export_ipc2581` reports `ipc2581.origin`, the frame its XML coordinates are written in; the
+XML itself does not name it.
 
 `pcb.check_output_origins` is a read-only check that compares recorded origins across any
 combination of a manufacturing ZIP `package` (base64, with optional `package_name`), a saved

@@ -77,6 +77,10 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
     let state = inspect(h.state());
     assert_eq!(state["package"]["filename"], "build.zip", "{state:#}");
     assert_eq!(state["package"]["selected_outputs"], true);
+    // The package's recorded coordinate origin is reported and shown in the details.
+    let origin: pcbcraft_engine::board::origin::OriginRecord =
+        serde_json::from_value(state["package"]["origin_record"].clone()).expect("the reviewed package records its origin");
+    assert!(h.query_by_label(&format!("Origin: {}", origin.describe())).is_some(), "{state:#}");
     assert!(
         state["package"]["layers"].as_array().unwrap().iter().any(|layer| {
             layer["role"] == "plated_drill"

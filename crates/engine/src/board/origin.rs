@@ -76,8 +76,9 @@ impl OriginRecord {
         Ok(())
     }
 
-    /// Format the origin kind and point in millimetres for human-readable findings.
-    pub(crate) fn describe(self) -> String {
+    /// Format the origin kind and point in millimetres for findings, drawings and reviews, for
+    /// example `placement_origin (-5.000000 mm, 35.000000 mm)`.
+    pub fn describe(self) -> String {
         format!("{} ({} mm, {} mm)", self.kind.as_str(), super::fabrication::mm(self.at.x_nm, 6), super::fabrication::mm(self.at.y_nm, 6))
     }
 }

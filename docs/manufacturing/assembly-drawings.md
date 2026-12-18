@@ -4,16 +4,19 @@
 vector PDF without editing the project. `execute` returns `file` with the suggested
 `name` (`<project>-Assembly_Drawing.pdf`), `encoding` (`base64`) and `contents`,
 `sides`, the board sides drawn in page order (`front`, `back`), and `origin`, the
-recorded coordinate origin (`kind` and `at`, defaulting to `board_origin` at `(0, 0)`,
-or `placement_origin` when requested). The caller writes the file. The command also
-runs in a `--read-only` session.
+coordinate origin the drawing is made from and prints (`kind` and `at`, the point in
+board nanometres). By default it is the board's placement origin, as for the
+placement file: `placement_origin` at that point, or `board_origin` at `(0, 0)` when
+the board has none saved. Pass `origin: "board_origin"` to draw from board zero
+instead. The caller writes the file. The command also runs in a `--read-only` session.
 
 ## In the editor
 
 Open **Output Setup** from PCB Layout's **Manufacture → Fabrication** group or from
 **Manufacturing → Review → Package**. Under **Assembly drawing**, choose an optional
 **Notes layer** from the board's User layers, then click **Generate assembly drawing**.
-The editor draws the same PDF as `pcb.export_assembly_drawing` and saves it where the
+The editor draws the same PDF as `pcb.export_assembly_drawing` (from the board's
+placement origin) and saves it where the
 fabrication ZIP goes, starting in the project folder; the browser build downloads it.
 The notes choice is not saved in the output recipe. A refusal keeps Output Setup open
 and shows the reason in the status bar.
@@ -30,12 +33,18 @@ without parts has no page. Each page has a bookmark and carries:
   footprint's [assembly label](../libraries/footprint-schema.md#assembly-label) position, at its
   rotation and size. A placement without a pinned footprint definition prints it
   at the footprint origin along the part's rotation, 1 mm high. Text is never printed smaller than 4 pt;
-- with `notes_layer`, every drawing on that User layer, as assembly notes.
+- with `notes_layer`, every drawing on that User layer, as assembly notes;
+- the coordinate origin: a datum cross centred on its point and, at the right of
+  the title line, a legend with its kind and board coordinates, such as
+  `Origin: placement_origin (-5.000000 mm, 35.000000 mm)`. Drawings made from
+  different origins therefore differ, and the origin `pcb.check_output_origins`
+  compares is the one printed.
 
 The bottom page is the view from below: it is mirrored left to right, and its title
 says **Bottom side, viewed from below (mirrored)**. Reference designators on it still
 read normally. Both pages use the same scale, fitted to the paper with every
-reference designator on it.
+reference designator and the origin on it, so an origin far from the board makes
+the board print smaller.
 
 Ink is black on white with fixed line weights. The editor theme, layer visibility,
 selection and view do not change the document, and the same board gives the same bytes.
