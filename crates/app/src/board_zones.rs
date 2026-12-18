@@ -430,7 +430,7 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
         pending |= waiting;
     }
     pending |= minimum_width(ui, handle, &mut options.min_width_nm, unit, source);
-    // Valid but probably unintended settings, such as a width that removes every spoke.
+    // Valid but probably unintended settings, such as a width that widens every spoke.
     for warning in options.warnings() {
         controls::warning(ui, &format!("{handle}:minimum_width_warning"), warning.message());
     }
