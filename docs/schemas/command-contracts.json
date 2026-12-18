@@ -11073,6 +11073,97 @@
         "type": "object"
       }
     },
+    "pcb.check_heights": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "area": {
+            "additionalProperties": false,
+            "properties": {
+              "max": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              },
+              "min": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 987300000,
+                    "minimum": -987300000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "min",
+              "max"
+            ],
+            "type": "object"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "group": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "heights": {
+            "additionalProperties": {
+              "maximum": 987300000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxProperties": 4096,
+            "type": "object"
+          },
+          "max_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "side": {
+            "enum": [
+              "front",
+              "back"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "max_nm",
+          "heights"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.check_reference_copper": {
       "params": {
         "additionalProperties": false,
