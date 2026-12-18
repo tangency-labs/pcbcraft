@@ -161,6 +161,9 @@ fn invalid_matching_groups_are_refused_by_name_without_changes() {
         ("tolerance", json!({"kind":"absolute","length_nm":0}), "non_positive_tolerance"),
         ("tolerance", json!({"kind":"absolute","length_nm":-1}), "non_positive_tolerance"),
         ("tolerance", json!({"kind":"absolute","length_nm":1_000_000_001}), "tolerance_too_large"),
+        ("max_pair_skew_nm", json!(0), "non_positive_pair_skew"),
+        ("max_pair_skew_nm", json!(-1), "non_positive_pair_skew"),
+        ("max_pair_skew_nm", json!(1_000_000_001), "pair_skew_too_large"),
     ];
     for (field, value, expected) in cases {
         let mut args = group(&session, &nets);
@@ -185,6 +188,11 @@ fn invalid_matching_groups_are_refused_by_name_without_changes() {
     let mut positional = group(&session, &nets);
     positional["tolerance"] = json!(["absolute", 5]);
     assert!(matches!(session.execute(CREATE, &positional), Err(CommandError::InvalidParams(_))));
+    for shape in [json!(1.5), json!("5"), json!({"length_nm":5})] {
+        let mut args = group(&session, &nets);
+        args["max_pair_skew_nm"] = shape.clone();
+        assert!(matches!(session.execute(CREATE, &args), Err(CommandError::InvalidParams(_))), "{shape}");
+    }
     let mut missing = group(&session, &nets);
     missing["group"] = json!(unknown);
     assert!(matches!(session.execute(UPDATE, &missing), Err(CommandError::NotFound(_))));
@@ -298,13 +306,13 @@ fn matching_groups_and_zone_minimum_width_select_their_board_formats() {
         decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/71"))
             .err()
             .unwrap()
-            .contains("minimum width requires board format 69, 75, 80 or 82–92")
+            .contains("minimum width requires board format 69, 75, 80 or 82–93")
     );
     assert!(
         decode_documents(&header(&both, "pcbcraft-board/75", "pcbcraft-board/69"))
             .err()
             .unwrap()
-            .contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91 or 92")
+            .contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93")
     );
     assert!(
         decode_documents(&header(&grouped, "pcbcraft-board/71", "pcbcraft-board/75"))
@@ -483,7 +491,7 @@ fn zone_minimum_width_with_solder_mask_entries_writes_format_75() {
     let mut earlier = saved.clone();
     let path = test_board_path(&saved);
     earlier.insert(path, board_text(&saved).replacen("pcbcraft-board/75", "pcbcraft-board/72", 1).into_bytes());
-    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69, 75, 80 or 82–92"));
+    assert!(decode_documents(&earlier).err().unwrap().contains("minimum width requires board format 69, 75, 80 or 82–93"));
 
     apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
     assert_eq!(save(&session), masked_only);
@@ -548,8 +556,8 @@ fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
         documents.insert(path.clone(), text.into_bytes());
         decode_documents(&documents).err().unwrap()
     };
-    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75 or 79–92"));
-    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69, 75, 80 or 82–92"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/69").contains("layers list requires board format 70, 75 or 79–93"));
+    assert!(header(&saved, "pcbcraft-board/75", "pcbcraft-board/70").contains("minimum width requires board format 69, 75, 80 or 82–93"));
     assert!(
         header(&single, "pcbcraft-board/69", "pcbcraft-board/75")
             .contains("format 75 requires matching_groups, a solder mask entry or a zone on several copper layers")
@@ -570,7 +578,7 @@ fn zone_minimum_width_on_a_multi_layer_zone_saves_as_format_75() {
     assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
     assert_eq!(board["matching_groups"].as_array().unwrap().len(), 1);
     assert_eq!(encode_documents(decode_documents(&grouped).unwrap()).unwrap(), grouped);
-    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69, 75, 80 or 82–92"));
+    assert!(header(&grouped, "pcbcraft-board/75", "pcbcraft-board/79").contains("minimum width requires board format 69, 75, 80 or 82–93"));
     apply(&mut session, SET_ZONE, json!({"zone":zone,"options":solid}));
     assert_eq!(format(&save(&session)), "pcbcraft-board/79");
 }
@@ -595,7 +603,7 @@ fn reader_refuses_groups_under_older_headers_and_malformed_records() {
     for header in ["pcbcraft-board/43", "pcbcraft-board/59", "pcbcraft-board/68", "pcbcraft-board/69", "pcbcraft-board/70"] {
         let error = decode_documents(&with_header(&grouped, "pcbcraft-board/71", header)).err().unwrap();
         assert!(
-            error.contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91 or 92"),
+            error.contains("matching_groups require board format 71, 72, 73, 75, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"),
             "{header}: {error}"
         );
     }
@@ -721,6 +729,7 @@ fn historical_members_use_canonical_lookup_on_a_large_registry() {
             members: members.clone(),
             reference: None,
             tolerance: Tolerance::Absolute { length_nm: 1_000 },
+            max_pair_skew_nm: None,
         };
         assert_eq!(inspect(&group, &registry)["historical_members"], json!(linear), "group {index}");
     }
@@ -731,6 +740,15 @@ fn historical_members_use_canonical_lookup_on_a_large_registry() {
 fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
     use crate::{board::update, persistence::MAX_DOCUMENT_BYTES};
     let mut project = session.project().unwrap().clone();
+    let target = MAX_DOCUMENT_BYTES - slack;
+    let baseline_budget = if target > update::MAX_BASELINE_BYTES - 2 * 1024 * 1024 {
+        crate::board::track::capacity_tests::add_unrouted_board_padding(&mut project, 36);
+        let path = project.board_document_path().unwrap();
+        let base_bytes = encode_documents(Arc::new(project.clone())).unwrap()[&path].len();
+        target - base_bytes
+    } else {
+        target
+    };
     let board = Arc::make_mut(&mut project.board);
     let mut baseline = board.baseline.as_deref().cloned().expect("an accepted baseline");
     baseline.format = update::DISPLAY_FORMAT.into();
@@ -741,7 +759,7 @@ fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
         net.display_name.get_or_insert_with(|| "saved".into());
     }
     let start = 1000;
-    let entries = ((MAX_DOCUMENT_BYTES - slack) / 62_000) as u64;
+    let entries = (baseline_budget / 62_000) as u64;
     for index in start..start + entries {
         baseline.components.insert(
             index,
@@ -788,7 +806,7 @@ fn fill_board(session: &Session, slack: usize) -> Arc<crate::Project> {
 }
 
 /// The job keeps the native board limit exact: a create that brings the board document to one
-/// byte under or exactly to 16 MiB is accepted, one byte over is refused. A dry run reports the
+/// byte under or exactly to 18 MiB is accepted, one byte over is refused. A dry run reports the
 /// same refusal as the real call, and refusals change nothing.
 #[test]
 fn the_board_size_limit_stays_exact_for_group_edits() {
@@ -802,6 +820,7 @@ fn the_board_size_limit_stays_exact_for_group_edits() {
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(save(&session), without);
 
+    let limit_mib = format!("{} MiB limit", MAX_DOCUMENT_BYTES >> 20);
     for (slack, fits) in [(growth + 1, true), (growth, true), (growth - 1, false)] {
         let padded = fill_board(&session, slack);
         let mut board = Session::default();
@@ -819,7 +838,7 @@ fn the_board_size_limit_stays_exact_for_group_edits() {
             assert_eq!(save(&board)[&path].len(), MAX_DOCUMENT_BYTES - slack + growth, "slack {slack}");
         } else {
             let error = real.unwrap_err();
-            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("16 MiB limit")), "{error:?}");
+            assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains(&limit_mib)), "{error:?}");
             assert_eq!(preview.unwrap_err(), error, "a dry run reports the same refusal");
             assert!(Arc::ptr_eq(&opened, &board.snapshot().unwrap()));
             assert_eq!(board.revision(), revision);
@@ -867,6 +886,140 @@ fn prepared_group_edits_are_bounded_and_refused_when_stale() {
     assert_eq!((reply["revision"].clone(), reply["dry_run"].clone()), (json!(revision), json!(false)));
     assert_eq!(session.execute(INSPECT, &json!({})).unwrap()["matching_groups"][0]["id"], reply["matching_group"]["id"]);
     assert_eq!(session.prepare_matching_group_edit(CREATE, &args).err(), Some(CommandError::StaleRevision { current: revision }));
+}
+
+/// Make a differential pair of two nets through `nets.create_pair` and return its UUID.
+fn make_pair(session: &mut Session, positive: Uuid, negative: Uuid) -> Uuid {
+    let pair = crate::nets::new_pair_id().unwrap();
+    apply(session, crate::nets::CREATE_PAIR, json!({"pair":pair,"name":"ETH_TX","positive":positive,"negative":negative}));
+    pair
+}
+
+fn pair_member(pair: Uuid) -> Value {
+    json!({"kind":"pair","pair":pair})
+}
+
+/// A group mixing a pair and a net saves the pair by its UUID, reopens byte for byte, and is
+/// one Undo step; saving again without a change writes the same bytes.
+#[test]
+fn pair_members_round_trip_by_uuid() {
+    let (mut session, nets, _) = board_with_nets(3);
+    let pair = make_pair(&mut session, nets[0], nets[1]);
+    let before = save(&session);
+    let mut args = group(&session, &nets[2..]);
+    args["members"] = json!([pair_member(pair), member(nets[2])]);
+    let created = session.execute(CREATE, &args).unwrap()["matching_group"].clone();
+    assert_eq!(created["members"], json!([member(nets[2]), pair_member(pair)]), "nets sort before pairs");
+    assert_eq!(created["historical_members"], json!([]));
+
+    let saved = save(&session);
+    assert!(board_text(&saved).contains(&pair.to_string()));
+    assert!(!board_text(&saved).contains("ETH_TX"), "the group stores the pair's UUID, not its name");
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(reopened.project().unwrap().board.matching_groups, session.project().unwrap().board.matching_groups);
+    assert_eq!(save(&reopened), saved, "a reopened pair member saves byte for byte");
+    assert_eq!(save(&session), saved, "an unchanged save is identical");
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(save(&session), before);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(save(&session), saved);
+}
+
+/// Pair members are refused when the pair is unknown to this board (including a pair UUID
+/// from another project's registry), listed twice, listed with one of its own nets, or awaiting
+/// review. Each refusal is named and leaves the revision and history unchanged.
+#[test]
+fn pair_members_are_refused_by_name() {
+    let (mut session, nets, labels) = board_with_nets(5);
+    let pair = make_pair(&mut session, nets[0], nets[1]);
+    let review = make_pair(&mut session, nets[3], nets[4]);
+    let (mut elsewhere, other_nets, _) = board_with_nets(2);
+    let foreign = make_pair(&mut elsewhere, other_nets[0], other_nets[1]);
+    apply(&mut session, net_labels::DELETE, json!({"id":labels[4]}));
+    let stored = session.project().unwrap().differential_pairs().iter().find(|stored| stored.id == review).unwrap().clone();
+    assert!(matches!(stored.state, crate::nets::PairState::NeedsReview { .. }), "retiring a side asks for review");
+
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let cases = [
+        (json!([pair_member(Uuid::from_u128(0x5eed)), member(nets[2])]), "unknown_pair"),
+        (json!([pair_member(foreign), member(nets[2])]), "unknown_pair"),
+        (json!([pair_member(pair), pair_member(pair)]), "duplicate_member"),
+        (json!([pair_member(pair), member(nets[0])]), "pair_net_in_group"),
+        (json!([pair_member(pair), member(nets[1])]), "pair_net_in_group"),
+        (json!([pair_member(review), member(nets[2])]), "pair_needs_review"),
+    ];
+    for (members, expected) in cases {
+        let mut args = group(&session, &nets[2..3]);
+        args["members"] = members.clone();
+        args["reference"] = Value::Null;
+        args["tolerance"] = json!({"kind":"absolute","length_nm":1_000});
+        let error = session.execute(CREATE, &args).unwrap_err();
+        assert_eq!(error.code().as_str(), "invalid_params", "{members}");
+        assert_eq!(error.details()["reason"], json!(expected), "{members}: {error}");
+    }
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+
+    // An update that adds a pair's own net to a group holding the pair is refused too.
+    let mut args = group(&session, &nets[2..3]);
+    args["members"] = json!([pair_member(pair), member(nets[2])]);
+    args["reference"] = Value::Null;
+    args["tolerance"] = json!({"kind":"absolute","length_nm":1_000});
+    let id = session.execute(CREATE, &args).unwrap()["matching_group"]["id"].clone();
+    args["expected_revision"] = json!(session.revision());
+    args["group"] = id;
+    args["members"] = json!([pair_member(pair), member(nets[2]), member(nets[0])]);
+    assert_eq!(session.execute(UPDATE, &args).unwrap_err().details()["reason"], json!("pair_net_in_group"));
+}
+
+/// A group's optional pair skew limit saves after its tolerance, reopens byte for byte and is
+/// one Undo step; clearing it with null writes the group without the field. The reader refuses
+/// a saved limit that is null, zero or not an integer.
+#[test]
+fn pair_skew_limit_round_trips_and_is_omitted_when_unset() {
+    let (mut session, nets, _) = board_with_nets(3);
+    let pair = make_pair(&mut session, nets[0], nets[1]);
+    let mut args = group(&session, &nets[2..]);
+    args["members"] = json!([pair_member(pair), member(nets[2])]);
+    let plain = session.execute(CREATE, &args).unwrap()["matching_group"].clone();
+    assert!(plain.get("max_pair_skew_nm").is_none(), "an unset limit is omitted: {plain}");
+    let unlimited = save(&session);
+    assert!(!board_text(&unlimited).contains("max_pair_skew_nm"));
+
+    let mut update = args.clone();
+    update["expected_revision"] = json!(session.revision());
+    update["group"] = plain["id"].clone();
+    update["max_pair_skew_nm"] = json!(150_000);
+    let updated = session.execute(UPDATE, &update).unwrap()["matching_group"].clone();
+    assert_eq!(updated["max_pair_skew_nm"], 150_000);
+    let saved = save(&session);
+    assert!(board_text(&saved).contains("\"length_nm\":1000000},\"max_pair_skew_nm\":150000}"), "{}", board_text(&saved));
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(reopened.project().unwrap().board.matching_groups, session.project().unwrap().board.matching_groups);
+    assert_eq!(save(&reopened), saved, "a reopened limit saves byte for byte");
+    assert_eq!(save(&session), saved, "an unchanged save is identical");
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(save(&session), unlimited);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(save(&session), saved);
+
+    update["expected_revision"] = json!(session.revision());
+    update["max_pair_skew_nm"] = Value::Null;
+    session.execute(UPDATE, &update).unwrap();
+    assert_eq!(save(&session), unlimited, "clearing the limit restores the bytes without it");
+
+    let path = test_board_path(&saved);
+    for replacement in ["null", "0", "1.5", "\"150000\""] {
+        let mut documents = saved.clone();
+        let text = board_text(&saved).replacen("\"max_pair_skew_nm\":150000", &format!("\"max_pair_skew_nm\":{replacement}"), 1);
+        documents.insert(path.clone(), text.into_bytes());
+        assert!(decode_documents(&documents).is_err(), "{replacement}");
+    }
 }
 
 /// A board with authored matching groups and ordinary reference intent saves under format 83,
@@ -955,7 +1108,7 @@ fn groups_plus_exact_lineage_round_trip_on_one_header() {
     board["format"] = json!("pcbcraft-board/71");
     refused.insert(path.clone(), serde_json::to_vec(&board).unwrap());
     assert!(
-        decode_documents(&refused).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91 or 92"),
+        decode_documents(&refused).unwrap_err().contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92 or 93"),
         "format 71 accepts no reference records"
     );
 }
@@ -1042,4 +1195,77 @@ fn groups_with_island_area_limits_keep_formats_73_81_and_82() {
     assert_eq!(format(&removed), "pcbcraft-board/81");
     assert!(board_text(&removed).contains("\"matching_groups\""));
     assert!(round_trips(&removed));
+}
+
+/// A pair member or a pair skew limit alone saves the board as format 93, which older builds
+/// report as newer. Other headers refuse both, format 93 requires one, and a group without
+/// either returns to its earlier format and bytes.
+#[test]
+fn pair_matching_saves_under_its_own_board_format() {
+    let relabel = |documents: &Documents, from: &str, to: &str| {
+        let text = board_text(documents);
+        assert!(text.contains(&format!("\"format\": \"{from}\"")), "{text}");
+        let mut changed = documents.clone();
+        changed.insert(test_board_path(documents), text.replacen(from, to, 1).into_bytes());
+        decode_documents(&changed).unwrap_err()
+    };
+    let (mut session, nets, _) = board_with_nets(4);
+    let pair = make_pair(&mut session, nets[0], nets[1]);
+    // A board whose pad overrides were all reset keeps that marker through a pair member's save.
+    let mut project = (*session.snapshot().unwrap()).clone();
+    Arc::make_mut(&mut project.board).pad_override_format = true;
+    let mut marked = Session::default();
+    marked.open_snapshot(Arc::new(project));
+    let mut paired = group(&marked, &nets[2..]);
+    paired["members"] = json!([pair_member(pair), member(nets[2]), member(nets[3])]);
+    marked.execute(CREATE, &paired).unwrap();
+    assert!(decode_documents(&save(&marked)).unwrap().board.pad_override_format);
+
+    let mut args = group(&session, &nets[2..]);
+    let id = session.execute(CREATE, &args).unwrap()["matching_group"]["id"].clone();
+    let plain = save(&session);
+    assert!(relabel(&plain, "pcbcraft-board/71", "pcbcraft-board/93").contains("that format requires one"));
+
+    args["group"] = id;
+    for (field, value) in [("members", json!([pair_member(pair), member(nets[2]), member(nets[3])])), ("max_pair_skew_nm", json!(150_000))] {
+        let mut changed = args.clone();
+        changed[field] = value;
+        changed["expected_revision"] = json!(session.revision());
+        session.execute(UPDATE, &changed).unwrap();
+        let saved = save(&session);
+        assert!(
+            relabel(&saved, "pcbcraft-board/93", "pcbcraft-board/87").contains("pair skew limits require board format pcbcraft-board/93"),
+            "{field}"
+        );
+        args["expected_revision"] = json!(session.revision());
+        session.execute(UPDATE, &args).unwrap();
+        assert_eq!(save(&session), plain, "{field}");
+    }
+
+    // A parallel run limit is kept with a pair member, and is what remains when the pair is removed.
+    let limit = json!([{"classes":[null,null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000}]);
+    let board = session.project().unwrap().board_target().unwrap().board;
+    let rules = json!({"board":board,"rules":crate::board::rules::Values::default(),"parallel_runs":limit,"expected_revision":session.revision()});
+    session.execute(crate::board::rules::SET_RULES, &rules).unwrap();
+    let limited = save(&session);
+    let mut both = args.clone();
+    both["members"] = json!([pair_member(pair), member(nets[2]), member(nets[3])]);
+    both["expected_revision"] = json!(session.revision());
+    session.execute(UPDATE, &both).unwrap();
+    let saved = save(&session);
+    assert!(relabel(&saved, "pcbcraft-board/93", "pcbcraft-board/92").contains("require board format pcbcraft-board/93"));
+    assert_eq!(decode_documents(&saved).unwrap().board.rules.as_ref().unwrap().parallel_runs.len(), 1);
+    args["expected_revision"] = json!(session.revision());
+    session.execute(UPDATE, &args).unwrap();
+    assert_eq!(save(&session), limited);
+    assert!(relabel(&limited, "pcbcraft-board/92", "pcbcraft-board/71").contains("parallel run limits require board format"));
+}
+
+#[test]
+fn pairs_can_be_grouped_and_referenced_but_not_tuned_as_single_tracks() {
+    let pair = serde_json::json!({"kind":"pair","pair":"55555555-1111-4111-8111-111111111111"});
+    assert!(super::validate_reference_param(&pair).is_ok());
+    assert!(super::validate_member_param(&pair).is_err());
+    assert_eq!(super::member_schema()["oneOf"].as_array().unwrap().len(), 2);
+    assert_eq!(super::members_schema()["items"]["oneOf"].as_array().unwrap().len(), 3);
 }

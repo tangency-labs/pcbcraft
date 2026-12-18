@@ -31,9 +31,11 @@ mod board_layers;
 mod board_nudge;
 mod board_outline_corners;
 mod board_outline_dimensions;
+mod board_pair_route;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
+mod board_track_group;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness};
 mod board_tracks;
@@ -78,6 +80,7 @@ mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
+mod project_template;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;
@@ -2225,6 +2228,12 @@ fn cancelling_catalog_and_placement_leaves_the_project_unchanged() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+fn capacitor_drag_start(harness: &mut Harness<'_, PcbApp>) -> egui::Pos2 {
+    harness.get_by_label("Capacitor").scroll_to_me();
+    harness.run();
+    harness.get_by_label("Capacitor").rect().center()
+}
+
 /// Dragging a part previews it on the snapped grid before release, places it through the shared
 /// command, and leaves the browser open for the next one.
 #[test]
@@ -2233,7 +2242,7 @@ fn dragging_a_part_onto_the_sheet_places_it() {
     new_project(&mut harness);
     harness.key_press(Key::A);
     harness.run();
-    let from = harness.get_by_label("Capacitor").rect().center();
+    let from = capacitor_drag_start(&mut harness);
     let to = canvas_center(&harness) + egui::vec2(306.0, 3.0);
     harness.event(egui::Event::PointerMoved(from));
     harness.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
@@ -2275,7 +2284,7 @@ fn an_intervening_edit_cancels_a_browser_drag() {
     resistor_at_origin(&mut harness);
     harness.key_press(Key::A);
     harness.run();
-    let from = harness.get_by_label("Capacitor").rect().center();
+    let from = capacitor_drag_start(&mut harness);
     let to = canvas_center(&harness) + egui::vec2(304.8, 0.0);
     harness.drag_at(from);
     harness.run();
@@ -3298,3 +3307,4 @@ fn project_save_choices_fit_a_narrow_window() {
 // Compile the native integration predicate here so app tests exercise the shipped patch.
 #[path = "../../../vendor/eframe/src/native/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
+mod schematic_pdf_export;
