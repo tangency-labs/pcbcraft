@@ -34,6 +34,7 @@ pub(crate) struct CachedPlan {
     proposed: Baseline,
     changes: Preview,
     selection: Selection,
+    excluded: BTreeSet<u32>,
     target: PlanTarget,
     remap_choices: Vec<Choice>,
     payload: Payload,
@@ -325,7 +326,7 @@ impl Session {
             let prepared = self.prepare_with(next, &RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() })?;
             (PlanTarget::Full, Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) })
         };
-        let plan = CachedPlan { base, accepted, proposed, changes, selection, target: plan_target, remap_choices: choices, payload };
+        let plan = CachedPlan { base, accepted, proposed, changes, selection, excluded, target: plan_target, remap_choices: choices, payload };
         if matches!(&plan.payload, Payload::Checked { .. }) {
             #[cfg(test)]
             relations::probes::hit(relations::probes::Op::CheckedReportBound);
@@ -353,7 +354,9 @@ impl Session {
         if !plan.matches(self) || plan.base.target != target {
             return Err(CommandError::Unavailable("board update preview is stale; preview again".into()));
         }
-        if let Some(excluded) = params.get("exclude_changes").map(parse_exclude_changes).transpose()?.filter(|ids| !ids.is_empty()) {
+        if let Some(mut excluded) = params.get("exclude_changes").map(parse_exclude_changes).transpose()?.filter(|ids| !ids.is_empty()) {
+            // Apply may narrow the reviewed selection, never restore a row deferred by this token.
+            excluded.extend(&plan.excluded);
             let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, &excluded).map_err(CommandError::InvalidParams)?;
             if matches!(plan.payload, Payload::Blocked(_)) || selected.as_ref() != plan.target_baseline() {
                 match selected {

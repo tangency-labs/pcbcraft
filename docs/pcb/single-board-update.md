@@ -121,7 +121,9 @@ accepted assignments. Omitting `exclude_changes` and passing `[]` are equivalent
 Preview selects all unblocked choices by default and discloses their relation
 effects. Apply accepts the previewed selection, including any subset already
 bound to the token. If every change is blocked, default Apply refuses and
-keeps the report open. Pass unique choice IDs to exclude more rows. Explicitly
+keeps the report open. Pass unique choice IDs to exclude more rows. Apply adds
+these exclusions to the preview's exclusions; repeating an ID from the preview
+is harmless. To restore a deferred row, request a new preview. Explicitly
 excluding all remaining choices succeeds as a no-op: it consumes the token
 and changes nothing. Unknown IDs are
 refused. On a board with relations, a partial Apply requires `accept_loss` and

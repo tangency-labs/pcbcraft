@@ -665,7 +665,7 @@ fn promotion_with_independent_blocker_uses_checked_rows_by_default() {
 /// Independent part changes can go ahead of a rename or wait until after it.
 #[test]
 fn promotion_and_part_can_be_selected_independently() {
-    for defer_promotion in [false, true] {
+    for (defer_promotion, filter) in [(false, None), (true, None), (true, Some(false)), (true, Some(true))] {
         let mut session = legacy_connections(false);
         let part = stage_parts(&mut session, 1, true)[0];
         let report = plan(&mut session);
@@ -674,7 +674,11 @@ fn promotion_and_part_can_be_selected_independently() {
         let skip = &choices[usize::from(defer_promotion)]["id"];
         let revision = session.revision();
         let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[skip]})).unwrap();
-        edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset["board_update_preview"]["plan_token"]}));
+        let mut params = json!({"plan_token":subset["board_update_preview"]["plan_token"]});
+        if let Some(repeat) = filter {
+            params["exclude_changes"] = if repeat { json!([skip]) } else { json!([]) };
+        }
+        edit(&mut session, APPLY_UPDATE, params);
         assert_eq!(session.revision(), revision + 1);
         let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
         session.open_snapshot(decode_documents(&bytes).unwrap());
@@ -684,6 +688,33 @@ fn promotion_and_part_can_be_selected_independently() {
         let remaining = plan(&mut session);
         assert_eq!(remaining["change_choices"].as_array().unwrap().len(), 1);
         assert_eq!(remaining["changes"]["promoted_nets"].is_array(), defer_promotion);
+    }
+}
+
+/// Further exclusions cannot restore a deferred rename, even on an empty preview target.
+#[test]
+fn apply_only_narrows_the_preview_selection() {
+    for defer_both in [false, true] {
+        let mut session = legacy_connections(false);
+        let part = stage_parts(&mut session, 1, true)[0];
+        let report = plan(&mut session);
+        let addition = &report["change_choices"][0]["id"];
+        let rename = &report["change_choices"][1]["id"];
+        let excluded = if defer_both { json!([rename, addition]) } else { json!([rename]) };
+        let revision = session.revision();
+        let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":excluded})).unwrap();
+        let token = &subset["board_update_preview"]["plan_token"];
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":token,"exclude_changes":[addition]}));
+        assert_eq!(session.revision(), revision);
+        assert!(session.cached_board_update().is_none());
+        let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(decode_documents(&bytes).unwrap());
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert!(!baseline.components.contains_key(&part));
+        assert!(baseline.nets[0].display_name.is_none());
+        let remaining = plan(&mut session);
+        assert_eq!(remaining["change_choices"], report["change_choices"]);
+        assert_eq!(remaining["changes"]["promoted_nets"], report["changes"]["promoted_nets"]);
     }
 }
 
