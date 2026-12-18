@@ -7,7 +7,7 @@
 
 use super::{
     clearance::ClearanceQuery,
-    fabrication::{DrillPlating, written_drill_nm},
+    fabrication::DrillPlating,
     setup::LayerPurpose,
     view::{BoardView, CopperLayers},
 };
@@ -310,9 +310,11 @@ impl BoardView<'_> {
         let mut rows = Vec::new();
         for (plating, holes) in [(DrillPlating::Plated, plated), (DrillPlating::NonPlated, non_plated)] {
             let mut sizes = BTreeMap::<i64, [usize; 2]>::new();
-            for (diameter_nm, points) in holes {
+            // Holes of one size with different finished-hole requirements get separate tools but
+            // share a row here.
+            for (tool, points) in holes {
                 let slots = points.iter().filter(|[start, end]| start != end).count();
-                let [round, slotted] = sizes.entry(written_drill_nm(diameter_nm)).or_default();
+                let [round, slotted] = sizes.entry(tool.diameter_nm).or_default();
                 *round += points.len() - slots;
                 *slotted += slots;
             }
