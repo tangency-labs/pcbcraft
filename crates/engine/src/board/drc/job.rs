@@ -356,20 +356,9 @@ impl CheckJob {
                         };
                         self.work += 1;
                         if let Some(d) = g.clearance_decision(i, j, rules.clearance_nm, self.class_rules.as_ref())
-                            && d.clearance_violation
+                            && let Some(finding) = clearance_finding(&g.items, d)
                         {
-                            let (a, b) = (&g.items[i], &g.items[j]);
-                            let message = super::clearance_message(a, b, d.gap_nm, d.clearance_nm);
-                            let mut names = vec![a.name.clone(), b.name.clone()];
-                            names.sort();
-                            self.found.push(Violation {
-                                kind: Kind::Clearance,
-                                message,
-                                at: super::clearance_marker(a, b),
-                                items: names,
-                                clearance: None,
-                                nets: Vec::new(),
-                            });
+                            self.found.push(finding);
                         }
                     }
                     if !done {
