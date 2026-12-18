@@ -230,21 +230,21 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
 }
 
 /// Keep the integer nanometre model exact unless a displayed millimetre value changes.
-fn distance(ui: &mut Ui, nm: &mut i64) {
+fn distance(ui: &mut Ui, label: &str, nm: &mut i64) {
+    let label = ui.label(label);
     let mut mm = *nm as f64 / 1e6;
-    if ui.add(egui::DragValue::new(&mut mm).speed(0.1).max_decimals(6).suffix(" mm")).changed() {
+    if ui.add(egui::DragValue::new(&mut mm).speed(0.1).max_decimals(6).suffix(" mm")).labelled_by(label.id).changed() {
         *nm = (mm * 1e6).round() as i64;
     }
 }
 
 fn panel_form(ui: &mut Ui, panel: &mut Panel, scope: &str) {
     ui.horizontal_wrapped(|ui| {
-        ui.label("Rows");
-        ui.add(egui::DragValue::new(&mut panel.rows).range(1..=256));
-        ui.label("Columns");
-        ui.add(egui::DragValue::new(&mut panel.columns).range(1..=256));
-        ui.label("Gap");
-        distance(ui, &mut panel.spacing_nm);
+        let rows = ui.label("Rows");
+        ui.add(egui::DragValue::new(&mut panel.rows).range(1..=256)).labelled_by(rows.id);
+        let columns = ui.label("Columns");
+        ui.add(egui::DragValue::new(&mut panel.columns).range(1..=256)).labelled_by(columns.id);
+        distance(ui, "Gap", &mut panel.spacing_nm);
     });
     let count = usize::from(panel.rows) * usize::from(panel.columns);
     if count <= 256 {
@@ -263,15 +263,15 @@ fn panel_form(ui: &mut Ui, panel: &mut Panel, scope: &str) {
     }
     ui.collapsing("Rails and registration", |ui| {
         for (label, width) in ["Top", "Right", "Bottom", "Left"].into_iter().zip(&mut panel.rails_nm) {
-            properties::field(ui, label, |ui| distance(ui, width));
+            ui.horizontal(|ui| distance(ui, label, width));
         }
         ui.label("X right, Y down from panel top left, then diameter");
         for (title, features) in [("Fiducials", &mut panel.fiducials), ("Tooling holes", &mut panel.tooling_holes)] {
             ui.label(title);
             features.retain_mut(|feature| {
                 ui.horizontal_wrapped(|ui| {
-                    for value in feature {
-                        distance(ui, value);
+                    for (label, value) in ["X", "Y", "Diameter"].into_iter().zip(feature) {
+                        distance(ui, label, value);
                     }
                     !controls::small_button(ui, "Remove").clicked()
                 })
