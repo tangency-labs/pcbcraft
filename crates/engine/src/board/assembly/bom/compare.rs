@@ -518,7 +518,10 @@ fn partners(before: &Side, after: &Side) -> Vec<Option<usize>> {
     for (position, part) in before.parts.iter().enumerate().filter(|(position, part)| !part.bom_only && !taken[*position]) {
         references.entry(part.reference.as_str()).or_insert(position);
     }
-    for (index, part) in after.parts.iter().enumerate().filter(|(index, part)| !part.bom_only && partners[*index].is_none()) {
+    for (index, part) in after.parts.iter().enumerate() {
+        if part.bom_only || partners[index].is_some() {
+            continue;
+        }
         if let Some(position) = references.remove(part.reference.as_str()) {
             partners[index] = Some(position);
             taken[position] = true;
@@ -543,7 +546,10 @@ fn partners(before: &Side, after: &Side) -> Vec<Option<usize>> {
     for (position, part) in before.parts.iter().enumerate().filter(|(position, part)| part.bom_only && !taken[*position]) {
         exact_ref.entry((part.reference.as_str(), part.cells.as_slice())).or_default().push_back(position);
     }
-    for (index, part) in after.parts.iter().enumerate().filter(|(index, part)| part.bom_only && partners[*index].is_none()) {
+    for (index, part) in after.parts.iter().enumerate() {
+        if !part.bom_only || partners[index].is_some() {
+            continue;
+        }
         if let Some(position) = exact_ref.get_mut(&(part.reference.as_str(), part.cells.as_slice())).and_then(VecDeque::pop_front) {
             partners[index] = Some(position);
             taken[position] = true;
@@ -554,9 +560,10 @@ fn partners(before: &Side, after: &Side) -> Vec<Option<usize>> {
     {
         bom_comp.entry((part.component.as_str(), prefix(&part.reference))).or_default().push_back(position);
     }
-    for (index, part) in
-        after.parts.iter().enumerate().filter(|(index, part)| part.bom_only && partners[*index].is_none() && !part.component.is_empty())
-    {
+    for (index, part) in after.parts.iter().enumerate() {
+        if !part.bom_only || partners[index].is_some() || part.component.is_empty() {
+            continue;
+        }
         if let Some(position) = bom_comp.get_mut(&(part.component.as_str(), prefix(&part.reference))).and_then(VecDeque::pop_front) {
             partners[index] = Some(position);
             taken[position] = true;
@@ -566,7 +573,10 @@ fn partners(before: &Side, after: &Side) -> Vec<Option<usize>> {
     for (position, part) in before.parts.iter().enumerate().filter(|(position, part)| part.bom_only && !taken[*position]) {
         bom_ref.entry(part.reference.as_str()).or_default().push_back(position);
     }
-    for (index, part) in after.parts.iter().enumerate().filter(|(index, part)| part.bom_only && partners[*index].is_none()) {
+    for (index, part) in after.parts.iter().enumerate() {
+        if !part.bom_only || partners[index].is_some() {
+            continue;
+        }
         if let Some(position) = bom_ref.get_mut(part.reference.as_str()).and_then(VecDeque::pop_front) {
             partners[index] = Some(position);
             taken[position] = true;

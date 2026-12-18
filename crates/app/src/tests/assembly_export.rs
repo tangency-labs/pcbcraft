@@ -818,3 +818,53 @@ fn bom_table_lists_problems_and_goes_to_their_parts() {
     live_click(&mut h, "dialog:bom:rows:parts");
     assert!(h.query_by_label_contains("at most 64").is_some(), "the BOM says that it was not checked");
 }
+
+/// Symbol Properties -> BOM-only parts attaches 4 M3 screws to a component; the live BOM dialog
+/// shows one row of quantity 4, and deleting the component removes the screws from the live BOM.
+#[test]
+fn symbol_properties_attaches_bom_only_parts_shown_in_live_bom_and_removed_with_component() {
+    let mut h = schematic_harness();
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    edit(&mut h, pcbcraft_engine::part_instances::SET_FIELDS, json!({"edits":[{"component":component,"reference":"J1","value":"Conn_4P"}]}));
+    h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(symbol.clone()));
+    h.run();
+
+    let scope = format!("properties:{}:symbol:{symbol}", h.state().views.active.id().0);
+    live_click(&mut h, &format!("{scope}:more"));
+    assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
+    live_click(&mut h, &format!("{scope}:tab:bom_parts"));
+    live_click(&mut h, &format!("{scope}:bom_part:add"));
+
+    live_click(&mut h, &format!("{scope}:bom_part:0:value"));
+    h.event(egui::Event::Text("M3 screw".into()));
+    h.run();
+    live_click(&mut h, &format!("{scope}:bom_part:0:quantity"));
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("4".into()));
+    h.run();
+    live_click(&mut h, &format!("{scope}:bom_part:0:mpn"));
+    h.event(egui::Event::Text("91292A113".into()));
+    h.run();
+    live_click(&mut h, &format!("{scope}:bom_part:save"));
+    assert_eq!(h.state().message, None);
+    let saved = &h.state().session.project().unwrap().components().next().unwrap().bom_parts;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].value, "M3 screw");
+    assert_eq!(saved[0].quantity, 4);
+    assert_eq!(saved[0].mpn.as_deref(), Some("91292A113"));
+    live_click(&mut h, "dialog:edit_fields:cancel");
+
+    // Live BOM view shows M3 screw with quantity 4 (3 schematic parts + 4 screws = 7 parts, 4 rows).
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.query_by_label("4 rows · 7 parts").is_some());
+    assert!(h.query_by_label("M3 screw").is_some());
+    live_click(&mut h, "dialog:bom:close");
+
+    // Delete J1: its 4 M3 screws disappear from the live BOM (2 schematic parts remain).
+    edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.query_by_label("2 rows · 2 parts").is_some());
+    assert!(h.query_by_label("M3 screw").is_none());
+}
