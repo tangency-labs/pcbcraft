@@ -4,10 +4,11 @@
 //! hierarchical interface [`Direction`] values (16 connection kinds, 136 unordered pairs).
 //! Every cell holds [`ConflictSeverity::Ok`], [`ConflictSeverity::Warning`] or
 //! [`ConflictSeverity::Error`], and every non-`ok` default cell carries a documented reason
-//! matching `docs/erc-pin-conflict-table.md`.
+//! matching `docs/schematic/erc-pin-conflict-table.md`.
 //!
-//! A pairwise table checks only what happens when two connection kinds share a net; net-level
-//! rules (such as undriven nets, missing pull-up/pull-down resistors on open-collector or
+//! A pairwise table checks only what happens when two connection kinds share a net; per-pin and
+//! net-level rules (such as reporting one electrical-type-not-set warning per connected
+//! `unspecified` pin, undriven nets, missing pull-up/pull-down resistors on open-collector or
 //! open-emitter nets, unpowered `power_in` rails and external supply declarations) belong to
 //! separate ERC rules rather than pairwise cells.
 
@@ -130,7 +131,7 @@ impl ConnectionKind {
         }
     }
 
-    /// Stable machine spelling used in reports, commands and project storage.
+    /// Canonical table spelling used to serialize this connection kind.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pin(kind) => kind.as_str(),
@@ -166,7 +167,7 @@ impl ConnectionKind {
         }
     }
 
-    /// Plain display label for reports and documentation.
+    /// Human-readable label for this connection kind.
     pub fn label(self) -> &'static str {
         match self {
             Self::Pin(ElectricalType::Passive) => "Passive",
@@ -233,14 +234,13 @@ impl<'de> Deserialize<'de> for ConnectionKind {
 }
 
 /// Severity assigned to one cell of the pin-type conflict table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConflictSeverity {
-    /// Connection is allowed and produces no ERC finding.
+    /// The table classifies the pair as allowed.
     Ok,
-    /// Connection is suspicious and produces an ERC warning.
+    /// The table classifies the pair as suspicious.
     Warning,
-    /// Connection is invalid and produces an ERC error.
+    /// The table classifies the pair as invalid.
     Error,
 }
 
@@ -248,7 +248,7 @@ impl ConflictSeverity {
     /// All three severities in ascending order (`ok`, `warning`, `error`).
     pub const ALL: [Self; 3] = [Self::Ok, Self::Warning, Self::Error];
 
-    /// Stable machine spelling used in reports, commands and project storage.
+    /// Canonical table spelling used to serialize this severity: `ok`, `warning`, or `error`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -267,13 +267,28 @@ impl ConflictSeverity {
         }
     }
 
-    /// Advance to the next severity in the editor cycle (`ok` -> `warning` -> `error` -> `ok`).
+    /// Advance to the next severity in cyclic order (`ok` -> `warning` -> `error` -> `ok`).
     pub fn next(self) -> Self {
         match self {
             Self::Ok => Self::Warning,
             Self::Warning => Self::Error,
             Self::Error => Self::Ok,
         }
+    }
+}
+
+impl Serialize for ConflictSeverity {
+    /// Serialize as the canonical `snake_case` spelling from [`Self::as_str`].
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ConflictSeverity {
+    /// Deserialize only an exact canonical spelling accepted by [`Self::parse`].
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom(format!("unknown ERC conflict severity `{text}`")))
     }
 }
 
@@ -304,7 +319,7 @@ impl ConflictPair {
         self.second
     }
 
-    /// Stable text key `<first>:<second>` for diffable project storage and finding metadata.
+    /// Stable text key `<first>:<second>` in canonical table order.
     pub fn key(self) -> String {
         format!("{}:{}", self.first.as_str(), self.second.as_str())
     }
@@ -331,7 +346,9 @@ impl ConflictPair {
 /// rationale whenever that severity is not [`ConflictSeverity::Ok`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DefaultCell {
+    /// Canonical unordered pair of connection kinds for this cell.
     pub pair: ConflictPair,
+    /// Documented default severity for [`Self::pair`].
     pub severity: ConflictSeverity,
     /// Documented rationale when `severity != ConflictSeverity::Ok`; `None` for allowed cells.
     pub reason: Option<&'static str>,
@@ -396,7 +413,6 @@ impl ConflictTable {
     }
 
     /// Return only the cells that differ from [`Self::defaults`], sorted by canonical pair.
-    /// Intended for compact, diffable project-file storage.
     pub fn overrides(&self) -> BTreeMap<ConflictPair, ConflictSeverity> {
         let defaults = Self::defaults();
         self.cells().filter(|&(pair, severity)| defaults.get(pair.first(), pair.second()) != severity).collect()
@@ -431,7 +447,7 @@ impl ConflictTable {
 
 /// Canonical default severity and documented rationale for an ordered pair (`first <= second`).
 ///
-/// Every non-`ok` cell returns `Some(reason)` matching `docs/erc-pin-conflict-table.md`; every
+/// Every non-`ok` cell returns `Some(reason)` matching `docs/schematic/erc-pin-conflict-table.md`; every
 /// allowed cell returns `(ConflictSeverity::Ok, None)`.
 fn default_rule(first: ConnectionKind, second: ConnectionKind) -> (ConflictSeverity, Option<&'static str>) {
     use ConflictSeverity::{Error, Ok, Warning};
@@ -440,26 +456,16 @@ fn default_rule(first: ConnectionKind, second: ConnectionKind) -> (ConflictSever
     use ElectricalType as PinType;
 
     match (first, second) {
-        // Input pin against non-passive hazardous types.
-        (Pin(PinType::Input), Pin(PinType::Unspecified)) => {
-            (Warning, Some("Unspecified pin type connected to an input pin; set the library pin electrical type so compatibility can be checked."))
-        }
+        // Passive pin against no-connect.
+        (Pin(PinType::Passive), Pin(PinType::NoConnect)) => (Error, Some("No-connect pin must not be wired to a passive pin.")),
+
+        // Input pin against no-connect.
         (Pin(PinType::Input), Pin(PinType::NoConnect)) => (Error, Some("No-connect pin must not be wired to an input pin.")),
 
-        // Push-pull output pin against other drivers, supplies, unspecified and no-connect.
+        // Push-pull output pin against other drivers, supplies, no-connect and driving interfaces.
         (Pin(PinType::Output), Pin(PinType::Output)) => (Error, Some("Two push-pull output pins driving the same net cause driver contention.")),
-        (Pin(PinType::Output), Pin(PinType::Bidirectional)) => {
-            (Warning, Some("Push-pull output connected to a bidirectional pin risks contention if the bidirectional pin drives the net."))
-        }
-        (Pin(PinType::Output), Pin(PinType::PowerIn)) => (
-            Warning,
-            Some("Signal output driving a power input pin; verify this is an intentional low-power switched supply and not a shorted rail."),
-        ),
         (Pin(PinType::Output), Pin(PinType::PowerOut)) => {
             (Error, Some("Push-pull output connected to a power output shorts the driver to the supply rail."))
-        }
-        (Pin(PinType::Output), Pin(PinType::Unspecified)) => {
-            (Warning, Some("Unspecified pin type connected to an output pin; set the library pin electrical type so contention can be checked."))
         }
         (Pin(PinType::Output), Pin(PinType::TriState)) => {
             (Warning, Some("Push-pull output connected to a tri-state output risks contention whenever the tri-state driver is enabled."))
@@ -478,67 +484,34 @@ fn default_rule(first: ConnectionKind, second: ConnectionKind) -> (ConflictSever
         (Pin(PinType::Output), Interface(Dir::Output)) => {
             (Error, Some("Output pin connected to an output-direction sheet interface causes driver contention on the net."))
         }
-        (Pin(PinType::Output), Interface(Dir::Bidirectional)) => {
-            (Warning, Some("Push-pull output connected to a bidirectional sheet interface risks contention if the child sheet drives the net."))
-        }
         (Pin(PinType::Output), Interface(Dir::TriState)) => {
             (Warning, Some("Push-pull output connected to a tri-state sheet interface risks contention whenever the child driver is enabled."))
         }
 
-        // Bidirectional pin against supplies, unspecified, no-connect and output interfaces.
-        (Pin(PinType::Bidirectional), Pin(PinType::PowerIn)) => {
-            (Warning, Some("Bidirectional pin connected to a power input rail; verify the pin is never configured to drive the rail."))
-        }
+        // Bidirectional pin against power outputs, open-emitter and no-connect.
         (Pin(PinType::Bidirectional), Pin(PinType::PowerOut)) => {
-            (Error, Some("Bidirectional pin connected to a power output risks shorting the pin to the supply rail."))
+            (Warning, Some("Bidirectional pin connected to a power output risks shorting the pin to the supply rail if it drives the net."))
         }
-        (Pin(PinType::Bidirectional), Pin(PinType::Unspecified)) => (
+        (Pin(PinType::Bidirectional), Pin(PinType::OpenEmitter)) => (
             Warning,
-            Some("Unspecified pin type connected to a bidirectional pin; set the library pin electrical type so compatibility can be checked."),
+            Some(
+                "Bidirectional pin connected to an open-emitter pin risks contention if the bidirectional pin drives low while the open-emitter pulls high.",
+            ),
         ),
         (Pin(PinType::Bidirectional), Pin(PinType::NoConnect)) => (Error, Some("No-connect pin must not be wired to a bidirectional pin.")),
-        (Pin(PinType::Bidirectional), Interface(Dir::Output)) => (
-            Warning,
-            Some("Bidirectional pin connected to an output-direction sheet interface risks contention if the bidirectional pin drives the net."),
-        ),
 
-        // Power input pin against non-supply drivers, unspecified, no-connect and driving interfaces.
-        (Pin(PinType::PowerIn), Pin(PinType::Unspecified)) => (
-            Warning,
-            Some("Unspecified pin type connected to a power input rail; set the library pin electrical type so power compatibility can be checked."),
-        ),
+        // Power input pin against tri-state drivers and no-connect.
         (Pin(PinType::PowerIn), Pin(PinType::TriState)) => {
             (Warning, Some("Tri-state output connected to a power input rail; verify this is not an unintended connection to a supply net."))
         }
-        (Pin(PinType::PowerIn), Pin(PinType::OpenCollector)) => {
-            (Warning, Some("Open-collector pin connected to a power input rail; verify this is an intentional load-switch connection."))
-        }
-        (Pin(PinType::PowerIn), Pin(PinType::OpenEmitter)) => {
-            (Warning, Some("Open-emitter pin connected to a power input rail; verify this is an intentional high-side switch connection."))
-        }
         (Pin(PinType::PowerIn), Pin(PinType::NoConnect)) => (Error, Some("No-connect pin must not be wired to a power input pin.")),
-        (Pin(PinType::PowerIn), Interface(Dir::Output)) => (
-            Warning,
-            Some(
-                "Output-direction sheet interface driving a power input rail; verify this is an intentional switched supply and not a shorted rail.",
-            ),
-        ),
-        (Pin(PinType::PowerIn), Interface(Dir::Bidirectional)) => (
-            Warning,
-            Some(
-                "Bidirectional sheet interface connected to a power input rail; verify the child sheet does not drive a logic signal onto the rail.",
-            ),
-        ),
         (Pin(PinType::PowerIn), Interface(Dir::TriState)) => {
             (Warning, Some("Tri-state sheet interface connected to a power input rail; verify this is not an unintended connection to a supply net."))
         }
 
-        // Power output pin against other power outputs, drivers, unspecified, no-connect and driving interfaces.
+        // Power output pin against other power outputs, drivers, no-connect and driving interfaces.
         (Pin(PinType::PowerOut), Pin(PinType::PowerOut)) => {
             (Error, Some("Two power outputs connected together short two supply drivers on the same net."))
-        }
-        (Pin(PinType::PowerOut), Pin(PinType::Unspecified)) => {
-            (Warning, Some("Unspecified pin type connected to a power output; set the library pin electrical type so supply safety can be checked."))
         }
         (Pin(PinType::PowerOut), Pin(PinType::TriState)) => {
             (Error, Some("Tri-state output connected to a power output shorts the driver to the supply rail when enabled."))
@@ -553,53 +526,18 @@ fn default_rule(first: ConnectionKind, second: ConnectionKind) -> (ConflictSever
         (Pin(PinType::PowerOut), Interface(Dir::Output)) => {
             (Error, Some("Output-direction sheet interface connected to a power output shorts the child driver to the supply rail."))
         }
-        (Pin(PinType::PowerOut), Interface(Dir::Bidirectional)) => {
-            (Error, Some("Bidirectional sheet interface connected to a power output risks shorting the child driver to the supply rail."))
-        }
+        (Pin(PinType::PowerOut), Interface(Dir::Bidirectional)) => (
+            Warning,
+            Some(
+                "Bidirectional sheet interface connected to a power output risks shorting the child driver to the supply rail if it drives the net.",
+            ),
+        ),
         (Pin(PinType::PowerOut), Interface(Dir::TriState)) => {
             (Error, Some("Tri-state sheet interface connected to a power output shorts the child driver to the supply rail when enabled."))
         }
 
-        // Unspecified pin against active pin types, no-connect and non-passive interfaces.
-        (Pin(PinType::Unspecified), Pin(PinType::Unspecified)) => {
-            (Warning, Some("Two unspecified pins connected together; set their library pin electrical types so compatibility can be checked."))
-        }
-        (Pin(PinType::Unspecified), Pin(PinType::TriState)) => {
-            (Warning, Some("Unspecified pin type connected to a tri-state pin; set the library pin electrical type so compatibility can be checked."))
-        }
-        (Pin(PinType::Unspecified), Pin(PinType::OpenCollector)) => (
-            Warning,
-            Some("Unspecified pin type connected to an open-collector pin; set the library pin electrical type so compatibility can be checked."),
-        ),
-        (Pin(PinType::Unspecified), Pin(PinType::OpenEmitter)) => (
-            Warning,
-            Some("Unspecified pin type connected to an open-emitter pin; set the library pin electrical type so compatibility can be checked."),
-        ),
+        // Unspecified pin against no-connect (connected unspecified pins are warned per pin by a separate rule).
         (Pin(PinType::Unspecified), Pin(PinType::NoConnect)) => (Error, Some("No-connect pin must not be wired to an unspecified pin.")),
-        (Pin(PinType::Unspecified), Interface(Dir::Input)) => (
-            Warning,
-            Some(
-                "Unspecified pin type connected to an input-direction sheet interface; set the library pin electrical type so compatibility can be checked.",
-            ),
-        ),
-        (Pin(PinType::Unspecified), Interface(Dir::Output)) => (
-            Warning,
-            Some(
-                "Unspecified pin type connected to an output-direction sheet interface; set the library pin electrical type so contention can be checked.",
-            ),
-        ),
-        (Pin(PinType::Unspecified), Interface(Dir::Bidirectional)) => (
-            Warning,
-            Some(
-                "Unspecified pin type connected to a bidirectional sheet interface; set the library pin electrical type so compatibility can be checked.",
-            ),
-        ),
-        (Pin(PinType::Unspecified), Interface(Dir::TriState)) => (
-            Warning,
-            Some(
-                "Unspecified pin type connected to a tri-state sheet interface; set the library pin electrical type so compatibility can be checked.",
-            ),
-        ),
 
         // Tri-state pin against open-collector, open-emitter, no-connect and output interfaces.
         (Pin(PinType::TriState), Pin(PinType::OpenCollector)) => (
@@ -620,10 +558,7 @@ fn default_rule(first: ConnectionKind, second: ConnectionKind) -> (ConflictSever
             Some("Tri-state output connected to an output-direction sheet interface risks contention whenever the tri-state driver is enabled."),
         ),
 
-        // Open-collector pin against open-emitter, no-connect and driving interfaces.
-        (Pin(PinType::OpenCollector), Pin(PinType::OpenEmitter)) => {
-            (Warning, Some("Open-collector pin connected to an open-emitter pin shorts the rail if both turn on together."))
-        }
+        // Open-collector pin against no-connect and driving interfaces.
         (Pin(PinType::OpenCollector), Pin(PinType::NoConnect)) => (Error, Some("No-connect pin must not be wired to an open-collector pin.")),
         (Pin(PinType::OpenCollector), Interface(Dir::Output)) => (
             Error,
@@ -646,6 +581,12 @@ fn default_rule(first: ConnectionKind, second: ConnectionKind) -> (ConflictSever
                 "Open-emitter pin connected to an output-direction sheet interface causes contention when the interface drives low while the open-emitter pulls high.",
             ),
         ),
+        (Pin(PinType::OpenEmitter), Interface(Dir::Bidirectional)) => (
+            Warning,
+            Some(
+                "Open-emitter pin connected to a bidirectional sheet interface risks contention if the child sheet drives low while the open-emitter pulls high.",
+            ),
+        ),
         (Pin(PinType::OpenEmitter), Interface(Dir::TriState)) => (
             Warning,
             Some(
@@ -653,7 +594,7 @@ fn default_rule(first: ConnectionKind, second: ConnectionKind) -> (ConflictSever
             ),
         ),
 
-        // No-connect pin against itself and non-passive sheet interfaces.
+        // No-connect pin against itself and all sheet interfaces.
         (Pin(PinType::NoConnect), Pin(PinType::NoConnect)) => {
             (Error, Some("Two no-connect pins must not be wired together; internal device nodes can interact."))
         }
@@ -665,17 +606,12 @@ fn default_rule(first: ConnectionKind, second: ConnectionKind) -> (ConflictSever
             (Error, Some("No-connect pin must not be wired to a bidirectional sheet interface."))
         }
         (Pin(PinType::NoConnect), Interface(Dir::TriState)) => (Error, Some("No-connect pin must not be wired to a tri-state sheet interface.")),
+        (Pin(PinType::NoConnect), Interface(Dir::Passive)) => (Error, Some("No-connect pin must not be wired to a passive sheet interface.")),
 
         // Interface against interface.
         (Interface(Dir::Output), Interface(Dir::Output)) => {
             (Error, Some("Two output-direction sheet interfaces driving the same net cause driver contention."))
         }
-        (Interface(Dir::Output), Interface(Dir::Bidirectional)) => (
-            Warning,
-            Some(
-                "Output-direction sheet interface connected to a bidirectional sheet interface risks contention if both child sheets drive the net.",
-            ),
-        ),
         (Interface(Dir::Output), Interface(Dir::TriState)) => (
             Warning,
             Some(
@@ -683,7 +619,7 @@ fn default_rule(first: ConnectionKind, second: ConnectionKind) -> (ConflictSever
             ),
         ),
 
-        // All remaining combinations (including passive against anything and input receivers) are allowed.
+        // All remaining combinations (including passive and unspecified against non-no_connect kinds and input receivers) are allowed.
         _ => (Ok, None),
     }
 }

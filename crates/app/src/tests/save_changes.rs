@@ -11,6 +11,89 @@ use pcbcraft_engine::PLACE_SYMBOL;
 use super::*;
 use crate::unsaved::Then;
 
+/// Every UI entry point reaches the same prompt, and discarding ends the session's history.
+#[test]
+fn close_project_from_file_home_and_browser() {
+    for source in ["File", "Home", "Browser"] {
+        let mut h = unsaved_project();
+        match source {
+            "File" => press(&mut h, "File"),
+            "Home" => open_home(&mut h),
+            _ => {
+                let name = h.state().session().project().unwrap().name.clone();
+                let pos = h.get_by_role_and_label(egui::Role::Button, &name).rect().center();
+                h.hover_at(pos);
+                settle(&mut h);
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+                    settle(&mut h);
+                }
+            }
+        }
+        press(&mut h, "Close Project");
+        assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::CloseProject)), "{source}");
+        press(&mut h, "Don't Save");
+        assert!(h.state().home && h.state().session().project().is_none(), "{source}");
+        assert!(!h.state().session().available("edit.undo"));
+        assert!(!h.state().session().available("edit.redo"));
+        assert!(!h.state().close_allowed);
+        h.get_by_label("New Schematic");
+    }
+}
+
+/// A live Close asks the person about unsaved edits. Only a successful save completes it.
+#[test]
+fn close_project_after_save_or_stay_open_on_cancel_and_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    for outcome in ["cancel", "saved", "cancelled", "failed", "edited", "cancel close"] {
+        let mut h = unsaved_project();
+        let ctx = h.ctx.clone();
+        let original = h.state().session().snapshot().unwrap();
+        h.state_mut().run_window_command(&ctx, "file.close", &json!({})).unwrap();
+        settle(&mut h);
+        if outcome == "cancel" {
+            press(&mut h, "Cancel");
+        } else {
+            press(&mut h, "Save");
+            assert_eq!(h.state().waiting, Some(crate::unsaved::Waiting::ForSave(Then::CloseProject)));
+            assert!(h.state().project_action_pending());
+            match outcome {
+                "saved" => h.state_mut().files.finish_stand_in(dir.path().join("saved")),
+                "cancelled" => h.state_mut().files.end_stand_in(None),
+                "cancel close" => {
+                    assert!(h.query_by_label("Close without waiting").is_none());
+                    assert!(h.query_by_label("Stop waiting").is_none());
+                    press(&mut h, "Cancel close");
+                    assert!(h.state().waiting.is_none());
+                    assert!(h.state().files.stand_in_waiting());
+                    h.state_mut().files.finish_stand_in(dir.path().join("kept-open"));
+                }
+                "edited" => {
+                    h.state_mut().run("project.rename", &json!({"name": "Edit during save"}));
+                    h.state_mut().files.finish_stand_in(dir.path().join("edited"));
+                }
+                _ => h.state_mut().files.end_stand_in(Some("Disk full")),
+            }
+            settle(&mut h);
+        }
+        if outcome == "saved" {
+            assert!(h.state().home && h.state().session().project().is_none());
+            assert!(!h.state().close_allowed);
+        } else if outcome == "cancel close" {
+            assert!(!h.state().home && !h.state().close_allowed);
+            assert!(h.state().session().project().is_some());
+            assert!(!h.state().files.dirty(h.state().session()));
+        } else {
+            if outcome == "edited" {
+                assert_eq!(h.state().session().project().unwrap().name, "Edit during save");
+            } else {
+                assert!(Arc::ptr_eq(&original, &h.state().session().snapshot().unwrap()));
+            }
+            assert!(h.state().files.dirty(h.state().session()));
+        }
+    }
+}
+
 /// Shared prompt actions stay independent at compact widths: disabled or omitted Save never
 /// disables Don't Save or Cancel, and unowned Enter never approves an unsaved-work decision.
 #[test]
@@ -282,8 +365,7 @@ fn every_close_control_reaches_the_question() {
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Close)));
 }
 
-/// Open asks the same question as closing. Don't Save goes on to choose a location; Save opens
-/// only after the save succeeds.
+/// Both answers start the picker, with Save waiting for a successful write first.
 #[test]
 fn open_asks_the_same_question() {
     let dir = tempfile::tempdir().unwrap();
@@ -292,8 +374,9 @@ fn open_asks_the_same_question() {
     h.run();
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Open)));
     click(&mut h, "Don't Save");
-    assert!(matches!(h.state().dialog, Dialog::OpenLocation));
-    click(&mut h, "Cancel");
+    super::recent_projects::finish_file(&mut h);
+    assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
+    assert!(h.state().files.dirty(h.state().session()));
 
     h.key_press_modifiers(Modifiers::COMMAND, Key::O);
     h.run();
@@ -301,7 +384,9 @@ fn open_asks_the_same_question() {
     assert!(matches!(h.state().dialog, Dialog::None));
     h.state_mut().files.finish_stand_in(dir.path().join("before-open"));
     settle(&mut h);
-    assert!(matches!(h.state().dialog, Dialog::OpenLocation));
+    super::recent_projects::finish_file(&mut h);
+    assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
+    assert!(!h.state().files.dirty(h.state().session()));
 }
 
 /// New PCB carries its workspace choice through a successful Save; a cancelled or failed save
@@ -376,7 +461,8 @@ fn dont_save_waits_for_a_running_save() {
         settle(&mut h);
         match then {
             Then::Open => {
-                assert!(matches!(h.state().dialog, Dialog::OpenLocation));
+                super::recent_projects::finish_file(&mut h);
+                assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
                 assert!(!h.state().files.dirty(h.state().session()), "the finished save was recorded");
             }
             _ => {
@@ -417,4 +503,115 @@ fn the_save_window_command_saves_in_place_only() {
     assert!(!h.state().files.dirty(h.state().session()));
     let reopened = pcbcraft_storage::open(&dir.path().join("board")).unwrap();
     assert_eq!(reopened.symbols().len(), 2);
+}
+
+/// Reopening the current saved project after allocating an object retains the higher allocation
+/// watermark in memory while keeping the reopened project clean, non-upgrade, and closeable
+/// without asking to save again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reopening_saved_file_after_allocation_stays_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("board");
+    let mut h = unsaved_project();
+    press(&mut h, "Save Project");
+    h.state_mut().files.finish_stand_in(path.clone());
+    settle(&mut h);
+    assert!(!h.state().files.dirty(h.state().session()));
+    assert!(!h.state().files.needs_upgrade(h.state().session()));
+
+    let revision = h.state().session().revision();
+    h.state_mut().run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 25_400_000, "y_nm": 0, "expected_revision": revision}));
+    h.run();
+    assert!(h.state().files.dirty(h.state().session()));
+    assert_eq!(h.state().session().project().unwrap().symbols().len(), 2);
+    let discarded_symbol = h.state().session().project().unwrap().symbols()[1].id();
+
+    h.state_mut().files.open_project_source = Some(path.clone());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::O);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Open)));
+    click(&mut h, "Don't Save");
+    super::recent_projects::finish_file(&mut h);
+
+    assert_eq!(h.state().session().project().unwrap().symbols().len(), 1);
+    assert!(!h.state().files.dirty(h.state().session()), "reopened saved project must start clean even with a raised allocation watermark");
+    assert!(!h.state().files.needs_upgrade(h.state().session()), "watermark retention alone must not mark a current project as needing upgrade");
+    assert!(h.state().files.has_location(h.state().session()));
+    assert!(request_close(&mut h), "closing an unedited reopened project must not ask to save again");
+
+    let ctx = h.ctx.clone();
+    let revision = h.state().session().revision();
+    h.state_mut().run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": 50_800_000, "y_nm": 0, "expected_revision": revision}));
+    h.run();
+    assert_ne!(
+        h.state().session().project().unwrap().symbols()[1].id(),
+        discarded_symbol,
+        "retained allocation watermark must prevent reusing discarded IDs"
+    );
+    assert!(h.state().files.dirty(h.state().session()));
+    h.state_mut().run_window_command(&ctx, "file.save", &json!({})).unwrap();
+    h.state_mut().files.finish_stand_in(dir.path().join("unused"));
+    settle(&mut h);
+    assert!(!h.state().files.dirty(h.state().session()));
+    assert_eq!(pcbcraft_storage::open(&path).unwrap().symbols().len(), 2);
+}
+
+#[test]
+/// Stopping a picker must ignore a late result and preserve the normal save prompt.
+fn home_releases_a_stalled_picker_without_closing_or_abandoning_a_save() {
+    let mut h = unsaved_project();
+    open_home(&mut h);
+    let revision = h.state().session().revision();
+    let late = h.state_mut().files.stall_open_picker(revision);
+    h.run();
+    h.get_by_label("Opening project…");
+    click(&mut h, "Stop waiting");
+    assert!(!h.state().files.busy());
+    assert!(h.state().home && h.state().waiting.is_none());
+    assert!(late());
+    h.run();
+    assert_eq!(h.state().session().revision(), revision);
+    assert!(h.state().files.dirty(h.state().session()));
+    assert!(h.query_by_label("Stop waiting").is_none());
+    let path = std::env::temp_dir().join("example.pc");
+    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.run();
+    h.get_by_role(egui::accesskit::Role::TextInput).type_text(&path.to_string_lossy());
+    h.run();
+    assert_eq!(h.state().home_open_path.as_deref(), path.to_str());
+    click(&mut h, "Open by path");
+    assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::OpenRecent(_))));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().home_open_path.as_deref(), path.to_str());
+    click(&mut h, "Dismiss");
+    assert!(h.state().home_open_path.is_none());
+    let _save = h.state_mut().files.stall("save", None, revision);
+    h.run();
+    h.get_by_label("Saving project…");
+    assert!(h.query_by_label("Stop waiting").is_none());
+}
+
+/// A failed path can be corrected without invoking the stalled picker again.
+#[test]
+fn home_keeps_a_failed_path_until_a_successful_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = dir.path().join("board");
+    let missing = dir.path().join("missing.pc");
+    let mut h = unsaved_project();
+    press(&mut h, "Save Project");
+    h.state_mut().files.finish_stand_in(saved.clone());
+    settle(&mut h);
+    open_home(&mut h);
+    h.state_mut().home_open_path = Some(missing.to_string_lossy().into_owned());
+    h.run();
+    click(&mut h, "Open by path");
+    super::recent_projects::finish_file(&mut h);
+    assert!(h.state().home && h.state().message.is_some());
+    assert_eq!(h.state().home_open_path.as_deref(), missing.to_str());
+    h.state_mut().home_open_path = Some(saved.to_string_lossy().into_owned());
+    h.run();
+    click(&mut h, "Open by path");
+    super::recent_projects::finish_file(&mut h);
+    assert!(!h.state().home && h.state().home_open_path.is_none());
 }

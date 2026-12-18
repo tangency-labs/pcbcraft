@@ -3,7 +3,7 @@
 //! A failure carries a snake_case code from [`ErrorCode::ALL`] (or, over MCP, a newer editor's
 //! code passed through) beside its message. The code is
 //! the contract a client branches on; the message is for people and may be reworded. The list
-//! is published in `docs/mcp.md` and locked in `docs/schemas/error-codes-v1.json`: codes are only
+//! is published in `docs/automation/command-api.md` and locked in `docs/schemas/error-codes-v1.json`: codes are only
 //! ever appended, never renamed, removed or reused. A code that stops being produced stays in the
 //! list.
 
@@ -17,7 +17,7 @@ pub enum ErrorCode {
     InvalidParams,
     /// The command exists but cannot run in the current state.
     Unavailable,
-    /// `expected_revision` is not the current revision.
+    /// A revision-qualified request or review token does not match the current revision.
     StaleRevision,
     /// An id names nothing in the current project. Some commands report an id that is not of
     /// the expected form the same way, others as [`ErrorCode::InvalidParams`].

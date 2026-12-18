@@ -1,4 +1,4 @@
-//! Clearance-aware walkaround and optional track-shove planning over captured copper.
+//! Clearance-aware walkaround and shove planning over captured copper.
 //!
 //! [`walkaround`] plans one single-layer route from a head point toward a target over a captured
 //! [`ClearanceQuery`]: horizontal, vertical and 45° legs (or horizontal and vertical only) that
@@ -7,8 +7,11 @@
 //! `pcb.add_tracks` command or copper preparation job, which revalidate and publish them in one
 //! undo step. Every kept leg is confirmed by the same exact probe and outline predicates that
 //! DRC uses. The search is deterministic and bounded by a probe budget and a cancellation flag.
-//! Shove mode returns disposable track replacements for one atomic add/replace command.
-//! Pads, vias and locked copper remain fixed; arcs, zones and multilayer search are not planned.
+//! Both shove modes return track replacements for atomic placement. The via-enabled mode can
+//! also move a through via and its attached track endpoints when the incoming copper hits it.
+//! Pads, circular arcs and locked copper stay fixed. Each through-via move is checked on every
+//! copper layer. A via touching current filled copper of its own net stays fixed (see the
+//! `pours` module).
 use super::clearance::ClearanceQuery;
 use crate::{CommandError, Session, schematic::Point};
 use serde::Serialize;
@@ -17,9 +20,12 @@ use uuid::Uuid;
 
 mod hull;
 mod posture;
+pub(in crate::board) mod pours;
 mod preparation;
 mod search;
+pub(in crate::board) use search::Search;
 mod shove;
+pub use super::track::replacements::ViaMove;
 pub use shove::{FixedCopper, Mode, ShoveStats};
 pub(crate) use shove::{fixed_schema, valid_fixed};
 #[cfg(test)]
@@ -28,6 +34,7 @@ mod walkaround;
 pub use preparation::{PlanningContext, PlanningJob};
 
 pub use posture::Posture;
+pub(in crate::board) use posture::elbow;
 
 /// Plan a route around existing copper without editing the board.
 pub const PLAN_ROUTE: &str = "pcb.plan_route";
@@ -36,17 +43,23 @@ pub const DEFAULT_BUDGET: usize = 4096;
 /// The largest accepted probe budget.
 pub const MAX_BUDGET: usize = 65_536;
 
+/// Whether derived pours can hold plane connections that moved copper must keep. An enabled
+/// pour is relevant even if its calculation is pending, until the user explicitly removes pours.
+pub(super) fn has_enabled_zone_pours(view: super::view::BoardView<'_>) -> bool {
+    !view.zones().is_empty() && view.zone_fill_enabled()
+}
+
 /// One planning request on one copper layer. `previous` is the caller's last result for the
 /// same gesture, if any: an unchanged, still-legal result is kept as is, and otherwise the walk
 /// prefers going round on the same side, so nearly equivalent routes do not alternate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
-    /// Walk around fixed copper or displace unlocked tracks on a disposable overlay.
+    /// Walk around existing copper, shove unlocked tracks, or also move through vias and their attached ends.
     pub mode: Mode,
     /// Opt into joining displaced copper elsewhere on its resolved net/physical island.
     /// False preserves spacing between source objects that were not directly touching.
     pub merge_same_net: bool,
-    /// Already fixed gesture copper, checked together with each new shove plan.
+    /// Already fixed gesture copper, checked together with Highlight and shove continuations.
     pub fixed: Vec<FixedCopper>,
     pub head: Point,
     pub target: Point,
@@ -79,6 +92,13 @@ pub enum Outcome {
     Stale,
 }
 
+/// One narrowed leg. Its index addresses the leg from `points[index]` to `points[index + 1]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NarrowedLeg {
+    pub index: usize,
+    pub width_nm: i64,
+}
+
 /// A planned route. Consecutive points are distinct; fewer than two points mean nothing to add.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Plan {
@@ -89,18 +109,65 @@ pub struct Plan {
     /// The captured head itself violates a rule, rather than merely having a blocked target.
     /// A host may reject an initial pickup while retaining a valid multi-vertex gesture.
     pub start_blocked: bool,
+    /// Query address of the object that makes the captured head illegal, absent when the head
+    /// only touches the board edge, a rule area or a width limit. A host explains the refusal with
+    /// this, never with [`Self::blocker`], which can name a later preview leg.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_blocker: Option<String>,
     /// Source track paths to replace atomically with this route; empty for walkaround.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub replacements: Vec<super::track::replacements::Replacement>,
+    /// Through vias translated together with their endpoint tracks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub via_moves: Vec<ViaMove>,
     /// Bounded shove work, absent for walkaround.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shove: Option<ShoveStats>,
     pub points: Vec<Point>,
+    /// The local exception to the requested width; omitted on uniform routes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub narrowed: Option<NarrowedLeg>,
     pub outcome: Outcome,
     /// Query address of the copper that stopped a blocked route, absent for the board edge.
     pub blocker: Option<String>,
+    /// Source addresses of the existing obstacles touched by a Highlight proposal.
+    #[serde(skip)]
+    pub collisions: std::collections::BTreeSet<String>,
     /// Exact probes charged, never more than the budget.
     pub probes: usize,
+}
+
+/// Check a continuation against the contiguous fixed stroke on its layer, using each leg's width.
+async fn legal_incoming(request: &Request, points: &[Point], clearance_nm: i64) -> bool {
+    legal_incoming_with_width(request, points, clearance_nm, None).await
+}
+
+/// Check both fixed and incoming copper with actual widths at the involved legs.
+async fn legal_incoming_with_width(request: &Request, points: &[Point], clearance_nm: i64, narrowed: Option<NarrowedLeg>) -> bool {
+    if points.len() < 2 {
+        return true;
+    }
+    let mut prefix = Vec::new();
+    let mut widths = Vec::new();
+    let mut head = points[0];
+    for piece in request.fixed.iter().rev() {
+        let FixedCopper::Segment { start, end, layer, width_nm } = piece else { continue };
+        if *end != head || *layer != request.layer {
+            break;
+        }
+        prefix.push(*start);
+        widths.push(*width_nm);
+        head = *start;
+    }
+    prefix.reverse();
+    widths.reverse();
+    let fixed = widths.len();
+    prefix.extend_from_slice(points);
+    widths.resize(prefix.len() - 1, request.width_nm);
+    if let Some(leg) = narrowed {
+        widths[fixed + leg.index] = leg.width_nm;
+    }
+    super::track::chains::legal_stroke_with_spacing(&prefix, |a, b| (widths[a] + widths[b]) as f64 / 2. + clearance_nm as f64).await
 }
 
 /// Plan a route over a captured board. Validates the request first: bounded endpoints and previous hints, a supported
@@ -116,8 +183,13 @@ pub fn walkaround(query: &ClearanceQuery, request: &Request, budget: usize, canc
     search::complete(query, request, budget, cancel)
 }
 
-/// Reject malformed requests before any search work or asynchronous capture.
+/// Reject malformed requests before any search work or asynchronous capture. Circular copper
+/// arcs are fixed obstacles checked by the query's exact sweep predicates; stored teardrop
+/// intents still refuse, because the query does not project their copper.
 fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<(), CommandError> {
+    if let Some(view) = query.authority().view() {
+        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
+    }
     if !crate::wire::valid_point(&request.head)
         || !crate::wire::valid_point(&request.target)
         || request.origin.is_some_and(|(point, _)| !crate::wire::valid_point(&point))
@@ -127,7 +199,7 @@ fn validate(query: &ClearanceQuery, request: &Request, budget: usize) -> Result<
     if request.previous.len() > super::track::MAX_PATH_POINTS || request.previous.iter().any(|point| !crate::wire::valid_point(point)) {
         return Err(CommandError::InvalidParams("Previous routes must contain at most 256 bounded board points.".into()));
     }
-    shove::validate_fixed(query, &request.fixed)?;
+    shove::validate_fixed(query, request)?;
     super::geometry::Contour::segment(request.head, request.target, request.width_nm)?;
     if request.width_nm < query.authority().rules().values.min_track_width_nm {
         return Err(CommandError::InvalidParams("Track width cannot weaken the board minimum.".into()));
@@ -147,11 +219,15 @@ impl Session {
             return Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: None,
                 points: Vec::new(),
+                narrowed: None,
                 outcome: Outcome::Stale,
                 blocker: None,
+                start_blocker: None,
+                collisions: Default::default(),
                 probes: 0,
             });
         }
@@ -189,11 +265,15 @@ impl Session {
             Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: None,
                 points: Vec::new(),
+                narrowed: None,
                 outcome: Outcome::Stale,
                 blocker: None,
+                start_blocker: None,
+                collisions: Default::default(),
                 probes: 0,
             }
         } else {
@@ -203,10 +283,16 @@ impl Session {
         let mut result = json!({"revision":self.revision(),"route_plan":{
             "board":target.board,"layer":layer,"mode":mode,"merge_same_net":merge_same_net,"width_nm":width_nm,"posture":posture,"flipped":flipped,"budget":budget,
             "points":plan.points,"outcome":plan.outcome,"blocker":plan.blocker,"probes":plan.probes,
-            "replacements":plan.replacements,"shove":plan.shove,"start_blocked":plan.start_blocked
+            "replacements":plan.replacements,"via_moves":plan.via_moves,"shove":plan.shove,"start_blocked":plan.start_blocked
         }});
         if let Some(point) = plan.adjusted_target {
             result["route_plan"]["adjusted_target"] = json!(point);
+        }
+        if let Some(leg) = plan.narrowed {
+            result["route_plan"]["narrowed"] = json!(leg);
+        }
+        if let Some(blocker) = plan.start_blocker {
+            result["route_plan"]["start_blocker"] = json!(blocker);
         }
         Ok(result)
     }

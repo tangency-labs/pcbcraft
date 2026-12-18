@@ -1,5 +1,6 @@
 //! Profile import previews stay in the captured form; export owns an immutable draft snapshot.
 use super::*;
+use pcbcraft_chrome::automation;
 use pcbcraft_engine::board::{setup::profile::SetupProfile, silkscreen::Settings};
 
 /// File actions capture or stage a profile without applying the board draft.
@@ -31,12 +32,16 @@ impl Edit {
         );
         let mut action = None;
         form::card(ui, |ui| {
-            form::text(ui, "Profile name", &mut self.profile_name);
+            form::named_text(ui, "Profile name", &mut self.profile_name, "board_setup:profiles:name");
             ui.horizontal(|ui| {
-                if ui.add_enabled(!busy, pcbcraft_chrome::catalog::button("Import profile…", false)).clicked() {
+                let import = ui.add_enabled(!busy, pcbcraft_chrome::catalog::button("Import profile…", false));
+                automation::publish(ui, &import, "board_setup:profiles:import");
+                if import.clicked() {
                     action = Some(ProfileAction::Import);
                 }
-                if ui.add_enabled(!busy && self.material_edit.is_none(), pcbcraft_chrome::catalog::button("Export profile…", false)).clicked() {
+                let export = ui.add_enabled(!busy && self.material_edit.is_none(), pcbcraft_chrome::catalog::button("Export profile…", false));
+                automation::publish(ui, &export, "board_setup:profiles:export");
+                if export.clicked() {
                     action = Some(ProfileAction::Export);
                 }
             });

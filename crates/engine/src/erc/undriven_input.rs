@@ -3,18 +3,14 @@
 //! Evaluates hierarchy-resolved schematic nets ([`Project::electrical_connectivity`]) and reports
 //! once per net when one or more `input` pins share a net that has no driving pin (`output`,
 //! `bidirectional`, `tri_state`, `open_collector`, `open_emitter`, or `power_out`).
+//! Classification uses each logical pin's selected function, or its primary type when unselected.
 //!
 //! Defaults stay quiet on passive-only and `power_in`-only nets so passive-heavy power designs
-//! are not flooded with false positives. Unwired pins remain reported by the `no_connect` rule
-//! rather than duplicated here. Multiple-driver contention, open-collector pull-up heuristics,
-//! single-pin net checks and strict passive-only mode remain separate rules.
+//! are not flooded with false positives. Only wired or named nets qualify; bare shared contacts
+//! stay with `no_connect`. [`super::multiply_driven`] checks contention separately.
 
-use crate::{
-    Project, SheetTarget, no_connect,
-    schematic::{ElectricalType, PartInstance, SymbolPlacement},
-};
+use crate::{Project, schematic::ElectricalType};
 use serde::Serialize;
-use std::collections::BTreeMap;
 
 /// Stable machine rule identity for the undriven-input check.
 pub const RULE_ID: &str = "undriven_input";
@@ -41,14 +37,7 @@ pub const fn is_receiver(electrical_type: ElectricalType) -> bool {
     matches!(electrical_type, ElectricalType::Input)
 }
 
-/// One receiving pin on an undriven net, in canonical component and terminal order.
-#[derive(Clone, Debug, Serialize)]
-pub struct ReceiverPin {
-    pub target: no_connect::Target,
-    pub reference: String,
-    pub electrical_type: ElectricalType,
-    pub appearances: Vec<no_connect::Appearance>,
-}
+pub use super::net_pins::NetPin as ReceiverPin;
 
 /// One undriven-input finding covering a single resolved electrical net.
 #[derive(Clone, Debug, Serialize)]
@@ -74,103 +63,27 @@ pub struct Report {
     pub truncated: bool,
 }
 
-/// One deduplicated logical terminal on a resolved net.
-struct LogicalPin<'a> {
-    part: &'a PartInstance,
-    pin_number: &'a str,
-    electrical_type: ElectricalType,
-}
-
 /// Evaluate the undriven-input rule over hierarchy-resolved connectivity without editing the project.
 pub fn check(project: &Project, revision: u64) -> Report {
-    let electrical = project.electrical_connectivity();
-    let net_ids = project.persistent_net_ids().unwrap_or_else(|_| vec![None; electrical.nets.len()]);
-    let components: BTreeMap<u64, &PartInstance> = project.components().map(|part| (part.ordinal, part)).collect();
-    let mut locations: BTreeMap<u64, (SheetTarget, SymbolPlacement)> = BTreeMap::new();
-    for sheet in project.sheets() {
-        let Some(view) = project.for_sheet(sheet.target) else { continue };
-        for symbol in view.symbols() {
-            locations.insert(symbol.ordinal, (sheet.target, symbol.clone()));
-        }
-    }
-
-    let appearances_for = |component: u64, pin_number: &str| -> Vec<no_connect::Appearance> {
-        let mut items: Vec<_> = project
-            .component_terminals(component, pin_number)
-            .filter_map(|terminal| {
-                let (sheet, symbol) = locations.get(&terminal.symbol)?;
-                let pin_index = symbol.unit_definition().pin_index(pin_number)?;
-                let at = *symbol.pins().get(pin_index)?;
-                Some(((sheet.id(), symbol.ordinal), no_connect::Appearance { sheet: *sheet, symbol: symbol.id(), at }))
-            })
-            .collect();
-        items.sort_by_key(|(order, _)| *order);
-        items.into_iter().map(|(_, appearance)| appearance).collect()
-    };
-
-    let mut ranked: Vec<((u64, usize), Finding)> = Vec::new();
-    for (index, terminals) in electrical.nets.iter().enumerate() {
-        let mut logical_pins: BTreeMap<(u64, usize), LogicalPin<'_>> = BTreeMap::new();
-        for terminal in terminals {
-            let Some((_, symbol)) = locations.get(&terminal.symbol) else { continue };
-            let Some(&part) = components.get(&symbol.component) else { continue };
-            let Some(pin_index) = part.definition.pin_index(terminal.number()) else { continue };
-            let Some(pin) = part.definition.pins().get(pin_index) else { continue };
-            logical_pins.entry((part.ordinal, pin_index)).or_insert(LogicalPin {
-                part,
-                pin_number: &pin.number,
-                electrical_type: pin.electrical_type,
-            });
-        }
-
-        if logical_pins.values().any(|pin| is_driver(pin.electrical_type)) {
-            continue;
-        }
-
-        let receiver_entries: Vec<((u64, usize), &LogicalPin<'_>)> =
-            logical_pins.iter().filter(|(_, pin)| is_receiver(pin.electrical_type)).map(|(&order, pin)| (order, pin)).collect();
-        let Some(&(first_order, first_pin)) = receiver_entries.first() else {
-            continue;
-        };
-
-        let net_id = net_ids.get(index).copied().flatten();
-        let key = match net_id {
-            Some(id) => format!("{RULE_ID}/net/{id}"),
-            None => format!("{RULE_ID}/{}/{}", first_pin.part.id(), first_pin.pin_number),
-        };
-        let total_receivers = receiver_entries.len();
-        let receivers_truncated = total_receivers > MAX_PINS_PER_FINDING;
-        let receivers = receiver_entries
-            .into_iter()
-            .take(MAX_PINS_PER_FINDING)
-            .map(|(_, pin)| ReceiverPin {
-                target: no_connect::Target { part: pin.part.id(), terminal: pin.pin_number.to_owned() },
-                reference: pin.part.reference().to_owned(),
-                electrical_type: pin.electrical_type,
-                appearances: appearances_for(pin.part.ordinal, pin.pin_number),
-            })
-            .collect();
-
-        ranked.push((
-            first_order,
-            Finding {
-                key,
-                rule: RULE_ID,
-                severity: "warning",
-                net_id,
-                net_name: electrical.net_name(index),
-                net_names: electrical.net_names(index).to_vec(),
-                receivers,
-                total_receivers,
-                receivers_truncated,
-            },
-        ));
-    }
-
-    ranked.sort_by(|(order_a, finding_a), (order_b, finding_b)| order_a.cmp(order_b).then_with(|| finding_a.key.cmp(&finding_b.key)));
-    let total_findings = ranked.len();
+    let (findings, total_findings) = super::net_pins::findings(
+        project,
+        RULE_ID,
+        super::net_pins::NetScope::WiredOrNamed,
+        |pins| (!pins.values().any(|pin| is_driver(pin.electrical_type))).then_some(()),
+        |(), kind| is_receiver(kind),
+        |(), net| Finding {
+            key: net.key,
+            rule: RULE_ID,
+            severity: "warning",
+            net_id: net.id,
+            net_name: net.name,
+            net_names: net.names,
+            receivers: net.pins,
+            total_receivers: net.total,
+            receivers_truncated: net.total > MAX_PINS_PER_FINDING,
+        },
+    );
     let truncated = total_findings > MAX_FINDINGS;
-    let findings = ranked.into_iter().take(MAX_FINDINGS).map(|(_, finding)| finding).collect();
 
     Report { project: project.id(), revision, findings, total_findings, truncated }
 }

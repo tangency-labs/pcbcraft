@@ -247,7 +247,8 @@ impl Session {
 
     /// Check the revision, build the reshaped project and adopt it as one revision and undo
     /// step, including local healing, exact pin contacts and any explicitly requested free-end
-    /// wire contacts. A no-travel move without connection requests leaves history alone.
+    /// wire contacts. A no-travel move without connection requests leaves history alone. A move
+    /// that would bring a no-connect-marked wire end onto a bus entry is refused unchanged.
     fn reshape(&mut self, params: &Value, edit: &Reshape) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let to = point_param(params, "to")?;
@@ -261,6 +262,12 @@ impl Session {
             }
         }
         let next = project.reshaped(edit, to)?.healed_with_connections(project, self.revision(), super::auto_heal(params), &connections)?;
+        // A bus entry connects a wire ending on it, so a marked end may not be moved onto one.
+        let was_on_entry =
+            |target: &crate::no_connect::WireTarget| project.wire_end_marks().any(|(old, at, _)| old == *target && project.on_bus_entry(at));
+        if next.wire_end_marks().any(|(target, at, _)| next.on_bus_entry(at) && !was_on_entry(&target)) {
+            return Err(CommandError::InvalidParams(crate::no_connect::WIRE_BLOCKED.into()));
+        }
         if next.wires != project.wires || next.junctions != project.junctions {
             self.change(next)?;
         }

@@ -19,7 +19,7 @@ fn project_with_resistor() -> Session {
 /// The paper record inside an encoded sheet document.
 fn stored_page(documents: &crate::persistence::Documents, sheet: uuid::Uuid) -> Value {
     let document: Value = serde_json::from_slice(&documents[&format!("sheets/{sheet}.json")]).unwrap();
-    assert_eq!(document["format"], "pcbcraft-sheet/9");
+    assert_eq!(document["format"], crate::persistence::CURRENT_SHEET_FORMAT);
     document["page"].clone()
 }
 
@@ -81,7 +81,7 @@ fn set_page_is_one_undo_step_and_keeps_the_corner() {
     assert_eq!(inspected["project"]["sheets"][0]["page"]["paper"], "a4");
 }
 
-/// Paper is stored as sheet/9, round-trips byte for byte, and changing one sheet's paper
+/// Paper round-trips byte for byte, and changing one sheet's paper
 /// changes only that sheet's document. Older formats can't carry paper.
 #[test]
 fn paper_is_stored_per_sheet_and_round_trips() {
@@ -105,7 +105,10 @@ fn paper_is_stored_per_sheet_and_round_trips() {
     let path = format!("sheets/{}.json", power.id());
     let edits: [fn(&mut Value); 6] = [
         |doc: &mut Value| doc["format"] = json!("pcbcraft-sheet/8"),
-        |doc: &mut Value| drop(doc.as_object_mut().unwrap().remove("page")),
+        |doc: &mut Value| {
+            doc["format"] = json!("pcbcraft-sheet/9");
+            doc.as_object_mut().unwrap().remove("page");
+        },
         |doc: &mut Value| doc["page"]["paper"] = json!("letter"),
         |doc: &mut Value| doc["page"]["at_nm"] = json!([900_000_000, 0]),
         |doc: &mut Value| doc["page"]["extra"] = json!(1),
@@ -121,7 +124,7 @@ fn paper_is_stored_per_sheet_and_round_trips() {
 }
 
 /// An older sheet opens with the smallest paper around its drawing, without moving anything or
-/// recording history; the raw decode keeps the old bytes until the next save writes sheet/9.
+/// recording history. Raw saves retain absent paper, and opening supplies it for the next save.
 #[test]
 fn opening_an_older_sheet_adopts_paper_around_its_drawing() {
     let mut s = project_with_resistor();
@@ -154,7 +157,10 @@ fn opening_an_older_sheet_adopts_paper_around_its_drawing() {
     assert_eq!(opened.for_sheet(empty).unwrap().page(), Some(Page::new_sheet()));
     let saved = encode_documents(opened).unwrap();
     assert!(
-        saved.iter().filter(|(path, _)| path.starts_with("sheets/")).all(|(_, bytes)| bytes.starts_with(b"{\n  \"format\": \"pcbcraft-sheet/9\""))
+        saved
+            .iter()
+            .filter(|(path, _)| path.starts_with("sheets/"))
+            .all(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()["format"] == crate::persistence::CURRENT_SHEET_FORMAT)
     );
 }
 
@@ -179,4 +185,85 @@ fn adopted_paper_falls_back_to_a0_and_stays_in_range() {
     assert_eq!(Page::around(Some([near, near])).paper(), Paper::A4, "a small drawing near the edge still gets A4");
     let tall = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 100_000_000, y_nm: 200_000_000 }];
     assert_eq!(Page::around(Some(tall)).orientation(), Orientation::Portrait);
+}
+
+/// Adopted paper measures a drawing by its stroke, not only its points: a 2 mm frame whose
+/// points clear the title block but whose line reaches into it gets paper that keeps the whole
+/// line clear of the title block.
+#[test]
+fn adopted_paper_clears_a_drawing_stroke() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let corner = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    let rectangle = json!({"kind":"rectangle","start":corner(-100_000_000, -66_500_000),"end":corner(100_000_000, 66_500_000)});
+    apply(&mut s, crate::sheet_graphics::ADD, json!({"shape":rectangle,"stroke_width_nm":2_000_000}));
+    let project = s.snapshot().unwrap();
+    let extent = project.graphics()[0].extent();
+    let bounds = project.drawing_bounds().unwrap();
+    assert_eq!(bounds, extent, "the line's half width is measured");
+    assert_eq!(bounds[1], Point { x_nm: 101_000_000, y_nm: 67_500_000 });
+    let page = Page::around(Some(bounds));
+    let [a, b] = template::default_template().and_then(|frame| frame.items_bounds(page)).unwrap();
+    let [min, max] = bounds;
+    assert!(b.x_nm < min.x_nm || a.x_nm > max.x_nm || b.y_nm < min.y_nm || a.y_nm > max.y_nm, "the title block overlaps the stroke");
+}
+
+/// Sheet coordinates have no top-left origin: a symbol placed as if (0, 0) were the paper corner can
+/// land off an A3 sheet. The placement is kept and its reply names the paper's corners; a symbol
+/// on the paper has no `off_sheet` entry.
+#[test]
+fn placing_a_symbol_off_the_paper_is_kept_and_reported() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let target = s.project().unwrap().sheets().next().unwrap().target;
+    apply(&mut s, SET_PAGE, json!({"sheet":target.id(),"paper":"a3","orientation":"landscape"}));
+    let corners = s.project().unwrap().page().unwrap().corners();
+    let mm = |value: i64| value * 1_000_000;
+    for place in [crate::PLACE_SYMBOL, crate::PLACE_RESISTOR] {
+        let mut params = json!({"x_nm":mm(300),"y_nm":mm(200),"expected_revision":s.revision()});
+        if place == crate::PLACE_SYMBOL {
+            params["definition"] = json!("resistor");
+        }
+        let reply = s.execute(place, &params).unwrap();
+        assert_eq!(reply["off_sheet"]["x_nm"], mm(300), "{place}");
+        assert_eq!(reply["off_sheet"]["paper"]["top_left_nm"], json!([corners[0].x_nm, corners[0].y_nm]));
+        assert_eq!(reply["off_sheet"]["paper"]["bottom_right_nm"], json!([corners[1].x_nm, corners[1].y_nm]));
+        assert!(reply["off_sheet"]["message"].as_str().unwrap().contains("top-left"));
+    }
+    assert_eq!(s.project().unwrap().symbols().len(), 2, "the off-sheet placements are kept");
+    let params = json!({"definition":"resistor","x_nm":mm(100),"y_nm":mm(50),"expected_revision":s.revision()});
+    let reply = s.execute_without_inspection(crate::PLACE_SYMBOL, &params).unwrap();
+    assert!(reply.get("off_sheet").is_none(), "{reply}");
+    let params = json!({"definition":"resistor","x_nm":mm(300),"y_nm":mm(200),"expected_revision":s.revision()});
+    let reply = s.execute_without_inspection(crate::PLACE_SYMBOL, &params).unwrap();
+    assert!(reply.get("off_sheet").is_some(), "{reply}");
+}
+
+/// A placement addressed to another sheet with `sheet` is checked against that sheet's paper,
+/// not the root sheet's: the published project is addressed from the root sheet again.
+#[test]
+fn off_sheet_uses_the_addressed_sheets_paper() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, CREATE_SHEET, json!({"name":"Power"}));
+    let [root, power] = [0, 1].map(|index| s.project().unwrap().sheets().nth(index).unwrap().target);
+    let mm = |value: i64| value * 1_000_000;
+    apply(&mut s, SET_PAGE, json!({"sheet":root.id(),"paper":"a3","orientation":"landscape","at":{"x_nm":0,"y_nm":0}}));
+    apply(&mut s, SET_PAGE, json!({"sheet":power.id(),"paper":"a3","orientation":"landscape","at":{"x_nm":mm(400),"y_nm":0}}));
+    let corners = s.project().unwrap().for_sheet(power).unwrap().page().unwrap().corners();
+    assert_eq!(corners[0], Point { x_nm: mm(400), y_nm: 0 });
+    for (place, inspect) in [(crate::PLACE_SYMBOL, true), (crate::PLACE_RESISTOR, true), (crate::PLACE_SYMBOL, false)] {
+        let mut run = |x_nm: i64| {
+            let mut params = json!({"sheet":power.id(),"x_nm":x_nm,"y_nm":mm(50),"expected_revision":s.revision()});
+            if place == crate::PLACE_SYMBOL {
+                params["definition"] = json!("resistor");
+            }
+            if inspect { s.execute(place, &params).unwrap() } else { s.execute_without_inspection(place, &params).unwrap() }
+        };
+        let on_power = run(mm(450));
+        assert!(on_power.get("off_sheet").is_none(), "{place}: on the Power paper, off the root paper: {}", on_power["off_sheet"]);
+        let off_power = run(mm(50));
+        assert_eq!(off_power["off_sheet"]["paper"]["top_left_nm"], json!([corners[0].x_nm, corners[0].y_nm]), "{place}: {}", off_power["off_sheet"]);
+        assert_eq!(off_power["off_sheet"]["paper"]["bottom_right_nm"], json!([corners[1].x_nm, corners[1].y_nm]), "{place}");
+    }
 }

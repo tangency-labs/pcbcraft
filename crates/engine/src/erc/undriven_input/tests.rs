@@ -6,11 +6,14 @@ use crate::{
     hierarchy::{ADD_LABEL, CREATE_CHILD},
     library,
     persistence::encode_documents,
+    pin_functions,
     schematic::{Point, WireEndpoint},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+mod replay;
 
 const TEST_LIBRARY: &str = "erc-test-pins";
 
@@ -22,7 +25,7 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
 
 /// Build a synthetic single-pin symbol JSON document for one `ElectricalType`.
 fn one_pin_symbol_json(id: &str, electrical_type: ElectricalType) -> String {
-    json!({
+    let mut symbol = json!({
         "format": "pcbcraft-symbol/1",
         "id": id,
         "revision": 1,
@@ -55,12 +58,25 @@ fn one_pin_symbol_json(id: &str, electrical_type: ElectricalType) -> String {
                 ]
             }
         ]
-    })
-    .to_string()
+    });
+    let alternate = match electrical_type {
+        ElectricalType::Input => Some(ElectricalType::Output),
+        ElectricalType::Output => Some(ElectricalType::Input),
+        _ => None,
+    };
+    if let Some(alternate) = alternate {
+        symbol["format"] = json!("pcbcraft-symbol/5");
+        symbol["terminals"][0]["alternates"] = json!([{"name": "Alternate", "electrical_type": alternate.as_str()}]);
+    }
+    symbol.to_string()
 }
 
 /// Create a fresh session with a synthetic library containing one-pin symbols for all 11 pin types.
 fn session_with_pin_library() -> Session {
+    session_with_input(one_pin_symbol_json("pin-input", ElectricalType::Input))
+}
+
+fn session_with_input(input: String) -> Session {
     let mut docs = BTreeMap::new();
     docs.insert(
         "library.json".into(),
@@ -73,9 +89,13 @@ fn session_with_pin_library() -> Session {
         .to_string(),
     );
     for electrical_type in erc::ConnectionKind::PIN_TYPES {
+        if electrical_type == ElectricalType::Input {
+            continue;
+        }
         let id = format!("pin-{}", electrical_type.as_str().replace('_', "-"));
         docs.insert(format!("symbols/{id}.json"), one_pin_symbol_json(&id, electrical_type));
     }
+    docs.insert("symbols/pin-input.json".into(), input);
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
     session.execute(library::sources::LOAD, &json!({"source": "custom", "documents": docs})).unwrap();
@@ -138,6 +158,8 @@ fn done_test_two_inputs_reported_once_and_adding_output_clears_it() {
     let first_reply = session.execute(erc::RUN, &json!({})).unwrap();
     let second_reply = session.execute(erc::RUN, &json!({})).unwrap();
     assert_eq!(serde_json::to_vec(&first_reply).unwrap(), serde_json::to_vec(&second_reply).unwrap());
+    let undriven = first_reply["erc_report"]["rules"].as_array().unwrap().iter().find(|run| run["rule"] == RULE_ID).unwrap();
+    assert_eq!(undriven["result"]["undriven_input_check"]["total_findings"], 1);
     assert_eq!(session.revision(), revision_before);
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes_before);
@@ -166,6 +188,47 @@ fn done_test_two_inputs_reported_once_and_adding_output_clears_it() {
     let after_check = after_report.undriven_input().unwrap();
     assert_eq!(after_check.total_findings, 0);
     assert!(after_check.findings.is_empty());
+}
+
+/// Selecting and clearing an alternate changes receiver and driver roles without rewiring.
+#[test]
+fn erc_uses_selected_pin_function_on_existing_wiring() {
+    for (primary, initially_driven) in [(ElectricalType::Output, true), (ElectricalType::Input, false)] {
+        let mut session = session_with_pin_library();
+        let input = place_pin(&mut session, ElectricalType::Input, 0, 0);
+        let switched = place_pin(&mut session, primary, 25_400_000, 0);
+        connect(&mut session, &input, "1", &switched, "1");
+        let project = session.project().unwrap();
+        let part = project.symbols()[1].component_id();
+        let wires = project.wires().to_vec();
+        let nets = project.netlist().unwrap().netlist.nets;
+        assert!(!wires.is_empty());
+
+        for (change, driven) in [(None, initially_driven), (Some(json!("Alternate")), !initially_driven), (Some(Value::Null), initially_driven)] {
+            if let Some(function) = change {
+                apply(&mut session, pin_functions::SET, json!({"target": {"part": part, "terminal": "1"}, "function": function}));
+                assert_eq!(session.erc_report().unwrap().1, erc::Status::Stale);
+            }
+            let project = session.project().unwrap();
+            assert_eq!(project.wires(), wires.as_slice());
+            assert_eq!(project.netlist().unwrap().netlist.nets, nets);
+            session.execute(erc::RUN, &json!({})).unwrap();
+            let (report, status) = session.erc_report().unwrap();
+            assert_eq!(status, erc::Status::Current);
+            let check = report.undriven_input().unwrap();
+            if driven {
+                assert_eq!(check.total_findings, 0, "{primary:?} with an effective driver");
+                assert!(check.findings.is_empty());
+            } else {
+                assert_eq!(check.total_findings, 1, "{primary:?} without an effective driver");
+                assert_eq!(check.findings.len(), 1);
+                let finding = &check.findings[0];
+                assert_eq!(finding.total_receivers, 2);
+                assert!(finding.receivers.iter().all(|pin| pin.electrical_type == ElectricalType::Input));
+                assert!(finding.receivers.iter().any(|pin| pin.target.part == part && pin.target.terminal == "1"));
+            }
+        }
+    }
 }
 
 /// Every one of the six driving electrical types clears an undriven-input finding on a net.
@@ -260,6 +323,38 @@ fn unconnected_input_pin_is_not_duplicated_by_undriven_input() {
     assert_eq!(report.undriven_input().unwrap().total_findings, 0);
 }
 
+#[test]
+fn shared_inputs_need_a_wire_or_name_to_be_undriven() {
+    let mut symbol: Value = serde_json::from_str(&one_pin_symbol_json("pin-input", ElectricalType::Input)).unwrap();
+    symbol["format"] = json!("pcbcraft-symbol/7");
+    symbol["terminals"] = json!([{"id": "1", "electrical_type": "input"}, {"id": "2", "electrical_type": "input"}]);
+    symbol["units"][0]["pins"] = json!([{"terminal": "1", "at_nm": [0, 0]}, {"terminal": "2", "at_nm": [0, 0]}]);
+    let mut session = session_with_input(symbol.to_string());
+    let input = place_pin(&mut session, ElectricalType::Input, 0, 0);
+    let project = session.project().unwrap();
+    assert_eq!(project.borrowed_electrical_connectivity().nets[0].len(), 2);
+    let report = erc::run(project, session.revision());
+    assert_eq!(report.no_connect().unwrap().total_findings, 2);
+    assert_eq!(report.undriven_input().unwrap().total_findings, 0);
+
+    let from = json!({"symbol": input, "terminal": "1"});
+    apply(&mut session, DRAW_WIRE, json!({"from": from, "to": {"x_nm": -25_400_000, "y_nm": 0}, "bends": []}));
+    let wired = session.project().unwrap().check_undriven_inputs(session.revision());
+    assert_eq!(wired.total_findings, 1);
+    assert_eq!(wired.findings[0].total_receivers, 2);
+    assert!(wired.findings[0].net_names.is_empty());
+}
+
+#[test]
+fn named_input_without_a_wire_is_undriven() {
+    let mut session = session_with_pin_library();
+    place_pin(&mut session, ElectricalType::Input, 0, 0);
+    apply(&mut session, crate::net_labels::ADD, json!({"name": "SIG", "style": "local", "x_nm": 0, "y_nm": 0}));
+    let report = session.project().unwrap().check_undriven_inputs(session.revision());
+    assert_eq!(report.total_findings, 1);
+    assert_eq!(report.findings[0].net_names, ["SIG"]);
+}
+
 /// Multiple distinct undriven nets are each reported once, in deterministic order with stable keys.
 #[test]
 fn multiple_undriven_nets_are_reported_once_each_in_deterministic_order() {
@@ -286,18 +381,18 @@ fn multiple_undriven_nets_are_reported_once_each_in_deterministic_order() {
 /// receiver on the parent sheet.
 #[test]
 fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
-    let mut session = Session::default();
-    session.apply("project.new", &json!({})).unwrap();
+    let mut session = session_with_pin_library();
     let parent = session.project().unwrap().sheet_target();
 
-    apply(&mut session, PLACE_SYMBOL, json!({"sheet": parent.id(), "definition": "op-amp", "x_nm": 0, "y_nm": 0}));
+    // A single-pin receiver keeps the wire clear of incidental pin contacts.
+    place_pin(&mut session, ElectricalType::Input, 0, 0);
     apply(&mut session, CREATE_CHILD, json!({"sheet": parent.id(), "name": "DriverSheet", "x_nm": 38_100_000, "y_nm": 0}));
     let child = session.project().unwrap().sheets().nth(1).unwrap().target;
     apply(&mut session, ADD_LABEL, json!({"sheet": child.id(), "name": "SIG", "direction": "output", "x_nm": 0, "y_nm": 0}));
 
     let label_id = session.project().unwrap().for_sheet(child).unwrap().labels[0].id;
     let parent_view = session.project().unwrap().for_sheet(parent).unwrap();
-    let parent_input = parent_view.symbols()[0].terminals()[0]; // op-amp "+" (input)
+    let parent_input = parent_view.symbols()[0].terminals()[0];
     let sheet_pin = WireEndpoint::SheetPin(label_id);
     let from = parent_view.terminal_position(parent_input).unwrap();
     let to = parent_view.endpoint_position(sheet_pin).unwrap();
@@ -312,7 +407,7 @@ fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
     let before = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(before.total_findings, 1);
     assert_eq!(before.findings[0].total_receivers, 1);
-    assert_eq!(before.findings[0].receivers[0].target.terminal, "+");
+    assert_eq!(before.findings[0].receivers[0].target.terminal, "1");
 
     // Place an op-amp on the child sheet and wire its OUT (output) pin to the hierarchical label.
     apply(&mut session, PLACE_SYMBOL, json!({"sheet": child.id(), "definition": "op-amp", "x_nm": 25_400_000, "y_nm": 0}));
@@ -331,6 +426,37 @@ fn driver_on_child_sheet_satisfies_input_on_parent_sheet() {
     // The child-sheet output now drives the parent-sheet input.
     let after = session.project().unwrap().check_undriven_inputs(session.revision());
     assert_eq!(after.total_findings, 0);
+    let check = erc::multiply_driven::check(session.project().unwrap(), session.revision());
+    assert_eq!(check.total_findings, 0, "the output interface isn't another physical driver");
+    let part = session.project().unwrap().for_sheet(parent).unwrap().symbols()[0].component_id();
+    apply(&mut session, pin_functions::SET, json!({"target":{"part":part,"terminal":"1"},"function":"Alternate"}));
+    let check = erc::multiply_driven::check(session.project().unwrap(), session.revision());
+    assert_eq!(check.total_findings, 1);
+    let finding = &check.findings[0];
+    assert_eq!(finding.total_drivers, 2);
+    assert_eq!(finding.drivers[0].appearances[0].sheet, parent);
+    assert_eq!(finding.drivers[1].appearances[0].sheet, child);
+}
+
+/// A high-fan-out net retains exact totals even when receiver details are capped.
+#[test]
+fn fan_out_caps_details_but_checks_drivers_beyond_the_cap() {
+    let mut session = session_with_pin_library();
+    let mut previous = place_pin(&mut session, ElectricalType::Input, 0, 0);
+    for i in 1..=MAX_PINS_PER_FINDING {
+        let next = place_pin(&mut session, ElectricalType::Input, i as i64 * 5_080_000, 0);
+        connect(&mut session, &previous, "1", &next, "1");
+        previous = next;
+    }
+    let report = session.project().unwrap().check_undriven_inputs(session.revision());
+    assert_eq!(report.total_findings, 1);
+    let finding = &report.findings[0];
+    assert_eq!(finding.total_receivers, MAX_PINS_PER_FINDING + 1);
+    assert_eq!(finding.receivers.len(), MAX_PINS_PER_FINDING);
+    assert!(finding.receivers_truncated);
+    let driver = place_pin(&mut session, ElectricalType::PowerOut, (MAX_PINS_PER_FINDING as i64 + 1) * 5_080_000, 0);
+    connect(&mut session, &previous, "1", &driver, "1");
+    assert_eq!(session.project().unwrap().check_undriven_inputs(session.revision()).total_findings, 0);
 }
 
 /// Exhaustively verify driver and receiver classification across all 11 electrical types.
@@ -351,4 +477,74 @@ fn classification_covers_every_electrical_type_exhaustively() {
     }
     assert_eq!(driver_count, 6);
     assert_eq!(receiver_count, 1);
+}
+
+#[test]
+fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
+    use ElectricalType::{OpenCollector, OpenEmitter, Output, PowerOut, TriState};
+    for (left, right, expected) in [
+        (Output, Output, "error"),
+        (Output, PowerOut, "error"),
+        (Output, TriState, "warning"),
+        (Output, OpenCollector, "error"),
+        (TriState, TriState, "ok"),
+        (TriState, OpenCollector, "warning"),
+        (OpenCollector, OpenCollector, "ok"),
+        (OpenEmitter, OpenEmitter, "ok"),
+    ] {
+        let mut session = session_with_pin_library();
+        let a = place_pin(&mut session, left, 0, 0);
+        let b = place_pin(&mut session, right, 25_400_000, 0);
+        connect(&mut session, &a, "1", &b, "1");
+        let before = session.snapshot().unwrap();
+        let inspected = session.inspect();
+        let reply = session.execute(erc::RUN, &json!({})).unwrap();
+        assert_eq!(reply, session.execute(erc::REPORT, &json!({})).unwrap());
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.inspect(), inspected);
+        let report = session.erc_report().unwrap().0;
+        let check = report.multiply_driven().unwrap();
+        assert_eq!(check.revision, session.revision());
+        assert_eq!(check.total_findings, usize::from(expected != "ok"), "{left:?}:{right:?}");
+        assert_eq!(report.total_errors(), usize::from(expected == "error"));
+        let reopened = crate::persistence::decode_documents(&encode_documents(before).unwrap()).unwrap();
+        let rerun = erc::multiply_driven::check(&reopened, check.revision);
+        assert_eq!(serde_json::to_value(check).unwrap(), serde_json::to_value(rerun).unwrap());
+        if expected != "ok" {
+            let finding = &check.findings[0];
+            assert_eq!(finding.severity.as_str(), expected);
+            assert_eq!(finding.total_drivers, 2);
+            assert_eq!(finding.conflicting_pairs, [erc::ConflictPair::new(left.into(), right.into()).key()]);
+            assert_eq!(reply["erc_report"]["rules"][4]["result"]["multiply_driven_check"]["findings"][0]["severity"], expected);
+            session.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(session.erc_report().unwrap().1, erc::Status::Stale);
+            assert_eq!(erc::multiply_driven::check(session.project().unwrap(), session.revision()).total_findings, 0);
+            session.apply("edit.redo", &json!({})).unwrap();
+            assert_eq!(erc::multiply_driven::check(session.project().unwrap(), session.revision()).total_findings, 1);
+        }
+    }
+}
+
+#[test]
+fn driver_contention_counts_past_the_detail_limit_and_uses_the_worst_severity() {
+    let mut session = session_with_pin_library();
+    let mut previous = place_pin(&mut session, ElectricalType::TriState, 0, 0);
+    for i in 1..=MAX_PINS_PER_FINDING + 1 {
+        let kind = if i > MAX_PINS_PER_FINDING { ElectricalType::Output } else { ElectricalType::TriState };
+        let next = place_pin(&mut session, kind, i as i64 * 5_080_000, 0);
+        connect(&mut session, &previous, "1", &next, "1");
+        previous = next;
+    }
+    let check = erc::multiply_driven::check(session.project().unwrap(), session.revision());
+    assert_eq!(check.total_findings, 1);
+    assert_eq!(check.total_errors, 0);
+    let last = place_pin(&mut session, ElectricalType::Output, (MAX_PINS_PER_FINDING as i64 + 2) * 5_080_000, 0);
+    connect(&mut session, &previous, "1", &last, "1");
+    let check = erc::multiply_driven::check(session.project().unwrap(), session.revision());
+    assert_eq!((check.total_findings, check.total_errors), (1, 1));
+    let finding = &check.findings[0];
+    assert_eq!(finding.total_drivers, MAX_PINS_PER_FINDING + 3);
+    assert_eq!(finding.drivers.len(), MAX_PINS_PER_FINDING);
+    assert!(finding.drivers_truncated);
+    assert_eq!(finding.conflicting_pairs, ["output:output", "output:tri_state"]);
 }

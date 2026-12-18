@@ -163,7 +163,7 @@ fn page_numbers_follow_browser_order() {
     assert_eq!(resolve(&mut s, &other, "@instance.Page")["text"], "3");
 }
 
-/// Parameters round-trip byte for byte in folders and archives. Sheet values live in sheet/9 and
+/// Parameters round-trip byte for byte in folders and archives. Sheet values live with their paper and
 /// project values make the entry point project/22; a project without any keeps its old bytes.
 #[test]
 fn parameters_are_stored_one_per_line_and_round_trip() {
@@ -172,7 +172,7 @@ fn parameters_are_stored_one_per_line_and_round_trip() {
     let untouched = encode_documents(s.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&untouched[ENTRY_POINT]).unwrap();
     assert!(entry.get("parameters").is_none());
-    assert_ne!(entry["format"], "pcbcraft-project/22");
+    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     edit(&mut s, SET, json!({"scope":"sheet","sheet":sheet,"name":"Title","value":"Power supply"})).unwrap();
     let documents = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(documents[ENTRY_POINT], untouched[ENTRY_POINT]);
@@ -184,7 +184,7 @@ fn parameters_are_stored_one_per_line_and_round_trip() {
     let project = s.snapshot().unwrap();
     let documents = encode_documents(project.clone()).unwrap();
     let entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/22");
+    assert_eq!(entry["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
     assert_eq!(entry["parameters"], json!({"Company":"Tangency","Revision":"B"}));
     let reopened = decode_documents(&documents).unwrap();
     assert_eq!(reopened.parameters(), project.parameters());
@@ -198,7 +198,7 @@ fn parameters_are_stored_one_per_line_and_round_trip() {
     let lines = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
     let (old, new) = (lines(&documents[ENTRY_POINT]), lines(&changed[ENTRY_POINT]));
     assert_eq!(old.iter().zip(&new).filter(|(a, b)| a != b).count(), 1);
-    // Removing the last project value returns to the previous format.
+    // Removing the last project value omits the optional record under the same format.
     edit(&mut s, SET, json!({"scope":"project","name":"Revision","value":null})).unwrap();
     edit(&mut s, SET, json!({"scope":"project","name":"Company","value":null})).unwrap();
     let entry: Value = serde_json::from_slice(&encode_documents(s.snapshot().unwrap()).unwrap()[ENTRY_POINT]).unwrap();
@@ -225,7 +225,14 @@ fn decoding_rejects_misplaced_or_invalid_lists() {
     assert!(mutate(ENTRY_POINT, &|v| v["format"] = json!("pcbcraft-project/21")).is_err());
     assert!(mutate(ENTRY_POINT, &|v| v["parameters"] = json!({})).is_err());
     assert!(mutate(ENTRY_POINT, &|v| v["parameters"] = json!({"bad name":"x"})).is_err());
-    assert!(mutate(ENTRY_POINT, &|v| drop(v.as_object_mut().unwrap().remove("parameters"))).is_err());
+    assert!(mutate(ENTRY_POINT, &|v| drop(v.as_object_mut().unwrap().remove("parameters"))).is_ok());
+    assert!(
+        mutate(ENTRY_POINT, &|v| {
+            v["format"] = json!("pcbcraft-project/22");
+            v.as_object_mut().unwrap().remove("parameters");
+        })
+        .is_err()
+    );
     assert!(mutate(&sheet_file, &|v| v["parameters"] = json!({})).is_err());
     assert!(mutate(&sheet_file, &|v| v["parameters"] = json!({"Title":"x".repeat(MAX_VALUE_LEN + 1)})).is_err());
     assert!(mutate(&sheet_file, &|v| v["parameters"] = json!({"Title": 3})).is_err());
@@ -351,4 +358,65 @@ fn diagnostic_encoding_refuses_sheet_parameters() {
     }
     let error = crate::persistence::encode(Arc::new(project)).unwrap_err();
     assert!(error.contains("sheet parameters"), "{error}");
+}
+
+/// Both syntaxes share one budget and preserve unresolved UTF-8 token spans.
+#[test]
+fn document_variables_resolve_in_sheet_and_component_context() {
+    let mut s = schematic();
+    let sheet = main_sheet(&s);
+    edit(&mut s, SET, json!({"scope":"project","name":"SIGNAL","value":"~{RESET}"})).unwrap();
+    edit(&mut s, SET, json!({"scope":"project","name":"Revision","value":"C"})).unwrap();
+    let project = s.snapshot().unwrap();
+    let target = project.sheet_target();
+    let resolved = project.resolve_text(Some(target), "Ω ${SIGNAL} ${REVISION} ${#}/${##} ${missing}");
+    assert_eq!(resolved.text, "Ω ~{RESET} C 1/1 ${missing}");
+    assert_eq!(project.resolve_text(Some(target), "${signal}").text, "${signal}");
+    assert_eq!(project.resolve_text(Some(target), "@project.signal").text, "~{RESET}");
+    assert_eq!(resolved.unknown.len(), 1);
+    for span in &resolved.unknown_spans {
+        assert_eq!(&resolved.text[span.clone()], "${missing}");
+    }
+    edit(&mut s, "schematic.place_resistor", json!({"sheet":sheet,"x_nm":0,"y_nm":0})).unwrap();
+    let project = s.snapshot().unwrap();
+    let symbol = &project.symbols()[0];
+    let reference = project.reference(symbol);
+    assert_eq!(project.resolve_symbol_text(symbol, "${REFERENCE}").text, reference);
+    assert_eq!(project.resolve_text(Some(target), &format!("${{{reference}:REFERENCE}}")).text, reference);
+    assert_eq!(project.resolve_symbol_text(symbol, "${UNKNOWN}").text, "${UNKNOWN}");
+    for raw in ["${bad${REFERENCE}}", "${bad${REFERENCE}${REFERENCE}}"] {
+        assert_eq!(project.resolve_symbol_text(symbol, raw).text, raw);
+    }
+    edit(&mut s, SET, json!({"scope":"project","name":"Loop","value":"${Loop}"})).unwrap();
+    assert_eq!(s.project().unwrap().resolve_text(Some(target), "${Loop}").text, "${Loop}");
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+}
+
+/// Unknown tokens spend the shared work budget too, without losing their displayed spelling.
+#[test]
+fn unknown_variables_cannot_bypass_lookup_budget() {
+    let calls = std::cell::Cell::new(0);
+    let text = "${missing}".repeat(1024);
+    let resolved = Project::resolve_text_with(&text, &|_, _| {
+        calls.set(calls.get() + 1);
+        None
+    });
+    assert_eq!(calls.get(), MAX_EXPANSIONS);
+    assert_eq!(resolved.text, text);
+    assert_eq!(resolved.unknown, ["${missing}"]);
+    assert_eq!(resolved.unknown_spans.len(), 1024);
+}
+
+/// A legal parameter value cannot amplify one component field beyond its printable budget.
+#[test]
+fn symbol_variable_projection_keeps_oversized_values_visible_as_expressions() {
+    let mut s = schematic();
+    edit(&mut s, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0})).unwrap();
+    edit(&mut s, SET, json!({"scope":"project","name":"Large","value":"x".repeat(1000)})).unwrap();
+    edit(&mut s, SET, json!({"scope":"project","name":"Amplified","value":"${Large}".repeat(8)})).unwrap();
+    let project = s.snapshot().unwrap();
+    let shown = project.resolve_symbol_text(&project.symbols()[0], "${Amplified}");
+    assert_eq!(shown.text, "${Amplified}");
+    assert_eq!(shown.unknown, ["${Amplified}"]);
 }
