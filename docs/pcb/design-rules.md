@@ -77,9 +77,10 @@ A rebind never rewrites a rule's scope.
 
 ## Storage
 
-Rules are an optional `design_rules` record of the current project format,
-`pcbcraft-project/68`, in `project.json` after the net classes. They add no
-format number. Earlier project headers refuse the record, and builds that do
+Rules are an optional `design_rules` record in `project.json` after the net
+classes. They use `pcbcraft-project/68` or the format already required by other
+features, such as `/69` for assembly variants. They add no format number.
+Earlier project headers refuse the record, and builds that do
 not know it refuse it as an unknown field:
 
 ```json
