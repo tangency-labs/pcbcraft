@@ -99,7 +99,10 @@ Rules are an optional `design_rules` record in `project.json` after the net
 classes. They use `pcbcraft-project/68` or the format already required by other
 features, such as `/69` for assembly variants. They add no format number.
 Earlier project headers refuse the record, and builds that do
-not know it refuse it as an unknown field:
+not know it refuse it as an unknown field. The record uses
+`pcbcraft-design-rules/1` unless a rule has a `nets` term; then it uses
+`pcbcraft-design-rules/2`. Each label must match the content, so builds that
+read only `/1` refuse a `/2` record by its format:
 
 ```json
   "design_rules": {"format":"pcbcraft-design-rules/1","rules":[
@@ -110,3 +113,13 @@ not know it refuse it as an unknown field:
 Each rule is on its own line, in ascending UUID order. A project without rules
 omits the record, so its bytes are unchanged. Board documents do not change. See
 [project storage](../formats/native-project-storage.md#design-rule-records).
+
+### Opening a project in a build that reads only `/1`
+
+Such a build refuses the whole project, or a recovery entry, once it holds a
+net-scoped rule. Nothing is lost: open the project or recover the entry in a
+build that reads `/2`, and use Save As to make a separate copy. In the copy,
+remove each rule with a `nets` term, or replace its `nets` term with a board or
+class term, and save. The copy then uses `/1`. Removing only the `nets` term can
+make a rule apply to more objects, so check each replacement before saving.
+Keep the original project, which still holds the latest work.

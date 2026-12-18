@@ -239,6 +239,10 @@ fn design_rule_record_round_trips_and_refuses_earlier_headers() {
         assert_eq!(format_of(&documents), CURRENT_PROJECT_FORMAT);
         assert!(!original_text.contains("design_rules"), "{original_text}");
         assert!(text.contains("\"design_rules\": {\"format\":\"pcbcraft-design-rules/1\",\"rules\":[\n    {"), "{text}");
+        // Geometry checks measure exactly the bytes the writer adds for the record.
+        let entry = crate::persistence::design_rules_entry(session.project().unwrap().design_rules()).unwrap();
+        assert!(text.contains(&entry), "{text}");
+        assert_eq!(documents[ENTRY_POINT].len(), original[ENTRY_POINT].len() + entry.len());
         assert_eq!(reopen(&session)[0].id, rule);
         let refuse = |text: String| {
             let mut changed = documents.clone();
@@ -466,6 +470,51 @@ fn explicit_null_selectors_and_positional_arrays_are_refused() {
     let mut bad_record = entry.clone();
     bad_record["design_rules"] = json!([FORMAT, entry["design_rules"]["rules"]]);
     refuse_entry(bad_record);
+}
+
+/// A rule with every scope term at its id limit, built directly: geometry checks measure rules
+/// without checking their scopes against the project's catalogs.
+fn wide_rule(id: u128) -> Arc<Rule> {
+    let ids: Vec<Uuid> = (1..=MAX_SCOPE_IDS as u128).map(Uuid::from_u128).collect();
+    let scope = Scope { boards: Some(ids.clone()), net_classes: Some(ids.clone()), nets: Some(ids) };
+    let enabled = Enabled { live: true, full: true };
+    let draft = Draft { name: "Wide".into(), kind: Property::ClearanceNm, scope, value_nm: 0, priority: 0, enabled };
+    Arc::new(Rule::from_draft(Uuid::from_u128(id), 1, draft))
+}
+
+/// Disposable geometry checks leave rules out of their encoding, so a net the temporary registry
+/// lacks refuses nothing, but they still count the rules' saved bytes: a candidate whose rules
+/// would overflow `project.json` is refused before publication, as the full encoding refuses it.
+#[test]
+fn geometry_checks_count_saved_rule_bytes_against_the_document_limits() {
+    let project = Project::clone(&board_fixture().snapshot().unwrap());
+    let mut small = project.clone();
+    small.design_rules = Arc::new(vec![wide_rule(1)]);
+    assert!(crate::clipboard::validate_candidate(small).is_ok());
+    let mut large = project;
+    large.design_rules = Arc::new((1..=MAX_RULES as u128).map(wide_rule).collect());
+    assert!(crate::persistence::design_rules_entry(&large.design_rules).unwrap().len() > crate::persistence::MAX_DOCUMENT_BYTES);
+    let error = crate::clipboard::validate_candidate(large).unwrap_err();
+    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+}
+
+/// Omitted bytes meet the writer's per-document and folder-total limits at their exact boundaries.
+#[test]
+fn omitted_entry_bytes_meet_the_exact_document_limits() {
+    use crate::persistence::{Documents, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS_BYTES, check_omitted_entry_bytes};
+    let mut documents = Documents::new();
+    documents.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES - 10]);
+    assert!(check_omitted_entry_bytes(&documents, 10).is_ok());
+    assert!(check_omitted_entry_bytes(&documents, 11).unwrap_err().contains(ENTRY_POINT));
+    documents.insert(ENTRY_POINT.to_owned(), vec![b' '; 10]);
+    let mut rest = MAX_DOCUMENTS_BYTES - 10 - 5;
+    while rest > 0 {
+        let size = rest.min(MAX_DOCUMENT_BYTES);
+        documents.insert(format!("sheets/{rest}.json"), vec![b' '; size]);
+        rest -= size;
+    }
+    assert!(check_omitted_entry_bytes(&documents, 5).is_ok());
+    assert!(check_omitted_entry_bytes(&documents, 6).unwrap_err().contains("total size limit"));
 }
 
 /// Discovery, committed contract schemas and parameter checks agree on scope-set bounds and

@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 /// Versioned vocabulary of the saved `design_rules` record.
 pub const FORMAT: &str = "pcbcraft-design-rules/1";
+/// The record vocabulary that adds the persistent-net `nets` scope term. It is written only when
+/// a rule uses that term, so projects without net-scoped rules stay readable by earlier builds.
+pub const NET_FORMAT: &str = "pcbcraft-design-rules/2";
 /// Bound the saved list and the work of every later resolver independently of design size.
 pub const MAX_RULES: usize = 1024;
 /// Create a rule with a fresh stable identity.
@@ -323,7 +326,7 @@ impl Rule {
 /// The saved `design_rules` record of a project. A project without rules omits it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Record {
-    /// Supported vocabulary, currently `pcbcraft-design-rules/1`.
+    /// The oldest supported vocabulary that expresses the rules: [`FORMAT`] or [`NET_FORMAT`].
     pub format: String,
     /// Rules in ascending identity order.
     pub rules: Vec<Arc<Rule>>,
@@ -353,17 +356,32 @@ pub(crate) fn validate(project: &Project, rules: &[Arc<Rule>]) -> Result<(), Str
     rules.iter().try_for_each(|rule| rule.validate(project))
 }
 
+/// The oldest record vocabulary that expresses the rules: a `nets` term needs [`NET_FORMAT`].
+pub fn content_format(rules: &[Arc<Rule>]) -> &'static str {
+    if rules.iter().any(|rule| rule.scope.nets.is_some()) { NET_FORMAT } else { FORMAT }
+}
+
 /// Decode a saved record; the caller validates it once the project's catalogs are loaded.
+/// The stored vocabulary must match its content, as for the net-class catalog.
 pub(crate) fn decode(record: Record) -> Result<Vec<Arc<Rule>>, String> {
-    if record.format != FORMAT || record.rules.is_empty() {
+    if ![FORMAT, NET_FORMAT].contains(&record.format.as_str()) || record.rules.is_empty() {
         return Err("Unsupported design-rule format, or an empty rule list.".into());
+    }
+    let required = content_format(&record.rules);
+    if record.format != required {
+        return Err(if required == NET_FORMAT {
+            format!("A nets rule scope requires {NET_FORMAT}.")
+        } else {
+            format!("Unsupported design-rule format: {NET_FORMAT} requires a nets rule scope.")
+        });
     }
     Ok(record.rules)
 }
 
 /// Encode a nonempty list as one JSON value, one rule per line, for diffable saves.
 pub(crate) fn encode(rules: &[Arc<Rule>]) -> Result<String, String> {
-    let mut text = format!("{{\"format\":\"{FORMAT}\",\"rules\":[\n");
+    let format = content_format(rules);
+    let mut text = format!("{{\"format\":\"{format}\",\"rules\":[\n");
     for (index, rule) in rules.iter().enumerate() {
         text.push_str("    ");
         text.push_str(&serde_json::to_string(rule).map_err(|error| error.to_string())?);
