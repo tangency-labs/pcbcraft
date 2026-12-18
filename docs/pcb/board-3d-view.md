@@ -1,0 +1,146 @@
+# 3D board views and headless snapshots
+
+The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
+renders the substrate, copper, solder mask, silkscreen and bound STEP components on
+`solidcraft_viewport::{Camera, StandardView}`. `pcbcraft-cli snapshot` and
+headless MCP `pcb.render_snapshot` use the bare board surfaces and CPU software
+rasterizer (`crates/app/src/render_workspace/`) without a window or GPU. They
+read the project without editing its native files, adding undo steps or changing
+its revision.
+
+## Component models
+
+The desktop preview and ray tracer use the same neutral-shaded component
+geometry. **Visibility filters → Components** starts enabled. Each occurrence
+uses the pinned package's [alignment and mounting side](../design/3d-model-records.md#component-pose).
+Linked files come from installed libraries. Embedded models travel with the
+project and work offline. The renderer never opens the source locator.
+
+While STEP models load, you can orbit the board and inspect components as they
+appear. The desktop viewer stores triangles and colors in `step-meshes` under
+PCBcraft’s per-user cache directory. On Linux this defaults to
+`~/.cache/pcbcraft/step-meshes` unless you set `XDG_CACHE_HOME`. These files
+can retain component geometry after you close a project. You can delete the
+directory while PCBcraft is closed and the viewer will rebuild it as needed.
+
+The viewer checks the source before reusing a mesh. It skips caching entries
+larger than 16 MiB and prunes older entries toward a 256 MiB target. On the next use it also checks for interrupted writes and removes abandoned staging files older than an hour.
+
+This two-sided board uses one embedded STEP model for eight resistors.
+Press `0` for the isometric view and `2` to inspect the two parts underneath.
+
+[![Six resistors on the top face of a routed board](../book/images/board-3d-components.png)](../book/images/board-3d-components.png)
+[![R7 and R8 on the underside of the same board](../book/images/board-3d-components-bottom.png)](../book/images/board-3d-components-bottom.png)
+
+Unbound parts and packages marked as having no body leave the board visible.
+Use `pcb.inspect_model_states` to check missing records, unavailable files,
+hash mismatches or STEP reader failures. To bound memory, the viewer limits
+each model to 500,000 triangles and all placed models to 1,000,000 triangles.
+If a placement exceeds the remaining budget, the viewer skips that whole
+occurrence. Headless snapshots still show the bare board.
+
+On desktop, **Recent projects** includes the primary board’s embedded STEP
+models in the thumbnail. Home skips linked models so that browsing recent files
+doesn’t open external libraries. If the board exceeds 32 distinct embedded
+model records, 8 MiB of combined STEP input or the thumbnail raster budget,
+Home tries a bare board preview before falling back to the layout.
+
+## Named-view keyboard shortcuts
+
+When a desktop 3D render pane has focus (and no dialog, popup, Assistant chat or
+text field owns keyboard input), unmodified keys select the matching
+`StandardView` orientation or fit the board:
+
+| Key | Action | `StandardView` |
+| --- | --- | --- |
+| `1` | Top view | `StandardView::Top` |
+| `2` | Bottom view | `StandardView::Bottom` |
+| `3` | Front view | `StandardView::Front` |
+| `4` | Back view | `StandardView::Back` |
+| `5` | Left view | `StandardView::Left` |
+| `6` | Right view | `StandardView::Right` |
+| `0` | Isometric view | `StandardView::Iso` |
+| `F` | Fit board to viewport | Preserves current orientation |
+
+Live MCP clients control the same 3D render pane through
+`view.set_render_orientation`, `view.fit`, `view.set_render_card`,
+`view.set_render_visibility` and `view.set_layer`.
+
+## Headless CLI and MCP snapshots
+
+Headless snapshots reuse `crates/app/src/render_workspace/scene.rs` and the CPU
+software rasterizer in `crates/app/src/render_workspace/thumbnail.rs` with
+`solidcraft_viewport::{Camera, StandardView}`, so headless runs and CI produce
+deterministic pixels for the same board, view and size. A board without a
+declared finished thickness is drawn 1.6 mm thick and reported as nominal
+(`thickness nominal` on the CLI, `nominal_thickness: true` in MCP metadata).
+
+Copper pours appear in snapshots as they do in the desktop 3D view. Fills are
+derived and never saved, so a snapshot reuses the board's completed fill or, when
+none has completed yet (as after opening a saved project), makes the same fill
+calculation the desktop runs, without changing the project. Pours removed with
+**Remove pours** stay removed until **Pour copper**. If the fill cannot be
+calculated, the snapshot is drawn without pours and says why (a line on the CLI,
+`copper_pours: "unavailable"` with `copper_pours_message` in MCP metadata).
+
+```sh
+pcbcraft-cli snapshot board.pc iso iso.png --size 800x600
+```
+
+Supported view names are `top`, `bottom`, `front`, `back`, `left`, `right`,
+`iso` and `isometric`.
+
+`pcbcraft-cli snapshot` opens the project as a preview, without a lock, and
+writes an 8-bit RGBA PNG to a new file. It refuses an existing output path
+without changing it. Give a filename, not a directory path ending in a separator
+or `/.`. For a split project, choose a destination outside the project folder
+even when opening it through its `project.json` entry point. Snapshot retains
+the folder it read and checks the selected destination against that identity
+again before creating the PNG. Windows pins the destination and project
+ancestors against concurrent renames, preventing creation inside the project
+folder. On Unix, POSIX provides no unprivileged directory-move lock across
+`openat`, no atomic "create only outside an excluded ancestor" call and no
+atomic conditional `unlinkat`; snapshot therefore enforces fail-closed detection
+at bounded verification points rather than atomic prevention of concurrent
+external renames. Specifically, snapshot verifies the open destination's path
+and upward `..` ancestry (re-confirming every climbed directory's immediate `..`
+parent top-down after reaching root so a move during the upward walk still fails
+closed) before creation, immediately after creation (before writing PNG bytes),
+and after writing. Moves detected before creation create no file. Because each
+`..` confirmation step is a separate POSIX syscall, an intermediate ancestor
+renamed after its own `..` confirmation step (before the remaining descendant
+confirmations finish) is not re-observed within that same check: in the
+pre-create check (or between it and `openat`) an empty file can still be created
+and is caught by the immediate post-create check before any PNG bytes are
+written; in the post-create check (or between it and writing) bytes can be
+written and are caught by the final post-write check. On any post-create failure
+(write failure on any platform, or post-create/post-write move on Unix),
+snapshot leaves the created entry in place rather than unlinking it by name
+(avoiding a check-to-removal race that could delete a replacement file placed by
+another process) and reports that cleanup limitation in the error. In the final
+post-write check, a concurrent rename of an ancestor after its own `..`
+confirmation step (between confirmation steps) or any move after the last
+confirmation syscall is unprotected and may return success, because creation and
+writing already completed while that ancestor was verified outside the project —
+which on POSIX is indistinguishable from moving the directory into the project
+after `pcbcraft-cli snapshot` exits. Each side may be 1 to 4096 pixels; the
+default is 800 × 600.
+
+In headless MCP (`pcbcraft-cli mcp`, including `--read-only`), the read-only
+`pcb.render_snapshot` command takes `view` plus optional `board`, `width` and
+`height` (1–4096, default 800 × 600) and returns MCP `image/png` content with
+structured metadata (`view`, `board`, `width`, `height`, `thickness_nm`,
+`nominal_thickness`, and `copper_pours`: `none`, `filled`, `removed` or
+`unavailable`). Use `--read-only` when startup must not take a writer lock
+or recover an interrupted split-project save; editable `pcbcraft-cli mcp --project`
+startup opens through the in-place reader first. Live `ui.screenshot` continues
+to refuse 3D render panes.
+
+## Golden PNG regression tests
+
+The committed goldens in `crates/app/tests/snapshots/board_3d/` are 240 × 160
+snapshots of a command-built asymmetric two-layer fixture across all seven named
+views (`top`, `bottom`, `front`, `back`, `left`, `right`, `iso`). A snapshot
+matches its golden when no channel differs by more than 8 of 255 and at most
+0.5% of pixels differ at all. Run the tests with `UPDATE_SNAPSHOTS=1` to
+regenerate the goldens after an intended change to the renderer.

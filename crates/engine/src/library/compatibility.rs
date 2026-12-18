@@ -14,6 +14,7 @@ pub(super) fn documents() -> Documents {
     };
     documents
         .into_iter()
+        .filter(|(path, _)| !path.starts_with("models/") && !path.starts_with("parts/") && !path.starts_with("categories/"))
         .map(|(path, text)| {
             let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
                 return (path, text);
@@ -74,7 +75,9 @@ mod tests {
         let mut session = Session::default();
         let catalog = session.libraries();
         let visible = catalog.inspect();
-        assert_eq!(visible.as_array().unwrap().len(), 2);
+        let mut libraries: Vec<_> = visible.as_array().unwrap().iter().map(|source| source["library"].as_str().unwrap()).collect();
+        libraries.sort_unstable();
+        assert_eq!(libraries, ["basic-components", "power", "simulation"]);
         assert!(visible.as_array().unwrap().iter().any(|s| s["library"] == "basic-components" && s["name"] == "Basic components"));
         assert!(catalog.search("", None).iter().all(|(_, item)| item.key.library != "starter"));
         assert!(catalog.symbol("starter", "led", 2).is_some());

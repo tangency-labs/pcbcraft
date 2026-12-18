@@ -114,6 +114,7 @@ fn fenced_resistor() -> FootprintDefinition {
             holes: Vec::new(),
             layers: vec![CopperSelector::Mounting],
             disallow: vec![Restriction::Footprints],
+            allow_pad_nets: Vec::new(),
         }];
     })
 }
@@ -317,6 +318,7 @@ fn blocking_resistor(offset: Point) -> FootprintDefinition {
                     holes: Vec::new(),
                     layers: vec![CopperSelector::Mounting],
                     disallow: vec![Restriction::Footprints],
+                    allow_pad_nets: Vec::new(),
                 }
             })
             .collect();
@@ -428,4 +430,28 @@ fn a_pad_stack_override_positions_the_part_and_keeps_it_on_the_board() {
         [(-20_000_000, -20_000_000), (edge, -20_000_000), (edge, 20_000_000), (-20_000_000, 20_000_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
     session.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"expected_revision":session.revision()})).unwrap();
     refused_right(&mut session, &anchor, &cap, "pad copper leaves the board");
+}
+
+/// Without inspection the reply still carries the placement beside the move feedback every
+/// footprint move reports, and the free spot it chose has no courtyard overlaps. The command
+/// declares no `dry_run`, so one is refused without moving anything.
+#[test]
+fn an_uninspected_placement_reports_placement_dragged_tracks_and_courtyard_overlaps() {
+    let (mut session, anchor, cap, _) = fixture();
+    let (pad, _) = right_pad(&session, &anchor);
+    let request = json!({"footprint":cap,"anchor_footprint":anchor,"anchor_pad":pad,"direction":"right"});
+    let mut dry = request.clone();
+    dry["dry_run"] = json!(true);
+    dry["expected_revision"] = json!(session.revision());
+    let before = session.revision();
+    assert!(matches!(session.execute_without_inspection(PLACE_NEAR_PAD, &dry), Err(CommandError::InvalidParams(_))));
+    assert_eq!(session.revision(), before);
+    let mut params = request;
+    params["expected_revision"] = json!(before);
+    let reply = session.execute_without_inspection(PLACE_NEAR_PAD, &params).unwrap();
+    assert_eq!(session.revision(), before + 1);
+    assert_eq!(reply["placement"]["direction"], "right");
+    assert_eq!(reply["dragged_tracks"]["count"], 0);
+    assert_eq!(reply["courtyard_overlaps"]["count"], 0);
+    assert!(reply.get("project").is_none() && reply.get("dry_run").is_none(), "{reply}");
 }

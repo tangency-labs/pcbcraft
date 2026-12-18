@@ -4,10 +4,13 @@ The engine's `board::geometry::Contour` represents convex copper as an integer
 core expanded by a floating radius. Rectangular and rounded rectangular pads
 retain their resolved cores. Circles, ovals, round-ended straight tracks and
 through vias use point or segment cores. [Native circular tracks](circular-copper-records.md)
-use their validated sweep and round ends. Shared queries and DRC evaluate that
-sweep analytically against the other copper, through holes and straight outline
-edges. A caller can build the same contour for a disposable probe with
-`Contour::circular` and supply its intended copper layers to the query.
+use their validated sweep and round ends. Shared queries evaluate that sweep
+analytically against the other copper and through holes. Only DRC also checks
+Board Outline edges (straight and circular-arc). A caller can build the same
+contour for a disposable probe with `Contour::circular` and supply its intended
+copper layers to the query. A probe checks only copper and through-hole
+obstacles on those layers, so a clean probe result does not show that the
+contour clears the Board Outline.
 
 `Session::clearance_query(BoardTarget, clearance_nm)` captures an immutable
 project snapshot, explicit board, session identity, opening, revision and effective
@@ -66,6 +69,52 @@ refuses any other query, even one at the same board and revision, such as a quer
 from another session or one with a smaller diagnostic clearance. Build a new delta
 for a different query. Pad drill and plated slot edits that leave the land contour
 unchanged are not compared; only via drill sizes are.
+
+`board::drc::CopperCheck` retains the clearance and short findings from one open
+board. For straight-track and via edits with unchanged electrical and rule
+inputs, it looks at both old and new neighborhoods and expands them to whole
+contact islands. This lets it discard a vacated clearance or a split-island
+short even if the previous marker lies far from the edit. It recomputes indexed
+pairs and shorts only where findings can have changed. The snapshot still
+prepares complete contact geometry. If the old detail page was truncated or
+the check cannot reuse its findings (for example, after a rule change), it
+runs a full copper check. Construction and updates need complete, canonical
+queries; disposable routing and teardrop projections are refused even if they
+refer to the current revision. A refused update keeps the previous report and
+its authority. Boards with zones, circular copper or teardrops remain on the
+ordinary design-check path. The report is capped separately
+from other DRC checks; consumers must validate its snapshot authority before
+showing it as current. This engine API does not schedule jobs or add a command.
+
+`board::drc::PlacementCheck` does the same for courtyard overlaps, silkscreen
+clearance (including openings it could not measure) and the optional
+hole-to-hole and hole-to-copper rules. After every update its findings equal
+the findings of those kinds in a full design check of the same snapshot and
+rules. Each update captures the courtyards, legend ink, mask openings and holes
+of the whole board again, which takes time at least linear in the board
+(index builds are n log n); each changed courtyard queries same-face
+courtyards with intersecting bounds, and any copper change repeats every
+hole's copper window query, though not its measurements. The pair and gap
+decisions are made again only where one of their inputs changed:
+
+- A pair of courtyards is decided again only if one of them changed, appeared
+  or moved.
+- A legend object keeps its findings while its strokes, face and the clearance
+  stay the same and no mask opening that changed, before or after, lies within
+  the clearance of a stroke's bounds.
+- A pair of holes is decided again only if one of them changed.
+- A hole keeps its hole-to-copper findings while no copper in its window, of its
+  own object or named by those findings changed. A change to copper counts for
+  its whole old and new contact islands.
+
+If captured order or drill-spacing rules change, that family is checked in
+full. `report()` returns the default first capped page with exact totals, and
+`report_page(Page)` reads later pages over the cached findings by `next`
+cursor or `next_offset` without re-running the check. Courtyard rule-area
+findings stay with the ordinary design check. The same refusals apply as for
+`CopperCheck`: another board, session or opening, an earlier revision, or a
+projection. A refused update keeps the previous report. Zones and circular
+copper are accepted, because none of these checks read zone fill.
 
 `probe()` replaces one source object when `intended_from` is given, or starts
 with unknown membership otherwise. It combines the intended memberships of all

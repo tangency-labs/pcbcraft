@@ -137,3 +137,68 @@ out-of-range numbers, unrecognized words, invalid UTF-8 and invalid character
 codes. Each error identifies the record's kind, byte offset and line, and the
 property name. It quotes up to 64 source bytes of the value, replacing invalid
 UTF-8 with the replacement character.
+
+## Inventory
+
+`inventory` classifies every record with a kind as read, known but not read,
+or unknown. `records_by_class` includes all such records, even if their kinds
+aren't listed; records without a kind are counted separately. On read kinds,
+read properties contribute to `properties_read`, and unread properties are
+listed by kind and name as known but not read or unknown.
+
+Names compare without regard to ASCII case. Kind rows keep the spelling from
+the first record of that kind; property rows keep both spellings from the first
+occurrence of the kind/property pair. In JSON, valid UTF-8 names are strings;
+other names are objects such as `{"bytes":[128]}` with the original bytes in
+order. This distinguishes invalid-UTF-8 names from each other and from all
+UTF-8 strings.
+
+Each name table lists at most 4,096 entries. Together the two tables retain at
+most 1 MiB of name bytes, including both folded keys and original spellings.
+If adding a name would exceed either limit, its occurrences contribute to
+`unlisted_records` or `unlisted_properties` instead of a named row. Existing
+rows continue to count normally. This budget is for retained names, not
+framing buffers or temporary lookup keys. The inventory serialises with serde
+for inclusion in an import report. A framing error returns that error instead
+of a partial inventory.
+
+## Single-sheet net membership
+
+`schematic_nets::read_schematic_nets` returns a sorted map of net names to
+sorted `(component designator, pin number)` membership. It reads complete
+point-to-point connectivity on one integer-grid sheet without converting units.
+The electrical pin end, not the end at the symbol body, must meet a wire end.
+Coincident wire ends connect. If wires share a listed vertex that is not an end
+of every touching wire, the reader requires a junction there. Crossing segments
+with no listed vertex do not connect. A power marker on a wire vertex names the
+connected group. Otherwise the name uses the lexicographically first component
+and its pin number (`NetC7_1`, for example). If that component has more
+than one pin in an unnamed group, the reader rejects the sheet.
+
+This is not a general importer: net labels, ports, buses, hierarchical sheets,
+unsplit segment attachments, unconnected pins and single-pin groups, and
+name-only merging of disconnected groups are outside this reader. Geometry
+verified here is limited to supported passive pins, directions 0°, 90°, and
+180°, and orthogonal wires. Mirror behavior, component kinds, electrical pin
+types, fractional coordinates, physical scale, multiple units or alternate
+displays, and case folding of net names are not established by this slice, so
+disconnected groups whose names differ only by ASCII letter case are refused
+rather than merged or kept apart. Ambiguous joins, conflicting names, and
+unsupported record kinds fail without returning a partial netlist. The sheet
+limit is 100,000 data records and 200,000 wire vertices (2 to 4,096 per wire),
+in addition to the framer's per-record limits.
+
+## Fuzzing
+
+`crates/altium-ascii/fuzz` holds a cargo-fuzz target that frames arbitrary input
+with limits chosen by its first byte and takes the inventory twice. The byte
+decoders and UTF-8 value check run on every property, including later duplicates
+and properties with non-UTF-8 names. The named decoders run separately on the
+first match for each UTF-8 name. The check verifies property counts, name sizes,
+and the sum of name and value bytes (not framing bytes) against the chosen limits.
+It also checks increasing record offsets, decoded value ranges, termination after
+a framing error, and agreement between inventories. The scheduled run is described
+in [Continuous integration](../testing/continuous-integration.md#scheduled-fuzzing).
+The ordinary tests run the same check on synthetic seeds, their cut and changed
+copies, and every input kept in `fuzz/regressions`. A focused test distinguishes
+raw decoding of duplicate and non-UTF-8-named properties from named lookup.

@@ -25,6 +25,9 @@ pub const EDIT_LABEL: &str = "schematic.edit_hierarchical_label";
 pub const DELETE_LABEL: &str = "schematic.delete_hierarchical_label";
 /// Limit interface size independently of wire and symbol limits.
 pub const MAX_LABELS: usize = 64;
+/// The smallest sheet symbol body, 8 × 6 grid units (10.16 × 7.62 mm). Child pins can only
+/// raise this minimum; authored sizes below it are grown to it.
+pub const MIN_SHEET_SYMBOL_SIZE: Point = Point { x_nm: 8 * schematic::GRID_NM, y_nm: 6 * schematic::GRID_NM };
 
 /// Electrical direction, also used to arrange parent pins. It does not change connectivity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,12 +187,12 @@ pub struct SheetPin<'a> {
 impl Project {
     /// Preview a complete sheet rectangle without publishing state. Pins keep their IDs and
     /// stable vertical slots; right-side pins follow the new width. Refuse extents smaller
-    /// than the interface clearance or outside schematic bounds.
+    /// than [`Self::sheet_symbol_resize_min`] or outside schematic bounds.
     pub fn resized_sheet_symbol(&self, object: &str, at: Point, size: Point) -> Result<Self, CommandError> {
         let id = schematic::wiring::parse_id(object, "sheet-symbol-").ok_or_else(|| CommandError::InvalidParams("invalid sheet symbol ID".into()))?;
         let index =
             self.subsheets.iter().position(|s| s.id == id).ok_or_else(|| CommandError::NotFound("unknown sheet symbol on this sheet".into()))?;
-        let minimum = self.sheet_symbol_min_size(&self.subsheets[index]);
+        let minimum = self.sheet_symbol_resize_min(&self.subsheets[index]);
         if size.x_nm < minimum.x_nm || size.y_nm < minimum.y_nm {
             return Err(CommandError::InvalidParams("sheet size must leave room for its pins".into()));
         }
@@ -362,9 +365,11 @@ impl Project {
         })
     }
 
-    /// Minimum editable extent with clearance below all occupied pin slots.
+    /// Minimum extent with clearance below all occupied automatic pin slots and up to each moved
+    /// pin; a box smaller than its authored size grows to it. Resizes also keep moved pins off the
+    /// corners: see [`Self::sheet_symbol_resize_min`].
     pub fn sheet_symbol_min_size(&self, block: &SheetSymbol) -> Point {
-        let mut size = Point { x_nm: 8 * schematic::GRID_NM, y_nm: 6 * schematic::GRID_NM };
+        let mut size = MIN_SHEET_SYMBOL_SIZE;
         if let Some(child) = self.sheets.iter().find(|s| s.sheet_id == block.child) {
             for label in child.labels.iter() {
                 match label.parent_pin {
@@ -375,6 +380,27 @@ impl Project {
             }
         }
         size
+    }
+
+    /// Smallest extent a resize may give `block`: [`Self::sheet_symbol_min_size`], and a grid
+    /// step beyond each explicit pin that sits strictly inside its edge now, so a resize never
+    /// pushes a moved pin onto a corner, which `schematic.move_sheet_pin` refuses. The step is
+    /// capped at the current extent: an off-grid imported pin less than a step from its corner
+    /// never forces the box to grow, and a pin already on a corner keeps its place.
+    pub fn sheet_symbol_resize_min(&self, block: &SheetSymbol) -> Point {
+        let mut minimum = self.sheet_symbol_min_size(block);
+        let size = self.sheet_symbol_size(block);
+        let pins = self.sheets.iter().find(|s| s.sheet_id == block.child).into_iter().flat_map(|s| s.labels.iter().filter_map(|l| l.parent_pin));
+        for pin in pins {
+            let (extent, bound) = match pin.edge {
+                PinEdge::Top | PinEdge::Bottom => (size.x_nm, &mut minimum.x_nm),
+                PinEdge::Left | PinEdge::Right => (size.y_nm, &mut minimum.y_nm),
+            };
+            if pin.offset_nm < extent {
+                *bound = (*bound).max(pin.offset_nm.saturating_add(schematic::GRID_NM).min(extent));
+            }
+        }
+        minimum
     }
 
     /// Authored size or legacy defaults, grown as needed when child pins are added.
