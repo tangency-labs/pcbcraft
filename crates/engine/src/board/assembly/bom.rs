@@ -39,14 +39,14 @@ const VARIANT: Param = Param {
 pub(crate) const BOM_COMMAND: Command = Command {
     id: BOM,
     title: "List BOM",
-    summary: "List the project BOM. It is read from the schematic; no board is needed. Per part (default): one row per physical part not excluded from the BOM or the board, in natural reference order, with Value, Footprint (the package choice), Manufacturer, MPN, Datasheet, Description, Tolerance (only when a part states pcbcraft:tolerance), a column per custom field, DNP, Component ID and Quantity. Grouped: fitted parts with equal cells share a row with their references and quantity. A variant's fitted choices replace Base do-not-populate, and its field overrides and substituted parts replace the Base cells of those parts; a variant with substituted parts adds Substitution (mapping-compatible) and Electrical suitability (not verified) columns before DNP. Returns the column headers, rows of cell text, designator-prefix categories with counts and numeric subtotals, and grand totals without editing.",
+    summary: "List the project BOM. It is read from the schematic; no board is needed. Per part (default): one row per physical part not excluded from the BOM or the board, in natural reference order, with Value, Footprint (the package choice), Manufacturer, MPN, Datasheet, Description, Tolerance (only when a part states pcbcraft:tolerance), a column per custom field, DNP, Component ID and Quantity. Grouped: fitted parts with equal cells share a row with their references and quantity. A variant's fitted choices replace Base do-not-populate, and its field overrides and substituted parts replace the Base cells of those parts; a variant with substituted parts adds Substitution (mapping-compatible) and Electrical suitability (not verified) columns before DNP. Refused when the selected rows contain duplicate references. Returns the column headers, rows of cell text, designator-prefix categories with counts and numeric subtotals, and grand totals without editing.",
     params: &[GROUPED, VARIANT],
 };
 
 pub(crate) const EXPORT_COMMAND: Command = Command {
     id: EXPORT_BOM,
     title: "Export BOM",
-    summary: "Return the BOM table as one file. It edits nothing. Formats: csv (RFC 4180, CRLF, the same bytes as the board assembly export's BOM file), tsv, xlsx or html. Formula-like cells get a leading single quote in csv and tsv. Returns the suggested file name, its encoding (utf-8 text, or base64 for xlsx) and its contents; the caller writes the file.",
+    summary: "Return the BOM table as one file. It edits nothing. Formats: csv (RFC 4180, CRLF, the same bytes as the board assembly export's BOM file), tsv, xlsx or html. Formula-like cells get a leading single quote in csv and tsv. Refused when the selected output contains duplicate references. Returns the suggested file name, its encoding (utf-8 text, or base64 for xlsx) and its contents; the caller writes the file.",
     params: &[Param { name: "format", required: true, summary: "csv, tsv, xlsx or html", kind: ParamKind::BomFormat }, GROUPED, VARIANT],
 };
 
@@ -136,14 +136,14 @@ impl Session {
     /// exact same [`Grid`] that [`Self::export_bom`] serializes.
     pub fn bom_view(&self, params: &Value) -> Result<BomView, CommandError> {
         let (tables, grouped, _, variant) = self.bom_tables(params)?;
-        Ok(BomView::from_grid(self.revision, grouped, variant, tables.grid(grouped), tables.contents()))
+        Ok(BomView::from_grid(self.revision, grouped, variant, tables.grid(grouped)?, tables.contents()))
     }
 
     /// The BOM file `params` asks for: `format`, optional `grouped` and `variant`. An unknown
     /// variant, one with stale choices, or an unknown format is refused.
     pub fn export_bom(&self, params: &Value) -> Result<BomFile, CommandError> {
         let (tables, grouped, name, _) = self.bom_tables(params)?;
-        let grid = tables.grid(grouped);
+        let grid = tables.grid(grouped)?;
         grid.file(format!("{name}-{}", if grouped { "BOM_Grouped" } else { "BOM" }), params, 1)
     }
 
