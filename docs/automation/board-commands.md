@@ -353,7 +353,10 @@ and no rebind is an MCP tool error with readable text and
 the code is unchanged from earlier builds and `details.references` is the added key.
 Net references are `net_assignment` records with `{project, scope, net}` addresses;
 group references are `part_membership` records with `part_instance` addresses.
-Only authored assignments/memberships protect removal.
+The preview and `details.references` list only authored net assignments and
+part memberships. Board parallel run limits also block net class removal unless
+`rebind` updates them. A `clearance_to` entry in another class that names the
+source blocks removal even with `rebind`.
 Preview success/refusal preserves the snapshot and both history stacks;
 it queries references rather than simulating final edit validation. Both live and
 headless calls use the same coded failure contract. Only the engine's typed

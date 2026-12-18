@@ -687,8 +687,15 @@ pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Fa
     call_editor_with_package_commit(editor, request, || Ok(()))
 }
 
+/// Prepare the replacement before asking the host for permission to publish it.
+fn apply_group_rebind(session: &mut Session, params: &Value, authorize: impl FnOnce() -> Result<(), Failure>) -> Result<u64, Failure> {
+    let prepared = session.prepare_group_rebind(&params["params"])?.finish()?;
+    authorize()?;
+    Ok(session.commit_group_rebind(prepared)?)
+}
+
 /// Dispatch through the same live policy, letting the host authorize effectful package completion,
-/// bulk component edits and compact Board Setup Apply after preparation. Previews and no-ops do
+/// group rebinds, bulk component edits and compact Board Setup Apply after preparation. Previews and no-ops do
 /// not invoke the supplied authorization.
 pub fn call_editor_with_package_commit(
     editor: &mut dyn Editor,
@@ -782,9 +789,7 @@ pub(crate) fn call_editor_with_commit_limit(
             if pcbcraft_engine::part_groups::is_rebind(id, &params["params"]) {
                 check_deferred_version(id, params)?;
                 let session = editor.session();
-                let prepared = session.prepare_group_rebind(&params["params"])?.finish()?;
-                authorize()?;
-                let revision = session.commit_group_rebind(prepared)?;
+                let revision = apply_group_rebind(session, params, authorize)?;
                 return Ok(if params["inspect"].as_bool() == Some(false) { json!({"revision": revision}) } else { session.inspect() });
             }
             if id == pcbcraft_engine::part_instances::SET_FIELDS {
@@ -981,6 +986,22 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                 let result = editor.session().commit_package_completion(prepared).map_err(Failure::from);
                 timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(commit_start));
                 return result;
+            } else if pcbcraft_engine::part_groups::is_rebind(id, &params["params"]) {
+                let version = check_deferred_version(id, params);
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                version?;
+                let session = editor.session();
+                let exec_start = Instant::now();
+                let result = apply_group_rebind(session, params, authorize);
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start));
+                let revision = result?;
+                if params["inspect"] == false {
+                    return Ok(json!({"revision": revision}));
+                }
+                let inspect_start = Instant::now();
+                let value = session.inspect();
+                timing.post_edit_inspect_ns = timing.post_edit_inspect_ns.saturating_add(elapsed_ns(inspect_start));
+                return Ok(value);
             } else if id == pcbcraft_engine::part_instances::SET_FIELDS {
                 if let Err(error) = check_deferred_version(id, params) {
                     timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));

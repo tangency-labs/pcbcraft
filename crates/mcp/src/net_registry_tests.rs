@@ -402,20 +402,49 @@ fn part_group_removal_refusals_keep_structured_references_through_mcp() {
 #[test]
 fn live_rebind_denied_by_host_keeps_the_source() {
     use pcbcraft_engine::{error_codes::ErrorCode, part_groups as groups};
-    let mut session = circuit(2);
-    for name in ["First", "Second"] {
-        apply(&mut session, groups::CREATE, json!({"name":name}));
+    for timed in [false, true] {
+        for inspect in [false, true] {
+            let mut session = circuit(2);
+            for name in ["First", "Second", "Redo"] {
+                apply(&mut session, groups::CREATE, json!({"name":name}));
+            }
+            apply(&mut session, "edit.undo", json!({}));
+            let snapshot = session.snapshot().unwrap();
+            let ids = &snapshot.part_groups().groups;
+            let revision = session.revision();
+            let wire = json!({"method":"engine.execute","params":{"command":groups::REMOVE,"inspect":inspect,
+                "params":{"group":ids[0].id,"rebind":ids[1].id,"expected_revision":revision}}});
+            let mut editor = OpenEditor { session, blocked: false };
+            let run = |editor: &mut OpenEditor, grant: bool| {
+                let mut called = false;
+                let authorize = || {
+                    called = true;
+                    if grant { Ok(()) } else { Err(Failure::new(ErrorCode::Cancelled, "denied")) }
+                };
+                let result = if timed {
+                    crate::live::call_editor_with_package_commit_timed(editor, &wire, &mut crate::timing::EditorTiming::default(), authorize)
+                } else {
+                    crate::live::call_editor_with_package_commit(editor, &wire, authorize)
+                };
+                assert!(called);
+                result
+            };
+            let denied = run(&mut editor, false).unwrap_err();
+            assert_eq!(denied.message(), "denied");
+            assert_eq!(editor.session.revision(), revision);
+            assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
+            assert!(editor.session.available("edit.undo") && editor.session.available("edit.redo"));
+
+            let reply = run(&mut editor, true).unwrap();
+            assert_eq!(editor.session.revision(), revision + 1);
+            assert_eq!(reply, if inspect { editor.session.inspect() } else { json!({"revision":revision + 1}) });
+            assert_eq!(editor.session.snapshot().unwrap().part_groups().groups.len(), 1);
+            assert!(!editor.session.available("edit.redo"));
+            apply(&mut editor.session, "edit.undo", json!({}));
+            let restored = editor.session.snapshot().unwrap();
+            assert!(restored.part_groups().groups.iter().map(|group| group.id).eq(ids.iter().map(|group| group.id)));
+        }
     }
-    let snapshot = session.snapshot().unwrap();
-    let ids = &snapshot.part_groups().groups;
-    let revision = session.revision();
-    let wire = json!({"method":"engine.execute","params":{"command":groups::REMOVE,"inspect":false,
-        "params":{"group":ids[0].id,"rebind":ids[1].id,"expected_revision":revision}}});
-    let mut editor = OpenEditor { session, blocked: false };
-    let denied = crate::live::call_editor_with_package_commit(&mut editor, &wire, || Err(Failure::new(ErrorCode::Cancelled, "denied"))).unwrap_err();
-    assert_eq!(denied.message(), "denied");
-    assert_eq!(editor.session.revision(), revision);
-    assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
 }
 
 /// Exercise the production Remote, authenticated loopback framing, live adapter and final

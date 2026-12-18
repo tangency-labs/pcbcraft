@@ -241,8 +241,9 @@ newer version.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit
 adopts current folder/occurrence metadata atomically when needed; Undo restores
-the earlier snapshot. Removing the last class omits the catalog; a native save
-still writes `pcbcraft-project/68` and, for registered boards, `pcbcraft-instances/12`.
+the earlier snapshot. Untouched projects without classes retain their existing
+encoding. Removing the last class omits the catalog and selects the format
+needed by the remaining data.
 Canonical folder and `.pc` archive reopen/save preserve IDs, revisions and bytes.
 
 #301's [assignment contract](net-class-assignments.md) defines removal protection,
