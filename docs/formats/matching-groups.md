@@ -350,7 +350,7 @@ a pair member or `max_pair_skew_nm` as
 [`pcbcraft-board/93`](native-project-storage.md#matching-group-pair-members), unless
 another record needs a later format: a board with both kinds of member saves as `/93`,
 and one that also has a [hatched zone](native-project-storage.md#hatched-zones) as
-`/94`. Builds that only read earlier formats report a newer board file. `max_pair_skew_nm` is written after `tolerance` only when set,
+`/95`. Builds that only read earlier formats report a newer board file. `max_pair_skew_nm` is written after `tolerance` only when set,
 so groups without it keep their bytes. The reader applies the same rules as the
 commands, apart from those that check what an edit adds or depend on the pair
 records (`inactive_net`, `unknown_pad`, `pad_without_net`, `no_series_chain`,
