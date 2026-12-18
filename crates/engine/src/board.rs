@@ -85,6 +85,7 @@ pub mod setup;
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;
+pub mod spacing_tables;
 pub mod specctra;
 pub mod stitch;
 pub mod teardrop;
