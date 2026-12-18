@@ -426,6 +426,7 @@ fn save_in_place(session: &mut Session, write: &mut Save, params: &Value) -> Res
 pub struct ReadCopy {
     board: Box<CopyReader>,
     design: Option<Box<CopyReader>>,
+    original: Option<diff::design::SavedDesign>,
 }
 
 /// The reader behind [`ReadCopy`]: an absolute path in, a validated snapshot or a coded failure out.
@@ -434,11 +435,16 @@ type CopyReader = dyn Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Se
 impl ReadCopy {
     /// Wrap the host's reader. Nothing is read until an edit-scope session runs a comparison.
     pub fn new(read: impl Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static) -> Self {
-        Self { board: Box::new(read), design: None }
+        Self { board: Box::new(read), design: None, original: None }
     }
 
-    /// Supply the original decoded snapshot when the board reader migrates library addresses.
-    pub fn with_saved_design(mut self, read: impl Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static) -> Self {
+    /// Use saved addresses on both sides when the editor migrates library addresses.
+    pub fn with_saved_design(
+        mut self,
+        original: Option<diff::design::SavedDesign>,
+        read: impl Fn(&Path) -> Result<std::sync::Arc<Project>, Failure> + Send + 'static,
+    ) -> Self {
+        self.original = original;
         self.design = Some(Box::new(read));
         self
     }
@@ -519,7 +525,8 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
     let target = after.resolve_board(board).map_err(Failure::from)?;
     if command == COMPARE_DESIGN {
         let before = read.design.as_ref().unwrap_or(&read.board)(&path)?;
-        let report = diff::design::compare(&after, &before, target).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let report = diff::design::compare_saved(&after, &before, target, read.original.as_ref())
+            .map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         return Ok(json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report}));
     }
     let before = (read.board)(&path)?;

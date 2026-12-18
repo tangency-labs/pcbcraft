@@ -1,6 +1,9 @@
 //! Compare a board's accepted design with schematic intent and pinned footprint assets.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use serde::Serialize;
 
@@ -121,11 +124,39 @@ pub struct DesignDiff {
     pub library: Rows<LibraryChange>,
 }
 
+/// The accepted addresses on disk before an editor upgrade, tied to the exact upgraded
+/// baseline. Keep only the historical input and pins, not another whole project.
+pub struct SavedDesign {
+    opened: Arc<Baseline>,
+    original: Arc<Baseline>,
+    definitions: Definitions,
+}
+
+type Definitions = BTreeMap<crate::board::definition::Key, Arc<crate::board::definition::FootprintDefinition>>;
+
+impl SavedDesign {
+    /// Capture only if opening rewrote accepted input. A later board update publishes
+    /// a different baseline and must not inherit these historical addresses.
+    pub fn before_upgrade(saved: &Project, opened: &Project) -> Option<Self> {
+        let original = saved.board.baseline.as_ref()?;
+        let opened = opened.board.baseline.as_ref()?;
+        if Arc::ptr_eq(original, opened) || original == opened || original.source != opened.source {
+            return None;
+        }
+        Some(Self { opened: opened.clone(), original: original.clone(), definitions: saved.board.definitions.clone() })
+    }
+}
+
 /// Compare the addressed board's accepted input with current intent from another saved
 /// snapshot of the same project. A legacy board without accepted input is refused rather
 /// than silently treating its current schematic as the board's historical values or nets.
 /// No commands, capture IDs, filesystem I/O or document state changes are required.
 pub fn compare(board_revision: &Project, schematic: &Project, board: BoardTarget) -> Result<DesignDiff, String> {
+    compare_saved(board_revision, schematic, board, None)
+}
+
+/// Compare with the original saved pins when the session still holds the upgraded baseline.
+pub fn compare_saved(board_revision: &Project, schematic: &Project, board: BoardTarget, saved: Option<&SavedDesign>) -> Result<DesignDiff, String> {
     if board_revision.board_view(board).is_none() {
         return Err("the requested board is absent from the board revision".into());
     }
@@ -135,7 +166,11 @@ pub fn compare(board_revision: &Project, schematic: &Project, board: BoardTarget
     if schematic.board_target().is_some_and(|target| target != board) {
         return Err("the schematic revision has package intent for a different board".into());
     }
-    let accepted = board_revision.board.baseline.as_deref().ok_or("the board has no accepted schematic baseline to compare")?;
+    let live = board_revision.board.baseline.as_ref().ok_or("the board has no accepted schematic baseline to compare")?;
+    let (accepted, definitions) = match saved.filter(|saved| Arc::ptr_eq(live, &saved.opened)) {
+        Some(saved) => (&saved.original, &saved.definitions),
+        None => (live, &board_revision.board.definitions),
+    };
     let mut choices = Baseline::current_choices(schematic);
     choices.extend(schematic.schematic_packages.assignments.iter().map(|(&id, choice)| (id, Package::from_assignment(choice))));
     let desired = Baseline::logical_input(schematic, &choices, false);
@@ -218,7 +253,7 @@ pub fn compare(board_revision: &Project, schematic: &Project, board: BoardTarget
         uncertain,
         unresolved_board_part_instances: unresolved,
         connections,
-        library: library_changes(board_revision, schematic, accepted)?,
+        library: library_changes(definitions, schematic, accepted)?,
     })
 }
 
@@ -299,7 +334,7 @@ fn group_changes<'a, 'b: 'a>(groups: impl Iterator<Item = &'a Group<'b>>) -> Row
 
 /// Compare each distinct accepted real footprint pin against only the selected saved
 /// library. A newer pin is informational; a missing one is not a global library claim.
-fn library_changes(board: &Project, schematic: &Project, accepted: &Baseline) -> Result<Rows<LibraryChange>, String> {
+fn library_changes(board: &Definitions, schematic: &Project, accepted: &Baseline) -> Result<Rows<LibraryChange>, String> {
     let mut changes = Rows::default();
     let pins: BTreeSet<_> = accepted.package_keys().collect();
     let parts = schematic
@@ -328,7 +363,7 @@ fn library_changes(board: &Project, schematic: &Project, accepted: &Baseline) ->
         let selected = definitions.get(&key).copied();
         let exact_pin = match selected {
             None => ExactPin::Missing,
-            Some(definition) if Some(definition) != board.board.definitions.get(&key) => ExactPin::DifferentContent,
+            Some(definition) if Some(definition) != board.get(&key) => ExactPin::DifferentContent,
             Some(_) => ExactPin::Same,
         };
         let (library, footprint, board_revision) = key;

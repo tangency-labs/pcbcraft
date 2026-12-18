@@ -17,7 +17,7 @@ use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, ren
 use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, render_sheet};
 use pcbcraft_engine::{
     Project, SessionScope,
-    board::view::BoardTarget,
+    board::{diff::design::SavedDesign, view::BoardTarget},
     command_api::{self, COMMAND_API_VERSION},
     error_codes::ErrorCode,
     persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, prepare_opened},
@@ -636,6 +636,7 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
 struct Opened {
     project: Arc<Project>,
     saved: Option<(Arc<Project>, Baseline)>,
+    original: Option<SavedDesign>,
 }
 
 /// Validate a bounded native project before serving it. Read-only startup must not recover an
@@ -647,7 +648,7 @@ struct Opened {
 /// warrant a warning, but a failed stderr write must not prevent MCP startup.
 fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
     let opened = match scope {
-        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None }),
+        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None, original: None }),
         SessionScope::Edit => open_for_edit(path),
     }
     .map_err(|error| format!("could not open {}: {error}", path.display()))?;
@@ -672,8 +673,9 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
     let (read, baseline) = pcbcraft_storage::in_place::open(&path)?;
-    let project = prepare_opened(read)?;
-    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)) })
+    let project = prepare_opened(read.clone())?;
+    let original = SavedDesign::before_upgrade(&read, &project);
+    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)), original })
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
@@ -682,16 +684,16 @@ fn open_for_edit(path: &Path) -> Result<Opened, String> {
 /// reads saved addresses. Read-only sessions refuse all four commands as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
-    let (project, mut saved) = match opened {
-        Some(Opened { project, saved }) => (Some(project), saved),
-        None => (None, None),
+    let (project, mut saved, original) = match opened {
+        Some(Opened { project, saved, original }) => (Some(project), saved, original),
+        None => (None, None, None),
     };
     Headless::with_scope(scope, project)
         .with_save(Save::new(move |project| save_in_place(&mut saved, project)))
         .with_save_as(SaveAs::new(move |project, destination, encoding| {
             save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
         }))
-        .with_read_copy(ReadCopy::new(read_copy).with_saved_design(|path| {
+        .with_read_copy(ReadCopy::new(read_copy).with_saved_design(original, |path| {
             pcbcraft_storage::preview_saved(path)
                 .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not open {}: {error}", path.display())))
         }))
@@ -1153,6 +1155,7 @@ mod tests {
         )
         .unwrap();
         let id = base.project().unwrap().components().next().unwrap().id();
+        let unassigned = base.snapshot().unwrap();
         base.apply(
             ASSIGN_FOOTPRINT,
             &json!({"component":id,"library":"starter","definition":"led-0402","definition_revision":4,
@@ -1166,12 +1169,33 @@ mod tests {
         let bytes = pcbcraft_engine::persistence::encode_packed(base.snapshot().unwrap()).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let mut session = headless(SessionScope::Edit, Some(&path), Some(load_project(&path, SessionScope::Edit).unwrap()));
-        let request = json!({"command":"file.compare_design","params":{"path":path}});
-        let result = pcbcraft_mcp::call_tool(&mut session, "execute", &request, None);
-        assert_ne!(result["isError"], true, "{result}");
-        let report: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        let pin = &report["comparison"]["library"]["rows"][0];
-        assert_eq!(pin["library"], "basic-components");
+        let mut compare = |path: &Path| {
+            let request = json!({"command":"file.compare_design","params":{"path":path}});
+            let result = pcbcraft_mcp::call_tool(&mut session, "execute", &request, None);
+            assert_ne!(result["isError"], true, "{result}");
+            let report: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            report["comparison"].clone()
+        };
+        let same = compare(&path);
+        for category in ["components", "uncertain", "library"] {
+            assert_eq!(same[category]["total"], 0, "{same}");
+        }
+        let other = path.with_file_name("other.pc");
+        let symbol = base.project().unwrap().symbols()[0].id();
+        let value = base.project().unwrap().components().next().unwrap().value().to_owned();
+        base.apply(
+            pcbcraft_engine::SET_SYMBOL_FIELDS,
+            &json!({"symbol":symbol,"reference":"D99","value":value,"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        std::fs::write(&other, pcbcraft_engine::persistence::encode_packed(base.snapshot().unwrap()).unwrap()).unwrap();
+        let renamed = compare(&other);
+        assert_eq!(renamed["uncertain"]["total"], 0);
+        assert_eq!(renamed["components"]["rows"][0]["fields"], json!(["reference"]));
+        std::fs::write(&other, pcbcraft_engine::persistence::encode_packed(unassigned).unwrap()).unwrap();
+        let missing = compare(&other);
+        let pin = &missing["library"]["rows"][0];
+        assert_eq!(pin["library"], "starter");
         assert_eq!(pin["exact_pin"], "missing");
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }

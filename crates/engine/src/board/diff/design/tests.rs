@@ -287,6 +287,23 @@ fn independently_created_part_instances_are_not_matched_by_counter_or_reference(
     assert_eq!(report.components.rows.iter().filter(|row| row.after.is_none()).count(), 1);
 }
 
+/// Opening history must never mask a subsequent board acceptance in the same session.
+#[test]
+fn saved_addresses_follow_only_the_baseline_upgraded_on_open() {
+    let original = accepted_board().snapshot().unwrap();
+    let target = original.board_target().unwrap();
+    let mut opened = (*original).clone();
+    let baseline = Arc::make_mut(Arc::make_mut(&mut opened.board).baseline.as_mut().unwrap());
+    baseline.components.values_mut().next().unwrap().library = "renamed".into();
+    let saved = SavedDesign::before_upgrade(&original, &opened).unwrap();
+    let unchanged = compare_saved(&opened, &original, target, Some(&saved)).unwrap();
+    assert_eq!(unchanged.components.total, 0);
+    let baseline = Arc::make_mut(Arc::make_mut(&mut opened.board).baseline.as_mut().unwrap());
+    baseline.components.values_mut().next().unwrap().value = "33k".into();
+    let updated = compare_saved(&opened, &original, target, Some(&saved)).unwrap();
+    assert_eq!(updated.components.rows[0].fields, ["value", "symbol"]);
+}
+
 /// Preserve both candidates and the shared group even if only identity evidence changed.
 #[test]
 fn symbol_and_reference_change_is_uncertain_without_divergence() {
