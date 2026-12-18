@@ -26,10 +26,13 @@ impl Area {
         Ok((w, h, w.min(h)))
     }
 
-    /// Measure the nominal pad contour, independently of its placement and Gerber encoding.
-    /// Basic shapes use exact fixed-point integer formulas; analytic and polygonal shapes use
-    /// `pcbcraft_geometry::planar::Regions::area()`.
+    /// Resolved material takes precedence: pad-owned copper can extend even a basic shape
+    /// without changing its nominal dimensions. Otherwise use fixed-point basic formulas.
     pub(super) fn of(land: &PadLand) -> Result<Self, String> {
+        if let Some(regions) = land.analytic_material() {
+            let area = regions.area().map_err(|error| format!("Pad opening analytic area could not be resolved: {error}"))?;
+            return Self::from_nm2_f64(area.value_nm2);
+        }
         match &land.shape {
             PadShape::Rectangle => {
                 let (w, h, _) = Self::basic_dims(land)?;
@@ -49,17 +52,14 @@ impl Area {
                 Ok(Self(w * h * SCALE - diameter * diameter * (SCALE - PI)))
             }
             PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
-                let regions = land.analytic_material().ok_or_else(|| "Pad opening analytic material could not be resolved.".to_owned())?;
-                let area = regions.area().map_err(|error| format!("Pad opening analytic area could not be resolved: {error}"))?;
-                Self::from_nm2_f64(area.value_nm2)
+                Err("Pad opening analytic material could not be resolved.".to_owned())
             }
             PadShape::Polygon { .. } => {
-                let area = if let Some(regions) = land.analytic_material() {
-                    regions.area()
-                } else {
-                    land.contour().planar_region(|point| [point.x_nm, point.y_nm], 0).and_then(|regions| regions.area())
-                }
-                .map_err(|error| format!("Pad polygon area could not be resolved: {error}"))?;
+                let area = land
+                    .contour()
+                    .planar_region(|point| [point.x_nm, point.y_nm], 0)
+                    .and_then(|regions| regions.area())
+                    .map_err(|error| format!("Pad polygon area could not be resolved: {error}"))?;
                 Self::from_nm2_f64(area.value_nm2)
             }
         }

@@ -112,6 +112,9 @@ struct ProvenanceContext<'a> {
 }
 
 fn resolve_provenance(resolved: &ResolvedOpenings<'_>, paste: bool, ctx: &ProvenanceContext<'_>) -> Provenance {
+    if ctx.copper_land.is_none() {
+        return Provenance { mode: None, source: None, applicable: false };
+    }
     let effective_stack = ctx.board_override.or(ctx.default_pad).and_then(|pad| pad.pad_stack.as_deref());
     let default_stack = ctx.default_pad.and_then(|pad| pad.pad_stack.as_deref());
 
@@ -131,7 +134,7 @@ fn resolve_provenance(resolved: &ResolvedOpenings<'_>, paste: bool, ctx: &Proven
         return Provenance { mode: Some(mode), source: Some(if from_override { "board_override" } else { "pad_stack" }), applicable: true };
     }
 
-    if ctx.copper_land.is_none() || (paste && ctx.through_hole) {
+    if paste && ctx.through_hole {
         return Provenance { mode: None, source: None, applicable: false };
     }
 
@@ -208,7 +211,8 @@ impl Session {
             Side::Front => front,
             Side::Back => back,
         };
-        let copper_land = copper_layer.and_then(|layer| pad.aperture_copper_land_on(layer));
+        // Coverage includes pad-owned copper artwork; inherited apertures still use the base land.
+        let copper_land = copper_layer.and_then(|layer| pad.copper_land_on(layer));
         let definition = project.board.definition_for(placement);
         let default_pad = definition.and_then(|definition| definition.pads.iter().find(|candidate| candidate.number == number));
         let board_override = placement.pad_overrides.get(number);
@@ -291,6 +295,43 @@ mod tests {
         (s, board.board, footprint)
     }
 
+    #[test]
+    fn coverage_includes_pad_owned_copper_without_enlarging_default_paste() {
+        use crate::{
+            board::user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+            library_graphics::{Fill, Geometry, Graphic},
+        };
+
+        let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+        definition.library = "coverage-fixture".into();
+        definition.id = "extended-land".into();
+        definition.format = crate::board::definition::USER_ARTWORK_FORMAT.into();
+        let pad = &mut definition.pads[0];
+        pad.width_nm = 1_000_000;
+        pad.height_nm = 1_000_000;
+        pad.shape = PadShape::Rectangle;
+        pad.corner_radius_nm = 0;
+        let Point { x_nm, y_nm } = pad.center;
+        // Overlap half the square and extend one full square beyond its edge.
+        definition.layer_artwork.push(Artwork::Shape {
+            layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+            shape: Graphic {
+                geometry: Geometry::Rectangle {
+                    min: Point { x_nm: x_nm - 1_500_000, y_nm: y_nm - 500_000 },
+                    max: Point { x_nm, y_nm: y_nm + 500_000 },
+                },
+                stroke_nm: 0,
+                fill: Fill::Solid,
+            },
+        });
+        let (mut s, board, footprint) = session_with_definition(definition, 2);
+        let result = s.execute(INSPECT_PAD_OPENINGS, &json!({"board":board,"target":{"footprint":footprint,"pad":"1"},"side":"front"})).unwrap();
+        let report = &result["openings"];
+        assert_eq!(report["paste"]["mode"], "default");
+        assert_eq!(report["paste"]["area_nm2"], 1_000_000_000_000u64);
+        assert_eq!(report["paste_coverage_ppm"], 500_000);
+    }
+
     /// An invalid derived process aperture (`pad.aperture_error()`) surfaces as `Unavailable`
     /// rather than silently returning an empty opening.
     #[test]
@@ -356,7 +397,11 @@ mod tests {
         smd.corner_radius_nm = 0;
         smd.copper = CopperBinding::ComponentSide;
         smd.drill_nm = None;
-        smd.pad_stack = None;
+        smd.pad_stack = Some(Box::new(PadStack {
+            opposite_mask: Some(LayerFeature::Omitted),
+            opposite_paste: Some(LayerFeature::Omitted),
+            ..PadStack::default()
+        }));
         smd.process = Some(Process { paste_margin_nm: Some(-300_000), ..Process::default() });
         definition.pads.push(smd);
 
@@ -395,12 +440,11 @@ mod tests {
         assert_eq!(p3["paste"]["area_nm2"], 0);
         assert_eq!(p3["paste_coverage_ppm"], 0);
 
-        // Pad 3 on back side (no copper land): both mask and paste N/A.
+        // Explicit omissions on a copperless side are still not applicable.
         let p3_back = inspect("3", "back");
-        assert!(p3_back["mask"]["mode"].is_null());
-        assert!(p3_back["mask"]["source"].is_null());
-        assert!(p3_back["paste"]["mode"].is_null());
-        assert!(p3_back["paste"]["source"].is_null());
+        for kind in ["mask", "paste"] {
+            assert_eq!(p3_back[kind], json!({"mode":null,"source":null,"openings":[],"area_nm2":0}));
+        }
         assert!(p3_back["paste_coverage_ppm"].is_null());
     }
 

@@ -142,7 +142,10 @@ Gerber fabrication output.
 `openings.paste_coverage_ppm` reports paste opening area as integer parts per
 million of the resolved copper land area on that side (`1_000_000` is 100%,
 uncapped for positive expansion, `0` when paste is omitted or closed, and `null`
-when paste does not apply or no copper land exists on that side). Areas use exact
+when paste does not apply or no copper land exists on that side). Connected
+pad-owned copper artwork counts toward the land area without enlarging inherited
+openings. On a copperless side, `mode` and `source` are `null` even for explicit
+omissions. Areas use exact
 analytic contours across all pad shapes before rounding, and reflect pad-derived
 openings before Gerber grid quantization; separate authored mask/paste artwork is
 not included.
