@@ -3405,10 +3405,12 @@ fn drc_drops_displayed_and_pending_findings_after_edits() {
     assert!(view.drc.markers(view.target, &h.state().session).is_empty());
     assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
     assert!(h.query_by_label_contains("DRC 2 issues").is_none());
-    assert!(h.query_by_label_contains("Board changed; check discarded").is_some());
+    // Poll runs at frame end; render the resulting notice before interacting with the card.
+    h.step();
+    assert!(h.get_all_by_label_contains("Board changed; check discarded").next().is_some());
     click(&mut h, "Run again");
     finish_drc(&mut h);
-    assert!(h.query_by_label_contains(&format!("Revision {edited}")).is_some());
+    assert!(h.get_all_by_label_contains(&format!("Revision {edited}")).next().is_some());
     let board = h.state().views.active.board.target;
     assert!(!h.state().views.active.board.drc.markers(board, &h.state().session).is_empty(), "open findings mark the canvas");
     click(&mut h, "Close");
@@ -3482,7 +3484,7 @@ fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
     assert_eq!(state(&h), before, "selecting a finding edits nothing");
 
     add_track(&mut h, Point { x_nm: 2_540_000, y_nm: 2_540_000 }, Point { x_nm: 7_620_000, y_nm: 2_540_000 });
-    assert!(h.query_by_label_contains("out of date").is_some());
+    assert!(h.state().views.active.board.drc.report().is_none());
     h.state_mut().views.active.camera.center_on(far);
     h.run();
     let camera = |h: &Harness<'_, PcbApp>| (h.state().views.active.camera.center(), h.state().views.active.camera.zoom());
