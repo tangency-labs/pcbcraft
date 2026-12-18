@@ -306,7 +306,10 @@ fn compact_cursor_rejects_a_rank_tie_reordered_across_the_page_boundary() {
     let result = &reply["structuredContent"];
     assert_eq!(result["catalog_revision"], catalog.revision());
     assert_eq!(result["catalog_changed"], true);
-    assert!(result["message"].as_str().unwrap().contains("first page"));
+    let message = result["message"].as_str().unwrap();
+    assert!(message.contains("first page"));
+    assert!(message.contains("cursor"));
+    assert!(message.contains("if_none_match"));
     assert!(result.get("commands").is_none());
     assert!(size(&reply) <= COMPACT_LIST_BUDGET);
 }

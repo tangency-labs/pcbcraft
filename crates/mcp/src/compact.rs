@@ -108,7 +108,7 @@ pub(crate) fn continuation(catalog: &Catalog, scope: Option<SessionScope>, admit
     }
     let commands = ranked(catalog, admits, allowed_only);
     if revision != catalog.revision() || saved_scope.as_deref() != scope.map(SessionScope::as_str) || order != order_digest(&commands) {
-        let changed = json!({"catalog_changed": true, "catalog_revision": catalog.revision(), "message": "Catalog, command order or scope changed; restart from the first page without a cursor."});
+        let changed = json!({"catalog_changed": true, "catalog_revision": catalog.revision(), "message": "Catalog, command order or scope changed; omit both `cursor` and `if_none_match` to restart from the first page."});
         return json!({"content": [{"type": "text", "text": changed.to_string()}], "structuredContent": changed});
     }
     if offset >= commands.len() {
