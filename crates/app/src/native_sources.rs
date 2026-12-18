@@ -409,14 +409,14 @@ impl Sources {
             #[cfg(not(target_arch = "wasm32"))]
             let preserve = active.is_some();
             #[cfg(not(target_arch = "wasm32"))]
-            if preserve && let Some(job) = &self.job {
-                if !self.registered.iter().any(|r| r.source == job.source)
-                    && let Some(old) = self.git.latest_attempt.replace(job.source.clone())
-                    && old != job.source
-                    && !self.registered.iter().any(|r| r.source == old)
-                {
-                    self.statuses.remove(&old);
-                }
+            if preserve
+                && let Some(job) = &self.job
+                && !self.registered.iter().any(|r| r.source == job.source)
+                && let Some(old) = self.git.latest_attempt.replace(job.source.clone())
+                && old != job.source
+                && !self.registered.iter().any(|r| r.source == old)
+            {
+                self.statuses.remove(&old);
             }
             #[cfg(target_arch = "wasm32")]
             let preserve = false;
