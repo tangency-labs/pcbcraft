@@ -21,6 +21,7 @@ pub mod fabrication;
 pub mod fill;
 pub(crate) mod footprint_delta;
 pub mod geometry;
+pub mod height;
 pub mod identity;
 mod library_migration;
 #[cfg(test)]
