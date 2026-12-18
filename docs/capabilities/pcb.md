@@ -125,6 +125,13 @@
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
+- `pcb.census` counts footprints, pads, tracks, vias, drawings and zones without editing the board.
+  Layer counts cover pads, tracks, vias, drawings and zones; net counts cover pads, tracks, vias
+  and zones. `by_net` contains only resolved names, including a literal `no net`; `unresolved`
+  counts objects with no unambiguous name. Track and via nets ignore poured copper.
+  Lock counts cover footprints, tracks and vias.
+  SHA-256 digests cover footprint, track, via, drawing and zone records, not individual pads,
+  pour keepouts, fill results or board settings. Arc tracks and via teardrops are unsupported.
 - `pcb.calculate_impedance` is read-only. To resolve Dk from the board stackup, supply
   `selector.report_index` or conditions such as `selector.frequency_hz` to select one pinned report,
   even when only one report contains Dk. An empty `selector` object selects nothing. Omit unused
