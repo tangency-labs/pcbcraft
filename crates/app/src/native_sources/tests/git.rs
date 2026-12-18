@@ -49,6 +49,15 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
+    let assessment = remote.join("native/lifecycle-assertions/assessment.json");
+    fs::create_dir_all(assessment.parent().unwrap()).unwrap();
+    let mut assertion = json!({
+        "format":"pcbcraft-lifecycle-assertion/1", "address":{"library":"parts-demo","id":"assessment","revision":1},
+        "target":{"library":"parts-demo","kind":"symbol","id":"resistor","revision":1},
+        "scheme":{"library":"parts-demo","id":"review","revision":1},
+        "state":"draft","reason":"Awaiting review","provenance":{"publisher":"Demo"}
+    });
+    fs::write(&assessment, assertion.to_string()).unwrap();
     let one = revision(&remote, None);
     git(&remote, &["update-ref", "refs/tags/release", &one], "");
     let selection = Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
@@ -121,6 +130,7 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
     assert!(acquire(selection.clone(), Some(&initial)).unwrap_err().contains("Conflicting"));
     record["revision"] = json!(2);
     fs::write(&part, record.to_string()).unwrap();
+    fs::remove_file(&assessment).unwrap();
     let two = revision(&remote, Some(&conflict));
     git(&remote, &["update-ref", "refs/tags/release", &two], "");
     assert!(acquire(tag, Some(&release)).unwrap_err().contains("tag moved"));
@@ -130,6 +140,11 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
     assert_eq!(session.libraries().search("Second resistor", Some(Kind::Part)).len(), 1);
     // Simulate restart from the personal locator alone. Revision one was omitted from two.
     let restored = serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+    assertion["reason"] = json!("Changed without a new revision");
+    fs::write(&assessment, assertion.to_string()).unwrap();
+    revision(&remote, Some(&two));
+    assert!(acquire(selection.clone(), Some(&restored)).unwrap_err().contains("Conflicting Git lifecycle assertion"));
+    fs::remove_file(&assessment).unwrap();
     record["revision"] = json!(1);
     fs::write(&part, record.to_string()).unwrap();
     revision(&remote, Some(&two));
@@ -166,7 +181,7 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
 }
 
 #[test]
-fn offline_restore_retries_dependent_after_refreshed_symbol_provider() {
+fn offline_restore_resolves_mutually_dependent_registrations() {
     let root = tempfile::tempdir().unwrap();
     let remote = root.path().join("upstream");
     let cache = root.path().join("snapshots");
@@ -184,7 +199,7 @@ fn offline_restore_retries_dependent_after_refreshed_symbol_provider() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
-    revision(&remote, None);
+    let one = revision(&remote, None);
     let acquire = |name: &str, last| {
         let selection =
             Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: format!("native/{name}") };
@@ -192,7 +207,18 @@ fn offline_restore_retries_dependent_after_refreshed_symbol_provider() {
     };
     let provider = acquire("provider", None);
     let dependent = acquire("dependent", None);
+    let mut live = PcbApp::default();
+    live.session.install_library_source("provider", Arc::new(provider.reopen(&cache).unwrap())).unwrap();
+    live.session.install_library_source("dependent", Arc::new(dependent.reopen(&cache).unwrap())).unwrap();
+    let mut part: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/parts/resistor.json")).unwrap();
+    part["id"] = json!("additional");
+    part["name"] = json!("Additional resistor");
+    let parts = remote.join("native/provider/parts");
+    fs::create_dir_all(&parts).unwrap();
+    fs::write(parts.join("additional.json"), part.to_string()).unwrap();
+    revision(&remote, Some(&one));
     let refreshed = acquire("provider", Some(&provider));
+    live.session.install_library_source("provider", Arc::new(refreshed.reopen(&cache).unwrap())).unwrap();
     fs::remove_dir_all(remote).unwrap();
     let mut manager = Sources::default();
     for (name, snapshot) in [("dependent", dependent), ("provider", refreshed)] {
@@ -214,7 +240,44 @@ fn offline_restore_retries_dependent_after_refreshed_symbol_provider() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert_eq!(manager.statuses["dependent"], "Available");
+    assert_eq!(manager.statuses["provider"], "Available");
+    assert_eq!(app.session.libraries().search("Additional resistor", Some(Kind::Part)).len(), 1);
     assert_eq!(app.session.libraries().search("Generic resistor", Some(Kind::Part)).len(), 1);
+}
+
+#[test]
+fn git_inspection_retains_only_latest_unregistered_failure() {
+    let mut app = PcbApp::default();
+    let manager = &mut app.library_sources;
+    let ctx = egui::Context::default();
+    manager.registered.push(Registration { source: "saved".into(), path: "git-snapshot:old".into(), name: "Demo".into(), writable: false });
+    manager.statuses.insert("saved".into(), "Available".into());
+    manager.statuses.insert("folder".into(), "Unrelated".into());
+    for n in 0..64 {
+        let source = manager.next_source(&app.session);
+        let (send, receive) = mpsc::channel();
+        manager.git.active = Some(Arc::default());
+        manager.statuses.insert(source.clone(), "Fetching".into());
+        manager.job = Some(Job {
+            generation: app.session.libraries().generation(),
+            installing: false,
+            source: source.clone(),
+            previous_status: None,
+            receive,
+            picked: None,
+            empty: None,
+        });
+        if n % 2 == 0 {
+            send.send(Err("x".repeat(2048))).unwrap();
+        }
+        drop(send);
+        manager.poll(&mut app.session, &ctx);
+        let inspection = manager.git_status();
+        assert_eq!(inspection["sources"].as_object().unwrap().len(), 2);
+        assert_eq!(inspection["sources"]["saved"], "Available");
+        assert!(inspection["sources"][&source].as_str().unwrap().len() <= 512);
+        assert_eq!(manager.statuses.len(), 3);
+    }
 }
 
 /// The last good catalog survives a transport error and cancellation after the

@@ -765,6 +765,34 @@ impl NativeSource {
         Ok(history.into_iter().collect())
     }
 
+    /// Lifecycle addresses have their own namespace, independent of definition keys.
+    pub fn git_assertion_history(&self, previous: Vec<(Reference, String)>) -> Result<Vec<(Reference, String)>, String> {
+        if previous.len() > MAX_FILES {
+            return Err("Git assertion history limit reached".into());
+        }
+        let mut history = BTreeMap::new();
+        for (address, digest) in previous {
+            address.validate()?;
+            if address.library != self.library
+                || digest.len() != 64
+                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                || history.insert(address, digest).is_some()
+            {
+                return Err("Invalid Git assertion history".into());
+            }
+        }
+        for (_, assertion) in &self.assertions {
+            let digest = assertion.digest()?;
+            if history.entry(assertion.address.clone()).or_insert_with(|| digest.clone()) != &digest {
+                return Err("Conflicting Git lifecycle assertion; publish a new revision".into());
+            }
+            if history.len() > MAX_FILES {
+                return Err("Git assertion history limit reached".into());
+            }
+        }
+        Ok(history.into_iter().collect())
+    }
+
     /// Stable manifest identity, including for sources with no valid item documents.
     pub fn library(&self) -> &str {
         &self.library
@@ -1477,24 +1505,29 @@ impl Catalog {
         if source.git.is_some() {
             let mut candidate = self.clone();
             candidate.install_inner(id, source.clone())?;
-            for item in &source.items {
-                if candidate.conflicting(&item.key) {
-                    return Err(CommandError::InvalidParams("Conflicting Git revision".into()));
-                }
-                if let Some(part) = item.part() {
-                    candidate.resolve_part(&part.reference()).map_err(CommandError::InvalidParams)?;
-                }
-                if let Some(record) = item.manufacturer_part() {
-                    candidate.manufacturer_part(&record.reference()).map_err(CommandError::InvalidParams)?;
-                }
-            }
-            if source.assertions.iter().any(|(_, a)| candidate.assertion_conflicts.contains(&a.address)) {
-                return Err(CommandError::InvalidParams("Conflicting Git lifecycle assertion".into()));
-            }
+            candidate.validate_git(&source)?;
             *self = candidate;
             return Ok(());
         }
         self.install_inner(id, source)
+    }
+
+    fn validate_git(&self, source: &NativeSource) -> Result<(), CommandError> {
+        for item in &source.items {
+            if self.conflicting(&item.key) {
+                return Err(CommandError::InvalidParams("Conflicting Git revision".into()));
+            }
+            if let Some(part) = item.part() {
+                self.resolve_part(&part.reference()).map_err(CommandError::InvalidParams)?;
+            }
+            if let Some(record) = item.manufacturer_part() {
+                self.manufacturer_part(&record.reference()).map_err(CommandError::InvalidParams)?;
+            }
+        }
+        if source.assertions.iter().any(|(_, a)| self.assertion_conflicts.contains(&a.address)) {
+            return Err(CommandError::InvalidParams("Conflicting Git lifecycle assertion".into()));
+        }
+        Ok(())
     }
 
     fn install_inner(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
@@ -1827,6 +1860,36 @@ impl Session {
     /// as library.load_source. This never changes project revision, dirty state or undo history.
     pub fn install_library_source(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         Arc::make_mut(&mut self.libraries).install(id, source)
+    }
+
+    /// Resolve mutually dependent offline registrations against one staged index. Discard invalid
+    /// sources and rebuild until every remaining dependency resolves without the discarded ones.
+    pub fn restore_git_sources(&mut self, mut pending: BTreeMap<String, Arc<NativeSource>>) -> BTreeMap<String, String> {
+        let mut errors = BTreeMap::new();
+        while !pending.is_empty() {
+            let mut candidate = (*self.libraries).clone();
+            for (id, source) in &pending {
+                if source.git.is_none() {
+                    errors.insert(id.clone(), "Not a Git snapshot".into());
+                } else if let Err(error) = candidate.install_inner(id, source.clone()) {
+                    errors.insert(id.clone(), error.to_string());
+                }
+            }
+            for (id, source) in &pending {
+                if !errors.contains_key(id)
+                    && let Err(error) = candidate.validate_git(source)
+                {
+                    errors.insert(id.clone(), error.to_string());
+                }
+            }
+            let count = pending.len();
+            pending.retain(|id, _| !errors.contains_key(id));
+            if pending.len() == count {
+                self.libraries = Arc::new(candidate);
+                break;
+            }
+        }
+        errors
     }
 
     /// Override the catalog's total-data budget, so host tests can reach it without loading a GiB.

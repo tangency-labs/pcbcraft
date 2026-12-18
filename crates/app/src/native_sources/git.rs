@@ -14,6 +14,7 @@ pub(crate) struct State {
     #[cfg(test)]
     pub(super) test_cache: Option<std::path::PathBuf>,
     pub(super) active: Option<Arc<Progress>>,
+    pub(super) latest_attempt: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -43,7 +44,17 @@ pub(super) fn reopen(text: &str, root: Result<std::path::PathBuf, String>) -> Lo
 
 impl Sources {
     pub(crate) fn git_status(&self) -> serde_json::Value {
-        json!({"progress":self.git.active.as_ref().and_then(|p|p.stage.lock().ok().map(|s|s.clone())), "sources":self.statuses})
+        let active = self.git.active.as_ref();
+        let ids = self
+            .registered
+            .iter()
+            .filter(|r| r.path.starts_with(PREFIX))
+            .map(|r| &r.source)
+            .chain(self.git.latest_attempt.iter())
+            .chain(active.and(self.job.as_ref()).map(|job| &job.source));
+        let sources: std::collections::BTreeMap<_, _> =
+            ids.filter_map(|id| self.statuses.get(id).map(|text| (id, text.chars().take(512).collect::<String>()))).collect();
+        json!({"progress":active.and_then(|p|p.stage.lock().ok().map(|s|s.clone())), "sources":sources})
     }
 
     pub(crate) fn cancel_git(&self) -> Result<(), String> {

@@ -4,7 +4,18 @@ use super::*;
 use pcbcraft_engine::library::sources::{GitOrigin, Key};
 use process_wrap::std::CommandWrap;
 
-type History = Vec<(Key, String)>;
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct History {
+    items: Vec<(Key, String)>,
+    assertions: Vec<(pcbcraft_engine::library::parts::Reference, String)>,
+}
+
+impl History {
+    fn extend(self, source: &NativeSource) -> Result<Self, String> {
+        Ok(Self { items: source.git_history(self.items)?, assertions: source.git_assertion_history(self.assertions)? })
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -93,7 +104,11 @@ impl Snapshot {
         }
         let cached: Cached = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let source = self.decode(&cached.documents)?;
-        if cached.history.len() > MAX_FILES || source.git_history(cached.history.clone())? != cached.history {
+        if cached.history.items.len() > MAX_FILES
+            || cached.history.assertions.len() > MAX_FILES
+            || source.git_history(cached.history.items.clone())? != cached.history.items
+            || source.git_assertion_history(cached.history.assertions.clone())? != cached.history.assertions
+        {
             return Err("Invalid Git revision history".into());
         }
         Ok((source, cached.history))
@@ -307,9 +322,9 @@ pub fn fetch(
         }
         history
     } else {
-        Vec::new()
+        History::default()
     };
-    let cached = Cached { documents: docs, history: source.git_history(history)? };
+    let cached = Cached { documents: docs, history: history.extend(&source)? };
     let bytes = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_SOURCE_BYTES * 2 {
         return Err("Git snapshot exceeds cache limit".into());
