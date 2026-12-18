@@ -5574,6 +5574,7 @@ fn reusable_block_commands_are_headless_only() {
     let preview = headless.call("engine.execute", plan.clone()).unwrap();
     assert_eq!(preview["block_preview"]["references"], json!(["R2"]));
     assert_eq!(preview["block_preview"]["name"], json!("Spare resistor"));
+    assert!(preview["block_preview"].get("electrical").is_none());
     assert_eq!(preview["revision"], revision);
     let mut insert = plan.clone();
     insert["params"]["dry_run"] = json!(false);
