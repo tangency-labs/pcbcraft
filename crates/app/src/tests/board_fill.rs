@@ -40,6 +40,83 @@ pub(crate) fn board() -> Harness<'static, PcbApp> {
     h
 }
 
+/// The read command and live selection agree even with an asynchronous pour, and the
+/// highlight alone leaves selection untouched. Neither path changes authored bytes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connectivity_selection_includes_pad_two_tracks_via_and_pour() {
+    let mut h = board();
+    let ctx = h.ctx.clone();
+    let project = h.state().session.snapshot().unwrap();
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let zone = &view.zones()[0];
+    let footprint = view.footprints().next().unwrap();
+    let start = footprint.pads.iter().find(|pad| pad.number == "2").unwrap().center;
+    let via = Point { y_nm: start.y_nm + 2_000_000, ..start };
+    let end = Point { x_nm: via.x_nm + 2_000_000, ..via };
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":zone.layers[0],"points":[start,via,end],"width_nm":250_000,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":via,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    let app = h.state_mut();
+    let before = encode_documents(app.session.snapshot().unwrap()).unwrap();
+    let revision = app.session.revision();
+    let opening = app.session.history_root_revision();
+    let id = app.views.active.id();
+    let pad = json!({"kind":"pad","footprint":footprint.id,"pad":"2"});
+    let resolve = |target: Value| json!({"board":view.target.board,"expected_revision":revision,"target":target});
+    let command = |target: Value| json!({"view":id.0,"expected_revision":revision,"history_root_revision":opening,"target":target});
+    let read = pcbcraft_engine::board::connectivity_selection::RESOLVE;
+    let result = app.session.execute(read, &resolve(pad.clone())).unwrap();
+    assert_eq!(result["pads"].as_array().unwrap().len(), 2);
+    assert_eq!(result["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(result["vias"].as_array().unwrap().len(), 1);
+    assert_eq!(result["zones"], json!([zone.id]));
+    let net = json!({"kind":"net","index":result["membership"]});
+    for target in [
+        net.clone(),
+        json!({"kind":"copper","id":zone.id}),
+        json!({"kind":"copper","id":result["vias"][0]}),
+        json!({"kind":"copper","id":result["tracks"][0]}),
+    ] {
+        assert_eq!(app.session.execute(read, &resolve(target)).unwrap(), result);
+    }
+    let previous = crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap());
+    app.run_window_command(&ctx, "view.highlight_net", &command(json!({"kind":"copper","id":zone.id}))).unwrap();
+    assert_eq!(crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()), previous);
+    let layer = view.layers().into_iter().find(|layer| layer.id == zone.layers[0]).unwrap();
+    let ink = pcbcraft_chrome::board::copper_emphasis(app.board_appearance.color(view, &layer), Some(true)).gamma_multiply(0.32);
+    h.run();
+    assert!(
+        h.output().shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == ink))
+        )
+    );
+    h.state_mut().run_window_command(&ctx, "view.select_connectivity", &command(net)).unwrap();
+    h.run();
+    let app = h.state_mut();
+    let items = crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap());
+    assert_eq!(json!(items.tracks), result["tracks"]);
+    assert_eq!(json!(items.vias), result["vias"]);
+    assert_eq!(json!(items.zones), result["zones"]);
+    assert!(items.footprints.is_empty());
+    assert_eq!(app.views.active.inspection.len(), 2);
+    let mut stale = command(pad);
+    stale["expected_revision"] = json!(revision - 1);
+    assert!(app.run_window_command(&ctx, "view.select_connectivity", &stale).is_err());
+    assert_eq!(items, crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()));
+    let isolated = json!({"kind":"pad","footprint":footprint.id,"pad":"1"});
+    app.run_window_command(&ctx, "view.select_connectivity", &command(isolated)).unwrap();
+    assert_eq!(app.views.active.inspection.len(), 1);
+    assert!(crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()).is_empty());
+    assert_eq!(app.session.revision(), revision);
+    assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), before);
+}
+
 #[test]
 fn automatic_fill_updates_real_canvas_and_ratsnest_without_an_authored_edit() {
     let mut h = board();

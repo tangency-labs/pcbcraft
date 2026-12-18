@@ -508,11 +508,25 @@ current `expected_revision`, and a `target` from the addressed document.
 A schematic target is `{"kind":"wire","wire":"wire-5"}` or
 `{"kind":"net","index":0}` using the sheet's inspected net order. A PCB
 target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
-`{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
+`{"kind":"copper","id":"<track, arc, via or zone UUID>"}`. Use `{"kind":"clear"}`
 to clear the probe. `inspect_editor.views[].highlighted_net` reports the
 source view, display name, and counterpart state for panes showing the net.
 The command uses the same probe handler and **Follow selection** preference as
 the canvas. It preserves zoom, focus, edit selection, revision and history.
+
+Use `pcb.resolve_connectivity` in the CLI, headless MCP or live editor with
+`board`, `expected_revision` and a PCB `target` as above, or `{"kind":"net","index":0}`
+using the board membership index, not schematic net order. It returns `board`,
+`revision`, `membership`, qualified `pads` and UUID arrays `tracks`, `arcs`, `vias`
+and `zones`. It uses authored copper contacts and active zone assignments, not
+cached fill geometry or net names. Unassigned pads return only themselves;
+ambiguous or unassigned copper is refused. Export these results without editing.
+To replace a live PCB pane's selection instead, use `view.select_connectivity`
+with `view`, `target`, `expected_revision` and `history_root_revision`. Pads are
+inspection targets, not whole-footprint edit selections. `inspect_editor` reports
+`inspection_selection` and `board.edit_selection` per view. Show the required
+copper layers and enable the corresponding edit filters, including locked items
+when needed, or the action refuses rather than selecting a partial set.
 
 Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason. The exceptions are

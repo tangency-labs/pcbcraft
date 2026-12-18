@@ -165,15 +165,22 @@ impl crate::PcbApp {
         }
         let view = self.views.view_mut(id).ok_or("The source pane is unavailable.")?;
         let board = view.board.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("Board unavailable.")?;
-        let selection = board.resolve_connectivity(target)?;
-        let mut copper = crate::board_clipboard::copper(&selection.items);
-        if !view.filters.include_locked {
-            let count = copper.len();
-            view.filters.retain_unlocked_copper(board, &mut copper);
-            if count != copper.len() {
-                return Err("Enable locked items in selection filters to select this net.".into());
-            }
+        let mut selection = board.resolve_connectivity(target)?;
+        // The next canvas frame prunes hidden or excluded edit targets. Never publish a
+        // transient full selection that would silently become a partial one on repaint.
+        let items = &mut selection.items;
+        let hidden = |layer: &uuid::Uuid| view.board.hidden_layers.contains(&layer.to_string());
+        if !view.filters.retain_board(board, items).is_empty()
+            || (!view.filters.tracks && !items.arcs.is_empty())
+            || board.tracks().iter().any(|track| items.tracks.contains(&track.id) && hidden(&track.layer))
+            || board.arc_tracks().iter().any(|arc| items.arcs.contains(&arc.id) && hidden(&arc.layer))
+            || board.zones().iter().any(|zone| items.zones.contains(&zone.id) && zone.layers.iter().all(hidden))
+            || (!items.vias.is_empty()
+                && !board.layers().iter().any(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && !hidden(&layer.id)))
+        {
+            return Err("Show the net's copper layers and enable its edit selection filters first.".into());
         }
+        let copper = crate::board_clipboard::copper(items);
         view.board.selection.clear();
         view.board.reference = Default::default();
         view.board.drawing.select(None);
@@ -194,7 +201,7 @@ pub(super) fn schematic_segments<'a>(project: &'a Project, members: &'a BTreeSet
     wires.chain(members.iter().filter_map(|&end| project.endpoint_position(end).map(|at| [at; 2])))
 }
 
-/// Follow visible board pads, tracks and vias using the same membership and layer visibility
+/// Follow visible board pads, tracks, arcs, vias and zones using the same membership and layer visibility
 /// as the canvas. An unresolved copper calculation still permits visible pad anchors.
 pub(super) fn reveal_board(view: &mut EditorView, board: BoardView<'_>, member: usize, source: ViewInput, appearance: &Appearance) {
     let connectivity = view.board.copper_connectivity(board, Some(source), !board.zones().is_empty()).ok();

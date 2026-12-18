@@ -2438,6 +2438,8 @@ mod live {
                 entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
+                    entry["board"]["edit_selection"] = json!(view.board.target.and_then(|target| app.session.project()?.board_view(target))
+                        .map(|board| crate::board_clipboard::selection_in(&view.board, board)));
                     // The armed routing tool, as `drawing_tool` names the drawing one: `track`
                     // (Route › Track), `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
                     let tracks = &view.board.tracks;

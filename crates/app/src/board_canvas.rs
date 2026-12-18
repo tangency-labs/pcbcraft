@@ -1365,10 +1365,7 @@ pub(super) fn show(
             let layers = (&state.hidden_layers, &colors);
             let pad = crate::inspection_selection::pads_at(project, footprints, &hit_bounds, camera, rect, pointer, layers).next();
             let target = pad
-                .map(|pad| Target::Pad {
-                    footprint: pad.inspect()["footprint"].as_str().unwrap().to_owned(),
-                    pad: pad.inspect()["pad"].as_str().unwrap().to_owned(),
-                })
+                .map(Target::from)
                 .or_else(|| {
                     crate::board_tracks::copper_at(pointer, camera, rect, project, layers.0, copper_kinds, state.active_layer.as_deref())
                         .map(|id| Target::Copper { id })

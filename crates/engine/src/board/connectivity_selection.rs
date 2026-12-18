@@ -17,6 +17,12 @@ pub enum Target {
     Net { index: usize },
 }
 
+impl From<Pad> for Target {
+    fn from(pad: Pad) -> Self {
+        Self::Pad { footprint: format!("footprint-{}", pad.footprint), pad: pad.number.as_str().to_owned() }
+    }
+}
+
 impl Target {
     /// Shared live and headless source vocabulary.
     pub fn schema() -> Value {

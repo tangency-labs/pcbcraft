@@ -1469,10 +1469,18 @@ your browser for the saved ZIP.
 To trace a whole net across schematic and PCB panes, press **Backtick** over a
 schematic wire or a visible PCB pad, track or via. In the schematic's **Net Inspector**,
 click the net name to highlight it. The schematic highlights its wires, labels and
-pins, while visible pads and routed copper on the PCB brighten in their layer colors.
+pins, while visible pads, routed copper, zone outlines and pours on the PCB brighten in their layer colors.
 With **Follow selection** enabled, the receiving pane brings an off-screen
 net into view in the chosen direction. Zoom, keyboard focus and edit selection
 stay with their panes. **Highlight only** leaves both cameras in place.
+
+To select rather than just highlight, right-click a pad, track, arc, via or zone
+edge in PCB Layout and choose **Select Connected Copper**. With a net highlighted,
+you can also right-click empty canvas to select that net. This replaces the pane's
+selection across visible layers, including unfilled zones, and inspects the pads without
+selecting their entire footprints. An isolated pad selects just that pad. Selection
+alone never edits the board. Show hidden copper and enable excluded edit categories
+if prompted. Check the selected zones before deleting anything.
 
 If a schematic wiring change leaves the board with a different accepted connection,
 the source stays highlighted and the status bar indicates that the counterpart is

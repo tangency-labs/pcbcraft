@@ -51,7 +51,8 @@ impl BoardView<'_> {
             let graph = self.project.borrowed_electrical_connectivity();
             graph.nets.get(index).map(|_| graph.net_name(index))
         };
-        name.or_else(|| self.project.board_intent_memberships().names.remove(&index))
+        // A zone-only persistent net can have a synthetic membership even without via intent.
+        name.or_else(|| self.project.accepted_net_memberships().names.remove(&index))
     }
 
     /// Sorted, deduplicated net-class UUIDs currently bound to persistent net `net` in this

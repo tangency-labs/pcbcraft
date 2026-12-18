@@ -281,6 +281,14 @@ fn query_by_net_and_layer_includes_native_arcs_and_matches_hand_filter() {
     assert_eq!(copper_nets.get(&front_other_arc).map(String::as_str), Some("OTHER"));
     assert!(!copper_nets.contains_key(&front_isolated_arc));
 
+    use crate::board::connectivity_selection::Target;
+    let selection = board.resolve_connectivity(Target::Copper { id: front_accepted_arc }).unwrap();
+    assert_eq!(selection.items.arcs, BTreeSet::from([front_accepted_arc, back_accepted_arc]));
+    assert_eq!(selection.items.tracks.len(), 2);
+    assert_eq!(selection.items.vias.len(), 1);
+    assert!(board.resolve_connectivity(Target::Copper { id: front_isolated_arc }).is_err());
+    assert_eq!(selection, board.resolve_connectivity(Target::Net { index: selection.membership.unwrap() }).unwrap());
+
     for (layer_id, expected_arc) in [(front, front_accepted_arc), (back, back_accepted_arc)] {
         let name = board.layers().into_iter().find(|layer| layer.id == layer_id).unwrap().name;
         let expected: BTreeSet<_> = board
