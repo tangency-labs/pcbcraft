@@ -99,6 +99,29 @@ fn the_card_follows_the_board_as_it_is_edited() {
     assert_eq!(std::fs::read(&copy).unwrap(), saved);
 }
 
+/// The Browser and direct requests must not propose changes from hidden current positions.
+#[test]
+fn board_batch_renumber_waits_for_the_current_board() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut h, _folder, copy) = board_and_copy();
+    open(&mut h, &copy).unwrap();
+    settle(&mut h);
+    h.state_mut().views.active.board.compare.shown = Shown::Earlier;
+    h.run();
+    let view = h.state().views.active.id();
+    assert!(h.state_mut().begin_board_renumber(view).is_err());
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    let project = h.state().session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    h.get_by_label(&format!("Board {}", board.name())).click_secondary();
+    h.run();
+    let targets = automation::targets(&h.ctx);
+    let item = targets.iter().find(|item| item.name.ends_with(":renumber_references")).unwrap();
+    assert!(!item.enabled);
+}
+
 /// Choosing a row brings its object into view. While the canvas shows the earlier version,
 /// editing waits; closing the card ends that.
 #[test]

@@ -1565,6 +1565,7 @@ impl PcbApp {
             Dialog::ArtworkImport(edit) => self.views.owner(edit.view),
             Dialog::ArrangeCircle(edit) => self.views.owner(edit.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
+            Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
@@ -1579,7 +1580,6 @@ impl PcbApp {
             .or_else(|| self.rule_dialog_host())
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
-                Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
                 Dialog::SelectMatching(edit) => self.views.owner(edit.source.view()),
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),

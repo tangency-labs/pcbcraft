@@ -61,6 +61,7 @@ impl PcbApp {
                         &self.views.active.inspection,
                         &state.hidden_layers,
                         can_close_project,
+                        !crate::board_clipboard::shows_earlier(state),
                     );
                 },
             )

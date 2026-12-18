@@ -707,6 +707,23 @@ fn board_batch_properties_and_mcp_accept_the_same_proposal() {
     assert_eq!(gui, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
 }
 
+/// A preview from a detached schematic blocks app-bar dialogs and draws in its source window.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_batch_detached_schematic_owns_renumber_preview() {
+    let mut h = harness();
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    h.run();
+    let app = h.state_mut();
+    assert_eq!(app.views.active.workspace, Workspace::Schematic);
+    let view = app.views.active.id();
+    let host = app.views.detach_view(view).unwrap();
+    assert_ne!(host, app.views.main);
+    app.begin_board_renumber(view).unwrap();
+    assert_eq!(app.window_dialog_host(), Some(host));
+    assert_eq!(app.dialog_host(), host);
+}
+
 /// The Browser board menu opens the same preview, intervening edits disable Apply until refreshed,
 /// and engine refusals keep Apply disabled without editing the design.
 #[cfg(not(target_arch = "wasm32"))]

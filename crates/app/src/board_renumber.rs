@@ -91,6 +91,9 @@ impl PcbApp {
             return Err("The source pane is unavailable.".into());
         }
         let editor = self.views.view(view).ok_or("The source pane is unavailable.")?;
+        if editor.workspace == crate::Workspace::Board && crate::board_clipboard::shows_earlier(&editor.board) {
+            return Err("Show the current board before renumbering by position.".into());
+        }
         let source = editor.input(&self.session).ok_or("Open a schematic or PCB project pane first.")?;
         let project = self.session.project().ok_or("No project is open.")?;
         let board = project.board_target().ok_or("Create a board before renumbering by position.")?;
