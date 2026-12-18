@@ -27,17 +27,16 @@ struct Fixture {
     locked_track: Uuid,
 }
 
-/// Build a two-footprint board with one netted route across two layers, one unconnected track,
-/// one locked track, one locked through via and one board-outline drawing via shared commands.
-fn census_fixture() -> Fixture {
+/// Place two resistors without connecting them or accepting a baseline.
+fn placed_resistors() -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Census fixture","create_board":true})).unwrap();
     for index in 0..2 {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
-    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let components: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| symbol.component).collect();
     let definition = definition::basic_components("resistor-0402").unwrap();
-    for (index, (_, component)) in symbols.iter().enumerate() {
+    for (index, component) in components.iter().enumerate() {
         session
             .apply(
                 ASSIGN_FOOTPRINT,
@@ -64,16 +63,24 @@ fn census_fixture() -> Fixture {
             .unwrap();
     }
     session
+}
+
+/// Build a two-footprint board with one netted route across two layers, one unconnected track,
+/// one locked track, one locked through via and one board-outline drawing via shared commands.
+fn census_fixture() -> Fixture {
+    let mut session = placed_resistors();
+    let symbols = &session.project().unwrap().symbols;
+    session
         .apply(
             CONNECT_PINS,
             &json!({
-                "from": {"symbol": symbols[0].0, "terminal": "1"},
-                "to": {"symbol": symbols[1].0, "terminal": "1"},
+                "from": {"symbol": symbols[0].id(), "terminal": "1"},
+                "to": {"symbol": symbols[1].id(), "terminal": "1"},
                 "expected_revision": session.revision(),
             }),
         )
         .unwrap();
-    // A real name must not collide with the fallback for unconnected objects.
+    // A real net named `no net` must stay in `by_net`, apart from `unresolved`.
     let project = session.project().unwrap();
     let at = project.terminal_position(project.symbols[0].terminals()[0]).unwrap();
     session
@@ -191,6 +198,45 @@ fn census_fixture() -> Fixture {
         .unwrap();
 
     Fixture { session, board: target.board, front, back, outline, net_name, unlocked_track, locked_track }
+}
+
+/// A single-terminal wire stub has neither an authored name nor a generated number. Its
+/// presentation label must not name the pad or the routed island touching that pad.
+#[test]
+fn census_distinguishes_unnamed_live_copper_from_literal_status_names() {
+    use crate::board::track::tests::{copper_layers, route, view};
+
+    for name in ["Unconnected", "Unresolved net"] {
+        let mut session = placed_resistors();
+        let project = session.project().unwrap();
+        let pin = project.symbols[0].terminals()[0];
+        let at = project.terminal_position(pin).unwrap();
+        let end = Point { x_nm: at.x_nm, y_nm: at.y_nm - 4 * crate::schematic::GRID_NM };
+        session.apply(crate::DRAW_WIRE, &json!({"from":pin.inspect(),"to":end,"bends":[],"expected_revision":session.revision()})).unwrap();
+        session
+            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+            .unwrap();
+        let pad = view(&session).footprints().flat_map(|fp| fp.pads).find(|pad| pad.net_membership.is_some()).unwrap();
+        assert_eq!(pad.net.as_deref(), Some("Unconnected"));
+        let via = Point { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm + 4_000_000 };
+        let front = copper_layers(&session)[0];
+        route(&mut session, front, &[pad.center, via]).unwrap();
+        session.apply(ADD_VIA, &json!({"at":via,"expected_revision":session.revision()})).unwrap();
+        assert!(session.project().unwrap().board.baseline.is_none());
+        let census = view(&session).census(session.revision()).unwrap();
+        assert!(census.by_net.is_empty());
+        assert_eq!(census.unresolved, NetCounts { pads: 4, tracks: 1, vias: 1, zones: 0 });
+
+        session
+            .apply(
+                crate::net_labels::ADD,
+                &json!({"name":name,"style":"global","x_nm":end.x_nm,"y_nm":end.y_nm,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let named = view(&session).census(session.revision()).unwrap();
+        assert_eq!(named.by_net[name], NetCounts { pads: 1, tracks: 1, vias: 1, zones: 0 });
+        assert_eq!(named.unresolved.pads, 3);
+    }
 }
 
 /// Census counts by kind, layer, net and lock state match hand counts and edit nothing.
