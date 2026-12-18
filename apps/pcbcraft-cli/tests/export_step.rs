@@ -12,9 +12,9 @@ use std::{
 use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_SYMBOL_FIELDS, Session};
 use serde_json::json;
 
-/// The bundled STM32 example with a declared finished thickness, open in a session.
+/// The bundled dual-LED example with a declared finished thickness, open in a session.
 fn example() -> Session {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/stm32-led-controller.pc");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
     let mut session = Session::default();
     session.open_snapshot(pcbcraft_storage::preview(&path).unwrap());
     let mut setup = session.inspect()["project"]["board"]["setup"].clone();
@@ -49,7 +49,7 @@ fn occurrences(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The example exports as the board and its 15 parts named by reference; a rerun writes the
+/// The example exports as the board and its 14 parts named by reference; a rerun writes the
 /// same bytes; an existing output is refused and kept; the project file is never changed.
 #[test]
 fn example_board_exports_as_one_assembly() {
@@ -60,11 +60,11 @@ fn example_board_exports_as_one_assembly() {
     let board = project.board_view(project.board_target().unwrap()).unwrap();
     let mut expected = vec!["board".to_owned()];
     expected.extend(board.footprints().map(|footprint| footprint.reference.into_owned()));
-    assert_eq!(expected.len(), 16);
+    assert_eq!(expected.len(), 15);
 
     let output = run(dir.path(), &["export-step", "board.pc", "board.step"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
-    assert!(text(&output.stdout).contains("the board and 15 component(s)"), "{}", text(&output.stdout));
+    assert!(text(&output.stdout).contains("the board and 14 component(s)"), "{}", text(&output.stdout));
     assert!(!text(&output.stdout).contains("No 3D model"), "{}", text(&output.stdout));
     assert_eq!(occurrences(&dir.path().join("board.step")), expected);
 
@@ -114,10 +114,10 @@ fn exclude_dnp_leaves_the_part_out() {
     let output = run(dir.path(), &["export-step", "dnp.pc", "fitted.step", "--exclude-dnp"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     let stdout = text(&output.stdout);
-    assert!(stdout.contains("the board and 14 component(s)"), "{stdout}");
+    assert!(stdout.contains("the board and 13 component(s)"), "{stdout}");
     assert!(stdout.contains(&format!("Left out (do not populate or waiting for removal): {reference}")), "{stdout}");
     let names = occurrences(&dir.path().join("fitted.step"));
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 14);
     assert!(!names.contains(&reference));
 }
 

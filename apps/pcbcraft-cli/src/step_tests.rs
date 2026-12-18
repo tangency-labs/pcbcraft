@@ -2,10 +2,10 @@
 
 use super::*;
 
-/// The bundled STM32 example with the finished thickness it leaves undeclared, as an
+/// The bundled dual-LED example with the finished thickness it leaves undeclared, as an
 /// edit-scope snapshot.
 fn example() -> Arc<Project> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/stm32-led-controller.pc");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
     let mut session = pcbcraft_engine::Session::default();
     session.open_snapshot(pcbcraft_storage::preview(&path).unwrap());
     let mut setup = session.inspect()["project"]["board"]["setup"].clone();
@@ -49,12 +49,12 @@ fn export_step_writes_the_assembly_through_mcp() {
     let first = root.join("board.step");
     let written = reply(&export(&mut cli, json!({"path": first})));
     assert_eq!(written["path"], first.display().to_string());
-    assert_eq!(written["components"].as_array().unwrap().len(), 15, "{written}");
+    assert_eq!(written["components"].as_array().unwrap().len(), 14, "{written}");
     assert_eq!(written["unbound"], json!([]), "{written}");
     let bytes = std::fs::read(&first).unwrap();
     assert_eq!(written["bytes"], json!(bytes.len()));
     assert!(bytes.starts_with(b"ISO-10303-21;"));
-    assert_eq!(occurrences(&bytes), 16);
+    assert_eq!(occurrences(&bytes), 15);
     let text = String::from_utf8_lossy(&bytes);
     for part in written["components"].as_array().unwrap() {
         let reference = part["reference"].as_str().unwrap();
