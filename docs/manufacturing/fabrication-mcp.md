@@ -20,9 +20,16 @@ also contains `-Via-Protection.csv`, listing those vias with their IPC-4761 type
 mask files write a via's own opening only on the faces its protection leaves
 uncovered. Pad openings and authored mask artwork are written independently and
 can still expose a covered face. Export requires a board setup, a
-resolvable placement origin, and at least one closed Board Outline loop. The Gerber
-profile includes loops formed by joining open paths with footprint outline
-segments. It omits outline paths that remain open. Copper zones are
+resolvable placement origin, and at least one closed Board Outline loop.
+
+Without footprint outline paths, Gerber omits open Board Outline paths. If a
+footprint contributes any outline path, even a closed cutout, export rejects
+curves in both open and closed Board Outline drawings. If a footprint contributes
+an open outline segment, all open outline paths must join into closed loops.
+Gerber plots those loops, but an unmatched endpoint even on an unrelated path
+causes export to fail.
+
+Copper zones are
 written from the board's current fill as conductor regions in their layer's copper
 file ([zone output](../pcb/copper-zone-outlines.md#fabrication-output)). In an edit
 session, export does not pour copper: while the fill is pending, after `pcb.unfill_zones`,
