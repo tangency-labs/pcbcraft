@@ -534,19 +534,19 @@ fn rival(path: &str) -> (String, String) {
     example(path, |record| record["name"] = json!("Rival"))
 }
 
-/// Review 11B fixture: the live catalog holds the category, `provider` the symbol, and `m` the
-/// footprint with a part that needs the symbol. `good` needs all three. `bad` and `bad2` dispute
-/// the symbol and the footprint, and each carries a part that never resolves.
-fn provider_chain() -> (Arc<NativeSource>, Arc<NativeSource>, BTreeMap<String, Arc<NativeSource>>) {
-    let live = snapshot(vec![example("categories/resistor.json", |_| {})]);
+/// Review 11B fixture (visit 19639): `provider` holds the symbol, and `m` the footprint, the
+/// category and a part that needs the symbol. `good` holds a second part that needs all three.
+/// `bad` and `bad2` dispute the symbol and the footprint, and each carries a part that never resolves.
+fn provider_chain() -> (Arc<NativeSource>, BTreeMap<String, Arc<NativeSource>>) {
     let provider = snapshot(vec![example("symbols/resistor.json", |_| {})]);
+    let m = [example("footprints/resistor-0603.json", |_| {}), example("categories/resistor.json", |_| {}), example("parts/resistor.json", |_| {})];
     let deferred = BTreeMap::from([
-        ("m".into(), snapshot(vec![example("footprints/resistor-0603.json", |_| {}), example_part("m", "resistor-0603")])),
-        ("good".into(), snapshot(vec![example("parts/resistor.json", |_| {})])),
+        ("m".into(), snapshot(m.into())),
+        ("good".into(), snapshot(vec![example_part("second", "resistor-0603")])),
         ("bad".into(), snapshot(vec![rival("symbols/resistor.json"), example_part("broken", "missing")])),
-        ("bad2".into(), snapshot(vec![rival("footprints/resistor-0603.json"), example_part("broken2", "missing")])),
+        ("bad2".into(), snapshot(vec![rival("footprints/resistor-0603.json"), example_part("broken2", "missing2")])),
     ]);
-    (live, provider, deferred)
+    (provider, deferred)
 }
 
 /// I1 Publication: the library that would break the folder part stays out, the other one is
@@ -603,13 +603,13 @@ fn offline_restore_installs_a_dependent_after_its_provider_beside_rivals_of_both
 
 /// Review 11B trace (visit 19639), regression for I2 No poisoning, I4 Progress and I7 Bounded.
 /// The provider, `m` and `good` restore in successive passes of one call, within the cap of one
-/// pass per deferred library, while `bad` and `bad2` dispute the symbol and the footprint.
+/// pass per deferred library, while `bad` and `bad2` dispute the symbol and the footprint. The
+/// second form has the provider already live.
 #[test]
 fn offline_restore_installs_a_provider_chain_beside_rivals_in_one_call() {
     for live_provider in [false, true] {
-        let (live, provider, mut deferred) = provider_chain();
+        let (provider, mut deferred) = provider_chain();
         let mut session = Session::default();
-        session.install_library_source("live", live).unwrap();
         if live_provider {
             session.install_library_source("provider", provider).unwrap();
         } else {
@@ -626,7 +626,7 @@ fn offline_restore_installs_a_provider_chain_beside_rivals_in_one_call() {
         for id in ["good", "m", "provider"] {
             assert!(!session.libraries().source_items(id).is_empty(), "{id}");
         }
-        for id in ["resistor", "m"] {
+        for id in ["resistor", "second"] {
             session.execute("library.resolve_part", &json!({"library":"parts-demo","definition":id,"definition_revision":1})).unwrap();
         }
     }
@@ -637,11 +637,10 @@ fn offline_restore_installs_a_provider_chain_beside_rivals_in_one_call() {
 /// pins nor any cached snapshot. The restore itself reads no file and makes no network request.
 #[test]
 fn offline_restore_leaves_the_project_pins_and_caches_unchanged() {
-    let (live, provider, mut deferred) = provider_chain();
+    let (provider, mut deferred) = provider_chain();
     deferred.insert("provider".into(), provider);
     let mut session = Session::default();
     session.apply("project.new", &json!({})).unwrap();
-    session.install_library_source("live", live).unwrap();
     session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let (errors, _) = restore_checked(&mut session, &mut deferred);
