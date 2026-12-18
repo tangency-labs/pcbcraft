@@ -13,8 +13,9 @@ pub(crate) struct State {
     form: Option<Selection>,
     refusal: Option<String>,
     pub(super) retry_generation: Option<u64>,
-    pub(super) saved: Vec<Snapshot>,
-    pub(super) saving: Vec<Snapshot>,
+    lease: Option<CacheLease>,
+    protected: Vec<Snapshot>,
+    skip_cleanup: bool,
     #[cfg(test)]
     pub(super) test_cache: Option<std::path::PathBuf>,
     pub(super) active: Option<Arc<Progress>>,
@@ -31,9 +32,56 @@ fn cache() -> Result<std::path::PathBuf, String> {
     crate::native_cache::directory().map(|p| p.join("git-libraries")).ok_or_else(|| "No personal cache directory".into())
 }
 
+/// Hold from before reading desktop preferences until the final asynchronous save finishes.
+#[derive(Clone, Debug)]
+pub struct CacheLease {
+    _active: Arc<std::fs::File>,
+    root: std::path::PathBuf,
+}
+
+impl CacheLease {
+    /// Coordinate all desktop instances sharing the personal Git cache.
+    pub fn acquire() -> Option<Self> {
+        Self::open(cache().ok()?).ok()
+    }
+
+    fn file(path: std::path::PathBuf) -> std::io::Result<std::fs::File> {
+        std::fs::File::options().read(true).write(true).create(true).truncate(false).open(path)
+    }
+
+    pub(super) fn open(root: std::path::PathBuf) -> std::io::Result<Self> {
+        std::fs::create_dir_all(&root)?;
+        let gate = Self::file(root.join("cleanup.lock"))?;
+        gate.lock()?;
+        let active = Self::file(root.join("active.lock"))?;
+        // A second launch invalidates cleanup for the entire overlapping cohort,
+        // even after it exits: its saves may have superseded the first list.
+        let overlap = root.join("overlap");
+        if active.try_lock().is_ok() {
+            if overlap.try_exists()? {
+                std::fs::remove_file(overlap)?;
+            }
+            active.unlock()?;
+        } else {
+            Self::file(overlap)?;
+        }
+        active.lock_shared()?;
+        Ok(Self { _active: Arc::new(active), root })
+    }
+
+    pub(super) fn prune(&self, roots: &[Snapshot], cancel: &AtomicBool) {
+        let Ok(gate) = Self::file(self.root.join("cleanup.lock")) else { return };
+        if gate.try_lock().is_ok() && matches!(self.root.join("overlap").try_exists(), Ok(false)) {
+            pcbcraft_storage::library::git::prune(&self.root, roots, cancel);
+        }
+    }
+}
+
 impl State {
-    pub(super) fn restored(registered: &[Registration]) -> Self {
-        Self { saving: snapshots(registered), ..Self::default() }
+    pub(super) fn restored(registered: &[Registration], valid: bool) -> Self {
+        let protected = snapshots(registered);
+        let skip_cleanup = !valid || protected.len() != registered.iter().filter(|r| r.path.starts_with(PREFIX)).count();
+        Self { protected, skip_cleanup, ..Self::default() }
     }
 
     pub(super) fn cache_root(&self) -> Result<std::path::PathBuf, String> {
@@ -55,9 +103,29 @@ pub(super) fn snapshots(registrations: &[Registration]) -> Vec<Snapshot> {
 }
 
 impl Sources {
-    // eframe queues the write after App::save; retain the previous generation as well.
+    // App::save queues a write, not a durable acknowledgement. Any submitted
+    // locator may still be on disk. On overflow defer cleanup to a later launch.
     pub(crate) fn saving_git_sources(&mut self) {
-        self.git.saved = std::mem::replace(&mut self.git.saving, snapshots(&self.registered));
+        for snapshot in snapshots(&self.registered) {
+            if self.git.protected.iter().any(|s| s.same_file(&snapshot)) {
+                continue;
+            }
+            if self.git.protected.len() >= sources::MAX_FILES {
+                self.git.skip_cleanup = true;
+                break;
+            }
+            self.git.protected.push(snapshot);
+        }
+    }
+
+    pub(super) fn cleanup_roots(&self, previous: Option<&Snapshot>) -> Option<Vec<Snapshot>> {
+        if self.git.skip_cleanup {
+            return None;
+        }
+        let mut roots = snapshots(&self.registered);
+        roots.extend_from_slice(&self.git.protected);
+        roots.extend(previous.cloned());
+        Some(roots)
     }
 
     pub(crate) fn git_status(&self) -> serde_json::Value {
@@ -96,32 +164,27 @@ impl Sources {
         let ctx = ctx.clone();
         let state = Arc::new(Progress::default());
         let worker = state.clone();
-        let root = self.git.cache_root();
-        let mut roots = snapshots(&self.registered);
-        roots.extend_from_slice(&self.git.saved);
-        roots.extend_from_slice(&self.git.saving);
-        roots.extend(previous.iter().cloned());
+        let lease = self.git.lease.clone().ok_or("Git cache coordination unavailable")?;
+        let cleanup = self.cleanup_roots(previous.as_ref());
         std::thread::Builder::new()
             .name("pcbcraft-git-library".into())
             .spawn(move || {
-                let result = root
-                    .and_then(|root| {
-                        // Only this worker owns the slot; no other fetch can be between persistence and adoption.
-                        pcbcraft_storage::library::git::prune(&root, &roots, &worker.cancelled);
-                        fetch(&root, selection, previous.as_ref(), &worker.cancelled, |stage| {
-                            if let Ok(mut value) = worker.stage.lock() {
-                                *value = stage.to_owned();
-                            }
-                            ctx.request_repaint();
-                        })
-                    })
-                    .and_then(|(parsed, snapshot)| {
-                        let locator = format!("{PREFIX}{}", serde_json::to_string(&snapshot).map_err(|e| e.to_string())?);
-                        if locator.len() > MAX_PATH_BYTES {
-                            return Err(PATH_LIMIT_MESSAGE.into());
-                        }
-                        Ok(Some((Arc::new(parsed), Some(locator), false)))
-                    });
+                if let Some(roots) = cleanup {
+                    lease.prune(&roots, &worker.cancelled);
+                }
+                let result = fetch(&lease.root, selection, previous.as_ref(), &worker.cancelled, |stage| {
+                    if let Ok(mut value) = worker.stage.lock() {
+                        *value = stage.to_owned();
+                    }
+                    ctx.request_repaint();
+                })
+                .and_then(|(parsed, snapshot)| {
+                    let locator = format!("{PREFIX}{}", serde_json::to_string(&snapshot).map_err(|e| e.to_string())?);
+                    if locator.len() > MAX_PATH_BYTES {
+                        return Err(PATH_LIMIT_MESSAGE.into());
+                    }
+                    Ok(Some((Arc::new(parsed), Some(locator), false)))
+                });
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
@@ -139,6 +202,11 @@ impl Sources {
 }
 
 impl PcbApp {
+    /// Attach the lease taken before eframe read the saved registrations.
+    pub fn set_git_cache_lease(&mut self, lease: Option<CacheLease>) {
+        self.library_sources.git.lease = lease;
+    }
+
     pub(crate) fn connect_git(&mut self, ctx: &egui::Context, selection: Selection) -> Result<(), String> {
         if self.library_mutation_busy() {
             return Err("Finish the library operation first".into());

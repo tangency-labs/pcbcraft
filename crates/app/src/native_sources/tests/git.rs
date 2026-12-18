@@ -145,7 +145,13 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
     let two = revision(&remote, Some(&conflict));
     git(&remote, &["update-ref", "refs/tags/release", &two], "");
     assert!(acquire(tag, Some(&release)).unwrap_err().contains("tag moved"));
+    let writer = crate::native_sources::git::CacheLease::open(cache.clone()).unwrap();
+    let peer = crate::native_sources::git::CacheLease::open(cache.clone()).unwrap();
     let (second, current) = acquire(selection.clone(), Some(&initial)).unwrap();
+    // A stale peer tries to collect between persistence and adoption.
+    peer.prune(std::slice::from_ref(&initial), &cancel);
+    current.reopen(&cache).unwrap();
+    drop((peer, writer));
     assert_eq!(current.commit, two);
     session.install_library_source("git-demo", Arc::new(second)).unwrap();
     assert_eq!(session.libraries().search("Second resistor", Some(Kind::Part)).len(), 1);
@@ -183,9 +189,32 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
     assert!(Arc::ptr_eq(&pinned, &session.snapshot().unwrap()));
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     assert_eq!(session.libraries().search("Second resistor", Some(Kind::Part)).len(), 1);
-    pcbcraft_storage::library::git::prune(&cache, &[release.clone(), current.clone()], &cancel);
+    {
+        use crate::native_sources::git::{CacheLease, PREFIX};
+        let lease = CacheLease::open(cache.clone()).unwrap();
+        let locator = |s| format!("{PREFIX}{}", serde_json::to_string(s).unwrap());
+        let durable = json!([{"source":"git-demo", "path":locator(&initial)}]).to_string();
+        let mut manager = Sources::restore(Some(durable));
+        manager.registered[0].path = locator(&current);
+        manager.saving_git_sources();
+        manager.saving_git_sources(); // Neither write is known to have reached disk.
+        lease.prune(&manager.cleanup_roots(None).unwrap(), &cancel);
+        initial.reopen(&cache).unwrap();
+        current.reopen(&cache).unwrap();
+
+        let stale = Sources::restore(Some("[]".into()));
+        let other = CacheLease::open(cache.clone()).unwrap();
+        let roots = stale.cleanup_roots(None).unwrap();
+        other.prune(&roots, &cancel);
+        current.reopen(&cache).unwrap();
+        drop(lease);
+        other.prune(&roots, &cancel); // The first instance may have saved before it exited.
+        current.reopen(&cache).unwrap();
+    }
+    let exclusive = crate::native_sources::git::CacheLease::open(cache.clone()).unwrap();
+    exclusive.prune(&[release.clone(), current.clone()], &cancel);
     initial.reopen(&cache).unwrap(); // The tag still shares this digest.
-    pcbcraft_storage::library::git::prune(&cache, std::slice::from_ref(&current), &cancel);
+    exclusive.prune(std::slice::from_ref(&current), &cancel);
     assert!(initial.reopen(&cache).is_err());
     current.reopen(&cache).unwrap();
     let edited = cache.join(serde_json::to_value(&current).unwrap()["digest"].as_str().unwrap());

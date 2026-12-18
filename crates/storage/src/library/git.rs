@@ -66,6 +66,11 @@ fn oid(id: &str) -> bool {
 }
 
 impl Snapshot {
+    /// Different selections may share one immutable cache file.
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+
     /// Verify the entire cached document map before decoding any records.
     pub fn reopen(&self, cache: &Path) -> Result<NativeSource, String> {
         self.read_cache(cache).map(|(source, _)| source)
@@ -223,6 +228,16 @@ impl Fetch<'_> {
         }
     }
 
+    fn check_origin(&self, origin: &str) -> Result<(), String> {
+        // Ask Git itself to expand insteadOf without contacting the remote. Never
+        // log the expanded URL: a local rewrite may contain credentials.
+        let expanded = self.run(&["ls-remote", "--get-url", "--", origin], 8192)?;
+        if expanded != format!("{origin}\n").as_bytes() {
+            return Err("Git URL rewriting is not supported; select the repository directly".into());
+        }
+        Ok(())
+    }
+
     fn resolve(&self, name: &str) -> Result<String, String> {
         let bytes = self.run(&["rev-parse", "--verify", name], 128)?;
         let id = String::from_utf8_lossy(&bytes).trim().to_owned();
@@ -277,6 +292,7 @@ pub fn fetch(
     let git = Fetch { root: tmp.path(), cancel, start: Instant::now() };
     git.run(&["init", "--quiet", "--bare", "--template="], 1024)?;
     git.run(&["check-ref-format", &selection.reference], 1024)?;
+    git.check_origin(&selection.origin)?;
     progress("Fetching Git revision");
     git.run(
         &[
@@ -376,6 +392,21 @@ pub fn fetch(
     }
     git.checkpoint()?;
     Ok((source, snapshot))
+}
+
+#[cfg(test)]
+#[test]
+fn reject_rewritten_git_mirror_before_transport() -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let cancel = AtomicBool::new(false);
+    let git = Fetch { root: root.path(), cancel: &cancel, start: Instant::now() };
+    git.run(&["init", "--quiet", "--bare", "--template="], 1024)?;
+    let origin = "https://library.invalid/native";
+    git.check_origin(origin)?;
+    git.run(&["config", "--local", "url.https://mirror.invalid/.insteadOf", "https://library.invalid/"], 1024)?;
+    git.run(&["config", "--local", "http.https://mirror.invalid/.sslVerify", "false"], 1024)?;
+    assert!(git.check_origin(origin).is_err_and(|e| e.contains("rewriting")));
+    Ok(())
 }
 
 #[cfg(all(test, unix))]

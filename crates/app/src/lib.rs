@@ -96,6 +96,8 @@ mod native_cache;
 mod native_part_properties;
 mod native_sources;
 #[cfg(not(target_arch = "wasm32"))]
+pub use native_sources::git::CacheLease as GitCacheLease;
+#[cfg(not(target_arch = "wasm32"))]
 mod native_viewport;
 mod net_appearance;
 mod net_class_editor;

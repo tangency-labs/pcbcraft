@@ -44,7 +44,8 @@ For Git, enter a credential-free HTTPS repository URL or absolute repository pat
 `refs/heads/main` or `refs/tags/release` (substitute your branch or tag), and the
 optional subfolder containing `library.json`. Private repositories need no release
 or index. Install Git and configure authentication in your environment first;
-terminal prompts are disabled. The origin, including a local path if you choose one,
+terminal prompts are disabled. Git URL rewrites are refused; use the destination
+address directly. HTTPS certificate verification is required. The origin, including a local path if you choose one,
 will be visible in shared project provenance. Never put secrets in the address.
 
 The Library workspace and Parts Catalog read the same verified native records.
@@ -58,6 +59,9 @@ refuses new revisions rather than forgetting old ones. A moved tag, unverifiable
 revision, local cache edit or failed fetch does not replace a working library.
 **Remove** unregisters it without modifying a checkout. Only native JSON records
 are fetched into the snapshot, not external model or image payloads.
+Before a fetch, cleanup can reclaim unused snapshots. It keeps the registrations
+read at startup and any submitted for saving during this session. If desktop
+instances overlap, cleanup waits until a later launch with no other instance.
 
 Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients use `app.library_source`
 with `action: git`, `origin`, `reference` and optional `folder`; use `refresh` with
