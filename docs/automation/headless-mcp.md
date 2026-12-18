@@ -329,10 +329,12 @@ When `remove_loops` is true without `dry_run`, the response is `revision`,
 `loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`, `removed_arcs`,
 `removed_vias`, `removed_teardrops`, `split_tracks`, `kept_narrower`,
 `kept_locked`, `kept_vias`, `changed`, `dry_run`), and the created-copper ID
-fields (`track_ids`, `via_ids`, `replacement_track_ids`). When `dry_run` is true
-(with or without `remove_loops`), the response is `revision` plus `loop_removal`
-only (`track_ids`, `via_ids`, and `replacement_track_ids` are omitted), and
-revision and history stay unchanged. Previewing loop removals requires both
+fields (`track_ids`, `via_ids`, `replacement_track_ids`). A dry run returns
+`revision` and `loop_removal` without changing revision or history. It omits
+`track_ids`, `via_ids`, `replacement_track_ids`, and `arc_ids`. If you supply
+`corner_radius_nm`, the preview also returns `reduced_corners`. You cannot
+combine `corner_radius_nm` with `remove_loops: true`.
+Previewing loop removals requires both
 `dry_run: true` and `remove_loops: true` (`dry_run: true` alone skips loop
 removal and reports added copper plus any teardrops dropped by regeneration). `removed_tracks` includes the original UUID
 of any split old track, while `split_tracks` lists `{original, kept_tracks}` for
