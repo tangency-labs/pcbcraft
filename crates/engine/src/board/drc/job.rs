@@ -541,10 +541,11 @@ mod tests {
         let before = session.snapshot().unwrap();
         let bytes = encode_documents(before.clone()).unwrap();
         let revision = session.revision();
-        // Field names, order and option omission of the exact pre-advisory typed envelope,
-        // including the page fields.
+        // Field names, order and option omission of the native typed envelope,
+        // including the filter and page fields but no relation advisory.
         #[derive(Serialize)]
         struct NativeEnvelope<'a> {
+            filter: Filter,
             rules: Rules,
             sources: &'a BTreeMap<String, crate::board::rules::Source>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -575,6 +576,7 @@ mod tests {
                 }
                 let report = job.take_report().unwrap();
                 let native = NativeEnvelope {
+                    filter: Filter::default(),
                     rules: report.rules,
                     sources: &report.sources,
                     class_rules: report.class_rules.as_ref(),
