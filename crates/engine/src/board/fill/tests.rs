@@ -1196,6 +1196,10 @@ fn inspection_pages_follow_fill_completion_and_removal() {
             page = s.inspect_page(&json!({"kind":"summary","cursor":page["next_cursor"]})).unwrap();
         }
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(), s.inspect());
+        // Ordinary routed inspection already uses the ready islands, just like the paged rows.
+        let vias = view(&s).inspect_vias();
+        assert_eq!(vias.len(), 2);
+        assert!(vias.iter().all(|via| via["connected_to_pad"] == connected));
         let routed = |kind: &str| {
             let first = s.inspect_page(&json!({"kind":kind,"page_size":1})).unwrap();
             let cursor = &first["next_cursor"];

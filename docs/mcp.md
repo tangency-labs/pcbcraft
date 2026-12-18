@@ -577,7 +577,9 @@ the collection is exhausted. Treat the cursor as opaque and reuse it only in
 the session that issued it. If an edit, undo, redo, project reopen, close or
 save metadata change invalidates it, restart without a cursor. Reads do not
 change the revision or undo history. A copper fill can complete or be removed
-without advancing the revision. If that changes the requested track or via
+without advancing the revision. As in whole-project inspection, routed rows
+use ready zone fill when available and authored copper and pads otherwise, so
+`connected_to_pad` can change. If that changes the requested track or via
 records, the continuation returns `invalid_params`; discard the earlier pages
 and restart without a cursor. Terminal pages do not depend on fill.
 
@@ -807,15 +809,20 @@ or an uncollected report. Cancellation returns the tool error `cancelled` and
 no report. It does not edit the design, add an undo entry or write project files.
 
 There is one ticketed check per headless server or desktop editor. A second
-start returns `busy` until the first is collected, canceled or expires, and the
+start returns `busy` until the first is collected, canceled, retired or expires, and the
 worker has released its slot. Tickets expire after 60 seconds without polling,
 and a finished report can be collected only once. An edit or reopen invalidates
 the captured check; polling its ticket returns `stale_revision` rather than an
 old report. Revoking the desktop endpoint or stopping the Assistant turn also
 discards its ticket. Blocking `execute` checks keep their request format and
 deferred wait. In the desktop editor, a running or uncollected ticketed check
-makes blocking board checks return `busy` until it is collected, cancelled or
-expires. Copper pours and exports do not use this tool.
+makes blocking board checks return `busy` until it is collected, cancelled,
+retired or expires. The editor retires invalidated checks, including after a
+fill change invalidates the captured source. Once the worker drains, another
+check can start without waiting for the old owner to poll. The editor keeps
+up to 64 recent stale tickets until collection, revocation or the original
+inactivity deadline; older evicted tickets return `not_found`.
+Copper pours and exports do not use this tool.
 
 ## Sheet inspection
 

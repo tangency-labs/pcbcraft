@@ -668,6 +668,7 @@ pub(super) struct RemoteCheck {
     queue: jobs::Queue<RemoteCheckJob>,
     request: Option<PendingCheck>,
     ticketed: Option<design_check::TicketedCheck>,
+    stale: std::collections::VecDeque<design_check::StaleTicket>,
 }
 
 #[cfg(test)]

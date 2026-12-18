@@ -7,6 +7,19 @@ use pcbcraft_mcp::{Failure, design_check as jobs, live::Editor as _};
 use serde_json::Value;
 use std::{sync::atomic::Ordering, time::Duration};
 
+/// Keep only the authenticated claim, not the captured board or report, after invalidation.
+pub(super) struct StaleTicket {
+    ticket: jobs::Ticket,
+    owner: Owner,
+}
+
+impl std::fmt::Debug for StaleTicket {
+    /// Do not expose ticket secrets or owner state.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaleTicket").finish_non_exhaustive()
+    }
+}
+
 pub(super) struct TicketedCheck {
     ticket: jobs::Ticket,
     owner: Owner,
@@ -76,14 +89,14 @@ impl PcbApp {
             jobs::Request::Poll(id) => (id, false),
             jobs::Request::Cancel(id) => (id, true),
         };
-        let check = self
-            .remote_check
-            .ticketed
-            .as_mut()
-            .filter(|check| {
-                std::sync::Arc::ptr_eq(&check.owner.stopped, &owner.stopped) && check.owner.generation == owner.generation && check.ticket.matches(id)
-            })
-            .ok_or_else(jobs::not_found)?;
+        let matches = |endpoint: &Owner, ticket: &jobs::Ticket| {
+            std::sync::Arc::ptr_eq(&endpoint.stopped, &owner.stopped) && endpoint.generation == owner.generation && ticket.matches(id)
+        };
+        if let Some(index) = self.remote_check.stale.iter().position(|entry| matches(&entry.owner, &entry.ticket)) {
+            self.remote_check.stale.remove(index);
+            return Err(if cancel { jobs::cancelled() } else { jobs::stale(&self.session) });
+        }
+        let check = self.remote_check.ticketed.as_mut().filter(|check| matches(&check.owner, &check.ticket)).ok_or_else(jobs::not_found)?;
         if cancel || !check.source.is_current(&self.session) {
             self.remote_check.ticketed = None;
             self.remote_check.queue.cancel();
@@ -101,16 +114,27 @@ impl PcbApp {
     /// Revocation wins over publication and immediately releases the ticket. A canceled worker
     /// retains its capacity only until it acknowledges cancellation at its next batch boundary.
     pub(super) fn retire_check_ticket(&mut self) {
-        if self.remote_check.ticketed.as_ref().is_some_and(|check| {
-            check.ticket.remaining().is_zero()
-                || check.owner.stopped.load(Ordering::Acquire)
-                || self
-                    .check_owner(check.owner.chat, check.owner.generation)
-                    .is_none_or(|owner| !std::sync::Arc::ptr_eq(&check.owner.stopped, &owner.stopped))
-        }) {
-            self.remote_check.ticketed = None;
-            self.remote_check.queue.cancel();
+        let mut stale = std::mem::take(&mut self.remote_check.stale);
+        let revoked = |ticket: &jobs::Ticket, endpoint: &Owner| {
+            ticket.remaining().is_zero()
+                || endpoint.stopped.load(Ordering::Acquire)
+                || self.check_owner(endpoint.chat, endpoint.generation).is_none_or(|owner| !std::sync::Arc::ptr_eq(&endpoint.stopped, &owner.stopped))
+        };
+        stale.retain(|entry| !revoked(&entry.ticket, &entry.owner));
+        if let Some(check) = &self.remote_check.ticketed {
+            let discard = revoked(&check.ticket, &check.owner);
+            if discard || !check.source.is_current(&self.session) {
+                let check = self.remote_check.ticketed.take().unwrap();
+                self.remote_check.queue.cancel();
+                if !discard {
+                    if stale.len() == 64 {
+                        stale.pop_front();
+                    }
+                    stale.push_back(StaleTicket { ticket: check.ticket, owner: check.owner });
+                }
+            }
         }
+        self.remote_check.stale = stale;
     }
 
     /// Service ticketed work without waiting or blocking the editor. Return false when the
@@ -119,10 +143,6 @@ impl PcbApp {
         self.retire_check_ticket();
         let Some(check) = &mut self.remote_check.ticketed else { return false };
         let queue = &mut self.remote_check.queue;
-        if !check.source.is_current(&self.session) && check.result.is_none() {
-            queue.cancel();
-            check.result = Some(Err(jobs::stale(&self.session)));
-        }
         if let Some(update) = queue.progress() {
             check.progress = update;
         }
@@ -238,10 +258,12 @@ mod tests {
         assert_eq!(held["code"], "busy");
         assert_eq!(held["error"], neutral_busy);
         app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":20000000,"y_nm":0,"expected_revision":revision})).unwrap();
-        assert_eq!(live(&mut app, json!({"action":"poll","job":stale["result"]["job"]}))["code"], "stale_revision");
-
+        // The stale report no longer holds admission. Collecting it must not cancel its successor.
         let (blocking, reply) = blocking_request(&app);
         app.start_remote_check(&ctx, blocking, false);
+        assert!(app.remote_check.queue.busy());
+        assert_eq!(live(&mut app, json!({"action":"poll","job":stale["result"]["job"]}))["code"], "stale_revision");
+        assert_eq!(live(&mut app, json!({"action":"poll","job":stale["result"]["job"]}))["code"], "not_found");
         // Another caller's blocking check holds the queue without a ticket: a second blocking
         // caller keeps the plain retry message, and a ticketed start is refused neutrally.
         let (second, second_reply) = blocking_request(&app);
@@ -257,7 +279,17 @@ mod tests {
         }
         assert_eq!(reply.try_recv().unwrap()["result"]["revision"], app.session.revision());
 
+        let running = live(&mut app, json!({"action":"start"}));
+        app.poll_remote_check(&ctx);
+        let revision = app.session.revision();
+        app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":40000000,"y_nm":0,"expected_revision":revision})).unwrap();
+        for _ in 0..32 {
+            app.poll_remote_check(&ctx);
+        }
         let revoked = live(&mut app, json!({"action":"start"}));
+        assert_eq!(revoked["result"]["state"], "running");
+        assert_eq!(live(&mut app, json!({"action":"cancel","job":running["result"]["job"]}))["code"], "cancelled");
+        assert!(app.remote_check.queue.busy());
         app.live_control.as_ref().unwrap().next_generation();
         assert_eq!(live(&mut app, json!({"action":"poll","job":revoked["result"]["job"]}))["code"], "not_found");
         app.poll_remote_check(&ctx);

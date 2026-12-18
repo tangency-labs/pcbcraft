@@ -190,10 +190,25 @@ impl FreshIds {
     /// Compare all remaining fields after substituting the same names for the selected IDs.
     fn canonical(self, after: &Value) -> Value {
         let text = self.bindings.iter().enumerate().fold(after.to_string(), |text, (index, id)| {
-            text.replace(id, &format!("<new-{index}>")).replace(&short_form(id), &format!("<new-{index}>"))
+            text.replace(id, &format!("<new-{index}>")).replace(&short_form(id), &format!("<prefix-{index}>"))
         });
         serde_json::from_str(&text).expect("identity substitution preserves JSON")
     }
+}
+
+/// Folder aliases compare across sessions but cannot stand in for full UUID references.
+#[test]
+fn command_parity_distinguishes_truncated_references() {
+    let canonical = |id: &str, truncated: bool| {
+        let mut ids = FreshIds::new(&Value::Null);
+        ids.bind(&Value::from(id));
+        let definition = if truncated { short_form(id) } else { id.to_owned() };
+        ids.canonical(&serde_json::json!({"definition":definition,"folder":short_form(id)}))
+    };
+    let first = canonical("12345678-1234-1234-1234-123456789abc", false);
+    let second = "abcdef01-2345-6789-abcd-ef0123456789";
+    assert_eq!(first, canonical(second, false));
+    assert_ne!(first, canonical(second, true));
 }
 
 /// The 12 leading hex digits that name a new board's storage folder.
