@@ -1570,6 +1570,7 @@ impl Catalog {
                 // bindings that already resolve, including symbols retained by this refresh.
                 if let Some(symbol) = item.symbol()
                     && let Some(binding) = &symbol.category
+                    && self.item(&item.key).is_ok()
                     && (id != replaced || candidate.item(&item.key).is_ok())
                     && self.category(&binding.definition).and_then(|category| binding.validate_category(&category)).is_ok()
                 {
@@ -1627,6 +1628,16 @@ impl Catalog {
         }
         self.check_budget(id, source.bytes())?;
         let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
+        for (key, hex) in &source.git_history.items {
+            let mut digest = sha2::digest::Output::<Sha256>::default();
+            for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+                *byte = std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                    .ok_or_else(|| CommandError::InvalidParams("Invalid Git history digest".into()))?;
+            }
+            observed.entry(key.clone()).or_insert(Some(digest));
+        }
         for item in &source.items {
             observed
                 .entry(item.key.clone())
@@ -1954,7 +1965,9 @@ impl Session {
 
     /// Resolve mutually dependent offline registrations against one staged index. Discard invalid
     /// sources and rebuild until every remaining dependency resolves without the discarded ones.
-    pub fn restore_git_sources(&mut self, mut pending: BTreeMap<String, Arc<NativeSource>>) -> BTreeMap<String, String> {
+    pub fn restore_git_sources(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> BTreeMap<String, String> {
+        let mut pending = deferred.clone();
+        let mut retry = BTreeSet::new();
         let mut errors = BTreeMap::new();
         while !pending.is_empty() {
             let mut candidate = (*self.libraries).clone();
@@ -1969,16 +1982,27 @@ impl Session {
                 if !errors.contains_key(id)
                     && let Err(error) = candidate.validate_git(source)
                 {
+                    if matches!(&error, CommandError::InvalidParams(reason) if reason.starts_with("Unavailable ")) {
+                        retry.insert(id.clone());
+                    }
                     errors.insert(id.clone(), error.to_string());
                 }
             }
             let count = pending.len();
             pending.retain(|id, _| !errors.contains_key(id));
             if pending.len() == count {
-                self.libraries = Arc::new(candidate);
+                // Offline restore only adds registrations. Protect all existing consumers.
+                if let Err(error) = self.libraries.check_git_consumers("", &candidate) {
+                    for id in pending.keys() {
+                        errors.insert(id.clone(), error.to_string());
+                    }
+                } else {
+                    self.libraries = Arc::new(candidate);
+                }
                 break;
             }
         }
+        deferred.retain(|id, _| retry.contains(id));
         errors
     }
 

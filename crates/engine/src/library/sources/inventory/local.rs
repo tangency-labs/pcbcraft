@@ -75,13 +75,14 @@ impl GitPin {
 impl Catalog {
     /// Capture the new dependency closure inside the same undoable project publication.
     /// A refresh or an unrelated edit must not relabel an existing project definition.
-    pub(crate) fn pin_git(&self, before: Option<&Project>, next: &mut Arc<Project>) {
-        if !self.sources.values().any(|s| s.git.is_some()) && next.local_library.git_pins.is_empty() {
-            return;
+    pub(crate) fn pin_git(&self, before: Option<&Project>, next: &mut Project, acquire: bool) -> Result<(), String> {
+        if (!acquire || !self.sources.values().any(|s| s.git.is_some()))
+            && next.local_library.git_pins.is_empty()
+            && next.local_library.symbol_categories.is_empty()
+        {
+            return Ok(());
         }
-        let Ok(mut inventory) = Inventory::from_project(next) else {
-            return;
-        };
+        let mut inventory = Inventory::from_project(next)?;
         let prior = before.and_then(|p| Inventory::from_project(p).ok());
         let mut categories = BTreeMap::new();
         for component in next.components().filter(|c| c.part.is_none()) {
@@ -94,7 +95,7 @@ impl Catalog {
             let unchanged = before
                 .and_then(|p| p.components.get(&component.ordinal))
                 .is_some_and(|old| old.part.is_none() && old.definition.category == component.definition.category);
-            let Some(category) = existing.or_else(|| (!unchanged).then(|| self.category(reference).ok()).flatten()) else { continue };
+            let Some(category) = existing.or_else(|| (acquire && !unchanged).then(|| self.category(reference).ok()).flatten()) else { continue };
             if binding.validate_category(&category).is_ok() && inventory.insert(Definition::Category(category.clone()), component.reference()).is_ok()
             {
                 categories.insert(key, category);
@@ -109,7 +110,7 @@ impl Catalog {
             .collect();
         for entry in inventory.entries() {
             let key = &entry.item.key;
-            if pins.contains_key(key) || prior.as_ref().is_some_and(|p| p.item(key).is_some()) {
+            if !acquire || pins.contains_key(key) || prior.as_ref().is_some_and(|p| p.item(key).is_some()) {
                 continue;
             }
             let Some((id, index)) = self.index.get(key) else {
@@ -133,14 +134,19 @@ impl Catalog {
             pin.provenance_sha256 = pin.fingerprint();
             pins.insert(key.clone(), pin);
         }
-        let categories: Vec<_> = categories.into_iter().filter(|(key, _)| pins.contains_key(key)).map(|(_, category)| (*category).clone()).collect();
+        let categories: Vec<_> = categories.into_values().map(|category| (*category).clone()).collect();
         let pins: Vec<_> = pins.into_values().collect();
         if next.local_library.git_pins != pins || next.local_library.symbol_categories != categories {
-            let local = Arc::make_mut(&mut Arc::make_mut(next).local_library);
+            let local = Arc::make_mut(&mut next.local_library);
             local.format = LocalLibrary::FORMAT.into();
             local.git_pins = pins;
             local.symbol_categories = categories;
+            if local.git_pins.len() > 65536 || local.symbol_categories.len() > 65536 || local.encode()?.len() > crate::persistence::MAX_DOCUMENT_BYTES
+            {
+                return Err("Project library exceeds the native document limit.".into());
+            }
         }
+        Ok(())
     }
 }
 
@@ -162,7 +168,11 @@ impl LocalLibrary {
         self.packaged_sizes.get(digest).copied()
     }
     pub(crate) fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.git_pins.is_empty() && self.linked_sizes.is_empty() && self.packaged_sizes.is_empty()
+        self.items.is_empty()
+            && self.git_pins.is_empty()
+            && self.symbol_categories.is_empty()
+            && self.linked_sizes.is_empty()
+            && self.packaged_sizes.is_empty()
     }
     /// Retain packaged geometry even when no placed component uses the edited revision.
     pub(crate) fn footprints(&self) -> impl Iterator<Item = Result<Arc<FootprintDefinition>, String>> + '_ {
@@ -178,8 +188,7 @@ impl LocalLibrary {
         if records.format != Self::FORMAT
             || records.git_pins.len() > 65536
             || records.git_pins.iter().any(|pin| !seen.insert(&pin.key) || !pin.valid())
-            || records.symbol_categories.len() > records.git_pins.len()
-            || records.symbol_categories.iter().any(|c| !seen.contains(&category_key(&c.reference())))
+            || records.symbol_categories.len() > 65536
             || records.categories().len() != records.symbol_categories.len()
             || records.is_empty()
             || records.items.len() > 65536

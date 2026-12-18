@@ -932,6 +932,19 @@ impl PcbApp {
             return self.begin_library_item_delete(ctx, &source, &key);
         }
         if id == "app.library_source" {
+            let path = params["path"].as_str().map(std::path::PathBuf::from);
+            if path.is_some() && !matches!(params["action"].as_str(), Some("new" | "add" | "relocate")) {
+                return Err("path applies only to new, add and relocate".into());
+            }
+            if ["name", "library_id", "license"].iter().any(|field| params.get(*field).is_some()) && !(path.is_some() && params["action"] == "new") {
+                return Err("name, library_id and license apply only to new with a path".into());
+            }
+            if params["action"] != "git" && ["origin", "reference", "folder"].iter().any(|field| params.get(*field).is_some()) {
+                return Err("origin, reference and folder apply only to git".into());
+            }
+            if matches!(params["action"].as_str(), Some("git" | "cancel_git")) && params.get("source").is_some() {
+                return Err("source does not apply to Git connection or cancellation".into());
+            }
             if params["action"] == "cancel_git" {
                 return self.library_sources.cancel_git();
             }
@@ -959,15 +972,6 @@ impl PcbApp {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| self.views.view(view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.clone()));
-            let path = params["path"].as_str().map(std::path::PathBuf::from);
-            if path.is_some() && !matches!(action, Action::NewLibrary | Action::Add | Action::Relocate) {
-                return Err("path applies only to new, add and relocate".into());
-            }
-            if ["name", "library_id", "license"].iter().any(|field| params.get(*field).is_some())
-                && !(path.is_some() && matches!(action, Action::NewLibrary))
-            {
-                return Err("name, library_id and license apply only to new with a path".into());
-            }
             self.bind_editor_host(host);
             self.activate_editor(ctx, view);
             let result = match path {

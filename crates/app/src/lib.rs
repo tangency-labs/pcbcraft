@@ -4637,6 +4637,8 @@ impl eframe::App for PcbApp {
     /// Persist presentation state and desktop history; unsupported arrangement records stay intact.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string(native_sources::STORAGE_KEY, self.library_sources.storage_text());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.library_sources.saving_git_sources();
         self.checkpoint_arrangements();
         if let Some(text) = self.arrangements.storage_text() {
             storage.set_string(arrangements::STORAGE_KEY, text);

@@ -154,6 +154,13 @@ impl Fetch<'_> {
         self.checkpoint()?;
         let mut output = tempfile::tempfile_in(self.root).map_err(|e| e.to_string())?;
         let mut command = Command::new("git");
+        command.env_remove("GIT_SSL_NO_VERIFY").args(["-c", "http.sslVerify=true"]);
+        // URL-specific settings outrank even a command-line global http.sslVerify.
+        if args.first() == Some(&"fetch")
+            && let Some(origin) = args.iter().find(|s| s.starts_with("https://"))
+        {
+            command.arg("-c").arg(format!("http.{origin}.sslVerify=true"));
+        }
         command
             .current_dir(self.root)
             .env_remove("GIT_DIR")
@@ -226,6 +233,34 @@ impl Fetch<'_> {
     }
 }
 
+/// Reclaim orphaned managed snapshots between jobs. Leave edited files, symlinks and
+/// unrelated cache entries alone. Bound cleanup independently of repository size.
+pub fn prune(cache: &Path, roots: &[Snapshot], cancel: &AtomicBool) {
+    let Ok(entries) = fs::read_dir(cache) else { return };
+    let keep: std::collections::BTreeSet<_> = roots.iter().map(|s| s.digest.as_str()).collect();
+    let mut budget = (MAX_SOURCE_BYTES * 4) as u64;
+    for entry in entries.take(MAX_FILES).flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.len() != 64 || !oid(name) || keep.contains(name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(file) = fs::File::open(entry.path()) else { continue };
+        let Ok(metadata) = file.metadata() else { continue };
+        if metadata.len() > budget || metadata.len() > (MAX_SOURCE_BYTES * 2) as u64 {
+            continue;
+        }
+        budget -= metadata.len();
+        let mut hash = Sha256::new();
+        if std::io::copy(&mut file.take(metadata.len() + 1), &mut hash).is_ok() && format!("{:x}", hash.finalize()) == name {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Fetch a single selection. Only a successful caller replaces the personal locator.
 pub fn fetch(
     cache: &Path,
@@ -277,10 +312,24 @@ pub fn fetch(
     let mut docs = Documents::new();
     let mut total = 0;
     for row in list.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        let (meta, path) = std::str::from_utf8(row).map_err(|_| "Invalid Git path")?.split_once('\t').ok_or("Invalid Git tree")?;
-        if !is_document_path(path) {
+        let split = row.iter().position(|b| *b == b'\t').ok_or("Invalid Git tree")?;
+        let name = &row[split + 1..];
+        if name != b"library.json" && !name.ends_with(b".json") {
             continue;
         }
+        let path = match std::str::from_utf8(name) {
+            Ok(path) if is_document_path(path) => path,
+            Ok(_) => continue,
+            Err(_) => {
+                // Substitute one byte per non-ASCII byte to preserve the filename byte limit.
+                let probe: String = name.iter().map(|&b| if b.is_ascii() { char::from(b) } else { '_' }).collect();
+                if is_document_path(&probe) {
+                    return Err("Invalid Git path".into());
+                }
+                continue;
+            }
+        };
+        let meta = std::str::from_utf8(&row[..split]).map_err(|_| "Invalid Git tree")?;
         let blob = meta.split_whitespace().last().ok_or("Missing Git object")?;
         if !meta.starts_with("100") || !oid(blob) || docs.len() >= MAX_FILES {
             return Err("Invalid or excessive Git records".into());

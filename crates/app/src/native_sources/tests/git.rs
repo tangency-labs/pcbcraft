@@ -10,7 +10,13 @@ use std::{
 };
 
 fn git(root: &Path, args: &[&str], input: &str) -> String {
-    let mut child = Command::new("git").current_dir(root).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut command = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+            command.env_remove(key);
+        }
+    }
+    let mut child = command.current_dir(root).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
@@ -48,6 +54,11 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
         let path = remote.join("native").join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        fs::write(remote.join("native").join(std::ffi::OsStr::from_bytes(b"notes-\xff.txt")), "ignored").unwrap();
     }
     let assessment = remote.join("native/lifecycle-assertions/assessment.json");
     fs::create_dir_all(assessment.parent().unwrap()).unwrap();
@@ -172,6 +183,11 @@ fn git_catalog_placement_refresh_failures_and_offline_pins() {
     assert!(Arc::ptr_eq(&pinned, &session.snapshot().unwrap()));
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     assert_eq!(session.libraries().search("Second resistor", Some(Kind::Part)).len(), 1);
+    pcbcraft_storage::library::git::prune(&cache, &[release.clone(), current.clone()], &cancel);
+    initial.reopen(&cache).unwrap(); // The tag still shares this digest.
+    pcbcraft_storage::library::git::prune(&cache, std::slice::from_ref(&current), &cancel);
+    assert!(initial.reopen(&cache).is_err());
+    current.reopen(&cache).unwrap();
     let edited = cache.join(serde_json::to_value(&current).unwrap()["digest"].as_str().unwrap());
     fs::write(&edited, "local edit").unwrap();
     assert!(acquire(selection.clone(), Some(&current)).unwrap_err().contains("local edits"));
@@ -239,6 +255,7 @@ fn moved_git_records_keep_their_identity_across_folders_and_restart() {
     offline.session.install_library_source("b", Arc::new(prior.reopen(&cache).unwrap())).unwrap();
     let ctx = egui::Context::default();
     for app in [&mut live, &mut offline] {
+        assert_eq!(app.session.libraries().highest_revision("parts-demo", Kind::Symbol, "resistor"), 1);
         let manager = &mut app.library_sources;
         manager.registered.push(Registration {
             source: "b".into(),
@@ -388,6 +405,24 @@ fn check_provider_refresh(folder_consumer: bool) {
     let after = encode_documents(live.session.snapshot().unwrap()).unwrap();
     assert_eq!(after["library/project-items.json"], saved["library/project-items.json"]);
     fs::remove_dir_all(remote).unwrap();
+    if !folder_consumer {
+        let mut late = Sources::restore(Some(manager.storage_text()));
+        late.git.test_cache = Some(cache.clone());
+        late.pending.retain(|r| r.source == "dependent");
+        let mut offline = PcbApp::default();
+        let start = std::time::Instant::now();
+        while late.job.is_some() || !late.pending.is_empty() {
+            assert!(start.elapsed().as_secs() < 10);
+            late.poll(&mut offline.session, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(late.deferred.contains_key("dependent"));
+        offline.session.install_library_source("provider", Arc::new(provider.reopen(&cache).unwrap())).unwrap();
+        late.poll(&mut offline.session, &ctx);
+        assert!(late.deferred.is_empty());
+        assert_eq!(late.statuses["dependent"], "Available");
+        assert_eq!(offline.session.execute("library.resolve_part", &reference).unwrap(), resolved);
+    }
     let mut manager = Sources::restore(Some(manager.storage_text()));
     manager.git.test_cache = Some(cache);
     let mut app = PcbApp::default();
@@ -445,6 +480,26 @@ fn standalone_git_symbol_keeps_its_category_across_refresh_and_offline_reopen() 
         app.run("project.new", &json!({}));
         let symbol = app.session.libraries().symbol("parts-demo", "resistor", 1).unwrap();
         let digest = sources::symbol_digest(&symbol).unwrap();
+        if split {
+            let mut mixed = PcbApp::default();
+            mixed.run("project.new", &json!({}));
+            mixed.session.install_library_source("symbols", Arc::new(acquire(symbols, None).0)).unwrap();
+            let folder = pcbcraft_storage::library::load(&remote.join("native/provider")).unwrap();
+            mixed.session.install_library_source("folder", Arc::new(folder)).unwrap();
+            mixed
+                .session
+                .apply(
+                    "schematic.place_symbol",
+                    &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,
+                "definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":mixed.session.revision()}),
+                )
+                .unwrap();
+            let docs = encode_documents(mixed.session.snapshot().unwrap()).unwrap();
+            let local: serde_json::Value = serde_json::from_slice(&docs["library/project-items.json"]).unwrap();
+            assert_eq!(local["git_pins"].as_array().unwrap().len(), 1);
+            assert_eq!(local["symbol_categories"].as_array().unwrap().len(), 1);
+            assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+        }
         app.session
             .apply(
                 "schematic.place_symbol",

@@ -11,6 +11,10 @@ pub(crate) const PREFIX: &str = "git-snapshot:";
 #[derive(Default, Debug)]
 pub(crate) struct State {
     form: Option<Selection>,
+    refusal: Option<String>,
+    pub(super) retry_generation: Option<u64>,
+    pub(super) saved: Vec<Snapshot>,
+    pub(super) saving: Vec<Snapshot>,
     #[cfg(test)]
     pub(super) test_cache: Option<std::path::PathBuf>,
     pub(super) active: Option<Arc<Progress>>,
@@ -28,6 +32,10 @@ fn cache() -> Result<std::path::PathBuf, String> {
 }
 
 impl State {
+    pub(super) fn restored(registered: &[Registration]) -> Self {
+        Self { saving: snapshots(registered), ..Self::default() }
+    }
+
     pub(super) fn cache_root(&self) -> Result<std::path::PathBuf, String> {
         #[cfg(test)]
         if let Some(path) = &self.test_cache {
@@ -42,7 +50,16 @@ pub(super) fn reopen(text: &str, root: Result<std::path::PathBuf, String>) -> Lo
     Ok(Some((Arc::new(snapshot.reopen(&root?)?), Some(format!("{PREFIX}{text}")), false)))
 }
 
+pub(super) fn snapshots(registrations: &[Registration]) -> Vec<Snapshot> {
+    registrations.iter().filter_map(|r| serde_json::from_str(r.path.strip_prefix(PREFIX)?).ok()).collect()
+}
+
 impl Sources {
+    // eframe queues the write after App::save; retain the previous generation as well.
+    pub(crate) fn saving_git_sources(&mut self) {
+        self.git.saved = std::mem::replace(&mut self.git.saving, snapshots(&self.registered));
+    }
+
     pub(crate) fn git_status(&self) -> serde_json::Value {
         let active = self.git.active.as_ref();
         let ids = self
@@ -79,11 +96,18 @@ impl Sources {
         let ctx = ctx.clone();
         let state = Arc::new(Progress::default());
         let worker = state.clone();
+        let root = self.git.cache_root();
+        let mut roots = snapshots(&self.registered);
+        roots.extend_from_slice(&self.git.saved);
+        roots.extend_from_slice(&self.git.saving);
+        roots.extend(previous.iter().cloned());
         std::thread::Builder::new()
             .name("pcbcraft-git-library".into())
             .spawn(move || {
-                let result = cache()
+                let result = root
                     .and_then(|root| {
+                        // Only this worker owns the slot; no other fetch can be between persistence and adoption.
+                        pcbcraft_storage::library::git::prune(&root, &roots, &worker.cancelled);
                         fetch(&root, selection, previous.as_ref(), &worker.cancelled, |stage| {
                             if let Ok(mut value) = worker.stage.lock() {
                                 *value = stage.to_owned();
@@ -125,6 +149,7 @@ impl PcbApp {
     }
 
     pub(crate) fn show_git_form(&mut self) {
+        self.library_sources.git.refusal = None;
         self.library_sources.git.form = Some(Selection { origin: String::new(), reference: "refs/heads/main".into(), folder: String::new() });
     }
 
@@ -152,11 +177,16 @@ impl PcbApp {
             ui.text_edit_singleline(&mut form.reference);
             ui.label("Library subfolder (optional)");
             ui.text_edit_singleline(&mut form.folder);
+            if let Some(error) = &self.library_sources.git.refusal {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
             connect = ui.button("Fetch library").clicked();
         });
-        if connect {
-            self.message = self.connect_git(ui.ctx(), form).err();
-        } else if open {
+        if open && connect {
+            self.library_sources.git.refusal = self.connect_git(ui.ctx(), form.clone()).err();
+            open = self.library_sources.git.refusal.is_some();
+        }
+        if open {
             self.library_sources.git.form = Some(form);
         }
     }

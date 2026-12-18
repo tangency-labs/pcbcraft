@@ -133,7 +133,14 @@ impl Sources {
         } else {
             Default::default()
         };
-        Self { pending, registered, statuses, ..Self::default() }
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            git: git::State::restored(&registered),
+            pending,
+            registered,
+            statuses,
+            ..Self::default()
+        }
     }
     /// Persist personal folder registrations on desktop and names/IDs on the browser; never cache definitions.
     pub(super) fn storage_text(&self) -> String {
@@ -403,7 +410,6 @@ impl Sources {
             let preserve = active.is_some();
             #[cfg(not(target_arch = "wasm32"))]
             if preserve && let Some(job) = &self.job {
-                self.deferred.remove(&job.source);
                 if !self.registered.iter().any(|r| r.source == job.source)
                     && let Some(old) = self.git.latest_attempt.replace(job.source.clone())
                     && old != job.source
@@ -442,6 +448,8 @@ impl Sources {
                                 } else {
                                     match session.install_library_source(&job.source, source.clone()) {
                                         Ok(()) => {
+                                            #[cfg(not(target_arch = "wasm32"))]
+                                            self.deferred.remove(&job.source);
                                             self.failed_names.remove(&job.source);
                                             self.statuses.insert(job.source.clone(), "Available".into());
                                             if let Some(registration) = registration {
@@ -457,6 +465,7 @@ impl Sources {
                                                     <= sources::MAX_CATALOG_BYTES
                                             {
                                                 self.deferred.insert(job.source.clone(), source);
+                                                self.git.retry_generation = None;
                                             }
                                             if !preserve && !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
                                                 session.mark_library_unavailable(&job.source);
@@ -512,9 +521,14 @@ impl Sources {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.job.is_none() && self.pending.is_empty() && !self.deferred.is_empty() {
+        if self.job.is_none()
+            && self.pending.is_empty()
+            && !self.deferred.is_empty()
+            && self.git.retry_generation != Some(session.libraries().generation())
+        {
             let ids: Vec<_> = self.deferred.keys().cloned().collect();
-            let mut errors = session.restore_git_sources(std::mem::take(&mut self.deferred));
+            let mut errors = session.restore_git_sources(&mut self.deferred);
+            self.git.retry_generation = Some(session.libraries().generation());
             for id in ids {
                 let status = errors.remove(&id).unwrap_or_else(|| "Available".into());
                 self.statuses.insert(id, status);
