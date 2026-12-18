@@ -1648,6 +1648,14 @@ impl Catalog {
         Ok(())
     }
 
+    /// Whether this catalog disputes an identity, field meaning or lifecycle address that `base`
+    /// did not already dispute.
+    fn adds_conflicts(&self, base: &Self) -> bool {
+        !self.conflicts.is_subset(&base.conflicts)
+            || !self.field_conflicts.is_subset(&base.field_conflicts)
+            || !self.assertion_conflicts.is_subset(&base.assertion_conflicts)
+    }
+
     fn install_inner(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         self.check_writable(id).map_err(CommandError::InvalidParams)?;
         if !crate::board::definition::valid_id(id) {
@@ -1997,36 +2005,61 @@ impl Session {
         let mut errors = self.restore_git_batch(deferred.clone(), &mut retry);
         deferred.retain(|id, _| retry.contains(id));
         // Validate each provider in its own probe, not as a bystander in another
-        // source's dispute. Remove failures simultaneously, then recheck dependents
-        // without those providers. Only a fully validated batch can go live.
+        // source's dispute. Only a fully validated batch can go live.
         if retry.len() > 1 {
             let mut possible = deferred.clone();
             loop {
                 let mut failed = BTreeSet::new();
                 for (id, source) in &possible {
-                    let mut probe = (*self.libraries).clone();
-                    if probe.install_inner(id, source.clone()).is_err() || self.libraries.check_git_consumers("", &probe).is_err() {
-                        failed.insert(id.clone());
-                        continue;
-                    }
-                    let rivals = source.git_rivals();
-                    for (peer, other) in &possible {
-                        if peer == id || rivals(other) {
-                            continue;
-                        }
-                        if probe.install_inner(peer, other.clone()).is_err() {
-                            // An incomplete probe cannot safely break a tie.
-                            return errors;
-                        }
-                    }
-                    if probe.validate_git(source).is_err() {
+                    // An incomplete probe cannot safely break a tie.
+                    let Some(probe) = self.git_probe(id, source, &possible, |_| true) else { return errors };
+                    if !probe.is_some_and(|probe| probe.validate_git(source).is_ok()) {
                         failed.insert(id.clone());
                     }
                 }
                 if failed.is_empty() {
                     break;
                 }
-                possible.retain(|id, _| !failed.contains(id));
+                // A source can fail only because another failed source disputes a record it
+                // relies on. Check each failure again on the peers that passed, plus the failed
+                // peers that add no new dispute there. Prune only the failures that still do not
+                // validate, and check the others again once those are gone.
+                let mut pruned = BTreeSet::new();
+                for id in &failed {
+                    let source = &possible[id];
+                    let Some(probe) = self.git_probe(id, source, &possible, |peer| !failed.contains(peer)) else { return errors };
+                    let Some(mut probe) = probe else {
+                        pruned.insert(id.clone());
+                        continue;
+                    };
+                    let rivals = source.git_rivals();
+                    let mut quiet = Vec::new();
+                    for peer in &failed {
+                        let other = &possible[peer];
+                        if peer == id || rivals(other) {
+                            continue;
+                        }
+                        let mut staged = probe.clone();
+                        if staged.install_inner(peer, other.clone()).is_err() {
+                            return errors;
+                        }
+                        if !staged.adds_conflicts(&probe) {
+                            quiet.push((peer, other));
+                        }
+                    }
+                    for (peer, other) in quiet {
+                        if probe.install_inner(peer, other.clone()).is_err() {
+                            return errors;
+                        }
+                    }
+                    if probe.validate_git(source).is_err() {
+                        pruned.insert(id.clone());
+                    }
+                }
+                // When every failure passes without the others, they only dispute each other.
+                // Defer them all rather than choose one.
+                let pruned = if pruned.is_empty() { failed } else { pruned };
+                possible.retain(|id, _| !pruned.contains(id));
             }
             for id in possible.keys() {
                 retry.remove(id);
@@ -2036,6 +2069,29 @@ impl Session {
         }
         deferred.retain(|id, _| retry.contains(id));
         errors
+    }
+
+    /// Stage one deferred source on the live catalog with the admitted peers that are not its
+    /// rivals. The outer `None` means a peer could not be staged, so the probe decides nothing.
+    /// The inner `None` means the source itself cannot be staged or breaks a live consumer.
+    fn git_probe(
+        &self,
+        id: &str,
+        source: &Arc<NativeSource>,
+        peers: &BTreeMap<String, Arc<NativeSource>>,
+        admit: impl Fn(&String) -> bool,
+    ) -> Option<Option<Catalog>> {
+        let mut probe = (*self.libraries).clone();
+        if probe.install_inner(id, source.clone()).is_err() || self.libraries.check_git_consumers("", &probe).is_err() {
+            return Some(None);
+        }
+        let rivals = source.git_rivals();
+        for (peer, other) in peers {
+            if peer != id && !rivals(other) && admit(peer) {
+                probe.install_inner(peer, other.clone()).ok()?;
+            }
+        }
+        Some(Some(probe))
     }
 
     fn restore_git_batch(&mut self, mut pending: BTreeMap<String, Arc<NativeSource>>, retry: &mut BTreeSet<String>) -> BTreeMap<String, String> {
