@@ -381,14 +381,15 @@ pub fn overview(ui: &mut Ui, id: egui::Id, height: f32, data: &Overview<'_>, acc
                 let base = data.colors.get(index).copied().unwrap_or(s.copper_front);
                 let accent = crate::board::selected_copper(base, s.selection);
                 paint_pour_loops(&p, pour, proj, Stroke::new(OVERVIEW_HIGHLIGHT_HALO, accent.gamma_multiply(0.32)));
-                paint_pour_loops(&p, pour, proj, Stroke::new(OVERVIEW_HIGHLIGHT_STROKE, accent));
+                // Keep the layer identifiable even when the halo falls back to the theme selection color.
+                paint_pour_loops(&p, pour, proj, Stroke::new(OVERVIEW_HIGHLIGHT_STROKE, base));
                 if !pour.outer.is_empty() {
                     let mut poly_bounds = Rect::NOTHING;
                     for &pt in &pour.outer {
                         poly_bounds.extend_with(proj.map(pt));
                     }
                     if poly_bounds.is_finite() && poly_bounds.width() < 4.0 && poly_bounds.height() < 4.0 {
-                        p.circle_stroke(poly_bounds.center(), 4.0, Stroke::new(1.5, accent));
+                        p.circle_stroke(poly_bounds.center(), 4.0, Stroke::new(1.5, base));
                     }
                 }
             }
@@ -508,13 +509,9 @@ mod tests {
                     triangles: vec![[0, 1, 2], [0, 2, 3]],
                 }],
             },
-            OverviewPour {
-                outer: vec![pos2(24.0, 2.0), pos2(38.0, 2.0), pos2(38.0, 18.0), pos2(24.0, 18.0)],
-                holes: Vec::new(),
-                islands: Vec::new(),
-            },
+            OverviewPour { outer: vec![pos2(24.0, 2.0), pos2(24.2, 2.0), pos2(24.2, 2.2), pos2(24.0, 2.2)], holes: Vec::new(), islands: Vec::new() },
         ];
-        let colors = [Color32::from_rgb(200, 60, 60), Color32::from_rgb(60, 120, 210)];
+        let colors = [Color32::from_rgb(200, 60, 60), Color32::YELLOW];
 
         let render = |viewport: Option<Rect>, highlighted: Option<usize>| {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 200.0))), ..Default::default() };
@@ -568,5 +565,14 @@ mod tests {
                 && matches!(&c.shape, egui::Shape::Path(path) if (path.stroke.width - OVERVIEW_HIGHLIGHT_STROKE).abs() < 1e-3)),
             "highlighted pour outline should paint at OVERVIEW_HIGHLIGHT_STROKE"
         );
+
+        // No mesh to convey the layer hue: both the path and the tiny-pour marker must carry it.
+        let selection = crate::canvas_scheme::active().selection;
+        assert_ne!(selection, colors[1]);
+        assert_eq!(crate::board::selected_copper(colors[1], selection), selection);
+        let (_, shapes) = render(None, Some(1));
+        assert!(shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Path(path)
+            if (path.stroke.width - OVERVIEW_HIGHLIGHT_STROKE).abs() < 1e-3 && path.stroke.color == egui::epaint::ColorMode::Solid(colors[1]))));
+        assert!(shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Circle(circle) if circle.stroke.color == colors[1])));
     }
 }

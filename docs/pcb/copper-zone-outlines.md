@@ -402,9 +402,11 @@ a document undo entry.
 
 In PCB Layout, **View → Panels → Pours** opens the read-only **Pour Inspector** displaying a
 compact board overview above a table of each copper pour's net, layer, priority, pieces, coverage
-percentage and stitching via count from the same fill summary. The board overview shows the board
-outline, every pour across all copper layers, the highlighted pour's outline and filled copper,
-and (when zoomed in) the currently visible canvas region. Click a row or use Up or Down to
+percentage and stitching via count from the same fill summary. The overview shows the board
+outline and pours across all copper layers. It outlines the selected pour in its layer color and
+marks the visible canvas region with a dashed rectangle when zoomed in. Filled copper appears
+when available and within the overview's mesh budget. Large pours that exceed the budget still
+show their outlines. Click a row or use Up or Down to
 highlight a pour on the canvas and in the overview without panning. Click the overview to center
 the canvas on that pour at the current zoom. If its layer is hidden, only the highlighted pour is
 temporarily shown. Stepping to another pour or closing the inspector clears that preview without
