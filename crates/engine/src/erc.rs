@@ -271,7 +271,8 @@ impl RuleResult {
 
     /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
     /// beyond the detailed list. Every unmatched hierarchical label and connected no-connect pin
-    /// is an error; net-name conflicts are warnings.
+    /// is an error; net-name conflicts are warnings. A lone global label counts when its run
+    /// severity is error.
     pub fn total_errors(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_errors,

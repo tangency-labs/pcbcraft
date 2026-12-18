@@ -249,7 +249,10 @@ Analyze tab and exposes `erc_report:run_again` (or `erc_report:cancel`
 while a check is running), `dialog:no_connect_check:close`, and
 revision-scoped row targets `erc_report:report:REVISION:row:INDEX:show`
 and `erc_report:report:REVISION:row:INDEX:remove`, plus label-name row targets
-`erc_report:report:REVISION:label:INDEX:show`. Output Setup
+`erc_report:report:REVISION:label:INDEX:show`. The `erc_report:lone_global_label`
+selector picks the lone global label severity for the next run through
+`erc_report:lone_global_label:ignore`, `erc_report:lone_global_label:warning`, or
+`erc_report:lone_global_label:error`; the choice applies on Run again. Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,

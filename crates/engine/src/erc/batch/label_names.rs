@@ -1,6 +1,8 @@
 //! Cooperative label-name conflict evaluation for [`super::ErcJob`].
 //!
-//! A single global label also needs evaluation when the lone-label rule is enabled.
+//! Runs only when the project has at least two distinct authored names (for
+//! `case_only_names`), both a local label and a global label (for `local_global_same_name`), or
+//! any global label while `lone_global_label` is not ignored for the run.
 //! Every loop over project-sized collections yields through `meter.visit().await`, and all
 //! working indexes live on [`LabelNamesWork`] so an interrupted or completed job retires them
 //! one entry at a time without blocking interactive frames.

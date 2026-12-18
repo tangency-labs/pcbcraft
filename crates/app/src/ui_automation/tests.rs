@@ -3650,6 +3650,82 @@ fn named_erc_ribbon_and_dialog_workflow() {
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
+/// The ERC dialog's lone global label selector is a live target: named input opens it, picks a
+/// severity and reruns through `erc_report:run_again`, and the new report carries that severity
+/// and a navigable lone-label row without editing the project.
+#[test]
+fn named_erc_lone_label_severity_selector_reruns_with_the_chosen_level() {
+    use pcbcraft_engine::{erc, net_labels};
+
+    let wait_erc = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..1024 {
+            if !h.state().erc_pending() {
+                break;
+            }
+            tick(h);
+        }
+        assert!(!h.state().erc_pending(), "ERC did not finish within bounded frames");
+        h.run();
+    };
+
+    let mut h = ready();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            net_labels::ADD,
+            &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":20_320_000,"y_nm":20_320_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    h.run();
+    let rev = h.state().session.revision();
+    let snapshot = h.state().session.snapshot().unwrap();
+
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Electrical:ERC");
+    wait_erc(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    let ignored = h.state().session.erc_report().unwrap().0;
+    assert_eq!(ignored.severities.lone_global_label, erc::Severity::Ignore);
+    assert!(ignored.label_names().is_none_or(|report| report.findings.is_empty()));
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev}:label:0:show")})).is_err());
+
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:lone_global_label"})).unwrap();
+    assert!(
+        handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == "erc_report:lone_global_label" && target["enabled"] == true),
+        "{handles}"
+    );
+    click_handle(&mut h, "erc_report:lone_global_label");
+    let choices = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:lone_global_label:"})).unwrap();
+    let names: Vec<&str> = choices["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for level in ["ignore", "warning", "error"] {
+        let expected = format!("erc_report:lone_global_label:{level}");
+        assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
+    }
+    click_handle(&mut h, "erc_report:lone_global_label:warning");
+    assert!(std::sync::Arc::ptr_eq(&ignored, &h.state().session.erc_report().unwrap().0), "choosing a level alone must not replace the report");
+
+    click_handle(&mut h, "erc_report:run_again");
+    wait_erc(&mut h);
+    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
+    let raised = h.state().session.erc_report().unwrap().0;
+    assert_eq!(raised.severities.lone_global_label, erc::Severity::Warning);
+    let lone = raised.label_names().unwrap();
+    assert_eq!(lone.findings.len(), 1);
+    assert_eq!(lone.findings[0].rule, erc::label_names::LONE_GLOBAL);
+    assert_eq!(lone.findings[0].severity, "warning");
+    let live_read = command(&mut h, erc::REPORT, json!({})).unwrap();
+    assert_eq!(live_read["status"], "current");
+    assert_eq!(live_read["erc_report"]["severities"]["lone_global_label"], "warning", "{live_read}");
+
+    click_handle(&mut h, &format!("erc_report:report:{rev}:label:0:show"));
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert!(h.state().views.active.schematic.selection.single_net_label().is_some());
+    assert_eq!(h.state().session.revision(), rev);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
 /// Home's recovery entry and the startup recovery modal expose stable targets for listing,
 /// confirmation, discard, pagination and recovery without duplicate row handles.
 #[test]
