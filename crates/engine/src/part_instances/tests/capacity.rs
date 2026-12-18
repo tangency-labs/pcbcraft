@@ -632,13 +632,12 @@ fn escape_pads_names_the_same_reserved_channel_on_replay_and_apply() {
     assert_eq!(session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
 }
 
-/// Full 32 × 32 grid, 0.5 mm round lands on 1 mm pitch, two copper layers. Pick the inner signal first.
-#[test]
-fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
-    use crate::{ADD_DRAWING, ESCAPE_PADS, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
+/// Full 32 × 32 grid with assigned signals on B16 and A20.
+fn escape_bga(grid: Json) -> Session {
+    use crate::{ADD_DRAWING, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose};
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
-    assert_eq!(load(&mut session, symbol(1024), footprint(1024, 0), part(1024)), json!([]));
+    assert_eq!(load(&mut session, symbol(1024), grid, part(1024)), json!([]));
     let resolved = session.execute(sources::RESOLVE_PART, &json!({"library":"grid","definition":"bga-1024","definition_revision":1})).unwrap();
     apply(
         &mut session,
@@ -655,16 +654,56 @@ fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
     let project = session.project().unwrap();
     let target = project.board_target().unwrap();
     let view = project.board_view(target).unwrap();
-    let placed = view.footprints().next().unwrap();
-    assert_eq!(placed.pads.len(), 1024);
-    let fp = placed.id;
     let outline = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
-    let layers: Vec<_> = view.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
     apply(
         &mut session,
         ADD_DRAWING,
         json!({"layer":outline,"points":[{"x_nm":-20000000,"y_nm":-20000000},{"x_nm":20000000,"y_nm":-20000000},{"x_nm":20000000,"y_nm":20000000},{"x_nm":-20000000,"y_nm":20000000}],"closed":true}),
     );
+    session
+}
+
+#[test]
+fn escape_pads_explains_reach_when_the_only_other_layer_is_a_plane() {
+    let mut grid = footprint(1024, 0);
+    for pad in grid["pads"].as_array_mut().unwrap() {
+        for axis in ["x_nm", "y_nm"] {
+            pad["center"][axis] = json!(pad["center"][axis].as_i64().unwrap() * 127 / 100);
+        }
+    }
+    grid["graphics"][0]["width_nm"] = json!(40_000_000);
+    grid["graphics"][0]["height_nm"] = json!(40_000_000);
+    let mut session = escape_bga(grid);
+    let mut setup = session.inspect()["project"]["board"]["setup"].clone();
+    setup["stackup"]["strata"][2]["role"] = json!("plane");
+    apply(&mut session, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let fp = project.board_view(target).unwrap().footprints().next().unwrap().id;
+    let pads = json!([{"footprint":fp,"pad":"B16"}]);
+    let params = json!({"board":target.board,"expected_revision":session.revision(),"pads":pads,"dry_run":true});
+    let preview = session.execute(crate::ESCAPE_PADS, &params).unwrap();
+    let row = &preview["escape"]["refused"][0];
+    assert_eq!(row["pad"], pads[0], "{preview}");
+    assert_eq!(row["reason"], "beyond_reach");
+    let message = row["message"].as_str().unwrap();
+    assert!(message.contains("1270000 nm"), "{message}");
+    assert!(message.contains("max_reach_nm: 1000000"), "{message}");
+    assert!(message.contains("no other routing layer"), "{message}");
+}
+
+/// Pick the inner signal first on a 1 mm pitch array with two routing layers.
+#[test]
+fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
+    use crate::ESCAPE_PADS;
+    let mut session = escape_bga(footprint(1024, 0));
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let view = project.board_view(target).unwrap();
+    let placed = view.footprints().next().unwrap();
+    assert_eq!(placed.pads.len(), 1024);
+    let fp = placed.id;
+    let layers: Vec<_> = view.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     let pads = json!([{"footprint":fp,"pad":"B16"},{"footprint":fp,"pad":"A20"}]);
     let revision = session.revision();

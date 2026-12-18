@@ -158,11 +158,14 @@ impl Planner<'_> {
         // Phase 1: Try direct surface escape on pad_layer (if it is a usable routing layer)
         // to an open endpoint outside the footprint's pad array.
         if routing_layers.contains(&pad_layer) {
+            let mut minimum_reach = f64::INFINITY;
             for &direction in &candidate_dirs {
                 let unit = unit(direction);
                 let pad_extent = extent_along(bounds, center, unit);
                 let array_extent = extent_along(fp_bounds, center, unit);
-                if array_extent - pad_extent > request.reach_nm as f64 {
+                let required = array_extent - pad_extent;
+                minimum_reach = minimum_reach.min(required);
+                if required > request.reach_nm as f64 {
                     continue;
                 }
                 // A longer collinear segment cannot bypass an obstacle on the shortest one.
@@ -190,6 +193,16 @@ impl Planner<'_> {
                     via: None,
                     tracks: vec![stub],
                 }));
+            }
+            if routing_layers.len() == 1 && minimum_reach > request.reach_nm as f64 {
+                return refuse(
+                    "beyond_reach",
+                    format!(
+                        "{name} needs at least {} nm to leave the pad array (max_reach_nm: {}); no other routing layer is available for a via",
+                        minimum_reach.ceil(),
+                        request.reach_nm
+                    ),
+                );
             }
         }
         // Phase 2: Dogbone to a through via and exit on another usable signal routing layer.

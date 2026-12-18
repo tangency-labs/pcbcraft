@@ -151,7 +151,9 @@ optimization or guarantee of a complete route to the destination.
 Review `escape.escaped` and `escape.refused`. For each success, `exit_layer`
 and `endpoint` identify the last track end; use them as `layer` and the first
 point of `pcb.add_tracks`. A refusal names the pad and reason, with the first
-blocking rule when available. For an earlier pick, `blocked.other_object`
+blocking rule when available. If no surface direction fits `max_reach_nm`
+and no other routing layer is available, `beyond_reach` reports the minimum
+reach needed to leave the array. For an earlier pick, `blocked.other_object`
 names its footprint and pad and distinguishes a planned track or via from a
 reserved continuation. That continuation protects space to route onward;
 it is not copper added to the board. Existing obstacles retain their board
