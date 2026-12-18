@@ -108,6 +108,7 @@ fn subset(a: &BoardSelection, b: &BoardSelection) -> bool {
         && a.zones.is_subset(&b.zones)
         && a.tracks.is_subset(&b.tracks)
         && a.vias.is_subset(&b.vias)
+        && a.arcs.is_subset(&b.arcs)
 }
 /// A secondary press on this canvas cancels the group move. A press over another pane or on a
 /// floating card or window above the canvas is not handled here; each press is judged where it landed.
@@ -221,7 +222,10 @@ impl PcbApp {
 
     /// Start Move or a held drag for an explicit group before category-specific handlers can consume it.
     /// Cancel if input expires or the selection changes before pickup or while moving. A group whose
-    /// via holds an unselected track end is captured for the contact-preserving move.
+    /// via holds an unselected track end is captured for the contact-preserving move on a board
+    /// without circular arcs; on an arc board the group moves rigidly, and a group with such a via,
+    /// or with a footprint that holds an arc end on a pad, is refused with a notice. Saved
+    /// teardrops refuse every group move.
     pub(super) fn board_move_ready(&mut self, ctx: &Context, id: ViewId, enabled: bool) -> bool {
         let Some(project) = self.session.snapshot() else { return false };
         let Some(view) = self.views.view_mut(id) else { return false };
@@ -283,6 +287,10 @@ impl PcbApp {
         }
         let (Some(source), Some(target)) = (input, view.board.target) else { return false };
         let Some(board) = project.board_view(target) else { return false };
+        if crate::board_tracks::detaches_via_track(board, &crate::board_clipboard::copper(&items), None) {
+            self.message = Some(crate::board_canvas::ARC_VIA_NOTICE.into());
+            return false;
+        }
         let visible = crate::board_canvas::all_visible(board, &view.board, view.filters, &self.board_appearance);
         if !subset(&items, &visible) {
             return false;
@@ -295,6 +303,7 @@ impl PcbApp {
             .or_else(|| board.drawings().iter().find(|d| items.drawings.contains(&d.id)).and_then(|d| d.points.first().copied()))
             .or_else(|| board.tracks().iter().find(|t| items.tracks.contains(&t.id)).map(|t| t.start))
             .or_else(|| board.vias().iter().find(|v| items.vias.contains(&v.id)).map(|v| v.at))
+            .or_else(|| board.arc_tracks().iter().find(|a| items.arcs.contains(&a.id)).map(|a| a.start))
             .unwrap_or(Point { x_nm: 0, y_nm: 0 });
         // Decided once per pickup: a selected via holding an unselected track end moves through
         // the contact-preserving path, as the arrow nudge and a copper-only drag do.
@@ -363,6 +372,8 @@ impl PcbApp {
                 if delta != d.delta {
                     d.delta = delta;
                     let shown = if d.preserve { d.plan.connected_at(delta) } else { d.plan.at(delta) };
+                    // The followers that keep driving dimensions show before release, as the command places them.
+                    let shown = shown.and_then(|shown| d.plan.followed(shown));
                     match shown {
                         Ok(shown) => {
                             d.shown = shown;
@@ -381,15 +392,16 @@ impl PcbApp {
             target: Some(target),
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
-            // Previews draw the same airwires the view does, per-net filter included.
+            // Previews draw the same airwires the view does, per-net and per-class filters included.
             ratsnest_nets: view.board.ratsnest_nets.clone(),
+            ratsnest_classes: view.board.ratsnest_classes.clone(),
             selection: items.footprints,
             ..Default::default()
         };
         state.drawing.select_many(items.drawings);
         state.zones.zone = true;
         state.zones.select_many(items.zones);
-        state.tracks.selected = items.tracks.union(&items.vias).copied().collect();
+        state.tracks.selected = items.tracks.iter().chain(&items.vias).chain(&items.arcs).copied().collect();
         let _ = crate::board_canvas::show(
             ui,
             board,
@@ -410,6 +422,7 @@ impl PcbApp {
             Default::default(),
             self.preferences.units,
             &self.keymap,
+            None,
             None,
         );
         view.board.rotate_requested = 0;

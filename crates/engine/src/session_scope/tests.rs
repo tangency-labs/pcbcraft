@@ -1,10 +1,12 @@
 use super::*;
 use crate::{
-    ADD_DRAWING, ADD_TRACKS, INITIALIZE_BOARD_SETUP, MOVE_SYMBOL, PLACE_FOOTPRINT, PLACE_RESISTOR, Project, SET_ASSEMBLY_PROFILE, authoring, catalog,
+    ADD_DRAWING, ADD_TRACKS, DETACH_JUNCTION_BRANCH, DRAW_WIRE, INITIALIZE_BOARD_SETUP, MOVE_SYMBOL, PLACE_FOOTPRINT, PLACE_RESISTOR, Project,
+    SET_ASSEMBLY_PROFILE, authoring, catalog,
     error_codes::ErrorCode,
     library::parts::{Package, Reference},
     part_authoring::Record,
     persistence::encode_documents,
+    schematic::WireEndpoint,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -151,7 +153,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
     let revision = reader.revision();
     let symbol = &project.symbols()[0];
     let setup = project.board_setup().unwrap();
-    let layer = setup.layers().iter().find(|layer| layer.purpose == board::setup::LayerPurpose::Copper).unwrap().id;
+    let copper: Vec<_> = setup.copper_stack().map(|facts| facts.layer).collect();
+    let layer = copper[0];
     let where_used = symbol_where_used(&project);
     let netlist_text = control.execute(netlist::EXPORT_NETLIST, &json!({})).unwrap()["netlist"]["files"][0]["contents"].clone();
     let net = json!({"kind":"derived","anchor":project.inspect_net_registry().unwrap()["nets"][0]["anchor"]});
@@ -160,8 +163,27 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let id = command.id;
         // These are independent expectations, not derived from the production access policy.
         let params = match id {
-            netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL => json!({"board":board}),
+            netlist::EXPORT_BOARD_NETLIST
+            | CHECK_ASSEMBLY
+            | board::fill::INSPECT_FILL
+            | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::fabrication::ipc2581::EXPORT_IPC2581 => {
+                json!({"board":board})
+            }
+            board::impedance::CALCULATE_IMPEDANCE => json!({
+                "board": board,
+                "signal_layer": copper[0],
+                "reference_layers": [copper[1]],
+                "topology": "surface_microstrip",
+                "mode": "forward",
+                "width_nm": 200_000,
+            }),
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
+            board::drc::capability::CHECK_CAPABILITY => {
+                json!({"board":board,"profile":{"format":"pcbcraft-fabrication-profile/1","id":"00000000-0000-0000-0000-000000000007","revision":1,"name":"Any",
+                    "version_date":"2026-12-13","provenance":{"document":"Synthetic"},"units":{"length":"nm","ratio":"1"},
+                    "constraints":{"holes":{"min_finished_plated_hole_nm":200_000}}}})
+            }
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
                 // A read: both hosts check the same generated files and give the same report.
                 json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})
@@ -181,6 +203,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | part_groups::INSPECT_GROUPS
             | part_instances::INSPECT_FIELDS
             | INSPECT_LAYER_GROUPS
+            | board::census::CENSUS
             | sources::LIST
             | sources::AVAILABLE_REVISIONS
             | sources::lifecycle::INSPECT
@@ -191,11 +214,14 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | crate::INSPECT_VARIANTS
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET
-            | crate::BOM => json!({}),
+            | crate::BOM
+            | crate::CHECK_BOM
+            | crate::COMPARE_BOM => json!({}),
             crate::EXPORT_BOM => json!({"format":"xlsx","grouped":true}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
             clipboard::COPY => json!({"items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
+            clipboard::blocks::CAPTURE => json!({"name":"Single part","items":{"symbols":[symbol.id()],"wires":[]},"expected_revision":revision}),
             board::clipboard::COPY => json!({"items":{"drawings":[drawing]},"expected_revision":revision}),
             parameters::LIST => json!({"scope":"project"}),
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
@@ -234,6 +260,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
+            board::matching_objects::FIND_MATCHING => {
+                // A read: this fixture has no copper or placed footprint to compare with, so both
+                // hosts give the same lookup failure. The successful runs are in the module's tests.
+                let params = json!({"board":board,"object":"footprint-999","properties":["side"]});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::back_annotation::PREVIEW_REFERENCE_RENAME => {
                 // A read: this fixture has no placed footprint, so both hosts must give the same
                 // lookup failure, never a scope refusal. The successful read-only preview is in
@@ -259,6 +296,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::circular_guide::INSPECT_GUIDES => json!({"board":board}),
+            crate::page_references::LIST | crate::schematic_pdf::EXPORT_PDF => json!({}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::region::INSPECT_REGION => {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
@@ -328,6 +366,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            // A read: without stackup thicknesses both hosts report the same missing inputs;
+            // the estimates are in board::impedance::command::tests.
+            board::impedance::ESTIMATE_IMPEDANCE => json!({"board":board,"side":"front","width_nm":300_000,"cover":"none"}),
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
             board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
             board::placement_report::PLACEMENT_REPORT => {
@@ -343,6 +384,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             net_classes::RESOLVE => json!({"classes":[]}),
             board::matching_groups::INSPECT => json!({"board":board}),
+            board::model_states::INSPECT_MODEL_STATES => json!({"board":board}),
             board::matching_groups::report::REPORT => json!({"board":board}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::FIND_CLASS_CANDIDATES => json!({"pattern":"REV*"}),
@@ -358,6 +400,19 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             sources::PREVIEW_PIN_REMAP => json!({"item":remap_item,"pins":[{"unit":"main","object":"1","number":"7"}]}),
             sources::PREVIEW_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
+            sources::GENERATE_LAND_PATTERN_FOOTPRINT => json!({
+                "input": {
+                    "family": "chip",
+                    "density": "b",
+                    "nominal_length_nm": 1_600_000,
+                    "lead_span": {"min_nm": 1_500_000, "max_nm": 1_700_000},
+                    "terminal_length": {"min_nm": 200_000, "max_nm": 500_000},
+                    "terminal_width": {"min_nm": 700_000, "max_nm": 900_000},
+                    "fabrication_tolerance_nm": 100_000,
+                    "placement_tolerance_nm": 50_000
+                },
+                "footprint": {"id": "r-0603-generated", "name": "R_0603_generated"}
+            }),
             sources::CHECK_LAND_PATTERN_DEVIATION => json!({
                 "library": "basic-components",
                 "definition": "resistor-0603",
@@ -375,6 +430,16 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 "tolerance_nm": 200_000
             }),
             sources::WHERE_USED => where_used.clone(),
+            INSPECT_PAD_OPENINGS => {
+                // A missing footprint is a lookup error in both scopes, never a scope refusal.
+                let params = json!({"board":board,"target":{"footprint":"footprint-9999","pad":"1"},"side":"front"});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::replication::MATCH_BLOCK_TARGETS => {
                 // A read: this fixture's board has no placed footprint, so both hosts must give the
                 // same lookup failure, never a scope refusal. Successful matching is tested in
@@ -406,6 +471,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 let params = json!({"instances":[project.components().next().unwrap().id()],"expected_revision":revision});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            INSPECT_JUNCTION => {
+                // A read: this fixture has no wires, so both hosts give the same lookup failure,
+                // never a scope refusal. A successful read-only inspection is tested below.
+                let params = json!({"junction":"junction-999999"});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
                     assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
                 }
@@ -467,6 +543,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             // These readers create a disposable project to build a fragment with its own IDs.
             assert!(actual["clipboard"].as_str().is_some_and(|text| !text.is_empty()), "{id}");
             assert_eq!(actual["revision"], expected["revision"], "{id}");
+        } else if id == clipboard::blocks::CAPTURE {
+            // Capture allocates a fresh block UUID on each call.
+            assert!(actual["block"].as_str().is_some_and(|text| !text.is_empty()), "{id}");
+            assert_eq!(actual["revision"], expected["revision"], "{id}");
         } else {
             assert_eq!(actual, expected, "{id}");
         }
@@ -495,6 +575,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             assert_eq!(actual["findings"], json!([]));
             assert_eq!(actual["can_accept"], true);
             assert_eq!(actual["created"], false);
+            assert_eq!(actual["saved"], false);
+        }
+        if id == sources::GENERATE_LAND_PATTERN_FOOTPRINT {
+            assert_eq!(actual["item"]["id"], "r-0603-generated");
+            assert_eq!(actual["pattern"]["lands"].as_array().map(Vec::len), Some(2));
             assert_eq!(actual["saved"], false);
         }
         if id == sources::CHECK_LAND_PATTERN_DEVIATION {
@@ -632,6 +717,37 @@ fn library_check_runs_read_only_without_changing_the_session() {
     assert_eq!(reader.inspect(), before);
     assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
     assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
+/// A read-only reviewer can inspect a junction and preview detaching a branch, matching an
+/// editing session exactly, but the detach itself is refused before it changes anything.
+#[test]
+fn read_only_sessions_inspect_junctions_but_cannot_detach_branches() {
+    let mut editor = Session::default();
+    editor.apply("project.new", &json!({"name":"Junction scope"})).unwrap();
+    let point = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+    editor.apply(DRAW_WIRE, &json!({"from":point(0,0),"to":point(10,0),"bends":[],"expected_revision":editor.revision()})).unwrap();
+    let wire = editor.project().unwrap().wires()[0].id();
+    let branch = json!({"from":{"wire":wire,"at":point(5,0)},"to":point(5,6),"bends":[],"expected_revision":editor.revision()});
+    editor.apply(DRAW_WIRE, &branch).unwrap();
+    let project = editor.snapshot().unwrap();
+    let (junction, _) = project.junctions().find(|(id, _)| project.junction_degree(*id) == 3).unwrap();
+    let detached = project.wires().iter().find(|w| w.endpoints().contains(&WireEndpoint::Junction(junction))).unwrap().id();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let mut control = Session::default();
+    control.open_snapshot(project.clone());
+    let revision = reader.revision();
+    let params = json!({"junction":format!("junction-{junction}"),"wire":detached,"expected_revision":revision});
+    let inspected = reader.execute(INSPECT_JUNCTION, &params).unwrap();
+    assert_eq!(inspected, control.execute(INSPECT_JUNCTION, &params).unwrap());
+    assert_eq!(inspected["branches"].as_array().map(Vec::len), Some(3));
+    assert!(inspected["detach_preview"].is_object());
+    assert_eq!(reader.apply(INSPECT_JUNCTION, &params).unwrap(), revision);
+    let error = reader.apply(DETACH_JUNCTION_BRANCH, &params).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::OutOfScope);
+    assert_eq!(reader.revision(), revision);
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
 }
 
 /// A read-only reviewer can preview a board reference rename without mutating the project.

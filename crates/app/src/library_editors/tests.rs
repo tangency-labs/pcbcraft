@@ -74,7 +74,7 @@ fn symbol_editor_edits_semiconductor_parameters_as_one_revision() {
     let doc = &h.state().library_editors.documents[&id];
     assert_eq!(doc.session.revision(), revision + 1);
     let updated = doc.session.snapshot();
-    assert_eq!(updated.native().unwrap()["simulation"]["parameters"], json!({"BF":"150","IS":"10f"}));
+    assert_eq!(updated.native().unwrap()["simulation"]["parameters"], json!({"BF":"150","CJC":"4p","CJE":"8p","IS":"10f"}));
     assert_eq!(updated.native().unwrap()["simulation"]["terminals"], json!(["C", "B", "E"]));
     assert_eq!(definition.simulation.as_ref().unwrap().parameters["BF"], "100");
     assert!(h.state().session.project().is_none());
@@ -127,6 +127,14 @@ fn definition_ribbon_backdrop_matches_the_document_canvas() {
     }
 }
 
+/// The 3D model section can push Apply below the visible part of the Properties panel
+/// even when the button is still inside the window.
+fn apply_footprint_properties(h: &mut Harness<'_, PcbApp>) {
+    h.get_by_label("Apply").scroll_to_me();
+    h.run();
+    crate::tests::click(h, "Apply");
+}
+
 /// Definition properties author the default reference, and both editable and exported files
 /// retain it without changing the active project or the library primitives.
 #[test]
@@ -144,7 +152,7 @@ fn footprint_definition_properties_save_a_default_reference_offset() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     h.get_by_label(field).type_text("2.5");
     h.run();
-    crate::tests::click(&mut h, "Apply");
+    apply_footprint_properties(&mut h);
     let after = h.state().library_editors.documents[&id].session.snapshot();
     let offset = pcbcraft_engine::schematic::Point { x_nm: 2_500_000, y_nm: 0 };
     assert_eq!(after.reference_offset, Some(offset));
@@ -167,7 +175,7 @@ fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     crate::tests::click(&mut h, "Generate silkscreen reference");
-    crate::tests::click(&mut h, "Apply");
+    apply_footprint_properties(&mut h);
     let warning = super::form::REFERENCE_CLIPPED;
     assert!(h.query_by_label(warning).is_none(), "the default offset clears the pads");
     let set_y = |h: &mut Harness<'_, PcbApp>, value: &str| {
@@ -177,7 +185,7 @@ fn footprint_reference_warns_while_the_pad_clearance_clips_it() {
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.get_by_label(field).type_text(value);
         h.run();
-        crate::tests::click(h, "Apply");
+        apply_footprint_properties(h);
     };
     set_y(&mut h, "0.1");
     assert!(h.query_by_label(warning).is_some(), "+0.1 mm Y enters the clearance");
@@ -216,7 +224,7 @@ fn footprint_definition_properties_set_and_reset_the_assembly_label() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     h.get_by_label(field).type_text("90");
     h.run();
-    crate::tests::click(&mut h, "Apply");
+    apply_footprint_properties(&mut h);
     let applied = h.state().library_editors.documents[&id].session.snapshot();
     assert_eq!(applied.assembly_label.and_then(|label| label.rotation), Some(90));
     assert_eq!(applied.export_native().unwrap()["assembly_label"], serde_json::json!({"rotation": 90}));
@@ -233,7 +241,7 @@ fn footprint_definition_properties_set_and_reset_the_assembly_label() {
 
     crate::tests::click(&mut h, "Reset assembly label");
     assert_eq!(draft(&h), serde_json::json!({}));
-    crate::tests::click(&mut h, "Apply");
+    apply_footprint_properties(&mut h);
     let reset = h.state().library_editors.documents[&id].session.snapshot();
     assert_eq!(reset.assembly_label, None);
     let native = reset.export_native().unwrap();
@@ -313,6 +321,90 @@ fn named_assembly_label_controls_publish_and_apply_through_ui_handles() {
     click_handle(&mut h, &format!("{base}:apply"));
     assert_eq!(h.state().library_editors.documents[&id].session.snapshot().assembly_label, None);
 }
+
+/// The Fill choice for closed silkscreen footprint artwork and its Unfilled and Solid options
+/// publish stable live MCP targets, and named UI input fills the artwork through Apply.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn footprint_artwork_fill_publishes_and_applies_through_ui_handles() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 950.0));
+    crate::tests::resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"footprint"})).unwrap();
+    h.run();
+
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let result = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        if let Some(live) = &h.state().live_control {
+            let owner = live.automation_owner(false, live.current());
+            h.state_mut().automation.authorize(owner);
+        }
+        result
+    };
+    let finish = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..130 {
+            let ctx = h.ctx.clone();
+            let mut input = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut input);
+            *h.input_mut() = input;
+            h.step();
+            if !h.state().automation.busy() {
+                assert_eq!(command(h, "ui.inspect", json!({}))["operation"]["state"], "completed");
+                return;
+            }
+        }
+        panic!("UI input did not finish");
+    };
+    let click_handle = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+        finish(h);
+        h.run();
+    };
+
+    let id = h.state().library_editors.active.unwrap();
+    let revision = h.state().library_editors.documents[&id].session.revision();
+    let mark = json!({"type":"artwork","artwork":{"purpose":"silkscreen","graphic":{
+        "geometry":{"type":"polyline","closed":true,"points":[
+            {"x_nm":-1_700_000,"y_nm":-1_500_000},{"x_nm":-1_100_000,"y_nm":-1_500_000},{"x_nm":-1_700_000,"y_nm":-900_000}]},
+        "stroke_nm":120_000,"fill":"none"}}});
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "app.library_edit",
+            &json!({"document":id,"expected_revision":revision,"action":{"operation":"insert","primitive":mark}}),
+        )
+        .unwrap();
+    let object = *h.state().library_editors.documents[&id].session.snapshot().objects.keys().next_back().unwrap();
+    h.state_mut().run_window_command(&ctx, "app.library_view", &json!({"document":id,"selected":object})).unwrap();
+    h.run();
+
+    let view = h.state().views.active.id().0;
+    let fill = format!("definition_properties:{view}:main:{object}:field:artwork.graphic.fill");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":fill}));
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    assert!(names.contains(&fill.as_str()), "missing the Fill handle in {names:?}");
+
+    click_handle(&mut h, &fill);
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("{fill}:")}));
+    let mut names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, [format!("{fill}:none"), format!("{fill}:solid")], "Fill offers exactly None and Solid");
+    click_handle(&mut h, &format!("{fill}:solid"));
+    click_handle(&mut h, &format!("definition_properties:{view}:main:{object}:apply"));
+    let snapshot = h.state().library_editors.documents[&id].session.snapshot();
+    let pcbcraft_engine::authoring::Primitive::Artwork { artwork } = &snapshot.objects[&object] else { panic!("expected artwork") };
+    assert_eq!(artwork.graphic.fill, pcbcraft_engine::library_graphics::Fill::Solid);
+    assert_eq!(snapshot.export_native().unwrap()["format"], "pcbcraft-footprint/23");
+}
 /// Project and definition Browsers share row geometry and disclosure controls. Folding a
 /// definition retains its selected primitive and both document histories at normal/compact widths.
 #[test]
@@ -328,6 +420,9 @@ fn definition_browsers_use_shared_tree_rows_and_selection_safe_folding() {
         for (workspace, primitive) in [("Symbol Editor", "Pin 1 · 1"), ("Footprint Editor", "Pad 1 · 1")] {
             choose_workspace(&mut h, workspace);
             let id = h.state().library_editors.active.unwrap();
+            if workspace == "Symbol Editor" {
+                crate::tests::click(&mut h, "Expand Browser");
+            }
             let before = h.state().library_editors.documents[&id].session.snapshot();
             let root = h.get_by_role_and_label(egui::accesskit::Role::Button, "Definition").rect();
             let row = h.get_by_label(primitive).rect();
@@ -403,6 +498,8 @@ fn properties_forms_validate_atomically_and_protect_unsaved_fields() {
     h.run();
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     h.get_by_label("Drill (mm)").type_text("0.3");
+    h.run();
+    h.get_by_label("Apply").scroll_to_me();
     h.run();
     crate::tests::click(&mut h, "Apply");
     let item = h.state().library_editors.documents[&id].session.snapshot();
@@ -890,7 +987,8 @@ fn library_workspaces_share_the_picker_with_schematic_and_pcb() {
                 assert_eq!(h.state().library_editors.active_kind(), Some(kind));
                 assert!(crate::tests::ribbon_enabled(&mut h, tool, "Draw", tool));
                 h.get_by_label("Library canvas");
-                h.get_by_label("Collapse Browser");
+                // Only the Symbol Editor starts with its Browser collapsed.
+                h.get_by_label(if kind == Kind::Symbol { "Expand Browser" } else { "Collapse Browser" });
                 h.get_by_label("Collapse Properties");
                 h.get_by_label("More properties…").scroll_to_me();
                 h.run();
@@ -1067,6 +1165,50 @@ fn the_inactive_definition_pane_bar_keeps_focus() {
     assert!((zoom(&h) - (before * 1.25).round()).abs() <= 1.0, "{before} -> {}", zoom(&h));
 }
 
+/// Release a tab and press Undo in the same frame. Only the newly focused definition
+/// should consume the shortcut, even when both histories have an edit to undo.
+#[test]
+fn definition_history_follows_same_frame_tab_focus() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let app = h.state_mut();
+    app.new_library_item(Kind::Footprint);
+    let first = app.library_editors.active.unwrap();
+    let second = app.library_editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    app.place_library_document(&Context::default(), second, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    for id in [first, second] {
+        app.library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
+    }
+    h.run();
+    assert_eq!(h.state().library_editors.active, Some(second));
+    let chip = h.state().view_chips().into_iter().find(|chip| !chip.active).unwrap();
+    let pos = h.get_by_label(&format!("Focus {}", chip.title)).rect().center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(pos));
+    h.run();
+    // The harness event queue normally advances one frame per event.
+    let undo = |pressed| egui::Event::Key {
+        key: egui::Key::Z,
+        physical_key: Some(egui::Key::Z),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    h.input_mut().events.extend([button(true), button(false), undo(true), undo(false)]);
+    h.run();
+    let editors = &h.state().library_editors;
+    assert_eq!(
+        editors.active,
+        Some(first),
+        "tab at {pos:?}, blocked {}, active view {:?}, revisions {:?}",
+        h.state().navigation_blocked(),
+        h.state().views.active.id(),
+        [first, second].map(|id| editors.documents[&id].session.revision())
+    );
+    assert!(editors.documents[&first].session.can_redo());
+    assert_eq!(editors.documents[&second].session.revision(), 1);
+}
+
 /// Two views share one definition/history while selection, camera, panels and fields stay
 /// independently addressed. Stale definition revisions remain invalid after a sibling edits.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1147,6 +1289,40 @@ fn closing_a_library_pane_retains_pending_fields_for_review() {
     crate::tests::click(&mut h, "Apply");
     assert!(h.state().library_editors.documents[&document].error.is_some());
     assert!(!h.state().close_allowed);
+}
+/// Collapsing a split from the other pane parks the pane with pending fields outside the
+/// displayed layout. Review must reveal those fields in a displayed pane, not do nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn review_reveals_pending_fields_of_a_pane_parked_by_a_collapsed_split() {
+    let mut h = crate::tests::harness();
+    h.state_mut().new_library_item(Kind::Footprint);
+    h.run();
+    let document = h.state().library_editors.active.unwrap();
+    crate::tests::click(&mut h, "Pad 1 · 1");
+    h.get_by_label("Width (mm)").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label("Width (mm)").type_text("bad length");
+    h.run();
+    let source = h.state().views.active.id();
+    let ctx = Context::default();
+    h.state_mut().run_window_command(&ctx, "view.open_beside", &json!({"view":source.0})).unwrap();
+    h.run();
+    let other = h.state().views.hosts[&h.state().views.main].layout.views().into_iter().find(|id| *id != source).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.split", &json!({"view":other.0,"split":false})).unwrap();
+    h.run();
+    assert!(h.state().views.view(source).is_some(), "the parked pane is retained");
+    assert!(h.state().views.owner(source).is_none(), "but no longer displayed");
+    assert!(h.state().library_editors.documents[&document].pending_any());
+    h.state_mut().begin_project_close(&ctx);
+    h.run();
+    crate::tests::click(&mut h, "Review edits");
+    let doc = &h.state().library_editors.documents[&document];
+    let bound = doc.bound_view.expect("Review binds the document to a pane");
+    assert!(h.state().views.owner(bound).is_some(), "the reviewed fields are in a displayed pane");
+    assert!(doc.pending());
+    assert_eq!(doc.selected, Some(1));
 }
 /// Detach/dock and original-host retirement preserve the same definition identity and
 /// history; closing a non-last native host does not discard a hidden definition document.
@@ -1441,6 +1617,7 @@ fn authoring_basics_ribbon_arrays_and_pin_properties() {
     let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     let id = h.state().library_editors.active.unwrap();
+    crate::tests::click(&mut h, "Expand Browser");
     crate::tests::click(&mut h, "Pin 1 · 1");
     assert!(h.query_by_label("Length (mm)").is_some());
     crate::tests::click(&mut h, "More properties…");
@@ -1596,6 +1773,9 @@ fn normalized_clipboard_events_drive_library_copy_and_paste() {
             "{kind:?} events away from the canvas must not arm paste"
         );
         let label = if kind == Kind::Symbol { "Pin 1 · 1" } else { "Pad 1 · 1" };
+        if kind == Kind::Symbol {
+            crate::tests::click(&mut h, "Expand Browser");
+        }
         crate::tests::click(&mut h, label);
         let row = h.get_by_label(label).rect().center();
         h.hover_at(row);
@@ -1718,6 +1898,7 @@ fn normalized_clipboard_events_drive_library_copy_and_paste() {
     let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     let id = h.state().library_editors.active.unwrap();
+    crate::tests::click(&mut h, "Expand Browser");
     crate::tests::click(&mut h, "Pin 1 · 1");
     h.get_by_label("Length (mm)").click();
     h.run();

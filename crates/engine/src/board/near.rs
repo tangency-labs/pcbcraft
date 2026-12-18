@@ -214,7 +214,7 @@ impl Session {
 }
 
 /// How a footprint names itself in a message: its reference and stable ID, or the ID alone.
-fn label(footprint: &FootprintView<'_>) -> String {
+pub(super) fn label(footprint: &FootprintView<'_>) -> String {
     if footprint.reference.is_empty() { footprint.id.clone() } else { format!("{} ({})", footprint.reference, footprint.id) }
 }
 

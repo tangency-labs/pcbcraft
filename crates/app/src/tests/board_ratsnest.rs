@@ -55,6 +55,70 @@ pub(super) fn airwires(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
         .collect()
 }
 
+/// Bounded CPU probe for comparing the same accepted board and route gesture across revisions.
+/// Time only the frame that adopts each changed tip. Count painted tip-to-pad lines outside
+/// the timer: the static baseline keeps its pad-to-pad line instead of rebuilding a live tree.
+#[test]
+fn ratsnest_tree_and_changed_route_samples() {
+    use std::{hint::black_box, time::Instant};
+
+    let (mut h, _) = super::board_ratsnest_nets::two_nets();
+    let (start, end) = {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let pads: Vec<_> = board.footprints().map(|fp| fp.pads.iter().find(|pad| pad.number == "2").unwrap().center).collect();
+        assert_eq!(board.ratsnest().unwrap().lines.len(), 2);
+        let mut samples = Vec::new();
+        for batch in 0..24 {
+            let now = Instant::now();
+            for _ in 0..100 {
+                black_box(board.ratsnest().unwrap());
+            }
+            let ns = now.elapsed().as_nanos();
+            if batch >= 4 {
+                samples.push(ns / 100);
+            }
+        }
+        println!("board.ratsnest ns/build (100 per batch): {samples:?}");
+        (pads[0], pads[1])
+    };
+    let rect = h.get_by_label("PCB canvas").rect();
+    let from = h.state().views.active.camera.screen(start, rect);
+    let to = h.state().views.active.camera.screen(end, rect);
+    h.key_press(Key::X);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[start]);
+    let mut samples = Vec::new();
+    let mut live = 0;
+    let mut previous = start;
+    for index in 0..24 {
+        let fraction = if index % 2 == 0 { 0.35 } else { 0.65 };
+        h.hover_at(from.lerp(to, fraction));
+        let (elapsed, tip) = (0..40)
+            .find_map(|_| {
+                let now = Instant::now();
+                h.step();
+                let elapsed = now.elapsed().as_nanos();
+                let tip = *h.state().views.active.board.tracks.preview_route_points()?.last()?;
+                (tip != previous && tip != start).then_some((elapsed, tip))
+            })
+            .expect("the accepted route must adopt a different tip");
+        previous = tip;
+        if index >= 4 {
+            samples.push(elapsed);
+            let at = h.state().views.active.camera.screen(tip, rect);
+            if airwires(&h).iter().any(|[a, b]| (a.distance(at) < 1.5 && b.distance(to) < 1.5) || (b.distance(at) < 1.5 && a.distance(to) < 1.5)) {
+                live += 1;
+            }
+        }
+    }
+    println!("changed route ns/frame: {samples:?}; painted changed tip to destination: {live}/20");
+}
+
 /// Replace a draft text field through its actual input control.
 fn type_field(h: &mut Harness<'_, PcbApp>, label: &str, value: &str) {
     use egui::accesskit::Role;
@@ -407,20 +471,40 @@ fn ratsnest_visibility_is_saved_per_view_and_exposed_to_live_control() {
     assert!(h.state_mut().run_window_command(&ctx, "view.set_ratsnest_visibility", &json!({"view":999,"visible":false})).is_err());
     h.set_size(egui::vec2(760., 560.));
     h.run();
+    h.get_by_label("Net names").scroll_to_me();
+    h.run();
     let checkbox = h.get_by_label("Ratsnest").rect();
     let visibility = h.get_by_label("Show all").rect();
     let net_names = h.get_by_label("Net names").rect();
     let net_colors = h.get_by_label("Net colors").rect();
     let right = h.get_by_label("Collapse Layers").rect().right();
-    assert!((checkbox.center().y - visibility.center().y).abs() < 2.);
+    let dim = h.get_by_label("Dim inactive layers").rect();
+    assert!(net_names.top() >= visibility.bottom());
+    assert!(dim.top() >= net_names.bottom());
+    assert!((checkbox.center().y - dim.center().y).abs() < 2.);
+    assert!(checkbox.left() >= dim.right());
     assert!((net_colors.center().y - net_names.center().y).abs() < 2.);
     assert!(net_colors.left() >= net_names.right());
     assert!(net_colors.right() <= right, "the Net colors control exceeds the compact Layers panel: {net_colors:?}, right edge {right}");
     assert!(checkbox.right() <= right);
-    assert!(checkbox.bottom() < 540.);
+    // Match the renderer’s scissor rounding at the harness’s 1× pixel scale.
+    for label in ["Net names", "Net colors", "Ratsnest", "Dim inactive layers"] {
+        h.get_by_label(label).scroll_to_me();
+        h.run();
+        assert!(
+            h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == label && !text.galley.elided && shape.clip_rect.round().contains_rect(text.visual_bounding_rect()))),
+            "{label} should paint in full in the Layers panel"
+        );
+    }
+    h.get_by_label("Ratsnest").scroll_to_me();
+    h.run();
+    assert!(h.get_by_label("Ratsnest").rect().bottom() < 540.);
     h.get_by_label("Ratsnest").click();
     h.run();
     assert!(airwires(&h).is_empty(), "the Ratsnest control stays clickable in the compact Layers panel");
+    h.get_by_label("Net colors").scroll_to_me();
+    h.run();
     h.get_by_label("Net colors").click();
     h.run();
     assert!(!h.state().views.active.board.net_colors_visible(), "the Net colors control stays clickable in the compact Layers panel");
@@ -533,7 +617,9 @@ fn net_names_visibility_is_local_restorable_and_survives_layer_actions() {
     h.set_size(egui::vec2(760., 560.));
     h.run();
     assert!(h.get_by_label("Net names").rect().bottom() < 540.);
-    assert!(h.get_by_label("Net names").rect().bottom() <= h.get_by_label("Show all").rect().top());
+    h.get_by_label("Net names").scroll_to_me();
+    h.run();
+    assert!(h.get_by_label("Net names").rect().top() >= h.get_by_label("Show all").rect().bottom());
     assert_eq!(h.state().session.inspect(), before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }

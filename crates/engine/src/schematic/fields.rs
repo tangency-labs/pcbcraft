@@ -180,6 +180,16 @@ impl Drawn {
 /// are the texts shown on the sheet. An authored offset mirrors and turns with the body and keeps
 /// its own justification; a field without one is placed automatically (see [`automatic`]).
 pub fn drawn(symbol: &SymbolPlacement, reference: &str, value: &str, metadata: &Metadata) -> Vec<Drawn> {
+    drawn_with_context(None, symbol, reference, value, metadata)
+}
+
+/// Lay out fields with their sheet and component variables resolved for display.
+pub fn drawn_resolved(project: &crate::Project, symbol: &SymbolPlacement, reference: &str, value: &str, metadata: &Metadata) -> Vec<Drawn> {
+    drawn_with_context(Some(project), symbol, reference, value, metadata)
+}
+
+/// Apply the same visibility and positioning rules with or without a document context.
+fn drawn_with_context(project: Option<&crate::Project>, symbol: &SymbolPlacement, reference: &str, value: &str, metadata: &Metadata) -> Vec<Drawn> {
     let body = std::cell::LazyCell::new(|| field_body_bounds(symbol));
     let mut content = vec![("reference", "Reference", reference), ("value", "Value", value)];
     content.extend(metadata.fields.iter().map(|(id, f)| (id.as_str(), f.name.as_str(), f.value.as_str())));
@@ -188,14 +198,37 @@ pub fn drawn(symbol: &SymbolPlacement, reference: &str, value: &str, metadata: &
         .enumerate()
         .filter_map(|(index, (id, name, value))| {
             let layout = symbol.field_layout.get(id).cloned().unwrap_or(Layout { visible: index < 2, ..Layout::default() });
-            if !layout.visible || value.is_empty() {
-                return None;
-            }
+            let text = shown_text(project, symbol, &layout, name, value)?;
             let (offset, align, vertical_align) = anchor(symbol, index, &layout, || *body);
-            let text = if layout.show_name { format!("{name}: {value}") } else { value.to_owned() };
             Some(Drawn { id: id.to_owned(), index, text, offset, layout, align, vertical_align })
         })
         .collect()
+}
+
+/// Project a visible field. Resolve the value first for the empty check, then resolve the
+/// authored caption and value together when a caption is shown so they share one output limit.
+pub(crate) fn shown_text(project: Option<&crate::Project>, symbol: &SymbolPlacement, layout: &Layout, name: &str, value: &str) -> Option<String> {
+    use std::borrow::Cow;
+    let resolve =
+        |text: &str| project.filter(|_| crate::parameters::needs_resolution(text)).map(|project| project.resolve_symbol_text(symbol, text).text);
+    if !layout.visible || value.is_empty() {
+        return None;
+    }
+    let resolved = resolve(value).map_or(Cow::Borrowed(value), Cow::Owned);
+    if resolved.is_empty() {
+        return None;
+    }
+    if layout.show_name {
+        let combined = format!("{name}: {value}");
+        if symbol.definition.power_terminal().is_some() {
+            let caption = resolve(name).map_or(Cow::Borrowed(name), Cow::Owned);
+            let shown = format!("{caption}: {resolved}");
+            return Some(if crate::parameters::fits_symbol_text(&combined, &shown) { shown } else { combined });
+        }
+        Some(resolve(&combined).unwrap_or(combined))
+    } else {
+        Some(resolved.into_owned())
+    }
 }
 
 /// Physical reference text anchor relative to the symbol center, independent of zoom and of

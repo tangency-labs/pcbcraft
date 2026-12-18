@@ -106,12 +106,19 @@ impl Authority {
             .as_ref()
             .map_err(|why| CommandError::Unavailable(why.clone()))
     }
-    /// Return the first authored area the proposed copper would violate.
-    pub(super) fn restricted_area(&self, contour: &Contour, layers: &[Uuid], restriction: Restriction) -> Result<Option<String>, CommandError> {
+    /// Return the first authored area the proposed copper would violate, with the pads whose nets
+    /// it does allow. `nets` are the copper's intended memberships, which an area can let through.
+    pub(super) fn restricted_area(
+        &self,
+        contour: &Contour,
+        layers: &[Uuid],
+        restriction: Restriction,
+        nets: &[usize],
+    ) -> Result<Option<String>, CommandError> {
         self.route_keepouts()?
-            .matches(contour, layers, restriction, None)
+            .matches(contour, layers, restriction, nets, None)
             .next()
-            .map(|result| result.map(|(_, name)| name.to_owned()))
+            .map(|result| result.map(|hit| hit.text()))
             .transpose()
             .map_err(CommandError::Unavailable)
     }
@@ -498,7 +505,7 @@ impl ClearanceQuery {
             .map_or(self.authority.rules.values.clearance_nm, |rules| rules.clearance(Some(left), right, self.authority.rules.values.clearance_nm))
     }
     /// Resolve a disposable membership set against this exact captured source and rule request.
-    fn probe_policy(&self, members: &[usize]) -> Result<Option<super::class_rules::Applied>, CommandError> {
+    pub(super) fn probe_policy(&self, members: &[usize]) -> Result<Option<super::class_rules::Applied>, CommandError> {
         self.net_rules.as_ref().map(|rules| rules.resolve(&self.authority.snapshot, members)).transpose().map(Option::flatten)
     }
     /// Probe and obstacle keep separate class preferences; only their spacing requirements combine.
@@ -1030,6 +1037,12 @@ impl BoardGeometry {
         self.tie_clearance.pads.values().any(|&(_, net)| net == Some(membership))
     }
 
+    /// Valid placed net-tie group and resolved intended net of one pad, when proven.
+    pub(super) fn net_tie_group(&self, item_name: &str) -> Option<(usize, usize)> {
+        let &(group, net) = self.tie_clearance.pads.get(item_name)?;
+        Some((group, net?))
+    }
+
     /// Enumerate exact unauthorized bridge contacts independently of requested spacing.
     /// Keys use authored object addresses, so a later snapshot can identify an existing pair.
     pub(super) fn unauthorized_tie_contacts(&self) -> BTreeSet<(&str, &str)> {
@@ -1472,7 +1485,7 @@ fn share_layers(a: &[Uuid], b: &[Uuid]) -> bool {
 }
 
 /// Inclusive expanded AABB comparison. False positives are allowed; final predicates decide.
-fn near_bounds(a: [f64; 4], b: [f64; 4], clearance: f64) -> bool {
+pub(super) fn near_bounds(a: [f64; 4], b: [f64; 4], clearance: f64) -> bool {
     a[0] <= b[2] + clearance && b[0] <= a[2] + clearance && a[1] <= b[3] + clearance && b[1] <= a[3] + clearance
 }
 

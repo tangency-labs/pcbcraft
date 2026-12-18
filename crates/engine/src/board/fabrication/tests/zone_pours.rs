@@ -57,7 +57,7 @@ fn add_pours(s: &mut Session, connection: Connection, pour: bool) {
     }
 }
 
-fn pour_board(connection: Connection) -> Session {
+pub(in crate::board::fabrication) fn pour_board(connection: Connection) -> Session {
     let mut s = notched_board();
     add_pours(&mut s, connection, true);
     s
@@ -654,9 +654,11 @@ fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
     let finding = &findings[0];
     let location = finding.message.split(" at ").nth(1).and_then(|rest| rest.split(": ").next()).unwrap();
     let place = format!("at {location} in board coordinates");
-    for part in ["ACCEPTED", layer.as_str(), zone.as_str(), "1 µm", place.as_str()] {
+    for part in ["ACCEPTED", layer.as_str(), zone.as_str(), "1 µm", place.as_str(), "Setting Minimum copper width"] {
         assert!(error.contains(part), "{error} names {part:?}");
     }
+    assert!(finding.message.contains("Setting Minimum copper width"), "{}", finding.message);
+    assert_eq!(crate::board::fabrication::min_width_advice(10_000), "", "a zone that sets it gets no advice");
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 }

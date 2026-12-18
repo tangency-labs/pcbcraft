@@ -167,7 +167,8 @@ impl crate::PcbApp {
         Ok(PourDialog { view: view.id(), target, generation: view.board.fills.generation, started_at: None, completed: 0, total })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Queue a live refill on the addressed board view, the job the ribbon's Pour Copper submits,
+    /// and return its pending fill status; a missing project or board view is refused.
     pub(crate) fn queue_zone_refill(&mut self, ctx: &egui::Context, params: &serde_json::Value) -> Result<serde_json::Value, CommandError> {
         let pour = self.submit_zone_refill(params)?;
         self.repaint_editors(ctx);

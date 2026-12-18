@@ -82,7 +82,7 @@ fn pad<'a>(board: &'a Board, fp: &'a Footprint, number: &str) -> Option<&'a Rect
 /// present lands that differ, or no present land at all, prevent the pick.
 fn pad_land(board: &Board, fp: &Footprint, p: &RectPad) -> Option<(Point, LandGeometry)> {
     let base = p.land();
-    if p.opposite_copper.as_ref().is_some_and(|opposite| opposite != &base) {
+    if p.opposite_copper.as_deref().is_some_and(|opposite| opposite != &base) {
         return None;
     }
     let Some(stack) = p.pad_stack.as_deref().filter(|stack| !stack.copper.is_empty()) else {
@@ -325,10 +325,21 @@ impl Witness {
 /// Measure on native board axes, always second pick minus first; winding plays no role.
 /// Callers must go through this live-resolution entry; saved witnesses are not accepted.
 pub(super) fn measure(resolver: &Resolver<'_>, kind: Kind, refs: &[Reference; 2]) -> Option<Measure> {
+    measure_posed(resolver, kind, refs, |_, witness| witness)
+}
+
+/// [`measure`] after `pose` maps each resolved witness, for a display-only pose of the board; the
+/// edge checks and the value all use the mapped geometry.
+pub(super) fn measure_posed(
+    resolver: &Resolver<'_>,
+    kind: Kind,
+    refs: &[Reference; 2],
+    pose: impl Fn(&Reference, Witness) -> Witness,
+) -> Option<Measure> {
     if !kind.accepts(refs) {
         return None;
     }
-    let witnesses = [resolve(resolver, &refs[0])?, resolve(resolver, &refs[1])?];
+    let witnesses = [pose(&refs[0], resolve(resolver, &refs[0])?), pose(&refs[1], resolve(resolver, &refs[1])?)];
     let axis = match kind {
         Kind::Horizontal | Kind::AlignV => Axis::X,
         Kind::Vertical | Kind::AlignH => Axis::Y,
@@ -426,7 +437,7 @@ fn normalized_pad_stack(pad: &RectPad) -> Option<PadStack> {
         normalized.copper.sort_by_key(|entry| entry.layer);
         return Some(normalized);
     }
-    pad.opposite_copper.clone().map(|geometry| PadStack {
+    pad.opposite_copper.as_deref().cloned().map(|geometry| PadStack {
         copper: vec![CopperOverride {
             layer: CopperSelector::Opposite,
             feature: LayerFeature::Shape { land: OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } } },

@@ -4,8 +4,8 @@ use egui::{Painter, Pos2, Rect, Stroke, StrokeKind, Ui, vec2};
 use pcbcraft_chrome::{Tokens, controls, shell};
 use pcbcraft_engine::{
     Project, erc,
-    no_connect::{Appearance, Attachment, Report, WireAppearance},
-    schematic::{Point, Shape, Terminal},
+    no_connect::{Appearance, Attachment, Report, WireAppearance, WireTarget},
+    schematic::{Point, Shape, SymbolPlacement, Terminal},
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -206,11 +206,43 @@ fn selection_outline(painter: &Painter, center: Pos2, step: f32, ink: egui::Colo
     );
 }
 
+/// A painted no-connect mark and its screen position.
+#[derive(Clone, Copy)]
+pub(super) enum Mark<'a> {
+    Pin { symbol: &'a SymbolPlacement, terminal: &'a str, project: &'a Project, center: Pos2 },
+    WireEnd { target: &'a WireTarget, center: Pos2 },
+}
+
+impl Mark<'_> {
+    /// Add a hoverable label to the mark for assistive technology and live MCP.
+    pub(super) fn announce(self, ui: &Ui) {
+        let (center, size, id) = match self {
+            Self::Pin { symbol, terminal, center, .. } => (center, 12., ui.scope_id().with(("no_connect", symbol.id(), terminal))),
+            Self::WireEnd { target, center } => (center, 20., ui.scope_id().with(("no_connect_end", &target.junction))),
+        };
+        ui.interact(Rect::from_center_size(center, vec2(size, size)), id, egui::Sense::hover()).widget_info(|| match self {
+            Self::Pin { symbol, terminal, project, .. } => {
+                egui::WidgetInfo::labeled(egui::Role::Label, true, format!("No connect {} pin {terminal}", project.reference(symbol)))
+            }
+            Self::WireEnd { .. } => egui::WidgetInfo::labeled(egui::Role::Label, true, "No connect wire end"),
+        });
+    }
+}
+
 /// Paint only authored markers on this projection, resolving coordinates from current
 /// terminal and endpoint geometry. Connected flags stay visible in error ink instead of hiding the wire.
 /// The connectivity projection retains logical aliases wired on another sheet, so repeated
 /// appearances of the same pin share their conflict color.
-pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &Camera, rect: Rect, selected: &Selection, highlighted: &Selection) {
+/// `painted` receives each mark as it is drawn, so the editor can name it for accessibility.
+pub(super) fn paint(
+    painter: &Painter,
+    project: &Project,
+    camera: &Camera,
+    rect: Rect,
+    selected: &Selection,
+    highlighted: &Selection,
+    mut painted: impl FnMut(Mark<'_>),
+) {
     for symbol in project.symbols() {
         let Some(part) = project.component(symbol).filter(|part| !part.no_connects.is_empty()) else { continue };
         for (index, (terminal, at)) in symbol.terminals().into_iter().zip(symbol.pins()).enumerate() {
@@ -233,14 +265,7 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
             } else if highlighted.no_connects.contains(&target) {
                 selection_outline(painter, center, camera.unit_step(), Tokens::drawing().schematic_highlight);
             }
-            ui.interact(
-                Rect::from_center_size(center, vec2(12., 12.)),
-                ui.scope_id().with(("no_connect", symbol.id(), terminal.number())),
-                egui::Sense::hover(),
-            )
-            .widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Label, true, format!("No connect {} pin {}", project.reference(symbol), terminal.number()))
-            });
+            painted(Mark::Pin { symbol, terminal: terminal.number(), project, center });
         }
     }
     for (target, at, conflict) in project.wire_end_marks() {
@@ -254,8 +279,7 @@ pub(super) fn paint(ui: &mut Ui, painter: &Painter, project: &Project, camera: &
         } else if highlighted.no_connects.contains(&Attachment::WireEnd(target.clone())) {
             selection_outline(painter, center, camera.unit_step(), Tokens::drawing().schematic_highlight);
         }
-        ui.interact(Rect::from_center_size(center, vec2(20., 20.)), ui.scope_id().with(("no_connect_end", &target.junction)), egui::Sense::hover())
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "No connect wire end"));
+        painted(Mark::WireEnd { target: &target, center });
     }
 }
 
@@ -416,6 +440,22 @@ impl PcbApp {
                     if let Some(pairing) = pairing {
                         built.extend(Self::hierarchy_pairing_rows(pairing));
                     }
+                    if let Some(check) = ran_report.undriven_input() {
+                        built.extend(check.findings.iter().map(|finding| {
+                            let label = finding.net_name.clone();
+                            let summary = format!("{label} · No driver for {} input pin(s) (warning)", finding.total_receivers);
+                            let positions = finding.receivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                            Row { target: None, label, summary, positions, issue: Some(finding.rule) }
+                        }));
+                    }
+                    if let Some(check) = ran_report.multiply_driven() {
+                        built.extend(check.findings.iter().map(|finding| {
+                            let label = finding.net_name.clone();
+                            let summary = format!("{label} · {} conflicting drivers ({})", finding.total_drivers, finding.severity.as_str());
+                            let positions = finding.drivers.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                            Row { target: None, label, summary, positions, issue: Some(finding.rule) }
+                        }));
+                    }
                     inspection.cached = Some(CachedRows { report: Arc::clone(ran_report), project: snapshot.clone(), rows: built });
                     #[cfg(test)]
                     {
@@ -462,7 +502,9 @@ impl PcbApp {
                 let shown_markers = no_connect.map_or(0, |report| report.markers.len() + report.wire_markers.len());
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ran.bus().map_or(0, |report| report.findings.len().min(BUS_ROWS))
-                    + pairing.map_or(0, |report| report.findings.len());
+                    + pairing.map_or(0, |report| report.findings.len())
+                    + ran.multiply_driven().map_or(0, |report| report.findings.len())
+                    + ran.undriven_input().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
             }
             let count = rows.len();

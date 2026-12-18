@@ -24,6 +24,9 @@ pub struct Selection {
     /// Free text notes, `text-N`; they carry no connections.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub texts: BTreeSet<String>,
+    /// Standalone lines and rectangles, `graphic-N`; they carry no connections.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub graphics: BTreeSet<String>,
 }
 
 impl Selection {
@@ -57,6 +60,16 @@ impl Selection {
         Self { texts: [format!("text-{id}")].into(), ..Self::default() }
     }
 
+    /// Select exactly one standalone drawing.
+    pub fn one_graphic(id: u64) -> Self {
+        Self { graphics: [format!("graphic-{id}")].into(), ..Self::default() }
+    }
+
+    /// The sole standalone drawing, only when no other object is selected.
+    pub fn single_graphic(&self) -> Option<u64> {
+        if self.len() == 1 { self.graphics.first().and_then(|id| parse_id(id, "graphic-")) } else { None }
+    }
+
     /// The sole free text note, only when no other object is selected.
     pub fn single_text(&self) -> Option<u64> {
         if self.len() == 1 { self.texts.first().and_then(|id| parse_id(id, "text-")) } else { None }
@@ -74,11 +87,13 @@ impl Selection {
             && self.net_labels.is_subset(&other.net_labels)
             && self.no_connects.is_subset(&other.no_connects)
             && self.texts.is_subset(&other.texts)
+            && self.graphics.is_subset(&other.graphics)
     }
 
-    /// Total number of selected symbols, wires, named-net anchors, no-connect markers and texts.
+    /// Total number of selected symbols, wires, named-net anchors, no-connect markers, texts
+    /// and drawings.
     pub fn len(&self) -> usize {
-        self.symbols.len() + self.wires.len() + self.net_labels.len() + self.no_connects.len() + self.texts.len()
+        self.symbols.len() + self.wires.len() + self.net_labels.len() + self.no_connects.len() + self.texts.len() + self.graphics.len()
     }
 
     /// Whether no item is selected.
@@ -107,6 +122,7 @@ impl Selection {
             (&mut result.wires, &hits.wires),
             (&mut result.net_labels, &hits.net_labels),
             (&mut result.texts, &hits.texts),
+            (&mut result.graphics, &hits.graphics),
         ] {
             for id in incoming {
                 if toggle && out.contains(id) {
@@ -134,16 +150,34 @@ impl Selection {
         }
         self.net_labels.retain(|id| project.net_labels().iter().any(|label| label.object_id() == *id));
         self.texts.retain(|id| parse_id(id, "text-").is_some_and(|id| project.texts().binary_search_by_key(&id, |text| text.id).is_ok()));
+        self.graphics
+            .retain(|id| parse_id(id, "graphic-").is_some_and(|id| project.graphics().binary_search_by_key(&id, |graphic| graphic.id).is_ok()));
         self.symbols.retain(|id| parse_id(id, "symbol-").and_then(|id| project.symbol_index(id)).is_some());
         self.wires.retain(|id| parse_id(id, "wire-").is_some_and(|id| project.wires.binary_search_by_key(&id, |wire| wire.ordinal).is_ok()));
     }
 
+    /// Parse as [`Self::parse`] does, with the `symbols` and `wires` lists optional as well: a
+    /// missing list is empty. Moves and transforms accept this form, so a caller moving only a
+    /// net label need not pass empty symbol and wire lists.
+    pub fn parse_partial(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        if object.contains_key("symbols") && object.contains_key("wires") {
+            return Self::parse(value);
+        }
+        let mut object = object.clone();
+        for key in ["symbols", "wires"] {
+            object.entry(key).or_insert_with(|| Value::Array(Vec::new()));
+        }
+        Self::parse(&Value::Object(object))
+    }
+
     /// Parse bounded canonical ID lists, rejecting extra fields and duplicate identities.
-    /// Optional `net_labels`, `no_connects` and `texts` lists extend the original symbol/wire contract.
+    /// Optional `net_labels`, `no_connects`, `texts` and `graphics` lists extend the original
+    /// symbol/wire contract.
     /// Identities are checked for form only; [`Self::retain`] drops those absent from a project.
     pub fn parse(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
-        if object.keys().any(|key| !matches!(key.as_str(), "symbols" | "wires" | "net_labels" | "no_connects" | "texts")) {
+        if object.keys().any(|key| !matches!(key.as_str(), "symbols" | "wires" | "net_labels" | "no_connects" | "texts" | "graphics")) {
             return None;
         }
         let read = |key: &str, prefix: &str, limit| -> Option<BTreeSet<String>> {
@@ -183,6 +217,11 @@ impl Selection {
                 BTreeSet::new()
             },
             texts: if object.contains_key("texts") { read("texts", "text-", crate::sheet_text::MAX_TEXTS)? } else { BTreeSet::new() },
+            graphics: if object.contains_key("graphics") {
+                read("graphics", "graphic-", crate::sheet_graphics::MAX_GRAPHICS)?
+            } else {
+                BTreeSet::new()
+            },
         })
     }
 
@@ -192,7 +231,7 @@ impl Selection {
         found.retain(project);
         if self.is_empty() || &found != self {
             Err(CommandError::InvalidParams(
-                "selection must contain existing symbols, wires, named-net anchors, no-connect markers or texts".to_owned(),
+                "selection must contain existing symbols, wires, named-net anchors, no-connect markers, texts or drawings".to_owned(),
             ))
         } else {
             Ok(())
@@ -245,6 +284,12 @@ impl Selection {
             if self.texts.contains(&text.object_id()) {
                 text.at = translated(text.at, delta)?;
                 text.validate().map_err(CommandError::InvalidParams)?;
+            }
+        }
+        for graphic in Arc::make_mut(&mut next.sheet_mut().graphics) {
+            if self.graphics.contains(&graphic.object_id()) {
+                graphic.shape = graphic.shape.mapped(|point| translated(point, delta))?;
+                graphic.validate().map_err(CommandError::InvalidParams)?;
             }
         }
         next.sheet_mut().connectivity = Arc::default();
@@ -341,7 +386,8 @@ impl Selection {
     /// exact. A reflected group's doubled center lies as far past the pivot as the original lay
     /// before it, so a tie on one side is a tie on the other and both round to the same even
     /// step: a repeated mirror reuses the pivot even for half-grid positions. A lone note
-    /// mirrors about its exact anchor, so the lettering flips sides and the anchor stays put.
+    /// mirrors about its exact anchor, so the lettering flips sides and the anchor stays put, and
+    /// a lone drawing mirrors about its exact center, so it flips in place even off the grid.
     fn doubled_pivot(&self, project: &Project, axis: MirrorAxis) -> Result<i64, CommandError> {
         let coordinate = |point: Point| match axis {
             MirrorAxis::Horizontal => point.x_nm,
@@ -358,14 +404,20 @@ impl Selection {
         let labels = project.net_labels().iter().filter(|label| self.net_labels.contains(&label.object_id())).map(|label| label.at);
         let routes = project.wires().iter().filter(|wire| self.wires.contains(&wire.id())).flat_map(|wire| project.wire_path(wire));
         let texts = project.texts().iter().filter(|text| self.texts.contains(&text.object_id())).map(|text| text.at);
+        let graphics =
+            project.graphics().iter().filter(|graphic| self.graphics.contains(&graphic.object_id())).flat_map(|graphic| graphic.shape.points());
         let (low, high) = symbols
             .chain(labels)
             .chain(routes)
             .chain(texts)
+            .chain(graphics)
             .map(coordinate)
             .fold(None, |span: Option<(i64, i64)>, value| Some(span.map_or((value, value), |(low, high)| (low.min(value), high.max(value)))))
-            .ok_or_else(|| CommandError::InvalidParams("mirror needs a selected symbol, wire, named-net anchor or text".to_owned()))?;
+            .ok_or_else(|| CommandError::InvalidParams("mirror needs a selected symbol, wire, named-net anchor, text or drawing".to_owned()))?;
         let sum = low.checked_add(high).ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()))?;
+        if self.single_graphic().is_some() {
+            return Ok(sum);
+        }
         let (steps, rest) = (sum.div_euclid(GRID_NM), sum.rem_euclid(GRID_NM));
         let steps = if 2 * rest > GRID_NM || (2 * rest == GRID_NM && steps % 2 != 0) { steps + 1 } else { steps };
         steps.checked_mul(GRID_NM).ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()))
@@ -450,6 +502,12 @@ impl Selection {
                 text.validate().map_err(CommandError::InvalidParams)?;
             }
         }
+        for graphic in Arc::make_mut(&mut next.sheet_mut().graphics) {
+            if self.graphics.contains(&graphic.object_id()) {
+                graphic.shape = graphic.shape.mapped(reflect)?;
+                graphic.validate().map_err(CommandError::InvalidParams)?;
+            }
+        }
         let junctions = self.route_junctions(&base);
         for (id, point) in Arc::make_mut(&mut next.sheet_mut().junctions) {
             if junctions.contains(id) {
@@ -527,6 +585,7 @@ fn group_changed(project: &Project, next: &Project) -> bool {
         || next.junctions != project.junctions
         || next.net_labels != project.net_labels
         || next.texts != project.texts
+        || next.graphics != project.graphics
 }
 
 impl Session {
@@ -534,7 +593,7 @@ impl Session {
     /// the selection; its default false preserves connected grabs for existing command clients.
     pub(crate) fn move_items(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
-        let items = Selection::parse(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
+        let items = Selection::parse_partial(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
         let project = self.open_project()?;
         let delta = Point { x_nm: params["dx_nm"].as_i64().unwrap_or_default(), y_nm: params["dy_nm"].as_i64().unwrap_or_default() };
         let next =
@@ -549,7 +608,7 @@ impl Session {
     /// lone straight wire across its own axis, publishes nothing.
     pub(crate) fn mirror_items(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
-        let items = Selection::parse(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
+        let items = Selection::parse_partial(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
         let axis = params["axis"]
             .as_str()
             .and_then(MirrorAxis::parse)
@@ -562,8 +621,27 @@ impl Session {
         Ok(())
     }
 
+    /// End every wire still in `next` at the former pins of the symbols `deleted` matches. `next`
+    /// is a candidate of the open project from which the wires to remove are already gone. Object
+    /// IDs are reserved only when such a wire exists, so other deletes work, and store what they
+    /// did before, in a project that has used up its IDs; otherwise running out fails without a
+    /// usable `next`.
+    pub(crate) fn free_wire_ends(&self, next: &mut Project, deleted: impl Fn(u64) -> bool) -> Result<(), CommandError> {
+        let project = self.open_project()?;
+        let freed = |end: &WireEndpoint| matches!(end, WireEndpoint::Terminal(pin) if deleted(pin.symbol));
+        if !next.wires().iter().any(|wire| wire.endpoints().iter().any(freed)) {
+            return Ok(());
+        }
+        let mut cursor = self.next_object_id()?;
+        crate::clipboard::detach_wire_ends(project, next, &BTreeSet::new(), &mut cursor, freed)?;
+        next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor - 1));
+        Ok(())
+    }
+
     /// Remove a validated group of components, wires and named anchors, incident wires,
-    /// orphan junctions and unused live components together. Accepted footprints
+    /// orphan junctions and unused live components together. With `keep_wires`, unselected
+    /// wires attached to a deleted symbol stay and end at the former pin as a free endpoint;
+    /// wires attached to a deleted named anchor are still removed. Accepted footprints
     /// remain pending removal when a board baseline is enabled. A failure leaves
     /// every item and history entry unchanged.
     pub(crate) fn delete_items(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -576,17 +654,21 @@ impl Session {
             next.remove_no_connect_attachment(target);
         }
         let deleted: BTreeSet<_> = project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).map(|s| s.ordinal).collect();
-        Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !deleted.contains(&s.ordinal));
-        Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|label| !items.net_labels.contains(&label.object_id()));
-        Arc::make_mut(&mut next.sheet_mut().texts).retain(|text| !items.texts.contains(&text.object_id()));
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|wire| {
             !items.wires.contains(&wire.id())
-                && wire.terminals().iter().all(|pin| !deleted.contains(&pin.symbol))
                 && wire.endpoints().iter().all(|end| match end {
                     WireEndpoint::NetLabel(id) => !items.net_labels.contains(&format!("net-label-{id}")),
                     _ => true,
                 })
         });
+        if params["keep_wires"].as_bool().unwrap_or(false) {
+            self.free_wire_ends(&mut next, |symbol| deleted.contains(&symbol))?;
+        }
+        Arc::make_mut(&mut next.sheet_mut().symbols).retain(|s| !deleted.contains(&s.ordinal));
+        Arc::make_mut(&mut next.sheet_mut().net_labels).retain(|label| !items.net_labels.contains(&label.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().texts).retain(|text| !items.texts.contains(&text.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().graphics).retain(|graphic| !items.graphics.contains(&graphic.object_id()));
+        Arc::make_mut(&mut next.sheet_mut().wires).retain(|wire| wire.terminals().iter().all(|pin| !deleted.contains(&pin.symbol)));
         Arc::make_mut(&mut next.units).retain(|_, symbol| !deleted.contains(symbol));
         let used: BTreeSet<_> = next.all_symbols().map(|s| s.component).collect();
         let removed: BTreeSet<_> =

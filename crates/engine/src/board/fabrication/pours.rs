@@ -16,7 +16,8 @@
 //! Holes, the clearances around other copper, are joined to their outer contour with
 //! horizontal cut-ins: pairs of fully-coincident linear segments (§§4.10.3, 4.10.4.7). A contour
 //! where one would be tangent to an arc, which §4.10 forbids, takes all its cut-ins along another
-//! axis direction. No clear polarity is used, so the image does not depend on the order of
+//! axis direction, and when each direction has such a hole, starts those cut-ins a little along
+//! their holes. No clear polarity is used, so the image does not depend on the order of
 //! objects in the file.
 //!
 //! Conversion error from the analytic boundary, per written segment: a line is within √2/2 nm
@@ -29,10 +30,10 @@
 //! in every cut-in direction is refused rather than written.
 //! [`Stats::deviation_nm`] reports the largest bound of one export.
 
-use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
+use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets, plot::Ink};
 use crate::{
     board::{
-        fill::{CapturedZoneFill, ProblemKind},
+        fill::{CapturedZoneFill, Fill, ProblemKind},
         origin::Frame,
         view::BoardView,
     },
@@ -43,6 +44,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2},
     fmt::Write as _,
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -77,6 +79,16 @@ pub(super) struct Segment {
     pub(super) start: Vertex,
     pub(super) exact: [f64; 2],
     pub(super) shape: Shape,
+}
+
+impl Segment {
+    /// The analytic centre and radius of an arc, and whether it runs clockwise.
+    fn arc(&self) -> Option<([f64; 2], f64, bool)> {
+        match self.shape {
+            Shape::Arc { clockwise, circle: (center, radius), .. } => Some((center, radius, clockwise)),
+            Shape::Line => None,
+        }
+    }
 }
 
 /// Measurements of one conversion; the module documentation derives the deviation bound.
@@ -163,6 +175,16 @@ impl PourRefusal {
     }
 }
 
+/// Advice to follow a pour refusal, with a leading space: names the zone setting that removes
+/// narrow strips and sharp corners while the zone does not use it, and is empty once it does.
+pub(crate) fn min_width_advice(min_width_nm: i64) -> &'static str {
+    if min_width_nm == 0 {
+        " Setting Minimum copper width in the zone's Properties can remove narrow strips and sharp corners like this."
+    } else {
+        ""
+    }
+}
+
 /// The board point nearest an analytic board point, saturating at the coordinate range.
 fn board_point([x, y]: [f64; 2]) -> Point {
     Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
@@ -202,6 +224,25 @@ struct Piece {
 pub(super) struct Pour {
     net: Uuid,
     pub(super) contours: Vec<Vec<Segment>>,
+    /// The same regions with their holes as separate loops; empty unless asked for.
+    areas: Vec<Area>,
+}
+
+/// One region as closed loops: the outer loop counter-clockwise and every hole clockwise.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Area {
+    pub(super) outer: Vec<Segment>,
+    pub(super) holes: Vec<Vec<Segment>>,
+}
+
+impl Area {
+    /// The loops of `boundary` as [`contour`] writes them, before its cut-ins join the holes.
+    /// Refuses a loop that collapses at the output resolution.
+    pub(super) fn new(boundary: &Boundary, frame: Frame, stats: &mut Stats) -> Result<Self, Refusal> {
+        let outer = oriented(written(&pieces(&boundary.outer, frame), stats)?, true)?;
+        let holes = boundary.holes.iter().map(|hole| oriented(written(&pieces(hole, frame), stats)?, false)).collect::<Result<_, _>>()?;
+        Ok(Self { outer, holes })
+    }
 }
 
 /// The pour regions of one export by copper layer, each layer in the fill's zone order.
@@ -211,6 +252,41 @@ pub(super) struct Pours {
     pub(super) stats: Stats,
 }
 
+/// The finished fill that fabrication files are written from, live or frozen in a captured run;
+/// `None` for a board without zones.
+///
+/// # Errors
+///
+/// Refuses removed, pending and failed pours, and a fill that leaves out a zone because its net
+/// is unavailable.
+pub(super) fn ready_fill(view: BoardView<'_>, zone_fill: CapturedZoneFill) -> Result<Option<Arc<Fill>>, String> {
+    if view.zones().is_empty() {
+        return Ok(None);
+    }
+    let filled = match zone_fill {
+        CapturedZoneFill::Disabled => {
+            return Err("Copper pours are removed. Use Pour copper to fill the zones before generating fabrication outputs.".into());
+        }
+        CapturedZoneFill::Enabled(filled) => filled,
+    };
+    let fill = match filled {
+        Some(Ok(fill)) if fill.board == view.target => fill,
+        Some(Err(message)) => {
+            return Err(format!("Copper zones could not be poured: {message} Use Pour copper to try again. No fabrication files were generated."));
+        }
+        _ => {
+            return Err(
+                "Copper zones are not poured for the current board yet. Use Pour copper and let it finish before generating fabrication outputs."
+                    .into(),
+            );
+        }
+    };
+    if let Some(problem) = fill.problems.iter().find(|problem| matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)) {
+        return Err(format!("A copper zone has no fill: {} No fabrication files were generated.", problem.message));
+    }
+    Ok(Some(fill))
+}
+
 impl Pours {
     /// Convert the board's copper zone fill (live or frozen in a captured run). A board without
     /// zones has no pours. Refuses, without writing anything, when pours were removed, when the
@@ -218,34 +294,16 @@ impl Pours {
     /// net is unavailable: a stale or missing pour is never exported as if it were current. A zone
     /// whose fill cannot be written safely is refused with the description `name` gives from its
     /// net and layer, the zone's UUID, the board location (mm) of the offending feature and the
-    /// rule that failed.
-    pub(super) fn new(view: BoardView<'_>, zone_fill: CapturedZoneFill, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
-        if view.zones().is_empty() {
-            return Ok(Self::default());
-        }
-        let filled = match zone_fill {
-            CapturedZoneFill::Disabled => {
-                return Err("Copper pours are removed. Use Pour copper to fill the zones before generating fabrication outputs.".into());
-            }
-            CapturedZoneFill::Enabled(filled) => filled,
-        };
-        let fill = match filled {
-            Some(Ok(fill)) if fill.board == view.target => fill,
-            Some(Err(message)) => {
-                return Err(format!(
-                    "Copper zones could not be poured: {message} Use Pour copper to try again. No fabrication files were generated."
-                ));
-            }
-            _ => {
-                return Err(
-                    "Copper zones are not poured for the current board yet. Use Pour copper and let it finish before generating fabrication outputs."
-                        .into(),
-                );
-            }
-        };
-        if let Some(problem) = fill.problems.iter().find(|problem| matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)) {
-            return Err(format!("A copper zone has no fill: {} No fabrication files were generated.", problem.message));
-        }
+    /// rule that failed, followed by [`min_width_advice`].
+    /// With `areas`, each pour also keeps its regions with separate holes.
+    pub(super) fn new(
+        view: BoardView<'_>,
+        zone_fill: CapturedZoneFill,
+        frame: Frame,
+        areas: bool,
+        name: impl Fn(Uuid, Uuid) -> String,
+    ) -> Result<Self, String> {
+        let Some(fill) = ready_fill(view, zone_fill)? else { return Ok(Self::default()) };
         let cut_outs = cut_outs(view)?;
         let mut pours = Self::default();
         for zone in &fill.zones {
@@ -272,8 +330,18 @@ impl Pours {
                         }));
                     }
                 }
-                let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(refuse)?;
-                pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, contours });
+                let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(|mut refusal| {
+                    let authored = view.zones().iter().find(|authored| authored.id == zone.id);
+                    refusal.reason += authored.map_or("", |authored| min_width_advice(authored.options.min_width_nm));
+                    refuse(refusal)
+                })?;
+                let areas = if areas {
+                    let boundaries = island.region.boundaries().map_err(|error| error.to_string())?;
+                    boundaries.iter().map(|boundary| Area::new(boundary, frame, &mut Stats::default())).collect::<Result<_, _>>()?
+                } else {
+                    Vec::new()
+                };
+                pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, contours, areas });
             }
         }
         Ok(pours)
@@ -282,7 +350,12 @@ impl Pours {
     /// Write this layer's pours, each with the zone net's object attribute.
     pub(super) fn write(&self, gerber: &mut Gerber, layer: Uuid, nets: &RoutedNets) {
         for pour in self.layers.get(&layer).into_iter().flatten() {
-            gerber.object(nets.zone(pour.net), |gerber| region(&mut gerber.body, &pour.contours, ApertureFunction::Conductor));
+            gerber.object(nets.zone(pour.net), |gerber| {
+                for area in &pour.areas {
+                    gerber.keep(Some(ApertureFunction::Conductor), |_| Ink::Area(area.clone()));
+                }
+                region(&mut gerber.body, &pour.contours, ApertureFunction::Conductor);
+            });
         }
     }
 }
@@ -293,6 +366,10 @@ pub(super) fn write_material(gerber: &mut Gerber, material: &Regions, function: 
     let boundaries = material.boundaries().map_err(|error| error.to_string())?;
     for boundary in boundaries {
         let segments = contour(&boundary, gerber.frame, &mut stats)?;
+        if gerber.record.is_some() {
+            let area = Area::new(&boundary, gerber.frame, &mut stats)?;
+            gerber.keep(Some(function), |_| Ink::Area(area));
+        }
         region(&mut gerber.body, &[segments], function);
     }
     Ok(())
@@ -330,8 +407,7 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// [`MAX_DEVIATION_NM`] from the fill.
 pub(super) fn contour(boundary: &Boundary, frame: Frame, stats: &mut Stats) -> Result<Vec<Segment>, Refusal> {
     let mut own = Stats::default();
-    let outer = oriented(written(&pieces(&boundary.outer, frame), &mut own)?, true)?;
-    let holes = boundary.holes.iter().map(|hole| oriented(written(&pieces(hole, frame), &mut own)?, false)).collect::<Result<Vec<_>, _>>()?;
+    let Area { outer, holes } = Area::new(boundary, frame, &mut own)?;
     let contour = bridge(outer, holes, &mut own)?;
     stats.deviation_nm = stats.deviation_nm.max(own.deviation_nm);
     stats.segments += contour.len();
@@ -540,18 +616,21 @@ impl Turn {
 /// arcs with lines. The next direction is tried when one would leave a cut-in tangent to an arc,
 /// too close to its own hole, too close to another edge, a line beyond [`MAX_DEVIATION_NM`], or
 /// lines that enclose no copper;
-/// each candidate keeps its own measurements until it passes. Refuses with the first direction's
-/// reason, located in the output frame, when none works.
+/// each candidate keeps its own measurements until it passes. When no direction works for every
+/// hole at once, the directions are tried again with the cut-ins of the awkward holes moved along
+/// their holes (see [`slide`]), so one hole in a plane of hundreds does not decide. Refuses with
+/// the first direction's reason, located in the output frame, when none works.
 fn bridge(outer: Vec<Segment>, holes: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>, Refusal> {
     let mut loops = vec![outer];
     loops.extend(holes);
     let turns = if loops.len() == 1 { &Turn::ALL[..1] } else { &Turn::ALL[..] };
     let mut first = None;
-    for &turn in turns {
+    let passes = if loops.len() == 1 { &[false][..] } else { &[false, true][..] };
+    for (sliding, &turn) in passes.iter().flat_map(|&sliding| turns.iter().map(move |turn| (sliding, turn))) {
         let turned = loops.iter().map(|segments| segments.iter().map(|segment| turn.segment(segment, false)).collect()).collect();
         let mut trial = Stats::default();
         let turned_back = |refusal: Refusal| Refusal { at: refusal.at.map(|at| turn.map(at, true)), ..refusal };
-        let candidate = bridge_in(turned, &mut trial).map_err(turned_back).and_then(|contour| {
+        let candidate = bridge_in(turned, sliding, &mut trial).map_err(turned_back).and_then(|contour| {
             let contour = straighten(contour.iter().map(|segment| turn.segment(segment, true)).collect(), &mut trial);
             // Short arcs written as their chords can leave lines that retrace each other.
             if area(&contour) <= 0. {
@@ -632,6 +711,84 @@ fn grazes(segment: &Segment, at: Vertex) -> bool {
     matches!(segment.shape, Shape::Arc { center, .. } if (at.0 - center.0).abs() < MIN_TANGENT_OFFSET_NM)
 }
 
+/// Whether a horizontal cut-in ending at `at`, on the segment `k` or at its start, would be
+/// tangent there to the segment or, at its start, to the one before it.
+fn grazed(segments: &[Segment], k: usize, at: Vertex) -> bool {
+    let n = segments.len();
+    grazes(&segments[k], at) || (at == segments[k].start && grazes(&segments[(k + n - 1) % n], at))
+}
+
+/// Where a cut-in on the line at `y` ends for `hit`: the segment, the written end and the
+/// analytic one. An end that rounds to a vertex of the segment is that vertex.
+fn landing(segments: &[Segment], hit: Hit, y: i64) -> (usize, Vertex, [f64; 2]) {
+    let n = segments.len();
+    match hit {
+        Hit::Vertex(k) => (k, segments[k].start, segments[k].exact),
+        Hit::Inside(k, x) => match (round(x), y) {
+            h if h == segments[k].start => (k, h, segments[k].exact),
+            h if h == segments[(k + 1) % n].start => ((k + 1) % n, h, segments[(k + 1) % n].exact),
+            h => (k, h, [x, y as f64]),
+        },
+    }
+}
+
+/// How far up or down, in nanometres, a cut-in may start from its hole's rightmost vertex when
+/// it cannot start there, nearest first. The first step already clears [`MIN_SEPARATION_NM`].
+const SLIDES_NM: [i64; 7] = [4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000];
+
+/// Give each hole whose cut-in would be refused another start beside its rightmost vertex: a new
+/// vertex inside one of its segments, where the cut-in is not tangent to an arc and passes no
+/// vertex too closely. `entries` then names that vertex. A hole without such a place keeps its
+/// start, and the checks of [`bridge_in`] refuse it. Shifted cut-ins still run only to loops that
+/// reach further right than their hole, so the joins stay a tree.
+fn slide(loops: &mut [Vec<Segment>], entries: &mut [usize], stats: &mut Stats) {
+    let bands = Bands::new(loops);
+    let mut moved = Vec::new();
+    for hole in 1..loops.len() {
+        let segments = &loops[hole];
+        let v = segments[entries[hole]].start;
+        if clear(loops, &bands, entries, (hole, entries[hole]), v) {
+            continue;
+        }
+        let place = SLIDES_NM.iter().flat_map(|&step| [v.1 + step, v.1 - step]).find_map(|y| {
+            let (k, x) = (0..segments.len()).filter_map(|k| meets(segments, k, y).map(|x| (k, x))).max_by(|a, b| a.1.total_cmp(&b.1))?;
+            let p = (round(x), y);
+            clear(loops, &bands, entries, (hole, k), p).then_some((k, p, [x, y as f64]))
+        });
+        moved.extend(place.map(|place| (hole, place)));
+    }
+    for (hole, (k, p, exact)) in moved {
+        let segments = &mut loops[hole];
+        let (start, end, arc) = (segments[k].start, segments[(k + 1) % segments.len()].start, segments[k].arc());
+        segments[k].shape = shape(start, p, arc, stats);
+        segments.insert(k + 1, Segment { start: p, exact, shape: shape(p, end, arc, stats) });
+        entries[hole] = k + 1;
+    }
+}
+
+/// Whether a cut-in from `p`, on or at the start of the hole's segment `from` (loop, index),
+/// reaches a loop that extends further right than the hole, is tangent to no arc at its ends and
+/// keeps [`MIN_SEPARATION_NM`] from every vertex it does not end at. Pieces of a quadrant or less
+/// that come closer between their vertices would meet the cut-in, so vertices are enough.
+fn clear(loops: &[Vec<Segment>], bands: &Bands, entries: &[usize], from: (usize, usize), p: Vertex) -> bool {
+    let rightmost = |l: usize| loops[l][entries[l]].start.0;
+    // Rounding may put `p` just left of its own segment, which is not where the cut-in ends.
+    let others = bands.crossing(p.1).filter(|&&at| at != from);
+    let Ok((l, hit)) = nearest(loops, others, p) else { return false };
+    let (segment, h, _) = landing(&loops[l], hit, p.1);
+    if h.0 <= p.0 || l == from.0 || (l != 0 && rightmost(l) <= rightmost(from.0)) {
+        return false;
+    }
+    if grazed(&loops[l], segment, h) || grazed(&loops[from.0], from.1, p) {
+        return false;
+    }
+    let reach = MIN_SEPARATION_NM.ceil() as i64;
+    bands.between(p.1 - reach, p.1 + reach).all(|&(l, k)| {
+        let at = loops[l][k].start;
+        at == p || at == h || (at.1 - p.1).abs() > reach || at.0 < p.0 - reach || at.0 > h.0 + reach
+    })
+}
+
 /// Join every hole of `loops` (the outer loop first) to the outer contour. A cut-in runs from the
 /// hole's rightmost vertex in +X to the first segment it meets. That segment is on the outer loop
 /// or on a hole whose rightmost vertex lies further right, since no other loop reaches the ray;
@@ -640,9 +797,10 @@ fn grazes(segment: &Segment, at: Vertex) -> bool {
 /// work grows with the number of segments, not with holes times segments, for loops spread over
 /// the region. Refuses a cut-in tangent to an arc at either end (§4.10) and a contour with
 /// pieces that do not meet but come within 1 µm of each other (§4.14.2). Each refusal is located
-/// at the cut-in end or pieces concerned, in the frame of `loops`.
-fn bridge_in(loops: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>, Refusal> {
-    let entries: Vec<usize> = loops
+/// at the cut-in end or pieces concerned, in the frame of `loops`. With `sliding`, cut-ins that
+/// would be refused start beside their hole's rightmost vertex instead where that helps.
+fn bridge_in(mut loops: Vec<Vec<Segment>>, sliding: bool, stats: &mut Stats) -> Result<Vec<Segment>, Refusal> {
+    let mut entries: Vec<usize> = loops
         .iter()
         .enumerate()
         .map(|(l, segments)| match l {
@@ -650,6 +808,9 @@ fn bridge_in(loops: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>
             _ => segments.iter().enumerate().max_by_key(|(_, segment)| (segment.start.0, std::cmp::Reverse(segment.start.1))).map_or(0, |(k, _)| k),
         })
         .collect();
+    if sliding {
+        slide(&mut loops, &mut entries, stats);
+    }
     let bands = Bands::new(&loops);
     let mut order: Vec<usize> = (1..loops.len()).collect();
     order.sort_by_key(|&l| {
@@ -661,22 +822,12 @@ fn bridge_in(loops: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>
         let v = loops[hole][entries[hole]].start;
         let (l, hit) = nearest(&loops, bands.crossing(v.1), v).map_err(|reason| Refusal::at(reason, float(v)))?;
         let segments = &loops[l];
-        let n = segments.len();
-        let (segment, h, exact) = match hit {
-            Hit::Vertex(k) => (k, segments[k].start, segments[k].exact),
-            Hit::Inside(k, x) => match (round(x), v.1) {
-                h if h == segments[k].start => (k, h, segments[k].exact),
-                h if h == segments[(k + 1) % n].start => ((k + 1) % n, h, segments[(k + 1) % n].exact),
-                h => (k, h, [x, v.1 as f64]),
-            },
-        };
+        let (segment, h, exact) = landing(segments, hit, v.1);
         if h.0 <= v.0 {
             return Err(Refusal::at("A copper zone hole is too close to its boundary to join at the 1 nm Gerber resolution.", float(v)));
         }
-        let (m, entry) = (loops[hole].len(), entries[hole]);
-        let at_h = if h == segments[segment].start { vec![segment, (segment + n - 1) % n] } else { vec![segment] };
-        let grazed_h = at_h.into_iter().any(|k| grazes(&segments[k], h));
-        if grazed_h || [entry, (entry + m - 1) % m].iter().any(|&k| grazes(&loops[hole][k], v)) {
+        let grazed_h = grazed(segments, segment, h);
+        if grazed_h || grazed(&loops[hole], entries[hole], v) {
             let reason = "A copper zone hole cannot be joined to its boundary without a cut-in tangent to a circular edge.";
             return Err(Refusal::at(reason, float(if grazed_h { h } else { v })));
         }
@@ -962,10 +1113,6 @@ fn assemble(loops: &[Vec<Segment>], entries: &[usize], joins: &[Vec<Join>], stat
         at: Option<(Vertex, [f64; 2])>,
     }
     let cut = |start: Vertex| Segment { start, exact: float(start), shape: Shape::Line };
-    let arc_of = |segment: &Segment| match segment.shape {
-        Shape::Arc { clockwise, circle: (center, radius), .. } => Some((center, radius, clockwise)),
-        Shape::Line => None,
-    };
     let mut out = Vec::with_capacity(loops.iter().map(Vec::len).sum::<usize>() + 2 * loops.len());
     let mut stack = vec![Walk { l: 0, step: 0, next: 0, at: None }];
     while let Some(walk) = stack.last_mut() {
@@ -983,7 +1130,7 @@ fn assemble(loops: &[Vec<Segment>], entries: &[usize], joins: &[Vec<Join>], stat
         let (p, exact) = walk.at.unwrap_or((segments[k].start, segments[k].exact));
         if let Some(join) = joins[walk.l].get(walk.next).filter(|join| join.segment == k) {
             if join.h != p {
-                out.push(Segment { start: p, exact, shape: shape(p, join.h, arc_of(&segments[k]), stats) });
+                out.push(Segment { start: p, exact, shape: shape(p, join.h, segments[k].arc(), stats) });
             }
             walk.at = Some((join.h, join.exact));
             walk.next += 1;
@@ -993,7 +1140,7 @@ fn assemble(loops: &[Vec<Segment>], entries: &[usize], joins: &[Vec<Join>], stat
         }
         let shape = match walk.at {
             None => segments[k].shape,
-            Some(_) => shape(p, segments[(k + 1) % n].start, arc_of(&segments[k]), stats),
+            Some(_) => shape(p, segments[(k + 1) % n].start, segments[k].arc(), stats),
         };
         out.push(Segment { start: p, exact, shape });
         walk.at = None;
@@ -1042,11 +1189,40 @@ impl Bands {
         Self { low, height, bands, long }
     }
 
+    /// The segments whose Y range may reach into `low..=high`; one may be listed twice.
+    fn between(&self, low: i64, high: i64) -> impl Iterator<Item = &(usize, usize)> {
+        let band = |y: i64| ((y - self.low).max(0) / self.height) as usize;
+        let (first, last) = (band(low).min(self.bands.len()), (band(high) + 1).min(self.bands.len()));
+        self.bands[first..last.max(first)].iter().flatten().chain(&self.long)
+    }
+
     /// The segments whose Y range may contain `y`.
     fn crossing(&self, y: i64) -> impl Iterator<Item = &(usize, usize)> {
         let band = usize::try_from((y - self.low) / self.height).ok().and_then(|band| self.bands.get(band));
         band.map_or(&[][..], Vec::as_slice).iter().chain(&self.long)
     }
+}
+
+/// The analytic X at which the segment `k` crosses the horizontal line at `y` between its ends.
+/// A segment that only touches the line with an end does not cross it.
+fn meets(segments: &[Segment], k: usize, y: i64) -> Option<f64> {
+    let n = segments.len();
+    let (a, b) = (segments[k].start, segments[(k + 1) % n].start);
+    if a.1 == y || b.1 == y || (a.1 < y) == (b.1 < y) {
+        return None;
+    }
+    let (low, high) = (a.0.min(b.0) as f64, a.0.max(b.0) as f64);
+    let x = match segments[k].shape {
+        Shape::Line => {
+            let (p, q) = (segments[k].exact, segments[(k + 1) % n].exact);
+            if p[1] == q[1] { a.0 as f64 } else { p[0] + (y as f64 - p[1]) * (q[0] - p[0]) / (q[1] - p[1]) }
+        }
+        Shape::Arc { circle: (center, radius), .. } => {
+            let reach = (radius * radius - (y as f64 - center[1]).powi(2)).max(0.).sqrt();
+            if (a.0 + b.0) as f64 >= 2. * center[0] { center[0] + reach } else { center[0] - reach }
+        }
+    };
+    Some(x.clamp(low, high))
 }
 
 /// Find the first of `candidates` a horizontal ray from `v` in +X meets, preferring an existing
@@ -1063,26 +1239,13 @@ fn nearest<'a>(loops: &[Vec<Segment>], candidates: impl Iterator<Item = &'a (usi
     };
     for &(l, k) in candidates {
         let segments = &loops[l];
-        let n = segments.len();
-        let (a, b) = (segments[k].start, segments[(k + 1) % n].start);
+        let a = segments[k].start;
         if a.1 == v.1 {
             offer(a.0 as f64, l, Hit::Vertex(k));
         }
-        if a.1 == v.1 || b.1 == v.1 || (a.1 < v.1) == (b.1 < v.1) {
-            continue;
+        if let Some(x) = meets(segments, k, v.1) {
+            offer(x, l, Hit::Inside(k, x));
         }
-        let (low, high) = (a.0.min(b.0) as f64, a.0.max(b.0) as f64);
-        let x = match segments[k].shape {
-            Shape::Line => {
-                let (p, q) = (segments[k].exact, segments[(k + 1) % n].exact);
-                if p[1] == q[1] { a.0 as f64 } else { p[0] + (v.1 as f64 - p[1]) * (q[0] - p[0]) / (q[1] - p[1]) }
-            }
-            Shape::Arc { circle: (center, radius), .. } => {
-                let reach = (radius * radius - (v.1 as f64 - center[1]).powi(2)).max(0.).sqrt();
-                if (a.0 + b.0) as f64 >= 2. * center[0] { center[0] + reach } else { center[0] - reach }
-            }
-        };
-        offer(x.clamp(low, high), l, Hit::Inside(k, x.clamp(low, high)));
     }
     best.map(|(_, l, hit)| (l, hit)).ok_or("A copper zone hole could not be joined to its boundary.")
 }
@@ -1205,6 +1368,40 @@ mod tests {
             }
         }
         assert!((super::area(&contour) - area).abs() < 1., "the cut-ins add no area: {} against {area}", super::area(&contour));
+    }
+
+    /// A hole whose rightmost, leftmost, top and bottom corners each face the extreme of a round
+    /// hole is still joined: its cut-in starts beside the corner, and the written area is kept.
+    #[test]
+    fn a_hole_facing_round_holes_on_every_side_is_joined_beside_its_corner() {
+        // Each corner of the diamond is level with the top of one circle, where a cut-in would be
+        // tangent to it.
+        let diamond = Regions::polygon(&[[5 * MM, 4 * MM], [6 * MM, 5 * MM], [5 * MM, 6 * MM], [4 * MM, 5 * MM]]).unwrap();
+        let round = |x: i64, y: i64| Regions::circle([x, y], 500_000).unwrap();
+        let holes = [diamond, round(8 * MM, 4_500_000), round(2 * MM, 5_500_000), round(5_500_000, 8 * MM), round(4_500_000, 2 * MM)];
+        let (contour, stats, area) = written_board(&holes);
+        assert_eq!(stats.cut_ins, holes.len());
+        assert!((super::area(&contour) - area).abs() < 10_000., "{} against {area}", super::area(&contour));
+        let lines = lines(&contour);
+        let twins = lines.iter().filter(|&&(a, b)| lines.contains(&(b, a))).count();
+        assert_eq!(twins, 2 * holes.len(), "each cut-in is a pair of fully-coincident segments");
+    }
+
+    /// The thermal gap around a pad is joined when a spoke is as wide as the pad's flat side, so
+    /// each piece of the gap has a corner where its outer arc starts. The default spoke on the
+    /// built-in 0402 footprint does that, and each direction is tangent at one of the corners.
+    #[test]
+    fn a_thermal_gap_whose_spokes_end_where_its_arcs_start_is_joined() {
+        let at = |x: i64, y: i64| [5 * MM + x * 10_000, 5 * MM + y * 10_000];
+        let square = |w: i64, h: i64| Regions::polygon(&[at(-w, -h), at(w, -h), at(w, h), at(-w, h)]).unwrap();
+        let pad = square(15, 15).offset_line_arc(150_000).unwrap();
+        let mut gap = pad.offset_line_arc(250_000).unwrap().boolean(&pad, Operation::Difference).unwrap();
+        for spoke in [square(100, 15), square(15, 100)] {
+            gap = gap.boolean(&spoke, Operation::Difference).unwrap();
+        }
+        let (contour, stats, area) = written_board(&[gap]);
+        assert_eq!(stats.cut_ins, 4);
+        assert!((super::area(&contour) - area).abs() < 10_000., "{} against {area}", super::area(&contour));
     }
 
     /// A circular clearance stays four exact quarter arcs within the documented bound; its

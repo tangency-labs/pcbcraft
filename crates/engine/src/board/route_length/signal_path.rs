@@ -20,8 +20,11 @@ use super::{conventions, path_report, stackup_layers, unmeasured};
 use crate::{
     CommandError, Project, Session,
     board::{
-        power::{pad_name, voltage_drop::graph},
-        view::{NetCounterpart, NetCounterparts},
+        power::{
+            pad_name,
+            voltage_drop::graph::{self, ZoneCopper},
+        },
+        view::{BoardView, FootprintView, NetCounterpart, NetCounterparts},
     },
     nets::State,
     schematic::Point,
@@ -76,7 +79,7 @@ enum Qualifies {
 }
 
 /// Classify one placed footprint: exactly two pads, each on a net, the nets different.
-fn classify(footprint: &super::super::view::FootprintView<'_>) -> Qualifies {
+fn classify(footprint: &FootprintView<'_>) -> Qualifies {
     let label = if footprint.reference.is_empty() { footprint.id.clone() } else { format!("{} ({})", footprint.id, footprint.reference) };
     if footprint.pads.len() != 2 {
         return Qualifies::No(format!("{label} has {} pads; only two-terminal series parts are measured", footprint.pads.len()));
@@ -260,6 +263,66 @@ fn bridges(parts: &[SeriesPart], adjacency: &BTreeMap<usize, Vec<usize>>, start:
     found
 }
 
+/// One step of the search in [`parts_between`]: the net, the part it was reached by with the number
+/// of open parts before it, and the next adjacency index.
+type Frame = (usize, Option<(usize, usize)>, usize);
+
+/// Every part on any chain from `from_net` to `to_net` that crosses no net twice.
+///
+/// With one more part joining the two end nets, these are the parts that lie on a cycle with it:
+/// its biconnected component. One depth-first search finds that component (Tarjan's algorithm
+/// with an explicit stack), starting along the extra part. Each net and part is visited a bounded
+/// number of times, whatever the number of chains.
+fn parts_between(parts: &[SeriesPart], from_net: usize, to_net: usize) -> Vec<usize> {
+    if from_net == to_net {
+        return Vec::new();
+    }
+    let adjacency = adjacency(parts);
+    // Each discovered net's discovery order and lowest order reachable from its subtree.
+    let mut order: BTreeMap<usize, (usize, usize)> = BTreeMap::from([(from_net, (0, 0)), (to_net, (1, 0))]);
+    // The parts walked so far that may still share a component with the extra part.
+    let mut open: Vec<usize> = Vec::new();
+    // The extra part leads to the first frame.
+    let mut stack: Vec<Frame> = vec![(to_net, None, 0)];
+    while let Some(frame) = stack.last_mut() {
+        let (net, via, cursor) = *frame;
+        let (discovered, low) = order.get(&net).copied().unwrap_or_default();
+        if let Some(&part) = adjacency.get(&net).and_then(|edges| edges.get(cursor)) {
+            frame.2 += 1;
+            if via.is_some_and(|(via, _)| via == part) {
+                continue;
+            }
+            let entry = parts[part].pad_on(net).unwrap_or_default();
+            let other = parts[part].pads[1 - entry].1;
+            match order.get(&other) {
+                Some(&(earlier, _)) if earlier < discovered => {
+                    open.push(part);
+                    order.insert(net, (discovered, low.min(earlier)));
+                }
+                // Already walked from the other side.
+                Some(_) => {}
+                None => {
+                    let next = order.len();
+                    order.insert(other, (next, next));
+                    stack.push((other, Some((part, open.len())), 0));
+                    open.push(part);
+                }
+            }
+            continue;
+        }
+        stack.pop();
+        let (Some((_, before)), Some(&(parent, _, _))) = (via, stack.last()) else { continue };
+        if let Some((discovered, parent_low)) = order.get_mut(&parent) {
+            *parent_low = (*parent_low).min(low);
+            if low >= *discovered {
+                // Nothing below `parent` leads past it, so no chain comes back from there.
+                open.truncate(before);
+            }
+        }
+    }
+    open
+}
+
 /// A second chain from `from_net` to `to_net` besides `chosen`, if one exists.
 ///
 /// Another chain that never crosses a net twice exists exactly when some part
@@ -438,10 +501,77 @@ impl Session {
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let (from, to) = (pad_name(params, "from")?, pad_name(params, "to")?);
+        let through = params.get("through").and_then(Value::as_array).map(Vec::as_slice);
+        let copper = graph::BoardCopper::prepare(view);
+        let mut report = signal_path(project, view, copper.as_ref(), &view.net_counterparts(), &from, &to, through)?;
+        report["board"] = json!(board);
+        Ok(json!({"revision": self.revision(), "signal_path": report}))
+    }
+}
+
+/// A net's name on the board, or its number when it has none.
+fn net_name(view: BoardView<'_>, net: usize) -> String {
+    view.net_membership_name(net).unwrap_or_else(|| format!("#{net}"))
+}
+
+/// The series chain chosen between two pads.
+struct Selection {
+    from_net: usize,
+    /// The parts the chain's steps index.
+    parts: Vec<SeriesPart>,
+    chain: Chain,
+}
+
+/// A board's placed footprints, read once so several paths can choose their series chains. It
+/// reads pads and their nets only, never copper, so a routing error cannot affect the choice.
+pub(crate) struct PlacedFootprints<'a> {
+    view: BoardView<'a>,
+    footprints: Vec<FootprintView<'a>>,
+}
+
+impl<'a> PlacedFootprints<'a> {
+    pub(crate) fn new(view: BoardView<'a>) -> Self {
+        Self { view, footprints: view.footprints().collect() }
+    }
+
+    /// Whether a `footprint:pad` geometry name is on a net, or `None` when it is not placed.
+    pub(crate) fn has_net(&self, name: &str) -> Option<bool> {
+        let (footprint, number) = split_pad(name);
+        let placed = self.footprints.iter().find(|placed| placed.id == footprint)?;
+        placed.pads.iter().find(|pad| pad.number == number).map(|pad| pad.net_membership.is_some())
+    }
+
+    /// Why no series chain can be chosen between two `footprint:pad` geometry names without
+    /// `through`, or no reasons when [`signal_path`] would find one. Fails as that does for equal,
+    /// unplaced and unconnected pads.
+    pub(crate) fn chain_refusal(&self, from: &str, to: &str) -> Result<Vec<String>, CommandError> {
+        Ok(match self.select(from, to, None)?.chain {
+            Chain::Found(_) => Vec::new(),
+            Chain::Refused(_, reasons, _) => reasons,
+        })
+    }
+
+    /// The nets that a path between two `footprint:pad` geometry names can run on: those of both
+    /// pads and of every series part on any chain between them, however many there are. A part
+    /// waiting for removal by Update PCB still counts, by the board's pad nets, since its copper
+    /// is still on the board. Fails as [`signal_path`] does for equal, unplaced and unconnected
+    /// pads, and when no chain joins the pads.
+    pub(crate) fn chain_nets(&self, from: &str, to: &str) -> Result<BTreeSet<usize>, CommandError> {
+        let [from_net, to_net] = self.end_nets(from, to)?;
+        let parts = self.automatic_parts(from, to, true);
+        let between = parts_between(&parts, from_net, to_net);
+        if between.is_empty() && from_net != to_net {
+            return Err(CommandError::Unavailable("No chain of two-pad series parts joins the pads.".into()));
+        }
+        Ok(between.into_iter().flat_map(|part| parts[part].pads.iter().map(|pad| pad.1)).chain([from_net, to_net]).collect())
+    }
+
+    /// The nets of both end pads. Fails for equal, unplaced and unconnected pads.
+    fn end_nets(&self, from: &str, to: &str) -> Result<[usize; 2], CommandError> {
         if from == to {
             return Err(CommandError::InvalidParams("The from and to pads must differ.".into()));
         }
-        let footprints: Vec<_> = view.footprints().collect();
+        let footprints = &self.footprints;
         let net_of = |name: &str, role: &str| -> Result<usize, CommandError> {
             let (footprint, number) = split_pad(name);
             let pad = footprints
@@ -451,14 +581,35 @@ impl Session {
                 .ok_or_else(|| CommandError::NotFound(format!("The {role} pad is not placed on this board.")))?;
             pad.net_membership.ok_or_else(|| CommandError::InvalidParams(format!("The {role} pad is on no net.")))
         };
-        let (from_net, to_net) = (net_of(&from, "from")?, net_of(&to, "to")?);
-        let name = |net: usize| view.net_membership_name(net).unwrap_or_else(|| format!("#{net}"));
-        let ends = [split_pad(&from).0, split_pad(&to).0];
+        Ok([net_of(from, "from")?, net_of(to, "to")?])
+    }
 
-        let explicit = params.get("through").and_then(Value::as_array);
+    /// Every part that an automatic chain between two pads can use: those that qualify as series
+    /// parts, without the parts that carry the end pads, and without the parts that wait for
+    /// removal unless `pending` keeps them.
+    fn automatic_parts(&self, from: &str, to: &str, pending: bool) -> Vec<SeriesPart> {
+        let ends = [split_pad(from).0, split_pad(to).0];
+        self.footprints
+            .iter()
+            .filter(|placed| (pending || !placed.pending_removal) && !ends.contains(&placed.id.as_str()))
+            .filter_map(|placed| match classify(placed) {
+                Qualifies::Yes(part) => Some(part),
+                Qualifies::No(_) => None,
+            })
+            .collect()
+    }
+
+    /// Choose the series chain from `from` to `to`: the parts named in `through`, or else the only
+    /// chain between the pads' nets. See [`signal_path`] for the errors.
+    fn select(&self, from: &str, to: &str, through: Option<&[Value]>) -> Result<Selection, CommandError> {
+        let footprints = &self.footprints;
+        let [from_net, to_net] = self.end_nets(from, to)?;
+        let name = |net: usize| net_name(self.view, net);
+        let ends = [split_pad(from).0, split_pad(to).0];
+
         let mut parts: Vec<SeriesPart> = Vec::new();
         let mut refusal: Option<(&str, Vec<String>)> = None;
-        if let Some(through) = explicit {
+        if let Some(through) = through {
             for id in through.iter().filter_map(Value::as_str) {
                 let placed = footprints
                     .iter()
@@ -481,16 +632,11 @@ impl Session {
                 }
             }
         } else {
-            parts.extend(footprints.iter().filter(|placed| !placed.pending_removal && !ends.contains(&placed.id.as_str())).filter_map(|placed| {
-                match classify(placed) {
-                    Qualifies::Yes(part) => Some(part),
-                    Qualifies::No(_) => None,
-                }
-            }));
+            parts = self.automatic_parts(from, to, false);
         }
         let chain = match refusal {
             Some((status, reasons)) => Chain::Refused(status, reasons, Vec::new()),
-            None if explicit.is_some() => explicit_chain(&parts, from_net, to_net, &name),
+            None if through.is_some() => explicit_chain(&parts, from_net, to_net, &name),
             None => {
                 let mut pad_counts: BTreeMap<usize, usize> = BTreeMap::new();
                 for pad in footprints.iter().flat_map(|placed| &placed.pads) {
@@ -501,123 +647,146 @@ impl Session {
                 automatic_chain(&parts, from_net, to_net, &pad_counts, &name)
             }
         };
-
-        let mut report = json!({
-            "version": REPORT_VERSION,
-            "board": board,
-            "from": params["from"],
-            "to": params["to"],
-            "series_selection": if explicit.is_some() { "explicit" } else { "automatic" },
-            "conventions": signal_conventions()
-        });
-        let steps = match chain {
-            Chain::Found(steps) => steps,
-            Chain::Refused(status, reasons, candidates) => {
-                report["status"] = json!(status);
-                report["reasons"] = json!(reasons);
-                report["candidates"] = json!(candidates);
-                report["segments"] = json!([]);
-                report["series_parts"] = json!([]);
-                report["length_nm"] = Value::Null;
-                report["barrel_length_nm"] = Value::Null;
-                report["with_vias_nm"] = Value::Null;
-                return Ok(json!({"revision": self.revision(), "signal_path": report}));
-            }
-        };
-
-        // Segment k runs on the k-th net crossed, between the pad the path
-        // enters that net on and the pad it leaves it by.
-        let mut segment_ends: Vec<(usize, String, String)> = Vec::new();
-        let (mut net, mut start) = (from_net, from.clone());
-        for &(part, entry) in &steps {
-            let series = &parts[part];
-            segment_ends.push((net, start, format!("{}:{}", series.footprint, series.pads[entry].0)));
-            net = series.pads[1 - entry].1;
-            start = format!("{}:{}", series.footprint, series.pads[1 - entry].0);
-        }
-        segment_ends.push((net, start, to.clone()));
-
-        let mut segments: Vec<Value> = Vec::new();
-        let mut layers = None;
-        let counterparts = view.net_counterparts();
-        let registered = persistent_nets(project, &counterparts);
-        for (index, (net, start, end)) in segment_ends.iter().enumerate() {
-            let persistent = registered.get(net).copied();
-            let mut segment = if counterparts.board_to_schematic(*net) == NetCounterpart::PendingUpdate {
-                // The net's registry identity, and so its filled zones, cannot be
-                // matched until the update is reviewed.
-                unmeasured("unsupported", vec!["a board update is pending for this net; review it before measuring".into()])
-            } else {
-                let mut topology = graph::topology(view, *net, persistent, false)?;
-                let layers = layers.get_or_insert_with(|| stackup_layers(view, &topology));
-                match path_report(&mut topology, start, end, layers) {
-                    // Both pads are placed on this net, so a missing node is a pad with no copper.
-                    Err(CommandError::NotFound(_)) => {
-                        unmeasured("unsupported", vec![format!("{start} or {end} has no copper, so no routed length reaches it")])
-                    }
-                    other => other?,
-                }
-            };
-            segment["index"] = json!(index);
-            segment["net"] = json!({
-                "name": view.net_membership_name(*net),
-                "target": persistent.map(|id| json!({"kind": "persistent", "project": project.id, "scope": project.net_scope(), "net": id}))
-            });
-            segment["from"] = super::pad_value(start);
-            segment["to"] = super::pad_value(end);
-            segments.push(segment);
-        }
-        let series_parts: Vec<Value> = steps
-            .iter()
-            .map(|&(part, entry)| {
-                let series = &parts[part];
-                json!({
-                    "footprint": series.footprint,
-                    "reference": series.reference,
-                    "from": {"footprint": series.footprint, "pad": series.pads[entry].0},
-                    "to": {"footprint": series.footprint, "pad": series.pads[1 - entry].0},
-                    "span_nm": series.span_nm()
-                })
-            })
-            .collect();
-
-        let statuses: Vec<&str> = segments.iter().map(|segment| segment["status"].as_str().unwrap_or("unsupported")).collect();
-        let status = overall_status(&statuses);
-        let mut reasons: Vec<String> = Vec::new();
-        for (segment, (net, start, end)) in segments.iter().zip(&segment_ends) {
-            if segment["status"] == "measured" {
-                continue;
-            }
-            for reason in segment["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                reasons.push(format!(
-                    "segment {} on net {} from {start} to {end} is {}: {reason}",
-                    segment["index"],
-                    name(*net),
-                    segment["status"].as_str().unwrap_or_default()
-                ));
-            }
-        }
-        let (length, barrels) = if status == "measured" {
-            let routed: i64 = segments.iter().filter_map(|segment| segment["length_nm"].as_i64()).sum();
-            let spans: i64 = series_parts.iter().filter_map(|part| part["span_nm"].as_i64()).sum();
-            let barrels = segments.iter().try_fold(0_i64, |total, segment| segment["barrel_length_nm"].as_i64().map(|barrel| total + barrel));
-            if barrels.is_none() {
-                reasons.push("a via barrel's layer distance is unspecified in the stackup".into());
-            }
-            (Some(routed + spans), barrels)
-        } else {
-            (None, None)
-        };
-        report["status"] = json!(status);
-        report["reasons"] = json!(reasons);
-        report["candidates"] = json!([]);
-        report["segments"] = json!(segments);
-        report["series_parts"] = json!(series_parts);
-        report["length_nm"] = json!(length);
-        report["barrel_length_nm"] = json!(barrels);
-        report["with_vias_nm"] = json!(length.zip(barrels).map(|(length, barrels)| length + barrels));
-        Ok(json!({"revision": self.revision(), "signal_path": report}))
+        Ok(Selection { from_net, parts, chain })
     }
+}
+
+/// Measure one signal path between two `footprint:pad` geometry names on the board, returning
+/// the `signal_path` report body without its `board` field, which the caller adds.
+///
+/// `through`, when given, names the series parts' footprint IDs; otherwise the only chain of
+/// two-pad parts between the end nets is used. `copper` and `counterparts` are the board-wide
+/// inputs prepared once per request, so several paths share them; a `copper` preparation error
+/// is returned only once a chain is found and a segment needs measuring. Equal pads are
+/// `InvalidParams`, an unplaced pad or `through` footprint is `NotFound` and a pad on no net is
+/// `InvalidParams`. A chain that cannot be chosen, and segment copper that cannot be measured,
+/// are statuses with reasons, not errors.
+pub(crate) fn signal_path(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: Result<&graph::BoardCopper<'_>, &CommandError>,
+    counterparts: &NetCounterparts,
+    from: &str,
+    to: &str,
+    through: Option<&[Value]>,
+) -> Result<Value, CommandError> {
+    let footprints = PlacedFootprints::new(view);
+    let Selection { from_net, parts, chain } = footprints.select(from, to, through)?;
+    let name = |net: usize| net_name(view, net);
+    let mut report = json!({
+        "version": REPORT_VERSION,
+        "from": super::pad_value(from),
+        "to": super::pad_value(to),
+        "series_selection": if through.is_some() { "explicit" } else { "automatic" },
+        "conventions": signal_conventions()
+    });
+    let steps = match chain {
+        Chain::Found(steps) => steps,
+        Chain::Refused(status, reasons, candidates) => {
+            report["status"] = json!(status);
+            report["reasons"] = json!(reasons);
+            report["candidates"] = json!(candidates);
+            report["segments"] = json!([]);
+            report["series_parts"] = json!([]);
+            report["length_nm"] = Value::Null;
+            report["barrel_length_nm"] = Value::Null;
+            report["with_vias_nm"] = Value::Null;
+            return Ok(report);
+        }
+    };
+
+    // Segment k runs on the k-th net crossed, between the pad the path
+    // enters that net on and the pad it leaves it by.
+    let mut segment_ends: Vec<(usize, String, String)> = Vec::new();
+    let (mut net, mut start) = (from_net, from.to_owned());
+    for &(part, entry) in &steps {
+        let series = &parts[part];
+        segment_ends.push((net, start, format!("{}:{}", series.footprint, series.pads[entry].0)));
+        net = series.pads[1 - entry].1;
+        start = format!("{}:{}", series.footprint, series.pads[1 - entry].0);
+    }
+    segment_ends.push((net, start, to.to_owned()));
+
+    let mut segments: Vec<Value> = Vec::new();
+    let mut layers = None;
+    let registered = persistent_nets(project, counterparts);
+    for (index, (net, start, end)) in segment_ends.iter().enumerate() {
+        let persistent = registered.get(net).copied();
+        let mut segment = if counterparts.board_to_schematic(*net) == NetCounterpart::PendingUpdate {
+            // The net's registry identity, and so its filled zones, cannot be
+            // matched until the update is reviewed.
+            unmeasured("unsupported", vec!["a board update is pending for this net; review it before measuring".into()])
+        } else {
+            let copper = copper.map_err(Clone::clone)?;
+            let mut topology = graph::topology_in(copper, *net, persistent, ZoneCopper::TouchedFillOrOutline)?;
+            let layers = layers.get_or_insert_with(|| stackup_layers(view, &topology));
+            match path_report(&mut topology, start, end, layers) {
+                // Both pads are placed on this net, so a missing node is a pad with no copper.
+                Err(CommandError::NotFound(_)) => {
+                    unmeasured("unsupported", vec![format!("{start} or {end} has no copper, so no routed length reaches it")])
+                }
+                other => other?,
+            }
+        };
+        segment["index"] = json!(index);
+        segment["net"] = json!({
+            "name": view.net_membership_name(*net),
+            "target": persistent.map(|id| json!({"kind": "persistent", "project": project.id, "scope": project.net_scope(), "net": id}))
+        });
+        segment["from"] = super::pad_value(start);
+        segment["to"] = super::pad_value(end);
+        segments.push(segment);
+    }
+    let series_parts: Vec<Value> = steps
+        .iter()
+        .map(|&(part, entry)| {
+            let series = &parts[part];
+            json!({
+                "footprint": series.footprint,
+                "reference": series.reference,
+                "from": {"footprint": series.footprint, "pad": series.pads[entry].0},
+                "to": {"footprint": series.footprint, "pad": series.pads[1 - entry].0},
+                "span_nm": series.span_nm()
+            })
+        })
+        .collect();
+
+    let statuses: Vec<&str> = segments.iter().map(|segment| segment["status"].as_str().unwrap_or("unsupported")).collect();
+    let status = overall_status(&statuses);
+    let mut reasons: Vec<String> = Vec::new();
+    for (segment, (net, start, end)) in segments.iter().zip(&segment_ends) {
+        if segment["status"] == "measured" {
+            continue;
+        }
+        for reason in segment["reasons"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            reasons.push(format!(
+                "segment {} on net {} from {start} to {end} is {}: {reason}",
+                segment["index"],
+                name(*net),
+                segment["status"].as_str().unwrap_or_default()
+            ));
+        }
+    }
+    let (length, barrels) = if status == "measured" {
+        let routed: i64 = segments.iter().filter_map(|segment| segment["length_nm"].as_i64()).sum();
+        let spans: i64 = series_parts.iter().filter_map(|part| part["span_nm"].as_i64()).sum();
+        let barrels = segments.iter().try_fold(0_i64, |total, segment| segment["barrel_length_nm"].as_i64().map(|barrel| total + barrel));
+        if barrels.is_none() {
+            reasons.push("a via barrel's layer distance is unspecified in the stackup".into());
+        }
+        (Some(routed + spans), barrels)
+    } else {
+        (None, None)
+    };
+    report["status"] = json!(status);
+    report["reasons"] = json!(reasons);
+    report["candidates"] = json!([]);
+    report["segments"] = json!(segments);
+    report["series_parts"] = json!(series_parts);
+    report["length_nm"] = json!(length);
+    report["barrel_length_nm"] = json!(barrels);
+    report["with_vias_nm"] = json!(length.zip(barrels).map(|(length, barrels)| length + barrels));
+    Ok(report)
 }
 
 /// The route-length conventions plus the signal-path ones, repeated in every report.
@@ -632,4 +801,4 @@ fn signal_conventions() -> Value {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -108,8 +108,10 @@ pub fn app_bar(
                         let marker_room = if dirty { t.space_6 } else { 0.0 };
                         let drag_room = if integrated { (room - marker_room).clamp(0.0, t.space_12) } else { 0.0 };
                         let title_room = (room - drag_room - if compact { 0.0 } else { t.space_8 }).max(0.0);
-                        if !compact && title_room > t.space_24 {
-                            let title = project_title(ui, name, dirty, project.is_some(), title_room, ink);
+                        // Keep one layout trigger available after the title and separator.
+                        let title_budget = title_room - t.space_24 - 2.0 * ui.spacing().item_spacing.x;
+                        if !compact && title_budget > t.space_24 {
+                            let title = project_title(ui, name, dirty, project.is_some(), title_budget.min((title_room * 0.5).max(120.)), ink);
                             if integrated {
                                 titlebar::drag_area(ui, title, "project");
                             }
@@ -225,10 +227,10 @@ pub fn status_bar(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&m
         });
 }
 
-/// The space left for the document, with the canvas colour.
+/// The space left for the document, with the workspace backdrop behind it.
 pub fn canvas<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let t = Tokens::get();
-    egui::CentralPanel::default().frame(Frame::new().fill(t.canvas)).show(ui, add).inner
+    egui::CentralPanel::default().frame(Frame::new().fill(t.backdrop)).show(ui, add).inner
 }
 
 /// A modal dialog with a title. True when it should close: Escape, or a click outside.
@@ -263,6 +265,12 @@ pub fn dialog_width(ctx: &egui::Context, id: &str, title: &str, width: f32, add:
     modal_width(ctx, id, title, width, &mut (), |ui, _| add(ui), None::<fn(&mut Ui, &mut ())>)
 }
 
+/// Where the open dialog `id` was drawn in the latest pass, so its owner can keep what the dialog
+/// is about in view beside it. A closed dialog keeps the rectangle it had.
+pub fn dialog_rect(ctx: &egui::Context, id: &str) -> Option<egui::Rect> {
+    crate::movable_modal::card_rect(ctx, egui::Id::unique(id))
+}
+
 /// Show a responsive form with a fixed action footer and a scrolling body. A backdrop click
 /// leaves the draft open, so it can only be dismissed with an explicit action or Escape.
 pub fn form_dialog_width<T>(
@@ -279,7 +287,9 @@ pub fn form_dialog_width<T>(
 
 /// Draw the shared header and scrolling body. When present, the footer stays outside the scroll
 /// area and its measured height accounts for wrapped action rows on narrow viewports.
-/// Only dialogs without a form footer close when the backdrop is clicked.
+/// Only dialogs without a form footer close when the backdrop is clicked. The body reserves the
+/// width of its scrollbar so the bar never covers fields, and a reopened dialog starts scrolled
+/// to the top.
 fn modal_width<T>(
     ctx: &egui::Context,
     id: &str,
@@ -310,15 +320,33 @@ fn modal_width<T>(
                 let reserved =
                     footer.as_ref().map_or(0.0, |_| ui.data(|data| data.get_temp::<f32>(footer_id)).unwrap_or(t.form_footer_height) + t.space_8);
                 let height = (ctx.content_rect().height() - header.height() - 4.0 * t.space_16 - reserved).max(0.0);
-                egui::ScrollArea::vertical().id_salt("dialog_body").max_height(height).min_scrolled_height(height).auto_shrink([false, true]).show(
-                    ui,
-                    |ui| {
+                let mut body =
+                    egui::ScrollArea::vertical().id_salt("dialog_body").max_height(height).min_scrolled_height(height).auto_shrink([false, true]);
+                if opened(ui) {
+                    body = body.vertical_scroll_offset(0.0);
+                }
+                let scroll_style = ui.spacing().scroll;
+                ui.scope(|ui| {
+                    // Reserve the scrollbar's width beside the fields instead of floating it over
+                    // them; scroll areas inside the body keep the theme's own style.
+                    ui.spacing_mut().scroll.floating = false;
+                    body.show(ui, |ui| {
+                        ui.spacing_mut().scroll = scroll_style;
                         crate::workspace::describe_scroll_viewport(ui);
                         add(ui, state);
-                    },
-                );
+                    });
+                });
                 if let Some(footer) = footer {
-                    let height = ui.scope(|ui| footer(ui, state)).response.rect.height();
+                    // The modal keeps its last size, so a row that fills the remaining height would
+                    // take up what a shorter body gave back, and the body would shrink again.
+                    let height = ui
+                        .scope(|ui| {
+                            ui.set_max_height(t.control_height);
+                            footer(ui, state);
+                        })
+                        .response
+                        .rect
+                        .height();
                     if (height + t.space_8 - reserved).abs() >= 1.0 {
                         ui.data_mut(|data| data.insert_temp(footer_id, height));
                         ui.ctx().request_repaint();
@@ -328,6 +356,17 @@ fn modal_width<T>(
         });
     });
     closed || (modal.should_close() && (backdrop_closes || !modal.backdrop_response.clicked()))
+}
+
+/// Whether the modal hosting `ui` is shown for the first time since it was last closed, that is
+/// it wasn't drawn in the previous pass of this viewport. Records this pass as drawn. A reopened
+/// dialog uses it to start scrolled to the top.
+fn opened(ui: &Ui) -> bool {
+    let id = ui.make_persistent_id("dialog_shown_pass");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let last = ui.data(|data| data.get_temp::<u64>(id));
+    ui.data_mut(|data| data.insert_temp(id, pass));
+    last.is_none_or(|last| pass > last.saturating_add(1))
 }
 
 /// Actions for a form whose secondary save and primary action have independent availability.
@@ -460,6 +499,40 @@ pub fn status_message(ui: &mut Ui, error: Option<&str>, notice: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
+    use egui::{Align, Layout, Rect, vec2};
+
+    /// A form whose body gets shorter keeps its body: the footer's right-aligned action row does
+    /// not grow into the freed height, and the rows stay visible above the actions.
+    #[test]
+    fn a_form_body_that_shrinks_stays_visible() {
+        crate::install_text();
+        let ctx = egui::Context::default();
+        let frame = |rows: &mut usize| {
+            let (mut last, mut done) = (Rect::NOTHING, Rect::NOTHING);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                let body = |ui: &mut egui::Ui, rows: &mut usize| {
+                    for row in 0..*rows {
+                        last = ui.label(format!("Row {row}")).rect.intersect(ui.clip_rect());
+                    }
+                };
+                super::form_dialog_width(ui.ctx(), "shrinking_form", "Form", 400.0, rows, body, |ui, _| {
+                    ui.label("A note above the actions.");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| done = ui.button("Done").rect);
+                });
+            });
+            output.textures_delta.clear();
+            (last, done)
+        };
+        for mut rows in [40, 6, 3] {
+            let (last, done) = (0..8).map(|_| frame(&mut rows)).last().expect("eight frames");
+            if rows < 40 {
+                assert!(last.height() > 8.0 && last.bottom() <= done.top(), "{rows} rows: {last:?} above {done:?}");
+                assert!(done.top() - last.bottom() < 80.0, "{rows} rows: no gap between {last:?} and {done:?}");
+            }
+        }
+    }
+
     /// The actual app-bar loader must retain both board colors at title-bar and icon sizes.
     #[test]
     fn approved_brand_svg_decodes_at_display_sizes() {

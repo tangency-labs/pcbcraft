@@ -28,7 +28,7 @@ allow = [
 # Dune declares ECL-2.0 in the crate manifest even with its BSIM3/4 feature disabled.
 # The first simulation slice builds the BSD engine without those optional models.
 [[licenses.exceptions]]
-crate = "dune-core@=0.8.1"
+crate = "dune-core@=0.8.3"
 allow = ["ECL-2.0"]
 
 # Mozilla's root certificate list, as data, for HTTPS to the Assistant's model endpoints

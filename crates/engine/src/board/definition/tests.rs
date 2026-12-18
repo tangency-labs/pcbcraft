@@ -69,6 +69,7 @@ fn circular_npth_native_codec_is_lazy_and_closed() {
         center: Point { x_nm: MAX_OFFSET_NM, y_nm: -MAX_OFFSET_NM },
         diameter_nm: MAX_OFFSET_NM,
         machining: Vec::new(),
+        finished_hole: None,
     });
     assert_eq!(write_saved(&definition).unwrap_err(), "footprint format does not match its authored hole content");
     definition.format = NPTH_FORMAT.into();
@@ -476,7 +477,12 @@ fn courtyard_required_false_is_rejected_across_formats_and_drafts() {
     format_1.format = LEGACY_FORMAT.into();
     let mut format_4 = smd.clone();
     format_4.format = NPTH_FORMAT.into();
-    format_4.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    format_4.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: 3_000_000 },
+        diameter_nm: 1_000_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
     let mut format_5 = smd.clone();
     format_5.format = SLOT_FORMAT.into();
     let pad = &mut format_5.pads[0];
@@ -496,7 +502,7 @@ fn courtyard_required_false_is_rejected_across_formats_and_drafts() {
     let mut format_8 = header.clone();
     format_8.format = PADSTACK_FORMAT.into();
     let land = format_8.pads[1].land();
-    format_8.pads[1].opposite_copper = Some(LandGeometry { width_nm: land.width_nm + 30_000, height_nm: land.height_nm + 30_000, ..land });
+    format_8.pads[1].opposite_copper = Some(Box::new(LandGeometry { width_nm: land.width_nm + 30_000, height_nm: land.height_nm + 30_000, ..land }));
     let mut format_9 = header;
     format_9.format = LAYER_PADSTACK_FORMAT.into();
     format_9.pads[1].pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() }));
@@ -571,7 +577,12 @@ fn courtyard_band_with_slot_and_npth_round_trips() {
     pad.copper = CopperBinding::AllCopper;
     pad.drill_nm = None;
     pad.plated_slot = Some(crate::board::slot::PlatedSlot::new(200_000, 400_000, 0).unwrap());
-    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    definition.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: 3_000_000 },
+        diameter_nm: 1_000_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
     definition.format = CURRENT_FORMAT.into();
     definition.artwork.push(banded(GraphicPurpose::Courtyard, 4_000_000, Some(0), Some(2_000_000)));
     let bytes = write_saved(&definition).unwrap();
@@ -664,7 +675,12 @@ fn courtyard_height_drafts_take_their_own_library_item_format() {
     // all, and removing the band falls back to the hole format.
     let mut holes = (*original).clone();
     holes.format = CURRENT_FORMAT.into();
-    holes.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    holes.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: 3_000_000 },
+        diameter_nm: 1_000_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
     let mut slotted = holes.clone();
     let pad = &mut slotted.pads[0];
     pad.center = Point { x_nm: -3_000_000, y_nm: 0 };
@@ -753,7 +769,12 @@ fn assembly_label_native_codec_round_trips_format_21() {
     }
     let mut mixed = (*basic_components("resistor-0402").unwrap()).clone();
     mixed.format = MIXED_HOLES_FORMAT.into();
-    mixed.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 2_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    mixed.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: 2_000_000 },
+        diameter_nm: 1_000_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
     let saved_mixed = write_saved(&mixed).unwrap();
     let read_mixed = read_saved(&saved_mixed).unwrap();
     assert_eq!(*read_mixed, mixed);
@@ -782,7 +803,12 @@ fn assembly_label_native_codec_round_trips_format_21() {
     let mut unknown = value;
     unknown["format"] = json!("pcbcraft-footprint/2");
     assert_eq!(read_saved(&serde_json::to_vec(&unknown).unwrap()).unwrap_err(), "unsupported footprint format pcbcraft-footprint/2");
-    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 2_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    definition.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: 2_000_000 },
+        diameter_nm: 1_000_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    });
     assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 21 also carries holes");
     definition.pads[0].pad_stack = Some(Box::new(crate::board::padstack::PadStack {
         mounting_mask: Some(crate::board::padstack::LayerFeature::Omitted),
@@ -1150,7 +1176,8 @@ fn place_mounting_fixture(item: &crate::authoring::Item, connected: bool) -> Ses
 fn mounting_route_fixture(connected: bool) -> Session {
     use crate::authoring::{Action, Item, Kind, Primitive};
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
-    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
+    let hole =
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     place_mounting_fixture(editor.snapshot().as_ref(), connected)
 }
@@ -1274,7 +1301,9 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
             .execute(
                 editor.revision(),
                 Action::Insert {
-                    primitive: Primitive::NonPlatedHole { hole: CircularNpth { center, diameter_nm: 3_200_000, machining: Vec::new() } },
+                    primitive: Primitive::NonPlatedHole {
+                        hole: CircularNpth { center, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+                    },
                 },
             )
             .unwrap();
@@ -1288,8 +1317,9 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
     wrong_envelope["format"] = json!("pcbcraft-library-item/1");
     assert_eq!(Item::decode(&serde_json::to_vec(&wrong_envelope).unwrap()).unwrap_err(), "Invalid or oversized native library item.");
     let current = editor.revision();
-    let invalid =
-        Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center: centers[0], diameter_nm: 0, machining: Vec::new() } } };
+    let invalid = Action::Insert {
+        primitive: Primitive::NonPlatedHole { hole: CircularNpth { center: centers[0], diameter_nm: 0, machining: Vec::new(), finished_hole: None } },
+    };
     for (revision, expected) in [
         (current - 1, "Library document changed; inspect it before editing."),
         (current, "invalid circular non-plated hole count, centre or finished diameter"),
@@ -1629,19 +1659,31 @@ fn plated_drills_require_all_copper_and_a_positive_annulus() {
 
 /// Physical mappings, per-sheet net annotations and pinned geometry survive a multi-sheet
 /// folder/archive round trip and resolve independently of the requesting schematic projection.
+/// The second sheet cannot short its net to the first by placing directly over the first part.
 #[test]
 fn physical_footprints_on_multiple_sheets_share_the_board_without_aliasing_nets() {
     let mut s = session();
     s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Aux","expected_revision":s.revision()})).unwrap();
     let sheets: Vec<_> = s.project().unwrap().sheets().map(|sheet| (sheet.target, sheet.name.to_owned())).collect();
-    for (target, _) in &sheets {
+    // Each sheet's footprint gets its own spot: placements that overlap pads of different nets
+    // are refused as shorts.
+    for (index, (target, _)) in sheets.iter().enumerate() {
         let mut symbols = Vec::new();
         for x in [-10_000_000, 10_000_000] {
             s.apply(PLACE_SYMBOL, &json!({"sheet":target.sheet,"definition":"resistor","x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
             symbols.push(s.project().unwrap().for_sheet(*target).unwrap().symbols().last().unwrap().id());
         }
         s.apply(crate::CONNECT_PINS,&json!({"sheet":target.sheet,"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()})).unwrap();
-        s.apply(PLACE_FOOTPRINT,&json!({"sheet":target.sheet,"symbol":symbols[0],"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let mut placement = json!({
+            "sheet":target.sheet, "symbol":symbols[0], "definition":"resistor-0402", "mapping":{"1":"2","2":"1"},
+            "x_nm":0, "y_nm":0, "expected_revision":s.revision()
+        });
+        if index > 0 {
+            let error = s.apply(PLACE_FOOTPRINT, &placement).unwrap_err();
+            assert!(error.to_string().contains("would connect nets"), "{error}");
+            placement["x_nm"] = json!(index as i64 * 5_000_000);
+        }
+        s.apply(PLACE_FOOTPRINT, &placement).unwrap();
     }
     let snapshot = s.snapshot().unwrap();
     let target = snapshot.board_target().unwrap();
@@ -1790,4 +1832,121 @@ fn reference_preview_warns_without_trimming_the_ink() {
     assert_eq!(paths, printed, "fabrication and the preview retain the same strokes");
     item.reference_offset = Some(Point { x_nm: 0, y_nm: -100_000 });
     assert!(!preview(&item).1, "moving out of the clearance clears the warning");
+}
+
+/// A small original pin-1 triangle beside SOT-23 pad 1, as closed silkscreen artwork.
+fn pin_one_mark(fill: crate::library_graphics::Fill) -> Artwork {
+    use crate::library_graphics::{Geometry, Graphic};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let points = vec![point(-1_700_000, -1_500_000), point(-1_100_000, -1_500_000), point(-1_700_000, -900_000)];
+    Artwork::new(GraphicPurpose::Silkscreen, Graphic { geometry: Geometry::Polyline { points, closed: true }, stroke_nm: 120_000, fill })
+}
+
+/// Filled silkscreen needs format 23, which only a footprint with a fill writes: a footprint
+/// without one keeps writing format 22 byte for byte, and the fill reads back exactly.
+#[test]
+fn filled_silkscreen_artwork_needs_and_keeps_format_23() {
+    use crate::library_graphics::{Fill, Geometry, Graphic};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut outlined = (*basic_components("sot23").unwrap()).clone();
+    outlined.format = CURRENT_FORMAT.into();
+    outlined.artwork.push(pin_one_mark(Fill::None));
+    assert_eq!(write_format(&outlined.pads, &outlined.non_plated_holes, &outlined.artwork, &[]), CURRENT_FORMAT);
+    let unfilled = write_saved(&outlined).unwrap();
+    assert_eq!(write_saved(&read_saved(&unfilled).unwrap()).unwrap(), unfilled, "an unfilled format 22 footprint keeps its bytes");
+
+    let mut filled = outlined.clone();
+    filled.artwork[0].graphic.fill = Fill::Solid;
+    assert_eq!(filled.validate().unwrap_err(), format!("filled silkscreen artwork requires footprint format {FILLED_SILK_FORMAT}"));
+    filled.format = write_format(&filled.pads, &filled.non_plated_holes, &filled.artwork, &[]).into();
+    assert_eq!(filled.format, FILLED_SILK_FORMAT);
+    filled.validate().unwrap();
+    let bytes = write_saved(&filled).unwrap();
+    let reopened = read_saved(&bytes).unwrap();
+    assert_eq!(*reopened, filled);
+    assert_eq!(write_saved(&reopened).unwrap(), bytes);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((value["format"].as_str(), value["artwork"][0]["graphic"]["fill"].as_str()), (Some(FILLED_SILK_FORMAT), Some("solid")));
+    let (before, after) = (String::from_utf8(unfilled).unwrap(), String::from_utf8(bytes).unwrap());
+    let changed: Vec<_> = before.lines().zip(after.lines()).filter(|(a, b)| a != b).collect();
+    assert_eq!(changed.len(), 2, "only the format and the fill lines change: {changed:?}");
+
+    let mut stale = outlined.clone();
+    stale.format = FILLED_SILK_FORMAT.into();
+    assert!(write_saved(&stale).unwrap_err().contains("requires filled silkscreen artwork"));
+    for format in [ORIENTATION_FORMAT, USER_ARTWORK_FORMAT, WINDOWED_PASTE_FORMAT, ASSEMBLY_LABEL_FORMAT, CURRENT_FORMAT] {
+        let mut historical = filled.clone();
+        historical.format = format.into();
+        assert!(read_saved(&serde_json::to_vec(&historical).unwrap()).unwrap_err().contains(FILLED_SILK_FORMAT), "{format}");
+    }
+
+    // Format 23 keeps the courtyard heights and requirement that format 22 introduced.
+    let mut banded_fill = filled.clone();
+    banded_fill.artwork.push(banded(GraphicPurpose::Courtyard, 2_500_000, Some(0), Some(1_200_000)));
+    banded_fill.courtyard_required = true;
+    let bytes = write_saved(&banded_fill).unwrap();
+    assert_eq!(*read_saved(&bytes).unwrap(), banded_fill);
+
+    // A rectangle and a circle fill too, and a zero stroke is a fill without an outline.
+    for geometry in [
+        Geometry::Rectangle { min: point(-500_000, 1_800_000), max: point(500_000, 2_200_000) },
+        Geometry::Circle { center: point(0, -2_000_000), radius_nm: 300_000 },
+    ] {
+        let mut shape = filled.clone();
+        shape.artwork[0].graphic = Graphic { geometry, stroke_nm: 0, fill: Fill::Solid };
+        shape.validate().unwrap();
+        assert!(shape.artwork[0].graphic.paths().iter().all(|path| !shape.artwork[0].fill_triangles(path).is_empty()));
+        shape.artwork[0].graphic.fill = Fill::None;
+        shape.format = CURRENT_FORMAT.into();
+        assert_eq!(shape.validate().unwrap_err(), "Artwork without a fill needs a stroke width above zero");
+    }
+}
+
+/// Fill on anything but a closed silkscreen shape is refused with the actual reason, in either
+/// write format, rather than with the generic definition message.
+#[test]
+fn footprint_fill_refusals_name_the_actual_reason() {
+    use crate::library_graphics::{Fill, Geometry};
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut base = (*basic_components("sot23").unwrap()).clone();
+    base.artwork.push(pin_one_mark(Fill::Solid));
+    let cases = [
+        (GraphicPurpose::Fabrication, None, Fill::Solid, format!("{FILL_REFUSAL}; this is a closed fabrication polyline")),
+        (GraphicPurpose::Courtyard, None, Fill::Solid, format!("{FILL_REFUSAL}; this is a closed courtyard polyline")),
+        (
+            GraphicPurpose::Silkscreen,
+            Some(Geometry::Polyline { points: vec![point(0, 0), point(500_000, 0), point(0, 500_000)], closed: false }),
+            Fill::Solid,
+            format!("{FILL_REFUSAL}; this is an open silkscreen polyline"),
+        ),
+        (
+            GraphicPurpose::Silkscreen,
+            Some(Geometry::Line { from: point(0, 0), to: point(500_000, 0) }),
+            Fill::Solid,
+            format!("{FILL_REFUSAL}; this is a silkscreen line"),
+        ),
+        (GraphicPurpose::Silkscreen, None, Fill::Background, format!("{FILL_REFUSAL}, and only with solid fill")),
+        (
+            GraphicPurpose::Silkscreen,
+            Some(Geometry::Polyline {
+                points: vec![point(0, 0), point(1_000_000, 1_000_000), point(1_000_000, 0), point(0, 1_000_000)],
+                closed: true,
+            }),
+            Fill::Solid,
+            "Filled silkscreen artwork needs an outline that does not cross itself".into(),
+        ),
+    ];
+    for (purpose, geometry, fill, expected) in cases {
+        for format in [CURRENT_FORMAT, FILLED_SILK_FORMAT] {
+            let mut definition = base.clone();
+            definition.format = format.into();
+            let artwork = &mut definition.artwork[0];
+            artwork.purpose = purpose;
+            artwork.graphic.fill = fill;
+            if let Some(geometry) = geometry.clone() {
+                artwork.graphic.geometry = geometry;
+            }
+            assert_eq!(definition.validate().unwrap_err(), expected, "{format}");
+        }
+    }
 }

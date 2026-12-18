@@ -1,0 +1,54 @@
+{
+  "format": "pcbcraft-part/7",
+  "library": "pcbcraft-demos",
+  "id": "npn",
+  "revision": 1,
+  "name": "npn sot23",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft examples",
+    "locator": "Demo assembly"
+  },
+  "symbol": {
+    "library": "basic-components",
+    "id": "npn",
+    "revision": 1
+  },
+  "packages": {
+    "default": {
+      "name": "sot23",
+      "footprint": {
+        "library": "basic-components",
+        "id": "sot23",
+        "revision": 5
+      },
+      "mapping": {
+        "1": [
+          "1"
+        ],
+        "2": [
+          "2"
+        ],
+        "3": [
+          "3"
+        ]
+      },
+      "model": {
+        "kind": "library",
+        "definition": {
+          "library": "pcbcraft-demos",
+          "id": "sot-23",
+          "revision": 1
+        },
+        "alignment": {
+          "rotation_mdeg": {
+            "x": 0,
+            "y": 0,
+            "z": 90000
+          }
+        }
+      }
+    }
+  }
+}

@@ -132,6 +132,11 @@ fn label(kind: Kind) -> &'static str {
         Kind::CourtyardOverlap => "Courtyard overlap",
         Kind::SilkscreenClearance => "Silkscreen clearance",
         Kind::SilkscreenUnavailable => "Silkscreen check unavailable",
+        Kind::SolderMaskBridge => "Solder-mask bridge",
+        Kind::MaskSliver => "Solder mask sliver",
+        Kind::MaskSliverUnavailable => "Solder mask sliver check unavailable",
+        Kind::ParallelRun => "Parallel run",
+        Kind::ParallelRunUnavailable => "Parallel run check unavailable",
         Kind::RuleArea => "Rule area",
     }
 }
@@ -452,7 +457,11 @@ impl Drc {
                 units::label(report.rules.edge_clearance_nm, unit),
                 units::label(report.rules.min_annular_ring_nm, unit),
             );
-            for (name, value) in [("hole to hole", report.hole_spacing.hole_to_hole_nm), ("hole to copper", report.hole_spacing.hole_to_copper_nm)] {
+            for (name, value) in [
+                ("hole to hole", report.hole_spacing.hole_to_hole_nm),
+                ("hole to copper", report.hole_spacing.hole_to_copper_nm),
+                ("mask sliver", report.solder_mask.min_mask_sliver_nm),
+            ] {
                 if let Some(value) = value {
                     rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
                 }
@@ -841,7 +850,12 @@ mod tests {
         definition.revision = 1;
         definition.pads[0].center = Point { x_nm: -20_000_000, y_nm: 0 };
         definition.pads[1].center = Point { x_nm: 20_000_000, y_nm: 0 };
-        definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 15_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() });
+        definition.non_plated_holes.push(CircularNpth {
+            center: Point { x_nm: 0, y_nm: 15_000_000 },
+            diameter_nm: 2_000_000,
+            machining: Vec::new(),
+            finished_hole: None,
+        });
         definition.mechanical_slots.push(MechanicalSlot {
             center: Point { x_nm: 0, y_nm: -15_000_000 },
             width_nm: 1_000_000,

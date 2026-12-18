@@ -19,11 +19,15 @@ pub(super) const NET_COLORS_KEY: &str = "net_colors";
 /// Present when this view dims copper off the active layer. Unlike the other keys it records an
 /// enabled setting, so views saved before the option existed keep full-strength copper.
 pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
+/// Present when this view hides the board's placement dimensions.
+const DIMENSIONS_KEY: &str = "dimensions";
+/// Present when this view hides the board's alignment relations.
+const RELATIONS_KEY: &str = "relations";
 
 /// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
 /// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
-fn view_overlay(id: &str) -> bool {
-    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY)
+pub(super) fn view_overlay(id: &str) -> bool {
+    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY)
 }
 
 /// Most persistent nets one view can list in its ratsnest filter, so a saved arrangement stays bounded.
@@ -72,6 +76,7 @@ impl RatsnestNets {
     }
 
     /// Count how many of `nets` this filter hides; IDs not in `nets` are not counted.
+    #[cfg(test)]
     pub(super) fn hidden_count(&self, nets: impl IntoIterator<Item = uuid::Uuid>) -> usize {
         nets.into_iter().filter(|net| self.hides(Some(*net))).count()
     }
@@ -115,6 +120,192 @@ impl RatsnestNets {
     /// A saved filter is bounded like the rest of the view record.
     fn valid(&self) -> bool {
         self.nets.len() <= MAX_RATSNEST_NETS
+    }
+}
+
+/// Most net classes one view can store in its per-class ratsnest filter or color map.
+pub(super) const MAX_RATSNEST_CLASSES: usize = pcbcraft_engine::net_classes::MAX_CLASSES;
+
+/// One visibility change to a view's per-class ratsnest filter, shared by the Net Inspector and
+/// the `view.set_ratsnest_class` window command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RatsnestClassChange {
+    /// Draw this net class's airwires again.
+    Show(uuid::Uuid),
+    /// Stop drawing this net class's airwires.
+    Hide(uuid::Uuid),
+    /// Draw only this net class's airwires.
+    Only(uuid::Uuid),
+    /// Draw every net class's airwires again (keeping per-class airwire colors intact).
+    All,
+}
+
+/// Per-view net-class ratsnest visibility and airwire colour overrides, keyed by stable net-class
+/// UUID and saved inside the view's arrangement record (plain text, separate from design data).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RatsnestClasses {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    only: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    classes: std::collections::BTreeSet<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    colors: std::collections::BTreeMap<uuid::Uuid, [u8; 3]>,
+}
+
+impl RatsnestClasses {
+    /// Whether this record has neither visibility filters nor custom class airwire colours.
+    pub(super) fn is_default(&self) -> bool {
+        !self.only && self.classes.is_empty() && self.colors.is_empty()
+    }
+
+    /// Whether any per-class visibility filter is active (even if class colours are set).
+    pub(super) fn has_hidden_filter(&self) -> bool {
+        self.only || !self.classes.is_empty()
+    }
+
+    /// Clear visibility filtering while preserving custom per-class airwire colours.
+    pub(super) fn show_all(&mut self) {
+        self.only = false;
+        self.classes.clear();
+    }
+
+    /// Whether a single class is currently hidden by this filter.
+    pub(super) fn hides_class(&self, class: uuid::Uuid) -> bool {
+        self.only != self.classes.contains(&class)
+    }
+
+    /// Whether a net belonging to `classes` is hidden by this filter.
+    /// In normal mode (`only == false`), hiding any of a net's classes hides that net's airwires.
+    /// In show-only mode (`only == true`), a net is drawn only if at least one of its classes is shown.
+    pub(super) fn hides(&self, classes: &[uuid::Uuid]) -> bool {
+        if self.only { !classes.iter().any(|class| self.classes.contains(class)) } else { classes.iter().any(|class| self.classes.contains(class)) }
+    }
+
+    /// Resolve a net's class visibility once per calculation. Keep this cache local to the
+    /// board snapshot and filter so edits cannot leave stale bindings on the next frame.
+    /// Nets without a persistent ID have no classes, including in show-only mode.
+    pub(super) fn net_filter(&self, board: pcbcraft_engine::board::view::BoardView<'_>) -> impl FnMut(Option<uuid::Uuid>) -> bool {
+        let mut hidden = std::collections::BTreeMap::new();
+        move |net| {
+            if !self.has_hidden_filter() {
+                return false;
+            }
+            match net {
+                Some(id) => *hidden.entry(id).or_insert_with(|| self.hides(&board.net_class_ids(id))),
+                None => self.hides(&[]),
+            }
+        }
+    }
+
+    /// Whether the view shows only the listed net classes.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn only(&self) -> bool {
+        self.only
+    }
+
+    /// The listed net-class UUIDs: hidden classes, or the only shown classes when [`Self::only`] is set.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn classes(&self) -> &std::collections::BTreeSet<uuid::Uuid> {
+        &self.classes
+    }
+
+    /// Whether this view stores a custom airwire colour for `class`.
+    pub(super) fn has_color(&self, class: uuid::Uuid) -> bool {
+        self.colors.contains_key(&class)
+    }
+
+    /// Reclaim deleted classes' colour slots without changing visibility.
+    pub(super) fn prune_undefined_colors(&mut self, catalog: &pcbcraft_engine::net_classes::Catalog) {
+        self.colors.retain(|id, _| catalog.get(*id).is_some());
+    }
+
+    /// Drop stored colour overrides and visibility entries for classes no longer defined in catalog.
+    pub(super) fn prune_undefined(&mut self, catalog: &pcbcraft_engine::net_classes::Catalog) {
+        self.prune_undefined_colors(catalog);
+        self.classes.retain(|id| catalog.get(*id).is_some());
+    }
+
+    /// Custom RGB override for a single net class, if configured in this view.
+    pub(super) fn class_color(&self, class: uuid::Uuid) -> Option<egui::Color32> {
+        self.colors.get(&class).map(|&[r, g, b]| egui::Color32::from_rgb(r, g, b))
+    }
+
+    /// Resolve a net's airwire colour from its bound classes using deterministic `(name, id)`
+    /// priority when a net belongs to more than one coloured class.
+    pub(super) fn color(&self, classes: &[uuid::Uuid], catalog: &pcbcraft_engine::net_classes::Catalog) -> Option<egui::Color32> {
+        classes
+            .iter()
+            .filter_map(|&id| {
+                let &[r, g, b] = self.colors.get(&id)?;
+                let name = catalog.get(id).map_or("", |def| def.name.as_str());
+                Some(((name, id), egui::Color32::from_rgb(r, g, b)))
+            })
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, color)| color)
+    }
+
+    /// Per-class overrides formatted as `#RRGGBB` keyed by class UUID string for inspection.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn colors_hex(&self) -> std::collections::BTreeMap<String, String> {
+        self.colors.iter().map(|(id, &[r, g, b])| (id.to_string(), format!("#{r:02X}{g:02X}{b:02X}"))).collect()
+    }
+
+    /// At capacity, retry an insertion after reclaiming deleted classes. Preserve the
+    /// hide/show-only mode and all colours, including overrides awaiting explicit reset.
+    pub(super) fn apply_live(&mut self, change: RatsnestClassChange, catalog: &pcbcraft_engine::net_classes::Catalog) -> Result<(), String> {
+        self.apply(change).or_else(|_| {
+            self.classes.retain(|id| catalog.get(*id).is_some());
+            self.apply(change)
+        })
+    }
+
+    /// Apply one visibility change without altering per-class airwire colours.
+    /// A new entry at capacity returns an error without changing the record.
+    pub(super) fn apply(&mut self, change: RatsnestClassChange) -> Result<(), String> {
+        match change {
+            RatsnestClassChange::Show(class) | RatsnestClassChange::Hide(class) => {
+                let visible = matches!(change, RatsnestClassChange::Show(_));
+                if self.only == visible {
+                    if !self.classes.contains(&class) && self.classes.len() >= MAX_RATSNEST_CLASSES {
+                        return Err(format!(
+                            "A view can list at most {MAX_RATSNEST_CLASSES} net classes in its ratsnest filter; choose Show all ratsnest first."
+                        ));
+                    }
+                    self.classes.insert(class);
+                } else {
+                    self.classes.remove(&class);
+                }
+            }
+            RatsnestClassChange::Only(class) => {
+                self.only = true;
+                self.classes = std::collections::BTreeSet::from([class]);
+            }
+            RatsnestClassChange::All => self.show_all(),
+        }
+        Ok(())
+    }
+
+    /// Set or clear one net class's airwire RGB colour in this view.
+    /// A new override at capacity returns an error without changing the record.
+    pub(super) fn set_color(&mut self, class: uuid::Uuid, rgb: Option<[u8; 3]>) -> Result<(), String> {
+        match rgb {
+            Some(rgb) => {
+                if !self.colors.contains_key(&class) && self.colors.len() >= MAX_RATSNEST_CLASSES {
+                    return Err(format!("A view can store at most {MAX_RATSNEST_CLASSES} net-class ratsnest colors."));
+                }
+                self.colors.insert(class, rgb);
+            }
+            None => {
+                self.colors.remove(&class);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bounded check for saved view records.
+    fn valid(&self) -> bool {
+        self.classes.len() <= MAX_RATSNEST_CLASSES && self.colors.len() <= MAX_RATSNEST_CLASSES
     }
 }
 
@@ -168,6 +359,13 @@ pub(super) struct ViewInput {
 }
 
 impl ViewInput {
+    /// The input of a board picture, which belongs to no editor view. The canvas reports its
+    /// errors only for an addressed input.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn picture(target: BoardTarget) -> Self {
+        Self { view: ViewId::default(), target: Some(DocumentTarget::Board(target)), definition: None, input_epoch: 0, revision: 0 }
+    }
+
     /// Address the view independently of where the host currently paints it.
     pub(super) fn view(self) -> ViewId {
         self.view
@@ -233,6 +431,9 @@ pub(super) struct ViewState {
     /// Per-net ratsnest filter, saved beside the Ratsnest and Net names keys in `hidden_layers`.
     #[serde(default, skip_serializing_if = "RatsnestNets::is_default")]
     ratsnest_nets: RatsnestNets,
+    /// Per-net-class ratsnest visibility and airwire colours, saved with the view setup.
+    #[serde(default, skip_serializing_if = "RatsnestClasses::is_default")]
+    ratsnest_classes: RatsnestClasses,
 }
 
 /// Existing arrangements predate the card and should show it when first upgraded.
@@ -249,6 +450,7 @@ impl ViewState {
             && self.parked_camera.valid()
             && self.hidden_layers.len() <= 128
             && self.ratsnest_nets.valid()
+            && self.ratsnest_classes.valid()
             && self.hidden_layers.iter().chain(self.active_layer.iter()).all(|id| id.len() <= 128)
     }
 }
@@ -318,12 +520,19 @@ impl AirwireNets {
         nets
     }
 
-    /// How many airwires of `ratsnest` `filter` hides, from the nets the canvas last resolved
-    /// for that same ratsnest snapshot. `None` until the canvas has resolved them, for example
-    /// in the frame the filter first hides a net, so the caller never counts from stale nets.
-    pub(super) fn hidden(&self, ratsnest: &Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, filter: &RatsnestNets) -> Option<usize> {
+    /// How many airwires of `ratsnest` the per-net and per-class filters hide, from the nets
+    /// the canvas last resolved for that same ratsnest snapshot. `None` until the canvas has
+    /// resolved them, so the caller never counts from stale nets.
+    pub(super) fn hidden(
+        &self,
+        ratsnest: &Arc<pcbcraft_engine::board::ratsnest::Ratsnest>,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        nets: &RatsnestNets,
+        classes: &RatsnestClasses,
+    ) -> Option<usize> {
         let entry = self.0.as_ref().filter(|entry| Arc::ptr_eq(&entry.ratsnest, ratsnest))?;
-        Some(entry.nets.iter().filter(|net| filter.hides(**net)).count())
+        let mut class_hidden = classes.net_filter(board);
+        Some(entry.nets.iter().filter(|&&net| nets.hides(net) || class_hidden(net)).count())
     }
 }
 
@@ -391,6 +600,290 @@ pub(super) fn side_layers(
         .collect()
 }
 
+/// The layers a new board view hides: fabrication and courtyard.
+pub(super) fn default_hidden_layers(setup: &pcbcraft_engine::board::setup::BoardSetup) -> impl Iterator<Item = String> + '_ {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    setup
+        .layers()
+        .iter()
+        .filter(|layer| matches!(layer.purpose, LayerPurpose::Fabrication | LayerPurpose::Courtyard))
+        .map(|layer| layer.id.to_string())
+}
+
+/// A board's copper layers from top to bottom.
+pub(super) fn copper_layers(setup: &pcbcraft_engine::board::setup::BoardSetup) -> impl DoubleEndedIterator<Item = uuid::Uuid> + '_ {
+    use pcbcraft_engine::board::setup::Stratum;
+    setup.stackup().strata.iter().filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
+}
+
+/// The layer a new board view activates: the top copper layer, or the outline before copper
+/// exists.
+pub(super) fn default_active_layer(board: pcbcraft_engine::board::view::BoardView<'_>) -> Option<String> {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+    let copper = board.setup().and_then(|setup| copper_layers(setup).next());
+    copper.or_else(|| board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id)).map(|id| id.to_string())
+}
+
+/// Inputs that uniquely determine one cached live routing MST preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LiveRouteRatsnestKey {
+    pub(super) source: ViewInput,
+    pub(super) board: BoardTarget,
+    pub(super) net: usize,
+    pub(super) preview: pcbcraft_engine::board::ratsnest::RoutePreview,
+}
+
+/// Cached live routing MST airwires, invalidated when board input authority, ready zone fill,
+/// copper connectivity, affected net or preview geometry changes.
+#[derive(Debug)]
+pub(super) struct LiveRouteRatsnestCache {
+    pub(super) key: LiveRouteRatsnestKey,
+    pub(super) fill: Option<Arc<pcbcraft_engine::board::fill::Fill>>,
+    pub(super) copper: Arc<crate::board_appearance::Connectivity>,
+    pub(super) lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]>,
+}
+
+/// Inputs that uniquely determine the proposed pose of one cached live footprint move preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LiveMoveRatsnestKey {
+    pub(super) source: ViewInput,
+    pub(super) board: BoardTarget,
+    pub(super) footprint: String,
+    pub(super) position: pcbcraft_engine::schematic::Point,
+    pub(super) rotation: u16,
+    pub(super) bottom: bool,
+}
+
+/// Cached candidate affected nets and live MST airwires for a footprint move/rotate/flip preview.
+/// Holding the `Fill` and `Connectivity` `Arc`s keeps their addresses unique across invalidations.
+#[derive(Debug)]
+pub(super) struct LiveMoveRatsnestCache {
+    pub(super) key: LiveMoveRatsnestKey,
+    pub(super) fill: Option<Arc<pcbcraft_engine::board::fill::Fill>>,
+    pub(super) copper: Option<Arc<crate::board_appearance::Connectivity>>,
+    pub(super) affected_nets: Arc<[usize]>,
+    pub(super) built_nets: Option<Arc<[usize]>>,
+    pub(super) lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]>,
+}
+
+/// View-local caches for live routing and footprint-move MST previews, stored separately from
+/// `tracks` and filter fields so canvas passes can update them without conflicting borrows.
+#[derive(Debug, Default)]
+pub(super) struct LiveRatsnestCache {
+    pub(super) route: Option<LiveRouteRatsnestCache>,
+    pub(super) movement: Option<LiveMoveRatsnestCache>,
+    /// Number of uncached live route MST builds performed by this view, for cache regression tests.
+    #[cfg(test)]
+    pub(crate) route_builds: usize,
+    /// Number of uncached live move MST builds performed by this view, for cache regression tests.
+    #[cfg(test)]
+    pub(crate) move_builds: usize,
+}
+
+impl LiveRatsnestCache {
+    /// Drop cached live routing airwires when no visible route draft is active.
+    pub(super) fn clear_route(&mut self) {
+        self.route = None;
+    }
+
+    /// Drop cached live footprint-move candidates and airwires when no move draft is active.
+    pub(super) fn clear_move(&mut self) {
+        self.movement = None;
+    }
+
+    /// Drop both live preview caches (for example while the Ratsnest overlay is hidden).
+    pub(super) fn clear(&mut self) {
+        self.route = None;
+        self.movement = None;
+    }
+
+    /// Reuse live routing MST airwires while board input authority, ready zone fill, copper
+    /// connectivity, routed net and preview geometry stay unchanged. Missing input authority
+    /// recomputes without caching.
+    pub(super) fn route_lines(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        source: Option<ViewInput>,
+        connectivity: &Arc<crate::board_appearance::Connectivity>,
+        net: usize,
+        preview: pcbcraft_engine::board::ratsnest::RoutePreview,
+    ) -> Option<Arc<[pcbcraft_engine::board::ratsnest::Airwire]>> {
+        let fill = board.filled_zones().and_then(Result::ok);
+        if let Some(input) = source
+            && let Some(cache) = &self.route
+            && cache.key.source == input
+            && cache.key.board == board.target
+            && cache.key.net == net
+            && cache.key.preview == preview
+            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+            && Arc::ptr_eq(&cache.copper, connectivity)
+        {
+            return Some(cache.lines.clone());
+        }
+        #[cfg(test)]
+        {
+            self.route_builds += 1;
+        }
+        let lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]> = board.ratsnest_live_for_net(&connectivity.copper, net, &preview).ok()?.into();
+        if let Some(input) = source {
+            self.route = Some(LiveRouteRatsnestCache {
+                key: LiveRouteRatsnestKey { source: input, board: board.target, net, preview },
+                fill,
+                copper: connectivity.clone(),
+                lines: lines.clone(),
+            });
+        } else {
+            self.route = None;
+        }
+        Some(lines)
+    }
+
+    /// Reuse candidate affected nets for a footprint move preview while board input authority,
+    /// ready zone fill, copper connectivity and proposed pose stay unchanged. Combines old
+    /// footprint memberships with copper contacted at the proposed pose so gained and lost
+    /// contacts are both tested.
+    pub(super) fn move_affected_nets(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        source: Option<ViewInput>,
+        connectivity: Option<&Arc<crate::board_appearance::Connectivity>>,
+        footprint: &pcbcraft_engine::board::view::FootprintView,
+        draft: &crate::board_canvas::Draft,
+        ratsnest: &pcbcraft_engine::board::ratsnest::Ratsnest,
+    ) -> Arc<[usize]> {
+        let fill = board.filled_zones().and_then(Result::ok);
+        let copper_matches = |cached: Option<&Arc<crate::board_appearance::Connectivity>>| match (cached, connectivity) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if let Some(input) = source
+            && let Some(cache) = &self.movement
+            && cache.key.source == input
+            && cache.key.board == board.target
+            && cache.key.footprint == footprint.id
+            && cache.key.position == draft.position
+            && cache.key.rotation == draft.rotation
+            && cache.key.bottom == draft.bottom
+            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+            && copper_matches(cache.copper.as_ref())
+        {
+            return cache.affected_nets.clone();
+        }
+        let mut nets = std::collections::BTreeSet::new();
+        nets.extend(footprint.pads.iter().filter_map(|pad| pad.net_membership));
+        if let Some(conn) = connectivity {
+            nets.extend(footprint.pads.iter().filter_map(|pad| conn.pad_membership(&footprint.id, &pad.number)));
+        }
+        nets.extend(
+            ratsnest.lines.iter().filter(|line| line.from.footprint == footprint.id || line.to.footprint == footprint.id).map(|line| line.net),
+        );
+        let copper_owned = if connectivity.is_none() { board.copper().ok() } else { None };
+        if let Some(copper_ref) = connectivity.map(|c| &c.copper).or(copper_owned.as_ref())
+            && let Ok(contacted) = board.ratsnest_moved_footprint_nets(copper_ref, &footprint.id, draft.position, draft.rotation, draft.bottom)
+        {
+            nets.extend(contacted);
+        }
+        let affected_nets: Arc<[usize]> = nets.into_iter().collect();
+        if let Some(input) = source {
+            self.movement = Some(LiveMoveRatsnestCache {
+                key: LiveMoveRatsnestKey {
+                    source: input,
+                    board: board.target,
+                    footprint: footprint.id.clone(),
+                    position: draft.position,
+                    rotation: draft.rotation,
+                    bottom: draft.bottom,
+                },
+                fill,
+                copper: connectivity.cloned(),
+                affected_nets: affected_nets.clone(),
+                built_nets: None,
+                lines: Arc::from([]),
+            });
+        } else {
+            self.movement = None;
+        }
+        affected_nets
+    }
+
+    /// Reuse live footprint-move MST airwires while board input authority, ready zone fill,
+    /// copper connectivity, proposed pose and visible affected nets stay unchanged.
+    pub(super) fn move_lines(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        source: Option<ViewInput>,
+        connectivity: Option<&Arc<crate::board_appearance::Connectivity>>,
+        footprint: &str,
+        draft: &crate::board_canvas::Draft,
+        nets: &[usize],
+    ) -> Option<Arc<[pcbcraft_engine::board::ratsnest::Airwire]>> {
+        if nets.is_empty() {
+            return None;
+        }
+        let fill = board.filled_zones().and_then(Result::ok);
+        let copper_matches = |cached: Option<&Arc<crate::board_appearance::Connectivity>>| match (cached, connectivity) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if let Some(input) = source
+            && let Some(cache) = &self.movement
+            && cache.key.source == input
+            && cache.key.board == board.target
+            && cache.key.footprint == footprint
+            && cache.key.position == draft.position
+            && cache.key.rotation == draft.rotation
+            && cache.key.bottom == draft.bottom
+            && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+            && copper_matches(cache.copper.as_ref())
+            && cache.built_nets.as_deref() == Some(nets)
+        {
+            return Some(cache.lines.clone());
+        }
+        let copper_owned = if connectivity.is_none() { board.copper().ok() } else { None };
+        let copper_ref = connectivity.map(|c| &c.copper).or(copper_owned.as_ref())?;
+        #[cfg(test)]
+        {
+            self.move_builds += 1;
+        }
+        let lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]> =
+            board.ratsnest_live_for_moved_footprint(copper_ref, nets, footprint, draft.position, draft.rotation, draft.bottom).ok()?.into();
+        if let Some(input) = source {
+            if let Some(cache) = &mut self.movement
+                && cache.key.source == input
+                && cache.key.board == board.target
+                && cache.key.footprint == footprint
+                && cache.key.position == draft.position
+                && cache.key.rotation == draft.rotation
+                && cache.key.bottom == draft.bottom
+                && cache.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+                && copper_matches(cache.copper.as_ref())
+            {
+                cache.built_nets = Some(Arc::from(nets));
+                cache.lines = lines.clone();
+            } else {
+                self.movement = Some(LiveMoveRatsnestCache {
+                    key: LiveMoveRatsnestKey {
+                        source: input,
+                        board: board.target,
+                        footprint: footprint.to_owned(),
+                        position: draft.position,
+                        rotation: draft.rotation,
+                        bottom: draft.bottom,
+                    },
+                    fill,
+                    copper: connectivity.cloned(),
+                    affected_nets: Arc::from(nets),
+                    built_nets: Some(Arc::from(nets)),
+                    lines: lines.clone(),
+                });
+            }
+        }
+        Some(lines)
+    }
+}
+
 /// Board interaction state. Layer visibility and selection are local, never authored edits.
 /// New views hide fabrication/courtyard layers once setup exists; restores preserve user choices.
 #[derive(Debug, Default)]
@@ -401,6 +894,8 @@ pub(super) struct BoardState {
     pub(super) movement: crate::board_move::State,
     pub(super) nudge: crate::board_nudge::State,
     pub(super) ratsnest_cache: Option<(ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>)>,
+    /// Cached live MST previews for active track routing and footprint moves.
+    pub(super) live_ratsnest_cache: LiveRatsnestCache,
     pub(super) drawing: crate::board_drawing::State,
     pub(super) zones: crate::board_drawing::State,
     pub(super) tracks: crate::board_tracks::State,
@@ -411,10 +906,15 @@ pub(super) struct BoardState {
     /// View-scoped, disposable geometry report and native worker.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference_check: crate::board_reference_check::State,
+    /// The comparison with an earlier copy of the project.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) compare: crate::board_compare::State,
     /// A request-local voltage-drop trial and result, tied to this board view.
     pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
+    /// The Dimension tool, its Driving choice and a refused driving add offered as a reference.
+    pub(super) dimension: crate::board_dimension::Dimension,
     pub(super) draft: Option<crate::board_canvas::Draft>,
     pub(super) reference_drag: Option<crate::board_canvas::ReferenceDrag>,
     pub(super) reference: crate::board_reference::State,
@@ -426,6 +926,8 @@ pub(super) struct BoardState {
     pub(super) context_menu_allowed: bool,
     pub(super) vertex_menu: Option<crate::board_drawing::VertexMenu>,
     pub(super) properties_menu: Option<(ViewInput, crate::board_canvas::PropertiesTarget)>,
+    /// The track, arc, via or footprint the context menu was opened on, for Select matching.
+    pub(super) matching_menu: Option<(ViewInput, String)>,
     /// The net under the last right click, offered by the context menu's ratsnest rows.
     pub(super) ratsnest_menu: Option<(ViewInput, crate::board_canvas::RatsnestTarget)>,
     pub(super) move_requested: bool,
@@ -441,8 +943,12 @@ pub(super) struct BoardState {
     pub(super) airwire_nets: AirwireNets,
     pub(super) selection: std::collections::BTreeSet<String>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
+    /// The view preset last applied here, for the menu's check mark. Not saved with the view.
+    pub(super) view_preset: Option<crate::board_view_presets::Applied>,
     /// Nets whose airwires this view hides, by persistent net ID; saved with the view.
     pub(super) ratsnest_nets: RatsnestNets,
+    /// Per-net-class airwire visibility and colours; saved with the view.
+    pub(super) ratsnest_classes: RatsnestClasses,
     /// The Layers panel's pending offer to finish hiding or showing one copper layer's side.
     /// View-local and never saved, like the toggle that raised it.
     pub(super) side_offer: Option<SideOffer>,
@@ -577,16 +1083,50 @@ impl BoardState {
         }
     }
 
+    /// Whether this view draws the board's placement dimensions. On by default.
+    pub(super) fn dimensions_visible(&self) -> bool {
+        !self.hidden_layers.contains(DIMENSIONS_KEY)
+    }
+
+    /// Whether this view draws the board's alignment relations. On by default.
+    pub(super) fn relations_visible(&self) -> bool {
+        !self.hidden_layers.contains(RELATIONS_KEY)
+    }
+
+    /// Show or hide placement dimensions in this view only, saved with its other overlay keys.
+    pub(super) fn set_dimensions_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.remove(DIMENSIONS_KEY);
+        } else {
+            self.hidden_layers.insert(DIMENSIONS_KEY.into());
+        }
+    }
+
+    /// Show or hide alignment relations in this view only, saved with its other overlay keys.
+    pub(super) fn set_relations_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.remove(RELATIONS_KEY);
+        } else {
+            self.hidden_layers.insert(RELATIONS_KEY.into());
+        }
+    }
+
     /// Replace the view's layer visibility in one action; isolation always reveals the active layer.
     /// Ratsnest visibility is independent of physical layer actions. Neither document revision
     /// nor saved files change, and unfinished drawing gestures expire.
     pub(super) fn set_layer_visibility(&mut self, layers: impl IntoIterator<Item = String>, active_only: bool) {
+        let mut hidden: std::collections::BTreeSet<_> = self.hidden_layers.iter().filter(|id| view_overlay(id)).cloned().collect();
+        hidden.extend(layers.into_iter().filter(|id| active_only && self.active_layer.as_ref() != Some(id)));
+        self.replace_hidden_layers(hidden);
+    }
+
+    /// Replace the whole hidden set, overlay keys included. Unfinished drawing gestures are
+    /// cancelled, and pending side offers end because their sets no longer describe the view.
+    pub(super) fn replace_hidden_layers(&mut self, hidden: std::collections::BTreeSet<String>) {
         self.drawing.cancel();
         self.zones.cancel();
         self.tracks.cancel();
-        let overlays: Vec<_> = self.hidden_layers.iter().filter(|id| view_overlay(id)).cloned().collect();
-        self.hidden_layers = layers.into_iter().filter(|id| active_only && self.active_layer.as_ref() != Some(id)).collect();
-        self.hidden_layers.extend(overlays);
+        self.hidden_layers = hidden;
         self.side_offer = None;
         self.side_hidden.clear();
     }
@@ -818,6 +1358,7 @@ impl EditorView {
                             || !drawing.hierarchical_labels().is_empty()
                             || !drawing.sheet_symbols().is_empty()
                             || !drawing.texts().is_empty()
+                            || !drawing.graphics().is_empty()
                             || !drawing.buses().is_empty()
                             || !drawing.bus_entries().is_empty()
                     })
@@ -907,6 +1448,7 @@ impl EditorView {
             schematic: self.sheet,
             hidden_layers: self.board.hidden_layers.clone(),
             ratsnest_nets: self.board.ratsnest_nets.clone(),
+            ratsnest_classes: self.board.ratsnest_classes.clone(),
             active_layer: self.board.active_layer.clone(),
             layers_collapsed: self.board.layers_collapsed,
             browser_collapsed: self.board.browser_collapsed,
@@ -941,6 +1483,12 @@ impl EditorView {
         view.parked_camera = Camera::from_state(&state.parked_camera);
         view.board.hidden_layers = state.hidden_layers.clone();
         view.board.ratsnest_nets = state.ratsnest_nets.clone();
+        view.board.ratsnest_classes = state.ratsnest_classes.clone();
+        if view.unavailable.is_none()
+            && let Some(project) = session.project()
+        {
+            view.board.ratsnest_classes.prune_undefined(project.net_classes());
+        }
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
         view.board.default_outline_active = false;
@@ -1039,6 +1587,7 @@ impl EditorView {
                 router_settings_collapsed: self.board.router_settings_collapsed,
                 hidden_layers: self.board.hidden_layers.clone(),
                 ratsnest_nets: self.board.ratsnest_nets.clone(),
+                ratsnest_classes: self.board.ratsnest_classes.clone(),
                 side_hidden: self.board.side_hidden.clone(),
                 layer_defaults_applied: self.board.layer_defaults_applied,
                 active_layer: self.board.active_layer.clone(),
@@ -1215,6 +1764,7 @@ impl EditorView {
         self.board.zones.cancel();
         self.board.tracks.cancel();
         self.board.measure.cancel();
+        self.board.dimension.cancel();
         self.board.draft = None;
         self.board.reference_drag = None;
         self.board.placement = None;
@@ -1255,7 +1805,7 @@ impl EditorView {
     /// sheet/board targets that no longer resolve become unavailable, closeable placeholders;
     /// undo restores their address and navigation. Only omitted targets use compatibility defaults.
     /// Inspection expires on authored revisions/openings and is pruned when copper visibility changes.
-    /// Switching to another document clears the per-net ratsnest filter.
+    /// Switching projects clears both ratsnest visibility filters and class colour overrides.
     pub(super) fn sync(&mut self, session: &Session) -> bool {
         if self.auxiliary() {
             self.inspection.clear();
@@ -1284,6 +1834,7 @@ impl EditorView {
             self.sheet = None;
             // Another document's nets never match, and a stale "show only" would hide every airwire.
             self.board.ratsnest_nets = RatsnestNets::default();
+            self.board.ratsnest_classes = RatsnestClasses::default();
         }
         if self.sheet.is_none() {
             self.sheet = root.as_ref().map(|p| p.sheet_target());
@@ -1408,35 +1959,14 @@ impl EditorView {
             if !self.board.layer_defaults_applied
                 && let Some(setup) = setup
             {
-                use pcbcraft_engine::board::setup::LayerPurpose;
-                self.board.hidden_layers.extend(
-                    setup
-                        .layers()
-                        .iter()
-                        .filter(|layer| matches!(layer.purpose, LayerPurpose::Fabrication | LayerPurpose::Courtyard))
-                        .map(|layer| layer.id.to_string()),
-                );
+                self.board.hidden_layers.extend(default_hidden_layers(setup));
                 self.board.layer_defaults_applied = true;
             }
             self.board.hidden_layers.retain(|id| view_overlay(id) || layers.contains(id));
             // Setup now preserves the outline ID. Release the temporary default when copper
             // becomes available, while retaining an outline the user explicitly activated.
             if (self.board.default_outline_active && setup.is_some()) || self.board.active_layer.as_ref().is_none_or(|id| !layers.contains(id)) {
-                self.board.active_layer = setup
-                    .and_then(|setup| {
-                        setup.stackup().strata.iter().find_map(|stratum| {
-                            if let pcbcraft_engine::board::setup::Stratum::Copper { layer, .. } = stratum { Some(layer.to_string()) } else { None }
-                        })
-                    })
-                    .or_else(|| {
-                        self.board
-                            .target
-                            .and_then(|target| project.board_view(target))
-                            .and_then(|board| {
-                                board.layers().into_iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
-                            })
-                            .map(|layer| layer.id.to_string())
-                    });
+                self.board.active_layer = board.and_then(default_active_layer);
                 self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
         }
