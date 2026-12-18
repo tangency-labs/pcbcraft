@@ -658,6 +658,36 @@ fn class_pair_spacing_does_not_widen_drag_returns() {
     assert!(matches!(drag(&s, 449_999), Err(crate::CommandError::InvalidParams(message)) if message.contains("fold back")));
 }
 
+/// After A straightens, its free end is 3 mm from B's proposed shortcut, outside the
+/// unary search margin. B must still see A even though the stationary probe excludes it.
+#[test]
+fn class_pair_spacing_keeps_straightened_routes_apart() {
+    let mut s = routed_fixture();
+    let a = class(&mut s, "A", json!({"clearance_nm":1_500_000}));
+    let b = class(&mut s, "B", json!({"clearance_nm":200_000}));
+    let layer = copper_layers(&s)[0];
+    let p = |x: i64, y: i64| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 };
+    let horizontal = [p(0, 50), p(10, 40), p(20, 50)];
+    let vertical = [p(23, 40), p(33, 50), p(23, 60)];
+    for (component, terminal, id, points) in [(0, "1", a, horizontal), (1, "2", b, vertical)] {
+        assign(&mut s, component, terminal, &[id]);
+        let target = view(&s).net_class_target_for_copper(&pad(&s, component, terminal).0).unwrap().unwrap();
+        apply(&mut s, crate::ADD_VIA, json!({"target":target,"at":points[0],"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+        apply(&mut s, crate::ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":points}));
+    }
+    apply(&mut s, net_classes::UPDATE, json!({"class":a,"name":"A","rules":{"clearance_nm":1_500_000},"clearance_to":{(b.to_string()):6_000_000}}));
+    let straighten = |s: &mut Session| {
+        let tracks: Vec<_> = view(s).tracks().iter().map(|track| track.id).collect();
+        apply(s, crate::STRAIGHTEN_TRACKS, json!({"tracks":tracks}));
+    };
+    straighten(&mut s);
+    assert_eq!(view(&s).tracks().len(), 3);
+    assert!(view(&s).tracks().iter().any(|track| track.start.y_nm == 50_000_000 && track.end.y_nm == 50_000_000));
+    apply(&mut s, net_classes::UPDATE, json!({"class":a,"name":"A","rules":{"clearance_nm":1_500_000},"clearance_to":{}}));
+    straighten(&mut s);
+    assert_eq!(view(&s).tracks().len(), 2);
+}
+
 /// Two isolated, explicitly assigned vias give exact integer gaps independently of pad shapes.
 #[test]
 fn class_pair_spacing_agrees_for_routes_queries_and_checks() {

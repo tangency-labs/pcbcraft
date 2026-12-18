@@ -199,26 +199,25 @@ struct Scene<'a> {
 #[derive(Default)]
 struct Placed {
     layers: BTreeMap<Uuid, (Vec<usize>, Tree)>,
-    /// The widest track and the largest clearance of any route.
+    /// The widest track and the board query's conservative clearance bound.
     width_nm: i64,
     clearance_nm: i64,
 }
 
 impl Placed {
     /// Index each route by its layer and the box around its original points, and record the
-    /// widest track and the largest clearance of any route. [`Self::near`] widens its search by
+    /// widest track and the query's clearance bound. [`Self::near`] widens its search by
     /// those two, so the index holds while every new path stays within the box of the points it
     /// joins; a change that lets a shortcut leave that box, or widen a track, needs a new index.
     fn new(routes: &[Route], chains: &Chains, query: &ClearanceQuery) -> Self {
-        let mut placed = Self::default();
+        // A class pair can require more space than either route alone. Scene::allows checks
+        // the exact pair after the index has returned every potentially close route.
+        let mut placed = Self { clearance_nm: query.authority().clearance_nm(), ..Self::default() };
         let mut boxes: BTreeMap<Uuid, (Vec<usize>, Vec<[f64; 4]>)> = BTreeMap::new();
         for (index, route) in routes.iter().enumerate() {
             let Some(&Leg { source, .. }) = route.legs.first() else { continue };
             let track = &chains.tracks[&source];
-            let nets = &query.objects()[source].intended_nets;
             placed.width_nm = placed.width_nm.max(track.width_nm);
-            // The clearance between two nets is the larger of their own.
-            placed.clearance_nm = placed.clearance_nm.max(query.membership_clearance(nets, nets));
             let (indices, bounds) = boxes.entry(track.layer).or_default();
             indices.push(index);
             bounds.push(flat(route.bounds));
