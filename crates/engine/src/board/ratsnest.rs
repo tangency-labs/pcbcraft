@@ -196,7 +196,8 @@ impl BoardView<'_> {
         // A jumper-bearing chunk can scan the full baseline to rule out cross-net groups.
         // Keep that cost to at most one scan per chunk and at most `active` chunks in total.
         let chunk = count.div_ceil(active);
-        let mut chunks = super::parallel::map_chunks(active, count, chunk, |start, end| self.poll_ratsnest(copper, Some(&nets[start..end]))).into_iter();
+        let partials = super::parallel::map_chunks(active, count, chunk, |start, end| self.poll_ratsnest(copper, Some(&nets[start..end])));
+        let mut chunks = partials.into_iter();
         // Seed the aggregate from a validated chunk so board and baseline provenance stay intact.
         let Some(first) = chunks.next() else { return self.ratsnest_with_copper(copper) };
         let mut result = first?;
