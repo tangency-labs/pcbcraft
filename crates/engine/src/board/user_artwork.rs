@@ -191,6 +191,14 @@ pub struct Path {
     pub triangles: Vec<[u32; 3]>,
 }
 
+/// Placement pose and board readability policy for resolving live reference designator text.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PlacedReadability {
+    pub(super) footprint_rotation: u16,
+    pub(super) bottom: bool,
+    pub(super) policy: super::silkscreen::TextReadability,
+}
+
 impl Artwork {
     pub(crate) fn translate(&mut self, transform: crate::library_graphics::Transform) -> Result<(), String> {
         let move_at = |at: &mut Point| -> Result<(), String> {
@@ -237,12 +245,14 @@ impl Text {
     /// Adapt the footprint's local text to the same solid lettering used by board drawings.
     fn drawing(&self, component: Option<(&str, &str)>, fields: &[Field]) -> drawing::Drawing {
         drawing::Drawing {
+            code: None,
             id: Uuid::from_u128(1),
             layer: Uuid::from_u128(1),
             points: vec![self.at],
             closed: false,
             filled: false,
             stroke_nm: Some(self.style.stroke_nm),
+            arcs: Vec::new(),
             text: Some(drawing::Text {
                 content: self.resolved_content(component, fields).into_owned(),
                 height_nm: self.style.height_nm,
@@ -255,10 +265,38 @@ impl Text {
         }
     }
 
+    /// Whether this text run resolves to the placed part's live reference designator.
+    fn is_live_reference(&self, fields: &[Field]) -> bool {
+        match &self.content {
+            Content::Reference => true,
+            Content::Field { id } => fields.iter().any(|field| field.id == *id && field.role == FieldRole::Reference),
+            Content::Literal { .. } | Content::Value => false,
+        }
+    }
+
     /// Resolve field and label text into the same local stroke paths as board text.
     fn paths(&self, component: Option<(&str, &str)>, fields: &[Field]) -> impl Iterator<Item = Path> + use<> {
+        self.paths_with_readability(component, fields, None)
+    }
+
+    /// Resolve field and label text into local stroke paths, applying one in-place 180-degree
+    /// turn per live reference designator text run when the board readability policy requires it.
+    fn paths_with_readability(
+        &self,
+        component: Option<(&str, &str)>,
+        fields: &[Field],
+        readability: Option<PlacedReadability>,
+    ) -> impl Iterator<Item = Path> + use<> {
         let stroke_nm = self.style.stroke_nm;
-        self.drawing(component, fields).text_paths().into_iter().map(move |points| Path { points, stroke_nm, closed: false, triangles: Vec::new() })
+        let mut paths = self.drawing(component, fields).text_paths();
+        if let Some(placed) = readability
+            && component.is_some()
+            && self.is_live_reference(fields)
+            && placed.policy.flips_footprint_text_mdeg(placed.footprint_rotation, placed.bottom, self.style.rotation_mdeg, self.style.mirrored)
+        {
+            definition::flip_paths_in_place(&mut paths);
+        }
+        paths.into_iter().map(move |points| Path { points, stroke_nm, closed: false, triangles: Vec::new() })
     }
 
     /// Validate the label with its authored text and require any linked field to exist.
@@ -291,11 +329,16 @@ impl Artwork {
 
     /// Resolve paths for an unplaced library footprint.
     pub fn paths(&self) -> impl Iterator<Item = Path> {
-        self.paths_with(None, &[])
+        self.paths_with(None, &[], None)
     }
 
     /// Resolve placement text before transforming paths into board coordinates.
-    fn paths_with(&self, component: Option<(&str, &str)>, fields: &[Field]) -> impl Iterator<Item = Path> + use<> {
+    fn paths_with(
+        &self,
+        component: Option<(&str, &str)>,
+        fields: &[Field],
+        readability: Option<PlacedReadability>,
+    ) -> impl Iterator<Item = Path> + use<> {
         let paths = match self {
             Self::Shape { shape, .. } => {
                 let filled = shape.fill == Fill::Solid;
@@ -311,7 +354,7 @@ impl Artwork {
                     })
                     .collect()
             }
-            Self::Text { text, .. } => text.paths(component, fields).collect(),
+            Self::Text { text, .. } => text.paths_with_readability(component, fields, readability).collect(),
             Self::Dimension(note) => note.paths().unwrap_or_default(),
         };
         paths.into_iter()
@@ -357,7 +400,8 @@ pub(crate) fn copper_outline(shape: &Graphic) -> Option<Vec<Point>> {
     }
 }
 
-fn fill_triangles(points: &[Point]) -> Result<Vec<[u32; 3]>, pcbcraft_geometry::GeometryError> {
+/// Triangulate one closed outline of distinct points; a self-crossing or zero-area outline is an error.
+pub(crate) fn fill_triangles(points: &[Point]) -> Result<Vec<[u32; 3]>, pcbcraft_geometry::GeometryError> {
     polygon_triangles(&points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect::<Vec<_>>())
 }
 
@@ -384,13 +428,36 @@ pub fn paths<'a>(
     component: Option<(&'a str, &'a str)>,
     includes_layer: impl Fn(&LayerRef) -> bool + Copy + 'a,
 ) -> impl Iterator<Item = (&'a LayerRef, Path)> {
-    let authored = artwork
-        .iter()
-        .filter(move |item| includes_layer(item.layer()))
-        .flat_map(move |item| item.paths_with(component, fields).map(move |path| (item.layer(), path)));
+    paths_with_readability(artwork, fields, component, None, includes_layer)
+}
+
+/// Project placed footprint artwork and visible fields, applying the board's text readability
+/// policy to live reference designator text runs.
+pub(super) fn placed_paths<'a>(
+    artwork: &'a [Artwork],
+    fields: &'a [Field],
+    component: (&'a str, &'a str),
+    readability: PlacedReadability,
+    includes_layer: impl Fn(&LayerRef) -> bool + Copy + 'a,
+) -> impl Iterator<Item = (&'a LayerRef, Path)> {
+    paths_with_readability(artwork, fields, Some(component), Some(readability), includes_layer)
+}
+
+fn paths_with_readability<'a>(
+    artwork: &'a [Artwork],
+    fields: &'a [Field],
+    component: Option<(&'a str, &'a str)>,
+    readability: Option<PlacedReadability>,
+    includes_layer: impl Fn(&LayerRef) -> bool + Copy + 'a,
+) -> impl Iterator<Item = (&'a LayerRef, Path)> {
+    let authored = artwork.iter().filter(move |item| includes_layer(item.layer())).flat_map(move |item| {
+        let layer = item.layer();
+        let annotation = readability.filter(|_| layer.allows_annotations());
+        item.paths_with(component, fields, annotation).map(move |path| (layer, path))
+    });
     let positioned = positioned_text(fields)
         .filter(move |(layer, _)| includes_layer(layer))
-        .flat_map(move |(layer, text)| text.paths(component, fields).map(move |path| (layer, path)));
+        .flat_map(move |(layer, text)| text.paths_with_readability(component, fields, readability).map(move |path| (layer, path)));
     authored.chain(positioned)
 }
 
@@ -472,6 +539,42 @@ pub(super) fn bound_layer(project: &Project, layer: &Layer) -> Option<Uuid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readability_preserves_live_reference_process_strokes() {
+        use crate::board::silkscreen::TextReadability;
+
+        let text = Text {
+            at: Point { x_nm: 0, y_nm: 0 },
+            style: TextStyle {
+                height_nm: 1_000_000,
+                width_nm: 1_000_000,
+                stroke_nm: 150_000,
+                rotation_mdeg: 0,
+                horizontal: None,
+                vertical: None,
+                mirrored: false,
+            },
+            content: Content::Reference,
+        };
+        for purpose in [TechnicalPurpose::Mask, TechnicalPurpose::Paste, TechnicalPurpose::Adhesive, TechnicalPurpose::Fabrication] {
+            let layer = LayerRef::Technical { purpose, side: LocalSide::Mounting };
+            let artwork = [Artwork::Text { layer, text: text.clone() }];
+            let strokes = |policy| {
+                let pose = PlacedReadability { footprint_rotation: 180, bottom: false, policy };
+                placed_paths(&artwork, &[], ("R1", ""), pose, |_| true).map(|(_, path)| path.points).collect::<Vec<_>>()
+            };
+            let authored = strokes(TextReadability::Off);
+            assert!(!authored.is_empty());
+            for mode in [TextReadability::BottomOrRight, TextReadability::BottomOrLeft] {
+                if purpose == TechnicalPurpose::Fabrication {
+                    assert_ne!(strokes(mode), authored);
+                } else {
+                    assert_eq!(strokes(mode), authored, "{purpose:?} {mode:?}");
+                }
+            }
+        }
+    }
 
     /// The budget follows lettering substitutions, visibility and the same UTF-8 limit as drawing.
     #[test]

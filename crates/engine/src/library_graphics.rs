@@ -36,7 +36,7 @@ pub enum Fill {
     Background,
 }
 /// Shared, revision-checked transformations operate about an explicit local pivot.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Transform {
     pub pivot: Point,
@@ -127,6 +127,7 @@ impl Graphic {
                     text_height_nm: *height_nm,
                     stroke_width_nm: self.stroke_nm.min(*height_nm / 3).max(1),
                     pad_clearance_nm: 0,
+                    ..Default::default()
                 };
                 let mut paths = crate::board::silkscreen::lettering(text, 0, style);
                 let left = paths.iter().flatten().map(|p| p.x_nm).min().unwrap_or(0);
@@ -147,6 +148,24 @@ impl Graphic {
                 paths
             }
         }
+    }
+    /// Lettering as a symbol placed in this pose draws it: the anchor follows the symbol, and the
+    /// glyphs stay readable, so a half turn swaps the alignment instead of putting a label upside
+    /// down. Other graphics are returned unchanged; their points follow [`crate::schematic::place`].
+    #[must_use]
+    pub fn in_pose(&self, turns: u8, mirrored: bool) -> Self {
+        let mut posed = self.clone();
+        if let Geometry::Text { at, rotation, align, .. } = &mut posed.geometry {
+            (at.x_nm, at.y_nm) = crate::schematic::place(at.x_nm, at.y_nm, turns, mirrored);
+            let local = if mirrored { 180 - i32::from(*rotation) } else { i32::from(*rotation) };
+            let mut degrees = (local - 90 * i32::from(turns % 4)).rem_euclid(360);
+            if (90..270).contains(&degrees) {
+                degrees = (degrees + 180) % 360;
+                *align = align.reversed();
+            }
+            *rotation = degrees as u16;
+        }
+        posed
     }
     /// Validate parameters before tessellation, then bound every generated point, including text extent.
     pub fn validate(&self, limit: i64) -> Result<(), String> {

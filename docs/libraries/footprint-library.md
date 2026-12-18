@@ -37,9 +37,17 @@ nonempty pad-ID list. Native part instances open their package/requirements
 form so the selected package retains its definition-owned map; `pcb.assign_footprint`
 refuses another footprint or map for them, naming the selected package, and
 `part.set_selection` chooses another package variant. A refused map names the
-missing or unknown terminals and pads. `pcb.place_assigned_footprint` takes the board/component,
-`x_nm`, `y_nm` and revision, resolving solely from the project. Both use the same
-engine command catalog in GUI, live and headless MCP. `inspect_project` reports
+missing or unknown terminals and pads.
+
+`pcb.place_assigned_footprint` uses the project’s pinned assignment and takes
+the board, component, `x_nm`, `y_nm` and revision. Set `rotation` (0–359 whole
+degrees counterclockwise) and `side` (`front` or `back`) to place the part in
+its final orientation in one undo step. The defaults are 0 degrees and front.
+Single and group placements use the same short check as moves. If the new pads
+would connect two nets, the command names the nets and leaves the board unchanged.
+
+The GUI, live MCP and headless MCP share the
+engine command catalog. `inspect_project` reports
 `project.footprint_assignments` with `placed` status and a null `board` for
 schematic-only choices, and a compact `footprint_catalog` of
 available built-in/project-pinned revisions. Legacy physical placements report
@@ -79,9 +87,12 @@ Copper dimensions describe land bounds, not a 3D model. SMD revision 2 uses
 original rounded corners with radius 25% of the shorter land dimension; saved
 revision 1 definitions retain their rectangular copper and graphics.
 
-SOT-23 revision 5 breaks the body outline around the solder-mask openings, so
-the complete printed outline clears the flasher board's mask-clearance rule.
-The flasher pins revision 5, and older projects retain their pinned revision.
+SOT-23 revision 5 breaks the body outline around the solder-mask openings, and
+SOT-563 revision 2 directs the pin-one mark away from pad 1's opening, so both
+legends clear the default mask-clearance rule. New placements use these
+revisions; projects keep the revision they pinned, and older revisions stay in
+the bundled library. The flasher demo pins SOT-23 revision 5. A test places
+each catalog footprint alone and requires no silkscreen findings.
 
 | Definition | Pad width × height | Pad centers | Dimensional reference |
 |---|---|---|---|
@@ -89,6 +100,8 @@ The flasher pins revision 5, and older projects retain their pinned revision.
 | `resistor-0603` | 0.75 × 1.00 | X ±0.750 | Same Vishay reference, 0603 reflow land pattern |
 | `capacitor-0402` | 0.40 × 0.50 | X ±0.400 | Original choice within [Kyocera's mounting land ranges](https://ele.kyocera.com/en/product/capacitor/ceramic/mlcc-handling/mounting-01/) |
 | `capacitor-0603` | 0.80 × 0.80 | X ±0.800 | Same Kyocera reference, 1608 metric range |
+| `capacitor-0805` | 1.10 × 1.25 | X ±1.100 | Same Kyocera reference, 2012 metric range |
+| `capacitor-1206` | 1.20 × 1.60 | X ±1.700 | Same Kyocera reference, 3216 metric range |
 | `led-0402` | 0.70 × 0.50 | X ±0.450 | [Kingbright APG1005CGC-T](https://www.kingbrightusa.com/images/catalog/spec/apg1005cgc-t.pdf), DSAM9856 V11B, 12-Mar-2025, p. 1 |
 | `header-1x02-254` | 1.70 × 1.70, 1.00 drill | X ±1.270 | Original demo header; square pad 1 and circular pad 2 |
 | `sot23` | 0.60 × 0.70 | 1: (−0.95, 1.00), 2: (0.95, 1.00), 3: (0, −1.00) | Original demo lands; body and 1.9 mm same-side pin pitch from [Nexperia SOT23](https://assets.nexperia.com/documents/outline-drawing/SOT23.pdf), 12-Oct-2022 |
@@ -162,21 +175,103 @@ actual gap between rounded opposite lands can differ from the reported
 `Gmin` equation value. Tools following the later B or C revisions of IPC-7351
 may give different values.
 
+`board::land_pattern::deviation` compares an existing footprint with a
+previously computed land pattern. It matches pads by number and reports the
+existing minus the computed centre X and Y and bounding-box extents along
+local X and Y. Comparison runs in the footprint's drawn coordinate frame
+against IPC-7351 zero orientation (`orientation.zero` is not read), so a
+footprint drawn rotated 90° reports large centre deltas and swapped extents.
+The compared land is the copper on the mounting face: a padstack override
+supplies its own offset from the pin anchor, dimensions, shape and rotation. Mask and
+paste openings do not count. A matched pad with deliberately omitted or invalid mounting
+copper is refused rather than reported as an exact match. Only centres and bounding-box
+extents of the mounting-face copper are compared; corner style is not compared separately.
+Rectangular, rounded-rectangle, circular and oval lands at 0° or 180° keep their width and
+height and swap them at 90° or 270°. Polygon, compound, chamfered-rectangle and trapezoid
+lands are measured from their actual rotated mounting-face copper bounding box (including
+polygon stroke, compound primitives, trapezoid taper and analytic offset), rounded to the
+nearest nanometer with halves away from zero. A matched through-hole pad
+or a matched land at any other angle is refused. Computed lands without a matching pad and pads without a matching
+land are listed separately. Duplicate footprint pad numbers are refused,
+whether or not they match a computed land. A signed centre or extent
+difference outside the 64-bit nanometer range is refused instead of wrapping.
+
+The shared read-only `library.check_land_pattern_deviation` command exposes
+the same calculation and deviation comparison to automation and the Footprint
+Editor. Supply either a captured footprint authoring `item` or a loaded
+`library`, `definition` and `definition_revision`, together with `input` and
+an optional non-negative `tolerance_nm`. It returns `standard_edition`,
+`footprint`, `pattern`, `report`, `largest_deviation_nm`, optional
+`within_tolerance` and `saved: false`, without requiring an open project or
+changing any document or history, including in read-only sessions and live or
+headless MCP with `inspect: false`. In the Footprint Editor, **Library → Check
+land pattern…**, the Library ribbon **Land pattern** action, and the Footprint
+Properties **Land pattern** section open the read-only dialog. It checks the
+current editor snapshot on open using the command’s item handler; saving is
+not required. The desktop uses a background thread; the browser sends the
+snapshot to an isolated worker. If that worker cannot start, the dialog shows
+an error instead of running the check on the UI thread. Changing inputs or
+editing the footprint hides the old result.
+Select **Run check** to compare again. The maximum deviation and pass/fail
+limit are shown in exact nanometers.
+
+### Footprints generated from a land pattern
+
+The read-only `library.generate_land_pattern_footprint` command builds a new
+footprint draft from the same `input` (`board::land_pattern::generate`). The
+`footprint` parameter names it: an explicit `id` and display `name`, never
+derived from each other; `body_length` limits along the lead rows, required for
+`gull_wing` and refused for `chip`; and optional `reference_prefix` (default
+`U`, at most 4 bytes in UTF-8) and `default_value` (default the name, at most 256
+bytes). A gull-wing `input` must include
+`body_width`. The reply has `standard_edition`, `pattern`, the authoring
+`item` and `saved: false`; no library, document, project or history changes,
+including in read-only sessions and live or headless MCP with `inspect: false`.
+Pass the `item` to `library.prepare_publication` to publish it like any other
+footprint.
+
+The draft is in IPC-7351 zero orientation, with the calculator's lands and
+values before round-off:
+
+- one rectangular surface pad per computed land, so
+  `library.check_land_pattern_deviation` with the same `input` reports zero
+  deviation;
+- a fabrication rectangle of the nominal body (the midpoint of each limit): a
+  chip's `lead_span` by `terminal_width`, a gull-wing's `body_width` by
+  `body_length`;
+- a courtyard rectangle around every land and the maximum body, grown by the
+  courtyard excess of the selected IPC-7351 table;
+- silkscreen lines along the two body edges that cross the gap between the land
+  rows, just outside the maximum body, stopping the default silkscreen pad
+  clearance (0.25 mm) plus half the default 0.15 mm silkscreen stroke short of the
+  lands. When the gap is too narrow, as on small chips, the lines are left out.
+  Gull-wing drafts also get a pin 1 bar, the width of land 1 and the same
+  distance beyond its outer end along the row.
+
+The source summary records the edition, table and density level. The Footprint
+Editor dialog is not available yet.
+
 ## Definition and placement contract
 
 The [footprint format specification](footprint-schema.md) defines field ownership,
 reference defaults and overrides, coordinate transforms and compatibility, with
 machine-readable schemas for canonical definitions and physical placements.
 
-New exports and published revisions use `pcbcraft-footprint/21`, which supports
+New exports and published revisions use `pcbcraft-footprint/22`, which supports
 all of the pad, hole and per-layer pad-stack types below, the extended geometry
 and records of the [format 14 contract](footprint-schema-v14.md), such as
-concave pads, non-plated slots and user-layer artwork, plus optional assembly
-orientation and label settings. Existing files retain their original format
+concave pads, non-plated slots and user-layer artwork, optional assembly
+orientation and label settings, and
+[courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards).
+A footprint with filled silkscreen artwork uses `pcbcraft-footprint/23` instead, and one with a rule area that
+[allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-footprint/24`.
+A [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-footprint/25`.
+Existing files retain their original format
 (including historical `pcbcraft-footprint/8` for opposite-face lands,
 `pcbcraft-footprint/9` for per-layer copper or process openings,
-`pcbcraft-footprint/10` for convex polygon pads and `pcbcraft-footprint/14` for
-extended records); use the
+`pcbcraft-footprint/10` for convex polygon pads, `pcbcraft-footprint/14` for
+extended records, `pcbcraft-footprint/15` for windowed paste openings and
+`pcbcraft-footprint/21` for assembly label settings); use the
 document's `format` field to select its schema. A native footprint document has `library`, `id`, positive `revision`, `name`,
 `license`, `source`, `pads` and `graphics`. `source` records `kind: "original"`,
 `reference` and `locator`; it describes provenance and is never fetched on load.
@@ -196,16 +291,16 @@ The slot has independent finished width, full length and rotation. It remains
 on all copper layers when the footprint is rotated or moved to the back. The
 hole must fit inside the land; the design check reports the smallest copper
 margin around the opening. A [format 8 footprint](footprint-schema.md) can override the opposite-face
-copper of a circular plated pad. In formats 9, 10, 14, 15 and 21, **Pad Properties** can override
+copper of a circular plated pad. In formats 9, 10, 14, 15, 21 and 22, **Pad Properties** can override
 copper on individual layers and define separate mask and paste openings.
-A format 15 or 21 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
+A format 15, 21 or 22 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
 of several paste openings on one face.
 The connector's barrel still spans the board when an inner land is omitted.
 Fabrication export writes straight plated and non-plated slots in their
 respective drill files, using the finished slot width. See the
 [format 14 contract](footprint-schema-v14.md#pads-and-finished-openings) for
 non-plated slots. Footprints allow up to 1,024 distinct pads,
-and formats 4, 6, 7, 14 and 21 also support footprints made only of mechanical holes.
+and formats 4, 6, 7, 14, 21 and 22 also support footprints made only of mechanical holes.
 Each format allows up to 64 graphics. Graphics use the
 same rectangular geometry and a `purpose` of
 `fabrication`, `silkscreen` or `courtyard`. Coordinates and dimensions are bounded
@@ -215,7 +310,7 @@ In the Footprint Editor, choose **Draw → Non-plated hole**, place the center,
 then edit its center and finished diameter in Properties. The shared editor
 accepts the same `non_plated_hole` primitive through `app.library_edit`. These
 holes belong to the footprint and carry no schematic terminal mapping. An assembly
-orientation statement is supported in footprint formats 7 through 10, 14, 15 and 21, with any supported mix of holes. When
+orientation statement is supported in footprint formats 7 through 10, 14, 15, 21 and 22, with any supported mix of holes. When
 placed, holes follow rotation, side changes and movement. Board inspection lists their
 transformed centers and diameters, separately from pads. Routing and design
 checks treat the circle as a mechanical obstacle without adding a net.
@@ -232,7 +327,13 @@ legacy definitions. These fields were introduced in `pcbcraft-footprint/1`. Old 
 will reject unknown fields/shapes rather than silently dropping them. Later
 authored fields take a new format instead: `pcbcraft-footprint/7` adds the optional
 [assembly orientation](footprint-schema.md#assembly-orientation) statement, and the earlier formats refuse it.
-`pcbcraft-footprint/21` retains orientation and adds optional [assembly label settings](footprint-schema.md#assembly-label).
+`pcbcraft-footprint/21` retains orientation and adds optional [assembly label settings](footprint-schema.md#assembly-label), and
+`pcbcraft-footprint/22` adds optional [courtyard heights and requirements](footprint-schema.md#courtyard-heights-and-required-courtyards).
+`pcbcraft-footprint/23` is format 22 plus [filled silkscreen artwork](footprint-schema.md#filled-silkscreen-artwork), and is written only
+for a footprint that has it. `pcbcraft-footprint/24` adds rule areas that
+[allow the nets of some pads](footprint-schema-v14.md#allow-the-nets-of-some-pads) in the same way.
+`pcbcraft-footprint/25` does so for a
+[hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit).
 
 Placement supplies the built-in definition ID and an explicit `mapping` object
 from symbol terminal ID to one pad-number string or a nonempty list of pad-number
@@ -293,10 +394,11 @@ and pinned footprint paths.
 
 ## Silkscreen settings
 
-In PCB **Properties → Silkscreen**, choose **Edit silkscreen settings** to set
-text height, stroke width and pad clearance. Fields accept the current display
-unit or an explicit suffix such as `1 mm` or `6 mil`. Apply makes one shared,
-undoable board edit; Cancel discards the draft. The settings travel with the
+Open **Layout → Board → Setup** (or **Board setup…** in the Layers panel)
+and choose the **Silkscreen** page to set text height, stroke width and pad
+clearance. Fields accept the current display unit or an explicit suffix such as
+`1 mm` or `6 mil`. **Apply board setup** makes one shared, undoable board edit,
+together with any staged layer or stackup edits; Cancel discards the draft. The settings travel with the
 project and apply across its PCB views, independently of application theme and
 zoom. An edit prepared against an older revision is refused.
 

@@ -1,8 +1,8 @@
 //! Reusable generic parts link schematic, category and physical package definitions.
 use super::{
-    CURRENT_PART_FORMAT, Category, CategoryBinding, LEGACY_PART_FORMAT, MAX_DESCRIPTION_CHARS, MAX_KEYWORD_CHARS, MAX_KEYWORDS, MAX_LINK_LABEL_CHARS,
-    MAX_LINK_URL_CHARS, MAX_LINKS, MAX_TERMINAL_RATINGS, METADATA_PART_FORMAT, PART_FORMAT, Package, RATED_PART_FORMAT, Reference, SupplyRange,
-    Value,
+    BOUND_PART_FORMAT, CURRENT_PART_FORMAT, Category, CategoryBinding, LEGACY_PART_FORMAT, MAX_DESCRIPTION_CHARS, MAX_KEYWORD_CHARS, MAX_KEYWORDS,
+    MAX_LINK_LABEL_CHARS, MAX_LINK_URL_CHARS, MAX_LINKS, MAX_TERMINAL_RATINGS, METADATA_PART_FORMAT, PART_FORMAT, Package, RATED_PART_FORMAT,
+    Reference, SupplyRange, Value,
     codec::{decode, encode, header, unique_map},
     field_id,
 };
@@ -153,8 +153,24 @@ impl PartDefinition {
         } else {
             self.terminal_ratings.remove(terminal);
         }
-        self.format = CURRENT_PART_FORMAT.into();
+        self.use_authored_format();
         Ok(())
+    }
+
+    /// Whether any package carries a 3D model binding, including an explicit `no_body`.
+    pub fn has_model_binding(&self) -> bool {
+        self.packages.values().any(|package| package.model.is_some())
+    }
+
+    /// The format a writer gives this part: `pcbcraft-part/7` while a package has a model binding,
+    /// otherwise the current `pcbcraft-part/6`. Removing the last binding returns to format 6.
+    pub fn authored_format(&self) -> &'static str {
+        if self.has_model_binding() { BOUND_PART_FORMAT } else { CURRENT_PART_FORMAT }
+    }
+
+    /// Give an edited or newly authored draft its [`Self::authored_format`].
+    pub fn use_authored_format(&mut self) {
+        self.format = self.authored_format().into();
     }
 
     /// Check bounds and map size without resolving the symbol or requiring other draft fields.
@@ -203,23 +219,27 @@ impl PartDefinition {
             RATED_PART_FORMAT => Some(RATED_PART_FORMAT),
             METADATA_PART_FORMAT => Some(METADATA_PART_FORMAT),
             CURRENT_PART_FORMAT => Some(CURRENT_PART_FORMAT),
+            BOUND_PART_FORMAT => Some(BOUND_PART_FORMAT),
             _ => None,
         }
     }
 
-    /// Check the native format and its symbol, metadata and rating requirements without
+    /// Check the native format and its symbol, metadata, rating and model binding requirements without
     /// requiring publication identity, resolving references or inspecting package maps.
     pub(crate) fn validate_format(&self) -> Result<(), PartFormatError> {
         use PartFormatError::{Incompatible, InvalidContent};
         let format = Self::supported_format(&self.format).ok_or_else(|| Incompatible(format!("Unsupported part format {:?}.", self.format)))?;
         let rated = !self.terminal_ratings.is_empty();
         let metadata = self.has_metadata();
+        let bound = self.has_model_binding();
         let mismatch = match format {
+            BOUND_PART_FORMAT => None,
+            _ if bound => Some("Package 3D model bindings require pcbcraft-part/7."),
             METADATA_PART_FORMAT if !metadata => Some("pcbcraft-part/5 requires a description, keyword or link."),
             LEGACY_PART_FORMAT | PART_FORMAT | RATED_PART_FORMAT if metadata => {
-                Some("Part description, keywords and links require pcbcraft-part/5 or pcbcraft-part/6.")
+                Some("Part description, keywords and links require pcbcraft-part/5 or later.")
             }
-            LEGACY_PART_FORMAT | PART_FORMAT if rated => Some("Terminal ratings require pcbcraft-part/4, pcbcraft-part/5 or pcbcraft-part/6."),
+            LEGACY_PART_FORMAT | PART_FORMAT if rated => Some("Terminal ratings require pcbcraft-part/4 or later."),
             RATED_PART_FORMAT if !rated => Some("pcbcraft-part/4 requires at least one terminal rating."),
             _ => None,
         };

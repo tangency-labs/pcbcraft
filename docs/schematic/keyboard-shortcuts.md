@@ -50,7 +50,7 @@ here.
 | Ctrl+S | Save project | Desktop only, with a project open |
 | Ctrl+Shift+S | Save project as | Desktop only, with a project open; opens the encoding dialog |
 | Ctrl+, | Preferences | Opens the preferences window |
-| Ctrl+K | Search commands | Desktop only; finds a live command by name or ID and runs it (see the [editor guide](../editor-guide.md#preferences-and-grid)) |
+| Ctrl+K | Search commands | Desktop only (in the browser use the ribbon's Search commands control or File → Search Commands…); finds a live command by name or ID and runs it (see the [editor guide](../editor-guide.md#preferences-and-grid)) |
 | Ctrl+Q | Quit | Desktop only; asks about unsaved changes |
 | Ctrl+Z | Undo | When the undo history has an entry |
 | Ctrl+Y | Redo | When the redo history has an entry |
@@ -151,10 +151,11 @@ listed beside it.
 
 ## Notes for contributors
 
-- The in-app Shortcuts page lists the subset of bindings that are stable for
-  users. Some live keys are not listed there — X/Y mirroring, Alt+Backspace,
-  the wire-drafting keys and the clipboard chords — so this page is the fuller
-  inventory.
+- The in-app Shortcuts page is driven by the centralized keymap (plus
+  navigation and modal gesture rows). Some tool-specific schematic keys are not
+  listed there — the wire-drafting keys (`Space`, `Backspace`, `Enter`, and
+  holding `Ctrl` to bypass the wire grid) and double-click actions — so this
+  page is the fuller inventory.
 - Key reuse across workspaces is intentional: **X** routes a track in the board
   editor but mirrors a symbol in the schematic, and **Ctrl+A** selects all in
   the board editor while the schematic offers Select All as a tool action

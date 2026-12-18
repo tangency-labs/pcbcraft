@@ -8,6 +8,15 @@ descriptions consistent. Mark proposals and historical plans clearly, and
 link canonical contracts instead of duplicating their rules. Add a link from
 the relevant guide or the map when a new document needs a reading path.
 
+## Changelog and release notes
+
+Leave `CHANGELOG.md` out of routine feature, fix, and documentation PRs. Summarize
+significant changes in the PR description, including internal changes that
+affect compatibility, tooling, or maintenance. Edit `CHANGELOG.md` only when a
+maintainer explicitly requests changelog maintenance or release preparation.
+Keep each published release's notes tied to its tag and record later changes
+under `Unreleased`.
+
 ## Claiming issues
 
 Before implementing an issue, check its discussion and open PRs, then leave a
@@ -83,6 +92,27 @@ The project is MIT OR Apache-2.0, so code can move freely between the Craft apps
 - Use the shared Craft UI toolkit through `crates/chrome` for interface controls, icons, layout and styling whenever a suitable component exists. Follow the toolkit reuse workflow below before building custom chrome.
 - Copying from SolidCraft and the other MIT/Apache Craft apps is fine and encouraged. Record it in `ATTRIBUTION.md`.
 - Add or update Rust `///` doc comments for new or changed public APIs and for new or changed functions with branching logic, including private helpers. Describe behavior callers rely on, such as input constraints, errors, or state changes. Review the diff for missing or stale doc comments before opening a PR. CodeRabbit’s [Docstring Coverage check](https://docs.coderabbit.ai/pr-reviews/pre-merge-checks) targets 80% of eligible functions touched by the diff.
+
+## Diagnostic logging
+
+When changing a workflow that can stall, fail silently or finish after a client
+disconnects, check whether the existing [desktop diagnostics](docs/mcp.md#desktop-diagnostic-logs)
+would explain what happened. Add events at the relevant operation boundaries
+when evidence is missing. Reuse the operation or request ID so a timeout and
+a later completion can be matched. Report an unknown outcome when completion
+has not been observed.
+
+Use the desktop diagnostics worker in `crates/app/src/diagnostics.rs`. Keep
+lower-level crates independent of the app by reporting outcomes to their caller.
+Reserve stdout for command results and MCP traffic. Use ERROR for failures
+that prevent an operation, WARN for recoverable problems, INFO for lifecycle
+events and DEBUG or TRACE for additional detail. Avoid per-frame or per-item
+events in hot loops.
+
+Even at TRACE, use fixed event names, stable error codes and allowlisted fields.
+Exclude credentials, prompts, raw arguments, project contents, identifying
+paths and free-form error text. For new event types, test the failure or
+recovery path and check that sensitive fixture data stays out of the log.
 
 ## Composition and module boundaries
 

@@ -49,7 +49,7 @@ fn cold_pour(artifact: &super::Artifact, workers: usize) -> Result<(Vec<u8>, f64
         return Err("expected a cold fill slot".into());
     }
     let start = clock_ms();
-    let fill = view.fill_for_check(workers)?;
+    let fill = view.fill_for_check_with_workers(workers)?;
     let elapsed = clock_ms() - start;
     if fill.zones.iter().all(|zone| zone.islands.is_empty()) {
         return Err("cold pour produced no material".into());
@@ -151,7 +151,7 @@ pub fn run(artifact_json: &str, environment: Environment, iterations: usize, thr
                 return Err("parallel cold pour differs from single-threaded fill".into());
             }
             // Both DRC arms see completed material, independent of cold pour arm order.
-            view.fill_for_check(1)?;
+            view.fill_for_check_with_workers(1)?;
         }
 
         let (drc_1, drc_n) = if iteration.is_multiple_of(2) {

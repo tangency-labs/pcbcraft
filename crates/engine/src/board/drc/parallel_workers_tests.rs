@@ -1,0 +1,252 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use crate::{
+    ADD_DRAWING, ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT, PLACE_SYMBOL,
+    board::{
+        setup::{LayerPurpose, Side},
+        update::INITIALIZE_BASELINE,
+    },
+    persistence::encode_documents,
+};
+use serde_json::json;
+use std::sync::Arc;
+
+const MM: i64 = 1_000_000;
+
+/// Applies a fixture command, adding the current revision to object parameters for the guarded edit.
+fn apply(session: &mut Session, command: &str, mut params: Value) {
+    if let Some(object) = params.as_object_mut() {
+        object.insert("expected_revision".into(), json!(session.revision()));
+    }
+    session.apply(command, &params).unwrap();
+}
+
+/// Build a synthetic multi-feature board through shared engine commands that exceeds every
+/// parallel phase threshold (islands, clearance, ratsnest, outline, courtyards) and includes
+/// real violations across multiple kinds.
+fn parallel_fixture() -> Session {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "parallel-drc-fixture", "create_board": true})).unwrap();
+    let sheet = session.project().unwrap().sheet_target();
+
+    let mut symbols = Vec::with_capacity(130);
+    for i in 0..130_i64 {
+        apply(
+            &mut session,
+            PLACE_SYMBOL,
+            json!({
+                "sheet": sheet.id(),
+                "definition": "resistor",
+                "x_nm": (i % 26) * 12_700_000,
+                "y_nm": (i / 26) * 12_700_000,
+            }),
+        );
+        let symbol = session.project().unwrap().for_sheet(sheet).unwrap().symbols().last().unwrap().id();
+        // Deliberately overlap footprints 0 and 1 so courtyard overlap is exercised.
+        let (fx, fy) = if i == 1 { (0, 0) } else { ((i % 26) * 3 * MM, (i / 26) * 3 * MM) };
+        apply(
+            &mut session,
+            PLACE_FOOTPRINT,
+            json!({
+                "sheet": sheet.id(),
+                "symbol": symbol,
+                "definition": "resistor-0402",
+                "mapping": {"1": "1", "2": "2"},
+                "x_nm": fx,
+                "y_nm": fy,
+            }),
+        );
+        symbols.push(symbol);
+    }
+
+    // 65 pairs x 2 pins = 130 accepted nets (exercises parallel ratsnest).
+    for [a, b] in symbols.as_chunks::<2>().0 {
+        for terminal in ["1", "2"] {
+            apply(
+                &mut session,
+                CONNECT_PINS,
+                json!({
+                    "sheet": sheet.id(),
+                    "from": {"symbol": a, "terminal": terminal},
+                    "to": {"symbol": b, "terminal": terminal},
+                }),
+            );
+        }
+    }
+
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true}));
+    apply(&mut session, INITIALIZE_BASELINE, json!({}));
+
+    let board = session.project().unwrap().board_target().unwrap();
+    let layers = session.project().unwrap().board_view(board).unwrap().layers();
+    let outline_layer = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let front = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let back = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+
+    // Outline encloses most copper; tracks placed past x = 160 mm trigger OutsideBoard/EdgeClearance.
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({
+            "board": board.board,
+            "layer": outline_layer,
+            "points": [
+                Point { x_nm: -5 * MM, y_nm: -5 * MM },
+                Point { x_nm: 160 * MM, y_nm: -5 * MM },
+                Point { x_nm: 160 * MM, y_nm: 90 * MM },
+                Point { x_nm: -5 * MM, y_nm: 90 * MM },
+            ],
+            "closed": true,
+        }),
+    );
+
+    // 24 columns x 48 segments = 1,152 tracks, plus 264 vias across the 22 other columns.
+    // Via-free columns 0 and 1 are both on front copper: 300 um pitch, 100 um gap,
+    // no physical contact or same-island exemption. Column 23 lies outside the outline.
+    for column in 0..24_i64 {
+        let x = match column {
+            0 => 90 * MM,
+            1 => 90 * MM + 300_000,
+            23 => 165 * MM,
+            _ => 90 * MM + column * 2 * MM,
+        };
+        let width_nm = if column == 2 { 100_000 } else { 200_000 };
+        let points: Vec<_> = (0..49_i64).map(|v| Point { x_nm: x, y_nm: v * MM }).collect();
+        let changes: Vec<_> = if column < 2 {
+            Vec::new()
+        } else {
+            (1..=12_usize).map(|step| json!({"at": step * 4, "layer": if step.is_multiple_of(2) { front } else { back }})).collect()
+        };
+        apply(
+            &mut session,
+            ADD_TRACKS,
+            json!({
+                "board": board.board,
+                "layer": front,
+                "width_nm": width_nm,
+                "points": points,
+                "layer_changes": changes,
+                "via_diameter_nm": 600_000,
+                "via_drill_nm": 300_000,
+            }),
+        );
+    }
+
+    session
+}
+
+/// Parallel DRC, copper island construction and ratsnest must match single-threaded execution
+/// byte-for-byte across worker counts while leaving the session snapshot and undo untouched.
+#[test]
+fn parallel_drc_and_connectivity_match_single_thread_byte_for_byte() {
+    let session = parallel_fixture();
+    let before = session.snapshot().unwrap();
+    let before_bytes = encode_documents(before.clone()).unwrap();
+    let before_revision = session.revision();
+    let board = before.board_target().unwrap();
+    let view = before.board_view(board).unwrap();
+    let params = json!({"board": board.board});
+
+    let report_1 = session.check_design_with_workers(&params, 1).unwrap();
+    let json_1 = serde_json::to_string(&report_1).unwrap();
+    let copper_1 = view.copper_with_workers(1).unwrap();
+    let ratsnest_1 = view.ratsnest_with_workers(1).unwrap();
+
+    // Verify multiple violation kinds are actually present so the comparison is non-trivial.
+    let counts = report_1["counts"].as_object().unwrap();
+    assert!(counts.get("clearance").and_then(Value::as_u64).unwrap_or(0) > 0);
+    let facing = [90 * MM, 90 * MM + 300_000].map(|x| view.tracks().iter().find(|track| track.start.x_nm == x && track.start.y_nm == 0).unwrap().id);
+    assert_ne!(copper_1.tracks[&facing[0]], copper_1.tracks[&facing[1]]);
+    let expected = facing.map(|id| Value::String(id.to_string()));
+    assert!(
+        report_1["violations"].as_array().unwrap().iter().any(|violation| {
+            violation["kind"] == "clearance"
+                && violation["items"].as_array().is_some_and(|items| items.len() == 2 && expected.iter().all(|item| items.contains(item)))
+        }),
+        "missing clearance finding between the intentionally separated front tracks"
+    );
+    assert!(counts.get("track_width").and_then(Value::as_u64).unwrap_or(0) > 0);
+    assert!(counts.get("unconnected").and_then(Value::as_u64).unwrap_or(0) > 0);
+    assert!(counts.get("outside_board").and_then(Value::as_u64).unwrap_or(0) > 0);
+    assert!(counts.get("courtyard_overlap").and_then(Value::as_u64).unwrap_or(0) > 0);
+
+    for workers in [2, 4, 8] {
+        let report_n = session.check_design_with_workers(&params, workers).unwrap();
+        let json_n = serde_json::to_string(&report_n).unwrap();
+        assert_eq!(json_n, json_1, "DRC JSON diverged for workers={workers}");
+        assert_eq!(view.copper_with_workers(workers).unwrap(), copper_1, "copper islands diverged for workers={workers}");
+        assert_eq!(view.ratsnest_with_workers(workers).unwrap(), ratsnest_1, "ratsnest diverged for workers={workers}");
+    }
+
+    // Read-only invariant: snapshot identity, archive bytes and undo revision stay untouched.
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(before_revision, session.revision());
+    assert_eq!(before_bytes, encode_documents(session.snapshot().unwrap()).unwrap());
+}
+
+/// When total findings exceed `MAX_LISTED`, worker-local bounded retention and merging must
+/// preserve exact totals, per-kind counts and the canonical first page byte-for-byte.
+#[test]
+fn parallel_drc_high_violation_count_preserves_canonical_cap() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "parallel-cap-fixture", "create_board": true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2}));
+    let board = session.project().unwrap().board_target().unwrap();
+    let layers = session.project().unwrap().board_view(board).unwrap().layers();
+    let outline_layer = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let front = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({
+            "board": board.board,
+            "layer": outline_layer,
+            "points": [
+                Point { x_nm: -5 * MM, y_nm: -5 * MM },
+                Point { x_nm: 100 * MM, y_nm: -5 * MM },
+                Point { x_nm: 100 * MM, y_nm: 100 * MM },
+                Point { x_nm: -5 * MM, y_nm: 100 * MM },
+            ],
+            "closed": true,
+        }),
+    );
+
+    // 16 columns of 64 segments (1,024 tracks), spaced 250 um apart (50 um gap < 200 um clearance).
+    // Adjacent pairs across 15 column gaps exceed MAX_LISTED (1,000) clearance violations.
+    for column in 0..16_i64 {
+        let x = MM + column * 250_000;
+        let points: Vec<_> = (0..65_i64).map(|v| Point { x_nm: x, y_nm: MM + v * 500_000 }).collect();
+        apply(
+            &mut session,
+            ADD_TRACKS,
+            json!({
+                "board": board.board,
+                "layer": front,
+                "width_nm": 200_000,
+                "points": points,
+            }),
+        );
+    }
+
+    let params = json!({"board": board.board});
+    let report_1 = session.check_design_with_workers(&params, 1).unwrap();
+    let report_8 = session.check_design_with_workers(&params, 8).unwrap();
+    assert!(report_1["total"].as_u64().unwrap() as usize > MAX_LISTED);
+    assert_eq!(report_1["violations"].as_array().unwrap().len(), MAX_LISTED);
+    assert_eq!(serde_json::to_string(&report_8).unwrap(), serde_json::to_string(&report_1).unwrap());
+}
+
+/// Parallel synchronous DRC must agree byte-for-byte with the resumable `CheckJob`.
+#[test]
+fn parallel_drc_agrees_with_resumable_job() {
+    let session = parallel_fixture();
+    let board = session.project().unwrap().board_target().unwrap();
+    let params = json!({"board": board.board});
+    let parallel = session.check_design_with_workers(&params, 8).unwrap();
+    let mut job = session.design_check_job(&params).unwrap();
+    while !job.step(1024) {}
+    let resumable = json!(job.take_report().unwrap());
+    assert_eq!(serde_json::to_string(&parallel).unwrap(), serde_json::to_string(&resumable).unwrap());
+}
