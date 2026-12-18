@@ -1939,7 +1939,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             // Optional report paging (#276), drill-spacing (#906), solder mask sliver (#1217)
             // and fabrication profile (#1282) inputs; every other check field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
-                assert_eq!(props.remove("fabrication_profile"), Some(crate::board::drc::capability::profile_schema()));
+                let profile = crate::board::drc::capability::profile_schema();
+                assert_eq!(props.remove("fabrication_profile"), Some(crate::command_api::contract_of(&profile)));
                 for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {
                     assert!(props.remove(field).is_some(), "{field}");
                 }
