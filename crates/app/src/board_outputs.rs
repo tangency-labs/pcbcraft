@@ -1,6 +1,8 @@
-//! Fabrication output export: one ZIP containing Gerber/drill files and their manifest.
+//! Output export: one ZIP of fabrication files, or of the BOM and placement files, with their
+//! manifest, one BOM file (CSV, TSV, XLSX or HTML), which needs no board, or one assembly
+//! drawing PDF.
 //!
-//! The UI thread captures the complete ZIP bytes. A native worker selects and writes the
+//! The UI thread captures the complete file bytes. A native worker selects and writes the
 //! destination; browser builds request one download instead. The editor allows one active
 //! export request; it does not lock destinations or track browser downloads. Dropping the
 //! application never joins the worker, and a worker that stops reports a disconnect.
@@ -22,6 +24,16 @@ pub(crate) mod package;
 #[cfg_attr(any(test, target_arch = "wasm32"), allow(dead_code))]
 pub(super) enum Outcome {
     Saved(PathBuf),
+    #[cfg(not(target_arch = "wasm32"))]
+    SavedWithWarning(String),
+    #[cfg(not(target_arch = "wasm32"))]
+    PackageExists {
+        view: crate::editor_view::ViewId,
+        opening: u64,
+        destination: PathBuf,
+        run: Box<pcbcraft_engine::board::fabrication::GeneratedRun>,
+        error: String,
+    },
     #[cfg(any(test, target_arch = "wasm32"))]
     DownloadRequested,
     Cancelled,
@@ -32,11 +44,70 @@ pub(super) enum Outcome {
 pub(super) struct Source {
     pub board: BoardTarget,
     pub opening: u64,
+    pub kind: Kind,
+}
+
+/// What a captured export holds. Only fabrication saves feed the Manufacturing review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Fabrication,
+    #[cfg(not(target_arch = "wasm32"))]
+    FabricationPackage,
+    Assembly,
+    /// One BOM file from the BOM table.
+    Bom,
+    /// One assembly drawing PDF from Output Setup.
+    Drawing,
+    /// The schematic PDF from the File menu.
+    Schematic,
+}
+
+impl Kind {
+    /// The ZIP's name in notices, such as "Saved fabrication ZIP".
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Fabrication => "fabrication ZIP",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::FabricationPackage => "fabrication package folder",
+            Self::Assembly => "BOM and placement ZIP",
+            Self::Bom => "BOM file",
+            Self::Drawing => "assembly drawing",
+            Self::Schematic => "schematic PDF",
+        }
+    }
+
+    /// The export's name in busy and worker-failure messages, such as "fabrication export".
+    fn export(self) -> &'static str {
+        match self {
+            Self::Fabrication => "fabrication export",
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::FabricationPackage => "fabrication export",
+            Self::Assembly => "BOM and placement export",
+            Self::Bom => "BOM export",
+            Self::Drawing => "assembly drawing export",
+            Self::Schematic => "schematic PDF export",
+        }
+    }
+}
+
+/// The browser download type of a file name's extension; ZIP for anything else.
+#[cfg(any(all(test, not(target_arch = "wasm32")), all(target_arch = "wasm32", not(test))))]
+pub(super) fn media_type(name: &str) -> &'static str {
+    match name.rsplit_once('.').map(|(_, extension)| extension) {
+        Some("csv") => "text/csv",
+        Some("tsv") => "text/tab-separated-values",
+        Some("html") => "text/html",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("pdf") => "application/pdf",
+        _ => "application/zip",
+    }
 }
 
 #[derive(Debug)]
 struct Pending {
-    source: Source,
+    kind: Kind,
+    /// The board a ZIP describes; a BOM file has none.
+    source: Option<Source>,
     result: Receiver<Result<Outcome, String>>,
 }
 
@@ -48,6 +119,16 @@ pub(crate) struct Exports {
     /// Tests capture the archive instead of opening a save dialog.
     #[cfg(test)]
     pub(super) captured: Option<(String, Archive)>,
+    /// Tests capture a BOM file's name and bytes the same way.
+    #[cfg(test)]
+    pub(super) captured_file: Option<(String, Vec<u8>)>,
+    /// Tests capture a folder publish request when no live parent directory is injected.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) captured_package: Option<(String, pcbcraft_engine::board::fabrication::GeneratedRun, package::PackageMode)>,
+    /// Tests inject one folder-picker result (`Some(path)` or `None` for Cancel) to run the live
+    /// worker thread without opening a native file dialog.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) next_package_parent: Option<Option<PathBuf>>,
     #[cfg(test)]
     completion: Option<mpsc::SyncSender<Result<Outcome, String>>>,
 }
@@ -58,20 +139,26 @@ impl Exports {
         self.pending.is_some()
     }
 
-    /// Take a finished export's result without waiting. A worker that stopped without reporting
-    /// is an error, and the slot is released either way.
-    pub(super) fn poll(&mut self) -> Option<Result<Outcome, String>> {
+    /// Take a finished export's kind and result without waiting. A worker that stopped without
+    /// reporting is an error, and the slot is released either way.
+    pub(super) fn poll(&mut self) -> Option<(Kind, Result<Outcome, String>)> {
         let pending = self.pending.as_ref()?;
+        let kind = pending.kind;
         let result = match pending.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("The fabrication export stopped before reporting its result.".into()),
+            Err(TryRecvError::Disconnected) => Err(format!("The {} stopped before reporting its result.", kind.export())),
         };
         if let Ok(Outcome::Saved(path)) = &result {
-            self.latest = Some((pending.source, path.clone()));
+            match (kind, pending.source) {
+                (Kind::Fabrication, Some(source)) => self.latest = Some((source, path.clone())),
+                // A BOM file saved over the recorded fabrication ZIP replaced it.
+                (_, _) if self.latest.as_ref().is_some_and(|(_, latest)| latest == path) => self.latest = None,
+                _ => {}
+            }
         }
         self.pending = None;
-        Some(result)
+        Some((kind, result))
     }
 
     /// Successful saves are discoverable while their captured board belongs to this opening.
@@ -92,14 +179,129 @@ impl Exports {
         archive: Archive,
         directory: Option<PathBuf>,
     ) -> Result<(), String> {
-        if self.busy() {
-            return Err("Finish the current fabrication export first.".into());
+        self.idle()?;
+        #[cfg(test)]
+        {
+            self.captured = Some((name.clone(), archive.clone()));
         }
+        self.spawn(ctx, source.kind, Some(source), name, archive.bytes().to_vec(), directory)
+    }
+
+    /// Save one BOM file or assembly drawing (`kind`) under its suggested `name`, or request its
+    /// browser download. Refuses while the export slot is busy; it never feeds the review.
+    pub(super) fn start_file(
+        &mut self,
+        ctx: &egui::Context,
+        kind: Kind,
+        name: String,
+        bytes: Vec<u8>,
+        directory: Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.idle()?;
+        #[cfg(test)]
+        {
+            self.captured_file = Some((name.clone(), bytes.clone()));
+        }
+        self.spawn(ctx, kind, None, name, bytes, directory)
+    }
+
+    /// Publish one captured recipe run as an atomic folder on the native export worker,
+    /// starting with `PackageMode::Create`. Refuses while the export slot is busy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn start_package(
+        &mut self,
+        ctx: &egui::Context,
+        view: crate::editor_view::ViewId,
+        opening: u64,
+        stem: String,
+        run: pcbcraft_engine::board::fabrication::GeneratedRun,
+        project_root: Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.idle()?;
+        let (send, receive) = mpsc::sync_channel(1);
+        #[cfg(test)]
+        if let Some(chosen) = self.next_package_parent.take() {
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("fabrication-export".into())
+                .spawn(move || {
+                    let root = project_root.as_deref();
+                    let result = match chosen {
+                        Some(parent) => publish_package_at(view, opening, parent.join(stem), run, package::PackageMode::Create, root),
+                        None => Ok(Outcome::Cancelled),
+                    };
+                    let _ = send.send(result);
+                    ctx.request_repaint();
+                })
+                .map_err(|e| e.to_string())?;
+        } else {
+            let _ = (ctx, view, opening, project_root);
+            self.captured_package = Some((stem, run, package::PackageMode::Create));
+            self.completion = Some(send);
+        }
+        #[cfg(not(test))]
+        {
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("fabrication-export".into())
+                .spawn(move || {
+                    let _ = send.send(native_package(view, opening, &stem, run, project_root.as_deref()));
+                    ctx.request_repaint();
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        self.pending = Some(Pending { kind: Kind::FabricationPackage, source: None, result: receive });
+        Ok(())
+    }
+
+    /// Retry a refused folder publication at the same destination with `PackageMode::Replace`
+    /// on the native export worker. Refuses while the export slot is busy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn start_package_replace(
+        &mut self,
+        ctx: &egui::Context,
+        view: crate::editor_view::ViewId,
+        opening: u64,
+        destination: PathBuf,
+        run: pcbcraft_engine::board::fabrication::GeneratedRun,
+        project_root: Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.idle()?;
+        let (send, receive) = mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("fabrication-export".into())
+            .spawn(move || {
+                let _ = send.send(publish_package_at(view, opening, destination, run, package::PackageMode::Replace, project_root.as_deref()));
+                ctx.request_repaint();
+            })
+            .map_err(|e| e.to_string())?;
+        self.pending = Some(Pending { kind: Kind::FabricationPackage, source: None, result: receive });
+        Ok(())
+    }
+
+    /// Refuse a second export while one is running.
+    pub(super) fn idle(&self) -> Result<(), String> {
+        match &self.pending {
+            Some(pending) => Err(format!("Finish the current {} first.", pending.kind.export())),
+            None => Ok(()),
+        }
+    }
+
+    /// Hand the captured bytes to the native save worker or the browser, and hold the slot.
+    fn spawn(
+        &mut self,
+        ctx: &egui::Context,
+        kind: Kind,
+        source: Option<Source>,
+        name: String,
+        bytes: Vec<u8>,
+        directory: Option<PathBuf>,
+    ) -> Result<(), String> {
         let (send, receive) = mpsc::sync_channel(1);
         #[cfg(test)]
         {
-            let _ = (ctx, directory);
-            self.captured = Some((name, archive));
+            let _ = (ctx, name, bytes, directory);
             self.completion = Some(send);
         }
         #[cfg(not(test))]
@@ -109,18 +311,18 @@ impl Exports {
             std::thread::Builder::new()
                 .name("fabrication-export".into())
                 .spawn(move || {
-                    let _ = send.send(native(&name, &archive, directory.as_deref()));
+                    let _ = send.send(native(kind, &name, &bytes, directory.as_deref()));
                     ctx.request_repaint();
                 })
                 .map_err(|e| e.to_string())?;
             #[cfg(target_arch = "wasm32")]
             {
                 let _ = directory;
-                let _ = send.send(download_archive(&name, &archive));
+                let _ = send.send(request_file_download(&name, &bytes, request_download));
                 ctx.request_repaint();
             }
         }
-        self.pending = Some(Pending { source, result: receive });
+        self.pending = Some(Pending { kind, source, result: receive });
         Ok(())
     }
 
@@ -132,19 +334,97 @@ impl Exports {
     }
 }
 
-/// Ask where to save, then publish the captured ZIP at the selected path.
-/// Cancellation writes nothing; publication errors are reported rather than success.
+/// Ask where to save, then publish the captured bytes at the selected path. A BOM file or
+/// drawing is filtered by its own extension. Cancellation writes nothing; publication errors are reported
+/// rather than success.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-fn native(name: &str, archive: &Archive, directory: Option<&Path>) -> Result<Outcome, String> {
-    let mut dialog = rfd::FileDialog::new().set_title("Save fabrication outputs").set_file_name(name).add_filter("Zip archive", &["zip"]);
+fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Result<Outcome, String> {
+    let extension = name.rsplit_once('.').map_or("zip", |(_, extension)| extension);
+    let (title, filter) = match kind {
+        Kind::Fabrication => ("Save fabrication outputs", "Zip archive"),
+        Kind::FabricationPackage => return Err("Fabrication package folders publish through the folder worker.".into()),
+        Kind::Assembly => ("Save BOM and placement files", "Zip archive"),
+        Kind::Bom => ("Save BOM", "BOM file"),
+        Kind::Drawing => ("Save assembly drawing", "PDF document"),
+        Kind::Schematic => ("Save schematic PDF", "PDF document"),
+    };
+    let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {
         dialog = dialog.set_directory(directory);
     }
     let Some(path) = dialog.save_file() else {
         return Ok(Outcome::Cancelled);
     };
-    publish_archive_with_sync(&path, archive.bytes(), sync_directory)?;
+    publish_archive_with_sync(&path, bytes, sync_directory)?;
     Ok(Outcome::Saved(path))
+}
+
+/// Ask where to publish a fabrication package folder, then publish `<chosen>/<stem>` atomically
+/// with `PackageMode::Create`. Cancellation writes nothing.
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+fn native_package(
+    view: crate::editor_view::ViewId,
+    opening: u64,
+    stem: &str,
+    run: pcbcraft_engine::board::fabrication::GeneratedRun,
+    project_root: Option<&Path>,
+) -> Result<Outcome, String> {
+    let mut dialog = rfd::FileDialog::new().set_title("Choose where to publish the fabrication package folder");
+    if let Some(directory) = project_root.and_then(Path::parent) {
+        dialog = dialog.set_directory(directory);
+    }
+    let Some(chosen) = dialog.pick_folder() else {
+        return Ok(Outcome::Cancelled);
+    };
+    publish_package_at(view, opening, chosen.join(stem), run, package::PackageMode::Create, project_root)
+}
+
+/// Staging also writes into the chosen parent. Resolve aliases before allowing either write.
+#[cfg(not(target_arch = "wasm32"))]
+fn check_package_destination(destination: &Path, project_root: Option<&Path>) -> Result<(), String> {
+    let Some(root) = project_root else { return Ok(()) };
+    let resolve = |path: &Path| path.canonicalize().map_err(|error| format!("Cannot verify {}: {error}", path.display()));
+    let root = resolve(root)?;
+    let parent = resolve(output_directory(destination))?;
+    let name = destination.file_name().ok_or("Missing package folder name.")?;
+    let exists = destination.try_exists().map_err(|e| e.to_string())?;
+    if parent.join(name).starts_with(&root) || (exists && resolve(destination)?.starts_with(&root)) {
+        return Err("Choose a fabrication package folder outside the open project.".into());
+    }
+    Ok(())
+}
+
+/// Run `publish_package_folder` and classify an existing destination package on `Create` so the
+/// UI can show the error and offer an explicit `PackageMode::Replace` retry.
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_package_at(
+    view: crate::editor_view::ViewId,
+    opening: u64,
+    destination: PathBuf,
+    run: pcbcraft_engine::board::fabrication::GeneratedRun,
+    mode: package::PackageMode,
+    project_root: Option<&Path>,
+) -> Result<Outcome, String> {
+    check_package_destination(&destination, project_root)?;
+    match package::publish_package_folder(&destination, &run, mode) {
+        Ok(package::PackagePublication::Published) => Ok(Outcome::Saved(destination)),
+        Ok(package::PackagePublication::PublishedWithWarning(warning)) => Ok(Outcome::SavedWithWarning(warning)),
+        Err(error)
+            if mode == package::PackageMode::Create
+                && destination_holds_package(&destination)
+                && error.contains("Atomic directory rename (Create) failed") =>
+        {
+            Ok(Outcome::PackageExists { view, opening, destination, run: Box::new(run), error })
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Check without following symlinks whether `destination` is a folder holding a package manifest.
+#[cfg(not(target_arch = "wasm32"))]
+fn destination_holds_package(destination: &Path) -> bool {
+    std::fs::symlink_metadata(destination).is_ok_and(|meta| meta.is_dir())
+        && std::fs::symlink_metadata(destination.join("manifest.json")).is_ok_and(|meta| meta.is_file())
 }
 
 /// Stage, flush and rename before invoking the directory-sync boundary. Any earlier failure
@@ -237,20 +517,15 @@ extern "C" {
     pub(super) fn request_download(bytes: &[u8], name: &str, media_type: &str) -> Result<(), JsValue>;
 }
 
-/// Request the captured ZIP through the browser bridge.
-#[cfg(all(target_arch = "wasm32", not(test)))]
-fn download_archive(name: &str, archive: &Archive) -> Result<Outcome, String> {
-    request_zip_download(name, archive, request_download)
-}
-
-/// Hand the full capture to a single download request, without claiming a filesystem save.
+/// Hand the full capture to a single download request with the media type of its name,
+/// without claiming a filesystem save.
 #[cfg(any(all(test, not(target_arch = "wasm32")), all(target_arch = "wasm32", not(test))))]
-fn request_zip_download<E: std::fmt::Debug>(
+fn request_file_download<E: std::fmt::Debug>(
     name: &str,
-    archive: &Archive,
+    bytes: &[u8],
     request: impl FnOnce(&[u8], &str, &str) -> Result<(), E>,
 ) -> Result<Outcome, String> {
-    request(archive.bytes(), name, "application/zip").map_err(|error| format!("ZIP download request failed: {error:?}"))?;
+    request(bytes, name, media_type(name)).map_err(|error| format!("Download request failed: {error:?}"))?;
     Ok(Outcome::DownloadRequested)
 }
 

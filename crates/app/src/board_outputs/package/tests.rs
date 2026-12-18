@@ -11,6 +11,10 @@ use {
         staging::Stage,
     },
     crate::board_outputs::sync_directory,
+    pcbcraft_engine::{
+        ADD_TRACKS,
+        board::{drc::CompletedCheck, fabrication::DrcFreshness},
+    },
     rustix::{
         fs::{XattrFlags, lsetxattr},
         io::Errno,
@@ -626,6 +630,18 @@ fn corrupt_prior_provenance_refuses_replacement() {
     extra_builtin["origin"]["source"] = json!({"kind": "builtin", "origin": Uuid::from_u128(1)});
     let mut extra_not_recorded = base.clone();
     extra_not_recorded["drc"] = json!({"status": "not_recorded", "checked_revision": 7});
+    let mut legacy_current_drc = base.clone();
+    legacy_current_drc["drc"] = json!({"status": "current", "checked_revision": old.record().revision, "uses_rule_overrides": false});
+    let mut clean_wrong_revision = base.clone();
+    clean_wrong_revision["drc"] = json!({"status": "clean", "checked_revision": old.record().revision + 1, "uses_rule_overrides": false});
+    let mut failed_zero_violations = base.clone();
+    failed_zero_violations["drc"] =
+        json!({"status": "failed", "checked_revision": old.record().revision, "violation_count": 0, "uses_rule_overrides": false});
+    let mut failed_wrong_revision = base.clone();
+    failed_wrong_revision["drc"] =
+        json!({"status": "failed", "checked_revision": old.record().revision + 1, "violation_count": 1, "uses_rule_overrides": false});
+    let mut stale_missing_count = base.clone();
+    stale_missing_count["drc"] = json!({"status": "stale", "checked_revision": old.record().revision, "uses_rule_overrides": false});
     let whole_array = json!([
         base["target"],
         base["snapshot_id"],
@@ -641,8 +657,22 @@ fn corrupt_prior_provenance_refuses_replacement() {
         base["files"],
         base["selected_outputs"],
     ]);
-    for bad in [inconsistent_capture, unselected, whole_array, array_origin, array_member, array_source, array_drc, extra_builtin, extra_not_recorded]
-    {
+    for bad in [
+        inconsistent_capture,
+        unselected,
+        whole_array,
+        array_origin,
+        array_member,
+        array_source,
+        array_drc,
+        extra_builtin,
+        extra_not_recorded,
+        legacy_current_drc,
+        clean_wrong_revision,
+        failed_zero_violations,
+        failed_wrong_revision,
+        stale_missing_count,
+    ] {
         fs::write(destination.join(MANIFEST), serde_json::to_vec(&bad).unwrap()).unwrap();
         let before = read_package(&destination);
         let failure = publish_package_folder(&destination, &new, PackageMode::Replace).unwrap_err();
@@ -650,6 +680,81 @@ fn corrupt_prior_provenance_refuses_replacement() {
         assert_eq!(read_package(&destination), before);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
+}
+
+/// Finish a real DRC job on the package test fixture within a bounded step budget.
+#[cfg(target_os = "linux")]
+fn completed_check(session: &Session, board: Uuid) -> CompletedCheck {
+    let mut job = session.design_check_job(&json!({"board": board})).unwrap();
+    for _ in 0..256 {
+        if job.step(128) {
+            return job.completed_source().unwrap();
+        }
+    }
+    panic!("fixture DRC did not complete");
+}
+
+/// Real captured runs carrying `Clean`, `Stale`, and `Failed` DRC freshness serialize,
+/// validate, publish, and replace each other through the folder manifest validator.
+#[cfg(target_os = "linux")]
+#[test]
+fn publish_and_replace_packages_across_clean_failed_and_stale_drc() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let layers = project.board_view(target).unwrap().layers();
+    let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let point = |x, y| json!({"x_nm": x, "y_nm": y});
+    session
+        .apply(
+            ADD_DRAWING,
+            &json!({"layer": outline, "points": [point(0, 0), point(8_000_000, 0), point(8_000_000, 6_000_000), point(0, 6_000_000)],
+                "closed": true, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            SET_OUTPUT_RECIPE,
+            &json!({"recipe": RECIPE, "expected_revision": session.revision(),
+                "content": {"board": target.board, "name": "DRC package fixture", "units": "mm", "file_stem": "drc-pkg",
+                "gerber_layers": [outline, copper], "drill": true, "origin": {"kind": "board_zero"}}}),
+        )
+        .unwrap();
+
+    let clean_check = completed_check(&session, target.board);
+    assert_eq!(clean_check.violation_count(), 0);
+    let clean_run = session.capture_fabrication_run(RECIPE, session.revision(), Some(&clean_check)).unwrap().generate().unwrap();
+    assert!(matches!(clean_run.record().drc, DrcFreshness::Clean { .. }));
+
+    // Add a narrow track (0.1 mm < 0.15 mm minimum) to both stale the clean check and cause a violation.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer": copper, "width_nm": 100_000,
+                "points": [point(2_000_000, 2_000_000), point(6_000_000, 2_000_000)],
+                "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let stale_run = session.capture_fabrication_run(RECIPE, session.revision(), Some(&clean_check)).unwrap().generate().unwrap();
+    assert!(matches!(stale_run.record().drc, DrcFreshness::Stale { violation_count: 0, .. }));
+
+    let failed_check = completed_check(&session, target.board);
+    assert!(failed_check.violation_count() > 0);
+    let failed_run = session.capture_fabrication_run(RECIPE, session.revision(), Some(&failed_check)).unwrap().generate().unwrap();
+    assert!(matches!(failed_run.record().drc, DrcFreshness::Failed { violation_count, .. } if violation_count > 0));
+
+    let dir = private_parent().unwrap();
+    let destination = dir.path().join("fab");
+    assert_eq!(publish_package_folder(&destination, &clean_run, PackageMode::Create).unwrap(), PackagePublication::Published);
+    assert_eq!(read_package(&destination), expected(&clean_run));
+    assert_eq!(publish_package_folder(&destination, &stale_run, PackageMode::Replace).unwrap(), PackagePublication::Published);
+    assert_eq!(read_package(&destination), expected(&stale_run));
+    assert_eq!(publish_package_folder(&destination, &failed_run, PackageMode::Replace).unwrap(), PackagePublication::Published);
+    assert_eq!(read_package(&destination), expected(&failed_run));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 /// A restrictive old member sets the access ceiling even for newly named files; owner-only
@@ -742,6 +847,7 @@ fn collaborative_umask_probe() {
     shared_writable_parent_is_refused_without_staging();
     an_unmarked_slot_is_not_recovered();
     corrupt_prior_provenance_refuses_replacement();
+    publish_and_replace_packages_across_clean_failed_and_stale_drc();
     exchange_never_widens_the_prior_posix_modes();
     live_writer::terminated_writer_leaves_the_previous_package_and_retry_cleans_staging();
 }

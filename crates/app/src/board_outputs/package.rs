@@ -20,6 +20,12 @@ pub enum PackagePublication {
     PublishedWithWarning(String),
 }
 
+/// The platform refusal reason for targets without permission-safe atomic folder publication.
+pub(crate) const UNSUPPORTED_PLATFORM_REASON: &str = "Fabrication package folders are unavailable: this platform has no supported permission-safe atomic directory publication. Use the fabrication ZIP instead.";
+
+/// Whether this native target supports permission-safe atomic package folder publication.
+pub(crate) const FOLDER_PUBLICATION_SUPPORTED: bool = cfg!(target_os = "linux");
+
 /// Publish the generated files and their capture record (`manifest.json`) with one namespace
 /// operation. Call on a file worker in a trusted, user-owned local directory outside the
 /// project, with no group or other write access. A nonblocking parent lock coordinates
@@ -40,7 +46,7 @@ pub fn publish_package_folder(destination: &Path, run: &GeneratedRun, mode: Pack
 /// Refuse before filesystem access on targets without a qualified permission-safe transaction.
 #[cfg(not(target_os = "linux"))]
 pub fn publish_package_folder(_destination: &Path, _run: &GeneratedRun, _mode: PackageMode) -> Result<PackagePublication, String> {
-    Err("Fabrication package folders are unavailable: this platform has no supported permission-safe atomic directory publication. Use the fabrication ZIP instead.".into())
+    Err(UNSUPPORTED_PLATFORM_REASON.into())
 }
 
 #[cfg(target_os = "linux")]
@@ -149,14 +155,22 @@ mod native {
     #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
     enum Drc {
         NotRecorded {},
-        Current {
+        Clean {
             checked_revision: u64,
+            #[serde(rename = "uses_rule_overrides")]
+            _uses_rule_overrides: bool,
+        },
+        Failed {
+            checked_revision: u64,
+            violation_count: usize,
             #[serde(rename = "uses_rule_overrides")]
             _uses_rule_overrides: bool,
         },
         Stale {
             #[serde(rename = "checked_revision")]
             _checked_revision: u64,
+            #[serde(rename = "violation_count")]
+            _violation_count: usize,
             #[serde(rename = "uses_rule_overrides")]
             _uses_rule_overrides: bool,
         },
@@ -345,7 +359,11 @@ mod native {
             || axes != "x_right_y_up"
             || !at_matches
             || !source_matches
-            || matches!(&record.drc, Drc::Current { checked_revision, .. } if *checked_revision != record.revision)
+            || match &record.drc {
+                Drc::Clean { checked_revision, .. } => *checked_revision != record.revision,
+                Drc::Failed { checked_revision, violation_count, .. } => *checked_revision != record.revision || *violation_count == 0,
+                Drc::NotRecorded {} | Drc::Stale { .. } => false,
+            }
         {
             return Err(invalid("Incomplete or invalid fabrication provenance."));
         }

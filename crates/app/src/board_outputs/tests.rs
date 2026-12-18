@@ -35,7 +35,7 @@ fn browser_requests_one_zip_and_propagates_failure() {
     let archive = capture("one download\n").unwrap();
     for response in [Ok(()), Err("bridge refused")] {
         let mut calls = 0;
-        let result = request_zip_download("board.zip", &archive, |bytes, name, media_type| {
+        let result = request_file_download("board.zip", archive.bytes(), |bytes, name, media_type| {
             calls += 1;
             assert_eq!(bytes, archive.bytes());
             assert_eq!(name, "board.zip");
@@ -58,7 +58,8 @@ fn completion_releases_the_export_slot_on_every_outcome() {
     let ctx = egui::Context::default();
     let mut session = Session::default();
     session.apply("project.new", &serde_json::json!({"name":"Outputs","create_board":true})).unwrap();
-    let source = Source { board: session.project().unwrap().board_target().unwrap(), opening: session.history_root_revision() };
+    let source =
+        Source { board: session.project().unwrap().board_target().unwrap(), opening: session.history_root_revision(), kind: Kind::Fabrication };
     let destination = Path::new("board.zip");
     let mut exports = Exports::default();
     for result in [Ok(Outcome::Saved(destination.to_owned())), Ok(Outcome::DownloadRequested), Ok(Outcome::Cancelled), Err("save failed".into())] {
@@ -73,7 +74,8 @@ fn completion_releases_the_export_slot_on_every_outcome() {
         let cancelled = matches!(&result, Ok(Outcome::Cancelled));
         let requested = matches!(&result, Ok(Outcome::DownloadRequested));
         exports.complete_captured(result).unwrap();
-        let completed = exports.poll().unwrap();
+        let (kind, completed) = exports.poll().unwrap();
+        assert_eq!(kind, Kind::Fabrication);
         assert_eq!(matches!(&completed, Ok(Outcome::Saved(_))), saved);
         assert_eq!(matches!(&completed, Ok(Outcome::Cancelled)), cancelled);
         assert_eq!(matches!(&completed, Ok(Outcome::DownloadRequested)), requested);
@@ -86,11 +88,70 @@ fn completion_releases_the_export_slot_on_every_outcome() {
     }
     exports.start(&ctx, source, "board.zip".into(), capture("").unwrap(), None).unwrap();
     drop(exports.completion.take());
-    assert!(exports.poll().unwrap().unwrap_err().contains("stopped before reporting"));
+    assert_eq!(exports.poll().unwrap().1.unwrap_err(), "The fabrication export stopped before reporting its result.");
     assert!(!exports.busy());
     assert_eq!(exports.latest(&session), Some(destination));
     session.open_snapshot(session.snapshot().unwrap());
     assert_eq!(exports.latest(&session), None);
+}
+
+/// A BOM and placement save shares the one slot but is named as such, and never becomes the
+/// fabrication destination that Manufacturing reviews.
+#[test]
+fn assembly_exports_share_the_slot_without_becoming_the_latest_fabrication() {
+    let ctx = egui::Context::default();
+    let mut session = Session::default();
+    session.apply("project.new", &serde_json::json!({"name":"Outputs","create_board":true})).unwrap();
+    let source = Source { board: session.project().unwrap().board_target().unwrap(), opening: session.history_root_revision(), kind: Kind::Assembly };
+    let mut exports = Exports::default();
+    exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None).unwrap();
+    assert_eq!(
+        exports.start(&ctx, source, "again.zip".into(), capture("").unwrap(), None).unwrap_err(),
+        "Finish the current BOM and placement export first."
+    );
+    exports.complete_captured(Ok(Outcome::Saved("board-assembly.zip".into()))).unwrap();
+    assert!(matches!(exports.poll(), Some((Kind::Assembly, Ok(Outcome::Saved(_))))));
+    assert_eq!(exports.latest(&session), None);
+    exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None).unwrap();
+    drop(exports.completion.take());
+    assert_eq!(exports.poll().unwrap().1.unwrap_err(), "The BOM and placement export stopped before reporting its result.");
+
+    // A BOM ZIP saved elsewhere keeps the fabrication destination; saved over it, it clears it.
+    let fabrication = Source { kind: Kind::Fabrication, ..source };
+    exports.start(&ctx, fabrication, "board.zip".into(), capture("").unwrap(), None).unwrap();
+    exports.complete_captured(Ok(Outcome::Saved("board.zip".into()))).unwrap();
+    assert!(exports.poll().unwrap().1.is_ok());
+    for (path, latest) in [("board-assembly.zip", Some(Path::new("board.zip"))), ("board.zip", None)] {
+        exports.start(&ctx, source, path.into(), capture("").unwrap(), None).unwrap();
+        exports.complete_captured(Ok(Outcome::Saved(path.into()))).unwrap();
+        assert!(exports.poll().unwrap().1.is_ok());
+        assert_eq!(exports.latest(&session), latest, "{path}");
+    }
+}
+
+/// A BOM file needs no board: it shares the one slot under its own name, is never the
+/// fabrication destination, and asks the browser for the MIME type of its extension.
+#[test]
+fn bom_files_share_the_slot_and_name_their_media_type() {
+    let ctx = egui::Context::default();
+    let mut exports = Exports::default();
+    exports.start_file(&ctx, Kind::Bom, "Sensor-BOM.csv".into(), b"a,b\r\n".to_vec(), None).unwrap();
+    assert_eq!(exports.start_file(&ctx, Kind::Bom, "x.csv".into(), Vec::new(), None).unwrap_err(), "Finish the current BOM export first.");
+    assert_eq!(exports.captured_file, Some(("Sensor-BOM.csv".to_owned(), b"a,b\r\n".to_vec())));
+    exports.complete_captured(Ok(Outcome::Saved("Sensor-BOM.csv".into()))).unwrap();
+    assert!(matches!(exports.poll(), Some((Kind::Bom, Ok(Outcome::Saved(_))))));
+    assert!(!exports.busy());
+    assert_eq!(exports.latest(&Session::default()), None);
+    for (name, media) in [
+        ("a.csv", "text/csv"),
+        ("a.tsv", "text/tab-separated-values"),
+        ("a.html", "text/html"),
+        ("a.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        ("a.pdf", "application/pdf"),
+        ("a.zip", "application/zip"),
+    ] {
+        assert_eq!(media_type(name), media);
+    }
 }
 
 /// A directory-sync failure occurs after a complete replacement, is reported to the owner, and
@@ -161,4 +222,110 @@ fn archive_permission_probe() {
     publish_archive_with_sync(&archive, b"replacement", sync_directory).unwrap();
     assert_eq!(fs::metadata(&archive).unwrap().permissions().mode() & 0o777, 0o664);
     assert_eq!(fs::read(&archive).unwrap(), b"replacement");
+}
+
+/// Package folder publication shares the single fabrication export slot: while one publish is
+/// running, a second Create, Replace or ZIP export is refused with the same busy message, and
+/// every completed outcome releases the slot without disturbing the last saved fabrication ZIP.
+#[test]
+fn package_publish_busy_slot_refuses_second_publish_and_reports_outcomes() {
+    let ctx = egui::Context::default();
+    let mut session = Session::default();
+    session.apply("project.new", &serde_json::json!({"name":"Outputs","create_board":true})).unwrap();
+    session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    let target = session.project().unwrap().board_target().unwrap();
+    let layers = session.project().unwrap().board_view(target).unwrap().layers();
+    let top = layers.iter().find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).unwrap().id;
+    let recipe = uuid::Uuid::from_u128(0x42);
+    session
+        .apply(
+            pcbcraft_engine::SET_OUTPUT_RECIPE,
+            &serde_json::json!({
+                "recipe": recipe,
+                "expected_revision": session.revision(),
+                "content": {
+                    "name": "Fabrication",
+                    "board": target.board,
+                    "units": "mm",
+                    "file_stem": "pkg",
+                    "gerber_layers": [top],
+                    "drill": false
+                }
+            }),
+        )
+        .unwrap();
+    let run = session.export_fabrication_recipe(&serde_json::json!({"board": target.board, "recipe": recipe})).unwrap();
+    let source = Source { board: target, opening: session.history_root_revision(), kind: Kind::Fabrication };
+    let zip_path = Path::new("board.zip");
+    let mut exports = Exports::default();
+    exports.start(&ctx, source, "board.zip".into(), capture("zip").unwrap(), None).unwrap();
+    exports.complete_captured(Ok(Outcome::Saved(zip_path.to_owned()))).unwrap();
+    assert!(matches!(exports.poll(), Some((Kind::Fabrication, Ok(Outcome::Saved(_))))));
+    assert_eq!(exports.latest(&session), Some(zip_path));
+
+    let view = crate::editor_view::ViewId(1);
+    let opening = session.history_root_revision();
+    let folder = PathBuf::from("pkg");
+    for outcome in [
+        Ok(Outcome::Saved(folder.clone())),
+        Ok(Outcome::SavedWithWarning("syncing failed".into())),
+        Ok(Outcome::Cancelled),
+        Err("publish failed".into()),
+    ] {
+        exports.start_package(&ctx, view, opening, "pkg".into(), run.clone(), None).unwrap();
+        assert!(exports.busy());
+        let (stem, captured_run, mode) = exports.captured_package.as_ref().expect("package publish captured");
+        assert_eq!(stem, "pkg");
+        assert_eq!(captured_run.record().recipe, recipe);
+        assert_eq!(*mode, package::PackageMode::Create);
+        assert_eq!(
+            exports.start_package(&ctx, view, opening, "pkg".into(), run.clone(), None).unwrap_err(),
+            "Finish the current fabrication export first."
+        );
+        assert_eq!(
+            exports.start_package_replace(&ctx, view, opening, folder.clone(), run.clone(), None).unwrap_err(),
+            "Finish the current fabrication export first."
+        );
+        assert_eq!(
+            exports.start(&ctx, source, "overlap.zip".into(), capture("overlap").unwrap(), None).unwrap_err(),
+            "Finish the current fabrication export first."
+        );
+        exports.complete_captured(outcome).unwrap();
+        let (kind, result) = exports.poll().unwrap();
+        assert_eq!(kind, Kind::FabricationPackage);
+        assert!(result.is_ok() || result.unwrap_err() == "publish failed");
+        assert!(!exports.busy());
+        assert_eq!(exports.latest(&session), Some(zip_path), "folder publishes leave the last saved fabrication ZIP intact");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn package_destinations_exclude_the_working_folder_and_aliases() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("working");
+    let sheets = root.join("sheets");
+    fs::create_dir_all(&sheets).unwrap();
+    let alias = parent.path().join("alias");
+    std::os::unix::fs::symlink(&sheets, &alias).unwrap();
+    for path in [&root, &root.join("pkg"), &sheets.join("pkg"), &alias, &alias.join("pkg")] {
+        assert!(check_package_destination(path, Some(&root)).unwrap_err().contains("outside the open project"));
+    }
+    check_package_destination(&parent.path().join("working-sibling"), Some(&root)).unwrap();
+    check_package_destination(&sheets.join("pkg"), None).unwrap();
+}
+
+/// Output Setup's folder-publish availability disables with the platform stub reason on non-Linux
+/// native targets and asks the user to save first for unsaved or modified recipes on Linux.
+#[test]
+fn folder_publish_state_enforces_platform_and_saved_recipe_rules() {
+    use crate::output_setup::folder_publish_state;
+
+    assert_eq!(folder_publish_state(false, true, true, false, true), (false, Some(package::UNSUPPORTED_PLATFORM_REASON)));
+    assert_eq!(folder_publish_state(false, true, true, false, false), (false, Some(package::UNSUPPORTED_PLATFORM_REASON)));
+    assert_eq!(folder_publish_state(true, true, true, false, false), (false, Some("Save the recipe first.")));
+    assert_eq!(folder_publish_state(true, true, true, false, true), (true, None));
+    assert_eq!(folder_publish_state(true, true, true, true, true), (false, None));
+    assert_eq!(folder_publish_state(true, false, true, false, true), (false, None));
+    assert_eq!(folder_publish_state(true, true, false, false, true), (false, None));
 }

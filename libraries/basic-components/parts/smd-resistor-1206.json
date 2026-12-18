@@ -1,0 +1,52 @@
+{
+  "format": "pcbcraft-part/7",
+  "library": "basic-components",
+  "id": "smd-resistor-1206",
+  "revision": 1,
+  "name": "Resistor 1206 (3216 metric)",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft",
+    "locator": "Basic components"
+  },
+  "symbol": {
+    "library": "basic-components",
+    "id": "resistor",
+    "revision": 3
+  },
+  "category": {
+    "definition": {
+      "library": "basic-components",
+      "id": "chip-resistor",
+      "revision": 1
+    },
+    "primary_value": "pcbcraft:resistance"
+  },
+  "packages": {
+    "1206": {
+      "name": "1206",
+      "footprint": {
+        "library": "basic-components",
+        "id": "resistor-1206",
+        "revision": 1
+      },
+      "mapping": {
+        "1": [
+          "1"
+        ],
+        "2": [
+          "2"
+        ]
+      },
+      "model": {
+        "kind": "library",
+        "definition": {
+          "library": "basic-components",
+          "id": "chip-resistor-1206",
+          "revision": 1
+        }
+      }
+    }
+  }
+}

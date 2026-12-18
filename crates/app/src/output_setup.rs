@@ -45,6 +45,10 @@ pub(super) struct Draft {
     x: String,
     y: String,
     feedback: Option<Result<(), String>>,
+    /// The board's User layers, offered as the assembly drawing's notes layer.
+    user_layers: Vec<Layer>,
+    /// The chosen notes layer; never saved in a recipe.
+    notes: Option<Uuid>,
 }
 
 impl Draft {
@@ -55,7 +59,6 @@ impl Draft {
     }
 
     /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn dismiss_target(&self) -> String {
         format!("{}:cancel", self.scope())
     }
@@ -77,6 +80,11 @@ impl Draft {
         self.x = units::edit_label(x, units::Unit::Mm);
         self.y = units::edit_label(y, units::Unit::Mm);
         self.feedback = None;
+    }
+
+    /// Return the selected recipe ID only when the draft matches that saved recipe unmodified.
+    fn saved_recipe(&self, content: &Content) -> Option<Uuid> {
+        self.recipe.filter(|id| self.recipes.iter().any(|entry| entry.id == *id && entry.content == *content))
     }
 
     /// Serialize one valid selection, including signed offsets in the board's own coordinate frame.
@@ -117,8 +125,9 @@ fn output_stem(name: &str) -> Result<String, String> {
     output_recipe::file_stem_from_name(name_without_extension)
 }
 
-/// Draw the fields using the existing Craft form and selection controls.
-fn form(ui: &mut Ui, draft: &mut Draft) {
+/// Draw the fields using the existing Craft form and selection controls. Returns whether
+/// **Generate assembly drawing** was clicked; it is enabled only when `idle`.
+fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> bool {
     let mut picked = draft.recipe;
     let recipe_keys: Vec<_> = draft.recipes.iter().map(|entry| entry.id.to_string()).collect();
     let options: Vec<_> = std::iter::once((None, "new", "New recipe"))
@@ -187,6 +196,11 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
         ui.label(shell::dim("Plated and any non-plated holes"));
     });
     ui.horizontal_wrapped(|ui| {
+        changed |=
+            controls::named_checkbox(ui, &mut draft.content.test_netlist, "IPC-D-356A test netlist", format!("{scope}:test_netlist")).changed();
+        ui.label(shell::dim("Nets and positions for the bare-board test"));
+    });
+    ui.horizontal_wrapped(|ui| {
         changed |= controls::checkbox(ui, &mut draft.content.assembly_layers, "Gerber X3 assembly layers").changed();
         ui.label(shell::dim("Component outlines and pin flashes, one file per populated side"));
     });
@@ -194,6 +208,19 @@ fn form(ui: &mut Ui, draft: &mut Draft) {
     if changed {
         draft.feedback = None;
     }
+    ui.separator();
+    ui.label(egui::RichText::new("Assembly drawing").strong());
+    let keys: Vec<_> = draft.user_layers.iter().map(|layer| layer.id.to_string()).collect();
+    let notes: Vec<_> = std::iter::once((None, "none", "None"))
+        .chain(draft.user_layers.iter().zip(&keys).map(|(layer, key)| (Some(layer.id), key.as_str(), layer.name.as_str())))
+        .collect();
+    settings::named_choice(ui, "Notes layer", &mut draft.notes, &notes, &format!("{scope}:notes_layer"));
+    let generate = ui.horizontal_wrapped(|ui| {
+        let clicked = controls::named_button(ui, idle, "Generate assembly drawing", format!("{scope}:assembly_drawing")).clicked();
+        ui.label(shell::dim("One PDF page per side with parts"));
+        clicked
+    });
+    generate.inner
 }
 
 /// Group the physical board and surface films, keeping both groups reachable in narrow windows.
@@ -271,6 +298,8 @@ impl PcbApp {
     pub(super) fn output_setup_host(&self) -> Option<HostId> {
         match &self.dialog {
             Dialog::OutputSetup(draft) => self.views.owner(draft.view),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::ReplacePackage(replace) => self.views.owner(replace.view),
             _ => None,
         }
     }
@@ -283,7 +312,9 @@ impl PcbApp {
         let Some(target) = self.output_board() else { return };
         let Some(project) = self.session.project() else { return };
         let Some(board) = project.board_view(target) else { return };
-        let mut layers: Vec<_> = crate::board_panels::ordered_layers(board).into_iter().filter(supports_gerber_layer).collect();
+        let ordered = crate::board_panels::ordered_layers(board);
+        let user_layers = ordered.iter().filter(|layer| layer.purpose == LayerPurpose::User).cloned().collect();
+        let mut layers: Vec<_> = ordered.into_iter().filter(supports_gerber_layer).collect();
         // Keep copper in stack order and pair front/back for each surface process.
         layers.sort_by_key(|layer| {
             let purpose = match layer.purpose {
@@ -304,6 +335,7 @@ impl PcbApp {
             gerber_layers: layers.iter().map(|layer| layer.id).collect(),
             drill: true,
             assembly_layers: false,
+            test_netlist: false,
             origin: None,
             assembly_profile: None,
         };
@@ -323,6 +355,8 @@ impl PcbApp {
             x: "0".into(),
             y: "0".into(),
             feedback: None,
+            user_layers,
+            notes: None,
         }));
     }
 
@@ -332,19 +366,32 @@ impl PcbApp {
         if self.views.owner(draft.view).is_none() || self.session.history_root_revision() != draft.opening {
             return;
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FooterAction {
+            None,
+            Cancel,
+            Save,
+            GenerateZip,
+            #[cfg(not(target_arch = "wasm32"))]
+            PublishFolder,
+        }
         let stale = self.session.revision() != draft.revision;
-        let mut action = shell::FormAction::None;
+        let idle = !stale && !self.fabrication_exports.busy();
+        let mut action = FooterAction::None;
+        let mut drawing = false;
         let closing = shell::form_dialog_width(
             ctx,
             "output_setup",
             "Output Setup",
             540.0,
             &mut draft,
-            |ui, draft| form(ui, draft),
+            |ui, draft| drawing = form(ui, draft, idle),
             |ui, draft| {
                 let validation = draft.validated_content();
                 let supported = draft.content.units == Units::Mm && draft.content.assembly_profile.is_none();
                 let valid = !stale && validation.is_ok();
+                #[cfg(not(target_arch = "wasm32"))]
+                let saved_unmodified = validation.as_ref().ok().is_some_and(|content| draft.saved_recipe(content).is_some());
                 if stale {
                     ui.label(shell::error("The project changed. Reopen Output Setup to use the current board."));
                 } else if let Err(error) = validation {
@@ -359,30 +406,133 @@ impl PcbApp {
                         }
                     }
                 }
-                action = shell::form_actions(
-                    ui,
-                    "Generate ZIP",
-                    valid && supported && !self.fabrication_exports.busy(),
-                    "Save recipe",
-                    valid && self.session.scope() == pcbcraft_engine::SessionScope::Edit,
-                    &draft.scope(),
+                let scope = draft.scope();
+                let can_run = valid && supported && !self.fabrication_exports.busy();
+                let can_save = valid && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
+                let tokens = pcbcraft_chrome::Tokens::get();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), tokens.control_height),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let generate = ui.add_enabled(can_run, controls::action("Generate ZIP", true));
+                        pcbcraft_chrome::automation::publish(ui, &generate, format!("{scope}:generate"));
+                        if generate.clicked() {
+                            action = FooterAction::GenerateZip;
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let (can_publish, tooltip) = folder_publish_state(
+                                board_outputs::package::FOLDER_PUBLICATION_SUPPORTED,
+                                valid,
+                                supported,
+                                self.fabrication_exports.busy(),
+                                saved_unmodified,
+                            );
+                            let mut folder = controls::form_button(ui, can_publish, "Publish as folder…", format!("{scope}:publish_folder"));
+                            if let Some(tip) = tooltip {
+                                folder = folder.on_disabled_hover_text(tip);
+                            }
+                            if folder.clicked() {
+                                action = FooterAction::PublishFolder;
+                            }
+                        }
+                        if controls::form_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked() {
+                            action = FooterAction::Cancel;
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if controls::form_button(ui, can_save, "Save recipe", format!("{scope}:save")).clicked() {
+                                action = FooterAction::Save;
+                            }
+                        });
+                    },
                 );
             },
         );
-        if closing || action == shell::FormAction::Cancel {
+        if closing || action == FooterAction::Cancel {
             return;
         }
+        if drawing {
+            match self.generate_assembly_drawing(ctx, &draft) {
+                Ok(()) => return,
+                Err(error) => self.message = Some(error),
+            }
+        }
         match action {
-            shell::FormAction::Save => {
+            FooterAction::Save => {
                 draft.feedback = Some(self.save_output_recipe(&mut draft));
             }
-            shell::FormAction::Primary => match draft.validated_content().and_then(|content| self.generate_output_zip(ctx, &draft, &content)) {
+            FooterAction::GenerateZip => match draft.validated_content().and_then(|content| self.generate_output_zip(ctx, &draft, &content)) {
                 Ok(()) => return,
                 Err(error) => draft.feedback = Some(Err(error)),
             },
-            _ => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            FooterAction::PublishFolder => match draft.validated_content().and_then(|content| self.publish_output_folder(ctx, &draft, &content)) {
+                Ok(()) => return,
+                Err(error) => draft.feedback = Some(Err(error)),
+            },
+            FooterAction::None | FooterAction::Cancel => {}
         }
         self.dialog = Dialog::OutputSetup(draft);
+    }
+
+    /// A different modal may have opened while the folder picker or worker was running.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn offer_package_replacement(&mut self) {
+        if matches!(self.dialog, Dialog::None)
+            && let Some(replace) = self.pending_package.take()
+            && self.views.owner(replace.view).is_some()
+            && self.session.history_root_revision() == replace.opening
+        {
+            self.message = Some(replace.error.clone());
+            self.dialog = Dialog::ReplacePackage(replace);
+        }
+    }
+
+    /// Show the refusal returned when `PackageMode::Create` found an existing destination package
+    /// and let the user explicitly confirm `PackageMode::Replace` on the same captured run.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn replace_package_dialog(&mut self, ctx: &Context, replace: Box<ReplacePackage>) {
+        if self.views.owner(replace.view).is_none() || self.session.history_root_revision() != replace.opening {
+            return;
+        }
+        let scope = format!("replace_package:{}", replace.view.0);
+        let idle = !self.fabrication_exports.busy();
+        let mut confirm = false;
+        let mut cancel = false;
+        let closing = shell::dialog_width(ctx, "replace_package", "Replace fabrication package", 460.0, |ui| {
+            ui.label(shell::error(&replace.error));
+            ui.label(format!("Destination: {}", replace.destination.display()));
+            ui.label(shell::dim("Replace exchanges the existing package folder atomically if it belongs to this project, board and recipe."));
+            let tokens = pcbcraft_chrome::Tokens::get();
+            ui.add_space(tokens.space_4);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), tokens.control_height),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let button = ui.add_enabled(idle, controls::action("Replace", true));
+                    pcbcraft_chrome::automation::publish(ui, &button, format!("{scope}:replace"));
+                    if button.clicked() {
+                        confirm = true;
+                    }
+                    if controls::form_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked() {
+                        cancel = true;
+                    }
+                },
+            );
+        });
+        if closing || cancel {
+            return;
+        }
+        if confirm {
+            self.file_notice = None;
+            let root = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
+            match self.fabrication_exports.start_package_replace(ctx, replace.view, replace.opening, replace.destination, replace.run, root) {
+                Ok(()) => self.message = None,
+                Err(error) => self.message = Some(error),
+            }
+            return;
+        }
+        self.dialog = Dialog::ReplacePackage(replace);
     }
 
     /// Store a new or existing recipe through the revision-checked project edit command.
@@ -405,19 +555,106 @@ impl PcbApp {
     }
 
     /// Capture the complete ZIP before handing it to the existing single export slot.
+    /// An unmodified saved recipe runs through the captured recipe path; unsaved drafts use
+    /// their inline configuration directly.
     fn generate_output_zip(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
         if self.fabrication_exports.busy() {
             return Err("Finish the current fabrication export first.".into());
         }
         self.file_notice = None;
-        let archive = self
-            .session
-            .export_fabrication_archive(&json!({"board": draft.board.board, "configuration": content}))
-            .map_err(|error| error.to_string())?;
-        let source = board_outputs::Source { board: draft.board, opening: draft.opening };
+        let saved = draft.saved_recipe(content);
+        let params = match saved {
+            Some(recipe) => json!({"board": draft.board.board, "recipe": recipe}),
+            None => json!({"board": draft.board.board, "configuration": content}),
+        };
+        let archive = self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?;
+        let source = board_outputs::Source { board: draft.board, opening: draft.opening, kind: board_outputs::Kind::Fabrication };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory)?;
         self.message = None;
         Ok(())
+    }
+
+    /// Capture one saved, unmodified recipe run and publish it as an atomic folder through the
+    /// existing single export slot. Unsaved or modified drafts are refused before capture.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn publish_output_folder(&mut self, ctx: &Context, draft: &Draft, content: &Content) -> Result<(), String> {
+        if !board_outputs::package::FOLDER_PUBLICATION_SUPPORTED {
+            return Err(board_outputs::package::UNSUPPORTED_PLATFORM_REASON.into());
+        }
+        if self.fabrication_exports.busy() {
+            return Err("Finish the current fabrication export first.".into());
+        }
+        let recipe = draft.saved_recipe(content).ok_or_else(|| "Save the recipe first.".to_owned())?;
+        self.file_notice = None;
+        let params = json!({"board": draft.board.board, "recipe": recipe});
+        let run = self.session.export_fabrication_recipe(&params).map_err(|error| error.to_string())?;
+        let root = self.files.archive_source(&self.session).map(std::path::Path::to_owned);
+        self.fabrication_exports.start_package(ctx, draft.view, draft.opening, content.file_stem.clone(), run, root)?;
+        self.message = None;
+        Ok(())
+    }
+
+    /// Draw the form's board through `BoardView::assembly_drawing`, the function behind the
+    /// `pcb.export_assembly_drawing` command, with the chosen notes layer, then hand the PDF to
+    /// the export slot. A refusal returns the engine's reason; nothing is saved or edited.
+    fn generate_assembly_drawing(&mut self, ctx: &Context, draft: &Draft) -> Result<(), String> {
+        let board = self.session.project().and_then(|project| project.board_view(draft.board)).ok_or("The board is no longer available.")?;
+        let drawing = board.assembly_drawing(draft.notes).map_err(|error| error.to_string())?;
+        let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
+        self.file_notice = None;
+        self.fabrication_exports.start_file(ctx, board_outputs::Kind::Drawing, drawing.name, drawing.bytes, directory)?;
+        self.message = None;
+        Ok(())
+    }
+}
+
+/// Enable "Publish as folder…" only on Linux for a valid, supported, saved and unmodified recipe
+/// while the export slot is idle. Non-Linux native targets show the stub's own refusal reason;
+/// unsaved or modified recipes ask the user to save first.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn folder_publish_state(
+    platform_supported: bool,
+    valid: bool,
+    supported_recipe: bool,
+    busy: bool,
+    saved_unmodified: bool,
+) -> (bool, Option<&'static str>) {
+    if !platform_supported {
+        return (false, Some(board_outputs::package::UNSUPPORTED_PLATFORM_REASON));
+    }
+    if !saved_unmodified {
+        return (false, Some("Save the recipe first."));
+    }
+    (valid && supported_recipe && !busy, None)
+}
+
+/// A refused `PackageMode::Create` attempt whose destination already holds a package, held until
+/// the user explicitly chooses Replace or Cancel.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(super) struct ReplacePackage {
+    view: ViewId,
+    opening: u64,
+    destination: std::path::PathBuf,
+    run: pcbcraft_engine::board::fabrication::GeneratedRun,
+    error: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReplacePackage {
+    pub(super) fn new(
+        view: ViewId,
+        opening: u64,
+        destination: std::path::PathBuf,
+        run: pcbcraft_engine::board::fabrication::GeneratedRun,
+        error: String,
+    ) -> Self {
+        Self { view, opening, destination, run, error }
+    }
+
+    /// The dialog's Cancel target, reported by `editor.inspect`.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("replace_package:{}:cancel", self.view.0)
     }
 }
