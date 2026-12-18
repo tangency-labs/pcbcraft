@@ -11052,6 +11052,25 @@
             "required": [
               "references"
             ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "profile"
+                  ]
+                },
+                {
+                  "required": [
+                    "references"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "maximum_return_via_distance_nm"
+            ]
           }
         ],
         "properties": {
@@ -11060,6 +11079,11 @@
             "type": "string"
           },
           "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maximum_return_via_distance_nm": {
+            "maximum": 987300000,
             "minimum": 0,
             "type": "integer"
           },
