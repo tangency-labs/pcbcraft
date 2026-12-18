@@ -241,16 +241,22 @@ fn bytes(app: &PcbApp) -> Documents {
     encode_documents(app.session.snapshot().unwrap()).unwrap()
 }
 
-/// The texts the window draws for its fields, table headings and table cells.
+/// The texts the window draws for its fields, table headings and table cells. Reference and
+/// Max skew are drawn only when the draft shows them, as is the Pair skew column.
 fn window_texts(h: &Harness<'_, PcbApp>) -> (Vec<String>, Vec<String>) {
     let edit = window(h);
     let symbol = edit.unit.symbol();
-    let labels = ["Group name", "Compare to", "Reference", "Add net", "Add pair"]
-        .map(str::to_owned)
-        .into_iter()
-        .chain([format!("Tolerance ({symbol})"), format!("Max skew ({symbol})")])
-        .collect();
-    let mut cells: Vec<String> = ["Group", "Status", "Kind", "Member", "Length", "Deviation", "Pair skew"].map(str::to_owned).into_iter().collect();
+    let mut labels: Vec<String> = TOP_LABELS.map(str::to_owned).into_iter().chain([format!("Tolerance ({symbol})"), "Compare to".into()]).collect();
+    if edit.draft.shows_reference() {
+        labels.push("Reference".into());
+    }
+    if edit.draft.has_pair() {
+        labels.push(format!("Max skew ({symbol})"));
+    }
+    let mut cells: Vec<String> = ["Group", "Status", "Kind", "Member", "Length", "Deviation"].map(str::to_owned).into_iter().collect();
+    if edit.draft.has_pair() {
+        cells.push("Pair skew".into());
+    }
     for group in &edit.groups {
         cells.extend([group.name.clone(), status_label(edit.group_report(group.id))]);
     }
@@ -262,13 +268,14 @@ fn window_texts(h: &Harness<'_, PcbApp>) -> (Vec<String>, Vec<String>) {
     (labels, cells)
 }
 
-/// Field labels below the members table, checked with the bottom of the form in view.
-const BOTTOM_LABELS: [&str; 2] = ["Add net", "Add pair"];
+/// Field labels at the top of the group's setup, checked with the name in view; the others
+/// are checked with the pair skew limit in view.
+const TOP_LABELS: [&str; 3] = ["Group name", "Add net", "Add pair"];
 
 /// No drawn field label or table text of the window is elided, and every field label of the
-/// part in view is drawn: the bottom fields when `bottom`, the group's fields otherwise. Table
-/// rows outside the visible part of the form may be left unpainted.
-fn assert_unelided(h: &Harness<'_, PcbApp>, bottom: bool) {
+/// part in view is drawn: the top labels when `top`, the tolerance fields otherwise, or none
+/// when `labels_in_view` is false. Table rows outside the visible part of the form may be unpainted.
+fn assert_unelided(h: &Harness<'_, PcbApp>, top: bool, labels_in_view: bool) {
     let (labels, cells) = window_texts(h);
     let mut drawn = BTreeSet::new();
     for shape in &h.output().shapes {
@@ -279,9 +286,18 @@ fn assert_unelided(h: &Harness<'_, PcbApp>, bottom: bool) {
             drawn.insert(text.galley.job.text.clone());
         }
     }
-    for label in labels.iter().filter(|label| BOTTOM_LABELS.contains(&label.as_str()) == bottom) {
+    if !labels_in_view {
+        return;
+    }
+    for label in labels.iter().filter(|label| TOP_LABELS.contains(&label.as_str()) == top) {
         assert!(drawn.contains(label), "{label} is drawn at {:?}", h.ctx.content_rect().size());
     }
+}
+
+/// Whether `handle` is painted now, without scrolling the form.
+fn painted(h: &mut Harness<'_, PcbApp>, handle: &str) -> bool {
+    let handles = command(h, "ui.handles", json!({"window": 0, "prefix": handle})).unwrap();
+    handles["handles"].as_array().is_some_and(|list| list.iter().any(|item| item["name"] == handle))
 }
 
 /// The create parameters for a group of both pairs and the fifth net.
@@ -291,20 +307,24 @@ fn mipi(fixture: &Fixture) -> Value {
 }
 
 /// The ribbon opens the window; named controls create a group of two pairs and a net through
-/// `matching_groups.create`, and the members table shows the report's length, deviation, skew
-/// and status for each routed member. Remove then deletes the group in one command.
+/// `matching_groups.create`, and the report table shows the report's length, deviation, skew
+/// and status for each routed member. The net choosers, the selected members and the tolerance
+/// are in view when the window opens; Reference stays hidden on the longest-member basis, and
+/// the pair skew limit until a pair is added. Remove then deletes the group in one command.
 #[test]
 fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
     let mut fixture = fixture();
     let expected = mipi(&fixture);
     let h = &mut fixture.h;
     let scope = open(h);
-    // The top section is only as tall as its content, so Members starts in view.
-    assert!(h.query_by_label("MEMBERS").is_some(), "the Members heading is visible without scrolling");
-    // Members sit below the group's fields; `reveal` scrolls each control into view.
-    for control in ["name", "filter", "add_net", "add_pair", "basis", "reference", "tolerance", "skew:enabled", "skew", "remove_member", "discard"] {
-        reveal(h, &format!("{scope}:{control}"));
+    // Picking members and entering a tolerance needs no scrolling.
+    for control in ["name", "filter", "add_net", "add_pair", "remove_member", "tolerance", "basis"] {
+        assert!(painted(h, &format!("{scope}:{control}")), "{control} is in view when the window opens");
     }
+    for control in ["reference", "skew:enabled", "skew"] {
+        assert!(!painted(h, &format!("{scope}:{control}")), "{control} is hidden for a new group of no pairs");
+    }
+    reveal(h, &format!("{scope}:discard"));
     // Apply stays disabled until the draft changes, so the footer is checked through the handle list.
     let footer = command(h, "ui.handles", json!({"window": 0, "prefix": "dialog:matching_groups:"})).unwrap();
     let footer: BTreeSet<&str> = footer["handles"].as_array().unwrap().iter().filter_map(|handle| handle["name"].as_str()).collect();
@@ -317,6 +337,10 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
         click(h, &format!("{scope}:{chooser}"));
         click(h, &format!("{scope}:{chooser}:{id}"));
     }
+    for control in ["skew:enabled", "skew"] {
+        reveal(h, &format!("{scope}:{control}"));
+    }
+    assert!(!painted(h, &format!("{scope}:reference")), "Reference stays hidden on the longest-member basis");
     let unit = window(h).unit;
     type_into(h, &format!("{scope}:tolerance"), &units::edit_label(MM, unit));
     let revision = h.state().session.revision();
@@ -336,12 +360,12 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
 
     let evaluated = report(h).into_iter().find(|group| group["group"] == json!(id)).unwrap();
     assert!(h.query_all_by_label(&status_label(Some(&evaluated))).next().is_some(), "the group list shows {}", evaluated["status"]);
-    reveal(h, &format!("{scope}:remove_member"));
     for row in evaluated["members"].as_array().unwrap() {
         assert_eq!(row["status"], "measured", "every member is routed: {row}");
+        let member: Member = serde_json::from_value(row["member"].clone()).unwrap();
+        reveal(h, &format!("{scope}:report:{}", member_key(&member)));
         let length = units::label(row["length_nm"].as_i64().unwrap(), unit);
         assert!(h.query_all_by_label(&length).next().is_some(), "length {length} is shown for {row}");
-        let member: Member = serde_json::from_value(row["member"].clone()).unwrap();
         let cells = member_cells(window(h).member_name(&member), &member, window(h).member_report(&member), unit);
         assert_eq!(cells[2], length);
         assert_eq!(cells[3], units::label(row["deviation_nm"].as_i64().unwrap(), unit));
@@ -355,9 +379,12 @@ fn ribbon_window_creates_a_group_of_pairs_and_a_net_and_shows_its_report() {
         h.set_size(size);
         h.run();
         reveal(h, &format!("{scope}:name"));
-        assert_unelided(h, false);
-        reveal(h, &format!("{scope}:add_pair"));
-        assert_unelided(h, true);
+        assert_unelided(h, true, true);
+        reveal(h, &format!("{scope}:skew"));
+        assert_unelided(h, false, true);
+        let last = window(h).draft.members.last().copied().unwrap();
+        reveal(h, &format!("{scope}:report:{}", member_key(&last)));
+        assert_unelided(h, false, false);
     }
     h.set_size(egui::vec2(1600., 1000.));
     h.run();
@@ -413,7 +440,8 @@ fn tolerance_and_skew_edits_apply_through_the_command_and_undo_in_one_step() {
 }
 
 /// An edit the engine refuses shows the engine's message in the window and changes nothing:
-/// comparing to the reference member without choosing one.
+/// comparing to the reference member without choosing one. Choosing that basis shows the
+/// Reference chooser, which is hidden until then.
 #[test]
 fn an_engine_refusal_shows_in_the_window_and_changes_nothing() {
     let mut fixture = fixture();
@@ -422,8 +450,10 @@ fn an_engine_refusal_shows_in_the_window_and_changes_nothing() {
     let h = &mut fixture.h;
     let before = bytes(h.state());
     let scope = open(h);
+    assert!(!painted(h, &format!("{scope}:reference")), "Reference is hidden on the longest-member basis");
     click(h, &format!("{scope}:basis"));
     click(h, &format!("{scope}:basis:reference"));
+    reveal(h, &format!("{scope}:reference"));
     let revision = h.state().session.revision();
     click(h, "dialog:matching_groups:primary");
     wait_for_edit(h);
@@ -445,6 +475,29 @@ fn the_reference_marker_follows_the_saved_report() {
     assert_eq!(member_cells("A".into(), &member, Some(&row(true)), unit)[1], "A (reference)");
     assert_eq!(member_cells("A".into(), &member, Some(&row(false)), unit)[1], "A");
     assert_eq!(member_cells("A".into(), &member, None, unit)[1], "A");
+}
+
+/// Reference and pair skew controls follow the draft: Reference shows on the reference basis or
+/// while a reference is named, and going back to Longest member clears it; the skew limit shows
+/// only with a pair member.
+#[test]
+fn reference_and_skew_controls_follow_the_draft() {
+    let unit = units::Unit::Mm;
+    let net = Member::Net { net: Uuid::from_u128(1) };
+    let pair = Member::Pair { pair: Uuid::from_u128(2) };
+    let mut draft = Draft::new(None, unit);
+    draft.members = vec![net];
+    assert!(!draft.shows_reference() && !draft.has_pair(), "a new group of nets shows neither");
+    draft.set_relative(true);
+    assert!(draft.shows_reference());
+    draft.reference = Some(net);
+    draft.set_relative(false);
+    assert_eq!(draft.reference, None, "Longest member clears the reference");
+    assert!(!draft.shows_reference());
+    draft.reference = Some(net);
+    assert!(draft.shows_reference(), "a named reference stays editable on the longest-member basis");
+    draft.members.push(pair);
+    assert!(draft.has_pair());
 }
 
 /// When the board changes under a changed draft, the window is stale and only Discard stays

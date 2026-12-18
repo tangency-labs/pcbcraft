@@ -171,9 +171,12 @@ opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
 Matching groups opens from `toolbar:Checks:Matching Groups` on the PCB Analyze
 tab, or `net_classes:VIEW_ID:matching_groups` in Rules. It exposes
 `matching_groups:VIEW_ID:group:GROUP_ID` rows, `new`, `remove`, `name`,
-`member:MEMBER_KEY` rows, `remove_member`, `filter`, `add_net`, `add_pair`,
-`basis`, `reference`, `tolerance`, `skew:enabled`, `skew` and `discard`, plus
+`filter`, `add_net`, `add_pair`, `member:MEMBER_KEY` rows of the selected
+members, `remove_member`, `tolerance`, `basis`, `reference`, `skew:enabled`,
+`skew`, `discard` and the report's `report:MEMBER_KEY` rows, plus
 `dialog:matching_groups:primary` (Apply) and `dialog:matching_groups:cancel`.
+`reference` is drawn only on the reference basis or while the draft names a
+reference, and `skew:enabled` and `skew` only while the draft lists a pair.
 Member keys are `net:UUID`, `pair:UUID` or
 `path:FOOTPRINT:PAD:FOOTPRINT:PAD`; `add_net:NET_UUID` and `add_pair:PAIR_UUID`
 are the chooser rows, `basis:longest` and `basis:reference` the basis choices,

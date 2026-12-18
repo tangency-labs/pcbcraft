@@ -1,5 +1,5 @@
-//! Revision-bound window for a board's length-matching groups: the group list, each group's
-//! members and tolerance, and the routed-length report beside them. Every edit is one
+//! Revision-bound window for a board's length-matching groups: the group list beside each
+//! group's setup (members, then tolerance), and the routed-length report below them. Every edit is one
 //! `matching_groups.create`, `matching_groups.update` or `matching_groups.remove` command,
 //! prepared on the shared job queue as live MCP prepares it; every length shown comes from
 //! `pcb.matching_group_report`. The window never measures copper.
@@ -82,6 +82,27 @@ impl Draft {
             skew_enabled: group.is_some_and(|group| group.max_pair_skew_nm.is_some()),
             skew: LengthText::new(group.and_then(|group| group.max_pair_skew_nm), unit),
         }
+    }
+
+    /// Whether the draft lists a differential pair; only then does the window show the pair skew
+    /// limit and the report's pair skew column.
+    fn has_pair(&self) -> bool {
+        self.members.iter().any(|member| matches!(member, Member::Pair { .. }))
+    }
+
+    /// Whether the Reference chooser is shown: while comparing to a reference member, or while
+    /// the draft names a reference under the longest-member basis, so it can be cleared.
+    fn shows_reference(&self) -> bool {
+        self.relative || self.reference.is_some()
+    }
+
+    /// Set the tolerance basis. Going back from a reference basis to Longest member clears the
+    /// reference, which that basis does not use, and so hides the Reference chooser again.
+    fn set_relative(&mut self, relative: bool) {
+        if self.relative && !relative {
+            self.reference = None;
+        }
+        self.relative = relative;
     }
 
     /// The complete group this draft would apply under `id`, with members in canonical order.
@@ -406,10 +427,10 @@ struct Actions {
     discard: bool,
 }
 
-/// Draw the group list and the group's fields side by side when there is room, each only as
-/// tall as its content so the Members section follows directly below. Narrow windows stack the
+/// Draw the group list and the group's setup side by side when there is room, each only as
+/// tall as its content so the Report section follows directly below. Narrow windows stack the
 /// two, as [`properties::split`] does. (`ui.columns` inside the form's scroll area left the
-/// rest of the viewport empty above Members.)
+/// rest of the viewport empty above the report.)
 fn top_columns(ui: &mut egui::Ui, mut section: impl FnMut(&mut egui::Ui, usize)) {
     if ui.available_width() < 600. {
         section(ui, 0);
@@ -466,30 +487,72 @@ fn group_list(ui: &mut egui::Ui, edit: &Edit, enabled: bool, dirty: bool, scope:
     });
 }
 
-/// Draw the selected group's own fields: name, tolerance basis, reference, tolerance and
-/// pair skew limit, sharing one label column wide enough for their labels.
-fn group_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str) {
+/// Draw the selected group's setup in the order a group is built: name, the filter and the
+/// choosers that add nets and pairs, the selected members, then the tolerance and Discard
+/// changes, sharing one label column. The tolerance basis defaults to Longest member; the
+/// Reference chooser appears only once a reference basis is chosen or the draft names a
+/// reference, and the pair skew limit only while the draft lists a pair. Discard stays enabled
+/// over a stale snapshot, so a changed draft can be dropped and the window reloaded; only a
+/// queued edit disables it.
+fn group_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, preparing: bool, scope: &str, actions: &mut Actions) {
     let title = if edit.selected.is_some() { "Group" } else { "New group" };
     form::section(ui, title, |ui| {
         ui.add_enabled_ui(enabled, |ui| {
             properties::label_column(ui, ui.available_width() * 0.4, |ui| {
                 properties::named_text(ui, "Group name", &mut edit.draft.name, format!("{scope}:name"));
+                add_members(ui, edit, scope);
+                selected_members(ui, edit, scope);
                 tolerance_fields(ui, edit, scope);
             });
         });
+        let discard = controls::named_button(ui, edit.changed() && !preparing, "Discard changes", format!("{scope}:discard"));
+        actions.discard = discard.clicked();
     });
 }
 
-/// Draw the members across the window's width: the table with the report's values, the
-/// selected row's details, Remove member, the add-member choosers and Discard changes. Over a
-/// changed draft of a saved group, a note says the values are the saved group's. Discard stays
-/// enabled over a stale snapshot, so a changed draft can be dropped and the window reloaded;
-/// only a queued edit disables it.
-fn members_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, preparing: bool, scope: &str, actions: &mut Actions) {
-    form::section(ui, "Members", |ui| {
+/// The draft's members by kind and name, published as `member:<key>` rows, with Remove member
+/// for the selected row. Removing the reference member also clears the reference.
+fn selected_members(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
+    let rows: Vec<form::TableRow> = edit
+        .draft
+        .members
+        .iter()
+        .map(|member| {
+            let name = edit.member_name(member);
+            form::TableRow {
+                name: format!("{} {name}", kind_label(member)),
+                target: member_key(member),
+                cells: vec![kind_label(member).into(), name],
+                selected: edit.member == Some(*member),
+                hover: None,
+            }
+        })
+        .collect();
+    if let Some(index) =
+        form::table(ui, "matching_group_selected", &[("Kind", 0.6), ("Member", 2.)], "No members yet", &rows, &format!("{scope}:member"))
+    {
+        edit.member = edit.draft.members.get(index).copied();
+    }
+    if controls::named_button(ui, edit.member.is_some(), "Remove member", format!("{scope}:remove_member")).clicked()
+        && let Some(member) = edit.member.take()
+    {
+        edit.draft.members.retain(|kept| *kept != member);
+        if edit.draft.reference == Some(member) {
+            edit.draft.reference = None;
+        }
+    }
+}
+
+/// Draw the report across the window's width, below the setup: each member's routed length,
+/// deviation, status and, while the draft lists a pair, the pair's own skew, published as
+/// `report:<key>` rows. Selecting a row selects that member and shows its details below the
+/// table. Over a changed draft of a saved group, a note says the values are the saved group's.
+fn report_section(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, scope: &str) {
+    form::section(ui, "Report", |ui| {
         if edit.changed() && edit.current().is_some() {
             ui.label(shell::dim("Length, deviation, pair skew and status are for the saved group, not these changes."));
         }
+        let pairs = edit.draft.has_pair();
         ui.add_enabled_ui(enabled, |ui| {
             let rows: Vec<form::TableRow> = edit
                 .draft
@@ -498,17 +561,24 @@ fn members_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, preparing: bo
                 .map(|member| {
                     let row = edit.member_report(member);
                     let (_, details) = member_status(row);
+                    let mut cells = member_cells(edit.member_name(member), member, row, edit.unit);
+                    if !pairs {
+                        cells.remove(4);
+                    }
                     form::TableRow {
                         name: format!("{} {}", kind_label(member), edit.member_name(member)),
                         target: member_key(member),
-                        cells: member_cells(edit.member_name(member), member, row, edit.unit),
+                        cells,
                         selected: edit.member == Some(*member),
                         hover: (!details.is_empty()).then(|| details.join("\n")),
                     }
                 })
                 .collect();
-            let columns = [("Kind", 0.6), ("Member", 2.), ("Length", 1.), ("Deviation", 1.), ("Pair skew", 1.), ("Status", 1.)];
-            if let Some(index) = form::table(ui, "matching_group_members", &columns, "No members", &rows, &format!("{scope}:member")) {
+            let mut columns = vec![("Kind", 0.6), ("Member", 2.), ("Length", 1.), ("Deviation", 1.), ("Pair skew", 1.), ("Status", 1.)];
+            if !pairs {
+                columns.remove(4);
+            }
+            if let Some(index) = form::table(ui, "matching_group_members", &columns, "No members", &rows, &format!("{scope}:report")) {
                 edit.member = edit.draft.members.get(index).copied();
             }
             if let Some(member) = edit.member {
@@ -517,20 +587,7 @@ fn members_form(ui: &mut egui::Ui, edit: &mut Edit, enabled: bool, preparing: bo
                     ui.label(shell::dim(detail));
                 }
             }
-            ui.horizontal(|ui| {
-                if controls::named_button(ui, edit.member.is_some(), "Remove member", format!("{scope}:remove_member")).clicked()
-                    && let Some(member) = edit.member.take()
-                {
-                    edit.draft.members.retain(|kept| *kept != member);
-                    if edit.draft.reference == Some(member) {
-                        edit.draft.reference = None;
-                    }
-                }
-            });
-            properties::label_column(ui, ui.available_width() * 0.4, |ui| add_members(ui, edit, scope));
         });
-        let discard = controls::named_button(ui, edit.changed() && !preparing, "Discard changes", format!("{scope}:discard"));
-        actions.discard = discard.clicked();
     });
 }
 
@@ -561,33 +618,40 @@ fn add_members(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
     }
 }
 
-/// Tolerance basis, reference, tolerance length and the optional pair skew limit, in the
-/// display unit. The engine owns which combinations are valid.
+/// Tolerance length, its basis, the reference and the pair skew limit, in the display unit.
+/// The basis defaults to Longest member; Reference appears only when
+/// [`Draft::shows_reference`], and the pair skew limit only when [`Draft::has_pair`]. A hidden
+/// skew limit is kept as stored. The engine owns which combinations are valid.
 fn tolerance_fields(ui: &mut egui::Ui, edit: &mut Edit, scope: &str) {
-    let mut basis = if edit.draft.relative { "reference" } else { "longest" }.to_owned();
-    let options = [("longest", "Longest member".to_owned()), ("reference", "Reference member".to_owned())];
-    properties::named_choice(ui, "Compare to", "matching_basis", &mut basis, &options, &format!("{scope}:basis"));
-    edit.draft.relative = basis == "reference";
-
-    let keys: Vec<(String, String)> = std::iter::once(("none".to_owned(), "None".to_owned()))
-        .chain(edit.draft.members.iter().map(|member| (member_key(member), edit.member_name(member))))
-        .collect();
-    let options: Vec<(&str, String)> = keys.iter().map(|(key, name)| (key.as_str(), name.clone())).collect();
-    let mut reference = edit.draft.reference.as_ref().map_or_else(|| "none".to_owned(), member_key);
-    properties::named_choice(ui, "Reference", "matching_reference", &mut reference, &options, &format!("{scope}:reference"));
-    edit.draft.reference = edit.draft.members.iter().copied().find(|member| member_key(member) == reference);
-
     let symbol = edit.unit.symbol();
     properties::field(ui, &format!("Tolerance ({symbol})"), |ui| {
         let field = form::length_field(ui, &mut edit.draft.tolerance.text, true, "Tolerance");
         automation::publish(ui, &field, format!("{scope}:tolerance"));
     });
-    controls::named_checkbox(ui, &mut edit.draft.skew_enabled, "Limit pair skew", format!("{scope}:skew:enabled"));
-    let enabled = edit.draft.skew_enabled;
-    properties::field(ui, &format!("Max skew ({symbol})"), |ui| {
-        let field = form::length_field(ui, &mut edit.draft.skew.text, enabled, "Max pair skew");
-        automation::publish(ui, &field, format!("{scope}:skew"));
-    });
+
+    let mut basis = if edit.draft.relative { "reference" } else { "longest" }.to_owned();
+    let options = [("longest", "Longest member".to_owned()), ("reference", "Reference member".to_owned())];
+    properties::named_choice(ui, "Compare to", "matching_basis", &mut basis, &options, &format!("{scope}:basis"));
+    edit.draft.set_relative(basis == "reference");
+
+    if edit.draft.shows_reference() {
+        let keys: Vec<(String, String)> = std::iter::once(("none".to_owned(), "None".to_owned()))
+            .chain(edit.draft.members.iter().map(|member| (member_key(member), edit.member_name(member))))
+            .collect();
+        let options: Vec<(&str, String)> = keys.iter().map(|(key, name)| (key.as_str(), name.clone())).collect();
+        let mut reference = edit.draft.reference.as_ref().map_or_else(|| "none".to_owned(), member_key);
+        properties::named_choice(ui, "Reference", "matching_reference", &mut reference, &options, &format!("{scope}:reference"));
+        edit.draft.reference = edit.draft.members.iter().copied().find(|member| member_key(member) == reference);
+    }
+
+    if edit.draft.has_pair() {
+        controls::named_checkbox(ui, &mut edit.draft.skew_enabled, "Limit pair skew", format!("{scope}:skew:enabled"));
+        let enabled = edit.draft.skew_enabled;
+        properties::field(ui, &format!("Max skew ({symbol})"), |ui| {
+            let field = form::length_field(ui, &mut edit.draft.skew.text, enabled, "Max pair skew");
+            automation::publish(ui, &field, format!("{scope}:skew"));
+        });
+    }
 }
 
 impl PcbApp {
@@ -690,10 +754,10 @@ impl PcbApp {
                         if column == 0 {
                             group_list(ui, &edit, enabled, dirty, &scope, &mut actions);
                         } else {
-                            group_form(ui, &mut edit, enabled, &scope);
+                            group_form(ui, &mut edit, enabled, preparing, &scope, &mut actions);
                         }
                     });
-                    members_form(ui, &mut edit, enabled, preparing, &scope, &mut actions);
+                    report_section(ui, &mut edit, enabled, &scope);
                 });
             });
         });

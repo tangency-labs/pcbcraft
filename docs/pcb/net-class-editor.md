@@ -144,31 +144,38 @@ The left side lists the groups with their report status: **Pass**, **Fail** or
 **Incomplete**. Select a group to edit it, or use **New group**. **Remove group**
 removes the group, not its nets or pairs.
 
-For the selected group, enter its name. **Compare to** chooses the tolerance
-basis: **Longest member** (`absolute`) or **Reference member**
-(`relative_to_reference`), and **Reference** chooses that member. **Tolerance**
-and the optional **Max skew** (enabled by **Limit pair skew**) use the display
-length unit; a value can also name its unit, such as `0.5 mm` or `20 mil`. An
-unchanged value keeps its stored nanometres.
+The group's setup sits beside the list, in the order a group is built, so two
+nets can be picked and applied without scrolling. Enter the group's name, then
+add members with **Add net** or **Add pair**; **Filter choices** narrows both
+lists by name or UUID. Both lists leave out the draft's members before they are
+limited to 50 entries. The net list shows active nets that belong to no
+differential pair, so a pair's nets are matched through the pair. The selected
+members are listed below the choosers; select one and use **Remove member** to
+drop it. Signal-path members are listed and can be removed, but are added
+through the [`matching_groups` commands](../formats/matching-groups.md#commands).
 
-The **Members** table across the window shows each member's kind, routed length,
-deviation from the target and, for a pair, its own skew, with a status of
-**Pass**, **Fail**, **Not measured**, **Not judged** or, for members added since
-the last Apply, **Not applied**. The values and the **(reference)** mark are
-those of the saved group, so a changed tolerance, limit or reference shows
-only after Apply; a note above the table says so while the draft differs.
-Hover over a row, or select it, to read what
-failed and the measurement reasons. All values come from
+Below the members, **Tolerance** uses the display length unit; a value can also
+name its unit, such as `0.5 mm` or `20 mil`. An unchanged value keeps its stored
+nanometres. **Compare to** defaults to **Longest member** (`absolute`). Choose
+**Reference member** (`relative_to_reference`) to show **Reference** and pick
+that member; going back to **Longest member** clears the reference and hides
+the chooser again. A group saved with a reference under the longest-member
+basis shows **Reference** so it can be cleared. **Limit pair skew** and **Max
+skew** appear only while the group lists a pair; a limit stored on a group
+without pairs is kept.
+
+The **Report** table below the setup shows each member's kind, routed length,
+deviation from the target, a status of **Pass**, **Fail**, **Not measured**,
+**Not judged** or, for members added since the last Apply, **Not applied**,
+and, while the group lists a pair, each pair's own skew. The values and the
+**(reference)** mark are those of the saved group, so a changed tolerance,
+limit or reference shows only after Apply; a note above the table says so while
+the draft differs. Hover over a row, or select it, to read what failed and the
+measurement reasons. All values come from
 [`pcb.matching_group_report`](../formats/matching-groups.md#evaluating-groups).
 Columns widen to fit their values; a narrow window scrolls the table sideways
-rather than shortening them. Add members with **Add net** or **Add pair**;
-**Filter choices** narrows both lists by name or UUID. Both lists leave out the
-draft's members before they are limited to 50 entries. The net list shows active
-nets that belong to no differential pair, so a pair's nets are matched through
-the pair. Select a member row and use **Remove member** to drop it. Signal-path
-members are listed and can be removed, but are added through the
-[`matching_groups` commands](../formats/matching-groups.md#commands). The window
-does not highlight copper on the canvas.
+rather than shortening them. The window does not highlight copper on the
+canvas.
 
 **Apply** and **Remove group** each run one revision-checked
 `matching_groups.create`, `matching_groups.update` or `matching_groups.remove`
