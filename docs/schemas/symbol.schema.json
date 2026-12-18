@@ -17,6 +17,24 @@
     },
     {
       "$ref": "urn:pcbcraft:schema:symbol:5"
+    },
+    {
+      "$ref": "urn:pcbcraft:schema:symbol:6"
+    },
+    {
+      "$ref": "urn:pcbcraft:schema:symbol:7"
+    },
+    {
+      "$ref": "urn:pcbcraft:schema:symbol:8"
+    },
+    {
+      "$ref": "urn:pcbcraft:schema:symbol:9"
+    },
+    {
+      "$ref": "urn:pcbcraft:schema:symbol:10"
+    },
+    {
+      "$ref": "urn:pcbcraft:schema:symbol:11"
     }
   ]
 }

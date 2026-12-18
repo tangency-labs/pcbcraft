@@ -20,6 +20,13 @@ pub struct Filter {
     pub footprint: bool,
     pub category: Option<Category>,
     pub parameters: Vec<Parameter>,
+    /// Keep only choices whose declared package has this name, ignoring case. A name never
+    /// establishes mapping compatibility or an approved substitution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    /// Keep only orderable choices from this manufacturer, ignoring case.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manufacturer_name: Option<String>,
 }
 impl Filter {
     /// Bound saved preferences and validate field comparisons without requiring source availability.
@@ -29,6 +36,12 @@ impl Filter {
         }
         if let Some(category) = &self.category {
             category.validate()?;
+        }
+        if let Some(name) = &self.package_name {
+            super::check_text("package_name", name, 64)?;
+        }
+        if let Some(name) = &self.manufacturer_name {
+            super::check_text("manufacturer_name", name, 128)?;
         }
         if !self.parameters.is_empty() && self.category.is_none() {
             return Err("Choose a category before adding parameter filters.".into());
@@ -47,10 +60,12 @@ impl Filter {
     }
     /// Report whether the configured filter actually narrows choices.
     pub fn active(&self) -> bool {
-        self.enabled && (self.manufacturer || self.footprint || self.category.is_some())
+        self.enabled
+            && (self.manufacturer || self.footprint || self.category.is_some() || self.package_name.is_some() || self.manufacturer_name.is_some())
     }
-    /// Match the captured choice using canonical data. An orderable part's missing specification
-    /// remains unknown; it never falls back to a generic assumption about that actual product.
+    /// Match the captured choice using canonical data and declared package/manufacturer names. An
+    /// orderable part's missing specification remains unknown; it never falls back to a generic
+    /// assumption about that actual product.
     pub fn matches(&self, selection: &Selection) -> bool {
         if selection.resolved.symbol.as_ref().is_some_and(|s| s.power_terminal().is_some()) {
             return true;
@@ -62,6 +77,18 @@ impl Filter {
             return false;
         }
         if self.footprint && selection.package.as_ref().is_none_or(|id| !selection.resolved.footprints.contains_key(id)) {
+            return false;
+        }
+        // Unknown values never satisfy a set name: no package, an unlisted package ID, no record.
+        if let Some(name) = &self.package_name {
+            let declared = selection.package.as_ref().and_then(|id| selection.resolved.definition.packages.get(id));
+            if declared.is_none_or(|package| !same_name(&package.name, name)) {
+                return false;
+            }
+        }
+        if let Some(name) = &self.manufacturer_name
+            && selection.manufacturer.as_ref().is_none_or(|record| !same_name(&record.manufacturer, name))
+        {
             return false;
         }
         if let Some(category) = &self.category {
@@ -84,6 +111,10 @@ impl Filter {
         }
         true
     }
+}
+/// Whole-name equality ignoring case; both sides are trimmed single-line library text.
+fn same_name(declared: &str, wanted: &str) -> bool {
+    declared.to_lowercase() == wanted.to_lowercase()
 }
 
 #[cfg(test)]
@@ -133,6 +164,7 @@ mod tests {
                     maximum: Value::Quantity { value: "0.11".into(), unit: "Ohm".into() },
                 }),
             }],
+            ..Default::default()
         };
         f.validate().unwrap();
         assert!(f.matches(&part));
@@ -145,6 +177,57 @@ mod tests {
         assert!(!f.matches(&part));
         f.enabled = false;
         assert!(f.matches(&part));
+    }
+    /// Declared package and manufacturer names match whole names ignoring case; a choice with no
+    /// package, an unknown package ID or no manufacturer record never meets a set name.
+    #[test]
+    fn package_and_manufacturer_names_narrow_and_unknown_values_never_match() {
+        let mut part = selection();
+        let mut f = Filter {
+            enabled: true,
+            package_name: Some("0603".into()),
+            manufacturer_name: Some("illustrative MANUFACTURER".into()),
+            ..Default::default()
+        };
+        f.validate().unwrap();
+        assert!(f.active());
+        assert!(f.matches(&part));
+        for other in ["0402", "060", "0603-HD"] {
+            f.package_name = Some(other.into());
+            assert!(!f.matches(&part), "{other}");
+        }
+        f.package_name = Some("0603".into());
+        for other in ["Illustrative", "Other Manufacturer"] {
+            f.manufacturer_name = Some(other.into());
+            assert!(!f.matches(&part), "{other}");
+        }
+        f.manufacturer_name = None;
+        part.package = None;
+        assert!(!f.matches(&part));
+        part.package = Some("unknown".into());
+        assert!(!f.matches(&part));
+        part.package = Some("0603".into());
+        part.manufacturer = None;
+        assert!(f.matches(&part));
+        f.manufacturer_name = Some("Illustrative Manufacturer".into());
+        assert!(!f.matches(&part));
+        f.enabled = false;
+        assert!(f.matches(&part));
+    }
+    /// Names follow the library text rule (trimmed, one line, bounded); old saved filters load
+    /// unchanged and an unset name is not written.
+    #[test]
+    fn name_filters_are_bounded_and_old_saved_filters_still_load() {
+        let long_package = "x".repeat(65);
+        for bad in ["", " 0603", "0603 ", "06\n03", long_package.as_str()] {
+            let f = Filter { package_name: Some(bad.into()), ..Default::default() };
+            assert!(f.validate().is_err(), "{bad:?}");
+        }
+        Filter { package_name: Some("x".repeat(64)), manufacturer_name: Some("y".repeat(128)), ..Default::default() }.validate().unwrap();
+        assert!(Filter { manufacturer_name: Some("y".repeat(129)), ..Default::default() }.validate().is_err());
+        let old: Filter = serde_json::from_str(r#"{"enabled":true,"manufacturer":true}"#).unwrap();
+        assert_eq!(old, Filter { enabled: true, manufacturer: true, ..Default::default() });
+        assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"enabled":true,"manufacturer":true,"footprint":false,"category":null,"parameters":[]}"#);
     }
     /// A category owns the type/unit and optional field meanings; invalid or duplicate rules fail.
     #[test]

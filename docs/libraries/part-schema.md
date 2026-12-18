@@ -27,8 +27,10 @@ while **Edit copy** authors a separate library definition.
 
 | Record | Format | Machine-readable schema |
 | --- | --- | --- |
-| Part definition with descriptive metadata, with or without device supply ranges | `pcbcraft-part/5` | [part-v5.schema.json](../schemas/part-v5.schema.json) |
-| Part definition with device supply ranges only | `pcbcraft-part/4` | [part-v4.schema.json](../schemas/part-v4.schema.json) |
+| Generic part definition with a package 3D model binding | `pcbcraft-part/7` | [part-v7.schema.json](../schemas/part-v7.schema.json) |
+| Current generic part definition | `pcbcraft-part/6` | [part-v6.schema.json](../schemas/part-v6.schema.json) |
+| Historical part definition with descriptive metadata, with or without device supply ranges | `pcbcraft-part/5` | [part-v5.schema.json](../schemas/part-v5.schema.json) |
+| Historical part definition with device supply ranges only | `pcbcraft-part/4` | [part-v4.schema.json](../schemas/part-v4.schema.json) |
 | Part definition | `pcbcraft-part/2` | [part-v2.schema.json](../schemas/part-v2.schema.json) |
 | Retained electrical part definition | `pcbcraft-part/1` | [part-v1.schema.json](../schemas/part-v1.schema.json) |
 | Manufacturer part | `pcbcraft-manufacturer-part/1` | [manufacturer-part-v1.schema.json](../schemas/manufacturer-part-v1.schema.json) |
@@ -38,7 +40,8 @@ while **Edit copy** authors a separate library definition.
 
 The engine reads, validates and deterministically encodes these record kinds.
 Native folder loading, portable bundles, source inspection and search accept
-`parts/*.json`, `categories/*.json` and `manufacturer-parts/*.json`. `library.resolve_part` validates exact
+`parts/*.json`, `categories/*.json`, `manufacturer-parts/*.json` and
+[`models/*.json`](../design/3d-model-records.md). `library.resolve_part` validates exact
 dependencies, typed fixed values and every package map without mutating a
 project. The same source/resolution operations are available through MCP.
 Library sources displays the record kinds and reports unresolved dependencies.
@@ -82,12 +85,15 @@ requires a board-owned instance path; the current schematic-owned placement
 command does not provide that path. Library validity does not imply availability
 in every placement surface.
 
-Existing format-1 records remain readable and retain their symbol requirement,
-format marker, stable ordering and encoding. New authoring starts with format 2
-and selects format 5 as soon as descriptive metadata is added; removing a symbol
-from a retained format-1 definition upgrades the new authored revision to format 2.
-Existing published revisions and project-pinned copies are
-not rewritten. Project selection and manufacturer formats remain unchanged.
+New generic part drafts and published revisions use `pcbcraft-part/6`, including
+after a symbol, rating or descriptive field is removed. While a package has a
+[3D model binding](../design/3d-model-records.md#binding-to-a-package-variant),
+including an explicit `no_body`, the draft uses `pcbcraft-part/7` instead;
+removing the last binding returns it to format 6. Older formats refuse a
+`model` field rather than dropping it. Historical definitions
+remain readable, and existing published and project-pinned revisions retain
+their original format and exact dependency addresses. Manufacturer parts have
+their own schema.
 
 ## Exact references
 
@@ -111,17 +117,17 @@ Adding/removing/refreshing a source invalidates dependency-resolution caches.
 | --- | --- |
 | Common identity fields | `format`, `library`, `id`, `revision`, `name`, `license` |
 | `source` | Required provenance `kind`, `reference`, `locator`; descriptive metadata, never fetched on load |
-| `symbol` | Optional exact symbol reference in format 2; required in format 1, in format 4 and in format 5 when ratings are present. Omit when absent; null and placeholder references are invalid. |
+| `symbol` | Exact symbol reference. Required in formats 1 and 4 and whenever terminal ratings are present. Omit when absent. Null and placeholder references are invalid. |
 | `category` | Optional exact category `definition` and optional `primary_value` field binding |
 | `fixed_parameters` | Optional nonempty map of namespaced field IDs to known typed fixed values; requires `category` |
 | `packages` | Required map of stable variant IDs to package records; an empty map is valid for library and schematic work |
-| `terminal_ratings` | Optional nonempty map in formats 4 and 5; keys are exact logical terminal IDs of the device's symbol, which a rated part must declare. |
-| `description` | Optional one-line summary in format 5 only; 1–512 characters, stored trimmed. |
-| `keywords` | Optional nonempty list in format 5 only; 1–16 tags of 1–64 characters each. |
-| `links` | Optional nonempty list in format 5 only; 1–8 labeled HTTP(S) references, never fetched on load. |
+| `terminal_ratings` | Nonempty map when present in formats 4, 5 and 6. Required in format 4. Its keys are exact logical terminal IDs of the device's symbol, which a rated part must declare. |
+| `description` | Optional trimmed one-line summary of 1–512 characters in formats 5 and 6. |
+| `keywords` | Optional list of 1–16 tags of 1–64 characters each in formats 5 and 6. |
+| `links` | Optional list of 1–8 labeled HTTP(S) references in formats 5 and 6. Loading these records performs no network requests. |
 
-The exact bounds, duplicate rules, format transitions and search behavior of
-the format-5 fields are specified in [descriptive metadata](#descriptive-metadata-and-search).
+The exact bounds, duplicate rules and search behavior of
+the metadata fields are specified in [descriptive metadata](#descriptive-metadata-and-search).
 
 No manufacturer, MPN, stock, price, drawing, terminal geometry or pad geometry
 belongs in this record. The part links the independently versioned definitions.
@@ -133,11 +139,10 @@ zero or guessed defaults.
 
 ## Descriptive metadata and search
 
-`pcbcraft-part/5` adds three optional human-facing fields to a reusable part: a
-one-line `description`, a `keywords` list and a `links` list of labeled HTTP(S)
-references. They help people and catalog search find the definition; they are
-never identity, electrical, geometry or fabrication data. Both the JSON schema
-and the engine enforce these stored bounds:
+Formats 5 and 6 support a one-line `description`, a `keywords` list and a
+`links` list of labeled HTTP(S) references. These fields help people and
+catalog search find the definition. The JSON schema and the engine enforce
+the following bounds.
 
 | Field | Stored form and bounds |
 | --- | --- |
@@ -159,29 +164,6 @@ trimming and case folding is rejected as a duplicate, so `Precision` and
 ` precision ` cannot both be authored. URLs are not deduplicated against labels
 or each other; only labels form link identities.
 
-The declared `format` is authoritative on read; a draft uses this state machine,
-also applied when a publication is prepared:
-
-| Draft content | Chosen format |
-| --- | --- |
-| No ratings, no metadata, no symbol | `pcbcraft-part/2` |
-| No ratings, no metadata, symbol retained from a format-1 record | `pcbcraft-part/1` |
-| At least one terminal rating, no metadata | `pcbcraft-part/4` |
-| At least one of `description`, `keywords`, `links`, with or without ratings | `pcbcraft-part/5` |
-
-A retained format-1 record keeps its encoding only while it is still valid: it
-must have a symbol and carry neither ratings nor metadata. Adding ratings or
-metadata upgrades it, and there is no downgrade back to format 1. Adding any
-metadata to a format-2 or format-4 draft selects format 5; removing all metadata
-deselects it. Removing the last rating from a format-4 draft returns to format
-2, while a format-5 draft with metadata stays format 5. On read, the engine
-enforces the declared header: metadata in formats 1, 2 or 4 is refused, a
-format-5 record with no metadata is refused, ratings in formats 1 or 2 are
-refused, and format 4 needs at least one rating. A rated definition needs an
-exact symbol in either format 4 or 5, with real `power_in` terminals at that
-revision. A format-5 record may therefore carry ratings as well as metadata;
-format 4 stays ratings-only.
-
 `PartDefinition::search_text()` lowercases the description and keywords and
 joins them with spaces. Catalog search trims and lowercases the query and tests
 it as a substring of that text as well as of name, ID, library, manufacturer/MPN
@@ -199,16 +181,65 @@ against the earlier digest is refused. The digest also covers symbol, category
 and package dependencies, as described in [the source
 guide](native-library-sources.md#part-definitions-and-categories).
 
+## Native format requirements
+
+The reader enforces the declared format. Format 1 requires a symbol, and
+formats 1 and 2 exclude ratings and descriptive metadata. Format 4 requires
+at least one terminal rating and excludes descriptive metadata. Format 5
+requires at least one of `description`, `keywords` or `links`. Format 6 makes
+all of these fields optional. In every rated definition the exact symbol must
+declare the rated terminals as `power_in`.
+
+## Package maps
+
 A package has `name`, an exact `footprint`, a `mapping` and optional
 `unconnected_pads`. When a symbol is present, the mapping's keys are its terminal
 IDs and each value is one or more footprint pad identifiers. Every terminal must
 be mapped, and every pad must occur exactly once either in one mapping entry or
-as explicitly unconnected. Without a symbol, `mapping` is empty and
-`unconnected_pads` is omitted. Multiple lands can belong to one terminal, but one pad cannot
+as explicitly unconnected. [`library.check`](native-library-sources.md#check-library-items)
+reports missing assignments and invalid pad coverage but refuses maps that name
+unknown terminals. Without a symbol, `mapping` is empty and `unconnected_pads`
+is omitted; the checker refuses either kind of assignment in that case. Multiple lands can belong to one terminal, but one pad cannot
 belong to two terminals. Identifier spelling is preserved, including `01`, `EP`
 and alphanumeric names. Names, positions and package size codes never establish
 a map. Parts support at most 64 packages; a package maps at most 1,024
 terminals and 1,024 pads, matching the symbol and footprint limits.
+
+For large package maps, `library.review_package_map` (read-only in both the
+engine and MCP) and the part editor's package-map review collect every
+unmapped pad, duplicate pad assignment, unmapped terminal, and unknown pad or
+terminal in natural identifier order (`A2` before
+`A10`, `Y32` before `AA1`), capped at 200 findings with an explicit
+`truncated_count` and `truncated_notice` (`"and N more"`) rather than stopping at the first
+error. A pad listed twice on one terminal is reported as a repeat even when
+another terminal also claims it, a pad listed twice in `unconnected_pads` is
+reported as a repeat even when a terminal also maps it, and an empty map under a symbol without
+terminals is reported as a package-level finding. The command takes either a
+draft `record` or the exact `library`, `definition` and `definition_revision`
+of a loaded part, never both, with an optional `package`; its published
+schema states the two forms as a `oneOf`. Each package's footprint is resolved
+exactly as the package references it: an unavailable footprint revision makes
+the command fail with an invalid-parameters error before any finding is
+collected, and no other revision is substituted. The command therefore never
+reports a footprint mismatch; that finding comes only from the engine's direct
+`Package::review_definitions` call (which the part editor's review uses), when
+it is given a footprint other than the one the package references. The reply is bounded before any
+inventory is built: a draft holds at most 64 packages, as on save, and the
+selected packages together may cost at most 3,072 inventory entries (footprint
+pads, symbol terminals and assigned pad entries, where a terminal row with an
+empty pad list still costs one entry), what one package at the 1,024-pad and
+1,024-terminal limits needs. Every terminal and pad ID in a
+selected package's map may be at most 64 bytes: a longer ID than a valid 1 to
+8 character pin number is still reported as a finding up to that size, and a
+draft with a longer one is refused, so the pad and terminal rows and the
+findings that copy those IDs are bounded in size as well as in number. A review
+of every package over the budget is refused and asks for one `package`, which
+reviews it alone; `package` takes a portable package ID, so when a draft has a
+package key that is not one (such as `BGA`), the refusal asks to rename it as
+save requires first. The 64-byte ID limit and the inventory budget belong to the command: the engine's
+direct `Package::review` calls apply neither, and their findings copy IDs
+of any length. Save-time validation continues to enforce the complete mapping contract
+without changing its existing error messages.
 
 Physical assignments preserve a single-pad string or a multi-pad array per
 terminal, plus optional `unconnected_pads`. Multi-pad/NC assignments require
@@ -248,6 +279,34 @@ error reports the category field ID when preparing a part or manufacturer
 record, applying an instance requirement, or editing an explicitly bound
 primary Value. This uses the category's existing field IDs and units.
 
+### Standard tolerance field
+
+`pcbcraft:tolerance` is the standard tolerance field for passive categories
+such as resistors, capacitors and inductors. Declare it as an optional ratio
+quantity with no default:
+
+```json
+"pcbcraft:tolerance": {
+  "name": "Tolerance",
+  "value_type": {"type": "quantity", "quantity": "ratio", "unit": "1"}
+}
+```
+
+A value is stored as a ratio, so 1% is `{"type": "quantity", "value": "0.01",
+"unit": "1"}`. A part can fix it, an orderable can state it as a specification,
+and a placed part can require it. Older categories without the field load and
+save unchanged, and their parts have no tolerance.
+
+When a placed part's category declares the field, `part.set_fields` takes
+`tolerance` as percent text and stores an at-most requirement (see
+[part commands](../automation/part-commands.md)). The
+component rows from `part.inspect_fields`, project inspection and the [BOM](../manufacturing/bom-and-placement.md#columns)
+show it as a percentage, from the instance requirement or the part's fixed
+value, else from the selected orderable's specification. A new or changed
+tolerance requirement must be above 0% and at most 100%. Percent text in the
+Value, as in `11k 1%`, is still refused; the message names
+`pcbcraft:tolerance`.
+
 ### Device supply range
 
 A reusable device can declare an inclusive `supply_min`, `supply_max`, or both
@@ -285,12 +344,10 @@ shows the device's pinned limits read-only. `library.resolve_part` returns the
 map under `part.terminal_ratings`; placed-part inspection reads it under the
 pinned `part.definition`. This does not yet run an electrical rule check.
 
-Only a part with a nonempty map uses `pcbcraft-part/4`, or `pcbcraft-part/5`
-when it also carries descriptive metadata; either envelope requires the exact
-symbol that owns those terminals. Unrated files without metadata keep formats 1
-or 2. Removing the last range from a format-4 draft returns to format 2; a
-format-5 draft keeps its metadata envelope. Earlier readers refuse formats 4
-and 5 rather than opening a part whose content they cannot represent.
+Current drafts and publications use format 6 with or without a supply range.
+Removing the last range omits the map from the next revision. Historical
+format-4 and format-5 definitions retain their original formats when read
+and pinned.
 
 ## Canonical quantities
 
@@ -338,7 +395,11 @@ Examples include `1 fF`, `1 aF`, `1 PHz` and `1 EHz`; larger values keep exa
 and are rejected without rounding. Zero has no prefix and ratios show the plain decimal.
 Every significant digit is kept and nothing is rounded, so the shown text parses
 back to the same stored value: submitting it unchanged is a no-op. Display never
-changes saved data, MCP output or the component's stored Value text.
+changes saved data or the component's stored Value text, and MCP `value` fields
+keep the canonical form (`0.000001 F`). The schematic symbols and components in
+project inspection, and board footprints, also report `display_value`: the text
+drawn on the sheet, board and fabrication layers (`1 µF`). Free-text values are
+reported unchanged.
 
 `library.parse_quantity` accepts a declared quantity and up to 128 input bytes.
 It recognizes decimal/scientific input, compatible base units and case-sensitive
@@ -358,6 +419,13 @@ Canonical record readers reject noncanonical decimal/unit spellings such as
 `"0.10"`, `"1e-1"` or unit `"mOhm"`. Input normalization is a separate shared
 operation. This prevents two saved records from expressing 0.1 Ω as different
 quantities merely because they were entered or displayed at different scales.
+
+A refused value names its parameter and quotes the canonical spelling to store,
+for example `Fixed parameter vendor:voltage (unit "V"): Quantity value "1.0" is
+not a canonical decimal; write "1"`. `library.check` refuses the part document
+with that reason, `library.load_source` lists it under the source's `problems`,
+and `library.resolve_part` for the part's revision reports it after
+`Unavailable Part <library>/<id> r<revision>:`.
 
 ## Validation and original example
 
@@ -381,13 +449,10 @@ python3 -B -m unittest discover -s scripts -p 'test_library_schemas.py'
 cargo test --locked -p pcbcraft-engine library::parts
 ```
 
-Formats and content revisions remain independent. Future authored fields or
-changed meanings require an explicit schema version and compatibility tests;
-unchanged project/symbol/footprint records retain their existing encodings.
-Format 5 is a new envelope for descriptive metadata rather than a change to
-format 2, so existing formats 1, 2 and 4 records and their project pins keep
-their bytes; readers that predate format 5 refuse it rather than dropping the
-metadata.
+Formats and content revisions remain independent. New field meanings require
+an explicit schema version and compatibility tests. Readers need format-6
+support to open newly authored definitions. Reopening an older project keeps
+the pinned part revisions and their dependency addresses.
 
 ## Manufacturer parts and design requirements
 
@@ -416,6 +481,72 @@ properties form exposes both requirements and manufacturer specifications.
 Editing the ordinary Value of a categorized native instance normalizes its
 explicit primary quantity, while symbol-only instances retain free text.
 
+### Library data in instance fields
+
+Placement and manufacturer changes copy the pinned records into the instance's
+[component fields](../formats/native-project-storage.md#component-fields-and-text-appearance),
+in the same transaction and undo step:
+
+| Instance field | Source |
+| --- | --- |
+| Manufacturer | the orderable's `manufacturer` |
+| Manufacturer part number | its `mpn` |
+| Datasheet | its `datasheet`, when present |
+| Description | the `text` specification whose category field is named "Description" (any case) and whose specification ID sorts first as text, else the generic part's `description` |
+| Custom field named after the category field | each other `text` or `choice` specification |
+
+A generic placement without an orderable fills only Description. Quantity,
+integer and Boolean specifications stay requirements and are not copied. A
+custom field with the same name, ignoring case, is reused and keeps its saved
+sheet appearance. A newly created field has none, so it stays hidden on the
+sheet until shown.
+
+`part.set_selection` fills fields only when the orderable changes, so package
+and requirement edits never bring back a removed field. A field follows the new
+record only while it is absent, empty or still holds the value the previous
+record supplied; the previous value is computed from the previously pinned
+records, with no extra saved state. Text that differs from the previous
+record's value stays, so a typed value equal to it still follows the record. A field the new
+record no longer supplies is removed, with its sheet appearance, only while it
+still holds the previous value; clearing the orderable works the same way.
+Fields are removed before new ones are added, so a swap fits the 64-field limit
+when the net count does. A value or name that would break field validation (length, control characters, a
+duplicate name or the 64-field limit) is skipped without refusing the edit.
+Projects saved before this behaviour are not changed when opened.
+
+### Showing a part number beside a typed value
+
+A categorized part's Value holds its primary quantity, such as `3.3 V` for a
+regulator, and refuses text that isn't that quantity. To show a part number on the
+sheet, use the Manufacturer part number field instead. It doesn't need a
+manufacturer record, and the stored quantity stays unchanged.
+
+In the schematic, select the symbol, fill in **Manufacturer part number** in
+Properties and turn on the visibility checkbox beside it. Leave Value visible to
+show both, or hide Value to show only the part number.
+
+Through MCP, set the field with `part.set_fields`, then show it with
+`schematic.set_symbol_fields`, passing the `revision` from the first reply as
+`expected_revision` (42 here; if the field already had this name and number, the first edit changes
+nothing and the revision stays the same):
+
+```json
+{"edits":[{"component":"component-7","fields":{"manufacturer_part_number":{"name":"Manufacturer part number","value":"TLV75533PDBVR"}}}],"expected_revision":41}
+```
+
+```json
+{"symbol":"symbol-7","field_layout":{"value":{"offset":{"x_nm":0,"y_nm":2540000},"visible":false,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000},"manufacturer_part_number":{"offset":{"x_nm":0,"y_nm":2540000},"visible":true,"show_name":false,"rotation":0,"align":"middle","height_nm":1270000}},"expected_revision":42}
+```
+
+`field_layout` replaces the unit's whole appearance map, so start from the
+symbol's current layout in `inspect_project` and change only these entries.
+This example hides Value and puts the part number in its place. To show both,
+keep the current `value` entry and give the part number an offset of its own, such
+as one grid step further from the body; labels are not moved apart automatically.
+A field newly created from a pinned manufacturer part
+([above](#library-data-in-instance-fields)) starts hidden in the same way and is
+shown with the same edit; an existing field it fills keeps its sheet appearance.
+
 ## Source organization and versioning
 
 `crates/engine/src/library/parts/` owns reusable definitions, categories, values,
@@ -433,7 +564,7 @@ typed values. Category and manufacturer semantics remain engine-owned.
 
 Record `revision` identifies a new immutable item revision. A `format` or schema
 version changes when a parser needs a different structural contract. The app
-release version advances independently and remains 0.1.0. Project format 15
+release version advances independently. Project format 15
 adds part selections to the storage vocabulary. It supports format 14's board
 folders and retains a historical flat layout until ordinary first-save migration.
 Projects without the new data retain their low-level encoding and no-op saves;
