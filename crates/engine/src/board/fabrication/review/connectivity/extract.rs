@@ -1,0 +1,468 @@
+//! Copper connectivity read from the package's own geometry: every copper plot, the board
+//! profile and the drill files, without consulting the board model.
+//!
+//! Each copper layer is the union of its plotted marks, less the non-plated openings drilled or
+//! routed through it, clipped to the board the profile encloses. Its separate islands are the
+//! nodes; a plated hole joins every island its barrel meets, on every layer. A pad named by a
+//! `.P` attribute lies on every island its marks meet; it does not join them, so two pieces of
+//! one pad, or two pads with one name, are connected only through copper or holes. A pad or hole
+//! that only touches an island at its boundary does not meet it.
+
+use super::super::{LayerRole, Mark, Package, gerber::trapezoids};
+use super::{Gap, GapKind, PadKey, contact::Outline};
+use crate::schematic::Point;
+use pcbcraft_geometry::planar::{Operation, Regions};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Profile marks allowed while the board region is built from its closed loops.
+const PROFILE_BUDGET: usize = 1_000_000;
+
+/// The connectivity the package's files describe.
+#[derive(Debug)]
+pub(crate) struct Extracted {
+    /// Each pad name the copper plots use and the connected groups of copper its marks meet,
+    /// sorted and distinct. Equal values mean electrical contact through the plotted copper
+    /// and plated holes; more than one value means the marks with that name are not all
+    /// connected. An empty list means no copper of the pad survived the profile and the
+    /// non-plated openings.
+    pub pads: BTreeMap<PadKey, Vec<usize>>,
+    /// The X2 copper layer numbers the package plots, top first.
+    pub copper_layers: Vec<u8>,
+    pub plated_holes: usize,
+    pub non_plated_holes: usize,
+}
+
+/// A disjoint-set forest over islands, holes and pads.
+struct Groups(Vec<usize>);
+
+impl Groups {
+    /// Add a node in a group of its own and return its index.
+    fn node(&mut self) -> usize {
+        self.0.push(self.0.len());
+        self.0.len() - 1
+    }
+
+    /// The representative of `node`'s group, halving the path on the way.
+    fn find(&mut self, mut node: usize) -> usize {
+        while self.0[node] != node {
+            self.0[node] = self.0[self.0[node]];
+            node = self.0[node];
+        }
+        node
+    }
+
+    /// Merge the groups of `a` and `b`, keeping the smaller representative.
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.find(a), self.find(b));
+        let (low, high) = (a.min(b), a.max(b));
+        self.0[high] = low;
+    }
+}
+
+/// One island of a copper layer with its envelope, for quick rejection, and its indexed
+/// boundary, for exact contact without a Boolean against the whole island.
+pub(super) struct Island {
+    node: usize,
+    material: Regions,
+    bounds: [f64; 4],
+    pub(super) outline: Outline,
+}
+
+impl Island {
+    /// The island of `material` as group node `node`, or `None` for empty material. Fails when
+    /// the kernel cannot report its boundary as lines and arcs.
+    pub(super) fn new(node: usize, material: Regions) -> pcbcraft_geometry::Result<Option<Self>> {
+        let Some(bounds) = material.bounds_nm() else { return Ok(None) };
+        let outline = Outline::new(&material, bounds)?;
+        Ok(Some(Self { node, material, bounds, outline }))
+    }
+
+    /// Whether `point` lies in the island's material: the indexed ray test, or the kernel's
+    /// classification when the point is near the boundary or the ray is ambiguous. `None` on
+    /// the boundary.
+    fn inside(&self, point: [i64; 2]) -> pcbcraft_geometry::Result<Option<bool>> {
+        match self.outline.inside(point.map(|value| value as f64)) {
+            Some(inside) => Ok(Some(inside)),
+            None => self.material.contains(point),
+        }
+    }
+}
+
+/// Extract the connected copper groups of every named pad. The caller has already checked that
+/// the required files are present. Returns a gap of kind `unsupported_geometry` when the profile
+/// is not a set of simple closed loops, two plots claim one copper layer, or the geometry
+/// kernel refuses a shape or an operation. A named pad whose marks meet no island on any layer
+/// has an empty group list.
+pub(crate) fn extract(package: &Package) -> Result<Extracted, Gap> {
+    let unsupported = |message: String| Gap { kind: GapKind::UnsupportedGeometry, message };
+    let geometry = |error: pcbcraft_geometry::GeometryError| unsupported(format!("The copper geometry could not be evaluated: {error}"));
+    let board = board_region(package)?;
+    let mut cuts = Vec::new();
+    let mut non_plated_holes = 0;
+    for layer in package.layers.iter().filter(|layer| layer.role == LayerRole::NonPlatedDrill) {
+        for mark in &layer.marks {
+            cuts.extend(region(mark).map_err(geometry)?);
+            non_plated_holes += 1;
+        }
+    }
+    let cut = if cuts.is_empty() { None } else { Some(Regions::union_all(&cuts).map_err(geometry)?) };
+
+    let mut copper: Vec<_> = package.layers.iter().filter(|layer| layer.copper.is_some()).collect();
+    copper.sort_by_key(|layer| layer.copper);
+    let copper_layers: Vec<u8> = copper.iter().filter_map(|layer| layer.copper).collect();
+    if copper_layers.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(unsupported("Two copper plots claim the same copper layer number.".into()));
+    }
+
+    let mut groups = Groups(Vec::new());
+    let mut layers = Vec::with_capacity(copper.len());
+    let mut pads = BTreeMap::<PadKey, Vec<usize>>::new();
+    for layer in &copper {
+        let shapes = layer.marks.iter().map(region).collect::<Result<Vec<_>, _>>().map_err(geometry)?;
+        let pieces: Vec<Regions> = shapes.iter().flatten().cloned().collect();
+        let mut material = if pieces.is_empty() { Regions::default() } else { Regions::union_all(&pieces).map_err(geometry)? };
+        if let Some(cut) = &cut
+            && !material.is_empty()
+        {
+            material = material.boolean(cut, Operation::Difference).map_err(geometry)?;
+        }
+        if !material.is_empty() {
+            material = material.boolean(&board, Operation::Intersection).map_err(geometry)?;
+        }
+        let mut islands = Vec::new();
+        for material in material.islands() {
+            let node = groups.node();
+            islands.extend(Island::new(node, material).map_err(geometry)?);
+        }
+        // A pad lies on each island its marks meet, without joining them. A layer where its
+        // marks meet none, because clipping or a non-plated opening removed them, adds no copper;
+        // a pad with no copper left on any layer keeps no group and is reported missing.
+        for pad in &layer.pads {
+            if pad.pin.is_empty() {
+                continue;
+            }
+            let mut met = Vec::new();
+            for index in pad.marks.clone() {
+                let (Some(mark), Some(Some(shape))) = (layer.marks.get(index), shapes.get(index)) else { continue };
+                for island in &islands {
+                    if touches(island, mark, shape).map_err(geometry)? {
+                        met.push(island.node);
+                    }
+                }
+            }
+            pads.entry((pad.reference.clone(), pad.pin.clone())).or_default().extend(met);
+        }
+        layers.push(islands);
+    }
+
+    let mut plated_holes = 0;
+    for layer in package.layers.iter().filter(|layer| layer.role == LayerRole::PlatedDrill) {
+        for mark in &layer.marks {
+            plated_holes += 1;
+            let Some(hole) = region(mark).map_err(geometry)? else { continue };
+            let node = groups.node();
+            for island in layers.iter().flatten() {
+                if touches(island, mark, &hole).map_err(geometry)? {
+                    groups.join(node, island.node);
+                }
+            }
+        }
+    }
+    let pads = pads
+        .into_iter()
+        .map(|(key, nodes)| {
+            let mut roots: Vec<usize> = nodes.into_iter().map(|node| groups.find(node)).collect();
+            roots.sort_unstable();
+            roots.dedup();
+            (key, roots)
+        })
+        .collect();
+    Ok(Extracted { pads, copper_layers, plated_holes, non_plated_holes })
+}
+
+/// Whether `shape`, the material of `mark`, shares area with `island`. A shared boundary alone
+/// is not contact.
+///
+/// Disjoint envelopes disprove contact. A stroke (a hole, a round pad or a track) is decided
+/// from the island's indexed boundary: a boundary piece nearer than its radius proves contact,
+/// and with none the stroke's core is wholly inside or outside. For other marks, an envelope
+/// that no boundary piece meets is wholly inside or outside; a probe point of the mark inside
+/// the island proves contact; otherwise the exact intersection decides.
+pub(super) fn touches(island: &Island, mark: &Mark, shape: &Regions) -> pcbcraft_geometry::Result<bool> {
+    let [low, high] = mark.bounds();
+    let envelope = [low.x_nm as f64, low.y_nm as f64, high.x_nm as f64, high.y_nm as f64];
+    if envelope[0] > island.bounds[2] || envelope[2] < island.bounds[0] || envelope[1] > island.bounds[3] || envelope[3] < island.bounds[1] {
+        return Ok(false);
+    }
+    if let Mark::Stroke { ends: [a, b], diameter_nm } = mark
+        && let Some(near) = island.outline.stroke_near([a, b].map(|p| [p.x_nm as f64, p.y_nm as f64]), *diameter_nm as f64 / 2.)
+    {
+        if near {
+            return Ok(true);
+        }
+        if let Some(inside) = island.inside([a.x_nm, a.y_nm])? {
+            return Ok(inside);
+        }
+    }
+    if !island.outline.meets_box(envelope)
+        && let Some(inside) = island.inside([(low.x_nm + high.x_nm) / 2, (low.y_nm + high.y_nm) / 2])?
+    {
+        return Ok(inside);
+    }
+    if let Some(point) = probe(mark)
+        && island.inside(point)? == Some(true)
+    {
+        return Ok(true);
+    }
+    if !island.material.may_intersect_box(envelope)? {
+        return Ok(false);
+    }
+    Ok(!island.material.boolean(shape, Operation::Intersection)?.is_empty())
+}
+
+/// A point inside a mark's material: a stroke's start, a strip's middle, a rectangle's centre or
+/// the vertex mean of a convex polygon. `None` for any other polygon, whose vertex mean may lie
+/// outside it. Only used to prove contact quickly.
+fn probe(mark: &Mark) -> Option<[i64; 2]> {
+    match mark {
+        Mark::Stroke { ends: [a, _], .. } => Some([a.x_nm, a.y_nm]),
+        Mark::Strip { ends: [a, b], .. } => Some([(a.x_nm + b.x_nm) / 2, (a.y_nm + b.y_nm) / 2]),
+        Mark::Rectangle { center, .. } => Some([center.x_nm, center.y_nm]),
+        Mark::Polygon(points) => {
+            let points = distinct(&points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>());
+            if !convex(&points) {
+                return None;
+            }
+            let count = points.len() as i64;
+            let (x, y) = points.iter().fold((0_i64, 0_i64), |(x, y), p| (x + p[0], y + p[1]));
+            Some([x / count, y / count])
+        }
+    }
+}
+
+/// The vertices without consecutive repeats or a closing copy of the first.
+fn distinct(points: &[[i64; 2]]) -> Vec<[i64; 2]> {
+    let mut points = points.to_vec();
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    points
+}
+
+/// Whether distinct vertices bound a convex polygon with area: every turn has the same sense,
+/// straight runs aside, and the outline turns once, so its x and its y directions each reverse
+/// exactly twice. The second condition refuses self-crossing stars, whose turns agree.
+fn convex(points: &[[i64; 2]]) -> bool {
+    let count = points.len();
+    if count < 3 {
+        return false;
+    }
+    let mut sense = 0;
+    for index in 0..count {
+        let [a, b, c] = [points[index], points[(index + 1) % count], points[(index + 2) % count]];
+        let turn = i128::from(b[0] - a[0]) * i128::from(c[1] - b[1]) - i128::from(b[1] - a[1]) * i128::from(c[0] - b[0]);
+        match (sense, turn.signum()) {
+            (_, 0) => {}
+            (0, turn) => sense = turn,
+            (sense, turn) if sense != turn => return false,
+            _ => {}
+        }
+    }
+    let reversals = |axis: usize| {
+        let signs: Vec<i64> =
+            points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| (b[axis] - a[axis]).signum()).filter(|sign| *sign != 0).collect();
+        signs.iter().zip(signs.iter().cycle().skip(1)).filter(|(a, b)| a != b).count()
+    };
+    sense != 0 && reversals(0) == 2 && reversals(1) == 2
+}
+
+/// The material of one plotted mark, or `None` for a mark with no area, such as a collapsed
+/// region. A stroke with equal ends is a circle; otherwise it is a capsule with round caps. A
+/// strip is a rectangle with square ends.
+fn region(mark: &Mark) -> pcbcraft_geometry::Result<Option<Regions>> {
+    let xy = |p: &Point| [p.x_nm, p.y_nm];
+    match mark {
+        Mark::Stroke { ends: [a, b], diameter_nm } if a == b => Regions::circle(xy(a), *diameter_nm).map(Some),
+        Mark::Stroke { ends: [a, b], diameter_nm } => Regions::rounded_core(&[xy(a), xy(b)], *diameter_nm as f64 / 2.).map(Some),
+        Mark::Strip { ends: [a, b], width_nm } => {
+            let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+            let scale = *width_nm as f64 / 2. / dx.hypot(dy);
+            let (nx, ny) = ((-dy * scale).round() as i64, (dx * scale).round() as i64);
+            polygon(&[[a.x_nm + nx, a.y_nm + ny], [b.x_nm + nx, b.y_nm + ny], [b.x_nm - nx, b.y_nm - ny], [a.x_nm - nx, a.y_nm - ny]])
+        }
+        Mark::Rectangle { center, size_nm } => Regions::centered_rectangle(*size_nm)?.place_profile(xy(center)).map(Some).ok_or_else(|| {
+            pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, "rectangle lies outside the supported range")
+        }),
+        Mark::Polygon(points) => polygon(&points.iter().map(xy).collect::<Vec<_>>()),
+    }
+}
+
+/// A polygon from distinct vertices, or `None` when repeated or collinear vertices leave no area.
+fn polygon(points: &[[i64; 2]]) -> pcbcraft_geometry::Result<Option<Regions>> {
+    let points = distinct(points);
+    let doubled_area: i128 = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| i128::from(a[0]) * i128::from(b[1]) - i128::from(b[0]) * i128::from(a[1]))
+        .sum();
+    if points.len() < 3 || doubled_area == 0 {
+        return Ok(None);
+    }
+    Regions::polygon(&points).map(Some)
+}
+
+/// The board the profile encloses: its closed loops under the even-odd rule, so a loop inside
+/// the board is a cut-out and a loop inside a cut-out is board again. Every distinct profile
+/// edge must meet exactly two others at its ends. Profile edges are straight strokes; a stroke
+/// with equal ends adds no edge, and a flash of any other shape, a strip or a region is
+/// unsupported, because the check cannot tell which of its edges is the outline. Loops whose
+/// edges cross or touch, and a loop that encloses no area, are unsupported too.
+fn board_region(package: &Package) -> Result<Regions, Gap> {
+    let unsupported = |message: &str| Gap { kind: GapKind::UnsupportedGeometry, message: message.into() };
+    let geometry = |error: pcbcraft_geometry::GeometryError| Gap {
+        kind: GapKind::UnsupportedGeometry,
+        message: format!("The board profile could not be evaluated: {error}"),
+    };
+    let mut edges = BTreeSet::new();
+    for mark in package.layers.iter().filter(|layer| layer.role == LayerRole::Profile).flat_map(|layer| &layer.marks) {
+        match mark {
+            Mark::Stroke { ends: [a, b], .. } if a != b => {
+                let mut edge = [(a.x_nm, a.y_nm), (b.x_nm, b.y_nm)];
+                edge.sort_unstable();
+                edges.insert(edge);
+            }
+            Mark::Stroke { .. } => {}
+            Mark::Strip { .. } | Mark::Rectangle { .. } | Mark::Polygon(_) => {
+                return Err(unsupported(
+                    "The board profile contains a flash, strip or region rather than outline strokes, so the board's extent is unknown.",
+                ));
+            }
+        }
+    }
+    let mut neighbours = BTreeMap::<(i64, i64), Vec<(i64, i64)>>::new();
+    for [a, b] in &edges {
+        neighbours.entry(*a).or_default().push(*b);
+        neighbours.entry(*b).or_default().push(*a);
+    }
+    if neighbours.is_empty() || neighbours.values().any(|next| next.len() != 2) {
+        return Err(unsupported("The board profile is not a set of separate closed loops, so the board's extent is unknown."));
+    }
+    let mut loops = Vec::new();
+    let mut visited = BTreeSet::new();
+    for &start in neighbours.keys() {
+        if visited.contains(&start) {
+            continue;
+        }
+        // Every vertex has two neighbours, so walking away from where we came from returns to
+        // the start after visiting each vertex of the loop once.
+        let at = |(x_nm, y_nm): (i64, i64)| Point { x_nm, y_nm };
+        visited.insert(start);
+        let mut contour = vec![at(start)];
+        let (mut previous, mut current) = (start, neighbours[&start][0]);
+        while current != start {
+            if !visited.insert(current) {
+                return Err(unsupported("The board profile loops cross or share a corner, so the board's extent is unknown."));
+            }
+            contour.push(at(current));
+            let pair = &neighbours[&current];
+            let next = if pair[0] == previous { pair[1] } else { pair[0] };
+            (previous, current) = (current, next);
+        }
+        contour.push(at(start));
+        loops.push(contour);
+    }
+    match loops_meet(&loops, PROFILE_BUDGET) {
+        Some(false) => {}
+        Some(true) => return Err(unsupported("The board profile loops cross or touch, so the board's extent is unknown.")),
+        None => return Err(unsupported("The board profile has too many overlapping loops to check.")),
+    }
+    // Larger loops first, so each loop's parent material is already in place.
+    let area = |contour: &Vec<Point>| -> i128 {
+        contour
+            .windows(2)
+            .map(|pair| i128::from(pair[0].x_nm) * i128::from(pair[1].y_nm) - i128::from(pair[1].x_nm) * i128::from(pair[0].y_nm))
+            .sum::<i128>()
+            .abs()
+    };
+    loops.sort_by_key(|contour| std::cmp::Reverse(area(contour)));
+    let mut board = Regions::default();
+    for contour in &loops {
+        let mut marks = Vec::new();
+        let mut budget = PROFILE_BUDGET;
+        trapezoids(std::slice::from_ref(contour), &mut marks, &mut budget).map_err(|error| unsupported(error.as_str()))?;
+        let pieces = marks.iter().map(region).collect::<Result<Vec<_>, _>>().map_err(geometry)?.into_iter().flatten().collect::<Vec<_>>();
+        if pieces.is_empty() {
+            return Err(unsupported("A board profile loop encloses no area, so the board's extent is unknown."));
+        }
+        let filled = Regions::union_all(&pieces).map_err(geometry)?;
+        if board.is_empty() {
+            board = filled;
+            continue;
+        }
+        let first = contour[0];
+        board = match board.contains([first.x_nm, first.y_nm]).map_err(geometry)? {
+            Some(true) => board.boolean(&filled, Operation::Difference),
+            Some(false) => board.boolean(&filled, Operation::Union),
+            None => return Err(unsupported("Board profile loops touch, so the board's extent is unknown.")),
+        }
+        .map_err(geometry)?;
+    }
+    Ok(board)
+}
+
+/// Whether an edge of one closed loop shares any point with an edge of another. Loops that
+/// cross along edge interiors share no vertex, so the vertex walk cannot see them. Loops are
+/// swept in order of their envelopes' left edge, so only loops whose envelopes overlap are
+/// compared, and only their edges inside the other's envelope. Each envelope and edge pair
+/// tested is charged to `budget` ([`PROFILE_BUDGET`] for a package); `None` means the budget
+/// ran out before an answer. Each loop repeats its first point at its end.
+pub(super) fn loops_meet(loops: &[Vec<Point>], budget: usize) -> Option<bool> {
+    let bounds = |points: &[Point]| {
+        points.iter().fold([i64::MAX, i64::MAX, i64::MIN, i64::MIN], |b, p| [b[0].min(p.x_nm), b[1].min(p.y_nm), b[2].max(p.x_nm), b[3].max(p.y_nm)])
+    };
+    let overlaps = |a: [i64; 4], b: [i64; 4]| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+    let envelopes: Vec<[i64; 4]> = loops.iter().map(|contour| bounds(contour.as_slice())).collect();
+    let near = |contour: &[Point], envelope: [i64; 4]| -> Vec<[Point; 2]> {
+        contour.windows(2).filter(|edge| overlaps(bounds(edge), envelope)).map(|edge| [edge[0], edge[1]]).collect()
+    };
+    let mut order: Vec<usize> = (0..loops.len()).collect();
+    order.sort_unstable_by_key(|&index| envelopes[index][0]);
+    let mut budget = budget;
+    let mut charge = |cost: usize| {
+        budget = budget.checked_sub(cost)?;
+        Some(())
+    };
+    for (position, &index) in order.iter().enumerate() {
+        // Later loops start at or right of this one; once one starts past its right edge, all do.
+        for &other in order[position + 1..].iter().take_while(|&&other| envelopes[other][0] <= envelopes[index][2]) {
+            charge(1)?;
+            if !overlaps(envelopes[index], envelopes[other]) {
+                continue;
+            }
+            let (edges, others) = (near(loops[index].as_slice(), envelopes[other]), near(loops[other].as_slice(), envelopes[index]));
+            // Saturating, so a cost past `usize` on 32-bit targets still exceeds the budget.
+            charge(loops[index].len().saturating_add(loops[other].len()).saturating_add(edges.len().saturating_mul(others.len())))?;
+            if edges.iter().any(|edge| others.iter().any(|candidate| segments_meet(*edge, *candidate))) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Whether the closed segments `[a, b]` and `[c, d]` share any point, including an end on the
+/// other segment or a collinear overlap. Exact in integer nanometres.
+fn segments_meet([a, b]: [Point; 2], [c, d]: [Point; 2]) -> bool {
+    let turn = |o: Point, p: Point, q: Point| {
+        (i128::from(p.x_nm - o.x_nm) * i128::from(q.y_nm - o.y_nm) - i128::from(p.y_nm - o.y_nm) * i128::from(q.x_nm - o.x_nm)).signum()
+    };
+    let within = |p: Point, q: Point, r: Point| {
+        p.x_nm.min(q.x_nm) <= r.x_nm && r.x_nm <= p.x_nm.max(q.x_nm) && p.y_nm.min(q.y_nm) <= r.y_nm && r.y_nm <= p.y_nm.max(q.y_nm)
+    };
+    let (d1, d2, d3, d4) = (turn(c, d, a), turn(c, d, b), turn(a, b, c), turn(a, b, d));
+    if d1 * d2 < 0 && d3 * d4 < 0 {
+        return true;
+    }
+    (d1 == 0 && within(c, d, a)) || (d2 == 0 && within(c, d, b)) || (d3 == 0 && within(a, b, c)) || (d4 == 0 && within(a, b, d))
+}

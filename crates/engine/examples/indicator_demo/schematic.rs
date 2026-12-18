@@ -6,6 +6,7 @@ use std::error::Error;
 /// The 3.3 V supply and ground symbols are ordinary excluded-from-board power components.
 pub(super) fn build() -> Result<Demo, Box<dyn Error>> {
     let mut demo = Demo::new("Dual LED · transistor flasher")?;
+    super::demo_support::models::install(&mut demo.session, "dual-led")?;
     demo.place("J1", "basic-components", "connector", "3.3 V input", (-48, -15, 0, true))?;
     demo.place("J2", "basic-components", "connector", "Collector probes", (38, -15, 0, false))?;
     for (r, d, q, x, mirrored, color) in [("R1", "D1", "Q1", -20, true, "Green"), ("R2", "D2", "Q2", 20, false, "Amber")] {

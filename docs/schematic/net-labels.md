@@ -26,13 +26,14 @@ moves the complete label; cancellation leaves the document unchanged.
 
 [![Place net label form with Net name, Scope, Rotation, and Place controls.](../book/images/label-form.png)](../book/images/label-form.png)
 
-A text label or a definition-declared power terminal connects exact coincident
-pins and every wire segment through its anchor, so either contact at a crossing
-joins all routes there. Wire legs referencing the same electrical endpoint, such
-as a junction or symbol terminal, also connect without a named contact; a geometric
-crossing alone creates no connection.
-Connected label movement retains touching wires, with fixed pins connected by
-a wire leg. Local names join only within their sheet, including hierarchical
+A local or global text label, or a definition-declared power terminal, connects
+exact coincident pins and every wire segment through its anchor, so either contact
+at a crossing joins all routes there. A [bus label](#buses) is not a contact.
+Wire legs referencing the same electrical endpoint, such as a junction or symbol
+terminal, also connect without a named contact; a geometric crossing alone creates
+no connection.
+Connected movement of a local or global label retains touching wires, with fixed
+pins connected by a wire leg. Local names join only within their sheet, including hierarchical
 interfaces. Global labels and definition-declared power terminals join matching
 global names across sheets. Names are case-sensitive, so GND and gnd are distinct.
 A local label joins that connection when a matching global name exists on its sheet.
@@ -41,6 +42,126 @@ The Browser, Net Inspector, Rules chooser and PCB annotations use the same
 readable names. A net with authored names uses the UTF-8 bytewise smallest name;
 inspection retains all aliases. This presentation choice does not resolve an
 electrical conflict or change which labels connect.
+
+### Removing the last label
+
+A net is named only by its labels, hierarchical labels and power symbols; there
+is no separate stored net name. When an edit leaves a wired net with none of
+them, the net keeps its connections and falls back to its
+[generated name](#generated-names-and-copper-labels). To keep a name on a net
+that is joined by wires, leave at least one label on it.
+
+The edit is not refused. Its reply carries `net_names_lost`, one record per net
+left unnamed: the old display name `net`, its authored `names`, its persistent
+`id`, the generated `new_net`, the continuing net's `new_id` and a `message`.
+The editor shows the message as a warning in the status bar, without a dialog,
+until the next edit, Undo or Redo. It does so for its own edits and for edits
+made through live MCP or the Assistant. Deleting or moving a text or hierarchical label, deleting a
+power symbol or a selection, moving a symbol or selection off its wires, and Cut report it. A `dry_run` of
+`schematic.delete_net_label` or `schematic.set_net_label` includes the same
+records. Nothing is reported when another label keeps one of the net's names, when
+the net is renamed, or when no two of its pins stay connected. Whether `new_id`
+equals `id` follows the [net identity](../design/net-identity.md) continuation rule.
+
+## Global label shapes
+
+A global label can show which way its signal goes. Its optional shape is
+`input`, `output`, `bidirectional`, `tri_state` or `passive`, the same five
+words as hierarchical label directions. An input tag points at its anchor and
+has a notched far end, like an arrow's tail. An output tag points away from the
+anchor and a bidirectional tag points both ways. A tri-state
+tag adds a bar across its inner end, and a passive tag is square. A global label
+without a shape keeps the plain tag that points at its anchor. Every shape takes
+the same space, so changing it moves nothing. The canvas and the schematic PDF
+draw the same outline.
+
+The shape is drawing only: it never changes which labels connect, and ERC does
+not check it. Local and bus labels have no shape. KiCad import keeps the shape
+of each global label. Set it with `shape` on `schematic.place_net_label` or
+`schematic.set_net_label`, or clear it with `"shape": null`. An edit that leaves
+`shape` out keeps the label's shape while it stays global; a label made local
+loses its shape. The label form does not edit the shape yet.
+
+## Buses
+
+A bus label names a range of signals with one label. Choose **Bus** as the
+label's scope and write the name as `PREFIX[FIRST..LAST]`: `D[0..7]` stands for
+the members D0, D1 … D7, and `ADDR[15..0]` lists ADDR15 down to ADDR0 in that order.
+The prefix cannot contain brackets, whitespace or control characters and cannot
+end in a digit, so `A1[0..3]` is refused rather than confused with `A[10..13]`.
+Indices run from 0 to 9999 without leading zeros, and one bus holds 2 to 64
+members. The label form explains a refused name before placement starts.
+
+Each member joins the net of the same name on the bus label's sheet: place
+ordinary local labels D0 … D7 on the pins, and the bus groups them. A bus label
+is drawn as its name over a short heavy stroke. It makes no contact of its own,
+touches no pin and cannot end a wire, and it creates no net named `D[0..7]`:
+adding a bus adds no net to the export. A member with no matching name on the
+sheet creates no net either. Renaming the bus to `D[0..3]` shrinks
+its members; D4 … D7 keep their own nets. A local or global label whose text is
+`D[0..7]` stays one ordinary net with that literal name.
+An ordinary label touching a pin, wire, or another contact cannot become a bus,
+even if the edit also moves it. Its anchor makes an electrical connection, even
+inside a wire segment.
+
+Whole-project inspection includes each bus label's name and range.
+`schematic.inspect_bus_members` takes its `id` and the sheet UUID when the
+project has multiple sheets. It returns the label's members in range order,
+with the net each one joins on that sheet. A member has a `null` net when no
+ordinary label, hierarchical label or power symbol of that name exists there.
+
+### Bus wires and entries
+
+**Bus** in the Connect group draws a bus: a heavy line with horizontal and
+vertical legs on the grid. Click a start point, then each corner; a click off
+both axes adds a horizontal-first corner. Click the last point again, press
+Enter, or click on another bus or a bus label to finish. Backspace removes the
+last point and Escape drops the chain, then leaves the tool. Buses join each
+other where the end of one lies on another, and a bus label whose anchor lies on
+a bus names every bus joined to it.
+
+**Bus entry** places a 45° stub from a point on a bus to a wire end two grid
+steps away on each axis. R turns the next entry a quarter turn, and X and Y
+mirror it. An entry's wire end is an ordinary place to end a wire: a wire that
+ends there is not a dangling wire. Click a placed bus or entry to select it,
+drag it to move it, press Delete to remove it, and R, X or Y (or Rotate, Mirror X
+and Mirror Y in the Modify group) to turn an entry. An entry's wire end cannot be
+placed on a wire end marked no-connect; remove the mark first.
+
+A bus never merges nets and never connects to a pin, wire, junction or label.
+Each entry reaches the member whose net its wire is on, so name the wire with an
+ordinary label such as D3, as for a bus label alone. Inspection and the
+electrical rules check report what does not fit:
+
+| Rule | Severity | Meaning |
+|---|---|---|
+| `bus_unnamed` | warning | No bus label lies on the bus. Its entries are not checked. |
+| `bus_label_conflict` | error | Bus labels on one bus name different members. |
+| `bus_entry_unlabeled` | error | The entry's wire has no name. |
+| `bus_entry_not_member` | error | The wire's name is not a member of the bus, for example after the bus label is renamed. |
+| `bus_entry_ambiguous` | error | The wire's net carries several members of the bus. |
+| `bus_entry_unconnected` | warning | Nothing touches the entry's wire end. |
+| `bus_entry_off_bus` | error | The entry's bus end is not on a bus. |
+| `bus_entry_several_buses` | error | The entry's bus end touches buses that are not joined. |
+| `bus_entry_several_nets` | error | The entry's wire end touches several nets, such as two wires crossing without a junction. |
+
+Labels that list the same members in another order agree. Open bus ends and
+open entry ends show the dangling-end mark.
+
+`schematic.draw_bus` takes `points`; `schematic.set_bus` replaces a bus's points
+and `schematic.delete_bus` removes it. `schematic.place_bus_entry` takes the bus
+point (`x_nm`, `y_nm`) and a `direction` (`up_right`, `down_right`, `down_left`
+or `up_left`, on the sheet's Y-down axis); `schematic.set_bus_entry` moves or
+turns one and `schematic.delete_bus_entry` removes it. Each takes the sheet,
+`expected_revision` and `dry_run`, and is one undo step. `schematic.inspect_buses`
+returns the sheet's buses, entries, bus groups with their labels and members,
+and each entry's `status`, `member` and the names involved. Whole-project
+inspection lists `buses`, and `bus_entries` with each entry's status.
+
+Not yet supported: taps from one bus to another bus, buses passed through
+hierarchical labels and sheet pins, and bus groups such as `{SDA SCL}`. Buses
+and entries are also not part of the shared item selection yet, so box
+selection, group moves, copy and paste, and Move to New Sheet leave them out.
 
 ## Generated names and copper labels
 
@@ -102,26 +223,39 @@ for power definitions. Optional `value` overrides the initial Value. Standard
 component field, movement, deletion and history commands apply to these instances.
 The definition's `behavior` explicitly identifies the globally named terminal.
 
-`schematic.place_net_label` creates text labels with `name`, `style` (`local` or
-`global`), `x_nm`, `y_nm`, optional quarter-turn `rotation`, optional `text` and
-`expected_revision`. `schematic.set_net_label` accepts the same properties plus
+`schematic.place_net_label` creates text labels with `name`, `style` (`local`,
+`global` or `bus`), `x_nm`, `y_nm`, optional quarter-turn `rotation`, optional `text`,
+optional [`shape`](#global-label-shapes) and `expected_revision`. `schematic.set_net_label` accepts the same properties plus
 `id`; `keep_connected: true` retains physical contacts when moving. The GUI uses
 connected movement. Optional `auto_heal` controls route cleanup and defaults on.
 The `text` layout uses the existing visibility, offset, size, alignment and angle
 vocabulary; omitting it preserves an existing appearance. `schematic.delete_net_label`
 removes the label and directly attached wires in one undoable transaction.
+Each of the three accepts `dry_run: true`: the edit is validated, nothing changes,
+and the reply lists every native document the edit would change, before and after,
+with any new identities marked provisional.
 
 Supply the sheet UUID when more than one sheet exists. Inspect `net_labels` for
-text-label records and endpoints such as `{"net_label":"net-label-7"}`. Power
+text-label records and endpoints such as `{"net_label":"net-label-7"}`.
+Bus labels have no electrical endpoint. Power
 instances instead have ordinary symbol/component IDs and terminal endpoints.
 Both the live editor and headless MCP use these same schemas and transactions.
 
 ## Storage and limits
 
 Each sheet supports 256 text labels, with names of 1–200 characters without
-surrounding whitespace or control characters. Named labels require at least sheet
-format 3. Symbol field layouts select format 4, including the defaults of a bundled
-GND symbol on the same sheet; an explicit label text layout selects format 5.
+surrounding whitespace or control characters. The native writer uses
+[sheet format 10](../formats/native-project-storage.md#current-sheet-records),
+or format 11 when the sheet has parent pin positions. Among historical formats, named
+labels require sheet/3 or later, symbol field layouts require sheet/4 or later,
+and explicit label text layouts require sheet/5 or later. A bus label is an
+optional `"style": "bus"` record in the same net-label array. It does not change
+the written format or the normal migration from older sheets. Builds without
+bus-label support refuse the record. Buses and bus entries are optional
+`buses` and `bus_entries` arrays, written one record per line only when a sheet
+has them; such a sheet is saved as sheet format 15 (17 with a locked wire, 19 with a drawing, 20 with a drawing and a locked wire) and other sheets keep their
+format. A sheet holds at most 256 buses of up to 66 points and 512 entries.
+Builds without bus support refuse a sheet holding them as a newer format.
 Power uses the normal component budget
 and project-pinned native definitions, including offline reopening and Home
 previews. The former `power`, `power_bar` and `ground` net-label styles and their

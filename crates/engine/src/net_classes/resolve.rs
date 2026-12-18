@@ -1,5 +1,5 @@
 //! Deterministic intersection of dimensional requirements and explicit preference conflicts.
-use super::{MAX_CLASSES, Property, Rules};
+use super::{Definition, MAX_CLASSES, Property, Rules, Thermal};
 use crate::{CommandError, Project, board::view::BoardTarget};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,6 +58,105 @@ pub struct Resolution {
     pub values: BTreeMap<Property, Option<i64>>,
     pub contributions: BTreeMap<Property, Vec<Contribution>>,
     pub conflicts: Vec<Conflict>,
+    /// Class thermal intent for pads joining a zone of a net with these classes. Omitted when
+    /// no class in the set has thermal settings, so dimensional results keep their shape.
+    #[serde(skip_serializing_if = "ThermalResolution::is_empty")]
+    pub thermal: ThermalResolution,
+}
+
+/// One zone-connection setting a class can author.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalSetting {
+    Connection,
+    ThermalGapNm,
+    SpokeWidthNm,
+}
+
+impl ThermalSetting {
+    /// Stable vocabulary order, shared by inspection and the editors.
+    pub const ALL: [Self; 3] = [Self::Connection, Self::ThermalGapNm, Self::SpokeWidthNm];
+
+    /// Exact JSON field name, shared with the zone's own settings.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Connection => "connection",
+            Self::ThermalGapNm => "thermal_gap_nm",
+            Self::SpokeWidthNm => "spoke_width_nm",
+        }
+    }
+
+    /// Whether `thermal` holds an opinion on this setting.
+    pub fn authored_in(self, thermal: &Thermal) -> bool {
+        match self {
+            Self::Connection => thermal.connection.is_some(),
+            Self::ThermalGapNm => thermal.thermal_gap_nm.is_some(),
+            Self::SpokeWidthNm => thermal.spoke_width_nm.is_some(),
+        }
+    }
+}
+
+/// One class's complete thermal intent, qualified by its definition revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ThermalContribution {
+    pub rule: Uuid,
+    pub revision: u32,
+    pub thermal: Thermal,
+}
+
+/// Equal-precedence class thermal intent. Classes have no order among themselves: a setting
+/// on which every authoring class agrees resolves to that value, and a setting on which they
+/// differ is listed in `conflicts` and left out of `values`. A setting absent from `values`
+/// falls back to the zone's own setting; pad and footprint overrides outrank both.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ThermalResolution {
+    pub values: Thermal,
+    pub contributions: Vec<ThermalContribution>,
+    pub conflicts: Vec<ThermalSetting>,
+}
+
+impl ThermalResolution {
+    /// No class in the set has thermal settings.
+    pub fn is_empty(&self) -> bool {
+        self.contributions.is_empty()
+    }
+
+    /// Classes authoring `setting`, in class UUID order, whether or not they agree.
+    pub fn sources(&self, setting: ThermalSetting) -> impl Iterator<Item = &ThermalContribution> + '_ {
+        self.contributions.iter().filter(move |contribution| setting.authored_in(&contribution.thermal))
+    }
+
+    /// Resolve definitions already sorted and deduplicated by UUID. Agreement keeps the shared
+    /// value; disagreement leaves the setting unresolved and records a conflict.
+    pub(crate) fn resolve<'a>(definitions: impl IntoIterator<Item = &'a Definition>) -> Self {
+        let contributions: Vec<_> = definitions
+            .into_iter()
+            .filter(|class| !class.thermal.is_empty())
+            .map(|class| ThermalContribution { rule: class.id, revision: class.revision, thermal: class.thermal })
+            .collect();
+        let mut conflicts = Vec::new();
+        /// Keep one value when every authoring class agrees; otherwise record a conflict.
+        fn agree<T: PartialEq + Copy>(values: impl Iterator<Item = T>, setting: ThermalSetting, conflicts: &mut Vec<ThermalSetting>) -> Option<T> {
+            let mut agreed = None;
+            for value in values {
+                match agreed {
+                    None => agreed = Some(value),
+                    Some(previous) if previous == value => {}
+                    Some(_) => {
+                        conflicts.push(setting);
+                        return None;
+                    }
+                }
+            }
+            agreed
+        }
+        let values = Thermal {
+            connection: agree(contributions.iter().filter_map(|c| c.thermal.connection), ThermalSetting::Connection, &mut conflicts),
+            thermal_gap_nm: agree(contributions.iter().filter_map(|c| c.thermal.thermal_gap_nm), ThermalSetting::ThermalGapNm, &mut conflicts),
+            spoke_width_nm: agree(contributions.iter().filter_map(|c| c.thermal.spoke_width_nm), ThermalSetting::SpokeWidthNm, &mut conflicts),
+        };
+        Self { values, contributions, conflicts }
+    }
 }
 
 /// Symmetric pair spacing with independent per-object dimensional resolutions. Different route
@@ -175,6 +274,20 @@ fn preferred_value(contributions: &[Contribution]) -> Option<i64> {
 }
 
 impl Project {
+    /// Resolve only the thermal intent of explicit class IDs, without board defaults or
+    /// dimensional work. Unknown IDs are errors and repeated IDs count once.
+    pub fn resolve_class_thermal(&self, classes: &[Uuid]) -> Result<ThermalResolution, CommandError> {
+        if classes.len() > MAX_CLASSES {
+            return Err(CommandError::InvalidParams("Too many explicit class IDs.".into()));
+        }
+        let classes: BTreeSet<_> = classes.iter().copied().collect();
+        let definitions = classes
+            .iter()
+            .map(|id| self.net_classes.get(*id).ok_or_else(|| CommandError::NotFound(format!("Unknown net class {id}."))))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ThermalResolution::resolve(definitions))
+    }
+
     /// Resolve explicit class IDs with built-ins or an explicitly addressed board's defaults.
     /// Classes tighten hard bounds; equally specific differing preferences are conflicts. Board
     /// defaults replace built-ins as in #242, but cannot weaken class limits. Unknown/foreign IDs
@@ -214,6 +327,7 @@ impl Project {
             values: BTreeMap::new(),
             contributions: BTreeMap::new(),
             conflicts: Vec::new(),
+            thermal: ThermalResolution::resolve(definitions.iter().copied()),
         };
         for property in Property::ALL {
             let base = property.value(&defaults);

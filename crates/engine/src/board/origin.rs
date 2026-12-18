@@ -99,6 +99,8 @@ pub enum Source {
     Board { origin: Uuid },
     /// An explicit origin chosen for one fabrication run.
     OutputSetup,
+    /// An explicit origin saved on an output recipe, qualified by its UUID.
+    Recipe { recipe: Uuid },
 }
 
 /// The origin an output used: what it is attached to, where that is, and the axis convention.
@@ -143,6 +145,12 @@ impl Frame {
     /// rounding: the same shift and Y flip as [`Self::to_output`].
     pub fn to_output_nm(self, [x, y]: [f64; 2]) -> [f64; 2] {
         [x - self.origin.x_nm as f64, self.origin.y_nm as f64 - y]
+    }
+
+    /// Express an analytic output point, in fractional nanometres, in board coordinates: the
+    /// inverse of [`Self::to_output_nm`], used to locate a refused output feature on the board.
+    pub fn to_board_nm(self, [x, y]: [f64; 2]) -> [f64; 2] {
+        [x + self.origin.x_nm as f64, self.origin.y_nm as f64 - y]
     }
 
     /// Express a footprint placement in output terms. Top-side placements keep the output X

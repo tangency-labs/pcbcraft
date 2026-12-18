@@ -91,8 +91,10 @@ impl Walker<'_> {
                 continue;
             }
             super::super::search::yield_unit().await;
-            let clearance = self.query.membership_clearance(&self.route_nets, &object.intended_nets);
-            let Some(hull) = Hull::grown(&object.contour.core, object.contour.radius + self.half + clearance as f64 + MARGIN_NM, self.posture) else {
+            let clearance = self.query.obstacle_clearance(&self.route_nets, object);
+            let Some(hull) =
+                Hull::grown(&object.contour.routing_hull_vertices(), object.contour.radius + self.half + clearance as f64 + MARGIN_NM, self.posture)
+            else {
                 continue;
             };
             let mut local = BTreeMap::<i128, Band>::new();
