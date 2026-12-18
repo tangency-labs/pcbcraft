@@ -220,7 +220,10 @@ mod tests {
     fn capacity_check_enforces_exact_component_and_net_bounds() {
         assert_eq!(check_capacity(crate::MAX_SYMBOLS, crate::MAX_SYMBOLS, super::super::MAX_BASELINE_NETS, super::super::MAX_BASELINE_NETS), Ok(()));
         let part_one = check_capacity(crate::MAX_SYMBOLS + 1, crate::MAX_SYMBOLS, 0, super::super::MAX_BASELINE_NETS).unwrap_err();
-        assert!(part_one.contains("4097 parts") && part_one.contains("Include at least 1 pending part removal or defer 1 part addition"), "{part_one}");
+        assert!(
+            part_one.contains("4097 parts") && part_one.contains("Include at least 1 pending part removal or defer 1 part addition"),
+            "{part_one}"
+        );
         let part_many = check_capacity(crate::MAX_SYMBOLS + 3, crate::MAX_SYMBOLS, 0, super::super::MAX_BASELINE_NETS).unwrap_err();
         assert!(
             part_many.contains("4099 parts") && part_many.contains("Include at least 3 pending part removals or defer 3 part additions"),
