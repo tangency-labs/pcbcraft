@@ -140,6 +140,17 @@ fn a_pad_fans_out_beside_a_circular_track() {
     let b = board(&curved);
     run(&mut curved, crate::board::arc::SET_ARCS, json!({"board":b,"arcs":[arc]}));
     let arcs = view(&curved).arc_tracks().to_vec();
+    let mut signal = Session::default();
+    signal.open_snapshot(curved.snapshot().unwrap());
+    let mut params = json!({"board":b,"pads":[{"footprint":footprints[0],"pad":"2"}],"direction":"right","dry_run":true});
+    let preview = run(&mut signal, ESCAPE_PADS, params.clone());
+    assert_eq!(preview["escape"]["refused"], json!([]), "{preview}");
+    assert!(view(&signal).tracks().is_empty());
+    params["dry_run"] = json!(false);
+    let applied = run(&mut signal, ESCAPE_PADS, params);
+    assert_eq!(applied["escape"]["escaped"][0]["endpoint"], preview["escape"]["escaped"][0]["endpoint"]);
+    assert_eq!(view(&signal).tracks().len(), 1);
+    assert_eq!(view(&signal).arc_tracks(), arcs);
     for s in [&mut straight, &mut curved] {
         let b = board(s);
         let reply = run(s, FANOUT_PADS, json!({"board":b,"pads":[{"footprint":footprints[0],"pad":"2"}]}));
@@ -583,6 +594,39 @@ fn escape_pads_only_requires_via_rules_for_dogbones() {
     params["direction"] = json!("left");
     let report = run(&mut s, ESCAPE_PADS, params);
     assert_eq!(report["escape"]["refused"][0]["reason"], "net_class", "{report}");
+}
+
+/// Leave exactly enough native bytes for the first selected route. The next one
+/// must get a pad-specific refusal rather than fail the whole copper edit.
+#[test]
+fn escape_pads_reserves_native_bytes_in_order() {
+    use crate::persistence::{MAX_DOCUMENT_BYTES, encode_documents};
+    let (mut s, footprints) = decoupling_board();
+    let path = s.project().unwrap().board_document_path().unwrap();
+    let bytes = |s: &Session| encode_documents(s.snapshot().unwrap()).unwrap()[&path].len();
+    let pads = json!([{"footprint":footprints[0],"pad":"2"},{"footprint":footprints[1],"pad":"2"}]);
+    let b = board(&s);
+    let before = bytes(&s);
+    run(&mut s, ESCAPE_PADS, json!({"board":b,"pads":[pads[0]],"direction":"right"}));
+    let delta = bytes(&s) - before;
+    assert!(delta > 0);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let full = crate::board::matching_groups::tests::fill_board(&s, delta);
+    s.open_snapshot(full);
+    let mut params = json!({"board":b,"pads":pads,"direction":"right","dry_run":true});
+    let preview = run(&mut s, ESCAPE_PADS, params.clone());
+    assert_eq!(preview["escape"]["escaped"][0]["pad"], pads[0], "{preview}");
+    let refused = &preview["escape"]["refused"][0];
+    assert_eq!(refused["pad"], pads[1]);
+    assert_eq!(refused["reason"], "capacity");
+    assert!(refused["message"].as_str().unwrap().contains("16 MiB"));
+    assert!(view(&s).tracks().is_empty());
+    params["dry_run"] = json!(false);
+    let applied = run(&mut s, ESCAPE_PADS, params);
+    assert_eq!(applied["escape"]["refused"], preview["escape"]["refused"]);
+    assert_eq!(bytes(&s), MAX_DOCUMENT_BYTES);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(view(&s).tracks().is_empty());
 }
 
 /// A full via table refuses only the dogbone; the surface pick still applies once.

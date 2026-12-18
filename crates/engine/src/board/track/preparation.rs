@@ -1220,6 +1220,7 @@ impl CopperEditJob {
                 | super::pair_route::ROUTE_PAIR
                 | super::bundle_route::ROUTE_BUNDLE
                 | fanout::FANOUT_PADS
+                | ESCAPE_PADS
                 | ALIGN_FOOTPRINTS
                 | crate::board::radius_route::ROUTE_RADIUS
                 | crate::board::circular_guide::ROUTE_GUIDE

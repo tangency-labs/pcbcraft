@@ -141,8 +141,10 @@ blocked, it tries a stub and through via with a short exit track on another
 copper layer. Neither exit uses a layer marked `plane`. Each accepted route
 occupies space before the next pick is planned. The planner also checks and
 reserves one track width of onward travel for later picks in this batch. This
-extra clearance probe is not drawn. Via sizes are checked only when a via is
-needed. Picks exceeding track or via capacity are refused in order.
+extra clearance probe is not drawn. Supplied via dimensions must always be in
+range. The drill-to-diameter and design-rule checks run only when the planner
+tries a via. Picks exceeding track, via or board document capacity are refused
+in order.
 `direction`, `max_reach_nm`,
 `width_nm` and via sizes work as above; reach limits the extra distance to
 leave the array or place the via, not the exit track. There is no package-wide

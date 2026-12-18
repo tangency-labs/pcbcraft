@@ -4786,6 +4786,36 @@ impl BoardSizeCheck {
         }
     }
 
+    /// Reserve plain routing additions after counting the original board once. Ordinary tracks
+    /// and unprotected through vias do not change the format or add test-point records. Commit
+    /// the byte count only if the entire pick fits, including newly opened optional lists.
+    pub(crate) fn reserve_route(
+        &mut self,
+        (tracks, vias): (usize, usize),
+        added: &[crate::board::track::Track],
+        via: Option<&crate::board::track::Via>,
+    ) -> Result<(), String> {
+        debug_assert_eq!(self.phase, SIZE_DONE);
+        let mut bytes = BoardByteCounter(self.bytes.0);
+        let mut first = tracks == 0;
+        if first {
+            bytes.write_all(TRACKS_OPEN).map_err(|error| error.to_string())?;
+            bytes.write_all(LIST_END).map_err(|error| error.to_string())?;
+        }
+        for track in added {
+            record(&mut bytes, &mut first, track)?;
+        }
+        if let Some(via) = via {
+            if vias == 0 {
+                bytes.write_all(VIAS_OPEN).map_err(|error| error.to_string())?;
+                bytes.write_all(LIST_END).map_err(|error| error.to_string())?;
+            }
+            record(&mut bytes, &mut (vias == 0), via)?;
+        }
+        self.bytes = bytes;
+        Ok(())
+    }
+
     /// Native board bytes counted so far; equals the saved board document once `step` returns true.
     #[cfg(test)]
     pub(crate) fn byte_count(&self) -> usize {
@@ -5782,8 +5812,8 @@ impl BoardRows {
             3 => self.optional_rows(bytes, b"  \"zones\": [\n", &board.zones)?,
             4 => self.optional_rows(bytes, b"  \"arcs\": [\n", &board.arcs)?,
             5 => self.optional_rows(bytes, b"  \"teardrops\": [\n", &board.teardrops)?,
-            6 => self.optional_rows(bytes, b"  \"tracks\": [\n", &board.tracks)?,
-            7 => self.optional_rows(bytes, b"  \"vias\": [\n", &board.vias)?,
+            6 => self.optional_rows(bytes, TRACKS_OPEN, &board.tracks)?,
+            7 => self.optional_rows(bytes, VIAS_OPEN, &board.vias)?,
             8 => {
                 use std::ops::Bound::{Excluded, Unbounded};
                 if let Some(footprint) = board.footprints().get(self.index) {
@@ -5875,7 +5905,7 @@ impl BoardRows {
 
     /// An optional list adds its native opening delimiter before doing any item work.
     fn optional_rows<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], values: &[T]) -> Result<(), String> {
-        self.optional_rows_with_end(bytes, prefix, b"  ],\n", values)
+        self.optional_rows_with_end(bytes, prefix, LIST_END, values)
     }
 
     /// Support both top-level and nested lists with the same per-row framing and metering.
@@ -5901,6 +5931,9 @@ impl BoardRows {
     }
 }
 
+const TRACKS_OPEN: &[u8] = b"  \"tracks\": [\n";
+const VIAS_OPEN: &[u8] = b"  \"vias\": [\n";
+const LIST_END: &[u8] = b"  ],\n";
 const RECORD_INDENT: &[u8] = b"    ";
 const RECORD_END: &[u8] = b"\n";
 const RECORD_SEPARATOR: &[u8] = b"\n    ,\n";

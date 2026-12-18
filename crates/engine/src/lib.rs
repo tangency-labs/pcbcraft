@@ -6522,7 +6522,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "max_reach_nm",
                 required: false,
-                summary: "Farthest extra distance past the minimum gap to try, 0 to 5000000, default 1000000",
+                summary: "Pad edge to array edge on the surface, or extra via distance past minimum clearance; 0 to 5000000, default 1000000",
                 kind: ParamKind::FanoutReach,
             },
             Param { name: "width_nm", required: false, summary: "Stub width; default from the net class or the board", kind: ParamKind::TrackWidth },

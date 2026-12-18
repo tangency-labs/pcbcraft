@@ -55,10 +55,10 @@ impl Planner<'_> {
         Ok(())
     }
 
-    /// Reserve one track width of onward travel in the disposable overlay only. The
-    /// next pick must not close this channel. Try straight first, then turns up to 90°.
+    /// Find one track width of onward travel. Reserve it only after the route fits
+    /// the document, so a refused pick never obstructs the next one.
     #[allow(clippy::too_many_arguments)]
-    async fn reserve_channel(
+    async fn free_channel(
         &mut self,
         view: BoardView<'_>,
         index: usize,
@@ -68,7 +68,7 @@ impl Planner<'_> {
         width_nm: i64,
         edge_nm: i64,
         first_block: &mut Option<Block>,
-    ) -> Result<bool, CommandError> {
+    ) -> Result<Option<Contour>, CommandError> {
         for direction in std::iter::once(forward).chain(
             directions(Direction::Auto, endpoint, endpoint).into_iter().filter(|&d| d != forward && d[0] * forward[0] + d[1] * forward[1] >= 0),
         ) {
@@ -79,10 +79,9 @@ impl Planner<'_> {
                 first_block.get_or_insert(block);
                 continue;
             }
-            self.add_escape_obstacle(index, "reserved continuation", channel, vec![layer])?;
-            return Ok(true);
+            return Ok(Some(channel));
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Plan one pad: refuse it with a reason, or stage its tracks (and optional via) for later
@@ -95,6 +94,7 @@ impl Planner<'_> {
         footprint: &str,
         number: &str,
         (tracks, vias): (usize, usize),
+        size: &mut crate::persistence::BoardSizeCheck,
     ) -> Result<Result<Escaped, Value>, CommandError> {
         let refuse = |reason: &str, message: String| Ok(Err(json!({"reason":reason,"message":message})));
         let name = format!("{footprint}:{number}");
@@ -178,10 +178,16 @@ impl Planner<'_> {
                     first_block.get_or_insert(block);
                     continue;
                 }
-                if !self.reserve_channel(view, index, pad_layer, endpoint, direction, width_nm, hard.edge_clearance_nm, &mut first_block).await? {
+                let Some(channel) =
+                    self.free_channel(view, index, pad_layer, endpoint, direction, width_nm, hard.edge_clearance_nm, &mut first_block).await?
+                else {
                     continue;
-                }
+                };
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: endpoint };
+                if let Err(message) = size.reserve_route((tracks, vias), std::slice::from_ref(&stub), None) {
+                    return refuse("capacity", message);
+                }
+                self.add_escape_obstacle(index, "reserved continuation", channel, vec![pad_layer])?;
                 self.add_escape_obstacle(index, "planned track", stub_contour, vec![pad_layer])?;
                 return Ok(Ok(Escaped {
                     pad: (footprint.to_owned(), number.to_owned()),
@@ -272,22 +278,13 @@ impl Planner<'_> {
                             let Some(exit_contour) = segment(via_at, endpoint, width_nm, &mut first_block) else { continue };
                             match self.check(view, None, index, exit_layer, endpoint, None, &exit_contour, hard.edge_clearance_nm, false)? {
                                 None => {
-                                    if !self
-                                        .reserve_channel(
-                                            view,
-                                            index,
-                                            exit_layer,
-                                            endpoint,
-                                            exit_dir,
-                                            width_nm,
-                                            hard.edge_clearance_nm,
-                                            &mut first_block,
-                                        )
+                                    let Some(channel) = self
+                                        .free_channel(view, index, exit_layer, endpoint, exit_dir, width_nm, hard.edge_clearance_nm, &mut first_block)
                                         .await?
-                                    {
+                                    else {
                                         continue;
-                                    }
-                                    chosen_exit = Some((exit_layer, endpoint, exit_contour));
+                                    };
+                                    chosen_exit = Some((exit_layer, endpoint, exit_contour, channel));
                                     break 'layers;
                                 }
                                 Some(block) => {
@@ -296,12 +293,17 @@ impl Planner<'_> {
                             }
                         }
                     }
-                    let Some((exit_layer, endpoint, exit_contour)) = chosen_exit else {
+                    let Some((exit_layer, endpoint, exit_contour, channel)) = chosen_exit else {
                         continue;
                     };
                     let via = through_via(via_at, diameter_nm, drill_nm)?;
                     let stub = Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: via_at };
                     let exit_track = Track { id: crate::fresh_id()?, locked: false, layer: exit_layer, width_nm, start: via_at, end: endpoint };
+                    let route = vec![stub, exit_track];
+                    if let Err(message) = size.reserve_route((tracks, vias), &route, Some(&via)) {
+                        return refuse("capacity", message);
+                    }
+                    self.add_escape_obstacle(index, "reserved continuation", channel, vec![exit_layer])?;
                     if let Some(drills) = &mut self.drills {
                         drills.stage(index, drill, &name);
                     }
@@ -316,7 +318,7 @@ impl Planner<'_> {
                         exit_layer,
                         endpoint,
                         via: Some(via),
-                        tracks: vec![stub, exit_track],
+                        tracks: route,
                     }));
                 }
             }
@@ -373,8 +375,12 @@ pub(super) async fn prepare(
     let mut escaped = Vec::new();
     let mut refused = Vec::new();
     let mut counts = (project.board.tracks.len(), project.board.vias.len());
+    let mut size = crate::persistence::BoardSizeCheck::new(false);
+    while !size.step(project, 1).map_err(CommandError::InvalidParams)? {
+        yield_unit().await;
+    }
     for (footprint, number) in &request.pads {
-        match planner.escape(view, &request, footprint, number, counts).await? {
+        match planner.escape(view, &request, footprint, number, counts, &mut size).await? {
             Ok(done) => {
                 counts.0 += done.tracks.len();
                 counts.1 += usize::from(done.via.is_some());
