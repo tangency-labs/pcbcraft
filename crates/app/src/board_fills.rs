@@ -310,32 +310,21 @@ pub(super) fn paint(
         let color = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer)).gamma_multiply(0.32);
         let color = pcbcraft_chrome::board::copper_emphasis(color, (dim_inactive && !on && active.is_some()).then_some(false));
         for island in &zone.islands {
-            paint_island(p, rect, camera, island, color);
+            let mut mesh = egui::Mesh::default();
+            mesh.vertices = island
+                .mesh
+                .vertices_nm
+                .iter()
+                .map(|at| egui::epaint::Vertex {
+                    pos: camera.screen(Point { x_nm: at[0].round() as i64, y_nm: at[1].round() as i64 }, rect),
+                    uv: egui::epaint::WHITE_UV,
+                    color,
+                })
+                .collect();
+            mesh.indices = island.mesh.triangles.iter().flatten().copied().collect();
+            p.add(egui::Shape::mesh(mesh));
         }
     }
-}
-
-/// Reuse the exact retained fill mesh for analysis overlays, including its holes.
-pub(super) fn paint_island(
-    p: &egui::Painter,
-    rect: egui::Rect,
-    camera: &Camera,
-    island: &pcbcraft_engine::board::fill::Island,
-    color: egui::Color32,
-) {
-    let mut mesh = egui::Mesh::default();
-    mesh.vertices = island
-        .mesh
-        .vertices_nm
-        .iter()
-        .map(|at| egui::epaint::Vertex {
-            pos: camera.screen(Point { x_nm: at[0].round() as i64, y_nm: at[1].round() as i64 }, rect),
-            uv: egui::epaint::WHITE_UV,
-            color,
-        })
-        .collect();
-    mesh.indices = island.mesh.triangles.iter().flatten().copied().collect();
-    p.add(egui::Shape::mesh(mesh));
 }
 
 #[cfg(test)]
