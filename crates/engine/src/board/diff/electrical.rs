@@ -18,6 +18,8 @@ pub enum ElectricalDiffError {
     MissingAfterBoard,
     UnsupportedArcs,
     UnsupportedTeardrops,
+    UnsupportedPostMachining,
+    UnresolvedPadGeometry,
 }
 
 /// Which immutable input a diagnostic describes.
@@ -102,8 +104,9 @@ pub struct ElectricalDiff {
     pub physical_only: Vec<PhysicalOnlyCopper>,
 }
 
-/// Compare immutable revisions of the same explicitly addressed board. A missing board, or
-/// circular arc copper or via teardrops in either revision, refuses the comparison. Missing or ambiguous identity retains separate physical evidence
+/// Compare immutable revisions of the same explicitly addressed board. Missing boards, arcs,
+/// via teardrops, unsupported machining or unresolved pad geometry refuse the comparison.
+/// Missing or ambiguous identity retains separate physical evidence
 /// rather than guessing a net. Does not edit the board, registry, or accepted baseline.
 pub fn compare(before: &Project, after: &Project, board: BoardTarget) -> Result<ElectricalDiff, ElectricalDiffError> {
     let before_view = before.board_view(board).ok_or(ElectricalDiffError::MissingBeforeBoard)?;
@@ -114,12 +117,15 @@ pub fn compare(before: &Project, after: &Project, board: BoardTarget) -> Result<
     if !before_view.teardrops().is_empty() || !after_view.teardrops().is_empty() {
         return Err(ElectricalDiffError::UnsupportedTeardrops);
     }
+    if before_view.require_post_machining_support().is_err() || after_view.require_post_machining_support().is_err() {
+        return Err(ElectricalDiffError::UnsupportedPostMachining);
+    }
     let before = intent::project_intent(before_view);
     let after = intent::project_intent(after_view);
     let (forward, reverse) = intent::correspondence(&before, &after, &before_view.project().net_registry, &after_view.project().net_registry);
     let mut physical_only = Vec::new();
-    let old = copper::measure(before_view, &before, &forward, RevisionSide::Before, &mut physical_only);
-    let new = copper::measure(after_view, &after, &reverse, RevisionSide::After, &mut physical_only);
+    let old = copper::measure(before_view, &before, &forward, RevisionSide::Before, &mut physical_only)?;
+    let new = copper::measure(after_view, &after, &reverse, RevisionSide::After, &mut physical_only)?;
     let mut changes = Vec::new();
     for ((net, peer), metrics) in before.iter().zip(&forward).zip(&old) {
         let (Ok(peer), Some(net)) = (peer, net.address) else { continue };

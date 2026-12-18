@@ -91,5 +91,9 @@ reuse counters. Direct pad contacts count except for declared net ties.
 Each stored straight segment contributes its full centreline length, even if
 stacked on another segment. Net totals are rounded to the nearest nanometre.
 Detached or ambiguously assigned copper appears separately in `physical_only`.
-The comparison excludes zone fill and via barrel length and refuses boards
-with arc tracks or via teardrops.
+An unmapped pad in a verified internal jumper set inherits the set's net for
+length attribution. Board-local pad, track and via assignments can conflict
+with schematic intent but never establish a match across revisions.
+The comparison excludes zone fill and via barrel length. It refuses arc tracks,
+via teardrops, unsupported post-machining, unresolved pad artwork and unresolved
+compound lands in either revision.

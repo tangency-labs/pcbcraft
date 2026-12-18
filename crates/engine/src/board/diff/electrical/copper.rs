@@ -1,10 +1,11 @@
 //! Cross-revision observations over local physical islands; island numbers never cross snapshots.
 
-use super::{NetChange, PhysicalOnlyCopper, PhysicalOnlyReason, RevisionSide, intent};
+use super::{ElectricalDiffError, NetChange, PhysicalOnlyCopper, PhysicalOnlyReason, RevisionSide, intent};
 use crate::{
     board::{
         Pad,
-        track::{Track, comparison_islands, lands},
+        pad_groups::accepted_jumpers,
+        track::{Track, comparison_islands, split_lands},
         view::BoardView,
     },
     nets::NetAddress,
@@ -52,6 +53,29 @@ impl Metrics {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Membership {
+    Projected(usize),
+    BoardLocal(usize),
+}
+
+/// Resolve a verified set through a mapped member, not the baseline's transient net ordinal.
+fn jumper_intent<'a>(view: BoardView<'a>, by_terminal: &BTreeMap<(u64, &str), usize>) -> BTreeMap<(u64, &'a str), usize> {
+    let board = &view.project().board;
+    let mut inherited = BTreeMap::new();
+    for (id, sets) in accepted_jumpers(view) {
+        let Some(placement) = board.placement(id) else { continue };
+        let terminals = placement.terminals_by_pad();
+        for set in sets {
+            let mapped = set.pads.iter().find_map(|pad| by_terminal.get(&(placement.component, *terminals.get(pad)?)));
+            if let Some(&net) = mapped {
+                inherited.extend(set.pads.into_iter().map(|pad| ((id, pad), net)));
+            }
+        }
+    }
+    inherited
+}
+
 /// Compute each side independently, using local memberships only to attribute islands that
 /// contact exactly one net. An explicit via is evidence only if its native address projects
 /// to a local intent net. Automatic vias and isolated tracks never acquire independent intent.
@@ -61,20 +85,40 @@ pub(super) fn measure(
     pairs: &[intent::Pair],
     side: RevisionSide,
     fallback: &mut Vec<PhysicalOnlyCopper>,
-) -> Vec<Metrics> {
+) -> Result<Vec<Metrics>, ElectricalDiffError> {
     let by_terminal: BTreeMap<_, _> = nets.iter().enumerate().flat_map(|(net, row)| row.tokens().map(move |key| (key, net))).collect();
     let by_id = intent::uuid_index(nets);
-    let lands = lands(view);
+    let mut lands = Vec::new();
+    for footprint in view.footprints() {
+        if footprint.pad_copper_error.is_some() {
+            return Err(ElectricalDiffError::UnresolvedPadGeometry);
+        }
+        for pad in footprint.pads {
+            for land in split_lands(&footprint.id, pad) {
+                land.validate_material().map_err(|_| ElectricalDiffError::UnresolvedPadGeometry)?;
+                lands.push(land);
+            }
+        }
+    }
     let tracks = view.tracks();
     let vias = view.vias();
     let board = &view.project().board;
+    let jumpers = jumper_intent(view, &by_terminal);
     let pad_intent: Vec<_> = lands
         .iter()
         .map(|land| {
-            let (component, terminal) = board.component_pin_for(Pad::parse(&land.key.0, &land.key.1)?)?;
-            let &net = by_terminal.get(&(component, terminal))?;
-            let key = LandKey { component, terminal: terminal.into(), pad: land.key.1.clone() };
-            Some((net, key))
+            let pad = Pad::parse(&land.key.0, &land.key.1)?;
+            if let Some((net, _)) = board.local_nets.pad(pad) {
+                return Some((Membership::BoardLocal(net), None));
+            }
+            if let Some((component, terminal)) = board.component_pin_for(pad)
+                && let Some(&net) = by_terminal.get(&(component, terminal))
+            {
+                let key = LandKey { component, terminal: terminal.into(), pad: land.key.1.clone() };
+                return Some((Membership::Projected(net), Some(key)));
+            }
+            let &net = jumpers.get(&(pad.footprint, pad.number.as_str()))?;
+            Some((Membership::Projected(net), None))
         })
         .collect();
     let mut metrics: Vec<_> = (0..nets.len()).map(|_| Metrics::default()).collect();
@@ -86,16 +130,23 @@ pub(super) fn measure(
         for &node in &members {
             if let Some((net, key)) = pad_intent.get(node).and_then(Option::as_ref) {
                 local.insert(*net);
-                if pairs.get(*net).is_some_and(Result::is_ok)
+                if let (Membership::Projected(net), Some(key)) = (net, key)
+                    && pairs.get(*net).is_some_and(Result::is_ok)
                     && let Some(row) = metrics.get_mut(*net)
                 {
                     row.lands.insert(key.clone(), island);
                 }
             }
-            if let Some(address) = node.checked_sub(lands.len() + tracks.len()).and_then(|index| vias.get(index)?.net_assignment) {
+            let Some(index) = node.checked_sub(lands.len()) else { continue };
+            let via = index.checked_sub(tracks.len()).and_then(|i| vias.get(i));
+            let object = tracks.get(index).map(|track| track.id).or_else(|| via.map(|via| via.id));
+            if let Some(net) = object.and_then(|id| board.local_nets.copper(id)) {
+                local.insert(Membership::BoardLocal(net));
+            }
+            if let Some(address) = via.and_then(|via| via.net_assignment) {
                 match by_id.get(&address.net).copied().filter(|net| nets.get(*net).is_some_and(|row| row.address == Some(address))) {
                     Some(net) => {
-                        local.insert(net);
+                        local.insert(Membership::Projected(net));
                     }
                     None => unresolved_via = true,
                 }
@@ -106,7 +157,7 @@ pub(super) fn measure(
         let attribution = match (local.len(), local.first(), unresolved_via) {
             (_, _, true) => Err(PhysicalOnlyReason::UnresolvedViaIntent),
             (0, _, _) => Err(PhysicalOnlyReason::NoNetIntent),
-            (1, Some(&net), _) if pairs.get(net).is_some_and(Result::is_ok) => Ok(net),
+            (1, Some(&Membership::Projected(net)), _) if pairs.get(net).is_some_and(Result::is_ok) => Ok(net),
             (1, _, _) => Err(PhysicalOnlyReason::UnmatchedNet),
             _ => Err(PhysicalOnlyReason::ConflictingNetIntent),
         };
@@ -132,7 +183,7 @@ pub(super) fn measure(
     if let Some(rows) = fallback.get_mut(start..) {
         rows.sort_unstable_by_key(|item| item.id);
     }
-    metrics
+    Ok(metrics)
 }
 
 /// Report differences, not matching observations. Shared pad tokens compare partitions by

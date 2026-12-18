@@ -21,6 +21,126 @@ fn edit(session: &mut Session, command: &str, mut params: Value) {
     session.apply(command, &params).unwrap();
 }
 
+#[test]
+fn failed_pad_artwork_refuses_either_revision() {
+    use crate::{
+        board::{
+            definition::USER_ARTWORK_FORMAT,
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let session = routed_fixture();
+    let original = session.snapshot().unwrap();
+    let target = original.board_target().unwrap();
+    let mut changed = original.clone();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut changed).board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: 0, y_nm: 5_000_000 }, max: Point { x_nm: 500_000, y_nm: 5_500_000 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    for (a, b) in [(&original, &changed), (&changed, &original)] {
+        assert_eq!(compare(a, b, target), Err(ElectricalDiffError::UnresolvedPadGeometry));
+    }
+}
+
+#[test]
+fn counterbore_cutting_plating_refuses_either_revision() {
+    use crate::board::{
+        definition::{CopperBinding, USER_ARTWORK_FORMAT},
+        post_machining::Operation,
+        setup::{Stratum, ThicknessBasis},
+        user_artwork::LocalSide,
+    };
+    let session = routed_fixture();
+    let original = session.snapshot().unwrap();
+    let target = original.board_target().unwrap();
+    for depth_nm in [20_000, 40_000] {
+        let mut changed = original.clone();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut changed).board);
+        let setup = board.setup.as_ref().unwrap();
+        let mut stack = setup.stackup().clone();
+        for stratum in &mut stack.strata {
+            if let Stratum::Copper { thickness_basis, .. } = stratum {
+                *thickness_basis = Some(ThicknessBasis::Minimum);
+            }
+        }
+        board.setup = Some(setup.with_physical_stackup(stack, setup.materials().to_vec()).unwrap());
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.into();
+        let pad = &mut definition.pads[0];
+        pad.copper = CopperBinding::AllCopper;
+        pad.drill_nm = Some(200_000);
+        pad.machining = vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 300_000, depth_nm }];
+        for (a, b) in [(&original, &changed), (&changed, &original)] {
+            let result = compare(a, b, target);
+            if depth_nm == 20_000 {
+                result.unwrap();
+            } else {
+                assert_eq!(result, Err(ElectricalDiffError::UnsupportedPostMachining));
+            }
+        }
+    }
+}
+
+#[test]
+fn unmapped_jumper_member_inherits_the_accepted_net() {
+    use crate::board::pad_groups::Group;
+    let mut session = routed_fixture();
+    let mut before = session.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut before).board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    let mut auxiliary = definition.pads[0].clone();
+    auxiliary.number = "9".into();
+    auxiliary.center.y_nm += 3_000_000;
+    let start = board.footprints[0].point(auxiliary.center);
+    definition.pads.push(auxiliary);
+    definition.jumper_groups = vec![Group { id: "bridge".into(), pads: vec!["2".into(), "9".into()] }];
+    let component = board.footprints[0].component;
+    session.open_snapshot(before.clone());
+    let net =
+        intent::project_intent(view(&session)).into_iter().find(|row| row.tokens().any(|key| key == (component, "1"))).unwrap().address.unwrap();
+    let layer = copper_layers(&session)[0];
+    route(&mut session, layer, &[start, Point { y_nm: start.y_nm + 2_000_000, ..start }]).unwrap();
+    let report = compare(&before, session.project().unwrap(), view(&session).target).unwrap();
+    assert!(report.physical_only.is_empty(), "{report:?}");
+    assert_eq!(
+        report.changes,
+        [NetChange { net, before_length_mm: 0., after_length_mm: 2., length_delta_mm: 2., split_islands: 0, joined_islands: 0 }]
+    );
+}
+
+#[test]
+fn local_track_assignment_conflicts_with_a_contacted_schematic_pad() {
+    use crate::board::local_nets::{LocalNets, Row};
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let start = view(&session).ratsnest().unwrap().lines[0].from.position;
+    route(&mut session, layer, &[start, Point { y_nm: start.y_nm + 2_000_000, ..start }]).unwrap();
+    let id = view(&session).tracks()[0].id;
+    let before = session.snapshot().unwrap();
+    let mut after = before.clone();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut after).board);
+    let rows = vec![Row::Net { id: 1, name: "ACCEPTED".into() }, Row::Copper { object: id, net: 1 }];
+    board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    let report = compare(&before, &after, view(&session).target).unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].length_delta_mm, -2.);
+    assert_eq!(
+        report.physical_only,
+        [PhysicalOnlyCopper { side: RevisionSide::After, id, reason: PhysicalOnlyReason::ConflictingNetIntent, length_mm: Some(2.) }]
+    );
+}
+
 /// Cut the middle leg of a routed connection. Both remaining legs still touch a land, so the
 /// loss is exactly the removed length; reversing the comparison reports a join and a gain.
 #[test]
