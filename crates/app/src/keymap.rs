@@ -1785,6 +1785,54 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn native_via_releases_x_before_or_after_shift_and_focus_changes() {
+        use winit::event::ElementState::{Pressed, Released};
+        use winit::keyboard::{Key as WinitKey, KeyCode, PhysicalKey};
+        let physical = PhysicalKey::Code(KeyCode::KeyX);
+        let letter = WinitKey::Character("x".into());
+        for shift_first in [false, true] {
+            for focus_field in [false, true] {
+                let ctx = egui::Context::default();
+                let mut state = keyboard_state(&ctx);
+                state.set_modifiers_for_testing(CTRL_SHIFT);
+                state.translate_keyboard_input_for_testing(physical, &letter, None, Pressed);
+                let mut transitions = Vec::new();
+                let mut text = String::new();
+                let mut frame = |state: &mut egui_winit::State| {
+                    ctx.run_ui(state.egui_input_mut().take(), |ui| {
+                        if focus_field {
+                            ui.text_edit_singleline(&mut text).request_focus();
+                        }
+                        ui.input(|input| {
+                            for event in &input.events {
+                                if let egui::Event::Key { key: egui::Key::X, pressed, repeat, .. } = event {
+                                    transitions.push((*pressed, *repeat));
+                                }
+                            }
+                        });
+                    })
+                    .textures_delta
+                    .clear();
+                };
+                frame(&mut state);
+                assert!(ctx.input(|input| input.key_down(egui::Key::X)));
+                assert_eq!(ctx.egui_wants_keyboard_input(), focus_field);
+                if shift_first {
+                    state.set_modifiers_for_testing(egui::Modifiers::CTRL | egui::Modifiers::COMMAND);
+                }
+                state.translate_keyboard_input_for_testing(physical, &letter, None, Released);
+                state.set_modifiers_for_testing(egui::Modifiers::NONE);
+                frame(&mut state);
+                assert!(!ctx.input(|input| input.key_down(egui::Key::X)));
+                state.translate_keyboard_input_for_testing(physical, &letter, None, Pressed);
+                frame(&mut state);
+                assert_eq!(transitions, [(true, false), (false, false), (true, false)]);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn native_alt_graph_balances_releases_across_modifier_changes() {
         use winit::event::ElementState::{Pressed, Released};
         use winit::keyboard::{Key as WinitKey, KeyCode, NamedKey, PhysicalKey};

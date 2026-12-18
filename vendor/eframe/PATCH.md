@@ -6,7 +6,7 @@ with its MIT and Apache-2.0 notices. PCBcraft's existing 0.36.2 changes were
 compared with the original crates.io package before being carried forward.
 The package manifest retains registry dependency versions; no dependency is fetched
 from a moving Git branch. The local changes are in `src/epi.rs`,
-`src/native/epi_integration.rs`, `src/native/canvas_shortcut.rs`, `src/native/winit_integration.rs`, `src/native/wgpu_integration.rs`,
+`src/native/epi_integration.rs`, `src/native/winit_integration.rs`, `src/native/wgpu_integration.rs`,
 `src/native/glow_integration.rs`, `src/lib.rs`, `src/web_shortcuts.rs` and `src/web/events.rs`, plus local license
 paths in `Cargo.toml`.
 
@@ -82,15 +82,9 @@ by application regressions. Reassess this change when updating eframe.
 
 # Native canvas standalone-via shortcut
 
-The local native input integration also preserves Command/Ctrl+Shift+X as a key
-event when no widget owns keyboard input. egui-winit 0.37 otherwise converts
-it to Cut and drops the key. Pending modifier events take precedence over the
-previous frame. Unmapped non-Latin characters fall back to physical X before
-Cut conversion, while mapped logical letters retain their layout meaning.
-Text widgets and Windows Shift+Delete retain native clipboard handling. Plain V
-while routing is unchanged. The shortcut predicate has Windows/macOS modifier,
-non-Latin fallback and text-focus regression coverage. This original patch adds
-no dependency or external source.
+Command/Ctrl+Shift+X now goes through the vendored egui-winit translation
+instead of a separate eframe interceptor. See `vendor/egui-winit/PATCH.md`:
+press and release must share the adapter's physical-key tracking.
 
 ## Restored minimized window
 

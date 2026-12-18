@@ -5,8 +5,16 @@ This is egui-winit 0.37.0 from crates.io, upstream egui commit
 with its MIT and Apache-2.0 notices (LICENSE-APACHE / LICENSE-MIT, carried over —
 the published package references them from the repository root). The package
 manifest retains registry dependency versions; no dependency is fetched from a
-moving Git branch. The local changes are in `src/lib.rs` and `src/clipboard.rs`,
-plus this file.
+moving Git branch. The local changes are in `src/lib.rs`, `src/canvas_shortcut.rs` and
+`src/clipboard.rs`, plus this file.
+
+## Native canvas standalone-via shortcut
+
+After AltGraph handling, Command/Ctrl+Shift+X on the canvas bypasses Cut
+and follows the same tracked press and release path as other keys. The adapter
+uses its latest modifier state, including pending changes. Unmapped non-Latin
+characters fall back to physical X; mapped letters retain their layout meaning.
+Text widgets and Windows Shift+Delete retain native clipboard handling.
 
 ## AltGraph text
 

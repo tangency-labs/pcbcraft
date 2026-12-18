@@ -24,6 +24,8 @@ pub use winit;
 #[cfg(target_os = "macos")]
 mod macos_scroll_momentum;
 
+mod canvas_shortcut;
+use canvas_shortcut::canvas_shift_x;
 pub mod clipboard;
 #[cfg(not(target_arch = "wasm32"))]
 mod dropped_file;
@@ -975,7 +977,11 @@ impl State {
         // See also: https://github.com/emilk/egui/issues/3653
         if let Some(active_key) = logical_key.or(physical_key) {
             if self.clipboard_shortcuts {
-                if is_cut_command(self.modifiers, active_key) {
+                // Let canvas Via use the normal tracked key path. Its release
+                // need not have the same modifiers or keyboard focus.
+                if is_cut_command(self.modifiers, active_key)
+                    && !canvas_shift_x(winit_logical_key, winit_physical_key, self.modifiers, self.egui_ctx.egui_wants_keyboard_input())
+                {
                     self.egui_input.events.push(egui::Event::Cut);
                     return;
                 } else if is_copy_command(self.modifiers, active_key) {
