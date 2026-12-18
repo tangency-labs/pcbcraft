@@ -585,14 +585,7 @@ fn segments_properly_intersect(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
 /// Check whether `inner` is a genuine, non-collapsed, non-inverted hole of closed centerline `loop_pts`
 /// stroked at half-width `r`. Returns `false` whenever the inward offset reverses direction, leaves
 /// the centerline interior, collapses, self-intersects, or leaves no interior point outside the swept stroke.
-fn is_valid_inner_hole(
-    inner: &[Pos2],
-    inner_spans: &[(usize, usize)],
-    legs: &[(Vec2, f32)],
-    loop_pts: &[Pos2],
-    r: f32,
-    expected_sign: f32,
-) -> bool {
+fn is_valid_inner_hole(inner: &[Pos2], inner_spans: &[(usize, usize)], legs: &[(Vec2, f32)], loop_pts: &[Pos2], r: f32, expected_sign: f32) -> bool {
     if inner.len() < 3 || expected_sign.abs() <= 1e-3 {
         return false;
     }
@@ -866,11 +859,8 @@ fn build_stroke_band(points: &[Pos2], r: f32, closed: bool, fill: Color32) -> St
         let loop_area2 = ring_signed_area2(loop_pts);
         // In screen space (+y down), positive signed area is clockwise, so -normal points outward and
         // +normal points inward; negative signed area reverses that.
-        let pick_minus_outer = if loop_area2.abs() > 1e-6 {
-            loop_area2 > 0.0
-        } else {
-            Rect::from_points(&minus).area() >= Rect::from_points(&plus).area()
-        };
+        let pick_minus_outer =
+            if loop_area2.abs() > 1e-6 { loop_area2 > 0.0 } else { Rect::from_points(&minus).area() >= Rect::from_points(&plus).area() };
         let (outer, inner, inner_spans) = if pick_minus_outer { (minus, plus, &plus_spans) } else { (plus, minus, &minus_spans) };
         let holes = if is_valid_inner_hole(&inner, inner_spans, &legs, loop_pts, r, loop_area2) {
             vec![inner]
@@ -1527,9 +1517,8 @@ mod tests {
         let ctx = egui::Context::default();
         let clip = Rect::from_min_max(Pos2::ZERO, pos2(200.0, 200.0));
         let center = pos2(100.0, 100.0);
-        let circle = |radius: f32| -> Vec<Pos2> {
-            (0..96).map(|i| center + Vec2::angled(std::f32::consts::TAU * i as f32 / 96.0) * radius).collect()
-        };
+        let circle =
+            |radius: f32| -> Vec<Pos2> { (0..96).map(|i| center + Vec2::angled(std::f32::consts::TAU * i as f32 / 96.0) * radius).collect() };
 
         // Native unfilled circle with projected radius 4 and stroke width 12 (r = 6 > 4):
         // inward offset collapses past the center and must not become a false hole.
