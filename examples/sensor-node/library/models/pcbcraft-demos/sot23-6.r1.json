@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "pcbcraft-demos",
+  "id": "sot23-6",
+  "revision": 1,
+  "name": "sot23-6",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "PCBcraft Sensor Node",
+    "locator": "Simplified colored package for visualization"
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "5a7887a9c970b4d59f38d7c954e6ea61fb62f8b9566ab3ac4e05801557c945fb",
+    "size_bytes": 58929
+  }
+}

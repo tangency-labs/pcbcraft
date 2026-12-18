@@ -1,40 +1,44 @@
 //! Explicit package choices and a compact two-layer physical arrangement.
 use super::demo_support::{Demo, copper::mm};
 use pcbcraft_engine::{
-    ADD_DRAWING, ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, SET_FOOTPRINT_TRANSFORM,
+    ADD_DRAWING, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, SET_FOOTPRINT_REFERENCE_TEXT, SET_FOOTPRINT_TRANSFORM,
     board::setup::LayerPurpose,
 };
-use serde_json::{Map, Value, json};
+use serde_json::json;
 use std::error::Error;
 
 /// Pin every package through assignments before placing it and accepting board connectivity.
 /// MCU and sensor pad numbers follow their manufacturer pinouts; LED numbering is reversed.
 pub(super) fn build(d: &mut Demo) -> Result<(), Box<dyn Error>> {
     d.session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":d.session.revision()}))?;
-    for (r, lib, id, n, x, y, rotation) in [
-        ("U1", "sensor-demo", "soic8", 8, -7., 0., 0),
-        ("U2", "sensor-demo", "sot563", 6, 7., 0., 0),
-        ("J1", "basic-components", "header-1x02-254", 2, -17., 9., 0),
-        ("J2", "sensor-demo", "header-1x04-254", 4, 19., 1., 0),
-        ("J3", "sensor-demo", "header-1x03-254", 3, -17., -7., 0),
-        ("D1", "basic-components", "led-0402", 2, -8., -10., 0),
-        ("D2", "basic-components", "led-0402", 2, 0., -10., 0),
-        ("R1", "basic-components", "resistor-0603", 2, -8., -6., 90),
-        ("R2", "basic-components", "resistor-0603", 2, 0., -6., 90),
-        ("R3", "basic-components", "resistor-0603", 2, 2., -6., 270),
-        ("R4", "basic-components", "resistor-0603", 2, 4., -6., 270),
-        ("R5", "basic-components", "resistor-0603", 2, 3., 8., 0),
-        ("C1", "basic-components", "capacitor-0603", 2, -12., -2.5, 90),
-        ("C2", "basic-components", "capacitor-0603", 2, 10., 2., 0),
-        ("C3", "basic-components", "capacitor-0603", 2, -17., 5., 0),
+    for (r, x, y, rotation) in [
+        ("U1", -2., 0., 0),
+        ("U2", -12., -6., 0),
+        ("U3", 10., 7., 180),
+        ("U4", 8.3, -1.6, 0),
+        ("J1", 13.645, -1.6, 0),
+        ("J2", -17.95, -6.5, 270),
+        ("J3", -13., 11., 90),
+        ("J4", 5., -9.5, 0),
+        ("R1", 11., 2.5, 0),
+        ("R2", 11., -6., 0),
+        ("R3", -6.7, -8., 270),
+        ("R4", -3.5, -8., 270),
+        ("R5", -4., 7., 270),
+        ("R6", 0., 7., 270),
+        ("D1", -4., 11., 90),
+        ("D2", 0., 11., 90),
+        ("C1", 15., 7., 90),
+        ("C2", 6., 7., 90),
+        ("C3", -9.6, 0., 270),
+        ("C4", -8.8, 4., 270),
+        ("C5", -12., -9.5, 0),
+        ("C6", -13., -2.8, 180),
+        ("C7", -12.9, 1., 270),
     ] {
         let project = d.session.project().ok_or("missing project")?;
         let component = project.symbols().iter().find(|s| s.id() == d.symbols[r]).ok_or("missing symbol")?.component_id();
-        let revision = d.session.libraries().highest_revision(lib, pcbcraft_engine::library::sources::Kind::Footprint, id);
-        let definition = d.session.libraries().footprint(lib, id, revision).ok_or("missing package")?;
-        let mapping: Map<String, Value> = (1..=n).map(|i| (i.to_string(), json!(if r.starts_with('D') { 3 - i } else { i }.to_string()))).collect();
         let at = mm(x, y);
-        d.session.apply(ASSIGN_FOOTPRINT,&json!({"component":component,"library":lib,"definition":id,"definition_revision":definition.revision,"mapping":mapping,"expected_revision":d.session.revision()}))?;
         let target = d.session.project().and_then(|p| p.board_target()).ok_or("missing board")?;
         d.session.apply(
             PLACE_ASSIGNED_FOOTPRINT,
@@ -55,15 +59,15 @@ pub(super) fn build(d: &mut Demo) -> Result<(), Box<dyn Error>> {
                 &json!({"footprint":footprint,"x_nm":at.x_nm,"y_nm":at.y_nm,"rotation":rotation,"expected_revision":d.session.revision()}),
             )
             .map_err(|e| format!("placement {r}: {e}"))?;
-    }
-    for (reference, x, y) in [("R2", 0., -1.7), ("R3", 2.3, 0.), ("R4", 0., -1.7)] {
-        let project = d.session.project().ok_or("missing project")?;
-        let target = project.board_target().ok_or("missing board")?;
-        let footprint =
-            project.board_view(target).ok_or("missing board view")?.footprints().find(|f| f.reference == reference).ok_or("missing footprint")?.id;
+        // The automatic anchors sit against the outline. Print J3 above the GPIO row and J4 beside SWD.
+        let (offset, angle) = match r {
+            "J3" => (mm(2., 8.), 270),
+            "J4" => (mm(5., 4.), 0),
+            _ => continue,
+        };
         d.session.apply(
-            pcbcraft_engine::SET_FOOTPRINT_REFERENCE_OFFSET,
-            &json!({"footprint":footprint,"offset":mm(x,y),"expected_revision":d.session.revision()}),
+            SET_FOOTPRINT_REFERENCE_TEXT,
+            &json!({"footprint":footprint,"appearance":{"rotation":angle},"offset":offset,"expected_revision":d.session.revision()}),
         )?;
     }
     let project = d.session.project().ok_or("missing project")?;
@@ -77,7 +81,17 @@ pub(super) fn build(d: &mut Demo) -> Result<(), Box<dyn Error>> {
         .find(|l| l.purpose == LayerPurpose::Outline)
         .ok_or("missing outline layer")?
         .id;
-    d.session.apply(ADD_DRAWING,&json!({"board":target.board,"layer":edge,"points":[mm(-22.5,-15.),mm(22.5,-15.),mm(22.5,15.),mm(-22.5,15.)],"closed":true,"expected_revision":d.session.revision()}))?;
+    // Zone fill currently needs polygon edges. Eight chords per quarter circle
+    // keep the deviation from the nominal 2 mm corner radius below 10 µm.
+    let mut points = Vec::new();
+    for (i, (x, y)) in [(19., -12.), (19., 12.), (-19., 12.), (-19., -12.)].into_iter().enumerate() {
+        for j in 0..=8 {
+            let a = ((i as f64 - 1.) + j as f64 / 8.) * std::f64::consts::FRAC_PI_2;
+            points.push(mm(x + 2. * a.cos(), y + 2. * a.sin()));
+        }
+    }
+    d.session
+        .apply(ADD_DRAWING, &json!({"board":target.board,"layer":edge,"points":points,"closed":true,"expected_revision":d.session.revision()}))?;
     d.session.apply(INITIALIZE_UPDATE_BASELINE, &json!({"board":target.board,"expected_revision":d.session.revision()}))?;
     Ok(())
 }
