@@ -151,6 +151,13 @@ blockers, check all changes and apply the whole update once to record
 net names or origins before selecting individual changes again. For MCP, omit
 `exclude_changes` to apply the whole update.
 
+A partial preview or Apply is also refused without changing the board if keeping
+deferred removals alongside accepted additions would exceed the board baseline's
+capacity limits (at most 4,096 parts or 262,144 nets). Include enough pending
+removals (resolving any blockers on them) or defer corresponding additions so
+the combined baseline stays within those limits, or apply removals before
+accepting the new additions.
+
 Update PCB keeps a placed-pad override when a newer revision of the same
 footprint leaves the pad definition, its terminal assignment, and footprint
 process defaults unchanged. The preview lists overrides that cannot carry

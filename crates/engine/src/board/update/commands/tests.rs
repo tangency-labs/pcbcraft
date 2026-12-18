@@ -337,7 +337,7 @@ fn large_board(component_count: usize) -> Session {
         let mut symbol = prototype.clone();
         symbol.ordinal = id;
         symbol.component = id;
-        symbol.position = crate::Point { x_nm: (index % 32) as i64 * 10_000_000, y_nm: (4 + index / 32) as i64 * 10_000_000 };
+        symbol.position = crate::Point { x_nm: (index % 64) as i64 * 10_000_000, y_nm: (4 + index / 64) as i64 * 10_000_000 };
         Arc::make_mut(&mut project.sheet_mut().symbols).push(symbol);
         let mut assignment = package.clone();
         assignment.component = id;
@@ -380,6 +380,90 @@ fn selective_apply_encodes_large_baseline_once() {
     assert_eq!(baseline.nets, [accepted]);
     plan(&mut session);
     assert_eq!(session.cached_board_update().unwrap().changes.added_nets, [pending]);
+}
+
+/// Deferring a removal while accepting a new part at the baseline component cap refuses
+/// atomically in both subset preview and direct Apply; accepting both (or removing first) succeeds.
+#[test]
+fn selective_apply_refuses_baseline_over_component_limit() {
+    let mut session = large_board(crate::MAX_SYMBOLS);
+    assert_eq!(session.project().unwrap().board.baseline.as_ref().unwrap().components.len(), crate::MAX_SYMBOLS);
+    let removed_symbol = session.project().unwrap().symbols[2].id();
+    let removed = session.project().unwrap().symbols[2].component;
+    assert!(!session.project().unwrap().board.by_component.contains_key(&removed));
+    edit(&mut session, DELETE_SYMBOL, json!({"symbol":removed_symbol}));
+    let added = stage_parts(&mut session, 1, true)[0];
+    assert_eq!(session.project().unwrap().components.len(), crate::MAX_SYMBOLS);
+
+    let report = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    assert!(preview.changes.blockers.is_empty());
+    assert_eq!(preview.changes.components.len(), 2);
+    let add_row = preview.changes.components.iter().position(|change| *change == ComponentChange::Added { component: added }).unwrap();
+    let remove_row = preview.changes.components.iter().position(|change| *change == ComponentChange::Removed { component: removed }).unwrap();
+    let add_choice = preview.change_choices[add_row].id;
+    let remove_choice = preview.change_choices[remove_row].id;
+    assert_ne!(add_choice, remove_choice);
+
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let before = encode_documents(snapshot.clone()).unwrap();
+
+    let preview_error = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[remove_choice]})).unwrap_err();
+    assert!(matches!(preview_error, CommandError::InvalidParams(_)), "{preview_error:?}");
+    let expected_message = preview_error.to_string();
+    assert!(expected_message.contains("4097 parts") && expected_message.contains("4096 limit"), "{expected_message}");
+    assert!(expected_message.contains("pending part removal") && expected_message.contains("part addition"), "{expected_message}");
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.board_update_report().unwrap(), report);
+
+    let apply_error = session
+        .apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"exclude_changes":[remove_choice],"expected_revision":revision}))
+        .unwrap_err();
+    assert!(matches!(apply_error, CommandError::InvalidParams(_)), "{apply_error:?}");
+    assert_eq!(apply_error.to_string(), expected_message);
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(session.board_update_report().unwrap(), report);
+
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    assert_eq!(session.revision(), revision + 1);
+    let accepted = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(accepted.components.len(), crate::MAX_SYMBOLS);
+    assert!(accepted.components.contains_key(&added));
+    assert!(!accepted.components.contains_key(&removed));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.baseline.as_ref().unwrap().components.len(), crate::MAX_SYMBOLS);
+    let _ = plan(&mut session);
+    assert!(session.cached_board_update().unwrap().changes.is_noop());
+
+    // Deferring only the addition stays within the limit, and applying the addition afterward succeeds.
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    let refreshed = plan(&mut session);
+    let preview = session.cached_board_update().unwrap();
+    let add_row = preview.changes.components.iter().position(|change| *change == ComponentChange::Added { component: added }).unwrap();
+    let add_choice = preview.change_choices[add_row].id;
+    let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision(),"exclude_changes":[add_choice]})).unwrap();
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset["board_update_preview"]["plan_token"]}));
+    let reduced = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(reduced.components.len(), crate::MAX_SYMBOLS - 1);
+    assert!(!reduced.components.contains_key(&removed));
+    assert!(!reduced.components.contains_key(&added));
+    let remaining = plan(&mut session);
+    assert_eq!(remaining["changes"]["components"], json!([{"kind":"added","component":added}]));
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":remaining["plan_token"]}));
+    let final_baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+    assert_eq!(final_baseline.components.len(), crate::MAX_SYMBOLS);
+    assert!(final_baseline.components.contains_key(&added));
+    assert!(!final_baseline.components.contains_key(&removed));
+    assert_ne!(refreshed["plan_token"], remaining["plan_token"]);
+    let _ = plan(&mut session);
+    assert!(session.cached_board_update().unwrap().changes.is_noop());
 }
 
 /// A checked locked removal refuses the whole selective Apply by name; excluding it lets

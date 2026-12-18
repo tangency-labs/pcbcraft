@@ -44,6 +44,8 @@ pub(crate) const DISPLAY_FORMAT: &str = "pcbcraft-board-baseline/4";
 pub(crate) const NET_ORIGIN_FORMAT: &str = "pcbcraft-board-baseline/5";
 /// Bound decoded history independently of the live component count.
 pub const MAX_BASELINE_BYTES: usize = 16 * 1024 * 1024;
+/// Bound accepted net records in both the baseline codec and selective-update checks.
+pub(super) const MAX_BASELINE_NETS: usize = MAX_SYMBOLS * 64;
 
 /// Bound serialization as bytes are produced, including very large individual net records.
 struct BaselineWriter {

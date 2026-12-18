@@ -129,6 +129,7 @@ impl Selection {
             changes.removed_nets.iter().enumerate().filter(|(row, _)| included(removed_start + row)).map(|(_, net)| net).collect();
         next.nets.retain(|net| !removed.contains(net));
         next.nets.extend(changes.added_nets.iter().enumerate().filter(|(row, _)| included(added_start + row)).map(|(_, net)| net.clone()));
+        check_capacity(next.components.len(), crate::MAX_SYMBOLS, next.nets.len(), super::MAX_BASELINE_NETS)?;
         let promotion_start = added_start + changes.added_nets.len();
         let promotions: BTreeMap<_, _> =
             changes.promoted_nets.iter().enumerate().map(|(row, net)| (net.terminals.as_slice(), included(promotion_start + row))).collect();
@@ -189,5 +190,48 @@ impl Groups {
         if let Some(slot) = self.0.get_mut(left.max(right)) {
             *slot = left.min(right);
         }
+    }
+}
+
+/// Refuse composed subsets whose kept removals and accepted additions exceed baseline record caps.
+fn check_capacity(components: usize, max_components: usize, nets: usize, max_nets: usize) -> Result<(), String> {
+    if components > max_components {
+        let excess = components - max_components;
+        let s = if excess == 1 { "" } else { "s" };
+        return Err(format!(
+            "Selected changes would keep {components} parts in the board baseline, above the {max_components} limit. Include at least {excess} pending part removal{s} or defer {excess} part addition{s}; resolve any blockers first."
+        ));
+    }
+    if nets > max_nets {
+        let excess = nets - max_nets;
+        let s = if excess == 1 { "" } else { "s" };
+        return Err(format!(
+            "Selected changes would keep {nets} nets in the board baseline, above the {max_nets} limit. Include at least {excess} pending net removal{s} or defer {excess} net addition{s}; resolve any blockers first."
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_capacity;
+
+    #[test]
+    fn capacity_check_enforces_exact_component_and_net_bounds() {
+        assert_eq!(check_capacity(crate::MAX_SYMBOLS, crate::MAX_SYMBOLS, super::super::MAX_BASELINE_NETS, super::super::MAX_BASELINE_NETS), Ok(()));
+        let part_one = check_capacity(crate::MAX_SYMBOLS + 1, crate::MAX_SYMBOLS, 0, super::super::MAX_BASELINE_NETS).unwrap_err();
+        assert!(part_one.contains("4097 parts") && part_one.contains("Include at least 1 pending part removal or defer 1 part addition"), "{part_one}");
+        let part_many = check_capacity(crate::MAX_SYMBOLS + 3, crate::MAX_SYMBOLS, 0, super::super::MAX_BASELINE_NETS).unwrap_err();
+        assert!(
+            part_many.contains("4099 parts") && part_many.contains("Include at least 3 pending part removals or defer 3 part additions"),
+            "{part_many}"
+        );
+        let net_one = check_capacity(0, crate::MAX_SYMBOLS, super::super::MAX_BASELINE_NETS + 1, super::super::MAX_BASELINE_NETS).unwrap_err();
+        assert!(net_one.contains("262145 nets") && net_one.contains("Include at least 1 pending net removal or defer 1 net addition"), "{net_one}");
+        let net_many = check_capacity(0, crate::MAX_SYMBOLS, super::super::MAX_BASELINE_NETS + 2, super::super::MAX_BASELINE_NETS).unwrap_err();
+        assert!(
+            net_many.contains("262146 nets") && net_many.contains("Include at least 2 pending net removals or defer 2 net additions"),
+            "{net_many}"
+        );
     }
 }
