@@ -853,9 +853,11 @@ fn unspecified_contact_with_open_power_pins_reports_only_diagnostics() {
         assert!(root.converters.is_empty());
         for pin in &pins {
             let kind = if pin.number == "1" { UnresolvedKind::UnspecifiedPinElectricalType } else { UnresolvedKind::DisconnectedPowerTerminal };
-            assert!(tree.unresolved.iter().any(|item| {
-                item.kind == kind && item.reference.as_deref() == Some("U1") && item.terminal.as_deref() == Some(pin.number)
-            }));
+            assert!(
+                tree.unresolved
+                    .iter()
+                    .any(|item| { item.kind == kind && item.reference.as_deref() == Some("U1") && item.terminal.as_deref() == Some(pin.number) })
+            );
         }
     }
 }
