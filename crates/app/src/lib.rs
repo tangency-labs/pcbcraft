@@ -4165,13 +4165,15 @@ impl PcbApp {
     /// a logic-only native pass. Repaint hosts when adoption or finishing a job changes them.
     fn project_file_tick(&mut self, ctx: &egui::Context) {
         self.handle_close_request(ctx);
-        self.poll_manufacturing(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_render(ctx);
         // The desktop command line's open starts once, before this frame's poll can report it.
         #[cfg(not(target_arch = "wasm32"))]
         self.begin_startup_open(ctx);
         let update = self.files.poll(&mut self.session, ctx);
+        // Validate automatic ZIP reads against the project adopted this tick, even when
+        // both workers finish before the same frame and the review pane survives the switch.
+        self.poll_manufacturing(ctx);
         // A command-line startup open that failed also prints its error once to the launching
         // terminal, the same line the status bar shows; result-free frames leave the arming
         // intact. Only begin_startup_open arms it, so picker and recents opens never print.

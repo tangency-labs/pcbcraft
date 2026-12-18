@@ -90,6 +90,17 @@ impl Files {
         self.0 = Some(Job { owner, binding: Arc::downgrade(binding), save, result: started.0 });
     }
 
+    /// Leave a real worker result queued for the same tick as a project open.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn wait_for_ready_read(&mut self) {
+        let job = self.0.as_mut().unwrap();
+        let completion = job.result.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert!(matches!(completion, Ok(Some(_))));
+        let (send, result) = mpsc::sync_channel(1);
+        send.send(completion).unwrap();
+        job.result = result;
+    }
+
     /// Release the slot and deliver at most one result to a live pane. Keep the automatic
     /// source for the caller to validate, even when the save no longer owns global status.
     pub(super) fn poll(&mut self) -> Option<(crate::ViewId, Arc<()>, Option<AutoReview>, Completion)> {

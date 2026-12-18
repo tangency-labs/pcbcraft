@@ -1611,10 +1611,11 @@ fn project_switch_discards_automatic_package_and_error_but_not_manual_reads() {
         Failure,
         SupersededFailure,
         SameBoardReopened,
+        SameTickOpen,
         Manual,
     }
     use Read::*;
-    for read in [Success, Failure, SupersededFailure, SameBoardReopened, Manual] {
+    for read in [Success, Failure, SupersededFailure, SameBoardReopened, SameTickOpen, Manual] {
         let dir = tempfile::tempdir().unwrap();
         let mut h = pending_canvas_export();
         let ctx = h.ctx.clone();
@@ -1649,6 +1650,23 @@ fn project_switch_discards_automatic_package_and_error_but_not_manual_reads() {
         // No frame (and therefore no reader poll) between dispatch and replacement.
         let app = h.state_mut();
         app.activate_editor(&ctx, board);
+        if matches!(read, SameTickOpen) {
+            // Both workers have succeeded before a single tick can poll either one.
+            let incoming = dir.path().join("incoming");
+            let mut source = pcbcraft_engine::Session::default();
+            source.apply("project.new", &json!({"name":"Incoming","create_board":true})).unwrap();
+            let docs = pcbcraft_engine::persistence::encode_documents(source.snapshot().unwrap()).unwrap();
+            pcbcraft_storage::save(&incoming, None, &docs, &mut |_| Ok(())).unwrap();
+            app.files.open_path_for_test(&incoming.join("project.json"), app.session.revision());
+            app.manufacturing_files.wait_for_ready_read();
+            app.project_file_tick(&ctx);
+            assert_eq!(app.session.project().unwrap().name, "Incoming");
+            let state = inspect_pane(app, view);
+            assert_eq!(state["reading"], false);
+            assert_eq!(state["package"]["filename"], "previous.zip");
+            assert!(app.fabrication_exports.latest(&app.session).is_none());
+            continue;
+        }
         if matches!(read, SameBoardReopened) {
             app.session.open_snapshot(app.session.snapshot().unwrap());
             app.views.bind_opened_project(&app.session);
