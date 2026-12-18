@@ -78,7 +78,13 @@ impl Plane {
         let mut origin = [0.0; 3];
         origin[self.axis as usize] = self.offset_nm as f64;
         let normal = self.normal();
-        (0..3).map(|i| normal[i] * (point_nm[i] - origin[i])).sum()
+        // Cancellation can leave a residual even for an exactly coplanar point
+        // (e.g. sin and cos at 45 degrees differ by one ulp). Scale the error
+        // allowance with the dot-product terms, not a fixed spatial tolerance.
+        let terms = [0, 1, 2].map(|i| normal[i] * (point_nm[i] - origin[i]));
+        let distance = terms.into_iter().sum::<f64>();
+        let roundoff = 8.0 * f64::EPSILON * terms.map(f64::abs).into_iter().sum::<f64>();
+        if distance.abs() <= roundoff { 0.0 } else { distance }
     }
 
     /// Whether a point lies on the kept side; points on the plane are kept.

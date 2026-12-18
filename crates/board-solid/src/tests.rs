@@ -901,6 +901,19 @@ fn measure_path_three_points() {
 }
 
 #[test]
+fn tilted_coplanar_face_has_no_cut_and_belongs_to_both_sides() {
+    use section::{Axis, Keep, Plane};
+    let mesh = substrate::BoardMesh { positions_nm: vec![[0; 3], [1_048_576, 0, 0], [0, 1_048_576, 1_048_576]], triangles: vec![[0, 1, 2]] };
+    for keep in [Keep::Positive, Keep::Negative] {
+        let plane = Plane::new(Axis::Z, 0, 45.0, keep).unwrap();
+        assert!(section::segments(&mesh, &plane).is_empty());
+        assert!(plane.keeps([0., 1_048_576., 1_048_576.]));
+        assert_eq!(plane.keeps([0., 1_048_576., 1_048_577.]), keep == Keep::Positive);
+        assert_eq!(plane.keeps([0., 1_048_576., 1_048_575.]), keep == Keep::Negative);
+    }
+}
+
+#[test]
 fn section_x_offset() {
     let session = two_hole_fixture();
     let (mesh, _) = display_board(view(&session), 10_000).unwrap();
