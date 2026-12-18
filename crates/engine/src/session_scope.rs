@@ -84,6 +84,7 @@ pub fn is_read_command(id: &str) -> bool {
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
             | clipboard::COPY
+            | clipboard::blocks::CAPTURE
             | board::clipboard::COPY
             | sheets::page::LIST_TEMPLATES
             | parameters::LIST

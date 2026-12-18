@@ -790,6 +790,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
     params["inspect"].as_bool() == Some(false)
         && !pair_preview
         && !pcbcraft_engine::is_document_preview(id, &params["params"])
+        && !(id == pcbcraft_engine::clipboard::blocks::INSERT && params["params"]["dry_run"].as_bool() == Some(true))
         && !pcbcraft_engine::schematic::align::is_preview(id, &params["params"])
         && !(id == pcbcraft_engine::ADD_TRACKS
             && (params["params"]["remove_loops"].as_bool() == Some(true) || params["params"]["dry_run"].as_bool() == Some(true)))
