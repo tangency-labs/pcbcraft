@@ -1,12 +1,14 @@
 use super::*;
-use base64::Engine as _;
 use pcbcraft_engine::{DRAW_WIRE, MOVE_SYMBOL, PLACE_SYMBOL, ROTATE_SYMBOL, schematic::GRID_NM};
 use serde_json::{Value, json};
 
 /// Browser storage in memory, with an optional limit on the characters it holds, as local
 /// storage has.
 #[derive(Clone, Debug, Default)]
-struct Memory(Arc<Mutex<(BTreeMap<String, String>, Option<usize>)>>);
+struct Memory(Arc<Mutex<State>>);
+
+/// The stored values, and the most characters the store holds when it is limited.
+type State = (BTreeMap<String, String>, Option<usize>);
 
 impl Memory {
     fn used(values: &BTreeMap<String, String>) -> usize {
