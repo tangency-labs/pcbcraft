@@ -2393,6 +2393,26 @@ fn geometry_limits_are_exact_at_the_boundary() {
     assert_eq!(flagged, expected);
 }
 
+#[test]
+fn analytic_ring_limits_are_independent_of_translation() {
+    let shape = PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 0, chamfered: [false; 4], offset_nm: 0 };
+    for x_nm in [0, 4_000_000] {
+        for extra in [0, 1] {
+            let plated = land("4", x_nm, (1_100_000, 2_000_000), shape.clone(), Some(1_000_000 + extra));
+            let surface = land("5", x_nm + 4_000_000, (1_100_000, 2_000_000), shape.clone(), None);
+            let hole = npth(surface.center, 800_000 + extra);
+            let item = drawn(&[plated, surface], &[hole]).snapshot();
+            let report = check(&Capture::from_item(&item).unwrap());
+            let rings: Vec<_> = report.findings().iter().map(|finding| (finding.rule, finding.measured.value)).collect();
+            let expected = match extra {
+                0 => vec![],
+                _ => vec![(RuleId::PadAnnularRingPlated, 49_999), (RuleId::HoleAnnularRingNonPlated, 149_999)],
+            };
+            assert_eq!(rings, expected, "translation {x_nm} nm, extra diameter {extra} nm");
+        }
+    }
+}
+
 /// A surface land 1.2 mm across centred on a 1.0 mm non-plated hole leaves a 0.10 mm ring,
 /// below the 0.15 mm unsupported-hole minimum. Off centre in a 2.0 x 1.4 mm land, the ring is
 /// 0.20 mm and clean, but turning that land by 90 degrees brings its short side across the

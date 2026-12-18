@@ -1073,9 +1073,9 @@ impl RectPad {
         }
     }
 
-    /// Bounded native copper contours for the external faces (mounting and, when distinct on a
-    /// through-hole pad, opposite). Deliberately omitted faces produce `None`.
-    pub(crate) fn external_copper_contours(&self) -> [Option<super::geometry::Contour>; 2] {
+    /// Land centers and land-local contours for the external faces (mounting and, when distinct
+    /// on a through-hole pad, opposite). Deliberately omitted faces produce `None`.
+    pub(crate) fn external_copper_contours(&self) -> [Option<(Point, super::geometry::Contour)>; 2] {
         use super::padstack::{CopperSelector, LayerFeature};
         let mounting = self.mounting_land().and_then(|land| land.geometry.native_contour(land.center(self.center)?));
         let opposite = if self.copper != CopperBinding::AllCopper {
