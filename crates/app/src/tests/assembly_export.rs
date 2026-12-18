@@ -596,6 +596,8 @@ fn bom_recipe_switches_reset_overrides_and_label_the_profile_used_by_preview_and
     let corrected = &corrected["assembly"]["placement_preview"]["contents"];
     assert_ne!(generic, corrected);
     let expected = export_archive(&mut h, json!({"recipe":saved}));
+    let plain_archive = export_archive(&mut h, json!({"recipe":plain}));
+    let generic_archive = export_archive(&mut h, json!({}));
     click_tab(&mut h, "Analyze");
     live_click(&mut h, "toolbar:Reports:BOM");
     let select = |h: &mut Harness<'_, PcbApp>, field: &str, id: &str| {
@@ -615,10 +617,14 @@ fn bom_recipe_switches_reset_overrides_and_label_the_profile_used_by_preview_and
     assert_eq!(captured(&h).1, expected);
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
     h.run();
-    for next in [plain, ""] {
+    for (next, archive) in [(plain, plain_archive), ("", generic_archive)] {
         select(&mut h, "profile", profile);
         select(&mut h, "recipe", next);
         check(&h, "None (generic rows)", generic);
+        live_click(&mut h, "dialog:bom:assembly");
+        assert_eq!(captured(&h).1, archive);
+        h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+        h.run();
         select(&mut h, "recipe", saved);
     }
     select(&mut h, "profile", profile);
