@@ -28,12 +28,12 @@ fn fixture(edit_pad: impl FnOnce(&mut RectPad), owned_part: bool) -> (Session, D
 
 /// Author both versions when the change also needs a non-default starting shape.
 fn fixture_with_original(original: impl FnOnce(&mut RectPad), edit_pad: impl FnOnce(&mut RectPad), owned_part: bool) -> (Session, Documents, Value) {
-    build_package_fixture(original, edit_pad, owned_part, false)
+    build_package_fixture(original, edit_pad, owned_part, false, load)
 }
 
 /// Optionally add pad 9 only to the candidate; use the default original land geometry.
 fn package_fixture(edit_pad: impl FnOnce(&mut RectPad), owned_part: bool, add_pad_nine: bool) -> (Session, Documents, Value) {
-    build_package_fixture(|_| {}, edit_pad, owned_part, add_pad_nine)
+    build_package_fixture(|_| {}, edit_pad, owned_part, add_pad_nine, load)
 }
 
 /// Author both source revisions and place the original; a new pad and its native mapping belong only to the candidate.
@@ -42,6 +42,7 @@ fn build_package_fixture(
     edit_pad: impl FnOnce(&mut RectPad),
     owned_part: bool,
     add_pad_nine: bool,
+    load: impl FnOnce(&mut Session, &Documents),
 ) -> (Session, Documents, Value) {
     let manifest = new_library("preview-test", "Preview test", "MIT OR Apache-2.0").unwrap();
     let symbol = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();

@@ -20,10 +20,14 @@ pub(in crate::library::sources) fn run(session: &mut Session, params: &Value, ap
     let project = session.project.as_deref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
     session.check_revision(params)?;
     let ids = component_ids(&params["instances"]).ok_or_else(|| CommandError::InvalidParams("Select unique component IDs.".into()))?;
-    let (candidate, changes) = prepare(project, session.libraries(), ids).map_err(CommandError::InvalidParams)?;
+    let (mut candidate, changes) = prepare(project, session.libraries(), ids).map_err(CommandError::InvalidParams)?;
+    session.libraries().pin_git(Some(project), &mut candidate, true).map_err(CommandError::InvalidParams)?;
     let project_id = project.id();
     let catalog_generation = session.libraries().generation();
-    let preview = format!("{:x}", Sha256::digest(json!([project_id, session.revision(), changes]).to_string()));
+    let mut digest = Sha256::new();
+    digest.update(json!([project_id, session.revision(), changes]).to_string());
+    digest.update(candidate.local_library.encode().map_err(CommandError::InvalidParams)?);
+    let preview = format!("{:x}", digest.finalize());
     if apply {
         if params["preview"] != preview {
             return Err(CommandError::InvalidParams("Library adoption no longer matches the reviewed changes; preview again.".into()));

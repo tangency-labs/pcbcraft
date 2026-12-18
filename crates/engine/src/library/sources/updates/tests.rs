@@ -10,6 +10,50 @@ use crate::{
 };
 use std::sync::Arc;
 
+pub(super) fn install_git(session: &mut Session, id: &str, documents: &Documents, commit: &str) {
+    use crate::library::sources::{GitOrigin, NativeSource};
+    let mut source = NativeSource::load(documents).unwrap();
+    source.set_git_origin(GitOrigin {
+        origin: "https://example.invalid/native.git".into(),
+        commit: commit.repeat(40),
+        folder: String::new(),
+        snapshot_sha256: commit.repeat(64),
+    });
+    session.install_library_source(id, Arc::new(source)).unwrap();
+}
+
+pub(super) fn assert_git_revision(session: &Session, kind: &str, revision: u32, commit: &str) {
+    let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&bytes).unwrap()).unwrap(), bytes);
+    let local: Value = serde_json::from_slice(&bytes["library/project-items.json"]).unwrap();
+    let pins: Vec<_> = local["git_pins"].as_array().unwrap().iter().filter(|p| p["key"]["kind"] == kind).collect();
+    assert_eq!(pins.len(), 1, "{pins:?}");
+    assert_eq!(pins[0]["key"]["revision"], revision);
+    assert_eq!(pins[0]["repository"]["commit"], commit.repeat(40));
+    assert_eq!(pins[0]["repository"]["origin"], "https://example.invalid/native.git");
+}
+
+#[test]
+fn git_adoption_replaces_symbol_and_part_provenance() {
+    let (mut session, documents, key) = fixture(2);
+    install_git(&mut session, "demo", &documents, "a");
+    place(&mut session, &key);
+    assert_git_revision(&session, "symbol", 1, "a");
+    install_git(&mut session, "demo", &documents, "b");
+    let id = session.project().unwrap().components().next().unwrap().id();
+    adopt(&mut session, &[id]);
+    assert_git_revision(&session, "symbol", 2, "b");
+
+    let (mut session, mut documents, _, mut part) = pinned_part_fixture();
+    part.name = "Updated title".into();
+    part.revision = 2;
+    documents.insert("parts/owned-r2.json".into(), part.encode().unwrap());
+    install_git(&mut session, "demo", &documents, "b");
+    let id = session.project().unwrap().components().next().unwrap().id();
+    adopt(&mut session, &[id]);
+    assert_git_revision(&session, "part", 2, "b");
+}
+
 /// Publish independent synthetic symbols through the native authoring encoder.
 fn symbols(last: u32) -> (Documents, Key) {
     let manifest = new_library("revision-demo", "Revision demo", "MIT OR Apache-2.0").unwrap();
