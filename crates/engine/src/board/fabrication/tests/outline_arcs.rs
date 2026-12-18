@@ -340,6 +340,60 @@ fn outline_lower_left_ignores_open_arcs_outside_the_profile() {
     assert_eq!(after.files, before.files);
 }
 
+#[test]
+fn outline_lower_left_uses_only_the_recipe_profile_layers() {
+    let mut s = blank_board();
+    outline(&mut s);
+    let selected = outline_layer(&s);
+    let other = Uuid::from_u128(0x456);
+    let mut setup = s.inspect()["project"]["board"]["setup"].clone();
+    let layers = setup["layers"].as_array_mut().unwrap();
+    let mut extra = layers.iter().find(|layer| layer["id"] == json!(selected)).unwrap().clone();
+    extra["id"] = json!(other);
+    extra["name"] = json!("Alternate outline");
+    layers.push(extra);
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":s.revision()})).unwrap();
+    let center = pt_json(-20_000_000, 40_000_000);
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": other,
+            "points": [pt_json(-24_000_000, 40_000_000), pt_json(-16_000_000, 40_000_000)],
+            "arcs": [
+                {"edge": 0, "center": center, "direction": "clockwise"},
+                {"edge": 1, "center": center, "direction": "clockwise"},
+            ],
+            "closed": true,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let board = view(&s).target.board;
+    let anchor = json!({"kind":"outline_lower_left"});
+    s.apply(SET_PLACEMENT_ORIGIN, &json!({"board":board,"expected_revision":s.revision(),"origin":anchor})).unwrap();
+    let saved = view(&s).placement_origin().unwrap();
+    assert_eq!(saved.at, pt(-24_000_000, 44_000_000));
+    let recipe = Uuid::from_u128(0x123);
+    let mut content = json!({"board":board,"name":"Profile","units":"mm","file_stem":"selected","gerber_layers":[selected],"drill":true});
+    let mut run = |content: &Value| {
+        s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"expected_revision":s.revision(),"content":content}))
+            .unwrap();
+        s.capture_fabrication_run(recipe, s.revision(), None).unwrap().generate().unwrap()
+    };
+    for source in [saved.source, OriginSource::Recipe { recipe }] {
+        let output = run(&content);
+        let origin = output.record().origin;
+        assert_eq!(origin.source, source);
+        assert_eq!(origin.at, pt(-5_000_000, 35_000_000));
+        assert!(file(output.files(), OUTLINE_FILE.0).contains("X0Y0D01*"));
+        let frame = format!("TF.SameCoordinates,{}", same_coordinates_id(origin));
+        assert!(output.files().iter().all(|file| file.contents.contains(&frame)));
+        content["origin"] = anchor.clone();
+    }
+    content["gerber_layers"] = json!([]);
+    assert_eq!(run(&content).record().origin.at, saved.at);
+}
+
 /// Open curved outline drawings stay out of the physical profile, and curved silkscreen artwork
 /// emits native arcs only on its own Gerber layer with the Material aperture function.
 #[test]

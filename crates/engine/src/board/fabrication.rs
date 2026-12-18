@@ -1159,10 +1159,8 @@ impl BoardView<'_> {
         if profile_selected && closed_outline.is_empty() {
             return Err(OUTLINE_REQUIRED.into());
         }
-        let origin = match selection.0.and_then(|configured| configured.content.origin.map(|anchor| (anchor, configured.origin_source))) {
-            Some((anchor, source)) => self.resolve_output_origin(anchor, source)?,
-            None => self.placement_origin()?,
-        };
+        let configured_origin = selection.0.and_then(|configured| configured.content.origin.map(|anchor| (anchor, configured.origin_source)));
+        let origin = self.resolve_output_origin(configured_origin, profile_selected.then_some(closed_outline.as_slice()))?;
         let frame = origin.frame();
         let outline_view = if profile_selected { Some(OutlineView::new(frame, &closed_outline).ok_or(OUTLINE_REQUIRED)?) } else { None };
         let (plated, non_plated) =
