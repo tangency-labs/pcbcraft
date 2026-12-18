@@ -125,8 +125,10 @@ impl Sources {
                         && (cfg!(target_arch = "wasm32") || !r.path.is_empty())
                         && r.path.len() <= MAX_PATH_BYTES
                 }) && entries.iter().map(|r| &r.source).collect::<std::collections::BTreeSet<_>>().len() == entries.len()
-            })
-            .unwrap_or_default();
+            });
+        #[cfg(not(target_arch = "wasm32"))]
+        let valid = registered.is_some();
+        let registered = registered.unwrap_or_default();
         let pending = if cfg!(target_arch = "wasm32") { Vec::new() } else { registered.clone() };
         let statuses = if cfg!(target_arch = "wasm32") {
             registered.iter().map(|r| (r.source.clone(), "Needs reopening".into())).collect()
@@ -135,7 +137,7 @@ impl Sources {
         };
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            git: git::State::restored(&registered),
+            git: git::State::restored(&registered, valid),
             pending,
             registered,
             statuses,
