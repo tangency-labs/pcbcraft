@@ -38,7 +38,7 @@ pub fn migrate_board_layout(mut documents: Documents, root: &str) -> Result<Docu
     Ok(documents)
 }
 /// Each JSON document is bounded independently; large projects need not fit in one legacy file.
-pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DOCUMENT_BYTES: usize = 18 * 1024 * 1024;
 /// Bound total decoded documents below the packed-file limit, leaving room for ZIP metadata.
 pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 /// Bound directory metadata as well as payload allocation.
@@ -104,6 +104,7 @@ const ASSEMBLY_PROFILE_PROJECT_FORMAT: &str = "pcbcraft-project/36";
 const COMPACT_PART_GROUP_PROJECT_FORMAT: &str = "pcbcraft-project/39";
 const PAIR_PROJECT_FORMAT: &str = "pcbcraft-project/45";
 /// Optional project-owned lifecycle assessments; only the current project format carries them.
+const LOCAL_LIBRARY_PATH: &str = "library/project-items.json";
 const LIFECYCLE_PATH: &str = "library/lifecycle.json";
 // Read-only recipe envelopes from earlier builds.
 const OUTPUT_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/47";
@@ -961,7 +962,7 @@ struct BoardDocument {
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH | SIMULATION_SETUP_PATH)
+    if matches!(path, ENTRY_POINT | "board.json" | LOCAL_LIBRARY_PATH | LIFECYCLE_PATH | SIMULATION_SETUP_PATH)
         || layout::is_board_path(path)
         || layout::is_instances_path(path)
         || layout::is_variant_path(path)
@@ -1125,11 +1126,6 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (false, None) => Default::default(),
         (required, _) => check_project_field(&project.format, "model_storage", required, !required).map(|_| Default::default())?,
     };
-    if !storage_format && let Some(path) = documents.keys().find(|path| super::assets::is_model_asset_path(path)) {
-        return Err(format!(
-            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} with model storage."
-        ));
-    }
     let variant_format = project.format == VARIANT_PROJECT_FORMAT;
     let variant_ids = match (variant_format, model_format, project.assembly_variants.take()) {
         (true, _, Some(ids)) | (_, true, Some(ids)) if !ids.is_empty() => {
@@ -1159,6 +1155,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
+    let local_library = match documents.get(LOCAL_LIBRARY_PATH) {
+        Some(bytes) if current_format => crate::library::sources::inventory::LocalLibrary::decode(bytes)?,
+        Some(_) => return Err(format!("{LOCAL_LIBRARY_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
+        None => Default::default(),
+    };
     let lifecycle = match documents.get(LIFECYCLE_PATH) {
         Some(bytes) if current_format => {
             crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
@@ -1419,6 +1420,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut used = BTreeSet::from([ENTRY_POINT.to_owned()]);
     if setup_format {
         used.insert(SIMULATION_SETUP_PATH.to_owned());
+    }
+    if !local_library.is_empty() {
+        used.insert(LOCAL_LIBRARY_PATH.to_owned());
     }
     if !lifecycle.is_empty() {
         used.insert(LIFECYCLE_PATH.to_owned());
@@ -1803,6 +1807,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         board: Arc::default(),
         named_graph: Arc::default(),
         asset_payloads: Arc::default(),
+        linked_steps: Arc::default(),
         model_storage: Arc::default(),
         rejected_model_assets: Arc::default(),
         board_graphics: Arc::default(),
@@ -1816,6 +1821,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        local_library: Arc::default(),
         lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         simulation_setups: Arc::default(),
@@ -2701,7 +2707,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::PAD_NET_AREA_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::FINISHED_HOLE_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -2808,10 +2814,34 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.schematic_packages).definitions = std::mem::take(&mut Arc::make_mut(&mut project_data.board).definitions);
     }
     project_data.numeric_id_high_water = numeric_id_high_water;
-    // A model asset is adopted only when an embedded pinned record verifies it; any other model
+    // A pinned model or a packaged footprint body must verify each model asset; any other model
     // asset never blocks the open and is left out of the next save.
-    let embedded =
+    let mut embedded =
         crate::part_instances::model_storage::embedded_assets(&model_storage, selections.values().flat_map(|part| part.resolved.models.values()));
+    let parts = selections.values().chain(assembly_variants.iter().flat_map(|variant| variant.substitutions.values()));
+    let local_footprints = local_library.footprints().collect::<Result<Vec<_>, _>>()?;
+    for definition in project_data
+        .board
+        .definitions
+        .values()
+        .chain(project_data.schematic_packages.definitions.values())
+        .chain(local_footprints.iter())
+        .chain(parts.flat_map(|part| part.resolved.footprints.values()))
+    {
+        for path in super::assets::footprint_steps(definition) {
+            if let Some(bytes) = documents.get(path) {
+                embedded.insert((path.clone(), bytes.len()));
+            }
+        }
+    }
+    if !storage_format
+        && let Some(path) =
+            documents.keys().find(|path| super::assets::is_model_asset_path(path) && !embedded.contains(&((*path).clone(), documents[*path].len())))
+    {
+        return Err(format!(
+            "{path}: embedded model assets require {STORAGE_PROJECT_FORMAT}, {VARIABLE_NET_PROJECT_FORMAT} or {SIMULATION_SETUP_PROJECT_FORMAT} with model storage."
+        ));
+    }
     let payloads: super::assets::Payloads = documents
         .iter()
         .filter(|(path, bytes)| {
@@ -2841,9 +2871,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             }
         }
     }
+    for fp in &local_footprints {
+        super::assets::check_references(fp, &payloads)?;
+    }
     project_data.asset_payloads = Arc::new(payloads);
     project_data.model_storage = Arc::new(model_storage);
     project_data.rejected_model_assets = Arc::new(rejected_model_assets);
+    project_data.local_library = Arc::new(local_library);
+    if !project_data.local_library.is_empty() {
+        crate::library::sources::inventory::Inventory::for_browser(project_data)?;
+    }
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.simulation_setups = Arc::new(simulation_setups);
     project_data.page_reference_settings = page_references;
@@ -3454,6 +3491,8 @@ struct ProjectHeaderFacts {
 /// downloads can yield between frames, without constructing a legacy monolithic document.
 pub struct DocumentsEncoder {
     project: Arc<Project>,
+    /// Only bodies in definitions actually written may keep an imported model alive.
+    footprint_steps: BTreeSet<String>,
     /// The model assets embedded records verify, found when the asset phase starts.
     embedded_models: Option<BTreeSet<(String, usize)>>,
     documents: Documents,
@@ -3514,6 +3553,7 @@ impl DocumentsEncoder {
         let use_compact_memberships = project.prefer_compact_part_groups && !project.part_group_memberships.is_empty();
         Self {
             project,
+            footprint_steps: BTreeSet::new(),
             embedded_models: None,
             documents: Documents::new(),
             bytes: Vec::new(),
@@ -3811,6 +3851,14 @@ impl DocumentsEncoder {
                             })
                         })
                         .collect::<Result<Vec<_>, String>>()?;
+                    if !p.local_library.is_empty() {
+                        for fp in p.local_library.footprints() {
+                            let fp = fp?;
+                            super::assets::check_references(&fp, &p.asset_payloads)?;
+                            self.footprint_steps.extend(super::assets::footprint_steps(&fp).cloned());
+                        }
+                        self.documents.insert(LOCAL_LIBRARY_PATH.into(), p.local_library.encode()?);
+                    }
                     if !p.lifecycle.is_empty() {
                         self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
                     }
@@ -3933,7 +3981,7 @@ impl DocumentsEncoder {
                     let p = &self.project;
                     if let Some((index, ordinal)) = next_substitute(p.assembly_variants(), self.substitute_cursor) {
                         let selection = &p.assembly_variants()[index].substitutions[&ordinal];
-                        if self.dependency_encoding.step(selection, &p.asset_payloads, &mut self.documents)? {
+                        if self.dependency_encoding.step(selection, &p.asset_payloads, &mut self.documents, &mut self.footprint_steps)? {
                             let symbol = selection.resolved.symbol.as_ref().ok_or("substituted part without a pinned symbol during save")?;
                             collect_definition(
                                 &mut self.definitions,
@@ -4028,7 +4076,7 @@ impl DocumentsEncoder {
                 35 => {
                     let part =
                         self.project.components.get(&self.cursor).and_then(|component| component.part.as_ref()).ok_or("missing part during save")?;
-                    if self.dependency_encoding.step(part, &self.project.asset_payloads, &mut self.documents)? {
+                    if self.dependency_encoding.step(part, &self.project.asset_payloads, &mut self.documents, &mut self.footprint_steps)? {
                         self.phase = 1;
                     }
                 }
@@ -4416,6 +4464,7 @@ impl DocumentsEncoder {
                 11 => {
                     if let Some(((library, id, revision), definition)) = self.footprint_definitions.pop_first() {
                         super::assets::check_references(&definition, &self.project.asset_payloads)?;
+                        self.footprint_steps.extend(super::assets::footprint_steps(&definition).cloned());
                         crate::part_instances::storage::insert(
                             &mut self.documents,
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
@@ -4438,8 +4487,11 @@ impl DocumentsEncoder {
                         |path| assets.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
                     );
                     if let Some((path, bytes)) = next {
-                        // Model bytes are saved only while an embedded record verifies them.
-                        if !super::assets::is_model_asset_path(path) || embedded.contains(&(path.clone(), bytes.len())) {
+                        // Only retained body references and embedded records carry STEP bytes.
+                        if !super::assets::is_model_asset_path(path)
+                            || self.footprint_steps.contains(path)
+                            || embedded.contains(&(path.clone(), bytes.len()))
+                        {
                             self.documents.insert(path.clone(), bytes.to_vec());
                         }
                         self.document_cursor = Some(path.clone());
@@ -4743,7 +4795,7 @@ impl Write for BoardByteCounter {
     /// Refuse the first excess byte; never return a partial successful write.
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > MAX_DOCUMENT_BYTES - self.0 {
-            return Err(std::io::Error::other("board document exceeds the 16 MiB limit"));
+            return Err(std::io::Error::other(format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024))));
         }
         self.0 += bytes.len();
         Ok(bytes.len())
@@ -6845,7 +6897,7 @@ mod tests {
         assert_eq!(header.index, 1, "exactly the first group record fit");
         let mut capped_whole = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
         assert_eq!(board_metadata_header(&mut capped_whole, &project, super::CURRENT_BOARD_FORMAT).unwrap_err(), error);
-        assert!(error.contains("16 MiB"), "{error}");
+        assert!(error.contains(&format!("{} MiB", super::MAX_DOCUMENT_BYTES / (1024 * 1024))), "{error}");
     }
 
     /// In the copper job's size check (not only the Save codec), a saved baseline with many net

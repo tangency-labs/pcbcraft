@@ -1,0 +1,58 @@
+# Fuzzes the Altium ASCII reader for one hour each week, and on demand for a chosen time.
+# The seed corpus is synthetic (crates/altium-ascii/fuzz/seeds). An input that fails is uploaded
+# as an artifact; add it to crates/altium-ascii/fuzz/regressions so the ordinary tests keep it.
+name: Fuzz
+
+on:
+  schedule:
+    - cron: '41 7 * * 0'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Fuzzing time in seconds (1–3600)
+        required: false
+        default: '3600'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_FUZZ_VERSION: 0.12.0
+
+jobs:
+  altium-ascii:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    env:
+      FUZZ_SECONDS: ${{ github.event.inputs.seconds || '3600' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: Fuzz the reader
+        working-directory: crates/altium-ascii
+        # Inputs up to 64 KiB; a run fails on any panic, on an input that takes more than
+        # 10 s, on a single allocation over 256 MiB or on more than 2 GiB of memory in use.
+        run: |
+          if ! [[ "$FUZZ_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]] || (( FUZZ_SECONDS > 3600 )); then
+            echo 'Fuzzing time must be a whole number of seconds from 1 to 3600.' >&2
+            exit 2
+          fi
+          mkdir -p fuzz/corpus/ascii_reader
+          cargo fuzz run ascii_reader fuzz/corpus/ascii_reader fuzz/seeds fuzz/regressions -- \
+            -max_total_time="$FUZZ_SECONDS" -max_len=65536 -timeout=10 \
+            -malloc_limit_mb=256 -rss_limit_mb=2048
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: altium-ascii-fuzz-artifacts
+          path: crates/altium-ascii/fuzz/artifacts
+          if-no-files-found: ignore

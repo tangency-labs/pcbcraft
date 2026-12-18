@@ -22,6 +22,25 @@ Adopted [lifecycle assessments](#adopted-lifecycle-assessments) are stored in th
 optional `library/lifecycle.json` document under the current project format, with
 no format number of their own; projects without adopted assessments write no
 lifecycle document and keep their byte reuse.
+The first project library edit captures the imported definitions in
+`library/project-items.json` alongside the new revision. The document has
+a `format` field of `pcbcraft-project-library/1` and an `items` array of
+up to 65,536 records. Each record contains a `key` (library, kind, id and
+revision) and the corresponding native symbol, footprint, part or manufacturer
+part JSON in `body`. Keys must be unique and agree with the definitions.
+A placed revision can share an address only with identical content.
+Footprints reuse the project's existing content-addressed STEP assets.
+Older readers that do not recognize this managed library document refuse
+the project, even if the manifest version is unchanged. This also applies
+when saving a reference-only import with resolved model sizes, since the
+project stores those sizes in the same document under
+`linked_sizes`, an optional map from lowercase SHA-256 to byte count
+(1 through 64 MiB in bytes, up to 65,536 entries). At least one revision
+or link is required. Stock files use a content address in the project
+library under `models/assets/`. The footprint retains the media type and
+original variable-qualified source. Resolved host directories and cached
+geometry never enter the document.
+
 Project/22 adds [project parameters](#parameter-records); project/23 adds generated
 net numbers and can also store project parameters.
 Project/24 adds the [part-group catalog](part-groups.md); its expanded
@@ -375,8 +394,12 @@ offline with them. The project default and a mode for single models are saved in
   reserved `${` prefix, which selects project/73, a sheet has a saved Simulation setup,
   which selects project/74, or a net class has thermal settings, which selects project/75.
   Project/72 requires the field. Projects in formats /73–/75 accept it when present. All of
-  these formats require it for embedded
-  `assets/<sha256>.step` files.
+  these formats require it for embedded library records.
+- **Imported footprint bodies.** Desktop KiCad import can package STEP bytes at
+  the same content address without changing library storage preferences. In
+  the absence of model storage, a matching packaged STEP asset referenced by
+  a footprint body is required for each such file. A missing or corrupt model
+  leaves the footprint usable without its 3D geometry.
 - **What Embed copies.** A pinned record is embedded when its mode is Embed, its
   record says `redistribution: allowed`, and its bytes match the record's size and
   SHA-256. The bytes come from the project itself or an installed library folder's
@@ -1177,7 +1200,8 @@ so saving a project does not advance the format of an existing pinned footprint.
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance, and any authored assembly orientation statement or assembly label settings |
 | `library/models/<library>/<model>.r<revision>.json` | `pcbcraft-model/1` (accepted only with `project.json` format `pcbcraft-project/70`–`/76` or `/78`) | One pinned 3D model record bound by a pinned part's package; never its geometry bytes |
-| `assets/<sha256>.step` | Exact STEP bytes (accepted with model storage in `project.json` format `pcbcraft-project/72`–`/76` or `/78`) | The geometry of an embedded model record; see [3D model storage](#3d-model-storage) |
+| `assets/<sha256>.step` | Exact STEP bytes (for a packaged footprint body or with model storage in `project.json` format `pcbcraft-project/72`–`/76` or `/78`) | Embedded geometry. See [3D model storage](#3d-model-storage) |
+| `library/project-items.json` | `pcbcraft-project-library/1` | Optional project-owned KiCad library revisions and linked model sizes. |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
@@ -1553,7 +1577,7 @@ history, Undo clears the lock but keeps that saved metadata. Lock inspection
 always reports a boolean, including false. See [Properties and shared commands](../quickstart.md#designator-locks).
 
 Ordinary Apply validates the model but does not encode the entire native project.
-Adding a lock can push an otherwise valid document over the 16 MiB per-document
+Adding a lock can push an otherwise valid document over the 18 MiB per-document
 or 48 MiB document-set limit. Preview performs both encodes after ordinary command
 validation and refuses if either does not fit, without changing the live project.
 A successful Apply is therefore not a promise that Save will fit: a refused Save
@@ -2253,7 +2277,7 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 | Bound | Limit |
 |---|---|
 | Legacy single JSON document | 4 MiB |
-| Each split JSON document | 16 MiB |
+| Each split JSON document | 18 MiB |
 | Each binary asset payload | 8 MiB |
 | All split documents and assets combined, apart from model assets | 48 MiB |
 | Each embedded model asset | 64 MiB |
@@ -2263,7 +2287,14 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 | Packed file | 512 MiB |
 
 These bounds supplement existing symbol, wire, geometry and library-definition
-limits; separating files does not remove those model constraints.
+limits; separating files does not remove those model constraints. A command-built
+regression combines 65,536 tracks, 16,384 vias, 16,384 pads in 4,096 footprints
+and 64 copper layers. It checks that 18 MiB is the smallest whole-MiB per-document
+budget for this fixture, that the total documents and packed file remain within
+their unchanged limits, and that decoding and re-encoding yields identical
+canonical document and archive bytes. This is not a filesystem no-op Save test.
+Documents larger than 16 MiB need a reader with the raised byte limit. No saved
+fields, format versions or model admission limits change.
 
 ## Folder publication and recovery
 
@@ -2364,6 +2395,100 @@ These native tests use the same subprocess mechanism on Linux, Windows and
 macOS. A pass applies to the platform that ran it; killing a process preserves
 the OS cache and does not show what survives a power cut.
 
+### Simulated power loss during folder replacement
+
+The storage test records successful file and directory operations in a save of
+an existing synthetic project. It reconstructs the project after each cut:
+file bytes survive a file sync, names survive a sync of their parent directory,
+and the last unsynced write can be lost or leave a prefix if its name survives.
+The normal open path must validate and re-encode exactly the old project before
+the transaction directory is durable, and exactly the new project afterward.
+Scratch cleanup after the journal is durably unlinked is outside the model;
+it cannot change which project opens. The fixture does not cover initial saves,
+archive writes, recovery-snapshot writes, or standalone library saves.
+
+This models explicit sync boundaries on every test platform; it neither models
+all filesystem write orderings nor proves a host implements directory sync.
+
+### Opt-in guest power-cut experiment
+
+The Linux guest test is ignored by default. No real VM power cut has been run.
+Stopping the QEMU process drops the guest's memory, not the host's; this is not
+a physical power-cut test.
+
+To try it on a host where abrupt VM termination is permitted:
+
+1. Prepare an offline, disposable x86-64 Linux qcow2 image with a BIOS-bootable
+   virtio disk, `/run` on tmpfs, and a QEMU guest agent on
+   `org.qemu.guest_agent.0`. Enable `guest-sync-delimited`, `guest-ping`,
+   `guest-exec`, `guest-exec-status` and the guest file operations. The user
+   running the fixture through the agent must have write access to `/run` so the
+   fixture can create `/run/pcbcraft-power-cut-ready`.
+   The image must not contain the guest fixture directory (defined by `ROOT` in
+   `crates/storage/src/power_cut_guest.rs`) or the marker
+   `/run/pcbcraft-power-cut-ready`. Do not use a disk with real data.
+2. In a guest-compatible Linux environment, run
+   `cargo test --locked -p pcbcraft-storage --lib --no-run` and install the test
+   executable reported by Cargo as `/usr/local/bin/pcbcraft-storage-tests` in the
+   image. Shut the image down before using it as backing storage.
+3. With QEMU and `qemu-img` available, run from a short working directory:
+   `python3 /path/to/pcbcraft/scripts/power-cut-qemu.py --disposable-guest --guest-image /absolute/path/to/guest.qcow2`.
+   Optionally use `--mode folder` or `--mode snapshot` to select one target.
+
+Each case boots a fresh copy-on-write overlay without networking or shared
+folders, flushes a synthetic baseline, and waits for an exact save or snapshot
+checkpoint before force-stopping the QEMU process it started. After rebooting
+the same overlay, the test opens and re-encodes both projects. At `journal` and
+`completed`, the folder must reopen as the complete new project. At `staged`
+and all snapshot checkpoints, the affected target must contain either the
+complete old or the complete new project. The other target must be unchanged.
+The driver removes the overlay and stops at the first error or timeout.
+
+## Local history of saved versions
+
+When a desktop Save replaces an existing project, a background writer tries to
+keep the previous saved version in the per-user recovery directory. It does not
+copy unfinished edits, create an entry on the first save, or record an unchanged
+save. Save As does not replace or record the source. The writer can also copy the
+previous `.pc` archive to `<name>.pc.bak` beside it. It creates a new backup only
+at an unused path and rotates it only when its private record matches the
+current backup bytes. The writer checks that the archive is still the file that
+Save published, not a later save with identical bytes. A queued backup keeps a
+temporary `.pcbcraft-backup-*` hard link, not an open archive handle. If the
+filesystem does not support hard links, only the sibling backup is skipped.
+The link is removed when the job finishes or is dropped; abrupt process exit
+can leave one behind. Unrelated or modified backups are left alone.
+Neither the history store nor the backup is needed to finish saving. Pending
+history can be skipped if the app closes, the queue is full, the store is busy,
+or the disk cannot accept another entry.
+
+The store groups versions by project UUID, so copies with the same UUID share a
+list. Folder documents share objects by SHA-256; archive versions keep the
+original package bytes. By default the list retains the newest 20 versions for
+up to 30 days after replacement. Set `PCBCRAFT_HISTORY_VERSIONS` (1–100) or
+`PCBCRAFT_HISTORY_DAYS` (1–365) before starting the app and CLI to change those
+limits. Expired entries are hidden immediately and their unshared objects are
+removed on the next recorded save of that project.
+
+```text
+pcbcraft-cli project.list_history PROJECT_UUID
+pcbcraft-cli project.restore_history PROJECT_UUID VERSION_ID new-copy.pc
+pcbcraft-cli project.export_history PROJECT_UUID VERSION_ID new-folder
+```
+
+Use the UUID from the current project's `project.json` (inside a `.pc` archive
+for packed projects). The list returns JSON with each version's ID, format and
+replacement time (`saved_until`, Unix milliseconds). Each displaced version has
+its own entry, even when earlier versions contain the same bytes. Restore preserves
+archive bytes and the stored folder documents; export always writes a portable
+project folder. For older folders whose contents are normalized on open, history
+retains the normalized documents (for example, the old `project.pc` entry is
+restored as `project.json`), not the original legacy file layout. Use an unused
+destination outside existing project folders, then open the restored copy to
+inspect it. Neither command overwrites a current project or adopts the copy into
+a running editor. History browsing in the app and over MCP is not yet
+available.
+
 ## Unsaved-work recovery store
 
 The save transaction above protects saved files. `pcbcraft_storage::recovery`
@@ -2434,7 +2559,15 @@ there; recovery can read the previous recorded state, or the new snapshot
 already holds the state supplied for publication. The writer tries another
 snapshot at the next edit.
 
-The journal has a size limit. When it grows past twice the size of its snapshot,
+A single edit can exceed the 64 MiB frame payload limit, for example when
+embedding 3D models. In that case the writer publishes the edited project as a
+new recovery snapshot and starts an empty journal. If publication fails before
+the snapshot rename, recovery still holds the previous state. The writer reports
+the failure and can still append a later edit if its changes from that state
+fit in a frame. After the rename, the old journal no longer matches the snapshot,
+so a failed publication requires a fresh snapshot on the next edit.
+
+The total journal size has a separate limit. When it grows past twice the size of its snapshot,
 or past 1 MiB if that is larger, the state after the edit that crossed the limit
 becomes a new snapshot and the journal starts again empty. Recovery then reads
 the snapshot, records up to the larger of twice its size and 1 MiB, and the one
