@@ -133,6 +133,7 @@ pub(crate) struct InsertDraft {
     pub(crate) y: String,
     pub(crate) units: Unit,
     pub(crate) preview: Result<BlockPreview, String>,
+    preview_page: usize,
     pub(crate) preview_target: Option<(i64, i64)>,
     pub(super) cursor: Option<pcbcraft_engine::clipboard::SchematicPastePreview>,
     pub(crate) preview_job: Option<u64>,
@@ -622,8 +623,13 @@ impl PcbApp {
         None
     }
 
-    /// Open Save as Block… for the active schematic view (defaulting to the current selection
-    /// when non-empty, or the whole active sheet when nothing is selected) and focus the main host.
+    /// Ribbon and blank-canvas capture need a selection, unlike addressed Browser saves.
+    pub(crate) fn can_save_block_selection(&self) -> bool {
+        let view = &self.views.active.schematic;
+        self.block_menu_availability().0 && has_block_selection(&view.selection, view.selected_hierarchy)
+    }
+
+    /// Open Save as Block… for the active selection and focus the main host.
     pub(super) fn begin_save_block_active(&mut self, ctx: &Context) {
         if let Some(reason) = self.reusable_block_blocked() {
             self.message = Some(reason.into());
@@ -654,8 +660,11 @@ impl PcbApp {
             .map(|(kind, id)| kind.object_id(id))
             .into_iter()
             .collect();
-        let has_selection = !items.is_empty() || !objects.is_empty();
-        let name = if has_selection { format!("{sheet_name} block") } else { sheet_name.clone() };
+        if items.is_empty() && objects.is_empty() {
+            self.message = Some("Select schematic objects or use Save Sheet as Block… in the Project Browser.".into());
+            return;
+        }
+        let name = format!("{sheet_name} block");
         self.dialog = Dialog::SaveBlock(Box::new(SaveDraft {
             source,
             authority,
@@ -663,8 +672,8 @@ impl PcbApp {
             sheet_name,
             items,
             objects,
-            scope: if has_selection { CaptureScope::Selection } else { CaptureScope::Sheet },
-            can_capture_selection: has_selection,
+            scope: CaptureScope::Selection,
+            can_capture_selection: true,
             name,
             pending_job: None,
             error: None,
@@ -1008,6 +1017,7 @@ impl PcbApp {
             y: edit_label(point.y_nm, units),
             units,
             preview: Err("Preparing block preview…".into()),
+            preview_page: 0,
             preview_target: None,
             cursor: None,
             preview_job: None,
@@ -1211,7 +1221,7 @@ impl PcbApp {
             let y_field = properties::named_text(ui, "Y", &mut draft.y, format!("{scope}:y"));
             let enter = (x_field.lost_focus() || y_field.lost_focus()) && ui.input(|input| input.key_pressed(Key::Enter));
             ui.add_space(6.0);
-            render_preview(ui, &draft.preview, preview_loading);
+            render_preview(ui, &draft.preview, preview_loading, &mut draft.preview_page);
             if inserting {
                 ui.add_space(4.0);
                 ui.weak("Inserting reusable block…");
@@ -1328,10 +1338,21 @@ impl PcbApp {
     }
 }
 
+/// A sheet pin belongs to the child sheet and cannot be captured on its own.
+pub(crate) fn has_block_selection(items: &Selection, hierarchy: Option<(crate::hierarchy::Kind, u64)>) -> bool {
+    !items.is_empty() || hierarchy.is_some_and(|(kind, _)| kind != crate::hierarchy::Kind::SheetPin)
+}
+
 const PREVIEW_ROW_CAP: usize = 64;
 
-/// Render the bounded dry-run block preview (capped at 64 rows per category) or its current status.
-fn render_preview(ui: &mut Ui, preview: &Result<BlockPreview, String>, loading: bool) {
+/// Render one page per category without walking earlier pages.
+fn preview_page<T>(entries: &[T], page: usize) -> &[T] {
+    let start = (page * PREVIEW_ROW_CAP).min(entries.len());
+    &entries[start..(start + PREVIEW_ROW_CAP).min(entries.len())]
+}
+
+/// Render the dry-run block preview or its current status.
+fn render_preview(ui: &mut Ui, preview: &Result<BlockPreview, String>, loading: bool, page: &mut usize) {
     if loading {
         ui.weak("Preparing block preview…");
         return;
@@ -1358,47 +1379,51 @@ fn render_preview(ui: &mut Ui, preview: &Result<BlockPreview, String>, loading: 
                 plural(c.texts),
             ));
             ui.add_space(4.0);
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                if !info.references.is_empty() {
-                    let shown: Vec<&str> = info.references.iter().take(PREVIEW_ROW_CAP).map(String::as_str).collect();
-                    let extra = info.references.len().saturating_sub(shown.len());
-                    let suffix = if extra > 0 { format!(" (+{extra} more)") } else { String::new() };
-                    ui.label(format!("References: {}{suffix}", shown.join(", ")));
+            let longest = [info.references.len(), info.sheets.len(), info.ports.len(), info.labels.len(), info.texts.len()]
+                .into_iter()
+                .max()
+                .unwrap_or_default();
+            let pages = longest.div_ceil(PREVIEW_ROW_CAP).max(1);
+            *page = (*page).min(pages - 1);
+            if pages > 1 {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(*page > 0, egui::Button::new("Previous")).clicked() {
+                        *page -= 1;
+                    }
+                    ui.label(format!("Page {} of {pages}", *page + 1));
+                    if ui.add_enabled(*page + 1 < pages, egui::Button::new("Next")).clicked() {
+                        *page += 1;
+                    }
+                });
+            }
+            egui::ScrollArea::vertical().id_salt(("block_preview", *page)).max_height(220.0).show(ui, |ui| {
+                let references = preview_page(&info.references, *page);
+                if !references.is_empty() {
+                    ui.label(format!("References: {}", references.join(", ")));
                 }
-                if !info.sheets.is_empty() {
-                    let shown: Vec<&str> = info.sheets.iter().take(PREVIEW_ROW_CAP).map(String::as_str).collect();
-                    let extra = info.sheets.len().saturating_sub(shown.len());
-                    let suffix = if extra > 0 { format!(" (+{extra} more)") } else { String::new() };
-                    ui.label(format!("Child sheets: {}{suffix}", shown.join(", ")));
+                let sheets = preview_page(&info.sheets, *page);
+                if !sheets.is_empty() {
+                    ui.label(format!("Child sheets: {}", sheets.join(", ")));
                 }
-                if !info.ports.is_empty() {
+                let ports = preview_page(&info.ports, *page);
+                if !ports.is_empty() {
                     ui.strong("Ports");
-                    for port in info.ports.iter().take(PREVIEW_ROW_CAP) {
+                    for port in ports {
                         ui.label(format!("  {} ({}) — {}", port.name, port.direction, port.sheet));
                     }
-                    let extra = info.ports.len().saturating_sub(PREVIEW_ROW_CAP);
-                    if extra > 0 {
-                        ui.weak(format!("  … and {extra} more"));
-                    }
                 }
-                if !info.labels.is_empty() {
+                let labels = preview_page(&info.labels, *page);
+                if !labels.is_empty() {
                     ui.strong("Net labels");
-                    for label in info.labels.iter().take(PREVIEW_ROW_CAP) {
+                    for label in labels {
                         ui.label(format!("  {} [{}] — {}", label.name, label.style, label.sheet));
                     }
-                    let extra = info.labels.len().saturating_sub(PREVIEW_ROW_CAP);
-                    if extra > 0 {
-                        ui.weak(format!("  … and {extra} more"));
-                    }
                 }
-                if !info.texts.is_empty() {
+                let texts = preview_page(&info.texts, *page);
+                if !texts.is_empty() {
                     ui.strong("Text notes");
-                    for note in info.texts.iter().take(PREVIEW_ROW_CAP) {
+                    for note in texts {
                         ui.label(format!("  \"{}\" — {}", note.text, note.sheet));
-                    }
-                    let extra = info.texts.len().saturating_sub(PREVIEW_ROW_CAP);
-                    if extra > 0 {
-                        ui.weak(format!("  … and {extra} more"));
                     }
                 }
             });

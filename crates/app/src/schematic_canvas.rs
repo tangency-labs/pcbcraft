@@ -1160,7 +1160,10 @@ pub(crate) fn show(
                 menu::separator(ui);
             }
             let insert_at = ui.data(|data| data.get_temp::<Pos2>(origin_id)).map(|pointer| camera.snap(pointer, rect));
-            if let Some(action) = tool_menu::clipboard(ui, !selected.is_empty() || selected_hierarchy.is_some(), insert_at, block_actions, keymap) {
+            let can_save = block_actions.0 && crate::reusable_blocks::has_block_selection(selected, selected_hierarchy);
+            if let Some(action) =
+                tool_menu::clipboard(ui, !selected.is_empty() || selected_hierarchy.is_some(), insert_at, (can_save, block_actions.1), keymap)
+            {
                 return Some(Click::ToolAction(action, ui.ctx().clone()));
             }
             menu::separator(ui);

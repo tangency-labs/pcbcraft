@@ -416,7 +416,7 @@ impl Action {
                 project && schematic && (!app.views.active.schematic.selection.is_empty() || hierarchy)
             }
             Self::Paste | Self::PasteOptions => project && schematic,
-            Self::SaveBlock => schematic && app.block_menu_availability().0,
+            Self::SaveBlock => schematic && app.can_save_block_selection(),
             Self::InsertBlock => schematic && app.block_menu_availability().1,
             Self::Sources => true,
             Self::Bom => app.bom_export_enabled(),

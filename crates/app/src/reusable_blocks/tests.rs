@@ -410,9 +410,9 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     let source_snap = source.state().session.snapshot().unwrap();
     let view_id = source.state().views.active.id().0;
 
-    // Trigger Save as Block… from active view (no selection -> whole sheet).
+    // Save the whole sheet through the Project Browser action without a selection.
     let ctx = source.ctx.clone();
-    source.state_mut().begin_save_block_active(&ctx);
+    source.state_mut().begin_save_block_for_sheet(&ctx, ViewId(view_id), source_sheet);
     source.run();
     assert!(matches!(source.state().dialog, Dialog::SaveBlock(_)));
 
@@ -503,6 +503,18 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     for suffix in ["x", "y", "ok", "cancel"] {
         assert!(handles.contains(&format!("{insert_scope}:{suffix}")), "missing {insert_scope}:{suffix}");
     }
+
+    // Exercise the real preview pager with a final reference beyond the first 64 rows.
+    if let Dialog::InsertBlock(draft) = &mut dest.state_mut().dialog {
+        draft.preview.as_mut().unwrap().references = (1..=65).map(|i| format!("R{i}")).collect();
+    }
+    dest.run();
+    dest.get_by_label("Next").click();
+    dest.run();
+    dest.get_by_label("References: R65");
+    dest.get_by_label("Previous").click();
+    dest.run();
+    dest.get_by_label("Page 1 of 2");
 
     // Cancel must be completely inert.
     click_handle(&mut dest, &format!("{insert_scope}:cancel"));
@@ -782,6 +794,18 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     let canvas_insert = format!("canvas_menu:{view}:schematic:Insert Block…");
     let hierarchy_save = format!("canvas_menu:{view}:schematic:hierarchy:sheet-symbol-{sheet_sym_id}:Save as Block…");
 
+    // Empty and sheet-pin-only selections cannot fall back to exporting the whole sheet.
+    assert!(!h.state().can_save_block_selection());
+    click_handle(&mut h, "toolbar:Clipboard:menu");
+    assert!(ui_handles(&mut h).iter().any(|(n, e, _)| n == ribbon_save && !*e));
+    press_escape(&mut h);
+    h.state_mut().views.active.schematic.selected_hierarchy = Some((crate::hierarchy::Kind::SheetPin, 1));
+    assert!(!h.state().can_save_block_selection());
+    let ctx = h.ctx.clone();
+    h.state_mut().begin_save_block_active(&ctx);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    h.state_mut().views.active.schematic.selected_hierarchy = Some((crate::hierarchy::Kind::Sheet, sheet_sym_id));
+
     // 1. Ribbon Clipboard extras menu: both enabled in Edit; clicking Save as Block… opens SaveBlock.
     click_handle(&mut h, "toolbar:Clipboard:menu");
     let handles = ui_handles(&mut h);
@@ -792,6 +816,7 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     dismiss_save_block(&mut h);
 
     // 2. Project Browser sheet context menu: right-click row, verify enabled, click Save & Insert.
+    h.state_mut().views.active.schematic.selected_hierarchy = None;
     right_click_handle(&mut h, &browser_row);
     let handles = ui_handles(&mut h);
     assert!(handles.iter().any(|(n, e, _)| n == &browser_save && *e), "browser Save as Block… must be enabled in Edit");
@@ -829,6 +854,10 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     let canvas_rect = h.get_by_label("Schematic canvas").rect();
     let blank_pos = egui::pos2(canvas_rect.right() - 120.0, canvas_rect.center().y);
     pointer_click_pos(&mut h, blank_pos, egui::PointerButton::Secondary);
+    assert!(ui_handles(&mut h).iter().any(|(n, e, _)| n == &canvas_save && !*e));
+    press_escape(&mut h);
+    h.state_mut().views.active.schematic.selected_hierarchy = Some((crate::hierarchy::Kind::Sheet, sheet_sym_id));
+    pointer_click_pos(&mut h, blank_pos, egui::PointerButton::Secondary);
     let handles = ui_handles(&mut h);
     assert!(handles.iter().any(|(n, e, _)| n == &canvas_save && *e), "canvas Save as Block… must be enabled in Edit");
     assert!(handles.iter().any(|(n, e, _)| n == &canvas_insert && *e), "canvas Insert Block… must be enabled in Edit");
@@ -861,12 +890,14 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
 
     // 4. ReadOnly scope: Save as Block… stays enabled; Insert Block… is disabled on Ribbon, Browser, and Canvas.
     switch_session_scope(h.state_mut(), SessionScope::ReadOnly);
+    h.state_mut().views.active.schematic.selected_hierarchy = Some((crate::hierarchy::Kind::Sheet, sheet_sym_id));
     h.run();
     click_handle(&mut h, "toolbar:Clipboard:menu");
     let handles = ui_handles(&mut h);
     assert!(handles.iter().any(|(n, e, _)| n == ribbon_save && *e), "ribbon Save stays enabled in ReadOnly");
     assert!(handles.iter().any(|(n, e, _)| n == ribbon_insert && !*e), "ribbon Insert must be disabled in ReadOnly");
     press_escape(&mut h);
+    h.state_mut().views.active.schematic.selected_hierarchy = Some((crate::hierarchy::Kind::Sheet, sheet_sym_id));
 
     right_click_handle(&mut h, &browser_row);
     let handles = ui_handles(&mut h);
