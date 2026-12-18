@@ -125,7 +125,7 @@ fn board_batch_renumber_waits_for_the_current_board() {
 /// Hold the report back to exercise the replacement interval without racing a worker.
 #[test]
 fn board_batch_renumber_blocks_pending_and_restored_earlier_reports() {
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     let (mut h, _folder, copy) = board_and_copy();
     edit(&mut h, SET_FOOTPRINT_TRANSFORM, |board| {
