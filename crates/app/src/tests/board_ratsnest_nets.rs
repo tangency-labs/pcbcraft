@@ -1353,3 +1353,149 @@ fn move_preview_bridges_two_tracks_with_unmapped_footprint_pad() {
     h.key_press(Key::Escape);
     h.run();
 }
+
+/// On the eight-net Dual LED board at the default Net Inspector width, hiding a single net or
+/// a whole net class lets "Show all ratsnest" wrap below the hidden count instead of pushing
+/// past the card edge, keeping every class and net eye aligned inside the card.
+#[test]
+fn net_inspector_visibility_controls_fit_at_default_panel_width() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1280., 800.));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
+    let revision = h.state().session.revision();
+    h.state_mut().files.open_path_for_test(&path, revision);
+    h.run();
+    if h.state().views.active.workspace != Workspace::Board {
+        click(&mut h, "Choose workspace");
+        click(&mut h, "PCB Layout");
+    }
+    click(&mut h, "View");
+    click(&mut h, "Toggle Net Inspector");
+    h.run_steps(2);
+
+    let nets = ["+3V3", "BASE_A", "BASE_B", "COL_A", "COL_B", "GND", "LED_A", "LED_B"];
+    let baseline_card = h.state().net_inspector.rect;
+    assert!((baseline_card.width() - 260.).abs() <= 2., "expected default 260 pt panel width: {baseline_card:?}");
+
+    let assert_text_unclipped = |h: &Harness<'_, PcbApp>, label: &str| {
+        assert!(
+            h.output().shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Text(text)
+                    if text.galley.text() == label
+                        && !text.galley.elided
+                        && shape.clip_rect.round().contains_rect(text.visual_bounding_rect())
+            )),
+            "{label:?} should paint unclipped inside the Net Inspector"
+        );
+    };
+
+    let assert_controls_fit = |h: &Harness<'_, PcbApp>, card: egui::Rect, eye_right: f32, class_names: &[&str], summary_text: Option<&str>| {
+        assert!((card.width() - baseline_card.width()).abs() <= 1., "Net Inspector width grew: {card:?} vs {baseline_card:?}");
+        if let Some(summary_text) = summary_text {
+            let summary = h.get_by_label(summary_text).rect();
+            let all = h.get_by_label("Show all ratsnest").rect();
+            assert!(card.contains_rect(summary), "summary {summary:?} overflowed card {card:?}");
+            assert!(card.contains_rect(all), "Show all ratsnest {all:?} overflowed card {card:?}");
+            assert!(all.top() >= summary.bottom() - 1., "Show all ratsnest {all:?} should wrap below summary {summary:?}");
+            assert!(all.left() <= summary.left() + 1., "wrapped Show all ratsnest {all:?} should align with summary {summary:?}");
+            assert!(all.height() <= 32., "Show all ratsnest {all:?} should stay a single-line button");
+            assert_text_unclipped(h, summary_text);
+            assert_text_unclipped(h, "Show all ratsnest");
+        }
+        for class in class_names {
+            let eye = h.get_by_label(&format!("Show ratsnest for class {class}")).rect();
+            let swatch = h.get_by_label(&format!("Ratsnest color for class {class}")).rect();
+            assert!(card.contains_rect(eye), "class {class} eye {eye:?} overflowed card {card:?}");
+            assert!(card.contains_rect(swatch), "class {class} swatch {swatch:?} overflowed card {card:?}");
+            assert!(eye.left() >= swatch.right(), "class {class} eye {eye:?} overlapped swatch {swatch:?}");
+            assert!((eye.right() - eye_right).abs() <= 0.5, "class {class} eye right {} drifted from {eye_right}", eye.right());
+        }
+        for net in nets {
+            let row = h.get_by_label(&format!("Net {net}")).rect();
+            let eye = h.get_by_label(&format!("Show ratsnest for {net}")).rect();
+            assert!(card.contains_rect(row), "net {net} row {row:?} overflowed card {card:?}");
+            assert!(card.contains_rect(eye), "net {net} eye {eye:?} overflowed card {card:?}");
+            assert!(eye.left() >= row.right(), "net {net} eye {eye:?} overlapped row {row:?}");
+            assert!((eye.right() - eye_right).abs() <= 0.5, "net {net} eye right {} drifted from {eye_right}", eye.right());
+        }
+    };
+
+    let baseline_eye_right = h.get_by_label("Show ratsnest for LED_B").rect().right();
+    assert_controls_fit(&h, baseline_card, baseline_eye_right, &[], None);
+
+    // Hide a single net (LED_B) and run two frames so any ScrollArea cached width takes effect.
+    h.get_by_label("Show ratsnest for LED_B").click();
+    h.run_steps(2);
+    assert_controls_fit(&h, h.state().net_inspector.rect, baseline_eye_right, &[], Some("Ratsnest hidden for 1 of 8 nets"));
+
+    // Reset via Show all ratsnest and verify the summary disappears cleanly.
+    click(&mut h, "Show all ratsnest");
+    h.run_steps(2);
+    assert!(h.query_by_label("Show all ratsnest").is_none());
+    assert_controls_fit(&h, h.state().net_inspector.rect, baseline_eye_right, &[], None);
+
+    // Define net classes, assign all eight nets, and check hiding one whole class and both classes.
+    let run_edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(id, &params);
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    };
+    run_edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    run_edit(&mut h, pcbcraft_engine::net_classes::CREATE, json!({"name":"Indicator Signals","rules":{}}));
+    let (power_class, signal_class) = {
+        let catalog = h.state().session.project().unwrap().net_classes();
+        (
+            catalog.definitions.iter().find(|d| d.name == "Power").unwrap().id,
+            catalog.definitions.iter().find(|d| d.name == "Indicator Signals").unwrap().id,
+        )
+    };
+    let net_target = |h: &Harness<'_, PcbApp>, name: &str| {
+        let project = h.state().session.project().unwrap();
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let pad_id = board
+            .footprints()
+            .find_map(|fp| {
+                fp.pads.iter().find_map(|pad| {
+                    let membership = pad.net_membership?;
+                    (board.net_membership_name(membership).as_deref() == Some(name)).then(|| format!("{}:{}", fp.id, pad.number))
+                })
+            })
+            .unwrap();
+        board.net_class_target_for_copper(&pad_id).unwrap().unwrap()
+    };
+    for name in ["+3V3", "GND"] {
+        let target = net_target(&h, name);
+        run_edit(&mut h, pcbcraft_engine::nets::SET_CLASSES, json!({"target":target,"classes":[power_class]}));
+    }
+    for name in ["BASE_A", "BASE_B", "COL_A", "COL_B", "LED_A", "LED_B"] {
+        let target = net_target(&h, name);
+        run_edit(&mut h, pcbcraft_engine::nets::SET_CLASSES, json!({"target":target,"classes":[signal_class]}));
+    }
+    h.run_steps(2);
+
+    let classes = ["Indicator Signals", "Power"];
+    assert_controls_fit(&h, h.state().net_inspector.rect, baseline_eye_right, &classes, None);
+
+    h.get_by_label("Show ratsnest for class Indicator Signals").click();
+    h.run_steps(2);
+    assert_controls_fit(&h, h.state().net_inspector.rect, baseline_eye_right, &classes, Some("Ratsnest hidden for 6 of 8 nets"));
+    assert!(h.get_by_label("Show ratsnest for LED_B").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Show ratsnest for GND").accesskit_node().is_disabled());
+
+    h.get_by_label("Show ratsnest for class Power").click();
+    h.run_steps(2);
+    assert_controls_fit(&h, h.state().net_inspector.rect, baseline_eye_right, &classes, Some("Ratsnest hidden for 8 of 8 nets"));
+
+    // Compact panel style keeps the same alignment and wrapping inside the card.
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    h.run_steps(2);
+    let compact_card = h.state().net_inspector.rect;
+    let compact_eye_right = h.get_by_label("Show ratsnest for class Power").rect().right();
+    assert_controls_fit(&h, compact_card, compact_eye_right, &classes, Some("Ratsnest hidden for 8 of 8 nets"));
+
+    click(&mut h, "Show all ratsnest");
+    h.run_steps(2);
+    assert!(h.query_by_label("Show all ratsnest").is_none());
+    assert!(!h.get_by_label("Show ratsnest for LED_B").accesskit_node().is_disabled());
+}

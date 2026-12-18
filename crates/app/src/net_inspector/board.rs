@@ -184,7 +184,7 @@ impl NetInspector {
                 let mut class_hidden = classes.net_filter(board);
                 if accepted && (!filter.is_default() || classes.has_hidden_filter()) {
                     let hidden = rows.iter().filter(|row| filter.hides(Some(row.id)) || class_hidden(Some(row.id))).count();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let summary = format!("Ratsnest hidden for {hidden} of {}", count(rows.len(), "net", "nets"));
                         ui.label(shell::dim(summary));
                         let all = pcbcraft_chrome::controls::small_button(ui, "Show all ratsnest");
