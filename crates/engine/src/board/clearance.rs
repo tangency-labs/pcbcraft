@@ -7,7 +7,9 @@ use super::{
     pad_groups::{DirectPadTies, allows_direct_pad_tie},
     pair_index::{PairIndex, PairStep, PairWalk},
     post_machining::NpthStack,
-    track::{Copper, Land, Via, islands_with_workers, lands, lands_from_footprints, with_logical_pad_contacts, with_logical_pad_contacts_with_workers},
+    track::{
+        Copper, Land, Via, islands_with_workers, lands, lands_from_footprints, with_logical_pad_contacts, with_logical_pad_contacts_with_workers,
+    },
     view::{BoardTarget, BoardView, FootprintView},
 };
 use crate::{CommandError, Project, Session, schematic::Point};
