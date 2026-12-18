@@ -152,6 +152,13 @@ fn draft_actions(ui: &mut egui::Ui, handle: &str) -> (bool, bool) {
 }
 
 impl Inspector {
+    /// A hidden width field no longer owns focus. Keep unapplied appearance values intact.
+    pub(super) fn clear_width_focus(&mut self) {
+        if let Ok(Some(Fields::Single(edit))) = &mut self.edit {
+            edit.editing_width = false;
+        }
+    }
+
     /// Count only changes still applicable to this input, including mixed-selection assignments.
     pub(super) fn has_pending_edit(&self, source: ViewInput, selection: &Selection) -> bool {
         if self.source != source || &self.selection != selection {

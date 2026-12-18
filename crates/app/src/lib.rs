@@ -4318,7 +4318,6 @@ impl PcbApp {
             Some(board_outputs::Completed { result: Err(error), .. }) => self.message = Some(error),
         }
         self.project_file_tick(&ctx);
-        self.open_saved_fabrication_when_ready(&ctx);
         #[cfg(target_arch = "wasm32")]
         self.warn_before_leaving();
         self.views.sync(&self.session);
@@ -4349,6 +4348,8 @@ impl PcbApp {
         self.detached_editor(&ctx);
         self.finish_editor_drag(&ctx);
         self.finish_view_actions(&ctx);
+        // Immediate child viewports publish this frame's input only during detached_editor.
+        self.open_saved_fabrication_when_ready(&ctx);
         self.repaint_for_saved_fabrication(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);

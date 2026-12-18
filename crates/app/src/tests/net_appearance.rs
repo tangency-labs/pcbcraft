@@ -445,6 +445,28 @@ fn width_enter_is_scoped_to_selected_net_and_undoes_once() {
     assert_eq!(wire_stroke(&h, 0, &other), other_before);
 }
 
+/// Hiding Properties releases focus alone, not a changed appearance on the same wire.
+#[test]
+fn hidden_properties_release_width_focus_but_keep_appearance_changes() {
+    let mut h = harness();
+    click(&mut h, "Set wire width");
+    set_spin(&mut h, "Wire stroke width", "300");
+    let ctx = h.ctx.clone();
+    for changed in [false, true] {
+        if changed {
+            h.state_mut().set_panel(&ctx, crate::Panel::Properties, true).unwrap();
+            h.run();
+            click(&mut h, "Set wire color");
+        }
+        h.get_by_role_and_label(egui::Role::SpinButton, "Wire stroke width").click();
+        h.run();
+        assert!(h.state().views.active.has_pending_input(&h.state().session));
+        h.state_mut().set_panel(&ctx, crate::Panel::Properties, false).unwrap();
+        h.run();
+        assert_eq!(h.state().views.active.has_pending_input(&h.state().session), changed);
+    }
+}
+
 /// Unparseable text on an existing override owns focus even without a numeric change.
 #[test]
 fn unfinished_wire_width_blocks_review_only_for_its_selection() {

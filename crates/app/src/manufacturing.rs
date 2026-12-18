@@ -183,16 +183,16 @@ impl PcbApp {
     }
 
     /// Whether live workspace, canvas, picker or modal state should keep focus before review opens.
-    /// Before painting, leave arriving input to the editor: its first keystroke can create a
-    /// draft that the previous frame did not have. After painting, only retained work matters.
-    fn automatic_review_blocked(&self, ctx: &egui::Context, before_frame: bool) -> bool {
+    /// Dispatch checks raw events after all hosts render, even if a widget consumed them.
+    /// For scheduling a follow-up frame only retained work matters.
+    fn automatic_review_blocked(&self, ctx: &egui::Context, include_events: bool) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let choosing_file = crate::native_picker::NativePicker::busy(ctx);
         #[cfg(target_arch = "wasm32")]
         let choosing_file = false;
         let typed = |input: &egui::InputState| {
             use egui::Event;
-            input.events.iter().any(|event| {
+            input.raw.events.iter().any(|event| {
                 matches!(
                     event,
                     Event::Key { pressed: true, .. }
@@ -205,12 +205,12 @@ impl PcbApp {
                 )
             })
         };
-        let arriving = before_frame && ctx.input(|input| input.pointer.any_released());
+        let arriving = include_events && ctx.input(|input| input.pointer.any_released());
         let host_input = self
             .views
             .hosts
             .keys()
-            .any(|&host| ctx.input_for(editor_windows::viewport(host), |input| input.pointer.any_down() || (before_frame && typed(input))));
+            .any(|&host| ctx.input_for(editor_windows::viewport(host), |input| input.pointer.any_down() || (include_events && typed(input))));
         self.home
             || self.windows.has_active_drag()
             || arriving
@@ -550,11 +550,15 @@ mod tests {
         let viewport_id = editor_windows::viewport(host);
         let ctx = egui::Context::default();
         let key = egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-        for events in [vec![key], vec![egui::Event::Text("a".into())], vec![]] {
+        for events in [vec![key], vec![], vec![egui::Event::Text("a".into())], vec![]] {
             let busy = !events.is_empty();
             let mut raw = egui::RawInput { viewport_id, events, ..Default::default() };
             raw.viewports.entry(viewport_id).or_default();
-            ctx.run_ui(raw, |_| {}).textures_delta.clear();
+            // Queued child input is invisible until its pass and can be consumed during it.
+            if busy {
+                assert!(!app.automatic_review_blocked(&ctx, true));
+            }
+            ctx.run_ui(raw, |ui| ui.ctx().input_mut(|input| input.events.clear())).textures_delta.clear();
             assert_eq!(app.automatic_review_blocked(&ctx, true), busy);
             assert!(!app.automatic_review_blocked(&ctx, false));
         }

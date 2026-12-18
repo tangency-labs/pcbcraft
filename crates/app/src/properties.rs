@@ -286,7 +286,11 @@ impl PcbApp {
     /// controls with a read-only summary, preserving clearance without competing field editors.
     pub(super) fn selection_properties(&mut self, ui: &mut Ui, canvas: Rect, area: Rect) -> Rect {
         if !self.properties_open || (area.width() < 600.0 && self.parts.open) {
-            self.views.active.schematic.properties.rect = Rect::NOTHING;
+            let properties = &mut self.views.active.schematic.properties;
+            if let Some(inspector) = &mut properties.wire_appearance {
+                inspector.clear_width_focus();
+            }
+            properties.rect = Rect::NOTHING;
             return Rect::NOTHING;
         }
         self.views.active.schematic.properties.changed_inspector = None;
