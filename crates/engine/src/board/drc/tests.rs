@@ -216,7 +216,7 @@ fn filtered_clearance_pages_match_across_reruns() {
 #[test]
 fn exact_net_matches_both_memberships_of_a_via_free_track() {
     use super::short_tests::{Bridge, bridged_split};
-    let session = bridged_split(Bridge::Track);
+    let mut session = bridged_split(Bridge::Track);
     let board = view(&session);
     assert!(board.vias().is_empty());
     assert_eq!(board.tracks().len(), 1);
