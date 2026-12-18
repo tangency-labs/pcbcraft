@@ -549,7 +549,7 @@ mod tests {
                     viewport,
                     mirrored: false,
                 };
-                ov_rect = overview(ui, egui::Id::new("test_ov"), OVERVIEW_HEIGHT, &data, "Board overview", None).rect;
+                ov_rect = overview(ui, egui::Id::unique("test_ov"), OVERVIEW_HEIGHT, &data, "Board overview", None).rect;
             });
             out.textures_delta.clear();
             (ov_rect, out.shapes)
