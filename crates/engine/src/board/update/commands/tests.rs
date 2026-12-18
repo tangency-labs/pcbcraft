@@ -835,7 +835,8 @@ fn selective_apply_couples_multiland_package_and_net_changes_in_both_directions(
     let remaining = plan(&mut session);
     edit(&mut session, APPLY_UPDATE, json!({"plan_token":remaining["plan_token"]}));
     assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets.is_empty());
-    assert_eq!(plan(&mut session)["is_noop"], true);
+    let _ = plan(&mut session);
+    assert!(session.cached_board_update().unwrap().changes.is_noop());
 }
 
 /// Capability authority is distinct from source incarnation and numeric revision.
