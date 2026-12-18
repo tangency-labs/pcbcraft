@@ -604,7 +604,8 @@ impl<'a> Tables<'a> {
     /// Populated parts with equal cells share a row; references keep their natural order. A
     /// reference with a comma has a row of its own, so that the references of a row can be told apart.
     fn grouped(&self, parts: &[Part]) -> Grid {
-        let mut groups: Vec<(&[String], Vec<Cow<'_, str>>, usize)> = Vec::new();
+        type Group<'a> = (&'a [String], Vec<Cow<'a, str>>, usize);
+        let mut groups: Vec<Group<'_>> = Vec::new();
         let mut index = BTreeMap::<&[String], usize>::new();
         // A leading backslash marks a single BOM-only owner: quantity cannot tell us how many
         // owners there are. Escape a literal leading backslash the same way.
