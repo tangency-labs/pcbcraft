@@ -11,7 +11,9 @@ use pcbcraft_chrome::{
     library_workspace::{self, TableEntry},
     shell,
 };
-use pcbcraft_engine::authoring::pin_table::{self, ColumnMapping, ColumnRole, Delimiter, ImportPlan, MAX_BYTES, PinSide, Preview, PreviewRow};
+use pcbcraft_engine::authoring::pin_table::{
+    self, ColumnMapping, ColumnRole, Delimiter, ImportPlan, MAX_BYTES, NumberMapping, PinSide, Preview, PreviewRow,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -20,6 +22,10 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 const ROWS_PER_PAGE: usize = 25;
 /// Dialog width in logical points, giving all seven preview columns room without horizontal cramping.
 const DIALOG_WIDTH: f32 = 880.0;
+/// Height of the example table shown while the source field is empty.
+const EXAMPLE_HEIGHT: f32 = 132.0;
+/// Width of the Delimiter label and its dropdown.
+const DELIMITER_WIDTH: f32 = 260.0;
 /// Stable widget ID for the pin-table source text editor so keyboard focus and Escape handling stay exact.
 const SOURCE_TEXT_ID: &str = "pin_table_source_text";
 
@@ -85,15 +91,25 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
+    /// The control that closes the dialog without staging, which `editor.inspect` reports as
+    /// its dismiss: `pin_table:<document>:cancel`, or `pin_table:<document>:discard` while the
+    /// discard question replaces the footer. Both are disabled while a file loads.
+    pub(crate) fn dismiss_target(&self) -> String {
+        let action = if self.discard_prompt == DiscardPrompt::Hidden { "cancel" } else { "discard" };
+        format!("pin_table:{}:{action}", self.document)
+    }
+
     /// Start a pin-table preview draft bound to one open symbol document revision, restoring any
     /// previously staged source text and mapping so staging stays visible and editable.
     pub(super) fn new(document: u64, revision: u64, staged: Option<&StagedPinTable>) -> Self {
         let (raw_text, delimiter, has_header, manual_mapping, mapping_override) = match staged {
-            Some(prev) => (prev.raw_text.clone(), prev.delimiter, prev.has_header, prev.manual_mapping, prev.manual_mapping.then_some(prev.mapping)),
+            Some(prev) => {
+                (prev.raw_text.clone(), prev.delimiter, prev.has_header, prev.manual_mapping, prev.manual_mapping.then(|| prev.mapping.clone()))
+            }
             None => (String::new(), Delimiter::Auto, true, false, None),
         };
         let preview = pin_table::preview(&raw_text, delimiter, has_header, mapping_override);
-        let mapping = preview.mapping;
+        let mapping = preview.mapping.clone();
         Self {
             document,
             revision,
@@ -133,9 +149,9 @@ impl Draft {
 
     /// Re-run pure engine parsing and validation after any text, delimiter, header or mapping edit.
     fn recompute(&mut self) {
-        let override_map = self.manual_mapping.then_some(self.mapping);
+        let override_map = self.manual_mapping.then(|| self.mapping.clone());
         self.preview = pin_table::preview(&self.raw_text, self.delimiter, self.has_header, override_map);
-        self.mapping = self.preview.mapping;
+        self.mapping = self.preview.mapping.clone();
         if self.preview.rows_with_findings_count() == 0 {
             self.findings_only = false;
         }
@@ -155,7 +171,7 @@ impl Draft {
 
     /// The parts of the draft a finished file load replaces: source text and any manual mapping.
     fn current_load_base(&self) -> LoadBase {
-        LoadBase { raw_text: self.raw_text.clone(), manual_mapping: self.manual_mapping.then_some(self.mapping) }
+        LoadBase { raw_text: self.raw_text.clone(), manual_mapping: self.manual_mapping.then(|| self.mapping.clone()) }
     }
 
     /// Track a started background file load, remembering the draft it will replace.
@@ -248,6 +264,14 @@ fn pick_pin_table_file() -> Result<Option<LoadedFile>, String> {
     let text = String::from_utf8(bytes).map_err(|_| "Pin table file must be valid UTF-8 text.".to_owned())?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("pin-table").to_owned();
     Ok(Some(LoadedFile { name, text }))
+}
+
+/// The example rows shown while the source field is empty: one power pin and one I/O pin.
+fn example_rows() -> Vec<TableEntry> {
+    [["1", "VCC", "power_in", "main", "top"], ["2", "SDA/GPIO2", "I/O", "main", "left"]]
+        .into_iter()
+        .map(|cells| TableEntry { key: cells[0].to_owned(), cells: cells.map(str::to_owned).to_vec(), selected: false, branch: None, nested: false })
+        .collect()
 }
 
 /// Choose singular or plural noun form for a count.
@@ -385,7 +409,7 @@ impl PcbApp {
             raw_text: draft.raw_text.clone(),
             delimiter: draft.delimiter,
             has_header: draft.has_header,
-            mapping: draft.mapping,
+            mapping: draft.mapping.clone(),
             manual_mapping: draft.manual_mapping,
         });
         self.library_editors.notice = Some(format!(
@@ -450,29 +474,40 @@ impl PcbApp {
             library_workspace::heading(ui, "Source table");
             ui.horizontal_wrapped(|ui| {
                 let load_label = if loading { "Loading file…" } else { "Load file…" };
-                if controls::named_button(ui, !loading && !IN_BROWSER, load_label, format!("{scope}:load")).clicked() {
+                if controls::form_button(ui, !loading && !IN_BROWSER, load_label, format!("{scope}:load")).clicked() {
                     load_file = true;
                 }
-                if controls::named_button(ui, !draft.raw_text.is_empty() && !loading, "Clear", format!("{scope}:clear")).clicked() {
+                if controls::form_button(ui, !draft.raw_text.is_empty() && !loading, "Clear", format!("{scope}:clear")).clicked() {
                     clear_text = true;
                 }
                 ui.add_space(tokens.space_8);
-                let detected_suffix = if draft.delimiter == Delimiter::Auto && !is_empty {
+                // Auto names the detected delimiter only while it is the active choice; with an
+                // explicit delimiter selected it stays "Auto", so the option that restores detection
+                // remains recognisable.
+                let auto_label = if draft.delimiter == Delimiter::Auto && !is_empty {
                     format!("Auto ({})", draft.preview.delimiter.label())
                 } else {
-                    draft.delimiter.label().to_owned()
+                    Delimiter::Auto.label().to_owned()
                 };
-                let response = controls::Choice::from_label("Delimiter").selected_text(detected_suffix).width(148.0).show_ui(ui, |ui| {
-                    for mode in Delimiter::ALL {
-                        let response = ui.selectable_label(draft.delimiter == mode, mode.label());
-                        pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:delimiter:{}", mode.as_str()));
-                        if response.clicked() && draft.delimiter != mode {
-                            draft.delimiter = mode;
-                            changed = true;
-                        }
-                    }
+                let mut value = draft.delimiter.as_str().to_owned();
+                let options: Vec<(&str, String)> = Delimiter::ALL
+                    .iter()
+                    .map(|mode| (mode.as_str(), if *mode == Delimiter::Auto { auto_label.clone() } else { mode.label().to_owned() }))
+                    .collect();
+                ui.allocate_ui(egui::vec2(DELIMITER_WIDTH, tokens.control_height), |ui| {
+                    pcbcraft_chrome::properties::named_choice(
+                        ui,
+                        "Delimiter",
+                        "pin_table_delimiter",
+                        &mut value,
+                        &options,
+                        &format!("{scope}:delimiter"),
+                    );
                 });
-                pcbcraft_chrome::automation::publish(ui, &response.response, format!("{scope}:delimiter"));
+                if let Some(mode) = Delimiter::parse(&value).filter(|mode| *mode != draft.delimiter) {
+                    draft.delimiter = mode;
+                    changed = true;
+                }
                 if controls::named_checkbox(ui, &mut draft.has_header, "First row is header", format!("{scope}:header")).changed() {
                     changed = true;
                 }
@@ -487,24 +522,43 @@ impl PcbApp {
             }
             ui.add_space(tokens.space_4);
             let source_label = ui.label(shell::dim(format!("Pin table text (CSV or TSV, up to {} KiB):", MAX_BYTES / 1024)));
-            egui::ScrollArea::vertical().id_salt("pin_table_source_scroll").max_height(132.0).show(ui, |ui| {
-                let editor = egui::TextEdit::multiline(&mut draft.raw_text)
-                    .id(source_id)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_rows(5)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n2,SDA/GPIO2,I/O,main,left")
-                    .show(ui);
-                // egui 0.37 wraps the text field's response in a WidgetAtomResponse; take the owned
-                // inner Response, because `labelled_by` consumes it.
-                let response = editor.response.response.labelled_by(source_label.id);
-                pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:text"));
-                if response.changed() {
-                    draft.source_name = None;
-                    draft.io_error = None;
-                    changed = true;
-                }
+            // A visible field outline, like the app's other text fields; the multiline editor itself
+            // stays native for its hint, monospace text and Escape handling.
+            let field = egui::Frame::new()
+                .fill(tokens.field)
+                .stroke(egui::Stroke::new(1.0, tokens.border))
+                .corner_radius(tokens.control_radius)
+                .inner_margin(tokens.space_4);
+            field.show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("pin_table_source_scroll").max_height(132.0).show(ui, |ui| {
+                    let editor = egui::TextEdit::multiline(&mut draft.raw_text)
+                        .frame(egui::Frame::NONE)
+                        .id(source_id)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Paste CSV or TSV text here")
+                        .show(ui);
+                    // egui 0.37 wraps the text field's response in a WidgetAtomResponse; take the owned
+                    // inner Response, because `labelled_by` consumes it.
+                    let response = editor.response.response.labelled_by(source_label.id);
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:text"));
+                    if response.changed() {
+                        draft.source_name = None;
+                        draft.io_error = None;
+                        changed = true;
+                    }
+                })
             });
+            if is_empty {
+                // An empty field shows the expected columns as a table, as import dialogs do.
+                ui.label(shell::dim("Expected columns, for example:"));
+                ui.allocate_ui(egui::vec2(ui.available_width(), EXAMPLE_HEIGHT), |ui| {
+                    ui.push_id("pin_table_example", |ui| {
+                        library_workspace::table(ui, &["Number", "Name", "Type", "Unit", "Side"], &example_rows(), |_| {});
+                    });
+                });
+            }
 
             ui.add_space(tokens.space_12);
 
@@ -512,7 +566,7 @@ impl PcbApp {
             ui.horizontal(|ui| {
                 library_workspace::heading(ui, "Column mapping");
                 ui.add_space(tokens.space_8);
-                if controls::named_button(ui, draft.preview.column_count > 0, "Auto-map columns", format!("{scope}:auto_map")).clicked() {
+                if controls::form_button(ui, draft.preview.column_count > 0, "Auto-map columns", format!("{scope}:auto_map")).clicked() {
                     auto_map = true;
                 }
             });
@@ -525,7 +579,10 @@ impl PcbApp {
                 // viewport and clips left-aligned controls off the left edge.
                 let dropdown_width = ((ui.available_width() - 280.0) / 3.0).clamp(120.0, 168.0);
                 ui.horizontal(|ui| {
-                    if column_selector(ui, ColumnRole::Number, &draft.preview, &mut draft.mapping.number, true, dropdown_width, &scope) {
+                    let mut number_col = draft.mapping.single_number();
+                    if column_selector(ui, ColumnRole::Number, &draft.preview, &mut number_col, true, dropdown_width, &scope) {
+                        draft.mapping.number = number_col.map(NumberMapping::Single);
+                        draft.mapping.number_separator = None;
                         draft.manual_mapping = true;
                         changed = true;
                     }
@@ -624,11 +681,11 @@ impl PcbApp {
                             }
                         });
                         ui.add_space(tokens.space_8);
-                        if controls::named_button(ui, draft.page > 0, "Previous", format!("{scope}:previous")).clicked() {
+                        if controls::form_button(ui, draft.page > 0, "Previous", format!("{scope}:previous")).clicked() {
                             draft.page = draft.page.saturating_sub(1);
                         }
                         ui.label(shell::dim(format!("Page {} of {} · {} shown", draft.page + 1, pages, visible_count)));
-                        if controls::named_button(ui, draft.page + 1 < pages, "Next", format!("{scope}:next")).clicked() {
+                        if controls::form_button(ui, draft.page + 1 < pages, "Next", format!("{scope}:next")).clicked() {
                             draft.page = draft.page.saturating_add(1);
                         }
                     });
@@ -669,7 +726,7 @@ impl PcbApp {
             if let Some(confirm_error) = &draft.confirm_error {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(shell::error(confirm_error));
-                    if draft.revision_stale && controls::named_button(ui, true, "Refresh revision", format!("{scope}:refresh")).clicked() {
+                    if draft.revision_stale && controls::form_button(ui, true, "Refresh revision", format!("{scope}:refresh")).clicked() {
                         refresh_revision = true;
                     }
                 });
@@ -686,8 +743,8 @@ impl PcbApp {
                 let prompt = ui.label(question);
                 ui.add_space(tokens.space_4);
                 ui.horizontal(|ui| {
-                    let keep = controls::named_button(ui, true, "Keep editing", format!("{scope}:keep"));
-                    if controls::named_button(ui, !loading, "Discard pin-table edits", format!("{scope}:discard")).clicked() {
+                    let keep = controls::form_button(ui, true, "Keep editing", format!("{scope}:keep"));
+                    if controls::form_button(ui, !loading, "Discard pin-table edits", format!("{scope}:discard")).clicked() {
                         discard = true;
                     }
                     if draft.discard_prompt == DiscardPrompt::Opening {
@@ -716,17 +773,24 @@ impl PcbApp {
                 };
                 ui.label(shell::dim(readiness));
                 ui.add_space(tokens.space_4);
-                ui.horizontal(|ui| {
-                    if controls::named_button(ui, can_stage, "Stage pin table", format!("{scope}:stage")).clicked() {
-                        stage = true;
-                    }
-                    if has_staged && controls::named_button(ui, !loading, "Clear staged plan", format!("{scope}:clear_staged")).clicked() {
-                        clear_staged = true;
-                    }
-                    if controls::named_button(ui, !loading, "Cancel", format!("{scope}:cancel")).clicked() {
-                        cancel = true;
-                    }
-                });
+                // Footer order as in the shared form footer: the primary action at the right edge.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), tokens.control_height),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let stage_response = ui.add_enabled(can_stage, controls::action("Stage pin table", true));
+                        pcbcraft_chrome::automation::publish(ui, &stage_response, format!("{scope}:stage"));
+                        if stage_response.clicked() {
+                            stage = true;
+                        }
+                        if controls::form_button(ui, !loading, "Cancel", format!("{scope}:cancel")).clicked() {
+                            cancel = true;
+                        }
+                        if has_staged && controls::form_button(ui, !loading, "Clear staged plan", format!("{scope}:clear_staged")).clicked() {
+                            clear_staged = true;
+                        }
+                    },
+                );
             }
 
             // The centred modal is placed from its previous frame's size and repaints by itself
@@ -1034,7 +1098,7 @@ mod tests {
             assert_eq!(staged.plan.pins.len(), 256);
             assert_eq!(staged.plan.units.len(), 4);
             assert_eq!(staged.plan.pins[0].name.as_deref(), Some("SIG_1/ALT_1"));
-            (staged.mapping, staged.delimiter)
+            (staged.mapping.clone(), staged.delimiter)
         };
         assert!(h.state().library_editors.notice.as_deref().unwrap_or_default().contains("256 pins across 4 units"));
         let inspected = h.state().library_editors.inspect();
@@ -1071,7 +1135,7 @@ mod tests {
             };
             draft.raw_text = "Signal\tPin\tType\nTXD\t1\toutput\nRXD\t2\tinput\n".into();
             draft.recompute();
-            assert_eq!(draft.mapping.number, Some(1));
+            assert_eq!(draft.mapping.single_number(), Some(1));
         }
         h.run();
 
@@ -1083,7 +1147,7 @@ mod tests {
             let Dialog::LibraryPinTable(draft) = &h.state().dialog else {
                 panic!("expected pin table dialog");
             };
-            assert_eq!(draft.mapping.number, None);
+            assert_eq!(draft.mapping.single_number(), None);
             assert!(!draft.preview.can_accept());
         }
         h.get_by_label("Table finding (1) — fix before staging:");
@@ -1094,7 +1158,7 @@ mod tests {
             let Dialog::LibraryPinTable(draft) = &h.state().dialog else {
                 panic!("expected pin table dialog");
             };
-            assert_eq!(draft.mapping.number, Some(1));
+            assert_eq!(draft.mapping.single_number(), Some(1));
             assert!(draft.preview.can_accept());
         }
 
@@ -1281,7 +1345,7 @@ mod tests {
             };
             draft.raw_text = original_text.clone();
             draft.recompute();
-            draft.mapping
+            draft.mapping.clone()
         };
         h.run();
 
@@ -1475,7 +1539,7 @@ mod tests {
             };
             draft.raw_text = "Signal,Dir,Bank\nTXD,output,io\nRXD,input,io\n".into();
             draft.recompute();
-            assert_eq!(draft.mapping.number, None);
+            assert_eq!(draft.mapping.single_number(), None);
             assert_eq!(draft.preview.table_finding_count(), 1);
         }
         h.run();
@@ -1513,7 +1577,7 @@ mod tests {
             };
             draft.raw_text = "Signal\tPin\tDir\tBank\tEdge\nTXD\t1\toutput\tio\tright\nRXD\t2\tinput\tio\tleft\n".into();
             draft.recompute();
-            assert_eq!(draft.mapping.number, Some(1));
+            assert_eq!(draft.mapping.single_number(), Some(1));
         }
         h.run();
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Pin number").click();
@@ -1689,7 +1753,7 @@ mod tests {
         assert!(draft.file_job.is_none());
         assert_eq!(draft.raw_text, text);
         assert!(draft.manual_mapping);
-        assert_eq!(draft.mapping.number, None);
+        assert_eq!(draft.mapping.single_number(), None);
         assert_eq!(draft.source_name, None);
         assert_eq!(draft.io_error.as_deref(), Some(STALE_LOAD_ERROR));
         h.get_by_label(STALE_LOAD_ERROR);
@@ -1725,7 +1789,7 @@ mod tests {
         assert_eq!(draft.source_name.as_deref(), Some("mcu-pins.csv"));
         assert_eq!(draft.io_error, None);
         assert!(!draft.manual_mapping);
-        assert_eq!(draft.mapping.number, Some(0));
+        assert_eq!(draft.mapping.single_number(), Some(0));
         assert!(draft.preview.can_accept());
         h.get_by_label("Loaded file: mcu-pins.csv");
         assert!(!h.get_by_role_and_label(egui::accesskit::Role::Button, "Stage pin table").accesskit_node().is_disabled());

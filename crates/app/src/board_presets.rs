@@ -136,6 +136,12 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// The dialog's Cancel target `routing_size:<view>:width|via:cancel`, which
+    /// `editor.inspect` reports as its dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.current.handle(self.source.view()))
+    }
+
     /// Capture both display units and view authority so other windows cannot redirect this edit.
     fn new(source: ViewInput, current: Size, unit: Unit) -> Self {
         let (first, second) = match current {
@@ -221,11 +227,21 @@ fn picker(ui: &mut egui::Ui, view: ViewId, current: Size, presets: &Presets, uni
 
 impl PcbApp {
     /// Dropdowns select upcoming geometry only. Their presets remain separate from board setup.
+    /// While Route › Pair is armed, the pair's own fields take the place of the track and via
+    /// sizes, which that tool does not use.
+    /// They are disabled while a routed edit is being published, which a size change would cancel.
     pub(super) fn board_size_controls(&mut self, ui: &mut egui::Ui, enabled: bool, compact: bool) {
+        let enabled = enabled && !self.views.active.board.tracks.committing();
         if let Some(project) = self.views.active.snapshot(&self.session)
             && let Some(board) = self.views.active.board.target.and_then(|target| project.board_view(target))
         {
             self.views.active.board.tracks.sync_rules(board);
+        }
+        if self.views.active.board.tracks.pair.tool {
+            return self.pair_size_controls(ui, compact);
+        }
+        if self.views.active.board.tracks.bundle.tool {
+            return self.group_size_controls(ui, compact);
         }
         let unit = self.preferences.units;
         let width = Size::Width(self.views.active.board.tracks.width_nm);
@@ -240,6 +256,45 @@ impl PcbApp {
                     }
                 }
                 None => {}
+            }
+        }
+        if self.views.active.board.tracks.tool {
+            self.track_radius_control(ui, enabled, compact);
+        }
+    }
+
+    /// The corner radius of new tracks, shown while the track tool is armed. Text confirmed with
+    /// Enter or by leaving the changed field applies to the current draft at once and to later
+    /// tracks; a refused value is reported in the status bar with the field restored. The live
+    /// target is `routing_size:{view}:corner_radius`.
+    fn track_radius_control(&mut self, ui: &mut egui::Ui, enabled: bool, compact: bool) {
+        const TITLE: &str = "Corner radius";
+        let unit = self.preferences.units;
+        let view = self.views.active.id();
+        let tracks = &mut self.views.active.board.tracks;
+        let enabled = enabled && !tracks.committing();
+        let shown = units::edit_label(tracks.corner_radius.requested().unwrap_or(0), unit);
+        if !tracks.corner_radius_editing {
+            tracks.corner_radius_text.clone_from(&shown);
+        }
+        let response = workspace::ribbon_field(ui, TITLE, compact, |ui| {
+            pcbcraft_chrome::rule_form::length_field(ui, &mut tracks.corner_radius_text, enabled, "Track corner radius")
+        });
+        automation::publish(ui, &response, format!("routing_size:{}:corner_radius", view.0));
+        if response.gained_focus() {
+            tracks.corner_radius_editing = true;
+        }
+        if response.lost_focus() {
+            tracks.corner_radius_editing = false;
+            if enabled
+                && tracks.corner_radius_text != shown
+                && let Err(error) = units::parse_length(&tracks.corner_radius_text, unit)
+                    .map_err(|error| error.to_string())
+                    .and_then(|value| tracks.corner_radius.select(value))
+            {
+                routing_error(ui, view, "corner_radius", &mut self.message, Some(format!("{TITLE}: {error}")));
+            } else if enabled {
+                routing_error(ui, view, "corner_radius", &mut self.message, None);
             }
         }
     }
@@ -275,7 +330,7 @@ impl PcbApp {
                 let use_size = controls::button(ui, "Use");
                 let cancel_size = controls::button(ui, "Cancel");
                 automation::publish(ui, &use_size, format!("{handle}:use"));
-                automation::publish(ui, &cancel_size, format!("{handle}:cancel"));
+                automation::publish(ui, &cancel_size, edit.dismiss_target());
                 submit |= use_size.clicked();
                 cancel = cancel_size.clicked();
             });
@@ -304,6 +359,127 @@ impl PcbApp {
             }
         }
         self.dialog = Dialog::RoutingSize(edit);
+    }
+}
+
+impl PcbApp {
+    /// Route › Pair's width, gap and corner radius fields, shown while the pair tool is armed. Each field shows
+    /// the value the next preview uses, from the pair's net-class rules at pickup; text entered
+    /// and confirmed with Enter or by leaving the changed field becomes an explicit choice for this view,
+    /// and a refused value is reported in the status bar with the field restored. All are live
+    /// targets: `routing_size:{view}:pair_width`, `pair_gap` and `pair_radius`.
+    pub(super) fn pair_size_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
+        use crate::board_tracks::pair::Size as PairSize;
+        let fields = [
+            (PairSize::Width, "Pair width", "Differential pair track width", "pair_width"),
+            (PairSize::Gap, "Pair gap", "Differential pair gap", "pair_gap"),
+            (PairSize::Radius, "Corner radius", "Differential pair corner radius", "pair_radius"),
+        ];
+        let unit = self.preferences.units;
+        let tracks = &self.views.active.board.tracks;
+        let row = SizeRow { view: self.views.active.id(), unit, enabled: !tracks.committing() && !tracks.pair.via_pending(), compact };
+        let pair = &mut self.views.active.board.tracks.pair;
+        for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
+            let shown = units::edit_label(pair.size(size), unit);
+            let entered = row.field(
+                ui,
+                (title, name, key),
+                shown,
+                (&mut pair.text[index], &mut self.message),
+                (&mut pair.editing[index], &mut pair.edited[index]),
+            );
+            if let Some(Err(error)) = entered.map(|value| value.and_then(|value| pair.select(size, value))) {
+                routing_error(ui, row.view, key, &mut self.message, Some(format!("{title}: {error}")));
+            }
+        }
+    }
+
+    /// Route › Track group's width, gap and corner radius fields, as [`Self::pair_size_controls`]
+    /// has for a pair. The width reads "By net" while the picked nets' rules ask for different ones.
+    /// All are live targets: `routing_size:{view}:group_width`, `group_gap` and `group_radius`.
+    pub(super) fn group_size_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
+        use crate::board_tracks::bundle::Size as GroupSize;
+        let fields = [
+            (GroupSize::Width, "Track width", "Width of every track in the group", "group_width"),
+            (GroupSize::Gap, "Track gap", "Gap between neighbouring tracks", "group_gap"),
+            (GroupSize::Radius, "Corner radius", "Corner radius of the innermost track", "group_radius"),
+        ];
+        let unit = self.preferences.units;
+        let row = SizeRow { view: self.views.active.id(), unit, enabled: !self.views.active.board.tracks.committing(), compact };
+        let group = &mut self.views.active.board.tracks.bundle;
+        for (index, (size, title, name, key)) in fields.into_iter().enumerate() {
+            let shown = group.label(size, unit);
+            let entered = row.field(
+                ui,
+                (title, name, key),
+                shown,
+                (&mut group.text[index], &mut self.message),
+                (&mut group.editing[index], &mut group.edited[index]),
+            );
+            if let Some(Err(error)) = entered.map(|value| value.and_then(|value| group.select(size, value))) {
+                routing_error(ui, row.view, key, &mut self.message, Some(format!("{title}: {error}")));
+            }
+        }
+    }
+}
+
+/// What the size fields of a routing tool in the ribbon have in common.
+struct SizeRow {
+    view: ViewId,
+    unit: Unit,
+    enabled: bool,
+    compact: bool,
+}
+
+// Several tools share field titles. Keep the originating field with its status text.
+fn routing_error(ui: &egui::Ui, view: ViewId, key: &str, message: &mut Option<String>, error: Option<String>) {
+    let id = egui::Id::unique("routing-field-error");
+    let owner = egui::Id::unique((view.0, key));
+    ui.data_mut(|data| {
+        if let Some(error) = error {
+            data.insert_temp(id, (owner, error.clone()));
+            *message = Some(error);
+        } else if let Some((field, text)) = data.get_temp::<(egui::Id, String)>(id)
+            && field == owner
+        {
+            if message.as_ref() == Some(&text) {
+                *message = None;
+            }
+            data.remove::<(egui::Id, String)>(id);
+        }
+    });
+}
+impl SizeRow {
+    /// Draw one field with its title, accessible name and live target key. It shows `shown` until it is
+    /// edited. Returns the length entered, or why the text is none, when the changed field is left.
+    /// Leaving the field clears a `message` it reported earlier;
+    /// other notices stay.
+    fn field(
+        &self,
+        ui: &mut egui::Ui,
+        (title, name, key): (&str, &str, &str),
+        shown: String,
+        (text, message): (&mut String, &mut Option<String>),
+        (editing, edited): (&mut bool, &mut bool),
+    ) -> Option<Result<i64, String>> {
+        if !*editing {
+            text.clone_from(&shown);
+        }
+        let response = workspace::ribbon_field(ui, title, self.compact, |ui| pcbcraft_chrome::rule_form::length_field(ui, text, self.enabled, name));
+        automation::publish(ui, &response, format!("routing_size:{}:{key}", self.view.0));
+        if response.gained_focus() {
+            *editing = true;
+            *edited = false;
+        }
+        *edited |= response.changed();
+        if !response.lost_focus() {
+            return None;
+        }
+        *editing = false;
+        routing_error(ui, self.view, key, message, None);
+        // Leaving a field as it was keeps following the rules, also when the display unit changed
+        // while it had focus.
+        (*edited && *text != shown).then(|| units::parse_length(text, self.unit).map_err(|error| error.to_string()))
     }
 }
 

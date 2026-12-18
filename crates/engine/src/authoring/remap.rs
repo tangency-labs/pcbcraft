@@ -125,7 +125,7 @@ fn changes(item: &Item, pins: &[PinRemap]) -> Result<Vec<Change>, String> {
     Ok(changes)
 }
 
-/// Apply the explicit map to pin appearances, the power role, and swap-group terminal IDs.
+/// Remap appearances, power roles, simulation bindings and swap-group terminal IDs together.
 /// Session validation and history publication remain the sole authored transaction authority.
 pub(super) fn apply(item: &mut Item, pins: &[PinRemap]) -> Result<(), String> {
     let changes = changes(item, pins)?;
@@ -150,6 +150,13 @@ pub(super) fn apply(item: &mut Item, pins: &[PinRemap]) -> Result<(), String> {
     for member in item.swap_groups.gates.iter_mut().flatten() {
         for terminal in &mut member.terminals {
             remap_terminal(terminal);
+        }
+    }
+    if let Some(binding) = &mut item.simulation {
+        for terminal in &mut binding.terminals {
+            if let Some(next) = map.get(terminal) {
+                *terminal = next.clone();
+            }
         }
     }
     Ok(())

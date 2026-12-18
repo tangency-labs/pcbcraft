@@ -1,14 +1,10 @@
 //! Reference text selection, local print properties and shared reference proposals.
-use crate::{
-    PcbApp, ViewInput,
-    board_drc::jobs::{Queue, Request, Work},
-};
+use crate::{PcbApp, ViewInput};
 use egui::Ui;
 use pcbcraft_chrome::{
     properties,
     units::{self, Unit},
 };
-use pcbcraft_engine::board::back_annotation::{PreparedRename, RenameJob};
 use pcbcraft_engine::{
     board::{
         reference::{Resolved, Size, Text},
@@ -17,22 +13,6 @@ use pcbcraft_engine::{
     schematic::{Point, TextAlign},
 };
 use serde_json::json;
-
-impl Work for RenameJob {
-    type Output = Result<PreparedRename, pcbcraft_engine::CommandError>;
-    fn source(&self) -> &pcbcraft_engine::board::work::Source {
-        self.source()
-    }
-    fn progress(&self) -> pcbcraft_engine::board::work::Progress {
-        self.progress()
-    }
-    fn step(&mut self, budget: usize) -> bool {
-        self.step(budget)
-    }
-    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
-        Ok(self.take_result().transpose())
-    }
-}
 
 /// A reference is its own edit target; its owning footprint supplies correspondence only.
 #[derive(Debug, Default)]
@@ -45,6 +25,7 @@ pub(super) struct State {
 struct Edit {
     source: ViewInput,
     footprint: String,
+    component: String,
     appearance: Text,
     x: String,
     y: String,
@@ -53,22 +34,13 @@ struct Edit {
     unit: Unit,
     dirty: bool,
     rename: Option<String>,
-    rename_preview: Option<RenamePreview>,
-    checked: Option<Box<PreparedRename>>,
-    queue: Queue<RenameJob>,
-    generation: u64,
+    rename_preview: Option<String>,
     error: Option<String>,
-}
-
-#[derive(Debug)]
-enum RenamePreview {
-    Change { before: String, after: String },
-    Unchanged,
 }
 
 pub(super) enum Action {
     Appearance { source: ViewInput, footprint: String, appearance: Option<Text>, offset: Point },
-    Rename { source: ViewInput, checked: Box<PreparedRename> },
+    Rename { source: ViewInput, component: String, reference: String },
     PreviewRename { source: ViewInput, footprint: String, reference: String },
 }
 
@@ -78,6 +50,7 @@ impl Edit {
         Self {
             source,
             footprint: footprint.id.clone(),
+            component: footprint.component.clone(),
             appearance: footprint.reference_text.clone().unwrap_or_default(),
             x: units::edit_label(footprint.reference_offset.x_nm, unit),
             y: units::edit_label(footprint.reference_offset.y_nm, unit),
@@ -87,9 +60,6 @@ impl Edit {
             dirty: false,
             rename: None,
             rename_preview: None,
-            checked: None,
-            queue: Queue::default(),
-            generation: 0,
             error: None,
         }
     }
@@ -128,11 +98,6 @@ impl Edit {
 }
 
 impl State {
-    #[cfg(test)]
-    pub(crate) fn checking_rename(&self) -> bool {
-        self.draft.as_ref().is_some_and(|edit| edit.queue.busy())
-    }
-
     /// Preserve a draft for repeated selection of the same reference; changing targets drops its draft.
     pub(super) fn select(&mut self, footprint: String) {
         if self.selected.as_ref() != Some(&footprint) {
@@ -173,7 +138,7 @@ impl State {
         ui.strong("Silkscreen text");
         properties::field(ui, "Part", |ui| {
             ui.label(footprint.reference.as_ref());
-            if !footprint.component.is_empty()
+            if !edit.component.is_empty()
                 && edit.rename.is_none()
                 && ui
                     .add_enabled(enabled && !edit.dirty && edit.source == source, egui::Button::new("Rename…").small())
@@ -197,57 +162,20 @@ impl State {
                 .show(ui, |ui| {
                     let reference = edit.rename.as_mut()?;
                     if properties::text(ui, "Reference", reference).changed() {
-                        edit.generation += 1;
-                        edit.queue.cancel();
-                        edit.checked = None;
                         edit.rename_preview = None;
                         edit.error = None;
                     }
                     let reference = reference.clone();
-                    if let Some(completion) = edit.queue.poll()
-                        && completion.id == edit.generation
-                    {
-                        match completion.report {
-                            Ok(Some(Ok(checked))) => {
-                                let change = &checked.report()["back_annotation_preview"]["changes"][0];
-                                edit.rename_preview = Some(match (change["before"].as_str(), change["after"].as_str()) {
-                                    (Some(before), Some(after)) => RenamePreview::Change { before: before.to_owned(), after: after.to_owned() },
-                                    _ => RenamePreview::Unchanged,
-                                });
-                                edit.checked = Some(Box::new(checked));
-                            }
-                            Ok(Some(Err(error))) => edit.error = Some(error.to_string()),
-                            Err(message) => edit.error = Some(message),
-                            Ok(None) => (),
-                        }
-                    }
-                    if edit.queue.busy() {
-                        ui.label("Checking project save limits…");
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(8));
-                    }
-                    let preview =
-                        ui.add_enabled(enabled && !edit.queue.busy(), pcbcraft_chrome::settings::action_button("Preview rename", false)).clicked();
-                    let reviewed = matches!(edit.rename_preview, Some(RenamePreview::Change { .. })) && edit.checked.is_some();
-                    let apply = ui.add_enabled(enabled && reviewed, egui::Button::new("Rename part")).clicked();
+                    let preview = ui.add_enabled(enabled, pcbcraft_chrome::settings::action_button("Preview rename", false)).clicked();
+                    let apply = ui.add_enabled(enabled, egui::Button::new("Rename part")).clicked();
                     if ui.button("Cancel rename").clicked() {
-                        edit.generation += 1;
-                        edit.queue.cancel();
-                        edit.checked = None;
                         edit.rename = None;
                         edit.rename_preview = None;
                         edit.error = None;
                         return None;
                     }
-                    match &edit.rename_preview {
-                        Some(RenamePreview::Change { before, after }) => {
-                            ui.label(format!("Shared reference: {before} → {after}"));
-                        }
-                        Some(RenamePreview::Unchanged) => {
-                            ui.label("No reference change");
-                        }
-                        None => {
-                            ui.label("Preview the reference change before applying.");
-                        }
+                    if let Some(preview) = &edit.rename_preview {
+                        ui.label(preview);
                     }
                     if let Some(error) = &edit.error {
                         ui.label(error);
@@ -255,7 +183,7 @@ impl State {
                     if preview {
                         Some(Action::PreviewRename { source: edit.source, footprint: edit.footprint.clone(), reference })
                     } else {
-                        edit.checked.take_if(|_| apply).map(|checked| Action::Rename { source: edit.source, checked })
+                        apply.then(|| Action::Rename { source: edit.source, component: edit.component.clone(), reference })
                     }
                 })
                 .inner;
@@ -399,10 +327,22 @@ impl PcbApp {
                 self.preview_reference_rename(source, footprint, reference);
                 return;
             }
-            Action::Rename { checked, .. } => {
-                self.file_notice = None;
-                self.message = self.session.apply_reviewed_reference(*checked).err().map(|error| error.to_string());
-                self.views.sync(&self.session);
+            Action::Rename { component, reference, .. } => {
+                let symbol = self.session.project().and_then(|project| {
+                    project.sheets().find_map(|sheet| {
+                        let scoped = project.for_sheet(sheet.target)?;
+                        let symbol = scoped.symbols().iter().find(|symbol| scoped.component(symbol).is_some_and(|value| value.id() == component))?;
+                        Some((sheet.target.id(), symbol.id(), scoped.value(symbol).to_owned()))
+                    })
+                });
+                if let Some((sheet, symbol, value)) = symbol {
+                    self.run(
+                        pcbcraft_engine::SET_SYMBOL_FIELDS,
+                        &json!({"sheet":sheet,"symbol":symbol,"reference":reference,"value":value,"expected_revision":source.revision}),
+                    );
+                } else {
+                    self.message = Some("The component is no longer available for renaming.".into());
+                }
             }
         }
         self.views.active.board.reference.completed(self.message.clone());
@@ -411,18 +351,20 @@ impl PcbApp {
     /// Show only the response to this form's proposal; preserve input on errors and no-ops.
     fn preview_reference_rename(&mut self, source: ViewInput, footprint: String, reference: String) {
         let Some(target) = self.views.active.board.target else { return };
-        let result = self.session.prepare_reference_rename(
+        let result = self.session.execute(
             pcbcraft_engine::PREVIEW_REFERENCE_RENAME,
             &json!({"board":target.board,"footprint":footprint,"reference":reference,"expected_revision":source.revision}),
         );
         if let Some(edit) = &mut self.views.active.board.reference.draft {
             edit.rename_preview = None;
             edit.error = None;
-            edit.checked = None;
             match result {
-                Ok(job) => {
-                    edit.generation += 1;
-                    edit.queue.submit(Request { id: edit.generation, job });
+                Ok(report) => {
+                    let change = &report["back_annotation_preview"]["changes"][0];
+                    edit.rename_preview = Some(match (change["before"].as_str(), change["after"].as_str()) {
+                        (Some(before), Some(after)) => format!("Shared reference: {before} → {after}"),
+                        _ => "No reference change".into(),
+                    });
                 }
                 Err(error) => edit.error = Some(error.to_string()),
             }

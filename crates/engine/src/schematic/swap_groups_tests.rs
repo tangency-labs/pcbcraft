@@ -99,7 +99,7 @@ fn adoption_requires_unchanged_swap_groups() -> Result<(), Box<dyn std::error::E
         next["name"] = json!("Renamed amplifier");
         next["default_value"] = json!("New library default");
         if change_permissions {
-            // Both revisions are /9 with identical pins, drawings and gate groups. Only
+            // Both revisions are /12 with identical pins, drawings and gate groups. Only
             // the pin swap permission moves to the equivalent inputs on a different unit.
             next["swap_groups"]["pins"] = json!([["5", "6"]]);
         }
@@ -115,7 +115,7 @@ fn adoption_requires_unchanged_swap_groups() -> Result<(), Box<dyn std::error::E
         if change_permissions {
             params["preview"] = json!("0".repeat(64));
             for result in [preview, session.execute(APPLY_ADOPTION, &params)] {
-                assert!(matches!(result, Err(CommandError::InvalidParams(reason)) if reason.contains("changes symbol structure")));
+                assert!(matches!(result, Err(CommandError::InvalidParams(reason)) if reason.contains("changes the swap groups")));
             }
             assert_eq!(session.revision(), revision);
             assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().ok_or("missing project after refusal")?));
@@ -205,7 +205,7 @@ fn quad_op_amp_refuses_swaps_outside_the_declared_groups() {
 fn rejects_invalid_swap_group_declarations() {
     let original = quad_symbol();
     let changes = [
-        ("/format", json!(library::SYMBOL_FORMAT_V4), "require pcbcraft-symbol/9"),
+        ("/format", json!(library::SYMBOL_FORMAT_V4), "require pcbcraft-symbol/12"),
         ("/swap_groups", json!({}), "at least one declared group"),
         ("/swap_groups", json!([[["2", "3"]], []]), "`swap_groups` must be an object"),
         ("/swap_groups/pins", json!([]), "`swap_groups.pins` must contain at least one group"),
@@ -328,7 +328,7 @@ fn draft_and_fork_preserve_groups_and_refuse_stale_terminal_ids() {
         // Supply a declaration for the test draft, which is original data.
         item.license = "MIT OR Apache-2.0".into();
         let bytes = item.encode().unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["format"], "pcbcraft-library-item/15");
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["format"], "pcbcraft-library-item/19");
         let mut reopened = Item::decode(&bytes).unwrap();
         assert_eq!(reopened.encode().unwrap(), bytes);
         assert_eq!(reopened.export_native().unwrap()["swap_groups"], quad_symbol()["swap_groups"]);
@@ -393,15 +393,15 @@ fn pin_remap_keeps_swap_groups_bound_to_original_pins() -> Result<(), String> {
 #[test]
 fn draft_swap_group_format_matches_its_content() {
     for (source, format, other) in [
-        (quad_symbol(), "pcbcraft-library-item/15", "pcbcraft-library-item/2"),
-        (ungrouped_quad_symbol(), "pcbcraft-library-item/2", "pcbcraft-library-item/15"),
+        (quad_symbol(), "pcbcraft-library-item/19", "pcbcraft-library-item/2"),
+        (ungrouped_quad_symbol(), "pcbcraft-library-item/2", "pcbcraft-library-item/19"),
     ] {
         let definition = library::parse_symbol(&source.to_string()).unwrap();
         let mut item = Item::from_symbol(&definition).unwrap();
         item.license = "MIT OR Apache-2.0".into();
         let bytes = item.encode().unwrap();
         assert_eq!(Item::decode(&bytes).unwrap().encode().unwrap(), bytes);
-        let native_format = if format == "pcbcraft-library-item/15" { library::SWAP_GROUP_FORMAT } else { library::SYMBOL_FORMAT_V5 };
+        let native_format = if format == "pcbcraft-library-item/19" { library::SWAP_GROUP_FORMAT } else { library::SYMBOL_FORMAT_V5 };
         assert_eq!(item.export_native().unwrap()["format"], native_format);
         let mut envelope: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(envelope["format"], format);
@@ -524,8 +524,8 @@ fn copy_quad(symbol: &Value, with_text: bool) -> (String, String) {
 fn swap_groups_survive_schematic_and_board_clipboards() {
     const OLD: &str = "pcbcraft-clipboard/1";
     const FILLED: &str = "pcbcraft-clipboard/12";
-    const SCHEMATIC: &str = "pcbcraft-clipboard/15";
-    const BOARD: &str = "pcbcraft-clipboard/15";
+    const SCHEMATIC: &str = "pcbcraft-clipboard/17";
+    const BOARD: &str = "pcbcraft-clipboard/17";
     for (source, expected, tampered) in [(quad_symbol(), [SCHEMATIC, BOARD], [OLD, OLD]), (ungrouped_quad_symbol(), [OLD, OLD], [SCHEMATIC, BOARD])] {
         let (schematic, board) = copy_quad(&source, false);
         assert_eq!(clipboard::Fragment::from_text(&schematic).unwrap().to_text().unwrap(), schematic);
@@ -550,7 +550,7 @@ fn swap_groups_survive_schematic_and_board_clipboards() {
 #[test]
 fn board_text_with_pinned_symbols_selects_the_format_by_content() {
     let text = "pcbcraft-clipboard/13";
-    let groups = "pcbcraft-clipboard/15";
+    let groups = "pcbcraft-clipboard/17";
     for (source, expected, invalid) in [(quad_symbol(), groups, text), (ungrouped_quad_symbol(), text, groups)] {
         let (_, board) = copy_quad(&source, true);
         let mut envelope: Value = serde_json::from_str(&board).unwrap();
@@ -602,7 +602,7 @@ fn older_project_can_pin_a_grouped_symbol_without_migrating_old_symbols() -> Res
             "library.json":MANIFEST,"symbols/quad.json":next.to_string(),
         }}),
     )?;
-    let definition = grouped.libraries().latest_symbol("swap-tests", "quad-amp").ok_or("missing v9 source symbol")?;
+    let definition = grouped.libraries().latest_symbol("swap-tests", "quad-amp").ok_or("missing v12 source symbol")?;
     let revision = grouped.revision();
     let request = json!({"library":"swap-tests","definition":"quad-amp","definition_revision":2,
         "definition_digest":library::sources::symbol_digest(&definition)?,"x_nm":10*GRID_NM,"y_nm":0,"expected_revision":revision});
@@ -620,7 +620,7 @@ fn older_project_can_pin_a_grouped_symbol_without_migrating_old_symbols() -> Res
     let old_path = "library/symbols/swap-tests/quad-amp.r1.json";
     let new_path = "library/symbols/swap-tests/quad-amp.r2.json";
     assert_eq!(edited.get(old_path).ok_or("missing old pin after save")?, old_paths.get(old_path).ok_or("missing historical pin")?);
-    let new_copy: Value = serde_json::from_slice(edited.get(new_path).ok_or("missing v9 pin after save")?)?;
+    let new_copy: Value = serde_json::from_slice(edited.get(new_path).ok_or("missing v12 pin after save")?)?;
     assert_eq!(new_copy["format"], library::SWAP_GROUP_FORMAT);
     let reopened = decode_documents(&edited)?;
     assert!(reopened.supports_pin_function_storage());

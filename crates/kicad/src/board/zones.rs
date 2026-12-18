@@ -15,19 +15,30 @@ pub struct Zone {
     pub clearance_nm: Option<i64>,
     pub thermal_gap_nm: Option<i64>,
     pub spoke_width_nm: Option<i64>,
+    /// The fill's minimum thickness: KiCad removes copper narrower than this.
+    pub min_width_nm: Option<i64>,
     pub connection: ZoneConnection,
     pub remove_unconnected_islands: bool,
+    /// Island removal mode 2: unconnected islands smaller than this many nm² are removed.
+    /// Zero for modes 0 and 1, which carry no area limit.
+    pub min_unconnected_island_area_nm2: u64,
     pub omissions: Vec<&'static str>,
     pub cached_fill: CachedFill,
 }
 
-/// A rule area that specifically blocks zone copper on its board layers.
+/// A source rule area with supported restrictions and preserved diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PourKeepout {
     pub label: String,
+    pub name: Option<String>,
     pub layers: Vec<String>,
     pub points: Vec<Point>,
     pub holes: Vec<Vec<Point>>,
+    pub pours: bool,
+    pub tracks: bool,
+    pub vias: bool,
+    pub pads: bool,
+    pub footprints: bool,
     /// Additional KiCad restrictions that PCBcraft does not enforce.
     pub unsupported_rules: Vec<String>,
 }
@@ -101,19 +112,25 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         return Err("hatched or unknown fill mode is unsupported");
     }
     let island_mode = fill.map(|f| optional_word(f, "island_removal_mode")).transpose()?.flatten();
-    let remove_unconnected_islands = match island_mode {
-        None | Some("0") => true,
-        Some("1") => false,
-        Some("2") => return Err("isolated-island area threshold has no equivalent native rule"),
+    // Mode 2 removes only isolated islands below `island_area_min`; connected islands stay.
+    let (remove_unconnected_islands, min_unconnected_island_area_nm2) = match island_mode {
+        None | Some("0") => (true, 0),
+        Some("1") => (false, 0),
+        Some("2") => {
+            let area = fill.map(island_area_nm2).transpose()?.flatten();
+            (false, area.ok_or("isolated-island area threshold has no island_area_min value")?)
+        }
         _ => return Err("unknown island removal mode"),
     };
     let mut omissions = Vec::new();
-    if node.child("min_thickness").is_some() {
-        omissions.push("minimum fill thickness left out");
-    }
     if fill.is_some_and(|f| f.child("smoothing").is_some() || f.child("radius").is_some()) {
         omissions.push("outline smoothing left out");
     }
+    // An unusable minimum thickness leaves out that setting only, not the whole zone.
+    let min_width_nm = dimension(Some(node), "min_thickness").unwrap_or_else(|_| {
+        omissions.push("unreadable minimum fill thickness left out");
+        None
+    });
     let cached_fill = cached_fill(node, fill, budget);
     Ok(Zone {
         label,
@@ -126,8 +143,10 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
         clearance_nm: dimension(pads, "clearance")?,
         thermal_gap_nm: dimension(fill, "thermal_gap")?,
         spoke_width_nm: dimension(fill, "thermal_bridge_width")?,
+        min_width_nm,
         connection,
         remove_unconnected_islands,
+        min_unconnected_island_area_nm2,
         omissions,
         cached_fill,
     })
@@ -135,9 +154,24 @@ pub(super) fn read(node: &Node<'_>, label: String, budget: &mut FillBudget) -> R
 
 /// Decode rule areas with a copper-pour prohibition and record any additional restrictions.
 pub(super) fn read_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout, &'static str> {
+    read_keepout_rules(node, label, false)
+}
+
+/// Read footprint-local copper restrictions for later transformation with the placement.
+pub(super) fn read_footprint_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout, &'static str> {
+    read_keepout_rules(node, label, true)
+}
+
+/// Decode layer membership and restrict the result to supported all-net keepout rules.
+fn read_keepout_rules(node: &Node<'_>, label: String, footprint: bool) -> Result<PourKeepout, &'static str> {
     let rules = unique(node, "keepout")?.ok_or("missing keepout rules")?;
-    if optional_word(rules, "copperpour")? != Some("not_allowed") {
-        return Err("keepout rules are unsupported without a copper-pour prohibition");
+    let pours = optional_word(rules, "copperpour")? == Some("not_allowed");
+    let tracks = footprint && optional_word(rules, "tracks")? == Some("not_allowed");
+    let vias = footprint && optional_word(rules, "vias")? == Some("not_allowed");
+    let pads = footprint && optional_word(rules, "pads")? == Some("not_allowed");
+    let footprints = footprint && optional_word(rules, "footprints")? == Some("not_allowed");
+    if !pours && !tracks && !vias && !pads && !footprints {
+        return Err(if footprint { "no supported keepout restrictions" } else { "keepout rules are unsupported without a copper-pour prohibition" });
     }
     let mut unsupported_rules = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -150,13 +184,14 @@ pub(super) fn read_keepout(node: &Node<'_>, label: String) -> Result<PourKeepout
         if !matches!(value, "allowed" | "not_allowed") {
             return Err("unknown keepout rule value");
         }
-        if name != "copperpour" && value == "not_allowed" {
+        if value == "not_allowed" && name != "copperpour" && !(footprint && matches!(name, "tracks" | "vias" | "pads" | "footprints")) {
             unsupported_rules.push(name.to_owned());
         }
     }
     let layers = read_layers(node)?;
     let (points, holes) = read_outline(node)?;
-    Ok(PourKeepout { label, layers, points, holes, unsupported_rules })
+    let name = unique(node, "name")?.and_then(super::single_word).filter(|name| !name.is_empty()).map(str::to_owned);
+    Ok(PourKeepout { label, name, layers, points, holes, pours, tracks, vias, pads, footprints, unsupported_rules })
 }
 
 /// Read the layer set shared by authored zones and pour keepouts.
@@ -230,6 +265,26 @@ fn cached_fill(node: &Node<'_>, fill: Option<&Node<'_>>, budget: &mut FillBudget
         polygons.push(FilledPolygon { layer: layer.to_owned(), points });
     }
     if polygons.is_empty() { CachedFill::Missing } else { CachedFill::Polygons(polygons) }
+}
+
+/// Largest `island_area_min` accepted from a file, in nm². It is exactly representable and
+/// below `u64::MAX`, so the conversion below cannot saturate. The native importer applies its
+/// own smaller limit and reports a larger value as left out.
+const MAX_ISLAND_AREA_NM2: f64 = 1e19;
+
+/// Read a fill's `island_area_min`, given in mm², as nm² rounded to the nearest whole nm².
+/// Absence is `None`. A repeated, multi-argument, negative or oversized value is an error.
+fn island_area_nm2(fill: &Node<'_>) -> Result<Option<u64>, &'static str> {
+    const INVALID: &str = "invalid island_area_min";
+    unique(fill, "island_area_min")?
+        .map(|value| {
+            if value.args().len() != 1 {
+                return Err(INVALID);
+            }
+            let nm2 = value.number(0).filter(|mm2| *mm2 >= 0.).map(|mm2| (mm2 * 1e12).round()).filter(|nm2| *nm2 <= MAX_ISLAND_AREA_NM2);
+            nm2.map(|nm2| nm2 as u64).ok_or(INVALID)
+        })
+        .transpose()
 }
 
 /// Read one non-negative length, retaining omission separately from an explicit zero.

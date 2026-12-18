@@ -8,50 +8,88 @@ use std::{
 };
 
 pub mod arc;
+pub mod artwork_import;
+pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
-pub mod back_annotation;
+pub(crate) mod back_annotation;
+pub mod census;
+pub mod circular_guide;
 pub mod class_rules;
+pub mod class_thermal;
 pub mod clearance;
 pub mod clipboard;
+pub mod compound_pad;
 pub mod correspondence;
+mod cutouts;
 pub mod definition;
 pub mod diff;
 pub mod drawing;
 pub mod drc;
 pub mod fabrication;
+pub mod fabrication_profile;
 pub mod fill;
+pub mod finished_hole;
+pub mod footprint_assets;
 pub(crate) mod footprint_delta;
+pub mod footprint_rule_area;
 pub mod geometry;
 pub mod identity;
+pub mod impedance;
 pub mod land_pattern;
 mod library_migration;
+pub(crate) mod local_nets;
 #[cfg(test)]
 mod lock_storage_tests;
+pub(crate) mod net_successors;
+pub mod radius_route;
+pub mod user_artwork;
 
 #[cfg(test)]
 std::thread_local! {
     static PLACEMENT_LOOKUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub mod matching_groups;
+pub mod matching_objects;
 pub mod materials;
+pub mod model_states;
 pub mod movement;
+pub mod near;
 pub mod orientation;
 pub mod origin;
 pub mod outline;
 pub mod output_recipe;
+pub mod pad_groups;
+pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod placement_report;
+pub mod plane_zone;
+pub mod post_machining;
 pub mod power;
+pub mod projection;
+pub mod query;
 pub mod ratsnest;
 pub mod reference;
+pub mod reference_check;
+pub mod reference_intent;
+pub mod region;
+pub(crate) mod relations;
+pub mod replication;
+pub mod round_corners;
 pub mod route;
+pub mod route_length;
+pub mod route_quality;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
 mod side_tests;
 pub mod silkscreen;
 pub mod slot;
+pub mod spacing_tables;
+pub mod specctra;
+pub mod stitch;
 pub mod teardrop;
 pub mod test_points;
 pub mod track;
@@ -242,6 +280,30 @@ impl Footprint {
         })
     }
 
+    /// Value text drawn for this placement: the live component's presentation value (a typed
+    /// primary quantity with an SI prefix, such as `1 µF`), else the accepted history's, else
+    /// the definition's Value field or name for a board-only placement. Display only; stored
+    /// values are unchanged.
+    pub(crate) fn display_value<'a>(&self, project: &'a crate::Project) -> std::borrow::Cow<'a, str> {
+        if let Some(component) = project.components.get(&self.component) {
+            return component.display_value();
+        }
+        if let Some(historical) = project.board.baseline.as_ref().and_then(|baseline| baseline.components.get(&self.component)) {
+            return historical.display_value();
+        }
+        project
+            .board
+            .definition_for(self)
+            .map_or("", |definition| {
+                definition
+                    .fields
+                    .iter()
+                    .find(|field| field.role == user_artwork::FieldRole::Value)
+                    .map_or(definition.name.as_str(), |field| field.value.as_str())
+            })
+            .into()
+    }
+
     /// Board-only placements are independent of updates from the schematic.
     pub(crate) fn pending_removal(&self, project: &crate::Project) -> bool {
         self.schematic_owner().is_some_and(|owner| !project.component_is_board_eligible(owner))
@@ -325,7 +387,7 @@ impl Footprint {
     /// Locate a real pad center from the pinned definition, or the legacy marker's known pitch.
     fn pad_position(&self, pad: PinNumber, board: &Board) -> Option<Point> {
         let local = if self.library.is_some() {
-            board.definition_for(self)?.pads.iter().find(|p| p.number == pad.as_str())?.center
+            board.definition_pad(self, pad.as_str())?.center
         } else {
             let x_nm = match pad.as_str() {
                 "1" => -HALF_PAD_PITCH_NM,
@@ -336,13 +398,35 @@ impl Footprint {
         };
         Some(self.point(local))
     }
+    /// The footprint definition's own version of a pad that may be overridden on this board.
+    /// Process settings and finished-hole requirements come from it, as an override has neither.
+    fn library_pad<'a>(&self, definition: Option<&'a definition::FootprintDefinition>, pad: &'a definition::RectPad) -> &'a definition::RectPad {
+        if !self.pad_overrides.contains_key(&pad.number) {
+            return pad;
+        }
+        definition.and_then(|definition| definition.pads.iter().find(|candidate| candidate.number == pad.number)).unwrap_or(pad)
+    }
+
     /// Resolve mechanical openings using the same mirror-then-rotate placement transform as pads.
     fn non_plated_holes<'a>(&'a self, definition: &'a definition::FootprintDefinition) -> impl Iterator<Item = definition::CircularNpth> + 'a {
-        definition.non_plated_holes.iter().map(move |hole| definition::CircularNpth { center: self.point(hole.center), ..*hole })
+        definition.non_plated_holes.iter().map(move |hole| definition::CircularNpth { center: self.point(hole.center), ..hole.clone() })
     }
 
     /// Publish immutable identity, mapping and resolved centers for GUI and MCP clients.
     /// Always include the `locked` boolean, including when false.
+    /// Finished non-plated openings in board coordinates.
+    fn mechanical_slots<'a>(
+        &'a self,
+        definition: &'a definition::FootprintDefinition,
+    ) -> impl Iterator<Item = (Point, slot::ResolvedPlatedSlot)> + 'a {
+        definition.mechanical_slots.iter().filter_map(move |slot| {
+            let at = self.point(slot.center);
+            Some((at, slot.resolve(at, self.rotation, self.bottom)?))
+        })
+    }
+
+    /// Report the placement, its pads and terminals, and `display_value`: the value text drawn
+    /// on the board (see [`Self::display_value`]), so clients can check it without rendering.
     pub(crate) fn inspect(&self, project: &crate::Project) -> Value {
         let definition = project.board.definition_for(self);
         let pins = self.terminals_by_pad();
@@ -383,9 +467,13 @@ impl Footprint {
                         record["plated_slot"] = json!({"width_nm":resolved.width_nm(),"length_nm":length_nm,
                             "rotation_mdeg":slot.placement_angle(self.rotation,self.bottom),"cap_centres":resolved.cap_centres()});
                     }
+                    if let Some(hole) = self.library_pad(definition, physical).finished_hole {
+                        record["finished_hole"] = json!(hole);
+                    }
                 }
                 record
             }).collect::<Vec<_>>()});
+        value["display_value"] = json!(self.display_value(project));
         if let Some(reference) = &self.board_reference {
             value["board_reference"] = json!(reference);
         }
@@ -403,6 +491,15 @@ impl Footprint {
             value["reference_text"] = json!(text);
         }
         if let Some(definition) = definition {
+            if !definition.mechanical_slots.is_empty() {
+                value["mechanical_slots"] = json!(
+                    self.mechanical_slots(definition)
+                        .map(|(center, slot)| json!({
+                            "center": center, "ends": slot.cap_centres(), "width_nm": slot.width_nm()
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
             if !definition.non_plated_holes.is_empty() {
                 value["non_plated_holes"] =
                     json!(self.non_plated_holes(definition).map(|hole| json!({
@@ -445,6 +542,12 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 /// Board-local placements and immutable definitions, indexed independently from view state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
+    pub(crate) relations: Option<Arc<relations::Relations>>,
+    /// How a turn keeps the placement dimensions; saved only when not the default.
+    pub(crate) dimension_follow: relations::Follow,
+    /// Board-local defaults, profiles and their reviewed sources are outside the physical stackup.
+    pub(crate) reference_intent: Arc<reference_intent::StoredReferenceIntent>,
+    pub(crate) local_nets: Arc<local_nets::LocalNets>,
     pub(crate) zones: Vec<zones::Zone>,
     pub(crate) pour_keepouts: Vec<zones::PourKeepout>,
     pub(crate) ownership: identity::Ownership,
@@ -464,15 +567,76 @@ pub(crate) struct Board {
     pub(crate) tracks: Vec<track::Track>,
     /// Through vias in stable ID order, saved beside tracks.
     pub(crate) vias: Vec<track::Via>,
+    /// Protection of vias without their own value; `None` leaves them unspecified.
+    pub(crate) via_protection: Option<via_protection::ViaProtection>,
     /// Exact circular tracks; unsupported conductive consumers must refuse this board.
     pub(crate) arcs: Vec<arc::ArcTrack>,
     /// Board-owned straight via intent, never generated polygon coordinates.
     pub(crate) teardrops: Vec<teardrop::Record>,
+    /// Authored length-matching groups in UUID order, shared across history snapshots.
+    pub(crate) matching_groups: Arc<Vec<matching_groups::MatchingGroup>>,
     pub(crate) definitions: BTreeMap<definition::Key, Arc<definition::FootprintDefinition>>,
     footprints: Vec<Footprint>,
     by_component: BTreeMap<u64, usize>,
 }
 impl Board {
+    /// Return whether two boards have identical physical state. Two authored records are not
+    /// physical copper and are ignored: reference-only `relations`, and `reference_intent`
+    /// (plane defaults and profiles), so editing either alone never counts as a physical change.
+    /// Exhaustively destructures `Board` so new physical fields are never missed.
+    pub(crate) fn same_physical(&self, other: &Self) -> bool {
+        let Self {
+            relations: _,
+            dimension_follow: _,
+            reference_intent: _,
+            local_nets,
+            zones,
+            pour_keepouts,
+            ownership,
+            pad_override_format,
+            baseline,
+            assignments,
+            outline,
+            drawings,
+            setup,
+            silkscreen,
+            rules,
+            placement_origin,
+            assembly_profiles,
+            tracks,
+            vias,
+            via_protection,
+            arcs,
+            teardrops,
+            matching_groups,
+            definitions,
+            footprints,
+            by_component,
+        } = self;
+        local_nets == &other.local_nets
+            && zones == &other.zones
+            && pour_keepouts == &other.pour_keepouts
+            && ownership == &other.ownership
+            && pad_override_format == &other.pad_override_format
+            && baseline == &other.baseline
+            && assignments == &other.assignments
+            && outline == &other.outline
+            && drawings == &other.drawings
+            && setup == &other.setup
+            && silkscreen == &other.silkscreen
+            && rules == &other.rules
+            && placement_origin == &other.placement_origin
+            && assembly_profiles == &other.assembly_profiles
+            && tracks == &other.tracks
+            && vias == &other.vias
+            && via_protection == &other.via_protection
+            && arcs == &other.arcs
+            && teardrops == &other.teardrops
+            && matching_groups == &other.matching_groups
+            && definitions == &other.definitions
+            && footprints == &other.footprints
+            && by_component == &other.by_component
+    }
     /// Return placement records in stable ID order for independently diffable saves.
     pub(crate) fn footprints(&self) -> &[Footprint] {
         &self.footprints
@@ -480,6 +644,17 @@ impl Board {
     #[cfg(test)]
     pub(crate) fn footprints_mut(&mut self) -> &mut [Footprint] {
         &mut self.footprints
+    }
+    /// Move every definition to `library` and repin every placement to it. For an import that
+    /// names its library once its definitions are final; item IDs must be unique on the board.
+    pub(crate) fn rename_library(&mut self, library: &str) {
+        for mut definition in std::mem::take(&mut self.definitions).into_values() {
+            library.clone_into(&mut Arc::make_mut(&mut definition).library);
+            self.definitions.insert(definition.key(), definition);
+        }
+        for footprint in self.footprints.iter_mut().filter(|footprint| footprint.library.is_some()) {
+            footprint.library = Some(library.to_owned());
+        }
     }
     /// Find an authored placement by its stable ID without resolving pads or connectivity.
     fn placement(&self, id: u64) -> Option<&Footprint> {
@@ -497,13 +672,11 @@ impl Board {
     pub(crate) fn definition_for(&self, footprint: &Footprint) -> Option<&definition::FootprintDefinition> {
         self.definitions.get(&footprint.key()?).map(Arc::as_ref)
     }
-    /// Whether the board contains placed pads with different copper lands by layer.
-    pub(super) fn has_padstacks(&self) -> bool {
-        (self.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty())
-            || self.definitions.values().any(|definition| definition.has_padstacks()))
-            && self.footprints.iter().any(|footprint| {
-                !footprint.pad_overrides.is_empty() || self.definition_for(footprint).is_some_and(|definition| definition.has_padstacks())
-            })
+    /// Resolve a single pad by name; bulk readers should iterate the pinned definition instead.
+    fn definition_pad(&self, footprint: &Footprint, number: &str) -> Option<&definition::RectPad> {
+        #[cfg(test)]
+        relations::probes::hit(relations::probes::Op::NamedPadLookup);
+        self.definition_for(footprint)?.pads.iter().find(|p| p.number == number)
     }
     /// List real pad identities, retaining the legacy two-marker definition only for old records.
     pub(crate) fn pad_numbers(&self, footprint: &Footprint) -> Vec<PinNumber> {
@@ -559,6 +732,14 @@ impl Board {
         if !next.valid() {
             return Err("Replacement footprint is outside supported bounds.".into());
         }
+        if !definition.rule_areas.is_empty()
+            && !self
+                .setup
+                .as_ref()
+                .is_some_and(|setup| footprint_rule_area::compatible(&definition.rule_areas, &padstack::copper_order(setup), next.bottom))
+        {
+            return Err("footprint rule areas require a compatible copper stackup".into());
+        }
         if let Some(baseline) = &mut self.baseline {
             Arc::make_mut(baseline).replace_reviewed_package(old, &assignment)?;
         }
@@ -571,6 +752,15 @@ impl Board {
     pub(crate) fn append(&mut self, footprint: Footprint) -> Result<(), &'static str> {
         if self.setup.is_none() && self.definition_for(&footprint).is_some_and(definition::FootprintDefinition::has_padstacks) {
             return Err("initialize the board stackup before placing layer-specific pads");
+        }
+        if let Some(definition) = self.definition_for(&footprint)
+            && !definition.rule_areas.is_empty()
+            && !self
+                .setup
+                .as_ref()
+                .is_some_and(|setup| footprint_rule_area::compatible(&definition.rule_areas, &padstack::copper_order(setup), footprint.bottom))
+        {
+            return Err("footprint rule areas require a compatible copper stackup");
         }
         self.append_saved(footprint)
     }
@@ -726,3 +916,5 @@ pub(crate) fn parse_mapping(value: &Value) -> Option<BTreeMap<String, crate::lib
 
 /// Explicit via assignments and accepted physical membership projection.
 pub mod via_nets;
+/// Authored via protection (open, tented, plugged or filled) and its board default.
+pub mod via_protection;

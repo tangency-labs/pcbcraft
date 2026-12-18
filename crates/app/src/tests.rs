@@ -10,19 +10,34 @@ use serde_json::{Value, json};
 use super::*;
 
 mod annotation_review;
+mod arrange_circle;
+mod artwork_import;
+#[cfg(not(target_arch = "wasm32"))]
+mod assembly_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
+mod board_arcs;
 mod board_colors;
+mod board_dimension;
+mod board_dimensions;
 mod board_drawing;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
+mod board_code;
 mod board_layers;
 mod board_nudge;
+mod board_outline_corners;
+mod board_outline_dimensions;
+mod board_pair_route;
 mod board_properties;
 mod board_ratsnest;
+mod board_ratsnest_nets;
+mod board_track_group;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use board_ratsnest_nets::{ratsnest_nets, two_nets as two_nets_harness};
 mod board_tracks;
 mod board_update;
 mod board_via_nets;
@@ -30,19 +45,30 @@ mod board_views;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
+// Command search runs through the live MCP dispatcher, which the browser build has not.
+#[cfg(not(target_arch = "wasm32"))]
+mod command_search;
 mod component_table;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
 mod display_units;
 mod editor_views;
+#[cfg(not(target_arch = "wasm32"))]
+mod example_projects;
 mod footprint_assignment;
+#[cfg(not(target_arch = "wasm32"))]
+mod frame_rate;
 mod grab;
 mod grid_snap;
 mod grid_spacing;
-mod hierarchy;
+mod group_grab;
+pub(super) mod hierarchy;
 mod inspection_selection;
 mod issue_report;
+#[cfg(not(target_arch = "wasm32"))]
+mod kicad_import;
+mod label_pins;
 #[cfg(not(target_arch = "wasm32"))]
 mod manufacturing;
 mod mirror;
@@ -53,6 +79,8 @@ mod net_labels;
 mod no_connect;
 mod optional_board;
 mod panel_docking;
+mod pin_pad_counterparts;
+mod project_template;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
 mod redo_shortcut;
@@ -60,10 +88,13 @@ mod ribbon;
 mod save_changes;
 mod selection_filters;
 mod selection_move;
+mod sheet_graphics;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
 mod split_editors;
+#[cfg(not(target_arch = "wasm32"))]
+mod symbol_alignment;
 mod symbol_overlap;
 mod tool_modes;
 mod wire_cleanup;
@@ -86,6 +117,16 @@ pub(crate) fn assert_same_content(expected: &Arc<pcbcraft_engine::Project>, actu
     assert_eq!(actual, expected);
 }
 
+/// Reveal the focused pane's actions before inspecting or clicking a header button.
+pub(super) fn hover_focused_header(h: &mut Harness<'_, PcbApp>) {
+    let app = h.state();
+    let id = app.views.active.id();
+    let pane = app.views.hosts[&app.views.host].rects.iter().find(|(key, _)| *key == id).unwrap().1;
+    let header = h.get_all_by_label(&app.view_title(id)).find(|node| pane.contains(node.rect().center())).unwrap().rect();
+    h.hover_at(header.center());
+    h.run();
+}
+
 /// Start editor-control fixtures in explicit one-shot placement without the filter overlay.
 /// Tool-mode tests exercise shipped repeating defaults separately.
 /// Filter tests opt in explicitly; startup tests exercise the real constructor and visible defaults.
@@ -99,6 +140,33 @@ pub(super) fn harness<'a>() -> Harness<'a, PcbApp> {
         Harness::builder().with_max_steps(64).with_size(egui::vec2(1000.0, 700.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     harness.run();
     harness
+}
+
+/// Every fill and stroke colour of the shapes a frame painted, including nested shapes, mesh
+/// vertices and text, for checking which palette really reached the screen.
+pub(crate) fn painted_colors(output: &egui::FullOutput) -> Vec<egui::Color32> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<egui::Color32>) {
+        let solid = |color: &egui::epaint::ColorMode| match color {
+            egui::epaint::ColorMode::Solid(color) => Some(*color),
+            egui::epaint::ColorMode::UV(_) => None,
+        };
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+            egui::Shape::Rect(rect) => out.extend([rect.fill, rect.stroke.color]),
+            egui::Shape::Circle(circle) => out.extend([circle.fill, circle.stroke.color]),
+            egui::Shape::Ellipse(ellipse) => out.extend([ellipse.fill, ellipse.stroke.color]),
+            egui::Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+            egui::Shape::Path(path) => out.extend([Some(path.fill), solid(&path.stroke.color)].into_iter().flatten()),
+            egui::Shape::Mesh(mesh) => out.extend(mesh.vertices.iter().map(|vertex| vertex.color)),
+            egui::Shape::Text(text) => out.extend([Some(text.fallback_color), text.override_text_color].into_iter().flatten()),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
 }
 
 /// Exercise the same constructor used by both launchers, with no saved application settings.
@@ -143,6 +211,14 @@ pub(super) fn click(harness: &mut Harness<'_, PcbApp>, label: &str) {
     harness.run();
 }
 
+/// Toggle the Net Inspector from its home on the View tab's Panels group, then return to the
+/// first ribbon tab.
+pub(super) fn toggle_net_inspector(harness: &mut Harness<'_, PcbApp>) {
+    click(harness, "View");
+    click_ribbon(harness, "Toggle Net Inspector", "Panels", "Nets");
+    click(harness, "Capture");
+}
+
 /// Hover a point, then press and release the primary button there in one frame, as a native
 /// click arrives; the harness queue would otherwise split the two over separate frames.
 pub(super) fn same_frame_click(harness: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
@@ -174,6 +250,45 @@ pub(super) fn queue_click(harness: &mut Harness<'_, PcbApp>, label: &str) {
         harness.run();
     }
     harness.get_by_label(label).click();
+}
+
+/// Run a ribbon command by its description when its button is on the row. Otherwise the
+/// narrow ribbon has folded it, into its group's drop-down or the » menu: reveal it by its
+/// target name `toolbar:GROUP:LABEL`, which opens the menu holding it, and pick its row.
+pub(super) fn click_ribbon(harness: &mut Harness<'_, PcbApp>, description: &str, group: &str, label: &str) {
+    if harness.query_by_label(description).is_some() {
+        harness.get_by_label(description).click();
+    } else {
+        pcbcraft_chrome::automation::request_reveal(&harness.ctx, egui::ViewportId::ROOT, &format!("toolbar:{group}:{label}"));
+        harness.run();
+        harness.get_all_by_label(label).last().unwrap_or_else(|| panic!("{group}: no {label} row")).click();
+    }
+    harness.run();
+}
+
+/// Click the theme card `name` in Preferences. The filter buttons above the cards share the
+/// names Light and Dark, so the card is found by its radio role.
+fn click_theme_card(harness: &mut Harness<'_, PcbApp>, name: &str) {
+    harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, name).click();
+    harness.run();
+}
+
+/// Whether a ribbon command is enabled, read from its button on the row or, when the ribbon
+/// folds it, from its published folded target `toolbar:GROUP:LABEL`. Folded commands are
+/// collected only while UI automation observes the window, so this turns observing on.
+pub(super) fn ribbon_enabled(harness: &mut Harness<'_, PcbApp>, description: &str, group: &str, label: &str) -> bool {
+    if let Some(node) = harness.query_by_label(description) {
+        return !node.accesskit_node().is_disabled();
+    }
+    harness.state_mut().automation.observing = true;
+    harness.run();
+    let name = format!("toolbar:{group}:{label}");
+    let targets = pcbcraft_chrome::automation::targets(&harness.ctx);
+    pcbcraft_chrome::automation::folded(&harness.ctx, &targets)
+        .into_iter()
+        .find(|folded| folded.name == name)
+        .unwrap_or_else(|| panic!("{name} is neither on the ribbon nor folded"))
+        .enabled
 }
 
 /// Select an actual ribbon tab when a Browser row has the same visible label.
@@ -260,6 +375,7 @@ fn the_empty_workspace_reports_no_project() {
 }
 
 /// The first frame shows the Home actions, and cancelling Open does not enter the empty editor.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     let mut harness = startup_harness();
@@ -267,17 +383,78 @@ fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     new_project_tile(&harness);
     harness.get_by_label("Open Project");
     assert!(harness.state().session().project().is_none());
-    assert!(harness.query_by_label("Toggle Net Inspector").is_none());
+    assert!(harness.query_by_label("Fit schematic").is_none());
     assert!(harness.query_by_label("Close Parts Catalog").is_none());
     assert!(harness.query_by_label("No project open. Choose File, then New Project.").is_none());
     assert!(harness.get_by_label("Save").accesskit_node().is_disabled());
 
     click(&mut harness, "Open Project");
-    harness.get_by_label("Project file or archive…");
-    click(&mut harness, "Cancel");
+    recent_projects::finish_file(&mut harness);
+    assert_eq!(harness.state().files.inspect(harness.state().session())["last"]["status"], "cancelled");
+    assert!(matches!(harness.state().dialog, Dialog::None));
     new_project_tile(&harness);
     assert!(harness.state().home);
     assert!(harness.state().session().project().is_none());
+}
+
+/// Build the app as the desktop launcher does, splash included, stepping at 60 frames a second.
+/// Construction runs only a few frames, so the splash is still on its first stack.
+fn splash_harness<'a>() -> Harness<'a, PcbApp> {
+    Harness::builder().with_step_dt(1.0 / 60.0).with_max_steps(4).with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc);
+        app.set_launch_splash(true);
+        app
+    })
+}
+
+/// Step frames until the splash has gone, and return the input clock when it went.
+fn until_the_splash_leaves(harness: &mut Harness<'_, PcbApp>) -> f64 {
+    for _ in 0..600 {
+        if harness.state().launch_splash.is_none() {
+            return harness.ctx.input(|input| input.time);
+        }
+        harness.step();
+    }
+    panic!("the splash never left");
+}
+
+/// The desktop launcher's splash covers Home and is named for assistive technology; a click
+/// skips it mid-stack, and once it has faded Home is the same as a launch without it.
+#[test]
+fn the_launch_splash_covers_home_until_skipped() {
+    let mut harness = splash_harness();
+    assert!(harness.state().launch_splash.is_some());
+    harness.get_by_label("Loading PCBCraft").click();
+    let left = until_the_splash_leaves(&mut harness);
+    assert!(left < f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS), "the skip did not wait for the stack: {left} s");
+    harness.run();
+    assert!(harness.query_by_label("Loading PCBCraft").is_none());
+    assert!(harness.state().home);
+    new_project_tile(&harness);
+}
+
+/// A shortcut pressed during the splash only skips it, so nothing opens unseen behind it. The
+/// same shortcut works as usual once the splash has gone.
+#[test]
+fn a_shortcut_during_the_launch_splash_only_skips_it() {
+    let mut harness = splash_harness();
+    harness.step();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    let left = until_the_splash_leaves(&mut harness);
+    assert!(left < f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS), "the key did not skip the splash: left after {left} s");
+    assert!(matches!(harness.state().dialog, Dialog::None), "the shortcut reached the window behind the splash");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    harness.run();
+    assert!(matches!(harness.state().dialog, Dialog::Preferences(_)));
+}
+
+/// Without a skip the splash plays the stack once, holds the logo and leaves by itself.
+#[test]
+fn the_launch_splash_leaves_after_one_stack() {
+    let mut harness = splash_harness();
+    let left = until_the_splash_leaves(&mut harness);
+    let complete = f64::from(pcbcraft_chrome::loading_mark::COMPLETE_SECONDS);
+    assert!(left > complete && left < complete + 1.0, "left after {left} s");
 }
 
 /// Creating a project from the initial Home page enters an Untitled schematic through the shared
@@ -288,7 +465,7 @@ fn startup_new_project_enters_the_workspace() {
     new_project_tile(&harness).click();
     harness.run();
     assert!(matches!(harness.state().dialog, Dialog::None));
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
     assert!(harness.query_by_label("Close Parts Catalog").is_none());
     harness.key_press(Key::A);
     harness.run();
@@ -327,13 +504,11 @@ fn the_empty_workspace_stays_centered_after_undo_with_the_inspector_open() {
     let mut harness = harness();
     let empty = "No project open. Choose File, then New Project.";
     let original = harness.get_by_label(empty).rect().center();
-    harness.get_by_label("Toggle Net Inspector").click();
-    harness.run();
+    toggle_net_inspector(&mut harness);
     assert!(harness.query_by_label("Collapse Net Inspector").is_none());
 
     new_project(&mut harness);
-    harness.get_by_label("Toggle Net Inspector").click();
-    harness.run();
+    toggle_net_inspector(&mut harness);
     harness.get_by_label("Collapse Net Inspector");
     click(&mut harness, "Undo");
 
@@ -402,14 +577,14 @@ fn home_hides_the_workspace_and_returns_to_the_same_project() {
     new_project(&mut harness);
     let revision = harness.state().session().revision();
     open_home(&mut harness);
-    assert!(harness.query_by_label("Toggle Net Inspector").is_none());
+    assert!(harness.query_by_label("Fit schematic").is_none());
     assert!(harness.query_all_by_label("Start").any(|node| node.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)));
     harness.get_by_label("Unsaved changes");
 
     harness.key_press(Key::Escape);
     harness.run();
     assert!(!harness.state().home);
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
 
     open_home(&mut harness);
     click(&mut harness, "Back to Untitled");
@@ -449,7 +624,7 @@ fn home_new_project_tile_creates_the_project_and_returns_to_it() {
     assert!(!harness.state().home);
     assert!(matches!(harness.state().dialog, Dialog::None), "nothing to lose, so no question");
     assert_eq!(harness.state().session().project().unwrap().name, "Untitled");
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
     let first = harness.state().session().snapshot().unwrap();
 
     open_home(&mut harness);
@@ -601,11 +776,9 @@ fn the_help_menu_holds_about_shortcuts_issues_and_ai_connection() {
     harness.get_by_label("Enable local connection");
 }
 
-/// The workspace tile opens a picker that lists Schematic as current and the planned
-/// simulation workspace as a disabled row. Clicking it does nothing; Escape, a click outside and
-/// choosing Schematic each close the picker. Keys pressed in the picker don't reach the canvas.
+/// The workspace picker closes on Escape or selection and enables Simulation only on desktop.
 #[test]
-fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
+fn the_workspace_tile_opens_a_picker_with_desktop_simulation() {
     let mut harness = harness();
     harness.set_size(egui::vec2(1000.0, 900.0));
     harness.run();
@@ -613,12 +786,14 @@ fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
     click(&mut harness, "Choose workspace");
     assert!(picker_open(&harness));
     harness.get_by_label("Symbol and footprint definitions keep their own histories while schematic and PCB views share the project.");
-    assert!(harness.get_by_label("Simulate").accesskit_node().is_disabled());
+    assert_eq!(harness.get_by_label("Simulation").accesskit_node().is_disabled(), crate::IN_BROWSER);
     assert!(!harness.get_by_label("Schematic").accesskit_node().is_disabled());
 
-    harness.get_by_label("Simulate").click();
-    harness.run();
-    assert!(picker_open(&harness), "a planned row doesn't close the picker");
+    if crate::IN_BROWSER {
+        harness.get_by_label("Simulation").click();
+        harness.run();
+        assert!(picker_open(&harness), "a disabled row keeps the picker open");
+    }
     harness.key_press(Key::Escape);
     harness.run();
     assert!(!picker_open(&harness));
@@ -751,7 +926,9 @@ fn project_title_uses_available_space_without_covering_controls() {
             .filter_map(|label| h.query_by_label(label))
             .map(|node| node.rect().left())
             .fold(width, f32::min);
-        assert!(title.right() < controls_left);
+        let layout = h.get_by_label("View layout").rect();
+        assert!(title.right() < layout.left());
+        assert!(layout.right() <= controls_left);
         assert!(h.get_by_label("Unsaved changes").rect().right() < controls_left);
         assert!(h.get_by_label("Close window").rect().right() <= width);
     }
@@ -876,10 +1053,12 @@ fn typing_ctrl_z_in_a_name_field_does_not_undo_the_project() {
 fn preferences_change_the_palette_and_the_scale_and_the_about_box_opens() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    harness.get_by_label("Light").click();
-    harness.run();
+    click_theme_card(&mut harness, "Light");
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Light);
     assert_eq!(harness.ctx.global_style().visuals.panel_fill, Tokens::light().panel);
+    // The theme browser sits above the scale, so it may be below the fold.
+    harness.get_by_label("125%").scroll_to_me();
+    harness.run();
     harness.get_by_label("125%").click();
     harness.run();
     assert_eq!(harness.state().preferences().scale_percent, 125);
@@ -921,6 +1100,8 @@ fn preferences_scale_applies_after_release_or_numeric_confirmation() {
     let mut h = harness();
     click(&mut h, "Preferences");
     let role = egui::accesskit::Role::Slider;
+    h.get_by_role_and_label(role, "Interface scale").scroll_to_me();
+    h.run();
     let rect = h.get_by_role_and_label(role, "Interface scale").rect();
     let press = rect.center();
     let end = press + egui::vec2(rect.width() * 0.1, 0.0);
@@ -946,6 +1127,8 @@ fn preferences_scale_applies_after_release_or_numeric_confirmation() {
     assert_eq!(h.ctx.zoom_factor(), 1.0);
 
     click(&mut h, "Preferences");
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface scale").scroll_to_me();
+    h.run();
     h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface scale").click();
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
@@ -964,7 +1147,7 @@ fn preferences_scale_applies_after_release_or_numeric_confirmation() {
 fn preferences_cancel_restores_and_apply_keeps() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    click(&mut harness, "Light");
+    click_theme_card(&mut harness, "Light");
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Light);
     click(&mut harness, "Cancel");
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Dark);
@@ -974,20 +1157,25 @@ fn preferences_cancel_restores_and_apply_keeps() {
     assert!(harness.get_by_label("Apply").accesskit_node().is_disabled());
     click(&mut harness, "110%");
     click(&mut harness, "Apply");
-    click(&mut harness, "Light");
+    // At 110% a pointer click misses the card, so choose it from the keyboard.
+    harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, "Light").focus();
+    harness.run();
+    harness.key_press(Key::Space);
+    harness.run();
+    assert_eq!(harness.state().preferences().theme, ThemeChoice::Light);
     harness.key_press(Key::Escape);
     harness.run();
     assert!(matches!(harness.state().dialog, Dialog::None));
     assert_eq!((harness.state().preferences().theme, harness.state().preferences().scale_percent), (ThemeChoice::Dark, 110));
 
     click(&mut harness, "Preferences");
-    click(&mut harness, "Light");
+    click_theme_card(&mut harness, "Light");
     click(&mut harness, "Close");
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Dark);
 }
 
-/// The shared segments fall back to a named dropdown when the setting column is too narrow.
-/// Choosing from that dropdown updates the same draft and Cancel restores the original theme.
+/// In a narrow window the theme cards and the import button stay inside the window and can be
+/// clicked. Choosing a card updates the same draft and Cancel restores the original theme.
 #[test]
 fn narrow_preferences_keep_theme_choices_available() {
     let mut h = harness();
@@ -995,30 +1183,409 @@ fn narrow_preferences_keep_theme_choices_available() {
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Theme").click();
-    h.run();
-    click(&mut h, "Light");
+    // Theme cards are radio choices; the import action is a button.
+    let radio = egui::accesskit::Role::RadioButton;
+    let targets = [(radio, "System"), (radio, "Dark"), (radio, "Light"), (egui::accesskit::Role::Button, "Import theme file…")];
+    for (role, label) in targets {
+        h.get_by_role_and_label(role, label).scroll_to_me();
+        h.run();
+        let rect = h.get_by_role_and_label(role, label).rect();
+        assert!(rect.width() > 0.0 && rect.left() >= 0.0 && rect.right() <= 340.0, "{label} at {rect:?}");
+    }
+    click_theme_card(&mut h, "Light");
     assert_eq!(h.state().preferences().theme, ThemeChoice::Light);
     click(&mut h, "Cancel");
     assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
 }
 
-/// A click over the editor outside Preferences dismisses its draft and never reaches the editor.
+/// The Theme heading counts the themes, and the filter buttons above the cards (Light, Dark,
+/// Standard, High contrast and Imported) are live targets that limit the cards. A filter that
+/// leaves no card says so, and its Clear filters link brings every card back.
 #[test]
-fn preferences_backdrop_cancels_without_activating_home() {
+fn theme_filters_limit_the_cards_and_say_when_nothing_matches() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    click(&mut h, "Preferences");
+    let total = pcbcraft_chrome::theme_picker::choices(&[], true).len();
+    h.get_by_label(&format!("{total} themes"));
+    let names: Vec<_> = pcbcraft_chrome::automation::targets(&h.ctx).into_iter().map(|target| target.name).collect();
+    for filter in ["light", "dark", "standard", "high_contrast", "imported"] {
+        let name = format!("preferences:theme_filter:{filter}");
+        assert!(names.contains(&name), "{name} is not a live target: {names:?}");
+    }
+    let card = |h: &Harness<'_, PcbApp>, label: &str| h.query_by_role_and_label(egui::accesskit::Role::RadioButton, label).is_some();
+    let filter = |h: &mut Harness<'_, PcbApp>, label: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, label).click();
+        h.run();
+    };
+    assert!(card(&h, "Light") && card(&h, "Dark"));
+
+    filter(&mut h, "Dark");
+    assert!(card(&h, "Dark") && !card(&h, "Light"), "the Dark filter keeps only dark themes");
+
+    // No theme is imported, so the Imported filter leaves nothing.
+    filter(&mut h, "Imported");
+    assert!(!card(&h, "Dark"));
+    h.get_by_label("No theme matches these filters.");
+    click(&mut h, "Clear filters");
+    assert!(card(&h, "Light") && card(&h, "Dark"), "Clear filters shows every theme again");
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark, "filtering never changes the theme");
+}
+
+/// In a narrow window every filter button stays inside the window, so its label and count can be
+/// read and clicked, and a click still filters the cards.
+#[test]
+fn narrow_preferences_keep_theme_filters_reachable() {
+    let mut h = harness();
+    h.set_size(egui::vec2(340.0, 800.0));
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    h.run();
+    let button = egui::accesskit::Role::Button;
+    for label in ["Light", "Dark", "Standard", "High contrast", "Imported"] {
+        h.get_by_role_and_label(button, label).scroll_to_me();
+        h.run();
+        let rect = h.get_by_role_and_label(button, label).rect();
+        assert!(rect.width() > 0.0 && rect.left() >= 0.0 && rect.right() <= 340.0, "{label} filter at {rect:?}");
+    }
+    h.get_by_role_and_label(button, "High contrast").click();
+    h.run();
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::RadioButton, "Light").is_none(), "the High contrast filter hides the plain Light theme");
+}
+
+/// Clear filters scrolls the selected theme back into view, as choosing a filter does: the cards
+/// were not drawn while no theme matched, so the grid kept the scroll position it had.
+#[test]
+fn clearing_the_theme_filters_scrolls_the_selected_theme_into_view() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    click(&mut h, "Preferences");
+    let visible = |h: &Harness<'_, PcbApp>, id: &str| {
+        let name = format!("preferences:theme:{id}");
+        pcbcraft_chrome::automation::targets(&h.ctx).iter().any(|target| target.name == name)
+    };
+    assert!(visible(&h, "dark"), "the selected theme shows when Preferences opens");
+    // Scroll the grid to its last card, so the selected one is out of sight.
+    let last = pcbcraft_chrome::theme_picker::choices(&[], true).pop().expect("there are themes").name;
+    h.get_by_role_and_label(egui::accesskit::Role::RadioButton, &last).scroll_to_me();
+    h.run();
+    assert!(!visible(&h, "dark"), "scrolling to the last card hides the selected one");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Imported").click();
+    h.run();
+    h.get_by_label("No theme matches these filters.");
+    click(&mut h, "Clear filters");
+    h.run();
+    assert!(visible(&h, "dark"), "Clear filters brings the selected theme back into view");
+}
+
+/// An imported theme is used while Preferences is open, and re-importing it with new colours
+/// repaints the interface at once. A picker that finishes after Cancel only keeps its file.
+#[test]
+fn theme_imports_apply_while_open_and_are_only_kept_after_cancel() {
+    use pcbcraft_chrome::theme::theme_files;
+    let file =
+        |name: &str, panel: &str| format!(r##"{{"format":"solidcraft-theme/1","name":"{name}","base":"light","colors":{{"panel":"{panel}"}}}}"##);
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    let resolved_panel = |h: &Harness<'_, PcbApp>| theme_files::resolve(h.state().preferences().active_theme_file().unwrap()).panel;
+    let session = |h: &Harness<'_, PcbApp>| match &h.state().dialog {
+        Dialog::Preferences(window) => window.session(),
+        _ => panic!("Preferences is open"),
+    };
+    let first_session = session(&h);
+
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Bench", "#f4efe2")))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().theme_id(), "bench");
+    let first = resolved_panel(&h);
+    assert_eq!(Tokens::get().panel, first);
+
+    // The same ID with new colours replaces the file and the interface follows.
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Bench", "#d8e8f0")))).unwrap();
+    h.run();
+    let second = resolved_panel(&h);
+    assert_ne!(second, first);
+    assert_eq!(Tokens::get().panel, second);
+
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+    assert_eq!(Tokens::get(), Tokens::dark());
+
+    // A picker opened before Cancel that reports afterwards keeps the file without using it.
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Late", "#e8e0f0")))).unwrap();
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+    let kept: Vec<_> = h.state().preferences().custom_themes.iter().map(|theme| theme.id.as_str()).collect();
+    assert_eq!(kept, ["bench", "late"]);
+
+    // A picker from the cancelled window that reports after Preferences opened again is only
+    // kept too: it belongs to the window that asked for it.
+    click(&mut h, "Preferences");
+    assert_ne!(session(&h), first_session);
+    h.state_mut().theme_import.stand_in(first_session).send(Ok(Some(file("Later", "#f0e8e0")))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+    assert_eq!(Tokens::get(), Tokens::dark());
+    assert!(h.state().preferences().custom_themes.iter().any(|theme| theme.id == "later"));
+    click(&mut h, "Cancel");
+
+    // A late file replacing the theme in use is refused, so the theme in use never changes
+    // without the person choosing it.
+    click(&mut h, "Preferences");
+    let bench_session = session(&h);
+    h.state_mut().theme_import.stand_in(bench_session).send(Ok(Some(file("Bench", "#f4efe2")))).unwrap();
+    h.run();
+    click(&mut h, "OK");
+    assert_eq!(h.state().preferences().theme_id(), "bench");
+    let in_use = resolved_panel(&h);
+    h.state_mut().theme_import.stand_in(bench_session).send(Ok(Some(file("Bench", "#102030")))).unwrap();
+    h.run();
+    assert_eq!(resolved_panel(&h), in_use);
+    assert_eq!(Tokens::get().panel, in_use);
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("in use")));
+}
+
+/// A theme file picked while Preferences waits behind the Add Agent dialog it opened is used in
+/// that window as if it were in front, so the window's Cancel still undoes it.
+#[test]
+fn theme_import_reaches_preferences_waiting_behind_add_agent() {
+    let file = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"light","colors":{"panel":"#f4efe2"}}"##;
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    let session = match &h.state().dialog {
+        Dialog::Preferences(window) => window.session(),
+        _ => panic!("Preferences is open"),
+    };
+    click(&mut h, "AI");
+    h.get_by_label("Show AI features");
+    click(&mut h, "Add agent…");
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+
+    h.state_mut().theme_import.stand_in(session).send(Ok(Some(file.to_owned()))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().theme_id(), "bench");
+
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().preferences().theme_id(), "dark");
+}
+
+/// A colour scheme file picked while Preferences waits behind the Add Agent dialog it opened is
+/// used in that window, and that window's Cancel keeps the file's colours while it puts back the
+/// scheme choice.
+#[test]
+fn canvas_scheme_file_reaches_preferences_waiting_behind_add_agent() {
+    let mine = |background: &str| {
+        format!(r##"{{"format":"pcbcraft-canvas-scheme/1","name":"Mine","base":"light","colors":{{"background":"{background}"}}}}"##)
+    };
+    let background = |h: &Harness<'_, PcbApp>| h.state().preferences().custom_canvas_schemes.iter().find(|s| s.id == "mine").unwrap().background;
+    let mut h = harness();
+    h.state_mut().preferences.import_canvas_scheme(&mine("#fafaf0")).unwrap();
+    h.state_mut().preferences.canvas_scheme = None;
+    let saved = background(&h);
+    click(&mut h, "Preferences");
+    let session = match &h.state().dialog {
+        Dialog::Preferences(window) => window.session(),
+        _ => panic!("Preferences is open"),
+    };
+    click(&mut h, "AI");
+    h.get_by_label("Show AI features");
+    click(&mut h, "Add agent…");
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+
+    h.state_mut().canvas_scheme_files.stand_in(session).send(Ok(canvas_scheme_files::Outcome::Imported(mine("#102030")))).unwrap();
+    h.run();
+    assert_eq!(h.state().preferences().canvas_scheme_id(), "mine");
+    let imported = background(&h);
+    assert_ne!(imported, saved);
+
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    click(&mut h, "Cancel");
+    assert_ne!(h.state().preferences().canvas_scheme_id(), "mine");
+    assert_eq!(background(&h), imported, "the picked file survives Cancel");
+}
+
+/// A theme set through `app.set_preferences`, as live MCP does after the frame's style sync,
+/// repaints at once rather than on the next frame.
+#[test]
+fn theme_set_through_the_preferences_command_applies_at_once() {
+    use pcbcraft_chrome::theme::theme_files;
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    let file = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"light","colors":{"panel":"#f4efe2"}}"##;
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme_import": file})).unwrap();
+    let panel = theme_files::resolve(h.state().preferences().active_theme_file().unwrap()).panel;
+    assert_eq!(Tokens::get().panel, panel);
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme": "dark"})).unwrap();
+    assert_eq!(Tokens::get(), Tokens::dark());
+}
+
+/// Opening the Theme search result from further down the page scrolls the theme picker back
+/// into view, as ordinary rows are.
+#[test]
+fn opening_the_theme_search_result_scrolls_the_picker_into_view() {
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    let card = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "System").rect();
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Language").scroll_to_me();
+    h.run();
+    let search = h.get_by_label("Search preferences").rect();
+    assert!(card(&h).bottom() < search.bottom(), "the picker scrolled out of view above the page: {:?}", card(&h));
+    h.get_by_label("Search preferences").click();
+    h.run();
+    h.get_by_label("Search preferences").type_text("palette");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    let shown = card(&h);
+    assert!(shown.top() >= search.bottom() && shown.bottom() <= 700.0, "the System card is in view: {shown:?}");
+}
+
+/// Preferences is the toolkit's window, not a modal: Home, outside it, takes the click, and the
+/// window stays open with its draft.
+#[test]
+fn preferences_stay_open_while_home_takes_a_click_outside_the_window() {
     let mut h = harness();
     new_project(&mut h);
-    let pos = h.get_by_label("Home").rect().center();
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    let home = h.get_by_label("Home").rect().center();
     click(&mut h, "Preferences");
-    click(&mut h, "Light");
-    h.event(egui::Event::PointerMoved(pos));
-    for pressed in [true, false] {
-        h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.run();
-    }
+    click_theme_card(&mut h, "Light");
+    let window = h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("preferences_window"))).unwrap();
+    assert!(!window.contains(home), "{window:?}");
+    assert!(!h.state().home);
+    same_frame_click(&mut h, home);
+    assert!(h.state().home);
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Light);
+}
+
+/// Click the control labelled `label` with the pointer at its center, which no window covers.
+fn click_uncovered(h: &mut Harness<'_, PcbApp>, label: &str) {
+    let at = h.get_by_label(label).rect().center();
+    let window = h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("preferences_window"))).unwrap();
+    assert!(!window.contains(at) || h.ctx.layer_id_at(at).is_some_and(|layer| layer.order == egui::Order::Foreground), "{label} at {at:?}");
+    same_frame_click(h, at);
+}
+
+/// Preferences stays open beside the app, so a setting changed outside it while it is open is
+/// not the window's to cancel.
+#[test]
+fn preferences_cancel_keeps_a_setting_changed_outside_the_window() {
+    let mut h = harness();
+    new_project(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    let units = h.state().preferences().units;
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    click_uncovered(&mut h, &format!("Units: {}", units.symbol()));
+    assert_eq!(h.state().preferences().units, units.toggled());
+    click(&mut h, "Cancel");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
-    assert!(!h.state().home);
+    assert_eq!(h.state().preferences().units, units.toggled());
+}
+
+/// Opening Preferences while it is open goes back to that window, keeping its draft for Cancel.
+#[test]
+fn reopening_preferences_keeps_the_open_draft() {
+    let mut h = harness();
+    new_project(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    click_uncovered(&mut h, "File");
+    click_uncovered(&mut h, "Preferences…");
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// Another dialog opened beside Preferences takes its place; the draft is cancelled rather than
+/// left applied without OK.
+#[test]
+fn another_dialog_cancels_the_preferences_draft() {
+    let mut h = harness();
+    new_project(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    click_uncovered(&mut h, "Help");
+    click_uncovered(&mut h, "About PCBCraft");
+    assert!(matches!(h.state().dialog, Dialog::About));
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// Closing Add Agent puts Preferences back with its Cancel guard, so a dialog that replaces it
+/// before it draws again still cancels its draft.
+#[test]
+fn preferences_back_from_add_agent_still_cancel_when_replaced() {
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    click(&mut h, "AI");
+    h.get_by_label("Show AI features");
+    click(&mut h, "Add agent…");
+    assert!(matches!(h.state().dialog, Dialog::Agent { return_to: Some(_), .. }));
+    queue_click(&mut h, "Cancel");
+    h.step();
+    assert!(matches!(h.state().dialog, Dialog::Preferences(_)));
+    h.state_mut().dialog = Dialog::About;
+    h.run();
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// A colour scheme `app.set_preferences` replaces while Preferences is open keeps its new colours
+/// when another dialog replaces the window before it draws again.
+#[test]
+fn a_scheme_replaced_by_command_survives_preferences_being_replaced() {
+    let mine = |background: &str| {
+        format!(r##"{{"format":"pcbcraft-canvas-scheme/1","name":"Mine","base":"light","colors":{{"background":"{background}"}}}}"##)
+    };
+    let background = |h: &Harness<'_, PcbApp>| h.state().preferences().custom_canvas_schemes.iter().find(|s| s.id == "mine").unwrap().background;
+    let mut h = harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().preferences.import_canvas_scheme(&mine("#fafaf0")).unwrap();
+    click(&mut h, "Preferences");
+    h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"canvas_scheme_import": mine("#102030")})).unwrap();
+    let imported = background(&h);
+    h.state_mut().dialog = Dialog::About;
+    h.run();
+    assert_eq!(background(&h), imported);
+}
+
+/// Preferences opened again after another dialog displaced it, before the displaced window was
+/// cancelled, starts from the settings without the displaced draft.
+#[test]
+fn preferences_opened_after_a_displaced_draft_start_without_it() {
+    let mut h = harness();
+    click(&mut h, "Preferences");
+    click_theme_card(&mut h, "Light");
+    h.state_mut().dialog = Dialog::About;
+    h.state_mut().open_preferences();
+    h.run();
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+}
+
+/// The panes' navigation bars stay usable beside Preferences, which is not modal.
+#[test]
+fn pane_navigation_stays_enabled_beside_preferences() {
+    let mut h = harness();
+    new_project(&mut h);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    click(&mut h, "Preferences");
+    let zoom = h.get_by_role_and_label(egui::accesskit::Role::Button, "Zoom in (Schematic canvas)");
+    assert!(!zoom.accesskit_node().is_disabled());
 }
 
 /// Cleanup is discoverable in Preferences and shares the ribbon's saved setting. Cancel
@@ -1032,9 +1599,14 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     assert!(h.state().preferences.auto_heal_wires);
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Auto-heal wires"));
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    let heal = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").accesskit_node().toggled();
+    assert_eq!(heal(&h), Some(egui::accesskit::Toggled::True));
+    assert_eq!(
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Keep wires on delete").accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True),
+        "the schematic page also offers the keep-wires choice, on by default"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
     h.run();
     assert!(!h.state().preferences.auto_heal_wires);
     click(&mut h, "Cancel");
@@ -1042,30 +1614,104 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
 
     click(&mut h, "Preferences");
     click(&mut h, "Schematic");
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Keep wires on delete").click();
     h.run();
     click(&mut h, "Apply");
+    assert!(!h.state().preferences.keep_wires_on_delete);
     click(&mut h, "Restore page defaults");
-    assert!(h.state().preferences.auto_heal_wires);
+    assert!(h.state().preferences.auto_heal_wires && h.state().preferences.keep_wires_on_delete);
     click(&mut h, "Cancel");
-    assert!(!h.state().preferences.auto_heal_wires);
+    assert!(!h.state().preferences.auto_heal_wires && !h.state().preferences.keep_wires_on_delete);
     assert!(!crate::preferences::Preferences::parse(&h.state().preferences.to_text()).auto_heal_wires);
     choose(&mut h, "Modify menu", "Auto-heal wires");
     assert!(h.state().preferences.auto_heal_wires);
 
     click(&mut h, "Preferences");
-    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     h.run();
-    h.get_by_role(egui::accesskit::Role::TextInput).type_text("smart routing");
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("smart routing");
     h.run();
     h.run();
-    assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Auto-heal wires"));
-    h.get_by_role(egui::accesskit::Role::CheckBox).click();
+    assert!(heal(&h).is_some(), "the search finds Auto-heal wires");
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Auto-heal wires").click();
     h.run();
     click(&mut h, "OK");
     assert!(!h.state().preferences.auto_heal_wires);
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Keep wires on delete is a Schematic preference with a live target, on by default: Delete
+/// leaves the deleted resistor's wire in place, ending where its pin was, and one Undo restores
+/// the resistor and its connection. Turned off, Delete removes the wire too.
+#[test]
+fn keep_wires_preference_applies_to_editor_delete() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        h.state_mut().automation.observing = true;
+    }
+    let session = &mut h.state_mut().session;
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"definition":"resistor","x_nm":20 * pcbcraft_engine::schematic::GRID_NM,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let ids: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    session
+        .apply(
+            pcbcraft_engine::DRAW_WIRE,
+            &json!({"from":{"symbol":ids[0],"terminal":"2"},"to":{"symbol":ids[1],"terminal":"1"},"bends":[],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    h.run();
+    assert!(h.state().preferences.keep_wires_on_delete);
+
+    let before = h.state().session.snapshot().unwrap();
+    let pin = before.wire_path(&before.wires()[0])[0];
+    click_canvas(&mut h);
+    assert_eq!(h.state().views.active.schematic.selection.symbols, std::collections::BTreeSet::from([ids[0].clone()]));
+    h.key_press(Key::Delete);
+    h.run();
+    let after = h.state().session.snapshot().unwrap();
+    assert_eq!(after.symbols().iter().map(|symbol| symbol.id()).collect::<Vec<_>>(), [ids[1].clone()]);
+    assert_eq!(after.wires().len(), 1, "the wire stays");
+    assert_eq!(after.wire_path(&after.wires()[0]), before.wire_path(&before.wires()[0]));
+    assert_eq!(after.endpoint_position(after.wires()[0].endpoints()[0]), Some(pin));
+    assert!(matches!(after.wires()[0].endpoints()[0], pcbcraft_engine::schematic::WireEndpoint::Junction(_)), "the former pin end is free");
+    click(&mut h, "Undo");
+    let restored = h.state().session.snapshot().unwrap();
+    assert_eq!((restored.symbols(), restored.wires()), (before.symbols(), before.wires()), "one Undo restores the symbol and its wire");
+
+    click(&mut h, "Preferences");
+    click(&mut h, "Schematic");
+    let at = pcbcraft_chrome::automation::targets(&h.ctx)
+        .into_iter()
+        .find(|target| target.name == "prefs:keep_wires_on_delete")
+        .expect("prefs:keep_wires_on_delete published")
+        .rect
+        .center();
+    h.hover_at(at);
+    h.run_steps(1);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false)]);
+    h.run_steps(3);
+    click(&mut h, "OK");
+    assert!(!h.state().preferences.keep_wires_on_delete);
+    assert!(!crate::preferences::Preferences::parse(&h.state().preferences.to_text()).keep_wires_on_delete);
+
+    if h.state().views.active.schematic.selection.symbols.is_empty() {
+        click_canvas(&mut h);
+    }
+    assert_eq!(h.state().views.active.schematic.selection.symbols, std::collections::BTreeSet::from([ids[0].clone()]));
+    h.key_press(Key::Delete);
+    h.run();
+    let after = h.state().session.snapshot().unwrap();
+    assert_eq!((after.symbols().len(), after.wires().len()), (1, 0), "with the setting off the wire goes with the symbol");
 }
 
 /// Adding an agent from the AI page returns to the same Preferences window, so Cancel there
@@ -1074,7 +1720,7 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
 fn adding_an_agent_from_preferences_returns_to_the_same_window() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    click(&mut harness, "Light");
+    click_theme_card(&mut harness, "Light");
     click(&mut harness, "AI");
     harness.get_by_label("Show AI features");
     click(&mut harness, "Add agent…");
@@ -1092,7 +1738,7 @@ fn adding_an_agent_from_preferences_returns_to_the_same_window() {
 fn preferences_restore_defaults_for_the_open_page() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    click(&mut harness, "Light");
+    click_theme_card(&mut harness, "Light");
     click(&mut harness, "Navigation");
     click(&mut harness, "Reversed");
     click(&mut harness, "Center of view");
@@ -1105,8 +1751,32 @@ fn preferences_restore_defaults_for_the_open_page() {
     assert_eq!(harness.state().preferences().navigation, Navigation::default());
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Light);
     click(&mut harness, "Shortcuts");
-    assert!(harness.get_by_label("Restore page defaults").accesskit_node().is_disabled());
     harness.get_by_label("Draw wire");
+    harness.state_mut().preferences.navigation.reverse_zoom = true;
+    click(&mut harness, "Restore page defaults");
+    assert!(harness.state().preferences().navigation.reverse_zoom, "Shortcuts has no defaults of its own");
+}
+
+/// Preferences is the shared toolkit window: its pages are listed group by group (Look, Work,
+/// Input, Extend), under the search in the title bar.
+#[test]
+fn preferences_list_pages_by_group_under_a_title_bar_search() {
+    let mut harness = harness();
+    click(&mut harness, "Preferences");
+    let tops: Vec<f32> = ["Appearance", "Views", "Schematic", "Libraries", "Saving", "Navigation", "Shortcuts", "AI"]
+        .into_iter()
+        .map(|page| harness.get_by_role_and_label(egui::accesskit::Role::Button, page).rect().top())
+        .collect();
+    assert!(tops.is_sorted(), "pages in group order: {tops:?}");
+    // The toolkit paints group headings without an accessible node; each takes room above the
+    // first page of its group (Work, Input, Extend), and pages within a group sit one row apart.
+    let row = tops[1] - tops[0];
+    for (index, gap) in tops.windows(2).map(|pair| pair[1] - pair[0]).enumerate().skip(1) {
+        let heading = [1, 4, 6].contains(&index);
+        assert_eq!(gap > row + 4.0, heading, "gap above {} in {tops:?}", index + 1);
+    }
+    let search = harness.get_by_label("Search preferences").rect();
+    assert!(search.bottom() <= tops[0], "search {search:?} is above the page list");
 }
 
 /// Search shows matching rows from every page, finds Theme by "dark", and Enter opens the
@@ -1116,10 +1786,10 @@ fn preferences_search_filters_rows_across_pages() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
     let search = |harness: &mut Harness<'_, PcbApp>, text: &str| {
-        harness.get_by_role(egui::accesskit::Role::TextInput).click();
+        harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
         harness.run();
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        harness.get_by_role(egui::accesskit::Role::TextInput).type_text(text);
+        harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text(text);
         harness.run();
         harness.run();
     };
@@ -1128,11 +1798,19 @@ fn preferences_search_filters_rows_across_pages() {
     harness.event(egui::Event::Text("zoom".into()));
     harness.run();
     harness.run();
-    assert!(harness.get_by_label("Restore page defaults").accesskit_node().is_disabled(), "results span pages");
     harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Zoom speed");
     harness.get_by_label("Zoom direction");
     assert!(harness.query_by_label("Theme").is_none());
     assert!(harness.query_by_label("Add symbol").is_none());
+    // Restore page defaults stays with the page shown before the search (Appearance), not the
+    // Navigation rows the results list.
+    harness.get_by_label("Reversed").click();
+    harness.run();
+    harness.state_mut().preferences.scale_percent = 150;
+    harness.get_by_label("Restore page defaults").click();
+    harness.run();
+    assert!(harness.state().preferences().navigation.reverse_zoom);
+    assert_eq!(harness.state().preferences().scale_percent, Preferences::default().scale_percent);
 
     search(&mut harness, "dark");
     harness.get_by_label("Theme");
@@ -1148,7 +1826,7 @@ fn preferences_search_filters_rows_across_pages() {
     harness.get_by_label("Add symbol");
 
     search(&mut harness, "qqq");
-    harness.get_by_label("No settings match “qqq”");
+    harness.get_by_label("No matching preferences");
     harness.key_press(Key::Escape);
     harness.run();
     assert!(matches!(harness.state().dialog, Dialog::Preferences(_)), "Esc clears the search first");
@@ -1178,9 +1856,9 @@ fn grid_opacity_preference_steps_resets_and_cancels() {
     assert_eq!(harness.state().preferences().grid_opacity_percent, 40);
 
     click(&mut harness, "Preferences");
-    harness.get_by_role(egui::accesskit::Role::TextInput).click();
+    harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     harness.run();
-    harness.get_by_role(egui::accesskit::Role::TextInput).type_text("grid");
+    harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("grid");
     harness.run();
     harness.run();
     harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Grid opacity");
@@ -1467,13 +2145,13 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
     new_project(&mut harness);
     // The floating Browser would cover the narrow canvas where the parts go.
     click(&mut harness, "View");
-    click(&mut harness, "Toggle Browser");
+    click_ribbon(&mut harness, "Toggle Browser", "Panels", "Browser");
     click(&mut harness, "Capture");
 
     // In a narrow window the parts list scrolls, so search for each part and press Enter.
     for (name, x) in [("Resistor", -81.28), ("LED", 81.28)] {
-        harness.get_by_label("Add symbol (A)").click();
-        harness.run();
+        // Too narrow for every button: a folded command is picked from the menu holding it.
+        click_ribbon(&mut harness, "Add symbol (A)", "Place", "Symbol");
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
         harness.get_by_role(egui::accesskit::Role::TextInput).type_text(name);
         harness.run();
@@ -1481,21 +2159,19 @@ fn compact_ribbon_places_and_wires_symbols_with_a_floating_inspector() {
         harness.run();
         click_canvas_offset(&mut harness, egui::vec2(x, 0.0));
     }
-    harness.get_by_label("Draw wire (W)").click();
-    harness.run();
+    click_ribbon(&mut harness, "Draw wire (W)", "Connect", "Wire");
     click_pin(&mut harness, 0, 1);
     click_pin(&mut harness, 1, 0);
     let wired = harness.state().session().inspect();
     assert_eq!(wired["project"]["schematic"]["wires"].as_array().unwrap().len(), 1);
 
     let full_width = harness.get_by_label("Schematic canvas").rect().width();
-    harness.get_by_label("Toggle Net Inspector").click();
-    harness.run();
+    toggle_net_inspector(&mut harness);
     harness.get_by_label("R1.2");
     harness.get_by_label("D1.1");
     let canvas = harness.get_by_label("Schematic canvas").rect();
     assert_eq!(canvas.width(), full_width, "the inspector floats without resizing the canvas");
-    click(&mut harness, "Toggle Net Inspector");
+    toggle_net_inspector(&mut harness);
     assert_eq!(harness.state().session().inspect(), wired);
 }
 
@@ -1552,6 +2228,12 @@ fn cancelling_catalog_and_placement_leaves_the_project_unchanged() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+fn capacitor_drag_start(harness: &mut Harness<'_, PcbApp>) -> egui::Pos2 {
+    harness.get_by_label("Capacitor").scroll_to_me();
+    harness.run();
+    harness.get_by_label("Capacitor").rect().center()
+}
+
 /// Dragging a part previews it on the snapped grid before release, places it through the shared
 /// command, and leaves the browser open for the next one.
 #[test]
@@ -1560,7 +2242,7 @@ fn dragging_a_part_onto_the_sheet_places_it() {
     new_project(&mut harness);
     harness.key_press(Key::A);
     harness.run();
-    let from = harness.get_by_label("Capacitor").rect().center();
+    let from = capacitor_drag_start(&mut harness);
     let to = canvas_center(&harness) + egui::vec2(306.0, 3.0);
     harness.event(egui::Event::PointerMoved(from));
     harness.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
@@ -1576,7 +2258,7 @@ fn dragging_a_part_onto_the_sheet_places_it() {
         .iter()
         .filter_map(|shape| match &shape.shape {
             egui::Shape::LineSegment { points, stroke }
-                if stroke.color == Tokens::get().accent && points.iter().all(|point| canvas.contains(*point)) =>
+                if stroke.color == Tokens::drawing().accent && points.iter().all(|point| canvas.contains(*point)) =>
             {
                 Some(egui::Rect::from_two_pos(points[0], points[1]))
             }
@@ -1602,7 +2284,7 @@ fn an_intervening_edit_cancels_a_browser_drag() {
     resistor_at_origin(&mut harness);
     harness.key_press(Key::A);
     harness.run();
-    let from = harness.get_by_label("Capacitor").rect().center();
+    let from = capacitor_drag_start(&mut harness);
     let to = canvas_center(&harness) + egui::vec2(304.8, 0.0);
     harness.drag_at(from);
     harness.run();
@@ -1814,8 +2496,13 @@ fn dragging_a_symbol_preserves_connectivity_and_is_one_undo_step() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod live_mcp {
+    mod catalog_cache;
+    mod compact_list;
     mod coordinate_properties;
+    mod describe_commands;
     mod file_commands;
+    mod net_names_lost;
+    mod sheet_pins;
 
     use std::{
         thread,
@@ -1895,19 +2582,30 @@ mod live_mcp {
         let settings = &config["mcpServers"]["pcbcraft-live"];
         let port: u16 = settings["args"][2].as_str().unwrap().parse().unwrap();
         let token = settings["env"][TOKEN_ENV].as_str().unwrap();
-        assert_eq!(settings["args"], json!(["mcp", "--connect", port.to_string()]));
+        assert_eq!(settings["args"], json!(["mcp", "--connect", port.to_string(), "--wait", "630"]));
         click(&mut harness, "Close");
 
         let connection = (port, token);
         // The whole live catalog, the largest one, stays readable by agents whose clients move a
-        // text result over 50,000 characters to a file they cannot open (#636).
+        // text result over 50,000 characters to a file they cannot open (#636): the compact list
+        // is generated to 40,000 characters (`COMPACT_LIST_BUDGET`), which leaves room for the
+        // JSON escaping of the reply (a backslash per quote) under 50,000 however many commands
+        // there are, and lists every command or counts it in a folded namespace line.
         let listed = tool(&mut harness, connection, "list_commands", json!({"detail": false}));
         let size: usize = listed["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap().chars().count()).sum();
-        assert!(size < 40_000, "compact list_commands without a filter returned {size} characters");
-        let commands = payload(listed);
-        let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
+        assert!(size <= 40_000, "compact list_commands without a filter returned {size} characters");
+        assert_eq!(pcbcraft_mcp::COMPACT_LIST_BUDGET, 40_000);
+        let escaped: usize = listed["content"].as_array().unwrap().iter().map(|part| part["text"].to_string().chars().count()).sum();
+        assert!(escaped < 50_000, "compact list_commands without a filter is {escaped} characters JSON-escaped");
+        let compact = payload(listed);
+        let listed_ids = compact.as_array().unwrap().iter().filter(|command| command.get("id").is_some()).count();
+        let folded: u64 = compact.as_array().unwrap().iter().filter_map(|line| line["more"].as_u64()).sum();
         let live_engine = pcbcraft_engine::catalog().iter().filter(|command| !pcbcraft_engine::headless_only(command.id)).count();
-        assert_eq!(ids.len(), live_engine + window_commands::window_catalog().len() + crate::ui_automation::catalog().len());
+        let live = live_engine + window_commands::window_catalog().len() + crate::ui_automation::catalog().len();
+        assert_eq!(listed_ids + usize::try_from(folded).unwrap(), live);
+        let commands = payload(tool(&mut harness, connection, "list_commands", json!({})));
+        let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
+        assert_eq!(ids.len(), live);
         assert!(!ids.contains(&pcbcraft_engine::kicad_import::IMPORT));
         for id in [
             MOVE_SYMBOL,
@@ -1945,7 +2643,11 @@ mod live_mcp {
         let denied = tool(&mut harness, connection, "execute", json!({"command": "project.new", "params": {"name": "other"}}));
         assert_eq!(denied["isError"], true);
         assert!(denied["content"][0]["text"].as_str().unwrap().contains("unsaved changes"), "{denied}");
-        assert_eq!(harness.state().session().inspect(), moved);
+        // The move reply is the inspection plus its `net_changes` report; this move joins or splits nothing.
+        let mut inspected = moved.clone();
+        let net_changes = inspected.as_object_mut().unwrap().remove("net_changes").unwrap_or_else(|| panic!("{moved}"));
+        assert_eq!(net_changes["connectivity"]["count"], 0, "{moved}");
+        assert_eq!(harness.state().session().inspect(), inspected);
 
         click(&mut harness, "Undo");
         let undone = payload(tool(&mut harness, connection, "inspect_project", json!({})));
@@ -2182,6 +2884,8 @@ mod live_mcp {
     #[test]
     fn window_commands_match_the_gui_and_leave_the_project_alone() {
         let mut harness = harness();
+        // Keep the reference camera geometry for the exact document-coordinate checks.
+        harness.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
         wiring_project(&mut harness);
         let (port, token) = connect(&mut harness);
         let connection = (port, token.as_str());
@@ -2224,6 +2928,15 @@ mod live_mcp {
         let shown = window(&mut harness, connection, "window.set_panel", json!({"window": 0, "panel": "browser", "open": true}));
         harness.run();
         assert_eq!(shown["windows"][0]["panels"]["browser"], true);
+        harness.get_by_label("Collapse Browser");
+
+        // Card collapse: the header button and window.set_panel's `collapsed` agree.
+        click(&mut harness, "Collapse Browser");
+        let folded = payload(tool(&mut harness, connection, "inspect_editor", json!({})));
+        assert_eq!(folded["windows"][0]["panels_collapsed"]["browser"], true);
+        let unfolded = window(&mut harness, connection, "window.set_panel", json!({"window": 0, "panel": "browser", "collapsed": false}));
+        harness.run();
+        assert_eq!(unfolded["windows"][0]["panels_collapsed"]["browser"], false);
         harness.get_by_label("Collapse Browser");
 
         // Catalog mode uses the same handler as Dock/Expand, including while its modal is open.
@@ -2380,9 +3093,10 @@ mod live_mcp {
         harness.state_mut().open_preferences();
         harness.run();
         let blocked = tool(&mut harness, connection, "execute", json!({"command": "view.fit", "params": {"view": 0}}));
-        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("Finish the current dialog"), "{blocked}");
+        let text = blocked["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("The Preferences dialog is open") && text.contains("`preferences:cancel`"), "{blocked}");
         let blocked = tool(&mut harness, connection, "execute", json!({"command": pcbcraft_engine::DELETE_ITEMS, "params": {}}));
-        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("Finish the current dialog"), "{blocked}");
+        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("The Preferences dialog is open"), "{blocked}");
         harness.state_mut().dialog = Dialog::None;
         harness.run();
         let mut after = payload(tool(&mut harness, connection, "inspect_editor", json!({})));
@@ -2574,19 +3288,12 @@ fn assert_equivalent_sessions(actual: &Session, expected: &Session) {
     assert_eq!(a, b);
 }
 
-/// File and folder choices stay visible on narrow windows without opening an OS picker.
+/// Save As choices stay visible on narrow windows without opening an OS picker.
 #[test]
-fn project_location_and_save_choices_fit_a_narrow_window() {
+fn project_save_choices_fit_a_narrow_window() {
     let mut harness = harness();
     harness.set_size(egui::vec2(320.0, 520.0));
     harness.run();
-    harness.state_mut().dialog = Dialog::OpenLocation;
-    harness.run();
-    for label in ["Project file or archive…", "Project folder…", "Cancel"] {
-        let rect = harness.get_by_label(label).rect();
-        assert!(rect.left() >= 0.0 && rect.right() <= 320.0);
-    }
-    click(&mut harness, "Cancel");
     harness.state_mut().dialog = Dialog::SaveEncoding;
     harness.run();
     for label in ["Project folder…", "Packed project (.pc)…", "Cancel"] {
@@ -2600,3 +3307,4 @@ fn project_location_and_save_choices_fit_a_narrow_window() {
 // Compile the native integration predicate here so app tests exercise the shipped patch.
 #[path = "../../../vendor/eframe/src/native/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
+mod schematic_pdf_export;

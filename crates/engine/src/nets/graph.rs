@@ -43,10 +43,22 @@ impl Network {
         })
     }
 
-    /// Preserve primary/fallback order while pruning lost/foreign-network keys. Refill only when
-    /// no stored anchor survives and the unique continuation needs a canonical replacement.
-    pub fn retained(&self, record: &Record) -> Result<Record, String> {
-        let surviving: Vec<_> = record.anchors().filter(|anchor| self.anchors.contains(*anchor)).cloned().collect();
+    /// Preserve primary/fallback order while pruning lost/foreign-network keys and following
+    /// caller-supplied anchor relocations. Refill only when no stored anchor survives and the
+    /// unique continuation needs a canonical replacement.
+    pub fn retained_with_anchors(&self, record: &Record, relocated: &BTreeMap<Anchor, Anchor>) -> Result<Record, String> {
+        let mut seen = BTreeSet::new();
+        let surviving: Vec<_> = record
+            .anchors()
+            .filter_map(|anchor| {
+                if self.anchors.contains(anchor) {
+                    Some(anchor.clone())
+                } else {
+                    relocated.get(anchor).filter(|mapped| self.anchors.contains(*mapped)).cloned()
+                }
+            })
+            .filter(|anchor| seen.insert(anchor.clone()))
+            .collect();
         if let Some(primary) = surviving.first() {
             Ok(Record { primary: primary.clone(), fallbacks: surviving.into_iter().skip(1).collect(), ..record.clone() })
         } else {
@@ -148,10 +160,17 @@ impl GraphBuilder {
         Ok(())
     }
 
-    /// Advance one graph-construction step, returning `Some(graph)` when complete.
+    /// Advance one graph-construction step over the project's own connectivity, building and
+    /// caching it on the first step if needed. Returns `Some(graph)` when complete.
     pub(super) fn step(&mut self, project: &Project) -> Result<Option<Graph>, String> {
+        self.step_over(project, project.borrowed_electrical_connectivity())
+    }
+
+    /// Advance one step over `connectivity`, which must be this project's topology. Only its
+    /// groups and authored names are read, so display names may still be missing.
+    fn step_over(&mut self, project: &Project, connectivity: &Connectivity) -> Result<Option<Graph>, String> {
         if let Some(&(index, next)) = self.pending_names.front() {
-            let names = project.borrowed_electrical_connectivity().net_names(index);
+            let names = connectivity.net_names(index);
             if let (Some(name), Some(network)) = (names.get(next), self.groups.get_mut(&Group::Connected(index))) {
                 network.names.insert(name.clone());
             }
@@ -164,7 +183,6 @@ impl GraphBuilder {
         }
         match self.phase {
             0 => {
-                project.borrowed_electrical_connectivity();
                 self.phase = 1;
             }
             1 => {
@@ -184,7 +202,7 @@ impl GraphBuilder {
                         id
                     }
                 };
-                let graph = project.borrowed_electrical_connectivity();
+                let graph = connectivity;
                 let scope = project.net_scope();
                 let sheet_id = sheet.sheet_id;
                 match self.substep {
@@ -314,9 +332,14 @@ impl Graph {
     /// Build from the existing complete project graph, deduplicating repeated physical-terminal
     /// appearances and including standalone authored labels/ports. Does not allocate net IDs.
     pub fn build(project: &Project) -> Result<Self, String> {
+        Self::build_over(project, project.borrowed_electrical_connectivity())
+    }
+
+    /// Build from `connectivity`, this project's topology, without touching its cached graph.
+    pub fn build_over(project: &Project, connectivity: &Connectivity) -> Result<Self, String> {
         let mut builder = GraphBuilder::default();
         loop {
-            if let Some(graph) = builder.step(project)? {
+            if let Some(graph) = builder.step_over(project, connectivity)? {
                 return Ok(graph);
             }
         }
@@ -457,6 +480,53 @@ mod tests {
         assert_eq!(graph.networks, built.networks);
         assert_eq!(graph.by_anchor, built.by_anchor);
         assert_eq!(graph.endpoints, built.endpoints);
+    }
+
+    /// The shared builder preserves child-port aliases, terminals and isolated labels on a
+    /// warm snapshot, so native validation and sheet overview resolve the same anchors.
+    #[test]
+    fn warm_overview_reuses_endpoint_index_with_anchor_parity() -> Result<(), String> {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": false})).map_err(|err| err.to_string())?;
+        let root = session.project().ok_or("missing project")?.sheet_target();
+        apply(&mut session, crate::hierarchy::CREATE_CHILD, json!({"sheet":root.id(),"name":"Power","x_nm":50_800_000,"y_nm":25_400_000}));
+        let child = session.project().ok_or("missing project")?.sheets().nth(1).ok_or("missing child sheet")?.target;
+        apply(&mut session, crate::hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"BUS","direction":"input","x_nm":0,"y_nm":0}));
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":root.id(),"name":"LOCAL","style":"local","x_nm":200_000_000,"y_nm":0}));
+        apply(&mut session, PLACE_RESISTOR, json!({"sheet":root.id(),"x_nm":0,"y_nm":0}));
+        let project = session.project().ok_or("missing project")?;
+        let own = project.for_sheet(root).ok_or("missing root sheet")?;
+        let block = own.sheet_symbols().first().ok_or("missing child block")?;
+        let parent_pin = own.sheet_pins(block).next().ok_or("missing parent pin")?;
+        let port_id = parent_pin.label.id;
+        let resistor = own.symbols().first().ok_or("missing resistor")?;
+        let terminal = resistor.terminals().into_iter().next().ok_or("missing terminal")?;
+        let pin = resistor.pins().into_iter().next().ok_or("missing pin")?;
+        let bend = crate::schematic::Point { x_nm: pin.x_nm, y_nm: parent_pin.at.y_nm };
+        let symbol = resistor.id();
+        let label_id = own.net_labels().first().ok_or("missing local label")?.id;
+        apply(
+            &mut session,
+            DRAW_WIRE,
+            json!({"sheet":root.id(),"from":{"symbol":symbol,"terminal":"1"},"to":{"sheet_pin":format!("label-{port_id}")},"bends":[bend]}),
+        );
+        let project = session.project().ok_or("missing project")?;
+        let connectivity = project.borrowed_electrical_connectivity();
+        let port = WireEndpoint::Label(port_id);
+        let terminal = WireEndpoint::Terminal(terminal);
+        let cached = connectivity.overview_net_index(port).ok_or("port is not connected")?;
+        assert_eq!(connectivity.overview_net_index(terminal), Some(cached));
+
+        let overview = Graph::build(project)?;
+        assert!(std::ptr::eq(connectivity, project.borrowed_electrical_connectivity()));
+        let port_anchor = overview.endpoint_anchor(child, port).ok_or("missing child port anchor")?;
+        let terminal_anchor = overview.endpoint_anchor(root, terminal).ok_or("missing terminal anchor")?;
+        let label_anchor = overview.endpoint_anchor(root, WireEndpoint::NetLabel(label_id)).ok_or("missing label anchor")?;
+        assert_eq!(overview.endpoint_anchor(root, WireEndpoint::SheetPin(port_id)), Some(port_anchor));
+        let connected = overview.network(port_anchor).ok_or("missing port network")?;
+        assert_eq!(overview.network(terminal_anchor), Some(connected));
+        assert_ne!(overview.network(label_anchor), Some(connected));
+        Ok(())
     }
 
     /// A new connected group copies its connectivity names one per step: no step adds more

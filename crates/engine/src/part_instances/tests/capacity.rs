@@ -301,7 +301,7 @@ fn nearly_full_choice_document(board: bool) -> (Session, String, u64) {
     // Component and placement IDs both have constant widths throughout this fixture. The two
     // documents have the same record framing after the first assignment; measure that delta.
     let first = 1000;
-    let count = 800;
+    let count = 1000;
     let parts = Arc::make_mut(&mut project.components);
     parts.clear();
     let mut units = Vec::new();
@@ -371,7 +371,8 @@ fn large_maps_preflight_unrouted_board_and_schematic_choice_documents() {
         assert!(saved[&path].len() <= MAX_DOCUMENT_BYTES && saved[&path].len() > MAX_DOCUMENT_BYTES - 24_000);
         drop(saved);
         params["component"] = json!(format!("component-{}", id + 1));
-        let reason = if board { "board document exceeds the 16 MiB limit" } else { "encoded document exceeds its size limit" };
+        let board_limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES / (1024 * 1024));
+        let reason = if board { board_limit.as_str() } else { "encoded document exceeds its size limit" };
         refuse_choice_overflow(&mut session, ASSIGN_FOOTPRINT, params, reason);
         if board {
             refuse_choice_overflow(&mut session, PLACE_ASSIGNED_FOOTPRINT, json!({"component":"component-1000","x_nm":0,"y_nm":0}), reason);
@@ -401,8 +402,8 @@ fn published_schemas_state_the_pad_and_terminal_limits() {
     }
     let multi_unit = read(include_str!("../../../../../docs/schemas/symbol-v4.schema.json"));
     assert_eq!(multi_unit["properties"]["terminals"]["maxItems"], MAX_TERMINALS);
-    let swap_groups = read(include_str!("../../../../../docs/schemas/symbol-v9.schema.json"));
-    assert_eq!(swap_groups["properties"]["terminals"]["maxItems"], MAX_TERMINALS);
+    let swap_groups = read(include_str!("../../../../../docs/schemas/symbol-v12.schema.json"));
+    assert_eq!(swap_groups["properties"]["terminals"]["$ref"], "urn:pcbcraft:schema:symbol:8#/properties/terminals");
     let groups = &swap_groups["properties"]["swap_groups"]["properties"];
     // A pin group has at least two terminals and each terminal joins at most one group.
     assert_eq!(groups["pins"]["maxItems"], MAX_TERMINALS / 2);

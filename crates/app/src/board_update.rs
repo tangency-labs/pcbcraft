@@ -6,7 +6,7 @@ use pcbcraft_chrome::{pcb_update as form, shell};
 use pcbcraft_engine::{
     APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE, Project,
     board::{
-        update::{Baseline, Blocker, BoardUpdatePreview, ComponentChange, NetState, Package},
+        update::{Baseline, Blocker, BoardUpdatePreview, ComponentChange, NetOrigin, NetPromotion, NetState, Package, TerminalKey},
         view::BoardTarget,
     },
 };
@@ -482,18 +482,33 @@ fn mapping_label(package: Option<&Package>) -> String {
     )
 }
 
-/// Project typed changes into navigable report rows without creating another mutable plan.
-/// Connection rows address their participating part instances, not a guessed live net ID.
+/// Project typed changes and blockers into navigable report rows on the captured plan.
+/// Each override conflict names the specific placed pad to reset.
 fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     let mut rows = Vec::new();
-    for Blocker::MissingPackage { component } in &preview.changes.blockers {
-        let label = component_label(preview, *component);
-        rows.push(ReportRow::new(
-            form::Kind::Error,
-            format!("{label}: no footprint assigned."),
-            [*component],
-            Some((*component, format!("Assign footprint to {label}"))),
-        ));
+    for blocker in &preview.changes.blockers {
+        match blocker {
+            Blocker::MissingPackage { component } => {
+                let label = component_label(preview, *component);
+                rows.push(ReportRow::new(
+                    form::Kind::Error,
+                    format!("{label}: no footprint assigned."),
+                    [*component],
+                    Some((*component, format!("Assign footprint to {label}"))),
+                ));
+            }
+            Blocker::PadOverrideConflict { component, footprint, pads } => {
+                let label = component_label(preview, *component);
+                rows.extend(pads.iter().map(|pad| {
+                    ReportRow::new(
+                        form::Kind::Error,
+                        format!("Reset the board-local override on {label} (footprint-{footprint}) pad {pad} in Pad Properties."),
+                        [*component],
+                        None,
+                    )
+                }));
+            }
+        }
     }
     for change in &preview.changes.components {
         let (id, verb) = match change {
@@ -549,6 +564,9 @@ fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
             ));
         }
     }
+    for net in &preview.changes.promoted_nets {
+        rows.push(ReportRow::new(form::Kind::Info, promotion_label(preview, net), net.terminals.iter().map(|terminal| terminal.component), None));
+    }
     if rows.is_empty() {
         rows.push(ReportRow::new(form::Kind::Info, "PCB is up to date.".into(), [], None));
     }
@@ -580,13 +598,29 @@ fn draw_report(
 /// Display terminal membership in a captured connection group using board annotations.
 fn net_label(preview: &BoardUpdatePreview<'_>, net: &NetState) -> String {
     let name = net.display_name.clone().unwrap_or_else(|| if net.names.is_empty() { "Unresolved net".into() } else { net.names.join(", ") });
-    let terminals = net
-        .terminals
-        .iter()
-        .map(|terminal| format!("{}.{}", component_label(preview, terminal.component), terminal.terminal))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("{name}: {terminals}")
+    format!("{name}: {}", terminals_label(preview, &net.terminals))
+}
+
+/// `R1.1, R2.2` for the terminals of one net.
+fn terminals_label(preview: &BoardUpdatePreview<'_>, terminals: &[TerminalKey]) -> String {
+    terminals.iter().map(|terminal| format!("{}.{}", component_label(preview, terminal.component), terminal.terminal)).collect::<Vec<_>>().join(", ")
+}
+
+/// A net whose older record gets its current name, and for a single pin of unknown origin what
+/// Apply records about it.
+fn promotion_label(preview: &BoardUpdatePreview<'_>, net: &NetPromotion) -> String {
+    let terminals = terminals_label(preview, &net.terminals);
+    let mut text = if net.from == net.to {
+        format!("Net {} — {terminals}.", net.to)
+    } else {
+        format!("Rename net {} → {} — {terminals}.", net.from, net.to)
+    };
+    match net.records_origin {
+        Some(NetOrigin::Schematic) => text.push_str(" The board did not record whether this pin was connected in the schematic. It is now."),
+        Some(NetOrigin::PadOnly) => text.push_str(" The board did not record whether this pin was connected in the schematic. It is not now."),
+        None => {}
+    }
+    text
 }
 
 /// New accepted packages remain unplaced; each action enters the existing explicit placement tool.

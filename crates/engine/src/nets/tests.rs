@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Session,
+    Project, Session,
     persistence::{ENTRY_POINT, decode_documents, decode_packed, encode_documents, encode_packed},
     selection::Selection,
 };
@@ -10,6 +10,7 @@ use std::sync::Arc;
 mod appearance;
 mod codec;
 mod numbering;
+mod pair_commands;
 mod pairs;
 mod properties;
 mod reconciliation;
@@ -263,6 +264,8 @@ fn ambiguous_split_has_explicit_persisted_revision_checked_resolution() {
 
 /// A full registry survives folder/archive round trips; one extra record or a named edit
 /// requiring a new identity is refused without publishing a partial project transaction.
+/// Block preview and insertion both need the same new registry slot, so both must fail
+/// at capacity without changing the project, revision, undo/redo history or update preview.
 #[test]
 fn exhausted_registry_preserves_the_project_revision_history_and_update_preview() {
     assert_eq!(MAX_RECORDS, 4096);
@@ -274,16 +277,16 @@ fn exhausted_registry_preserves_the_project_revision_history_and_update_preview(
     template.state =
         State::Retired { snapshot: crate::board::update::capture_source(&project).unwrap(), reason: Retirement::Removed, successors: Vec::new() };
     project.net_registry = Arc::new(Registry {
-        records: (1..=MAX_RECORDS as u128)
-            .map(|id| Record { id: Uuid::from_u128(id), generated_number: Some(id as u32), ..template.clone() })
-            .collect(),
+        records: Arc::new(
+            (1..=MAX_RECORDS as u128).map(|id| Record { id: Uuid::from_u128(id), generated_number: Some(id as u32), ..template.clone() }).collect(),
+        ),
         ..Registry::default()
     });
     project.net_registry.validate(&project).unwrap();
     session.open_snapshot(Arc::new(project));
     round_trip(&session);
     let mut excessive = session.project().unwrap().clone();
-    Arc::make_mut(&mut excessive.net_registry).records.push(Record {
+    Arc::make_mut(&mut Arc::make_mut(&mut excessive.net_registry).records).push(Record {
         id: Uuid::from_u128(MAX_RECORDS as u128 + 1),
         generated_number: Some(MAX_RECORDS as u32 + 1),
         ..template
@@ -302,6 +305,29 @@ fn exhausted_registry_preserves_the_project_revision_history_and_update_preview(
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
     assert_eq!(session.board_update_report(), report);
+
+    // Block preview must reconcile the same final candidate as an ordinary insertion.
+    let mut block = Session::default();
+    block.apply("project.new", &json!({})).unwrap();
+    apply(&mut block, crate::net_labels::ADD, json!({"name":"NEW_NET","style":"local","x_nm":0,"y_nm":0}));
+    let request = json!({"name":"Registry cap fixture","expected_revision":block.revision()});
+    let text = block.execute(crate::clipboard::blocks::CAPTURE, &request).unwrap()["block"].clone();
+    for dry_run in [true, false] {
+        let params = json!({"text":text,"x_nm":0,"y_nm":25_400_000,"dry_run":dry_run,"expected_revision":revision});
+        let refused = session.execute(crate::clipboard::blocks::INSERT, &params);
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(session.board_update_report(), report);
+
+        let refused = session.apply(crate::clipboard::blocks::INSERT, &params);
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(session.board_update_report(), report);
+    }
 }
 
 /// Named singleton records arise on authoring, survive renames, and become retired context when
@@ -370,7 +396,7 @@ fn first_board_creation_moves_registry_and_preserves_historical_scope() {
     assert_eq!(scope.kind, ScopeKind::Board);
     assert_eq!(occurrence_records(project), occurrences);
     assert_eq!(id_for(&session, &pins[0]), merged);
-    for record in &project.net_registry.records {
+    for record in project.net_registry.records.iter() {
         if matches!(record.state, State::Active {}) {
             assert!(record.anchors().all(|a| a.scope == scope));
         } else {

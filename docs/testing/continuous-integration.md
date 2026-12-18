@@ -1,10 +1,20 @@
 # Continuous integration
 
 PRs use staged validation so development pushes do not repeat the complete suite.
-Drafts skip CI jobs. Ready code PRs run repository checks, formatting and a quick
-native workspace compile. Adding `approved-for-ci` enables the `linux-tests` job
+Drafts skip CI jobs. Ready code PRs run repository checks, formatting and Clippy
+across all native workspace targets, including test code. The quick job treats
+warnings as errors without running the tests. Adding `approved-for-ci` enables the `linux-tests` job
 with Clippy and tests for the affected packages and their dependents. The
 aggregate `checks` result reports whether the selected stage passed.
+
+## README badge
+
+The badge tracks the latest push to `main`. Yellow indicates a queued or
+running build. Click the badge for the live run list if the image is cached.
+The **Update main CI badge** workflow queries Actions at each transition so
+an older build finishing cannot overwrite the latest result. It publishes
+only `ci.svg` on the dedicated `ci-badge` branch. To refresh the image after
+a publication failure, run that workflow manually from `main`.
 
 ## What runs when
 
@@ -12,12 +22,18 @@ aggregate `checks` result reports whether the selected stage passed.
 | --- | --- |
 | Draft PR | No CI jobs |
 | Documentation-only PR | Markdown, schemas and Python/Node repository checks |
-| Code PR without `approved-for-ci` | Repository checks, formatting and quick native compile |
+| Code PR without `approved-for-ci` | Repository checks, formatting and workspace Clippy with `--all-targets` |
 | Code PR with `approved-for-ci` | Repository checks, formatting, affected-package Clippy and unit/integration tests, plus command-contract comparison |
 | PR changing Cargo manifests, Cargo.lock or deny.toml | Dependency license/source/ban checks in addition to its selected stage |
-| Main code push, merge group, nightly or manual workflow | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
-| Release branch push or manual run on `release` | Full CI, followed by desktop packaging and a GitHub release draft |
+| Main code push, merge group or manual CI run | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
+| Manual CI run on `release` | Full CI on Blacksmith, with the native Windows presentation smoke test on a GitHub-hosted desktop |
+| Manual Release PCBcraft run | Blacksmith native workspace tests and packages in parallel; all must pass before a draft or publication and version tag |
 | Unrelated label change on an approved PR | Repository checks and reuse of an actual approved native pass for the identical head and merge commit; no new native build |
+
+Automatic PR triage labels run when GitHub requests PR CI. The triage workflow
+uses GitHub's API to match the open PR to the source branch and exact revision.
+It reads PR metadata without checking out contributor code or using CI
+artifacts. New and reopened issues trigger triage directly.
 
 Windows and macOS tests, browser packaging, WASI, doctests and the opt-in performance harness do
 not run on ordinary PR events, even after approval. Removing `approved-for-ci`
@@ -27,7 +43,7 @@ branch when a full run is needed before merge.
 
 A green PR result means its selected checks passed, not that every platform was
 qualified. PCBcraft currently has no merge queue or branch protection. Full
-coverage therefore runs after code lands on main and nightly, unless requested
+coverage therefore runs after code lands on main, unless requested
 manually beforehand. If a merge queue is enabled later, the existing merge-group
 trigger runs the full suite before its group lands. This policy reduces PR work;
 it does not establish a faster full cold build or enforce a GitHub merge rule.
@@ -83,18 +99,53 @@ still require a separate run.
 
 The Cargo `ci` profile retains assertions and overflow checks, disables incremental
 builds, and uses reduced debug metadata with optimized dependencies. Shipping
-release and ordinary development profiles are unchanged. Platforms have separate
-cache keys, and only main saves caches. Linux quick and native checks share a
-cache. The native, browser, and WASI jobs cache compiled dependencies and omit
-workspace crate outputs so more targets can fit in the repository's cache
-storage. A cache miss requires a cold build. The Linux test job has 45 minutes,
-and the Windows and macOS test jobs each have 105 minutes to allow for
-compilation, tests and cache upload. The defaults are `ubuntu-latest`,
-`windows-latest` and `macos-latest`.
+release and ordinary development profiles are unchanged. Native Linux, Windows,
+macOS and browser WebAssembly restore one shared Cargo source snapshot. The
+Linux test job refreshes it weekly on successful main runs. The snapshot contains
+registry downloads and Git objects, so Cargo can fetch any new locked inputs
+from the restored snapshot. The archive unpacks into a Cargo home outside the
+checkout so Cargo resolves nested Git dependency workspaces independently.
+
+Each platform and target has a 1 GiB local sccache for libraries from the SolidCraft
+Git repository, including SolidCore. The action selects those packages from
+`Cargo.lock`. A pin change can restore the previous compiler archive for the same
+platform and toolchain. sccache matches individual compiler inputs before reuse,
+and successful main builds can publish under the new key. GitHub handles eviction
+of older archives. Linux quick and native checks share a cache, and PRs restore
+without publishing. WASI retains its separate compiled dependency cache.
+
+In full CI, the Linux, Windows and macOS test jobs each have 150 minutes for
+compilation, tests and cache upload. Quick Linux checks have 30 minutes and
+affected-package Linux checks have 90 minutes to allow for cold runs. The default
+runners are `ubuntu-latest`, `windows-latest` and `macos-latest`.
 `CI_RUNNER`, `CI_RUNNER_WINDOWS` and `CI_RUNNER_MACOS` select provisioned runners.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting
 `windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
 `CI_BUILD_JOBS_WINDOWS` and `CI_BUILD_JOBS_MACOS` default to two.
+
+## Scheduled fuzzing
+
+The separate `Fuzz` workflow fuzzes the Altium ASCII reader
+(`crates/altium-ascii`) for one hour each week, and for a chosen number of seconds
+when started by hand. It never runs on pull requests. The harness in
+`crates/altium-ascii/fuzz` has its own Cargo workspace and needs nightly Rust and
+`cargo-fuzz`. Main workspace commands do not build the fuzz package, and the main
+lock file is unchanged. `cargo test --workspace` now runs the reader's regression
+tests in `crates/altium-ascii/tests/fuzz_regressions.rs`.
+
+A fuzz run fails on a panic, a broken reader property, an input that takes over 10 seconds, a single
+allocation over 256 MiB or more than 2 GiB in use, and uploads the failing input.
+The seed corpus is synthetic. Failing inputs belong in
+`crates/altium-ascii/fuzz/regressions`, where the ordinary test run checks them
+with the same property, together with the seeds and their cut and changed copies.
+Locally, from `crates/altium-ascii`:
+
+```sh
+mkdir -p fuzz/corpus/ascii_reader
+cargo +nightly fuzz run ascii_reader fuzz/corpus/ascii_reader fuzz/seeds
+```
+
+New inputs go to the first, ignored, directory.
 
 ## Evidence and scope
 
@@ -112,12 +163,14 @@ stages, package consumers, label changes, unknown inputs, strict completion and
 exact-revision reuse. Actual full Windows desktop qualification requires a full
 hosted run; local Linux results do not establish it.
 
-[Desktop packages](desktop-builds-and-releases.md) are available from the manual
-preview workflow. For full CI on `main`, nightly packages build alongside the
-platform checks and are staged as workflow artifacts. CI updates the rolling
-Nightly prerelease after all checks and package builds succeed and the commit
-is still current.
+The [desktop builds guide](desktop-builds-and-releases.md) covers the manual
+preview workflow and the standalone Nightly workflow. Nightly builds and
+publishes desktop packages from `main` independently of the full CI suite.
 
-On `release`, full CI qualifies the exact candidate commit and stages a draft
-with the same native packages. See [Releasing PCBcraft](../releasing.md) for
-versioning and publication.
+Versioned releases use the standalone **Release PCBcraft** workflow. It selects
+and pins the current `release` commit, tests the native workspace on all three
+Blacksmith platforms, builds the packages and stages or publishes only when all
+those jobs pass. Release branch pushes do not trigger a duplicate CI run, and CI
+does not stage releases or gate that workflow. The release tests do not run the
+desktop-only Windows window presentation smoke test. See
+[Releasing PCBcraft](../releasing.md) for versioning and publication.

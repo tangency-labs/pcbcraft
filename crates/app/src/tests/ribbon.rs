@@ -1,8 +1,9 @@
 //! Acceptance for the ported toolbar's command routing and compact presentation.
 use super::*;
 
-/// Short and long labels retain matching targets, including disabled panel commands and
-/// controls scrolled into view on compact windows in either workspace.
+/// Short and long labels retain matching targets, including disabled panel commands, with the
+/// standard button height in either workspace. On compact windows commands that don't fit fold
+/// into their group's drop-down and stay reachable.
 #[test]
 fn view_ribbon_buttons_have_consistent_sizes() {
     for workspace in [Workspace::Schematic, Workspace::Board] {
@@ -10,22 +11,46 @@ fn view_ribbon_buttons_have_consistent_sizes() {
             let mut app = PcbApp::default();
             app.start_new_project_in(workspace);
             let mut h = Harness::builder().with_size(egui::vec2(width, 850.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+            // Folded commands are collected only while UI automation observes the window.
+            h.state_mut().automation.observing = true;
             h.run();
             click(&mut h, "View");
-            let expected = h.get_by_label("Show grid").rect().size();
-            for name in ["Toggle Browser", "Open Parts Catalog", "Toggle Net Inspector", "Toggle Properties", "Toggle Selection filters"] {
-                h.get_by_label(name).scroll_to_me();
-                h.run();
-                assert_eq!(h.get_by_label(name).rect().size(), expected, "{workspace:?} {width}: {name}");
+            let panels = [
+                ("Toggle Browser", "Browser"),
+                ("Open Parts Catalog", "Parts Catalog"),
+                ("Toggle Net Inspector", "Nets"),
+                ("Toggle Properties", "Properties"),
+                ("Toggle Selection filters", "Selection filters"),
+            ];
+            if width < 1000.0 {
+                // Too narrow for every group: buttons that don't fit fold into their group's drop-down.
+                for (name, label) in panels {
+                    assert!(shown_or_folded(&h, name, label), "{workspace:?} {width}: {name} is reachable");
+                }
+                continue;
             }
-            let fit = if workspace == Workspace::Schematic { "Fit schematic" } else { "Fit board" };
-            h.get_by_label(fit).scroll_to_me();
-            h.run();
-            let button = h.get_by_label(fit).rect();
-            assert_eq!(button.size(), expected);
+            let expected = h.get_by_label("Show grid").rect().size();
+            // The toolkit ribbon sizes a button to its label: every button has the standard
+            // height and at least the standard width, so a longer label gets a wider button.
+            let same = |a: egui::Vec2, b: egui::Vec2| (a.y - b.y).abs() <= 0.5 && a.x >= b.x - 0.5;
+            for (name, _) in panels {
+                let size = h.get_by_label(name).rect().size();
+                assert!(same(size, expected), "{workspace:?} {width}: {name} {size:?} != {expected:?}");
+            }
             let last = if workspace == Workspace::Board { "View the board from below" } else { "Zoom to selection" };
-            let center = (button.center().x + h.get_by_label(last).rect().center().x) / 2.0;
+            let first_button = h.get_by_label("Zoom to selection").rect();
+            let last_button = h.get_by_label(last).rect();
+            assert!(same(first_button.size(), expected) && same(last_button.size(), expected));
+            let center = (first_button.center().x + last_button.center().x) / 2.0;
             assert!((center - h.get_by_label("Navigate menu").rect().center().x).abs() <= 1.0);
+
+            let fit = if workspace == Workspace::Schematic { "Fit schematic" } else { "Fit board" };
+            assert!(h.ctx.content_rect().contains_rect(h.get_by_label(fit).rect()));
+            let zoom = h.state().views.active.camera.zoom() * 4.0;
+            h.state_mut().views.active.camera.set_zoom(zoom);
+            let zoomed = h.state().views.active.camera.zoom();
+            choose(&mut h, "Navigate menu", "Fit");
+            assert_ne!(h.state().views.active.camera.zoom(), zoomed);
         }
     }
 }
@@ -166,12 +191,10 @@ fn move_button_uses_the_symbol_move_workflow() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
-/// A ribbon tool scrolled under the ribbon's left edge is still inside the window, but hidden.
-/// The ribbon reports its visible viewport, so the test `click` helper scrolls the tool back
-/// into view before clicking instead of clicking the hidden spot. Size the window from the
-/// measured scroll displacement so adding another ribbon tool preserves this clipping case.
+/// The compact Draw group can fold into a menu. Rectangle must still activate
+/// without displacing the fixed layer selector.
 #[test]
-fn clicks_reach_a_tool_scrolled_under_the_ribbon_edge() {
+fn compact_draw_ribbon_reaches_rectangle_without_moving_layer_selector() {
     const RECTANGLE: &str = "Draw rectangle on active layer";
     let mut h = harness();
     h.set_size(egui::vec2(1100., 700.));
@@ -182,7 +205,7 @@ fn clicks_reach_a_tool_scrolled_under_the_ribbon_edge() {
     h.set_size(egui::vec2(320., 850.));
     h.run();
     let selector = h.get_by_label("Active layer").rect();
-    click(&mut h, RECTANGLE);
+    click_ribbon(&mut h, RECTANGLE, "Draw", "Rectangle");
     assert_eq!(h.get_by_label("Active layer").rect(), selector);
     assert_eq!(h.state().views.active.board.drawing.tool, Some(crate::board_drawing::Tool::Rectangle));
 }
@@ -192,7 +215,8 @@ fn clicks_reach_a_tool_scrolled_under_the_ribbon_edge() {
 #[test]
 fn pcb_tasks_are_grouped_on_separate_tabs() {
     let mut h = harness();
-    h.set_size(egui::vec2(1400., 900.));
+    // Wide enough that no Layout group folds into a drop-down.
+    h.set_size(egui::vec2(2000., 900.));
     resistor_with_board_at_origin(&mut h);
     click(&mut h, "Choose workspace");
     click(&mut h, "PCB Layout");
@@ -219,9 +243,8 @@ fn pcb_tasks_are_grouped_on_separate_tabs() {
         assert!(h.get_by_label(tool).accesskit_node().is_disabled());
     }
     click(&mut h, "Route menu");
-    for tool in ["Pair", "Tune"] {
-        assert!(h.get_by_label(tool).accesskit_node().is_disabled());
-    }
+    h.get_by_label("Pair");
+    assert!(h.get_by_label("Tune").accesskit_node().is_disabled());
     for tool in ["Zone", "Pour copper", "Remove pours"] {
         assert!(h.query_by_label(tool).is_none(), "{tool} does not belong in Route");
     }
@@ -258,6 +281,7 @@ fn all_pcb_tabs_fit_compact_headers() {
     let mut app = PcbApp::default();
     app.start_new_project_in(Workspace::Board);
     let mut h = Harness::builder().with_size(egui::vec2(1400., 850.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.state_mut().automation.observing = true;
     h.run();
     let before = h.state().session.snapshot().unwrap();
     for width in [320., 400., 520., 700., 1400.] {
@@ -269,7 +293,7 @@ fn all_pcb_tabs_fit_compact_headers() {
             click_tab(&mut h, tab);
         }
         click(&mut h, "Layout");
-        h.get_by_label("Place vias");
+        assert!(shown_or_folded(&h, "Place vias", "Via"), "{width}: Via is on the ribbon or in a drop-down");
     }
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
@@ -333,7 +357,8 @@ fn pcb_editing_fields_are_persistent_outside_the_commands() {
                     _ => None,
                 })
                 .unwrap();
-            let fields = labels.iter().map(|name| h.get_by_label(name).rect()).reduce(egui::Rect::union).unwrap();
+            // The active layer's colour swatch shares its slot, so it belongs to the fields.
+            let fields = labels.iter().chain(["Color…"].iter()).map(|name| h.get_by_label(name).rect()).reduce(egui::Rect::union).unwrap();
             assert!((section.center().x - fields.center().x).abs() <= 1.0, "{width} {tab}: section caption {section:?}, fields {fields:?}");
             assert!(section.bottom() <= h.get_by_label("PCB canvas").rect().top(), "{width} {tab}: section caption overlaps canvas");
             assert!(h.query_by_role_and_label(egui::Role::Button, "Layer & sizes").is_none());
@@ -545,4 +570,16 @@ fn workspace_and_ribbon_cards_share_vertical_bounds() {
             }
         }
     }
+}
+
+/// Whether the ribbon command `description` is a visible button, or is folded into a group
+/// drop-down or the » menu as `toolbar:GROUP:label` (still reachable by a named click). Needs
+/// `automation.observing`, since folded commands are only collected while observed.
+fn shown_or_folded(h: &Harness<'_, PcbApp>, description: &str, label: &str) -> bool {
+    let targets = pcbcraft_chrome::automation::targets(&h.ctx);
+    let suffix = format!(":{label}");
+    h.query_by_label(description).is_some()
+        || pcbcraft_chrome::automation::folded(&h.ctx, &targets)
+            .iter()
+            .any(|folded| folded.name.starts_with("toolbar:") && folded.name.ends_with(&suffix))
 }

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:pcbcraft:schema:symbol:9",
   "title": "PCBcraft published symbol definition, format 9",
-  "description": "Format 9 is format 8 plus required authored pin and gate swap groups. See symbol-schema.md for semantic checks.",
+  "description": "Format 9 keeps format 8 and adds an optional source provenance record with kind, reference and locator, as footprints and parts carry. See symbol-schema.md for semantic checks.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -13,103 +13,44 @@
     "reference_prefix",
     "default_value",
     "terminals",
-    "units",
-    "swap_groups"
+    "units"
   ],
   "properties": {
     "format": {
       "const": "pcbcraft-symbol/9"
     },
     "id": {
-      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/id"
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/id"
     },
     "revision": {
-      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/revision"
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/revision"
     },
     "name": {
-      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/name"
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/name"
     },
     "reference_prefix": {
-      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/reference_prefix"
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/reference_prefix"
     },
     "default_value": {
-      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/default_value"
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/default_value"
     },
     "terminals": {
-      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/terminals"
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/terminals"
     },
     "units": {
       "$ref": "urn:pcbcraft:schema:symbol:8#/properties/units"
     },
     "behavior": {
-      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/behavior"
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/behavior"
     },
     "defaults": {
-      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/defaults"
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/defaults"
     },
     "category": {
-      "$ref": "urn:pcbcraft:schema:symbol:6#/properties/category"
+      "$ref": "urn:pcbcraft:schema:symbol:8#/properties/category"
     },
-    "swap_groups": {
-      "type": "object",
-      "additionalProperties": false,
-      "minProperties": 1,
-      "properties": {
-        "pins": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 512,
-          "items": {
-            "type": "array",
-            "minItems": 2,
-            "maxItems": 1024,
-            "uniqueItems": true,
-            "items": {
-              "$ref": "#/$defs/terminal_id"
-            }
-          }
-        },
-        "gates": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 16,
-          "items": {
-            "type": "array",
-            "minItems": 2,
-            "maxItems": 32,
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "unit",
-                "terminals"
-              ],
-              "properties": {
-                "unit": {
-                  "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/id"
-                },
-                "terminals": {
-                  "type": "array",
-                  "minItems": 1,
-                  "maxItems": 1024,
-                  "uniqueItems": true,
-                  "items": {
-                    "$ref": "#/$defs/terminal_id"
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  },
-  "$defs": {
-    "terminal_id": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 8,
-      "pattern": "^[A-Za-z0-9+_-]+(?![\\s\\S])"
+    "source": {
+      "$ref": "urn:pcbcraft:schema:library-common:1#/$defs/source"
     }
   }
 }

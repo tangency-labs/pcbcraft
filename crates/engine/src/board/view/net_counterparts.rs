@@ -42,6 +42,9 @@ impl NetCounterparts {
 impl BoardView<'_> {
     /// Read a display label for one board membership in this exact snapshot.
     pub fn net_membership_name(self, index: usize) -> Option<String> {
+        if let Some(name) = self.project.board.local_nets.name(index) {
+            return Some(name.to_owned());
+        }
         let name = if let Some(baseline) = &self.project.board.baseline {
             baseline.net_name(index)
         } else {
@@ -49,6 +52,17 @@ impl BoardView<'_> {
             graph.nets.get(index).map(|_| graph.net_name(index))
         };
         name.or_else(|| self.project.board_intent_memberships().names.remove(&index))
+    }
+
+    /// Sorted, deduplicated net-class UUIDs currently bound to persistent net `net` in this
+    /// project's net registry, filtered to classes present in the project's net-class catalog.
+    pub fn net_class_ids(self, net: uuid::Uuid) -> Vec<uuid::Uuid> {
+        let Some(record) = self.project.net_registry.record(net) else {
+            return Vec::new();
+        };
+        let classes = self.project.net_classes();
+        let ids: BTreeSet<_> = record.class_bindings.iter().map(|binding| binding.class).filter(|class| classes.get(*class).is_some()).collect();
+        ids.into_iter().collect()
     }
 
     /// Resolve both directions by complete physical-terminal membership. Names are presentation

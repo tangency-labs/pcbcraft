@@ -13,10 +13,8 @@ pub fn frame() -> Frame {
     Menu::frame()
 }
 
-/// Anchor a popup under its label and restore the caller's style after drawing it.
-fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
-    let t = Tokens::get();
-    let previous = ui.style().clone();
+/// Apply the shared popup frame to egui menu hosts that take their surface from style.
+fn popup_style(ui: &mut Ui) {
     let surface = frame();
     let style = ui.style_mut();
     style.spacing.menu_margin = surface.inner_margin;
@@ -24,10 +22,28 @@ fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::Inn
     style.visuals.popup_shadow = surface.shadow;
     style.visuals.window_fill = surface.fill;
     style.visuals.window_stroke = surface.stroke;
+}
+
+/// Anchor a popup under its label and restore the caller's style after drawing it. On a bar
+/// with its own inks ([`crate::shell::app_bar_ink`]) the trigger label keeps the bar's text ink.
+fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
+    let t = Tokens::get();
+    // Read before the popup style replaces the bar's widget inks: the trigger sits on the bar.
+    let bar_ink = crate::shell::app_bar_ink(ui);
+    let previous = ui.style().clone();
+    popup_style(ui);
+    let style = ui.style_mut();
     // Fills the bar's height, so an open menu starts below the bar rather than over it.
     style.spacing.button_padding = vec2(t.space_8, t.space_4);
     style.spacing.interact_size.y = t.control_height;
-    let response = ui.menu_button(RichText::new(label).size(t.font_label), |ui| {
+    let text = RichText::new(label).size(t.font_label);
+    // On a bar with its own inks the trigger keeps the bar's text colour; the popup keeps the
+    // menu surface's colours.
+    let text = match bar_ink {
+        Some(ink) => text.color(ink.text),
+        None => text,
+    };
+    let response = ui.menu_button(text, |ui| {
         ui.set_min_width(200.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui)
@@ -37,10 +53,40 @@ fn top<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> egui::Inn
     response
 }
 
+/// Draw a named dropdown with the shared menu surface and radio rows.
+pub fn named_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str, &str)], handle: &str) -> bool {
+    let before = *value;
+    let current = options.iter().find(|(option, _, _)| *option == before).map_or("", |(_, _, name)| *name);
+    solidcraft_ui_kit::named_control(ui, label, |ui| {
+        let previous = ui.style().clone();
+        popup_style(ui);
+        let mut picked = false;
+        let response = solidcraft_ui_kit::dropdown_menu(ui, label, solidcraft_ui_text::tr_label(current), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (option, key, name) in options {
+                if MenuItem::new(solidcraft_ui_text::tr_label(name)).named(&format!("{handle}:{key}")).choice(before == *option).show(ui) {
+                    *value = *option;
+                    picked = true;
+                }
+            }
+        });
+        ui.set_style(previous);
+        if picked {
+            response.request_focus();
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        }
+        crate::shell::keep_dropdown_above(ui, &response);
+        crate::automation::publish(ui, &response, handle);
+    });
+    *value != before
+}
+
 /// Draw a quick action whose label is available to assistive technology.
 /// Disabled actions still show their tooltip and never report a click. The caller runs the action.
+/// The glyph takes `ui`'s palette ([`Tokens::for_ui`]), so on a themed app bar it draws in the
+/// bar's ink.
 pub fn quick_action(ui: &mut Ui, icon: MenuIcon, label: &str, shortcut: &str, enabled: bool) -> Response {
-    let t = Tokens::get();
+    let t = Tokens::for_ui(ui);
     let (_, rect) = ui.allocate_space(vec2(t.space_24, t.control_height));
     let tooltip = if shortcut.is_empty() { label.to_owned() } else { format!("{label} ({shortcut})") };
     let response = crate::controls::glyph_target_with_hover(ui, ui.scope_id().with(("quick_action", label)), rect, label, &tooltip, enabled, false);
@@ -53,7 +99,8 @@ pub fn quick_action(ui: &mut Ui, icon: MenuIcon, label: &str, shortcut: &str, en
     response.on_disabled_hover_text(tooltip)
 }
 
-/// Draw a bordered app bar action with its icon leading the visible label.
+/// Draw a bordered app bar action with its icon leading the visible label. The label and icon
+/// keep the body inks even on a themed app bar, as they sit on the shared button's own surface.
 pub fn labeled_action(ui: &mut Ui, icon: MenuIcon, label: &str) -> Response {
     let t = Tokens::get();
     let text = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(t.font_label), t.text);
@@ -99,9 +146,43 @@ pub fn help<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
         .map(|shown| shown.inner)
 }
 
+/// Draw a compact button that opens a menu of [`MenuItem`] rows below it, on the same surface as
+/// File. `handle` names the button for live control; a disabled button opens nothing. Returns the
+/// content's value while the menu shows.
+pub fn named_button<R>(ui: &mut Ui, enabled: bool, label: &str, handle: &str, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let t = Tokens::get();
+    let response = ui.add_enabled_ui(enabled, |ui| crate::controls::small_button(ui, label)).inner;
+    crate::automation::publish_enabled(ui, &response, handle, enabled);
+    // A fixed width, as File and Help have: menu rows fill whatever width they are given.
+    egui::Popup::menu(&response)
+        .frame(frame())
+        .show(|ui| {
+            ui.set_width(t.control_height * 8.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui)
+        })
+        .map(|shown| shown.inner)
+}
+
 /// Open a pointer context menu with the same surface and rows as the menu bar.
 pub fn context<R>(response: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
-    egui::Popup::context_menu(response).frame(frame()).show(|ui| {
+    context_with_click(response, None, add)
+}
+
+/// Draw the normal context menu, optionally opening it with an explicitly routed pointer click
+/// in `response.layer_id`'s local coordinates.
+pub fn context_with_click<R>(response: &Response, routed: Option<egui::Pos2>, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
+    let popup = egui::Popup::context_menu(response);
+    let anchor = response.id.with("routed_context_anchor");
+    if let Some(pos) = routed {
+        let pos = response.ctx.layer_transform_to_global(response.layer_id).map_or(pos, |transform| transform * pos);
+        response.ctx.data_mut(|d| d.insert_temp(anchor, pos));
+    } else if response.secondary_clicked() || !response.context_menu_opened() {
+        response.ctx.data_mut(|d| d.remove::<egui::Pos2>(anchor));
+    }
+    let popup = if let Some(pos) = response.ctx.data(|d| d.get_temp::<egui::Pos2>(anchor)) { popup.at_position(pos) } else { popup };
+    let popup = if routed.is_some() { popup.open_memory(egui::SetOpenCommand::Bool(true)) } else { popup };
+    popup.frame(frame()).show(|ui| {
         ui.set_min_width(120.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         add(ui)
@@ -112,7 +193,17 @@ const AUTOMATION_SCOPE: &str = "pcbcraft_menu_automation_scope";
 
 /// Open a context menu whose actions can be addressed within its owning view and mode.
 pub fn named_context<R>(response: &Response, scope: String, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
-    context(response, |ui| with_automation_scope(ui, scope, add))
+    named_context_with_click(response, scope, None, add)
+}
+
+/// Open a named context menu, optionally with an explicitly routed pointer click.
+pub fn named_context_with_click<R>(
+    response: &Response,
+    scope: String,
+    routed: Option<egui::Pos2>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<egui::InnerResponse<R>> {
+    context_with_click(response, routed, |ui| with_automation_scope(ui, scope, add))
 }
 
 fn automation_scope(ui: &Ui) -> Option<&String> {
@@ -154,6 +245,8 @@ pub struct MenuItem<'a> {
     /// `Some` for a row that displays a check mark when checked.
     checked: Option<(CheckKind, bool)>,
     handle: Option<&'a str>,
+    /// Draw the label, shortcut and glyph in the toolkit's danger ink.
+    danger: bool,
 }
 
 impl<'a> MenuItem<'a> {
@@ -166,13 +259,7 @@ impl<'a> MenuItem<'a> {
         }
         let scope = automation_scope(ui).map(|scope| format!("{scope}:{}", self.label));
         ui.scope(|ui| {
-            let surface = frame();
-            let style = ui.style_mut();
-            style.spacing.menu_margin = surface.inner_margin;
-            style.visuals.menu_corner_radius = surface.corner_radius;
-            style.visuals.popup_shadow = surface.shadow;
-            style.visuals.window_fill = surface.fill;
-            style.visuals.window_stroke = surface.stroke;
+            popup_style(ui);
             egui::containers::menu::SubMenu::default()
                 .show(ui, &response, |ui| if let Some(scope) = scope { with_automation_scope(ui, scope, add) } else { add(ui) })
         })
@@ -181,7 +268,15 @@ impl<'a> MenuItem<'a> {
 
     /// Start with an enabled text row. Use the builders to add a glyph or shortcut.
     pub fn new(label: &'a str) -> Self {
-        Self { label, shortcut: "", enabled: true, icon: None, tool: None, checked: None, handle: None }
+        Self { label, shortcut: "", enabled: true, icon: None, tool: None, checked: None, handle: None, danger: false }
+    }
+
+    /// Mark an action that removes or discards work, such as Delete, with the shared menu's
+    /// danger ink on its label, shortcut and glyph. It changes only the row's look: activation,
+    /// enabled state and the live MCP target stay the same.
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
     }
 
     /// Give this action an identity scoped to the object or menu that owns it.
@@ -247,12 +342,14 @@ impl<'a> MenuItem<'a> {
     }
 
     /// Draw and size the shared row. Its check state takes precedence over a PCBcraft glyph.
+    /// A danger row paints its glyph in the same danger ink the toolkit gives its label.
     fn row(&self, ui: &mut Ui, submenu: bool) -> Response {
         let mut item = solidcraft_ui_kit::MenuItem::new(self.handle.unwrap_or(self.label), self.label, "");
         item.enabled = self.enabled && ui.is_enabled();
         item.shortcut = self.shortcut;
         item.checked = self.checked.map(|(_, checked)| checked);
         item.submenu = submenu;
+        item.danger = self.danger;
         let response = item.show(ui);
         crate::automation::publish_enabled(ui, &response, format!("menu:{}", self.label), self.enabled);
         if let Some(handle) = self.handle {
@@ -273,9 +370,11 @@ impl<'a> MenuItem<'a> {
             if !item.enabled {
                 painter.multiply_opacity(0.4);
             }
+            let danger = self.danger.then_some(shared.form_error);
             if let Some(tool) = self.tool {
-                crate::workspace::paint_menu_glyph(&painter, tool, lead, shared.space_16);
+                crate::workspace::paint_menu_glyph(&painter, tool, lead, shared.space_16, danger);
             } else if let Some(icon) = self.icon {
+                let t = danger.map_or(t, |ink| Tokens { text: ink, text_dim: ink, accent: ink, ..t });
                 icon.paint_sized(&painter, lead, shared.space_16, t, item.enabled && (response.hovered() || response.has_focus()));
             }
         }
@@ -333,6 +432,144 @@ mod tests {
             assert_eq!(text, ["Save Project (Ctrl+S)"], "enabled={enabled}, parent_enabled={parent_enabled}");
             let target = crate::automation::targets(&ctx).into_iter().find(|target| target.name == "button:Save Project");
             assert_eq!(target.map(|target| target.enabled), Some(enabled && parent_enabled));
+        }
+    }
+
+    /// A danger row draws its label in the toolkit's error ink and an ordinary row does not; the
+    /// danger style keeps the row's live MCP target and click behaviour.
+    #[test]
+    fn danger_row_uses_error_ink_and_keeps_target() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+            focused: true,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            crate::automation::begin(ui.ctx(), true);
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_width(240.0);
+                MenuItem::new("Copy").tool_icon(crate::workspace::ToolIcon::Sheet).shortcut("Ctrl+C").show(ui);
+                MenuItem::new("Delete").tool_icon(crate::workspace::ToolIcon::Delete).shortcut("Del").danger().show(ui);
+            });
+        });
+        output.textures_delta.clear();
+        let ink = |label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some(text.fallback_color),
+                _ => None,
+            })
+        };
+        let error = solidcraft_theme::Tokens::get().form_error;
+        assert_eq!(ink("Delete"), Some(error));
+        assert_eq!(ink("Del"), Some(error), "the shortcut takes the danger ink too");
+        assert_ne!(ink("Copy"), Some(error));
+        let targets = crate::automation::targets(&ctx);
+        assert!(targets.iter().any(|target| target.name == "menu:Delete" && target.enabled));
+    }
+
+    /// A danger row whose glyph has a shared master (Delete maps to the pinned `delete` master)
+    /// paints the toolkit's danger finish of that master, the same texture `paint_danger` gives,
+    /// while an ordinary Delete row paints the theme-coloured master.
+    #[test]
+    fn danger_row_paints_shared_master_in_danger_finish() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        // Each frame paints one thing; the image textures it uses identify the artwork.
+        let textures = |paint: &dyn Fn(&mut Ui)| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                focused: true,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.set_width(240.0);
+                    paint(ui);
+                });
+            });
+            output.textures_delta.clear();
+            let mut ids: Vec<_> = output.shapes.iter().map(|shape| shape.shape.texture_id()).filter(|id| *id != egui::TextureId::default()).collect();
+            ids.dedup();
+            ids
+        };
+        let size = solidcraft_theme::Tokens::get().space_16;
+        let danger = textures(&|ui| {
+            let rect = egui::Rect::from_center_size(ui.max_rect().center(), vec2(size, size));
+            solidcraft_ui_kit::icons::paint_danger(ui.painter(), rect, "delete", 1.0);
+        });
+        let ordinary = textures(&|ui| {
+            MenuItem::new("Delete").tool_icon(crate::workspace::ToolIcon::Delete).shortcut("Del").show(ui);
+        });
+        let danger_row = textures(&|ui| {
+            MenuItem::new("Delete").tool_icon(crate::workspace::ToolIcon::Delete).shortcut("Del").danger().show(ui);
+        });
+        assert_eq!(danger.len(), 1, "paint_danger draws one image");
+        assert_eq!(danger_row, danger, "the danger row's glyph is the danger finish of the shared master");
+        assert_eq!(ordinary.len(), 1, "the ordinary row draws its glyph as one image");
+        assert_ne!(ordinary, danger, "an ordinary row keeps the theme-coloured master");
+    }
+
+    /// Routed context menus convert layer-local click coordinates to global popup coordinates.
+    #[test]
+    fn context_with_click_converts_routed_anchor_to_global_coordinates() {
+        let local_pos = egui::pos2(30.0, 40.0);
+        let transform = egui::emath::TSTransform::new(vec2(120.0, 80.0), 1.5);
+        let run_case = |layer_transform: Option<egui::emath::TSTransform>| {
+            let ctx = egui::Context::default();
+            crate::install(&ctx);
+            let mut stored_anchor = None;
+            let mut origins = Vec::new();
+            for (frame, routed) in [(0, Some(local_pos)), (1, None), (2, None)] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                    time: Some(f64::from(frame) * 0.1),
+                    focused: true,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 200.0));
+                        let response = ui.allocate_rect(rect, Sense::click());
+                        if let Some(transform) = layer_transform {
+                            ui.ctx().set_transform_layer(response.layer_id, transform);
+                        }
+                        if let Some(shown) = context_with_click(&response, routed, |ui| MenuItem::new("Inspect").show(ui))
+                            && frame > 0
+                        {
+                            origins.push(shown.response.rect.min);
+                        }
+                        if frame == 0 {
+                            stored_anchor = response.ctx.data(|d| d.get_temp::<egui::Pos2>(response.id.with("routed_context_anchor")));
+                        }
+                    });
+                });
+                output.textures_delta.clear();
+            }
+            (stored_anchor, origins)
+        };
+        let (identity_anchor, identity) = run_case(None);
+        let (transformed_anchor, transformed) = run_case(Some(transform));
+        let expected_global = transform * local_pos;
+        assert_eq!(identity_anchor, Some(local_pos));
+        assert_eq!(transformed_anchor, Some(expected_global));
+        assert_eq!(identity.len(), 2, "identity routed menu opens and stays open");
+        assert_eq!(transformed.len(), 2, "transformed routed menu opens and stays open");
+        for frame in 0..2 {
+            assert!(identity[frame].distance(local_pos) <= 8.0, "identity frame {frame} near local click: {:?}", identity[frame]);
+            assert!(
+                transformed[frame].distance(expected_global) <= 8.0,
+                "transformed frame {frame} near global click: {:?} vs {:?}",
+                transformed[frame],
+                expected_global,
+            );
+            assert!(
+                ((transformed[frame] - identity[frame]) - (expected_global - local_pos)).length() < 0.01,
+                "transformed frame {frame} shifted by layer transform: identity={:?}, transformed={:?}",
+                identity[frame],
+                transformed[frame],
+            );
         }
     }
 }

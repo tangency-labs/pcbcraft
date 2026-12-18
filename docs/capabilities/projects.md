@@ -6,20 +6,32 @@
 
 - Compact Home cards start a New Schematic or New PCB in the chosen workspace.
 - New Project opens Untitled at once and a desktop first save names it after its folder/archive.
+- [New from Template…](../editor-guide.md#new-project-from-a-template) starts an independent project from any
+  saved one on desktop.
 - rename, open, save/save-as folders or `.pc`.
 - Desktop `pcbcraft <path>` opens a project folder, `project.json` or `.pc` at startup and a failed
   open keeps Home usable.
-- Desktop Home remembers 12 recent projects with compact rendered schematic cards with previews
+- Home shows populated board previews for Sensor node, Dual LED flasher and STM32 LED Controller.
+  Each [example](../../examples/README.md) opens as a fresh, unsaved copy on desktop and in the
+  browser. The first Save asks for a destination.
+- Desktop Home remembers 12 recent projects with compact project cards with previews
   sized to the card width and reopen/remove/clear actions across restarts.
 - Save/Don't Save/Cancel before closing, New or Open replaces unsaved work.
 - Desktop [recovery recording and snapshot
   requests](../formats/native-project-storage.md#recovery-snapshots-and-timed-saves) in the recovery store, off
   by default or at 1, 5 or 10 minute intervals, with bounded retention and documented I/O failure
   limits.
+- [Startup and headless recovery
+  decisions](../formats/native-project-storage.md#opening-abandoned-work) open an unsaved copy or
+  explicitly discard an abandoned entry.
+- Desktop [saved-version
+  history](../formats/native-project-storage.md#local-history-of-saved-versions) with headless list,
+  restore and export.
 - Opt-in timed Save for a dirty project with a destination (off by default).
 - Shared undo/redo.
 - Supported split document schemas remain readable under the [current project
-  layout](../formats/native-project-storage.md#compatibility-and-fixtures).
+  layout](../formats/native-project-storage.md#compatibility-and-fixtures). Each split JSON
+  document can be up to 18 MiB in a project folder or `.pc` archive.
 - Explicit CLI conversion copies the previous split layout to a new folder or package without
   changing the source.
 - [stable single-use sheet occurrences](../formats/sheet-occurrence-storage.md) survive hierarchy edits,
@@ -27,7 +39,8 @@
 
 ### Remaining scope
 
-- Local recovery of unsaved work: [#69](https://github.com/tangency-labs/pcbcraft/issues/69).
+- Browser recovery of unsaved work: [#69](https://github.com/tangency-labs/pcbcraft/issues/69).
+- Browsing saved versions in the desktop and over MCP.
 
 ## Navigation
 
@@ -40,7 +53,9 @@
   and board graphics, with All items/Reset, collapse and disabled unsupported categories.
 - Zoom (one shared manual range up to 1024× across all four editors), middle-button drag pan or drag
   up/down zoom, optional right-button drag pan, Fit, Zoom to selection for schematic and board
-  selections, Zoom in/out steps (+/− on a sheet), floating Browser/Net Inspector cards, Parts
+  selections, Zoom in/out steps (+/− on a sheet), a bottom navigation bar on each schematic and
+  PCB canvas with those zoom actions (Zoom in/out and Fit on the symbol/footprint, Manufacturing
+  and 3D canvases), floating Browser/Net Inspector cards, Parts
   Catalog with cross-library/MPN search, a dense expanded list, independent symbol/package zoom
   previews, remembered window/divider sizing and a compact dock/float presentation, once/repeat part
   and power placement, theme/scale/navigation preferences.
@@ -60,11 +75,11 @@
 ### Available
 
 - Saved layouts under File → Layouts, per-layout activation and management, naming dialogs,
-  confirmation before deletion and user-local save/reopen restoration, one Browser tree for
-  Sheets/Boards and their symbols, nets and footprints, navigation and selection within the focused
-  pane.
-- Ordinary Browser clicks retain the current workspace, with explicit context actions for
-  cross-workspace opening.
+  confirmation before deletion and user-local save/reopen restoration, a Browser that follows
+  the focused pane’s workspace and preserves each tree’s fold state.
+- Schematic sheets, symbols and nets in Schematic, and boards, footprints, pad-connected
+  nets and layers in PCB Layout. Double-click a symbol, schematic net or footprint to
+  frame it, or choose Zoom to Selection in its context menu.
 - Shared tree-row metrics and disclosure controls in Symbol/Footprint editors, and a closable,
   draggable header per split or detached pane, with no document tab strip in the main single view.
 - Drag-out creates a window in the same running instance, with same-window pane reordering that
@@ -105,10 +120,12 @@
 - The import is exact or refused with reasons (including KiCad 10 jumper pin groups and parts
   shown in another body style than the normal one), checked against the nets the file describes.
 
+- Desktop and CLI [KiCad project import](../schematic/kicad-import.md) open schematic
+  hierarchies, projects with matching boards, and standalone routed boards.
+
 ### Remaining scope
 
-- Sub-sheets, buses, board import and a desktop menu entry remain in
-  [#60](https://github.com/tangency-labs/pcbcraft/issues/60).
+- Schematic bus support is tracked in [#43](https://github.com/tangency-labs/pcbcraft/issues/43).
 - IPC-2581/ODB++/EDIF in [#119](https://github.com/tangency-labs/pcbcraft/issues/119).
 
 ## Sharing
@@ -116,7 +133,7 @@
 ### Available
 
 - Native folder/archive storage.
-- a routed ATtiny402/TMP102 sensor-node fixture and a secondary transistor flasher, with
+- a routed USB-C STM32G0/BME280 sensor-node fixture and a secondary transistor flasher, with
   command-built generators and offline dependencies.
 - Source builds for desktop/web.
 
@@ -141,3 +158,10 @@ tests do not substitute for a new person's end-to-end acceptance run.
 
 Schematic, PCB layout, symbol and footprint editors share manual zoom up to
 102400%, with pointer-anchored wheel/pinch navigation and content-specific Fit.
+
+Home thumbnails prefer an available 3D board preview, then populated PCB layout,
+then schematic. The browser uses layout and schematic fallbacks while its 3D
+renderer remains unavailable. Preview preparation uses the existing bounded cache. Desktop 3D images are also
+cached in the user’s OS cache directory across app restarts. Changed document
+content or preview recipes regenerate the image. The disk cache keeps up to
+128 images and never writes into the project.
