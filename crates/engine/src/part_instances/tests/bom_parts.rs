@@ -55,9 +55,9 @@ fn refused(docs: &Documents, change: impl FnOnce(&mut Value), reason: &str) {
     assert!(error.contains(reason), "expected {reason:?}, got {error:?}");
 }
 
-fn apply(s: &mut Session, id: &str, mut params: Value) -> Value {
+fn apply(s: &mut Session, id: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
-    s.apply(id, &params).unwrap()
+    s.apply(id, &params).unwrap();
 }
 
 /// Acceptance test from #1272: 4 M3 screws attached to J1 give one row of quantity 4 in per-part
