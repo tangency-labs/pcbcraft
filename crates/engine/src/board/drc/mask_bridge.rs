@@ -23,7 +23,7 @@ struct Opening {
     shape: silkscreen::Shape,
     /// Center of the opening's bounding box, used for canonical marker placement.
     center: Point,
-    tie_pad: bool,
+    tie_group: Option<usize>,
     /// Artwork left outside overlapping tie apertures. None means no clipping was needed.
     outside: Option<Regions>,
 }
@@ -32,8 +32,8 @@ impl Opening {
     fn new(shape: silkscreen::Shape, geometry: &BoardGeometry) -> Self {
         let [x0, y0, x1, y1] = shape.contour.bounds();
         let center = Point { x_nm: ((x0 + x1) * 0.5).round() as i64, y_nm: ((y0 + y1) * 0.5).round() as i64 };
-        let tie_pad = geometry.net_tie_group(&shape.item).is_some();
-        Self { shape, center, tie_pad, outside: None }
+        let tie_group = geometry.net_tie_group(&shape.item).map(|(group, _)| group);
+        Self { shape, center, tie_group, outside: None }
     }
 
     fn material(&self) -> pcbcraft_geometry::Result<Regions> {
@@ -58,7 +58,7 @@ impl Opening {
 
     /// Called only for known contacts. Never exempt a contact we cannot measure.
     fn exposes_outside(&self, gap: impl FnOnce(&Regions) -> pcbcraft_geometry::Result<Option<f64>>) -> bool {
-        if self.tie_pad {
+        if self.tie_group.is_some() {
             return false;
         }
         let Some(rest) = &self.outside else { return true };
@@ -190,21 +190,16 @@ struct NetExposure {
     anchor: Option<(Arc<str>, i64, i64)>,
     /// Exposed pad item names belonging to this net, resolved to terminals only when reporting.
     pads: BTreeSet<String>,
-    /// Valid placed net-tie groups with an exposed pad of this net in this component.
-    tie_groups: BTreeSet<usize>,
 }
 
 impl NetExposure {
-    fn record(&mut self, opening: &Opening, pad_name: Option<&str>, tie_group: Option<usize>) {
+    fn record(&mut self, opening: &Opening, pad_name: Option<&str>) {
         let key = (Arc::clone(opening.item()), opening.center.x_nm, opening.center.y_nm);
         if self.anchor.as_ref().is_none_or(|current| key < *current) {
             self.anchor = Some(key);
         }
         if let Some(name) = pad_name {
             self.pads.insert(name.to_owned());
-        }
-        if let Some(group) = tie_group {
-            self.tie_groups.insert(group);
         }
     }
 }
@@ -214,20 +209,18 @@ impl NetExposure {
 struct Component {
     nets: BTreeMap<usize, NetExposure>,
     items: BTreeSet<Arc<str>>,
-    /// Non-pad copper is local only under the placed tie's own pad apertures.
+    /// All pad contacts and apertures used for local clipping must belong to one placement.
+    tie_group: Option<usize>,
     nonlocal: bool,
 }
 
 impl Component {
-    /// Two or more nets are exempt only when one valid placed net-tie group owns an exposed pad
-    /// for every exposed net in this opening.
+    fn require_group(&mut self, group: usize) {
+        self.nonlocal |= *self.tie_group.get_or_insert(group) != group;
+    }
+
     fn is_authorized_net_tie(&self) -> bool {
-        if self.nonlocal {
-            return false;
-        }
-        let mut iter = self.nets.values();
-        let Some(first) = iter.next() else { return false };
-        first.tie_groups.iter().any(|group| iter.clone().all(|exposure| exposure.tie_groups.contains(group)))
+        !self.nonlocal && self.tie_group.is_some() && self.nets.values().all(|exposure| !exposure.pads.is_empty())
     }
 }
 
@@ -473,7 +466,7 @@ impl Check {
                     if let Some(other) = active_cursor.visit(&face.opening_tree, contour.bounds(), TOUCH_NM, &mut remaining) {
                         // Clip in both index orders, even if an earlier opening already joined
                         // the pair. Keep the original contour for connectivity and reporting.
-                        let clip = !face.openings[current].tie_pad && face.openings[other].tie_pad;
+                        let clip = face.openings[current].tie_group.is_none() && face.openings[other].tie_group.is_some();
                         if clip || (other > current && face.dsu.find(current) != face.dsu.find(other)) {
                             let gap = contour.gap(face.openings[other].contour());
                             if gap == f64::MIN_POSITIVE {
@@ -539,15 +532,16 @@ impl Check {
                                 let component = &mut face.component;
                                 // A routed lead may enter the pad aperture, but neither that lead's
                                 // remote end nor an unrelated pad inherits the tie's permission.
-                                if entry.tie_group.is_none()
-                                    && (item.kind == ObjectKind::Pad
-                                        || face.openings[current].exposes_outside(|rest| item.contour.gap_to_region(rest).map(Some)))
+                                if let Some(group) = entry.tie_group {
+                                    component.require_group(group);
+                                } else if item.kind == ObjectKind::Pad
+                                    || face.openings[current].exposes_outside(|rest| item.contour.gap_to_region(rest).map(Some))
                                 {
                                     component.nonlocal = true;
                                 }
                                 component.items.insert(Arc::from(item.name.as_str()));
                                 let pad_name = (item.kind == ObjectKind::Pad).then_some(item.name.as_str());
-                                component.nets.entry(entry.net).or_default().record(&face.openings[current], pad_name, entry.tie_group);
+                                component.nets.entry(entry.net).or_default().record(&face.openings[current], pad_name);
                             }
                             Ok(false) => {}
                             Err(()) => unmeasurable = true,
@@ -558,6 +552,9 @@ impl Check {
                         FaceCheck::record_unmeasurable(&mut face.reported_unmeasurable, &face.openings, current, found);
                     }
                     if finished {
+                        if let Some(group) = face.openings[current].tie_group {
+                            face.component.require_group(group);
+                        }
                         face.component.items.insert(Arc::clone(face.openings[current].item()));
                         *cursor = None;
                         face.offset += 1;
@@ -586,7 +583,7 @@ impl Check {
                                 let component = &mut face.component;
                                 component.nonlocal |= face.openings[current].exposes_outside(|rest| rest.material_gap_nm(&island.region));
                                 component.items.insert(Arc::clone(&entry.item));
-                                component.nets.entry(entry.net).or_default().record(&face.openings[current], None, None);
+                                component.nets.entry(entry.net).or_default().record(&face.openings[current], None);
                             }
                             Ok(_) => {}
                             Err(_) => unmeasurable = true,

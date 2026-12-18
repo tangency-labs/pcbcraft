@@ -596,6 +596,61 @@ fn authorized_net_tie_is_exempt_while_third_net_or_remote_bridge_still_flags() {
     assert_eq!(found[0].nets.len(), 3);
 }
 
+#[test]
+fn joining_a_local_tie_does_not_authorize_pads_from_two_other_placements() {
+    let mut s = resistors_board(3, 2, 8 * MM, false);
+    let sheet = s.project().unwrap().sheets().next().unwrap().target;
+    // Left C/A, middle A/B and right D/B. All three placements share the same definition.
+    for (index, name) in ["NET_1", "B", "B"].into_iter().enumerate() {
+        let projection = s.project().unwrap().for_sheet(sheet).unwrap();
+        let pin = projection.terminal_position(projection.symbols()[index].terminals()[1]).unwrap();
+        s.apply(
+            net_labels::ADD,
+            &json!({"sheet":sheet.id(),"name":name,"style":"global","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let board = view(&s).target.board;
+    s.apply(PREVIEW_UPDATE, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    let token = s.cached_board_update().unwrap().plan_token;
+    s.apply(APPLY_UPDATE, &json!({"board":board,"plan_token":token,"expected_revision":s.revision()})).unwrap();
+    let mut project = s.snapshot().unwrap();
+    let native = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let key = native.footprints()[0].key().unwrap();
+    let def = Arc::make_mut(native.definitions.get_mut(&key).unwrap());
+    let half = def.pads[0].width_nm / 2;
+    def.pads[0].center = Point { x_nm: -half, y_nm: 0 };
+    def.pads[1].center = Point { x_nm: half, y_nm: 0 };
+    def.net_ties = vec![Group { id: "tie".into(), pads: vec!["1".into(), "2".into()] }];
+    s.open_snapshot(project);
+
+    let (_, left, a, _) = pad_info(&s, 0, 1);
+    let (_, right, b, _) = pad_info(&s, 2, 1);
+    let (_, middle, mid_a, _) = pad_info(&s, 1, 0);
+    let mid_b = pad_info(&s, 1, 1).2;
+    let geometry = BoardGeometry::new(view(&s));
+    let groups = [&left, &middle, &right].map(|name| geometry.net_tie_group(name).unwrap().0);
+    assert_eq!(BTreeSet::from(groups).len(), 3);
+
+    // Narrow openings expose only the selected outer pads, not their touching partners.
+    let high_a = Point { y_nm: 2 * MM, ..a };
+    let high_b = Point { y_nm: 2 * MM, ..b };
+    for joined in [false, true] {
+        let mut front = vec![strip(0, a, high_a, 20_000.0), strip(1, high_a, high_b, 20_000.0), strip(2, high_b, b, 20_000.0)];
+        front.push(strip(3, mid_a, mid_b, 20_000.0));
+        if joined {
+            front.push(strip(4, mid_a, Point { y_nm: 2 * MM, ..mid_a }, 20_000.0));
+        }
+        let report = check_openings(&s, front, Page::default(), 1);
+        assert_eq!(report.total, 1, "joined={joined}");
+        let finding = &report.violations[0];
+        assert_eq!(finding.kind, Kind::SolderMaskBridge);
+        assert_eq!(finding.nets.len(), 2);
+        assert!(finding.items.contains(&left) && finding.items.contains(&right));
+        assert_eq!(finding.items.contains(&middle), joined);
+    }
+}
+
 /// An already-shorted track connecting two far-apart pads must not falsely turn those separate
 /// pad solder-mask openings into solder-mask bridge findings.
 #[test]
