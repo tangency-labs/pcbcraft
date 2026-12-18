@@ -163,7 +163,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let id = command.id;
         // These are independent expectations, not derived from the production access policy.
         let params = match id {
-            netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL | board::specctra::EXPORT_SPECCTRA_DSN => {
+            netlist::EXPORT_BOARD_NETLIST
+            | CHECK_ASSEMBLY
+            | board::fill::INSPECT_FILL
+            | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::fabrication::ipc2581::EXPORT_IPC2581 => {
                 json!({"board":board})
             }
             board::impedance::CALCULATE_IMPEDANCE => json!({
@@ -199,6 +203,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | part_groups::INSPECT_GROUPS
             | part_instances::INSPECT_FIELDS
             | INSPECT_LAYER_GROUPS
+            | board::census::CENSUS
             | sources::LIST
             | sources::AVAILABLE_REVISIONS
             | sources::lifecycle::INSPECT

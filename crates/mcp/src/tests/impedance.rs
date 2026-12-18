@@ -102,3 +102,30 @@ fn headless_and_live_mcp_expose_matching_impedance_query() {
     .unwrap();
     assert_eq!(live_reply, expected);
 }
+
+/// A confirmed buried section needs no board stackup and yields the same number on both MCP paths.
+#[test]
+fn stripline_estimate_matches_direct_headless_and_live() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Stripline","create_board":true})).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    let mut headless = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()))));
+    let mut live_session = Session::default();
+    live_session.open_snapshot(snapshot);
+    let mut live = OpenEditor(live_session);
+    for (topology, height) in [("symmetric_stripline", 150_000), ("asymmetric_stripline", 250_000)] {
+        let params = json!({
+            "mode":"forward", "width_nm":300_000,
+            "cross_section": {
+                "topology":topology, "signal_copper_thickness_nm":35_000, "dk_millionths":4_200_000,
+                "reference_spans":[{"side":"front","dielectric_thickness_nm":150_000},{"side":"back","dielectric_thickness_nm":height}]
+            }
+        });
+        let expected = live.0.execute(CALCULATE_IMPEDANCE, &params).unwrap();
+        assert_eq!(expected["impedance"]["status"], "estimated");
+        assert!(expected["impedance"]["estimate"]["z0_ohms"].as_f64().is_some_and(|z| z > 0.0));
+        let call_params = json!({"command": CALCULATE_IMPEDANCE, "params": params, "inspect": false});
+        assert_eq!(body(&call(&mut headless, "execute", call_params.clone())), expected);
+        assert_eq!(call_editor(&mut live, &json!({"method":"engine.execute", "params":call_params})).unwrap(), expected);
+    }
+}
