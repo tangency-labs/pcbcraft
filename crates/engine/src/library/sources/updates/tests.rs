@@ -983,3 +983,43 @@ fn read_only_sessions_preview_adoption_but_cannot_apply() {
     assert_eq!(error.code(), crate::error_codes::ErrorCode::OutOfScope, "{error}");
     assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
 }
+
+#[test]
+fn local_edits_do_not_supply_a_removed_native_source_or_take_external_part_revisions() {
+    let (mut session, _, key) = fixture(2);
+    let project = crate::kicad_import::import(
+        r#"(kicad_sch (version 20231120)
+        (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+        (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#,
+        "Mixed",
+    )
+    .unwrap()
+    .project;
+    session.open_snapshot(project.clone());
+    place(&mut session, &key);
+    session.execute(REMOVE, &json!({"source":"demo"})).unwrap();
+    let imported = Inventory::from_project(&project).unwrap();
+    let symbol = &imported.entries().next().unwrap().item.key;
+    let draft =
+        crate::part_authoring::Record::new_part(Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision })
+            .unwrap();
+    let local = session.save_import_item(project.id(), session.revision(), None, Kind::Part, serde_json::to_value(draft).unwrap()).unwrap();
+    let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
+    let native = report["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row["items"].as_array().unwrap())
+        .find(|item| item["pinned"]["library"] == key.library)
+        .unwrap();
+    assert_eq!(native["status"], "Source unavailable");
+    assert!(native["latest"].is_null());
+
+    let saved = session.snapshot().unwrap();
+    let pins = Inventory::from_project(&saved).unwrap();
+    let registered = Catalog::default();
+    let mut overlay = saved.library_updates(&registered).unwrap().into_owned();
+    overlay.index.insert(Key { revision: 3, ..local.clone() }, ("external".into(), 0));
+    assert_eq!(pins.latest_key(&local, &overlay), Some(&local));
+}
