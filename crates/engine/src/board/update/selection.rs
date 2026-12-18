@@ -153,6 +153,15 @@ impl Selection {
         if format == super::NET_ORIGIN_FORMAT && next.nets.iter().any(|net| net.needs_origin() && net.origin.is_none()) {
             return Err("Choose all legacy net origin updates and singleton replacements with new singleton nets, or defer those rows together. Resolve any blockers and apply the whole update once to record net origins, then select changes".into());
         }
+        // Unnamed legacy nets derive their labels from historical references. A
+        // physical change must not rename a retained net as a side effect.
+        for net in next.nets.iter().filter(|net| net.display_name.is_none() && net.names.is_empty()) {
+            for key in &net.terminals {
+                if let (Some(old), Some(part)) = (before.components.get(&key.component), next.components.get_mut(&key.component)) {
+                    part.reference.clone_from(&old.reference);
+                }
+            }
+        }
         next.format = format.into();
         Ok(Some(next))
     }

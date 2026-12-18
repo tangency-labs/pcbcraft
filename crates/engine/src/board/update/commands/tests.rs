@@ -402,7 +402,7 @@ fn selective_apply_protects_locked_footprint_and_accepts_independent_change() {
     assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":missing}]));
     let revision = session.revision();
     let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
-    assert!(refusal.to_string().contains("package blockers"));
+    assert!(matches!(&refusal, CommandError::InvalidParams(message) if message.contains(&format!("footprint-{id}"))), "{refusal}");
     assert_eq!(session.revision(), revision);
     let before = session.snapshot().unwrap();
     let params = json!({"plan_token":report["plan_token"],"expected_revision":revision,"exclude_changes":[]});
@@ -486,8 +486,7 @@ fn selective_apply_preserves_locked_board_only_footprint() {
     assert!(roundtrip.board.footprints().iter().any(|footprint| footprint.id == board_only_id && footprint.board_reference.as_deref() == Some("H1")));
 }
 
-/// Incompatible placed-pad overrides block the package replacement in the preview; full Apply
-/// refuses by footprint and pad, while selective Apply skips it and accepts independent changes.
+/// Incompatible placed-pad overrides block only the affected package replacement.
 #[test]
 fn selective_apply_respects_pad_overrides_on_package_replacement() {
     let mut session = initialized();
@@ -523,15 +522,8 @@ fn selective_apply_respects_pad_overrides_on_package_replacement() {
     assert_eq!(report["change_choices"][replacement]["blocked_by"], target_component);
 
     let revision = session.revision();
-    let before = session.snapshot().unwrap();
-    let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
-    let footprint = format!("footprint-{target_id}");
-    let pad = format!("pad {pad_number}");
-    assert!(matches!(&refusal, CommandError::Unavailable(message) if message.contains(&footprint) && message.contains(&pad)), "{refusal}");
-    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-    assert_eq!(session.revision(), revision);
-
-    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[]}));
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    assert_eq!(session.revision(), revision + 1);
 
     let project = session.project().unwrap();
     let kept = project.board.footprints().iter().find(|footprint| footprint.id == target_id).unwrap();
@@ -540,6 +532,14 @@ fn selective_apply_respects_pad_overrides_on_package_replacement() {
     let remaining = plan(&mut session);
     assert_eq!(remaining["changes"]["components"], json!([{"kind":"package","component":target_component}]));
     assert_eq!(remaining["changes"]["blockers"], expected_blockers);
+    let before = session.snapshot().unwrap();
+    let params = json!({"plan_token":remaining["plan_token"],"expected_revision":session.revision(),"exclude_changes":[]});
+    let refusal = session.apply(APPLY_UPDATE, &params).unwrap_err();
+    let footprint = format!("footprint-{target_id}");
+    let pad = format!("pad {pad_number}");
+    assert!(matches!(&refusal, CommandError::Unavailable(message) if message.contains(&footprint) && message.contains(&pad)), "{refusal}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision + 1);
 }
 
 /// Reopen one or two accepted connections without their generated display names.
@@ -591,6 +591,74 @@ fn promotion_only_can_be_deferred_then_accepted() {
         assert_eq!(session.revision(), revision + 1);
         assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets[0].display_name.is_some());
         assert_eq!(plan(&mut session)["change_choices"], json!([]));
+    }
+}
+
+/// A package change cannot implicitly change a deferred legacy name through its reference.
+#[test]
+fn deferred_promotion_keeps_historical_reference_across_package_change() {
+    for preplan in [false, true] {
+        let mut session = legacy_connections(false);
+        let project = session.project().unwrap();
+        let symbol = project.symbols[0].id();
+        let component = project.board.footprints()[0].component;
+        edit(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R9","value":"22k"}));
+        let package = crate::board::definition::basic_components("resistor-0603").unwrap();
+        edit(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{component}"),"library":package.library,
+                "definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        let report = plan(&mut session);
+        assert_eq!(report["changes"]["promoted_nets"][0]["from"], "R1.1");
+        let skip = &report["change_choices"][1]["id"];
+        if preplan {
+            let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":session.revision(),"exclude_changes":[skip]})).unwrap();
+            edit(&mut session, APPLY_UPDATE, json!({"plan_token":subset["board_update_preview"]["plan_token"]}));
+        } else {
+            edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[skip]}));
+        }
+        let bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+        session.open_snapshot(decode_documents(&bytes).unwrap());
+        let project = session.project().unwrap();
+        assert_eq!(project.components[&component].reference, "R9");
+        assert_eq!(project.board.footprints()[0].definition, package.id);
+        let baseline = project.board.baseline.as_ref().unwrap();
+        assert!(baseline.nets[0].display_name.is_none());
+        assert_eq!(baseline.net_name(0).as_deref(), Some("R1.1"));
+        let next = plan(&mut session);
+        assert_eq!(next["changes"]["components"], json!([]));
+        assert_eq!(next["changes"]["promoted_nets"], report["changes"]["promoted_nets"]);
+        edit(&mut session, APPLY_UPDATE, json!({"plan_token":next["plan_token"]}));
+        assert_eq!(plan(&mut session)["change_choices"], json!([]));
+    }
+}
+
+/// Both spellings accept the rename but leave an unrelated missing package pending.
+#[test]
+fn promotion_with_independent_blocker_uses_checked_rows_by_default() {
+    for explicit in [false, true] {
+        let mut session = legacy_connections(false);
+        let missing = stage_parts(&mut session, 1, false)[0];
+        let revision = session.revision();
+        let mut params = json!({"expected_revision":revision});
+        if explicit {
+            params["exclude_changes"] = json!([]);
+        }
+        let preview = session.execute(PREVIEW_UPDATE, &params).unwrap();
+        let report = &preview["board_update_preview"];
+        assert_eq!(report["change_choices"][0]["blocked_by"], missing);
+        assert_eq!(report["changes"]["promoted_nets"].as_array().unwrap().len(), 1);
+        params["plan_token"] = report["plan_token"].clone();
+        edit(&mut session, APPLY_UPDATE, params);
+        assert_eq!(session.revision(), revision + 1);
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert!(baseline.nets[0].display_name.is_some());
+        assert!(!baseline.components.contains_key(&missing));
+        let next = plan(&mut session);
+        assert_eq!(next["change_choices"].as_array().unwrap().len(), 1);
+        assert_eq!(next["change_choices"][0]["blocked_by"], missing);
     }
 }
 

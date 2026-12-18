@@ -1114,6 +1114,32 @@ fn selective_apply_legacy_rename_checkbox() {
     assert_eq!(h.state().session.revision(), revision + 1);
 }
 
+/// The checked rename remains applicable beside an unrelated missing package.
+#[test]
+fn legacy_rename_with_independent_blocker() {
+    let mut h = super::board_tracks::routable();
+    edit_board_json(&mut h, |board| {
+        board["baseline"]["format"] = json!("pcbcraft-board-baseline/3");
+        board["baseline"]["nets"][0].as_object_mut().unwrap().remove("display_name");
+    });
+    edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":30_000_000,"y_nm":0}));
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("Skipped: see reported blockers");
+    let row = "Rename net R1.1 → Net-0001 — R1.1, R2.1.";
+    assert_eq!(h.get_by_label(row).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    let revision = h.state().session.revision();
+    click(&mut h, "Update PCB");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let app = h.state_mut();
+    app.begin_board_update(app.views.active.id()).unwrap();
+    h.run();
+    h.get_by_label("Skipped: see reported blockers");
+    assert!(h.query_by_label(row).is_none());
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+}
+
 /// Stop on the dialog error when a legacy baseline with a blocker refuses adding a net.
 #[test]
 fn selective_apply_legacy_baseline_refusal_state() {

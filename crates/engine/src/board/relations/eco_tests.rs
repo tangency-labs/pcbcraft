@@ -500,9 +500,8 @@ fn a_eco_partial_apply_with_relation_consent_from_full_preview() {
     assert_eq!(remaining["changes"]["components"], json!([{"kind":"removed","component":part_2}]));
 }
 
-/// When the full preview is blocked or excluding one change alters a shared relation's
-/// outcome (loss -> remap), direct partial Apply refuses undisclosed effects and
-/// preview_update(exclude_changes) issues an exact checked subset token.
+/// Default previews disclose the unblocked subset. If another exclusion alters a
+/// shared relation's outcome, preview_update(exclude_changes) discloses the new subset.
 #[test]
 fn a_eco_subset_preview_for_blocked_or_altered_relations() {
     // Part 1: Full preview is blocked by a missing package on an unrelated addition.
@@ -520,13 +519,13 @@ fn a_eco_subset_preview_for_blocked_or_altered_relations() {
     run(&mut s, crate::PLACE_RESISTOR, json!({"x_nm":30_000_000,"y_nm":0})).unwrap();
     let missing = *s.project().unwrap().components.keys().next_back().unwrap();
 
-    let blocked = preview(&mut s, json!({}), &SOURCE);
+    let blocked = preview(&mut s, json!({}), &CHECKED);
     assert!(!blocked["can_apply"].as_bool().unwrap());
-    assert!(blocked.get("relation_detail").is_none());
-    let err = unchanged(&mut s, |s| run(s, update::APPLY_UPDATE, json!({"plan_token":blocked["plan_token"],"exclude_changes":[]})));
-    assert_eq!(err.details()["reason"], "would_lose");
+    unchanged(&mut s, |s| run(s, update::APPLY_UPDATE, json!({"plan_token":blocked["plan_token"],"exclude_changes":[]})));
 
     let subset = preview(&mut s, json!({"exclude_changes":[]}), &CHECKED);
+    assert_eq!(subset["relation_detail"], blocked["relation_detail"]);
+    assert_eq!(subset["intent_digest"], blocked["intent_digest"]);
     assert_eq!(subset["changes"], blocked["changes"]);
     assert_eq!(subset["change_choices"], blocked["change_choices"]);
     assert_eq!(subset["relation_detail"]["losses"].as_array().unwrap().len(), 1);
@@ -592,8 +591,8 @@ fn a_eco_subset_preview_for_blocked_or_altered_relations() {
     assert_eq!(rows[0]["status"], "reference");
 }
 
-/// All-blocked or all-excluded selective Apply succeeds as a no-op and consumes the token;
-/// invalid subset previews leave the prior preview intact.
+/// An all-blocked default refuses both spellings; explicitly excluding every row is a no-op.
+/// Invalid subset previews leave the prior preview intact.
 #[test]
 fn a_eco_subset_preview_all_excluded_or_blocked_is_noop() {
     let mut s = fixture(true);
@@ -615,7 +614,9 @@ fn a_eco_subset_preview_all_excluded_or_blocked_is_noop() {
     });
     assert_eq!(s.board_update_report().unwrap(), blocked);
 
-    let (res, ops) = trace(|| run(&mut s, update::APPLY_UPDATE, json!({"plan_token":blocked["plan_token"],"exclude_changes":[]})));
+    unchanged(&mut s, |s| run(s, update::APPLY_UPDATE, json!({"plan_token":blocked["plan_token"],"exclude_changes":[]})));
+    let id = &blocked["change_choices"][0]["id"];
+    let (res, ops) = trace(|| run(&mut s, update::APPLY_UPDATE, json!({"plan_token":blocked["plan_token"],"exclude_changes":[id]})));
     res.unwrap();
     assert!(ops.is_empty());
     assert!(s.board_update_report().is_none());
@@ -625,8 +626,9 @@ fn a_eco_subset_preview_all_excluded_or_blocked_is_noop() {
     assert!(observer.0.lock().unwrap().is_empty());
     unchanged(&mut s, |s| run(s, update::APPLY_UPDATE, json!({"plan_token":blocked["plan_token"],"exclude_changes":[]})));
 
-    // Previewing an all-blocked subset also yields a no-op token that consumes cleanly.
-    let noop_subset = preview(&mut s, json!({"exclude_changes":[]}), &SOURCE);
+    let default = preview(&mut s, json!({"exclude_changes":[]}), &SOURCE);
+    unchanged(&mut s, |s| run(s, update::APPLY_UPDATE, token(&default)));
+    let noop_subset = preview(&mut s, json!({"exclude_changes":[id]}), &SOURCE);
     let (res, ops) = trace(|| run(&mut s, update::APPLY_UPDATE, token(&noop_subset)));
     res.unwrap();
     assert!(ops.is_empty() && s.board_update_report().is_none());

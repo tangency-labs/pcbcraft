@@ -48,7 +48,7 @@ enum PlanTarget {
 
 #[derive(Debug)]
 enum Payload {
-    Blocked,
+    Blocked(String),
     NoOp,
     LegacyLazy,
     Checked { prepared: Prepared, intent_digest: String },
@@ -245,7 +245,7 @@ impl Session {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
         let choices = relations::choices(params.get("remap_choices"))?;
-        let previewed_excluded = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
+        let excluded = params.get("exclude_changes").map(parse_exclude_changes).transpose()?.unwrap_or_default();
         let source = super::capture_source(&snapshot)?;
         let accepted = if let Some(baseline) = &snapshot.board.baseline {
             Arc::clone(baseline)
@@ -266,17 +266,26 @@ impl Session {
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::NativeReportBound);
         BoardUpdatePreview::native(&base, &accepted, &proposed, &changes, &selection.choices).check_bound()?;
-        let (plan_target, payload) = if let Some(excluded) = previewed_excluded {
-            let selected = selection.baseline(&accepted, &proposed, &changes, &excluded).map_err(CommandError::InvalidParams)?;
+        // The default review covers exactly the GUI's checked, unblocked rows.
+        // Keep the report available even if those rows cannot be accepted together:
+        // the user can still exclude more changes or resolve a blocker.
+        let (plan_target, payload) = if !excluded.is_empty() || !changes.blockers.is_empty() {
+            let selected = selection.baseline(&accepted, &proposed, &changes, &excluded);
             let payload = match &selected {
-                None => {
+                Err(reason) if !excluded.is_empty() => return Err(CommandError::InvalidParams(reason.clone())),
+                Err(reason) => Payload::Blocked(reason.clone()),
+                Ok(None) if excluded.is_empty() && choices.is_empty() => {
+                    let message = "resolve the preview's package blockers and preview again";
+                    Payload::Blocked(changes.blockers.first().map_or_else(|| message.to_owned(), |blocker| blocker.refusal(message)))
+                }
+                Ok(None) => {
                     if !choices.is_empty() {
                         return Err(CommandError::InvalidParams("a no-op board update cannot stage remaps".into()));
                     }
                     Payload::NoOp
                 }
-                Some(_) if snapshot.board.relations.is_none() && choices.is_empty() => Payload::LegacyLazy,
-                Some(selected) => {
+                Ok(Some(_)) if snapshot.board.relations.is_none() && choices.is_empty() => Payload::LegacyLazy,
+                Ok(Some(selected)) => {
                     use sha2::{Digest, Sha256};
                     let key = json!({
                         "project": target.project,
@@ -295,14 +304,12 @@ impl Session {
                     Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) }
                 }
             };
-            let plan_target = match selected {
+            let plan_target = match selected.ok().flatten() {
                 None => PlanTarget::Empty,
                 Some(selected) if selected == proposed => PlanTarget::Full,
                 Some(selected) => PlanTarget::Subset(Box::new(selected)),
             };
             (plan_target, payload)
-        } else if !changes.blockers.is_empty() {
-            (PlanTarget::Full, Payload::Blocked)
         } else if changes.is_noop() {
             if !choices.is_empty() {
                 return Err(CommandError::InvalidParams("a no-op board update cannot stage remaps".into()));
@@ -346,10 +353,9 @@ impl Session {
         if !plan.matches(self) || plan.base.target != target {
             return Err(CommandError::Unavailable("board update preview is stale; preview again".into()));
         }
-        if let Some(ids) = params.get("exclude_changes") {
-            let excluded = parse_exclude_changes(ids)?;
+        if let Some(excluded) = params.get("exclude_changes").map(parse_exclude_changes).transpose()?.filter(|ids| !ids.is_empty()) {
             let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, &excluded).map_err(CommandError::InvalidParams)?;
-            if matches!(plan.payload, Payload::Blocked) || selected.as_ref() != plan.target_baseline() {
+            if matches!(plan.payload, Payload::Blocked(_)) || selected.as_ref() != plan.target_baseline() {
                 match selected {
                     None => {
                         Disclosure::default().consent(params, true)?;
@@ -383,13 +389,7 @@ impl Session {
             }
         }
         match &plan.payload {
-            Payload::Blocked => {
-                let refusal = plan.changes.blockers.first().map_or_else(
-                    || "resolve the preview's package blockers and preview again".to_owned(),
-                    |blocker| blocker.refusal("resolve the preview's package blockers and preview again"),
-                );
-                return Err(CommandError::Unavailable(refusal));
-            }
+            Payload::Blocked(reason) => return Err(CommandError::Unavailable(reason.clone())),
             Payload::Checked { prepared, .. } => {
                 let Some(target) = plan.target_baseline() else {
                     return Err(relations::commands::stale());

@@ -117,13 +117,13 @@ preview's `plan_token`. It revalidates the immutable input, constructs the compl
 physical candidate, checks native document budgets and publishes the candidate
 with its matching baseline in one undo step. Unchanged footprint IDs, positions,
 rotations, setup and board graphics survive. Added parts remain unplaced with
-accepted assignments. With no `exclude_changes`, Apply accepts the entire plan
-(or the subset bound when `pcb.preview_update` was called with `exclude_changes`)
-and refuses an unexcluded plan if there are blockers. Pass `exclude_changes`
-with unique choice IDs to omit those choices and skip blocked groups;
-`[]` explicitly accepts all unblocked choices. If no unblocked choice remains
-included, including `[]` when every choice is blocked, Apply succeeds as a
-no-op: it consumes the token and changes nothing. Unknown IDs are
+accepted assignments. Omitting `exclude_changes` and passing `[]` are equivalent.
+Preview selects all unblocked choices by default and discloses their relation
+effects. Apply accepts the previewed selection, including any subset already
+bound to the token. If every change is blocked, default Apply refuses and
+keeps the report open. Pass unique choice IDs to exclude more rows. Explicitly
+excluding all remaining choices succeeds as a no-op: it consumes the token
+and changes nothing. Unknown IDs are
 refused. On a board with relations, a partial Apply requires `accept_loss` and
 `confirm_remaps` matching the subset's losses and remaps when that subset has
 relation effects; it accepts matching IDs already disclosed by the current
@@ -155,8 +155,7 @@ process defaults unchanged. The preview lists overrides that cannot carry
 forward as blockers, marks only the affected component's choice group as
 blocked, and skips it during selective Apply while keeping **Update PCB**
 enabled for any independent checked changes. A pad-override conflict disables
-**Update PCB** only when no unblocked checked choices remain, and a full
-`pcb.apply_update` without `exclude_changes` is refused. Reset the listed overrides in **Pad Properties**
+**Update PCB** only when no unblocked checked choices remain. Reset the listed overrides in **Pad Properties**
 and preview again to apply the affected replacement. MCP clients receive the
 same conflicts in `changes.blockers` as `pad_override_conflict` entries with the
 component and footprint IDs and the affected pad numbers.
