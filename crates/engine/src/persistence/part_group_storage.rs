@@ -176,6 +176,7 @@ impl StoredInstances {
         Ok(Instances {
             circuit_uses: self.circuit_uses,
             sheet_occurrences: self.sheet_occurrences,
+            component_instances: Vec::new(),
             net_registry: self.net_registry,
             part_group_memberships,
         })
