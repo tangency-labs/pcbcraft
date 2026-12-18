@@ -78,6 +78,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
        pcbcraft-cli export-easyeda PROJECT OUTPUT.epru
                         Write the board as an EasyEDA Pro .epru row database to a new file and list what
                         it leaves out. The project is read without a lock and never changed.
+       pcbcraft-cli export-easyeda-schematic PROJECT DESTINATION
+                        Write every schematic sheet as a new EasyEDA Pro .epro2 archive or .epru row
+                        database and list what was left out. Existing files are never overwritten.
        pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
                         Write a PNG of the board in a named 3D view: top, bottom, front, back,
                         left, right, iso or isometric. The project is read without a lock and never changed.
@@ -121,6 +124,9 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
         [command, source, destination] if command == "import-easyeda" => import_easyeda(Path::new(source), Path::new(destination)),
+        [command, project, destination] if command == "export-easyeda-schematic" => {
+            export_easyeda_schematic(Path::new(project), Path::new(destination))
+        }
         [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
             Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
             None => Err(format!("unrecognized snapshot view or options\n{}", usage())),
@@ -572,6 +578,18 @@ fn import_easyeda(source: &Path, destination: &Path) -> Result<(), String> {
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
     println!("Imported project written to {}", destination.display());
     for (note, count) in imported.report.notes() {
+        println!("  left out or changed: {note} ({count}×)");
+    }
+    Ok(())
+}
+
+/// Export a saved project's schematic sheets to a new EasyEDA Pro file; the project is read
+/// without a lock and never changed. What was left out is printed.
+fn export_easyeda_schematic(project: &Path, destination: &Path) -> Result<(), String> {
+    let project = pcbcraft_storage::preview(project)?;
+    let report = pcbcraft_storage::easyeda::export_schematic(&project, destination)?;
+    println!("EasyEDA Pro schematic written to {}", destination.display());
+    for (note, count) in report.notes() {
         println!("  left out or changed: {note} ({count}×)");
     }
     Ok(())

@@ -2303,6 +2303,15 @@ was added for this reader beyond that dependency registration. The schematic imp
 same sources, studied black-box on two user-supplied multi-page `.epro2` projects that are
 not committed; it reuses PCBcraft's own KiCad-import wire planning and symbol helpers.
 
+## EasyEDA Pro schematic export
+
+`crates/engine/src/easyeda_export.rs` writes EasyEDA Pro `.epru`/`.epro2` schematic
+documents from the public format reference at <https://prodocs.easyeda.com/en/format/>
+and black-box inspection of user-supplied `.epro2` files (record shapes, units, axes and
+pin rotation). No EasyEDA or other EDA implementation source, headers, tests or
+source-derived fixtures were read or copied, the samples are not committed, and all test
+fixtures are synthetic. No new dependencies were added.
+
 ## Shared Craft plugin host
 
 `craft-plugin` and `craft-plugin-wasm` are consumed from

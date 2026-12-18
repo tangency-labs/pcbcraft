@@ -1,7 +1,7 @@
 //! Native source loading shared by desktop and command-line EasyEDA Pro import.
 
-use pcbcraft_engine::easyeda_import::Imported;
-use std::{fs::File, io::Read, path::Path};
+use pcbcraft_engine::{Project, easyeda_export, easyeda_import::Imported};
+use std::{fs::File, io::Read, io::Write, path::Path};
 
 /// Most `.epru` text bytes read directly from disk.
 const MAX_EPRU_BYTES: u64 = pcbcraft_engine::easyeda_import::MAX_TEXT_BYTES as u64;
@@ -45,10 +45,44 @@ pub fn import_project(source: &Path) -> Result<Imported, String> {
     }
 }
 
+/// Export every schematic sheet of `project` to a new EasyEDA Pro file at `destination`: an
+/// `.epro2` archive, or a bare `.epru` row database. The project name is the file stem.
+///
+/// An existing destination is never overwritten. The file appears only once it is complete, so
+/// a refused or failed export leaves nothing behind. Returns what was left out or changed.
+pub fn export_schematic(project: &Project, destination: &Path) -> Result<easyeda_export::Report, String> {
+    let archive = destination.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epro2"));
+    if !archive && !destination.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("epru")) {
+        return Err(format!("{}: choose a .epro2 or .epru destination", destination.display()));
+    }
+    if destination.exists() {
+        return Err(format!("{}: already exists", destination.display()));
+    }
+    let title = destination.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "Exported".into());
+    let exported = easyeda_export::export_schematic(project, &title).map_err(|error| error.to_string())?;
+    let bytes =
+        if archive { easyeda_export::archive(&title, &exported.epru).map_err(|error| error.to_string())? } else { exported.epru.into_bytes() };
+    let parent = destination.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|error| format!("{}: {error}", destination.display()))?;
+    file.write_all(&bytes).map_err(|error| format!("{}: {error}", destination.display()))?;
+    file.persist_noclobber(destination).map_err(|error| format!("{}: {}", destination.display(), error.error))?;
+    Ok(exported.report)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn export_refuses_unknown_extensions_and_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = pcbcraft_engine::Project::default();
+        assert!(export_schematic(&project, &dir.path().join("out.txt")).unwrap_err().contains("choose a .epro2"));
+        let taken = dir.path().join("taken.epro2");
+        std::fs::write(&taken, "x").unwrap();
+        assert!(export_schematic(&project, &taken).unwrap_err().contains("already exists"));
+    }
 
     #[test]
     fn recognizes_easyeda_extensions_and_rejects_other_sources() {
