@@ -43,8 +43,10 @@ pub use self::outline_view::OutlineView;
 pub use self::run::{CapturedRun, DrcFreshness, GeneratedRun, RunRecord};
 use super::{
     arc::{ArcTrack, Direction},
+    assembly::variants::Variant,
     definition::{GraphicPurpose, PadShape},
     fill::CapturedZoneFill,
+    finished_hole::{FinishedHole, Tolerance, exact_mm},
     origin::{Frame, Resolved, Source as OriginSource},
     output_recipe::{self, Content, Recipe, Units},
     setup::{Layer, LayerPurpose, Side, Stratum},
@@ -127,6 +129,9 @@ pub struct Manifest {
     /// The member list was explicitly configured and may describe a partial package.
     #[serde(default, skip_serializing_if = "is_false")]
     pub selected_outputs: bool,
+    /// Named build selected for this export. Base retains the legacy manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<Uuid>,
 }
 
 /// Omit the selection marker from legacy default manifests.
@@ -140,6 +145,7 @@ impl Manifest {
         Self {
             generator_version: env!("CARGO_PKG_VERSION").into(),
             selected_outputs,
+            variant: None,
             files: outputs.iter().map(|output| Artifact::new(output.name.clone(), output.contents.as_bytes())).collect(),
         }
     }
@@ -174,6 +180,7 @@ impl Archive {
 /// reader accepted, exactly as a caller saves it.
 struct Captured {
     fabrication: Fabrication,
+    manifest: Manifest,
     archive: Option<Archive>,
 }
 
@@ -1028,7 +1035,7 @@ impl BoardView<'_> {
     /// than acquiring an arbitrary or incomplete net name.
     /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
-        self.fabrication_selection(Selection::default())
+        self.fabrication_selection(Selection::default(), None)
     }
 
     /// Produce exactly the selected output kinds, with a consistent coordinate frame.
@@ -1041,13 +1048,18 @@ impl BoardView<'_> {
     /// returned.
     /// Any curved drawing on the board refuses the whole set, including a drawing on a layer
     /// the selection leaves out, until native arc Gerber output is supported.
-    fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
-        self.plotted_fabrication(selection, None)
+    fn fabrication_selection(self, selection: Selection<'_>, variant: Option<&Variant>) -> Result<Fabrication, String> {
+        self.plotted_fabrication(selection, variant, None)
     }
 
     /// [`Self::fabrication_selection`], also adding what each Gerber layer draws to `plots`, so
     /// another format can describe the same shapes.
-    fn plotted_fabrication(self, selection: Selection<'_>, mut plots: Option<&mut Vec<plot::Plot>>) -> Result<Fabrication, String> {
+    fn plotted_fabrication(
+        self,
+        selection: Selection<'_>,
+        variant: Option<&Variant>,
+        mut plots: Option<&mut Vec<plot::Plot>>,
+    ) -> Result<Fabrication, String> {
         let recording = plots.is_some();
         self.require_post_machining_support()?;
         let layers = self.layers();
@@ -1384,27 +1396,29 @@ impl BoardView<'_> {
         if selection.assembly_layers() {
             // Same snapshot, origin and frame identity as the files above, so one package reads
             // back registered; a refusal here discards the whole set.
-            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header)?.files);
+            files.extend(self.part_layers_in(origin, base, Some(&frame_id), true, snapshot_header, variant)?.files);
         }
         unique_file_names(&mut files, copper_count);
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// Group via hits, plated pad drills and finished plated slots by written tool diameter.
+    /// Group via hits, plated pad drills and finished plated slots by tool, keyed by written diameter.
     fn plated_drill_hits(self) -> Result<DrillHits, String> {
         let mut holes = DrillHits::new();
         for via in self.vias() {
-            holes.entry(written_drill_nm(via.drill_nm)).or_default().push([via.at; 2]);
+            holes.entry(DrillTool { diameter_nm: written_drill_nm(via.drill_nm), finished: None }).or_default().push([via.at; 2]);
         }
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
             if let Some(drill) = pad.drill_nm {
                 if drill < DRILL_UNIT_NM / 2 {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
-                holes.entry(written_drill_nm(drill)).or_default().push([pad.center; 2]);
+                let diameter_nm = written_drill_nm(drill);
+                let finished = written_finished(pad.finished_hole, drill, diameter_nm, "Plated drill")?;
+                holes.entry(DrillTool { diameter_nm, finished }).or_default().push([pad.center; 2]);
             }
             if let Some(slot) = pad.plated_slot {
-                add_routed_opening(&mut holes, slot, "Plated")?;
+                add_routed_opening(&mut holes, slot, pad.finished_hole, "Plated")?;
             }
         }
         Ok(holes)
@@ -1424,23 +1438,38 @@ impl BoardView<'_> {
                         hole.diameter_nm, footprint.id
                     ));
                 }
-                holes.entry(written_drill_nm(hole.diameter_nm)).or_default().push([hole.center; 2]);
+                let diameter_nm = written_drill_nm(hole.diameter_nm);
+                let finished = written_finished(hole.finished_hole, hole.diameter_nm, diameter_nm, "Non-plated drill")?;
+                holes.entry(DrillTool { diameter_nm, finished }).or_default().push([hole.center; 2]);
             }
             for (_, slot) in footprint.mechanical_slots(definition) {
-                add_routed_opening(&mut holes, slot, "Non-plated")?;
+                add_routed_opening(&mut holes, slot, None, "Non-plated")?;
             }
         }
         Ok(holes)
     }
 }
 
-/// Written tool diameter mapped to the cap centres of each finished opening. Equal centres are a
-/// drill. Keyed by [`written_drill_nm`], so diameters that round to the same 0.001 mm size share one
-/// tool instead of declaring that size twice.
-type DrillHits = BTreeMap<i64, Vec<[Point; 2]>>;
+/// What one drill tool makes: its written diameter (see [`written_drill_nm`], so diameters that
+/// round to the same 0.001 mm size share a tool) and the requirement its holes meet. Holes of one
+/// diameter that must meet different requirements get a tool each. Tools sort by diameter, the
+/// ordinary holes of a diameter first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DrillTool {
+    diameter_nm: i64,
+    finished: Option<FinishedHole>,
+}
+
+/// Tool mapped to the cap centres of each finished opening. Equal centres are a drill.
+type DrillHits = BTreeMap<DrillTool, Vec<[Point; 2]>>;
 
 /// Preserve a finished slot, refusing widths or cap centres lost before output.
-fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSlot, plating: &str) -> Result<(), String> {
+fn add_routed_opening(
+    holes: &mut DrillHits,
+    slot: super::slot::ResolvedPlatedSlot,
+    finished: Option<FinishedHole>,
+    plating: &str,
+) -> Result<(), String> {
     let width = slot.width_nm();
     if width < DRILL_UNIT_NM / 2 {
         return Err(format!("{plating} slot width {width} nm rounds to zero at the 0.001 mm output resolution."));
@@ -1449,8 +1478,28 @@ fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSl
     if start == end && slot.length_nm() != width {
         return Err(format!("{plating} slot endpoints coincide on the board coordinate grid."));
     }
-    holes.entry(written_drill_nm(width)).or_default().push([start, end]);
+    let diameter_nm = written_drill_nm(width);
+    let finished = written_finished(finished, width, diameter_nm, &format!("{plating} slot"))?;
+    holes.entry(DrillTool { diameter_nm, finished }).or_default().push([start, end]);
     Ok(())
+}
+
+/// The requirements of a hole authored at `authored_nm` as written for its tool of `written_nm`.
+/// A tolerance is measured from the written size, so the finished sizes it allows are exactly the
+/// authored ones; a hole already on the 0.001 mm grid keeps its tolerance unchanged.
+///
+/// # Errors
+/// Refuses a tolerance narrower than the rounding, as the written size would lie outside it.
+fn written_finished(finished: Option<FinishedHole>, authored_nm: i64, written_nm: i64, what: &str) -> Result<Option<FinishedHole>, String> {
+    let Some(FinishedHole { tolerance: Some(Tolerance { plus_nm, minus_nm }), press_fit }) = finished else { return Ok(finished) };
+    let shift = written_nm - authored_nm;
+    let tolerance = Tolerance { plus_nm: plus_nm - shift, minus_nm: minus_nm + shift };
+    if tolerance.plus_nm < 0 || tolerance.minus_nm < 0 {
+        return Err(format!(
+            "{what} size {authored_nm} nm with a tolerance of +{plus_nm}/-{minus_nm} nm cannot be written: the 0.001 mm tool size {written_nm} nm lies outside it."
+        ));
+    }
+    Ok(Some(FinishedHole { tolerance: Some(tolerance), press_fit }))
 }
 
 /// Decimal places of drill tool diameters (0.001 mm). Hole and slot sizes are rounded to this.
@@ -1532,10 +1581,13 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
 /// Write one Excellon file from resolved through hits using absolute metric coordinates.
 /// Coordinates are exact nanometres (six decimals) and tool diameters are 0.001 mm, so the
 /// written hole centres do not depend on where the output origin is.
-/// Tools are sorted by diameter and hits in board coordinates, independent of the output origin.
+/// Tools are sorted by diameter, then by tolerance and press-fit, and hits in board coordinates,
+/// independent of the output origin.
 /// The header carries X2 file attributes as XNC standard comments (`; #@! `, XNC 2021.11 §4.1):
 /// the generating software, the shared coordinate frame of this export's Gerber layers (Gerber
 /// §5.6.5) and the file function spanning copper layers 1 to `copper_layers` (§5.6.3).
+/// A tool for holes with a tolerance or press-fit also carries the Gerber `.DrillTolerance`
+/// (§5.6.11) and `.AperFunction` attributes as XNC tool attributes, cleared after the tool.
 fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: DrillHits) -> String {
     let (description, kind, function) = match plating {
         DrillPlating::Plated => ("plated", "PLATED", format!("Plated,1,{copper_layers},PTH")),
@@ -1546,8 +1598,18 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
     let _ = writeln!(text, "; #@! TF.SameCoordinates,{same_coordinates}");
     let _ = writeln!(text, "; #@! TF.FileFunction,{function}");
     text.push_str("FMAT,2\nMETRIC\n");
-    for (index, diameter) in holes.keys().enumerate() {
-        let _ = writeln!(text, "T{}C{}", index + 1, mm(*diameter, DRILL_DECIMALS));
+    for (index, tool) in holes.keys().enumerate() {
+        let finished = tool.finished.unwrap_or_default();
+        if finished.press_fit {
+            text.push_str("; #@! TA.AperFunction,ComponentDrill,PressFit\n");
+        }
+        if let Some(Tolerance { plus_nm, minus_nm }) = finished.tolerance {
+            let _ = writeln!(text, "; #@! TA.DrillTolerance,{},{}", exact_mm(plus_nm), exact_mm(minus_nm));
+        }
+        let _ = writeln!(text, "T{}C{}", index + 1, mm(tool.diameter_nm, DRILL_DECIMALS));
+        if tool.finished.is_some() {
+            text.push_str("; #@! TD\n");
+        }
     }
     text.push_str("%\nG90\nG05\n");
     for (index, points) in holes.values_mut().enumerate() {
@@ -1593,6 +1655,10 @@ pub(crate) fn archive_builds() -> usize {
 
 /// Pack outputs with the same member integrity records and an optional selection marker.
 fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, String> {
+    zip_with_manifest(outputs, &Manifest::from_outputs(outputs, selected_outputs))
+}
+
+fn zip_with_manifest(outputs: &[Output], manifest: &Manifest) -> Result<Vec<u8>, String> {
     #[cfg(test)]
     ARCHIVE_BUILDS.with(|count| count.set(count.get() + 1));
     use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
@@ -1600,7 +1666,7 @@ fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, 
     if outputs.iter().any(|output| output.name.eq_ignore_ascii_case(MANIFEST_NAME)) {
         return Err(format!("{MANIFEST_NAME} is reserved for fabrication integrity records"));
     }
-    let manifest = serde_json::to_string_pretty(&Manifest::from_outputs(outputs, selected_outputs)).map_err(|error| error.to_string())?;
+    let manifest = serde_json::to_string_pretty(manifest).map_err(|error| error.to_string())?;
     let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default()
         .system(zip::System::Unix)
@@ -1618,8 +1684,8 @@ fn zip_selection(outputs: &[Output], selected_outputs: bool) -> Result<Vec<u8>, 
 
 /// Pack and verify a package that includes assembly layers through Manufacturing's reader,
 /// returning the accepted archive bytes so an archive caller compresses and checks once.
-fn review_assembly_archive(files: &[Output], selected_outputs: bool) -> Result<Archive, String> {
-    let bytes = zip_selection(files, selected_outputs)?;
+fn review_assembly_archive(files: &[Output], manifest: &Manifest) -> Result<Archive, String> {
+    let bytes = zip_with_manifest(files, manifest)?;
     Archive::reviewed(bytes).map_err(|error| format!("Manufacturing cannot open this package, so no files were generated: {error}"))
 }
 
@@ -1660,7 +1726,7 @@ impl Session {
         match captured.archive {
             Some(archive) => Ok(archive),
             None => {
-                zip_selection(&captured.fabrication.files, has_selection(params)).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)
+                zip_with_manifest(&captured.fabrication.files, &captured.manifest).map(|bytes| Archive { bytes }).map_err(CommandError::Unavailable)
             }
         }
     }
@@ -1681,7 +1747,7 @@ impl Session {
         if capture.target() != target {
             return Err(CommandError::InvalidParams("The output recipe belongs to a different board.".into()));
         }
-        capture.generate().map_err(CommandError::Unavailable)
+        capture.generate_for_variant(project.selected_variant(params)?).map_err(CommandError::Unavailable)
     }
 
     /// Generate the addressed board's files and the origin they use, without editing. A package
@@ -1701,16 +1767,19 @@ impl Session {
             return Err(CommandError::InvalidParams("The output configuration belongs to a different board.".into()));
         }
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let variant = project.selected_variant(params)?;
         let selection = Selection::output_setup(content.as_ref());
         if pour_missing {
             self.pour_missing_fill(view, selection)?;
         }
-        let fabrication = view.fabrication_selection(selection).map_err(CommandError::Unavailable)?;
+        let fabrication = view.fabrication_selection(selection, variant).map_err(CommandError::Unavailable)?;
+        let mut manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
+        manifest.variant = variant.map(|build| build.id);
         let archive = match content.as_ref().filter(|content| content.assembly_layers) {
-            Some(_) => Some(review_assembly_archive(&fabrication.files, has_selection(params)).map_err(CommandError::Unavailable)?),
+            Some(_) => Some(review_assembly_archive(&fabrication.files, &manifest).map_err(CommandError::Unavailable)?),
             None => None,
         };
-        Ok(Captured { fabrication, archive })
+        Ok(Captured { fabrication, manifest, archive })
     }
 
     /// Return file text, resolved origin, the drill chart, the outline view and the same member
@@ -1728,8 +1797,7 @@ impl Session {
                 "run": record,
             }));
         }
-        let fabrication = self.fabrication(params, true)?.fabrication;
-        let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
+        let Captured { fabrication, manifest, .. } = self.fabrication(params, true)?;
         Ok(json!({
             "files": fabrication.files,
             "origin": fabrication.origin,

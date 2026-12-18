@@ -187,3 +187,18 @@ rather than merged or kept apart. Ambiguous joins, conflicting names, and
 unsupported record kinds fail without returning a partial netlist. The sheet
 limit is 100,000 data records and 200,000 wire vertices (2 to 4,096 per wire),
 in addition to the framer's per-record limits.
+
+## Fuzzing
+
+`crates/altium-ascii/fuzz` holds a cargo-fuzz target that frames arbitrary input
+with limits chosen by its first byte and takes the inventory twice. The byte
+decoders and UTF-8 value check run on every property, including later duplicates
+and properties with non-UTF-8 names. The named decoders run separately on the
+first match for each UTF-8 name. The check verifies property counts, name sizes,
+and the sum of name and value bytes (not framing bytes) against the chosen limits.
+It also checks increasing record offsets, decoded value ranges, termination after
+a framing error, and agreement between inventories. The scheduled run is described
+in [Continuous integration](../testing/continuous-integration.md#scheduled-fuzzing).
+The ordinary tests run the same check on synthetic seeds, their cut and changed
+copies, and every input kept in `fuzz/regressions`. A focused test distinguishes
+raw decoding of duplicate and non-UTF-8-named properties from named lookup.

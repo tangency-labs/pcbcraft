@@ -31,15 +31,46 @@ pub(crate) struct Anchor {
     pub order: f64,
     pub point: Point,
     pub protected: bool,
+    /// Whether an end of the trace touches the same copper, so the contact survives without
+    /// this point.
+    held_by_end: bool,
 }
 
 /// Uniform open trace, oriented from one stable end to the other.
+#[derive(Default)]
 pub(crate) struct Chain {
     pub members: Vec<(usize, bool)>,
     pub anchors: Vec<Anchor>,
     pub contacts: BTreeSet<String>,
     /// Consecutive lattice points bracketing non-integral protected crossings.
-    protected_spans: Vec<[Point; 2]>,
+    protected_spans: Vec<ProtectedSpan>,
+}
+
+/// Two lattice points that a trace must keep on one leg.
+#[derive(Clone, Copy)]
+struct ProtectedSpan {
+    ends: [Point; 2],
+    /// As [`Anchor::held_by_end`].
+    held_by_end: bool,
+}
+
+impl Chain {
+    /// This trace without the contact points that its own ends already hold. A trace that ends
+    /// on a pad also has a point where it enters the pad, which a straighter path may leave.
+    pub(super) fn held_by_ends(&self) -> Self {
+        Self {
+            members: self.members.clone(),
+            anchors: self.anchors.iter().filter(|anchor| !anchor.held_by_end).copied().collect(),
+            contacts: self.contacts.clone(),
+            protected_spans: self.protected_spans.iter().filter(|span| !span.held_by_end).copied().collect(),
+        }
+    }
+
+    /// Whether a protected contact lies between whole nanometres on this leg, so that only a leg
+    /// on the same line keeps it.
+    pub(super) fn pins_leg(&self, a: Point, b: Point) -> bool {
+        self.protected_spans.iter().any(|span| span.ends.iter().all(|&end| on_leg(end, a, b)))
+    }
 }
 
 /// Query indices remain snapshot-local; saved track UUIDs are retained independently.
@@ -47,6 +78,8 @@ pub(crate) struct Chains {
     pub owner: Vec<usize>,
     pub units: BTreeMap<usize, Chain>,
     pub tracks: BTreeMap<usize, Track>,
+    /// Tracks of a closed loop or of a run over [`MAX_MEMBERS`], which stand as units of their own.
+    pub unsupported: BTreeSet<usize>,
     touching: BTreeSet<(usize, usize)>,
 }
 
@@ -167,6 +200,7 @@ async fn build(query: ClearanceQuery) -> Result<Chains, CommandError> {
         }
     }
     let mut owner: Vec<_> = (0..query.objects().len()).collect();
+    let mut unsupported = BTreeSet::new();
     let mut units = BTreeMap::new();
     let mut contact_nodes = Vec::new();
     let mut seen = BTreeSet::<usize>::new();
@@ -190,6 +224,7 @@ async fn build(query: ClearanceQuery) -> Result<Chains, CommandError> {
         seen.extend(component.iter().copied());
         let start = component.iter().flat_map(|i| [(*i, false), (*i, true)]).filter(|key| !joins.contains_key(key)).min();
         let groups = if component.len() > MAX_MEMBERS || start.is_none() {
+            unsupported.extend(component.iter().copied());
             component.into_iter().map(|i| vec![(i, false)]).collect::<Vec<_>>()
         } else {
             let mut members = Vec::new();
@@ -241,7 +276,7 @@ async fn build(query: ClearanceQuery) -> Result<Chains, CommandError> {
             }
         }
     }
-    Ok(Chains { owner, units, tracks, touching })
+    Ok(Chains { owner, units, tracks, unsupported, touching })
 }
 
 /// An endpoint walk can come back into contact with its own copper. Isolate both
@@ -315,13 +350,18 @@ async fn contacts(
     let mut anchors = Vec::new();
     let mut protected_spans = Vec::new();
     let mut protected = 2;
+    let directed = |&(index, reverse): &(usize, bool)| {
+        let track = &tracks[&index];
+        if reverse { (track.end, track.start) } else { (track.start, track.end) }
+    };
+    let ends: Vec<Point> =
+        members.first().map(|member| directed(member).0).into_iter().chain(members.last().map(|member| directed(member).1)).collect();
     for (position, &(i, reverse)) in members.iter().enumerate() {
         work.tick().await;
-        let track = &tracks[&i];
         let object = &query.objects()[i];
-        let (a, b) = if reverse { (track.end, track.start) } else { (track.start, track.end) };
-        anchors.push(Anchor { order: position as f64, point: a, protected: position == 0 });
-        anchors.push(Anchor { order: (position + 1) as f64, point: b, protected: position + 1 == members.len() });
+        let (a, b) = directed(&(i, reverse));
+        anchors.push(Anchor { order: position as f64, point: a, protected: position == 0, held_by_end: false });
+        anchors.push(Anchor { order: (position + 1) as f64, point: b, protected: position + 1 == members.len(), held_by_end: false });
         let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
         let span = dx * dx + dy * dy;
         for candidate in query.candidates(&object.contour, &object.layers)? {
@@ -339,6 +379,7 @@ async fn contacts(
             }
             contact_nodes.insert(candidate);
             contacts.insert(other.name.clone());
+            let held_by_end = ends.iter().any(|&end| other.contour.touches(&Contour::capsule(end, end, object.contour.radius)));
             let on_source = |t: f64| (t, Point { x_nm: (a.x_nm as f64 + t * dx).round() as i64, y_nm: (a.y_nm as f64 + t * dy).round() as i64 });
             let touches = |(_, p): &(f64, Point)| other.contour.touches(&Contour::capsule(*p, *p, object.contour.radius));
             let core = other.contour.vertices();
@@ -349,14 +390,14 @@ async fn contacts(
             {
                 let bracket = bracket_crossing(a, b, numerator, denominator);
                 for (t, point) in bracket {
-                    anchors.push(Anchor { order: position as f64 + t, point, protected: true });
+                    anchors.push(Anchor { order: position as f64 + t, point, protected: true, held_by_end });
                 }
                 if bracket[0].1 != bracket[1].1 {
                     protected += 1;
                     if protected > MAX_CONTACTS {
                         return Ok(None);
                     }
-                    protected_spans.push([bracket[0].1, bracket[1].1]);
+                    protected_spans.push(ProtectedSpan { ends: [bracket[0].1, bracket[1].1], held_by_end });
                 }
                 continue;
             }
@@ -365,14 +406,14 @@ async fn contacts(
                     return Ok(None);
                 };
                 for (t, point) in stations {
-                    anchors.push(Anchor { order: position as f64 + t, point, protected: true });
+                    anchors.push(Anchor { order: position as f64 + t, point, protected: true, held_by_end });
                 }
                 if stations[0].1 != stations[1].1 {
                     protected += 1;
                     if protected > MAX_CONTACTS {
                         return Ok(None);
                     }
-                    protected_spans.push([stations[0].1, stations[1].1]);
+                    protected_spans.push(ProtectedSpan { ends: [stations[0].1, stations[1].1], held_by_end });
                 }
                 continue;
             }
@@ -389,11 +430,18 @@ async fn contacts(
             let Some((t, point)) = best else {
                 return Ok(None);
             };
-            anchors.push(Anchor { order: position as f64 + t, point, protected: true });
+            anchors.push(Anchor { order: position as f64 + t, point, protected: true, held_by_end });
         }
     }
     anchors.sort_by(|a, b| a.order.total_cmp(&b.order).then(b.protected.cmp(&a.protected)));
-    anchors.dedup_by(|a, b| a.point == b.point);
+    anchors.dedup_by(|a, b| {
+        let same = a.point == b.point;
+        if same && a.protected {
+            // Two contacts share the point: it stays unless an end holds both.
+            b.held_by_end &= a.held_by_end;
+        }
+        same
+    });
     Ok(Some((Chain { members, anchors, contacts, protected_spans }, contact_nodes)))
 }
 
@@ -567,7 +615,7 @@ impl Chains {
 
     /// Shared exact topology/self-spacing oracle for a proposed whole-chain path.
     /// Ordinary non-returning corners form one stroke; separated return runs keep spacing.
-    async fn legal_path(&self, query: &ClearanceQuery, chain: &Chain, points: &[Point], merge: bool) -> bool {
+    pub(super) async fn legal_path(&self, query: &ClearanceQuery, chain: &Chain, points: &[Point], merge: bool) -> bool {
         let mut work = Work::default();
         let (Some(first), Some(last)) = (chain.anchors.first(), chain.anchors.last()) else {
             return false;
@@ -592,7 +640,7 @@ impl Chains {
             };
             previous = station;
         }
-        for [a, b] in &chain.protected_spans {
+        for ProtectedSpan { ends: [a, b], .. } in &chain.protected_spans {
             work.tick().await;
             if !points.windows(2).any(|leg| on_leg(*a, leg[0], leg[1]) && on_leg(*b, leg[0], leg[1])) {
                 return false;

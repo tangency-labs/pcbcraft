@@ -775,6 +775,7 @@ pub(super) fn candidate(source: &Source, params: &Value) -> Result<CandidateEdit
     Ok(CandidateEdit {
         candidate: Some(next),
         added,
+        displaced: Default::default(),
         route: RouteIndex::new(),
         replacements: None,
         report: Some(report),

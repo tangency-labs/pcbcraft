@@ -24,10 +24,14 @@
 - [Startup and headless recovery
   decisions](../formats/native-project-storage.md#opening-abandoned-work) open an unsaved copy or
   explicitly discard an abandoned entry.
+- Desktop [saved-version
+  history](../formats/native-project-storage.md#local-history-of-saved-versions) with headless list,
+  restore and export.
 - Opt-in timed Save for a dirty project with a destination (off by default).
 - Shared undo/redo.
 - Supported split document schemas remain readable under the [current project
-  layout](../formats/native-project-storage.md#compatibility-and-fixtures).
+  layout](../formats/native-project-storage.md#compatibility-and-fixtures). Each split JSON
+  document can be up to 18 MiB in a project folder or `.pc` archive.
 - Explicit CLI conversion copies the previous split layout to a new folder or package without
   changing the source.
 - [stable single-use sheet occurrences](../formats/sheet-occurrence-storage.md) survive hierarchy edits,
@@ -35,8 +39,8 @@
 
 ### Remaining scope
 
-- Browser recovery and local saved-version history; recovery tracking:
-  [#69](https://github.com/tangency-labs/pcbcraft/issues/69).
+- Browser recovery of unsaved work: [#69](https://github.com/tangency-labs/pcbcraft/issues/69).
+- Browsing saved versions in the desktop and over MCP.
 
 ## Navigation
 

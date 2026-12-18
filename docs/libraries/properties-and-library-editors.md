@@ -273,7 +273,8 @@ plated slots, `pcbcraft-library-item/9` with per-layer pad stacks,
 footprint draft with a courtyard height or the courtyard requirement uses
 `pcbcraft-library-item/13` until both are removed, and one with filled silkscreen
 artwork uses `pcbcraft-library-item/16` while the fill remains. One with a rule area that
-[allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-library-item/17`. The envelope records definition identity,
+[allows pad nets](footprint-schema-v14.md#allow-the-nets-of-some-pads) uses `pcbcraft-library-item/17`,
+and one with a [hole tolerance or press-fit](footprint-schema-v14.md#hole-tolerance-and-press-fit) uses `pcbcraft-library-item/18`. The envelope records definition identity,
 revision, provenance (including a forked footprint’s original source record and
 a version-9 symbol’s [`source`](symbol-schema.md#source-provenance), kept in
 `pcbcraft-library-item/12`)
@@ -341,7 +342,8 @@ the wider format the draft has moved to or was opened in, and
 [`pcbcraft-footprint/22`](footprint-schema.md) for footprints, including after
 optional records are removed, or [`pcbcraft-footprint/23`](footprint-schema.md#filled-silkscreen-artwork)
 for a footprint with filled silkscreen artwork, or
-[`pcbcraft-footprint/24`](footprint-schema-v14.md#allow-the-nets-of-some-pads) with a rule area that allows pad nets. Older published and project-pinned revisions
+[`pcbcraft-footprint/24`](footprint-schema-v14.md#allow-the-nets-of-some-pads) with a rule area that allows pad nets, or
+[`pcbcraft-footprint/25`](footprint-schema-v14.md#hole-tolerance-and-press-fit) with a hole tolerance or press-fit. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
 and stable editor primitive IDs. If the license is unknown, record it before
 saving or exporting. Native source registration/search is available through

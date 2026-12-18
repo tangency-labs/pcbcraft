@@ -433,6 +433,10 @@ fn unnamed_legacy_baseline_nets_do_not_synthesize_terminal_selectors() {
     };
 
     let target = view(&session).target;
+    let census = session.snapshot_census(target).unwrap().census;
+    assert!(!census.by_net.contains_key(&fallback));
+    assert_eq!(census.unresolved.tracks, 1);
+    assert_eq!(census.by_net["ACCEPTED"].tracks, 1);
     assert_eq!(
         session.query_board_objects(target, &format!("net = {}", json!(fallback))).unwrap_err(),
         Error::UnknownValue { field: TextField::Net, value: fallback.clone(), offset: 0 }
@@ -733,6 +737,8 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     let unfilled = view(&session).ratsnest().unwrap().lines.len();
     assert!(view(&session).filled_zones().is_none());
     let before = rows(&session);
+    let census = session.snapshot_census(board).unwrap();
+    assert_eq!(census.census.by_net[&net].zones, 1);
     assert!(on_net(&session).contains(&via(joined)));
     assert!(!on_net(&session).contains(&via(retired)));
 
@@ -745,4 +751,6 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     assert_eq!(session.revision(), revision);
     assert!(on_net(&session).contains(&via(joined)));
     assert_eq!(rows(&session), before);
+    assert!(census.is_current(&session));
+    assert_eq!(session.snapshot_census(board).unwrap().census, census.census);
 }

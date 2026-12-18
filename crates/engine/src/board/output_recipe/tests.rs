@@ -313,7 +313,8 @@ fn recipe_refuses_native_project_overflow_without_publishing() {
     use crate::{persistence::MAX_DOCUMENT_BYTES, schematic::fields::Field};
 
     let (mut session, content) = fixture();
-    for index in 0..140 {
+    let padding_parts = MAX_DOCUMENT_BYTES.div_ceil(64 * 2048) as i64;
+    for index in 0..padding_parts {
         let position = json!({"definition":"resistor","x_nm":(index % 16) * 10 * crate::schematic::GRID_NM,
             "y_nm":(index / 16) * 10 * crate::schematic::GRID_NM,"expected_revision":session.revision()});
         session.apply(crate::PLACE_SYMBOL, &position).unwrap();
