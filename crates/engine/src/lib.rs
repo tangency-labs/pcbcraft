@@ -68,7 +68,7 @@ pub use board::assembly::variants::{
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, EDIT_OUTLINE_CORNERS, SET_DRAWING, SET_OUTLINE_DIMENSION};
 pub use board::drc::CHECK_DESIGN;
-pub use board::fabrication::EXPORT_FABRICATION;
+pub use board::fabrication::{EXPORT_FABRICATION, INSPECT_PAD_OPENINGS};
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
 pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
@@ -565,6 +565,8 @@ enum ParamKind {
     /// Per-model storage choices, each an exact model record and link, embed or null.
     ModelStorageChoices,
     ClassRules,
+    /// Sparse class-to-class minimum clearances keyed by another class UUID.
+    ClassClearances,
     /// Sparse class thermal settings: connection, thermal gap and spoke width.
     ClassThermal,
     ClassSet,
@@ -997,6 +999,7 @@ impl ParamKind {
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
             Self::AnnotationOptions => annotation::options::schema(),
             Self::ClassRules => net_classes::rules_schema(),
+            Self::ClassClearances => net_classes::clearances_schema(),
             Self::ClassThermal => net_classes::thermal_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
@@ -1729,6 +1732,9 @@ impl ParamKind {
             Self::ClassRules => serde_json::from_value::<net_classes::Rules>(value.clone())
                 .map_err(|_| "must contain supported integer-nanometre class rules")
                 .and_then(|rules| net_classes::validate_rules(&rules).map_err(|_| "class dimensions are invalid or contradictory")),
+            Self::ClassClearances => net_classes::parse_clearances(value)
+                .map(|_| ())
+                .map_err(|_| "must map unique non-nil class UUIDs to supported integer-nanometre clearances"),
             Self::ClassThermal => {
                 net_classes::parse_thermal(value).map(|_| ()).map_err(|_| "must contain a connection and thermal lengths a zone accepts")
             }
@@ -2850,7 +2856,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: erc::RUN,
         title: "Run ERC",
-        summary: "Run every registered electrical rule on the current revision and keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
+        summary: "Run all electrical rules on the current revision. Keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
         params: &[],
     },
     Command {
@@ -6823,6 +6829,16 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: INSPECT_PAD_OPENINGS,
+        title: "Inspect Pad Openings",
+        summary: "Inspect a pad's mask and paste openings. Reports provenance, geometry, area and paste coverage for one board side. Edits nothing.",
+        params: &[
+            BOARD,
+            Param { name: "target", required: true, summary: "Placed footprint ID and physical pad number", kind: ParamKind::PadAddress },
+            Param { name: "side", required: true, summary: "Physical board side: front or back", kind: ParamKind::BoardSide },
+        ],
+    },
+    Command {
         id: netlist::EXPORT_BOARD_NETLIST,
         title: "Export Board Netlist",
         summary: "Generate the board's accepted components, packages, terminal pads and nets as versioned JSON. Unapplied connectivity changes are reported as findings; reference and value follow the live component. Edits nothing; execute returns the file's name and text and any findings.",
@@ -7069,6 +7085,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Sparse dimensional requirements/preferences in integer nanometres",
             },
             Param {
+                name: "clearance_to",
+                kind: ParamKind::ClassClearances,
+                required: false,
+                summary: "Minimum clearance in integer nanometres from this class to each named other class; only tightens",
+            },
+            Param {
                 name: "thermal",
                 kind: ParamKind::ClassThermal,
                 required: false,
@@ -7079,7 +7101,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: net_classes::UPDATE,
         title: "Update Net Class",
-        summary: "Replace a class name and complete sparse rule set, keeping its UUID; its definition revision rises only on change.",
+        summary: "Replace a class name and complete sparse rule set. Optional clearance_to replaces the current entries; omit it to keep them. Preserves the UUID and increments the definition revision only on change.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -7089,6 +7111,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::ClassRules,
                 required: true,
                 summary: "Complete replacement sparse dimensions; omitted properties have no class opinion",
+            },
+            Param {
+                name: "clearance_to",
+                kind: ParamKind::ClassClearances,
+                required: false,
+                summary: "Complete replacement class-to-class clearances; omitted keeps the current entries",
             },
             Param {
                 name: "thermal",
@@ -7101,7 +7129,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: net_classes::REMOVE,
         title: "Remove Net Class",
-        summary: "Remove an unbound project class, or rebind every current/historical assignment atomically.",
+        summary: "Remove a project class, rebinding its assignments if requested. Refuses a class named by another class's clearance_to, even with rebind.",
         params: &[
             EXPECTED_REVISION,
             Param { name: "class", kind: ParamKind::ClassId, required: true, summary: "Stable class UUID from inspection" },
@@ -7109,7 +7137,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "rebind",
                 kind: ParamKind::ClassId,
                 required: false,
-                summary: "Existing replacement class for all current and retained references",
+                summary: "Existing replacement class for net assignments and parallel run limits; does not rewrite clearance_to entries",
             },
         ],
     },
@@ -8618,6 +8646,7 @@ impl Session {
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
+            | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
             | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
@@ -9039,6 +9068,10 @@ impl Session {
         if id == EXPORT_FABRICATION {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"fabrication":self.fabrication_report(params)?}));
+        }
+        if id == INSPECT_PAD_OPENINGS {
+            self.validate_project_command(id, params)?;
+            return Ok(json!({"revision":self.revision,"openings":self.pad_opening_report(params)?}));
         }
         if id == EXPORT_ASSEMBLY {
             self.validate_project_command(id, params)?;
@@ -9896,6 +9929,7 @@ impl Session {
                     | CHECK_ASSEMBLY
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
+                    | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
                     | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
@@ -10011,6 +10045,7 @@ impl Session {
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
+                | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
                 | board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
@@ -10649,6 +10684,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            INSPECT_PAD_OPENINGS => {
+                self.pad_opening_report(params)?;
             }
             EXPORT_ASSEMBLY => {
                 self.export_assembly(params)?;

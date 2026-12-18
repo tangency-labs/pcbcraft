@@ -118,7 +118,9 @@ report also gives `fingerprint`, 32 hex digits that digest every finding, listed
 so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
 the revision but can change the findings: pass the first page's `fingerprint` with each
 later page request, and the report adds `stale`, which is `true` when this check's
-findings differ from that page's. Read again from the first page then. A `fingerprint`
+findings differ from that page's. A solder-mask bridge cursor also returns `stale: true`
+if its opening index no longer identifies the same finding, even without a requested
+fingerprint. Discard a stale page and read again from the first page. A `fingerprint`
 that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
 `next`, is refused as `invalid_params`. A page at or past `total` is empty. A
 non-integer, negative or out-of-range `offset` or `limit` is
@@ -137,14 +139,14 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 `hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
 are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap`,
-`zone_fabrication`, `silkscreen_clearance`, `mask_sliver` (only when the optional
+`zone_fabrication`, `silkscreen_clearance`, `solder_mask_bridge`, `mask_sliver` (only when the optional
 [minimum solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) is set) and `parallel_run`
 (only with a [parallel run limit](../pcb/board-rules.md#parallel-runs)). A
 `silkscreen_unavailable` or `mask_sliver_unavailable` finding indicates that an opening could
 not be resolved or measured. An `unconnected_unavailable` finding indicates that unrouted
 connections were not checked; its message gives the reason, such as a board with footprints
 but no [accepted connectivity](../pcb/board-ratsnest.md) yet (a board imported from KiCad,
-say). `short`, `unconnected` and `parallel_run` findings also carry `nets`: each
+say). `short`, `solder_mask_bridge`, `unconnected` and `parallel_run` findings also carry `nets`: each
 entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
 component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
 and its message names the net, such as "Unrouted connection on net GND". When the net has no

@@ -79,7 +79,7 @@ struct RouteNet {
 }
 
 impl RouteNet {
-    fn from_contact(contact: Option<&RouteContact>, pad: Option<&(String, String)>, connectivity: Option<&Connectivity>) -> Self {
+    fn from_contact(contact: Option<&RouteContact>, connectivity: Option<&Connectivity>) -> Self {
         let Some(contact) = contact else {
             return Self::default();
         };
@@ -96,17 +96,17 @@ impl RouteNet {
                     Self::default()
                 }
             }
-            RouteContact::Pad(name) => {
-                if let (Some((fp, num)), Some(conn)) = (pad, connectivity) {
+            RouteContact::Pad { net: name, membership, footprint: fp, number: num } => {
+                if let Some(conn) = connectivity {
                     let island = conn.copper.pads.get(&(fp.clone(), num.clone())).copied();
                     Self {
                         net_id: conn.pad_net(fp, num),
-                        membership: island.and_then(|i| conn.net_memberships.get(i).copied().flatten()),
+                        membership: membership.or_else(|| island.and_then(|i| conn.net_memberships.get(i).copied().flatten())),
                         name: name.clone(),
                         island,
                     }
                 } else {
-                    Self { name: name.clone(), ..Self::default() }
+                    Self { name: name.clone(), membership: *membership, ..Self::default() }
                 }
             }
         }
@@ -210,7 +210,48 @@ struct Draft {
     via_rules: Option<Arc<Applied>>,
 }
 
+/// The retained on-screen path, including fixed copper and only the via eligible for this tail.
+/// Both the painter and the live ratsnest use this geometry, never the validation path.
+struct DisplayedRoute<'a> {
+    start: &'a str,
+    path: Vec<Point>,
+    changes: Vec<(usize, String)>,
+    widths: Option<Vec<i64>>,
+    width: i64,
+}
+
+impl DisplayedRoute<'_> {
+    /// Resolve each segment's layer after the preceding via changes.
+    fn layers(&self) -> Vec<&str> {
+        segment_layers(self.start, &self.changes, self.path.len())
+    }
+
+    /// Use the route width except where the planner specified a per-segment width.
+    fn width_at(&self, index: usize) -> i64 {
+        self.widths.as_ref().map_or(self.width, |widths| widths[index])
+    }
+}
+
 impl Draft {
+    /// Attach a requested via only to a nonempty route without a via at that vertex already.
+    fn changes_for_path(&self, points: usize, via_layer: Option<&str>) -> Vec<(usize, String)> {
+        let mut changes = self.changes.clone();
+        if let Some(next) = via_layer
+            && points > 1
+            && !changes.iter().any(|(at, _)| *at == points - 1)
+        {
+            changes.push((points - 1, next.to_owned()));
+        }
+        changes
+    }
+
+    /// A pending via belongs to the displayed path only once it reaches the requested target.
+    fn displayed_route(&self, planning: &planning::Planning, width: i64) -> DisplayedRoute<'_> {
+        let (path, widths) = planning.preview(self, width);
+        let changes = self.changes_for_path(path.len(), planning.preview_via_layer(self, width));
+        DisplayedRoute { start: &self.start, path, changes, widths, width }
+    }
+
     /// Extend this path's captured widths with the current width and any certified exception.
     fn widths(&self, points: usize, width: i64, narrowed: Option<NarrowedLeg>) -> Option<Vec<i64>> {
         if self.segment_widths.is_none() && narrowed.is_none() {
@@ -401,7 +442,6 @@ struct LatchedSnap {
     layer: String,
     point: Point,
     contact: RouteContact,
-    pad: Option<(String, String)>,
 }
 
 /// Independent route tool, sizes and track/via selection for one board view, never saved in files.
@@ -1104,6 +1144,52 @@ impl State {
     pub(super) fn route_contact(&self) -> Option<&RouteContact> {
         self.draft.as_ref()?.contact.as_ref()
     }
+
+    /// Whether `paint_draft` will paint the active route draft for `response` on this frame,
+    /// including when hovering the status-bar Place next section button deliberately keeps the
+    /// draft visible while the pointer is outside the canvas.
+    pub(super) fn route_draft_visible(&self, response: &Response) -> bool {
+        self.draft.is_some() && !self.pair.tool && !self.via_tool && (draft_pointer(response).is_some() || self.next_section_hovered)
+    }
+
+    /// Current live route preview geometry for recomputing the routed net's MST ratsnest while
+    /// routing. A blocked guide contributes neither a tail nor a pending via. With no fixed
+    /// segment behind it, leave the accepted tree in place.
+    pub(super) fn live_route_preview(&self) -> Option<pcbcraft_engine::board::ratsnest::RoutePreview> {
+        let draft = self.draft.as_ref()?;
+        let route = if self.planning.guide_only(draft, self.width_nm) {
+            if draft.points.len() < 2 {
+                return None;
+            }
+            DisplayedRoute {
+                start: &draft.start,
+                path: draft.points.clone(),
+                changes: draft.changes.clone(),
+                widths: draft.segment_widths.clone(),
+                width: self.width_nm,
+            }
+        } else {
+            draft.displayed_route(&self.planning, self.width_nm)
+        };
+        let tip = *route.path.last()?;
+        let layers = route.layers();
+        let segments = route
+            .path
+            .windows(2)
+            .enumerate()
+            .filter_map(|(i, ends)| {
+                let layer = Uuid::try_parse(layers.get(i)?).ok()?;
+                Some((layer, ends[0], ends[1], route.width_at(i)))
+            })
+            .collect();
+        let vias = route.changes.iter().filter_map(|(at, _)| route.path.get(*at).copied().map(|pos| (pos, self.via_diameter_nm))).collect();
+        let tip_layer = Uuid::try_parse(&draft.layer).ok();
+        let mut preview = pcbcraft_engine::board::ratsnest::RoutePreview { segments, arcs: Vec::new(), vias, tip, tip_layer };
+        if let Some(radius) = self.corner_radius.requested() {
+            preview.round_corners(radius, self.known_corners(&route.path));
+        }
+        Some(preview)
+    }
     /// Whether a tool, unfinished route or accepted pending commit owns canvas input.
     pub(super) fn busy(&self) -> bool {
         self.radius.active
@@ -1181,13 +1267,8 @@ impl State {
         rect: Rect,
         layer: &str,
     ) -> (Point, Option<RouteContact>) {
-        let snapped = self.snap_route_target(
-            SnapResult { point: candidate.0, contact: candidate.1, pad: None, mid_segment: false },
-            pointer,
-            camera,
-            rect,
-            layer,
-        );
+        let snapped =
+            self.snap_route_target(SnapResult { point: candidate.0, contact: candidate.1, mid_segment: false }, pointer, camera, rect, layer);
         (snapped.point, snapped.contact)
     }
 
@@ -1196,16 +1277,11 @@ impl State {
             && latched.layer == layer
             && camera.screen(latched.point, rect).distance(pointer) <= SNAP_PX * 1.5
         {
-            return SnapResult { point: latched.point, contact: Some(latched.contact.clone()), pad: latched.pad.clone(), mid_segment: false };
+            return SnapResult { point: latched.point, contact: Some(latched.contact.clone()), mid_segment: false };
         }
         self.snap = (!candidate.mid_segment)
             .then(|| {
-                candidate.contact.as_ref().map(|contact| LatchedSnap {
-                    layer: layer.to_owned(),
-                    point: candidate.point,
-                    contact: contact.clone(),
-                    pad: candidate.pad.clone(),
-                })
+                candidate.contact.as_ref().map(|contact| LatchedSnap { layer: layer.to_owned(), point: candidate.point, contact: contact.clone() })
             })
             .flatten();
         candidate
@@ -1383,7 +1459,6 @@ fn grid_target(pointer: Pos2, camera: &Camera, rect: Rect, snap_to_grid: bool) -
 struct SnapResult {
     point: Point,
     contact: Option<RouteContact>,
-    pad: Option<(String, String)>,
     mid_segment: bool,
 }
 
@@ -1407,19 +1482,19 @@ fn route_target(
     let layer = Uuid::try_parse(layer).ok();
     let free = camera.unsnapped(pointer, rect);
     let pads = view.footprints().flat_map(|footprint| {
-        let footprint_id = footprint.id.clone();
         footprint.pads.into_iter().filter_map(move |pad| {
             let land = pad.copper_land_on(layer?)?;
             let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
             let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
             let center = pad.contact_on(layer?)?;
             let distance = camera.screen(center, rect).distance(pointer);
-            (over || distance <= SNAP_PX).then_some((
-                if over { 0. } else { distance },
-                center,
-                RouteContact::Pad(pad.net),
-                Some((footprint_id.clone(), pad.number)),
-            ))
+            (over || distance <= SNAP_PX).then(|| {
+                (
+                    if over { 0. } else { distance },
+                    center,
+                    RouteContact::Pad { net: pad.net, membership: pad.net_membership, footprint: footprint.id.clone(), number: pad.number },
+                )
+            })
         })
     });
     let tracks = view.tracks().iter().filter(|track| Some(track.layer) == layer);
@@ -1431,16 +1506,16 @@ fn route_target(
         .chain(view.vias().iter().map(|via| (via.at, via.id)))
         .filter_map(|(point, id)| {
             let distance = camera.screen(point, rect).distance(pointer);
-            (distance <= SNAP_PX).then_some((distance, point, RouteContact::Copper(id), None))
+            (distance <= SNAP_PX).then_some((distance, point, RouteContact::Copper(id)))
         });
     // Filter before ranking or latching: an ineligible endpoint must not mask a body hit.
-    let eligible = pads.chain(ends).filter(|(_, _, contact, pad)| {
+    let eligible = pads.chain(ends).filter(|(_, _, contact)| {
         let Some(active) = active_net.filter(|net| !starting && net.identified()) else { return true };
-        let other = RouteNet::from_contact(Some(contact), pad.as_ref(), connectivity);
+        let other = RouteNet::from_contact(Some(contact), connectivity);
         !other.identified() || active.matches_net(other.net_id, other.membership, other.name.as_ref(), other.island)
     });
-    if let Some((_, point, contact, pad)) = eligible.min_by(|a, b| a.0.total_cmp(&b.0)) {
-        return SnapResult { point, contact: Some(contact), pad, mid_segment: false };
+    if let Some((_, point, contact)) = eligible.min_by(|a, b| a.0.total_cmp(&b.0)) {
+        return SnapResult { point, contact: Some(contact), mid_segment: false };
     }
     let body_match = if starting {
         tracks.rev().find(|track| hit(pointer, camera, rect, track))
@@ -1479,9 +1554,9 @@ fn route_target(
             let at = |a: i64, b: i64| a + ((b - a) as f64 * along).round() as i64;
             Point { x_nm: at(track.start.x_nm, track.end.x_nm), y_nm: at(track.start.y_nm, track.end.y_nm) }
         };
-        return SnapResult { point, contact: Some(RouteContact::Copper(track.id)), pad: None, mid_segment: true };
+        return SnapResult { point, contact: Some(RouteContact::Copper(track.id)), mid_segment: true };
     }
-    SnapResult { point: grid_target(pointer, camera, rect, snap_to_grid), contact: None, pad: None, mid_segment: false }
+    SnapResult { point: grid_target(pointer, camera, rect, snap_to_grid), contact: None, mid_segment: false }
 }
 
 /// The KiCad-style two-leg posture from `a` to `b`: one straight run along the major axis and one
@@ -2248,7 +2323,7 @@ pub(super) fn interact(
                 && draft.points.last() != Some(&at)
             {
                 if draft.route_net.net_id.is_none() && snapped.contact.is_some() {
-                    let end_net = RouteNet::from_contact(snapped.contact.as_ref(), snapped.pad.as_ref(), connectivity);
+                    let end_net = RouteNet::from_contact(snapped.contact.as_ref(), connectivity);
                     if end_net.net_id.is_some() || end_net.membership.is_some() || end_net.name.is_some() {
                         draft.route_net = end_net;
                     }
@@ -2297,18 +2372,18 @@ pub(super) fn interact(
         let active_net = state.draft.as_ref().map(|d| d.route_net.clone());
         let candidate = route_target(pointer, camera, rect, view, layer, snap_to_grid, state.draft.is_none(), active_net.as_ref(), connectivity);
         let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer);
-        let (at, contact, pad) = (snapped.point, snapped.contact, snapped.pad);
+        let (at, contact) = (snapped.point, snapped.contact);
         match state.draft.take() {
             None => match state.new_draft(view, source, layer, at, contact) {
                 Ok(mut draft) => {
-                    draft.route_net = RouteNet::from_contact(draft.contact.as_ref(), pad.as_ref(), connectivity);
+                    draft.route_net = RouteNet::from_contact(draft.contact.as_ref(), connectivity);
                     state.draft = Some(draft);
                 }
                 Err(error) => out.error = Some(error),
             },
             Some(mut draft) => {
                 if draft.route_net.net_id.is_none() && contact.is_some() {
-                    let end_net = RouteNet::from_contact(contact.as_ref(), pad.as_ref(), connectivity);
+                    let end_net = RouteNet::from_contact(contact.as_ref(), connectivity);
                     if end_net.net_id.is_some() || end_net.membership.is_some() || end_net.name.is_some() {
                         draft.route_net = end_net;
                     }
@@ -3325,7 +3400,7 @@ pub(super) fn prepare_preview(
             let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
             let candidate = route_target(pointer, camera, rect, view, &layer, snap_to_grid, false, Some(&active_net), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer);
-            hover_net_id = RouteNet::from_contact(snapped.contact.as_ref(), snapped.pad.as_ref(), connectivity).net_id;
+            hover_net_id = RouteNet::from_contact(snapped.contact.as_ref(), connectivity).net_id;
             let at = snapped.point;
             state.preview_target = Some((at, snapped.contact.is_some()));
             state.last_preview = Some((at, snapped.contact.is_some()));
@@ -3343,17 +3418,8 @@ pub(super) fn prepare_preview(
             }
             return;
         };
-        let mut changes = draft.changes.clone();
-        if let Some(next) = state.planning.via_layer()
-            && path.len() > 1
-        {
-            let at = path.len() - 1;
-            if !changes.iter().any(|(existing, _)| *existing == at) {
-                changes.push((at, next.to_owned()));
-            }
-        }
-        // Queue the exact geometry already resolved for painting; do not project every pad
-        // a second time merely to prepare the same pointer request.
+        // Validation targets the current request even when the painter retains an older tail.
+        let changes = draft.changes_for_path(path.len(), state.planning.via_layer());
         if let Some(plan) = state.planning.current_plan()
             && (2..=MAX_PATH_POINTS).contains(&path.len())
             && Some(draft.layer.as_str()) == active
@@ -3528,6 +3594,11 @@ fn paint_draft_groups(
     paint_copper_group(painter, groups.fixed_segments, &groups.fixed_vias);
 }
 
+/// Active canvas pointer driving route-draft visibility, anchored while a context menu is open.
+fn draft_pointer(response: &Response) -> Option<Pos2> {
+    menu_anchor(response).or_else(|| response.hover_pos()).filter(|point| response.rect.contains(*point))
+}
+
 /// Preview routing or standalone via placement while the tool owns the hovered canvas. Routing
 /// replaces the system pointer with a live crosshair and marks the target used by the route leg.
 /// While the menu is open the preview stays at its opening point and the system pointer returns.
@@ -3566,7 +3637,7 @@ pub(super) fn paint_draft(
     }
     let rect = response.rect;
     let menu_anchor = menu_anchor(response);
-    let pointer = menu_anchor.or_else(|| response.hover_pos()).filter(|point| rect.contains(*point));
+    let pointer = draft_pointer(response);
     if state.via_tool {
         let Some(pointer) = pointer else { return };
         let at = camera.screen(copper_target(pointer, camera, rect, view), rect);
@@ -3582,7 +3653,7 @@ pub(super) fn paint_draft(
         pcbcraft_chrome::board::drawing_target(painter, at);
         return;
     }
-    if pointer.is_none() && !(state.draft.is_some() && state.next_section_hovered) {
+    if pointer.is_none() && !state.route_draft_visible(response) {
         return;
     }
     let Some(layer) = state.draft.as_ref().map(|draft| draft.layer.as_str()).or(active.filter(|_| state.tool)) else { return };
@@ -3598,29 +3669,19 @@ pub(super) fn paint_draft(
         (pointer, at, contacted)
     });
     if let Some(draft) = &state.draft {
-        let (path, widths) = state.planning.preview(draft, state.width_nm);
-        let mut changes = draft.changes.clone();
-        if let Some(next) = state.planning.via_layer()
-            && path.len() > 1
-        {
-            let at = path.len() - 1;
-            if !changes.iter().any(|(existing, _)| *existing == at) {
-                changes.push((at, next.to_owned()));
-            }
-        }
-        let layers = segment_layers(&draft.start, &changes, path.len());
-        let rounded = state
-            .corner_radius
-            .requested()
-            .map(|_| state.rounded(&path, &layers, widths.as_deref(), 250_000. / f64::from(width_px(camera, rect, 1_000_000).max(0.001))));
+        let route = draft.displayed_route(&state.planning, state.width_nm);
+        let layers = route.layers();
+        let rounded = state.corner_radius.requested().map(|_| {
+            state.rounded(&route.path, &layers, route.widths.as_deref(), 250_000. / f64::from(width_px(camera, rect, 1_000_000).max(0.001)))
+        });
         let lines = rounded.as_ref().map(|rounded| {
             move |part: std::ops::Range<usize>| -> Vec<(usize, Vec<Pos2>)> {
                 let screen = |line: Vec<Point>| line.into_iter().map(|at| camera.screen(at, rect)).collect();
                 rounded.lines(part).into_iter().map(|(first, line)| (first, screen(line))).collect()
             }
         });
-        let path: Vec<_> = path.into_iter().map(|point| camera.screen(point, rect)).collect();
-        let width_at = |i: usize| width_px(camera, rect, widths.as_ref().map_or(state.width_nm, |widths| widths[i]));
+        let path: Vec<_> = route.path.iter().map(|&point| camera.screen(point, rect)).collect();
+        let width_at = |i: usize| width_px(camera, rect, route.width_at(i));
         let clearance = width_px(camera, rect, draft.clearance_nm);
         let via_width = width_px(camera, rect, state.via_diameter_nm);
         let via_drill = width_px(camera, rect, state.via_drill_nm);
@@ -3630,7 +3691,7 @@ pub(super) fn paint_draft(
             painter,
             (&path, lines),
             &layers,
-            &changes,
+            &route.changes,
             draft.points.len(),
             width_at,
             clearance,
@@ -3760,7 +3821,7 @@ mod tests {
         let center = camera.screen(land.center, rect);
         assert!(matches!(
             route_target(center, &camera, rect, view, &layer.to_string(), false, false, None, None).contact,
-            Some(RouteContact::Pad(_))
+            Some(RouteContact::Pad { .. })
         ));
     }
 
@@ -3773,12 +3834,13 @@ mod tests {
         let b = Point { x_nm: 1_000_000, y_nm: 0 };
         let at = camera.screen(a, rect);
         let mut state = State::default();
-        state.snap_target((a, Some(RouteContact::Pad(Some("Net A".into())))), at, &camera, rect, "front");
+        let pad = |net| Some(RouteContact::Pad { net, membership: None, footprint: "footprint-1".into(), number: "1".into() });
+        state.snap_target((a, pad(Some("Net A".into()))), at, &camera, rect, "front");
         assert_eq!(state.snap_target((b, None), at + egui::vec2(10., 0.), &camera, rect, "front").0, a);
         assert_eq!(state.snap_target((b, None), at + egui::vec2(13., 0.), &camera, rect, "front").0, b);
-        state.snap_target((a, Some(RouteContact::Pad(None))), at, &camera, rect, "front");
+        state.snap_target((a, pad(None)), at, &camera, rect, "front");
         assert_eq!(state.snap_target((b, None), at, &camera, rect, "back").0, b);
-        state.snap_target((a, Some(RouteContact::Pad(None))), at, &camera, rect, "front");
+        state.snap_target((a, pad(None)), at, &camera, rect, "front");
         state.escape();
         assert_eq!(state.snap_target((b, None), at, &camera, rect, "front").0, b);
         let mut session = pcbcraft_engine::Session::default();
@@ -3786,7 +3848,7 @@ mod tests {
         let mut view = crate::editor_view::EditorView::new(crate::editor_view::ViewId(10));
         view.bind_opened_project(&session);
         state.sync_snap_source(view.input(&session));
-        state.snap_target((a, Some(RouteContact::Pad(None))), at, &camera, rect, "front");
+        state.snap_target((a, pad(None)), at, &camera, rect, "front");
         session.apply("project.rename", &json!({"name":"Changed while hovering"})).unwrap();
         state.sync_snap_source(view.input(&session));
         assert_eq!(state.snap_target((b, None), at, &camera, rect, "front").0, b);

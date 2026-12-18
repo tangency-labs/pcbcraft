@@ -1525,7 +1525,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         check_project_field(&incoming_format, "differential pairs", pair_format, stored_registry.is_some_and(crate::nets::Registry::has_pairs))?;
     }
     // The project envelope versions authored net and class intent, including fields nested
-    // inside the project-owned net-classes/1 catalog. Older projects cannot carry them.
+    // inside the project-owned net-class catalog. Older projects cannot carry them.
     let net_intent = stored_registry.is_some_and(crate::nets::Registry::has_authored_intent);
     let class_intent = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_authored_intent);
     if !current_format && (net_intent || class_intent) {
@@ -3341,6 +3341,18 @@ pub fn encode_documents(project: Arc<Project>) -> Result<Documents, String> {
     }
 }
 
+/// Preflight the native folder writer's exact limits on an already validated edit candidate.
+/// Reuses an exact retained net-records proof instead of revalidating unchanged net records,
+/// while falling back to full registry validation when no proof is present.
+pub(crate) fn check_documents_size(project: Arc<Project>) -> Result<(), String> {
+    let mut encoder = DocumentsEncoder::size_preflight(project);
+    loop {
+        if encoder.step(256)?.is_some() {
+            return Ok(());
+        }
+    }
+}
+
 /// Native capacity available to pair rows in one already encodable folder representation.
 /// Changing whether there are pairs changes the native headers and requires a fresh probe.
 #[derive(Clone, Copy, Debug)]
@@ -3370,7 +3382,7 @@ impl PairDocumentProbe {
         let home = project.instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
         let has_pairs = project.net_registry.has_pairs();
         let mut encoder = DocumentsEncoder::new(project);
-        encoder.pair_capacity_only = true;
+        encoder.registry_check = RegistryCheck::RequireProof;
         Self { home, has_pairs, row_bytes, encoder, finished: None }
     }
 
@@ -3463,6 +3475,25 @@ struct ProjectHeaderFacts {
     marker_count: usize,
 }
 
+/// How `DocumentsEncoder` validates the net registry before writing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistryCheck {
+    /// Ordinary Save always runs full metered net-registry validation.
+    Full,
+    /// Pair capacity probes require an exact retained records proof and refuse unproven inputs.
+    RequireProof,
+    /// Preflight size checks for already-validated edits reuse an exact retained records proof
+    /// and fall back to full validation when no proof is present.
+    ReuseProof,
+}
+
+impl RegistryCheck {
+    /// Whether this preflight may reuse an exact retained net-records proof instead of revalidating.
+    fn reuses_proof(self, project: &Project) -> bool {
+        self == Self::ReuseProof && !project.net_registry.records.is_empty() && project.net_registry.require_records_proof(project).is_ok()
+    }
+}
+
 /// Incremental split-document writer. Each step bounds work by editable records so browser
 /// downloads can yield between frames, without constructing a legacy monolithic document.
 pub struct DocumentsEncoder {
@@ -3475,6 +3506,8 @@ pub struct DocumentsEncoder {
     bytes: Vec<u8>,
     work_done: usize,
     folder_bytes: usize,
+    /// Size preflights keep asset paths for counting but borrow their bytes from the snapshot.
+    borrow_assets: bool,
     document_cursor: Option<String>,
     phase: u8,
     sheet_cursor: usize,
@@ -3489,7 +3522,7 @@ pub struct DocumentsEncoder {
     membership_index: usize,
     use_compact_memberships: bool,
     size_limit_exceeded: bool,
-    pair_capacity_only: bool,
+    registry_check: RegistryCheck,
     header: ProjectHeaderFacts,
     sheet_has_parent_pin: bool,
     sheet_wire_index: BTreeMap<u64, usize>,
@@ -3533,6 +3566,7 @@ impl DocumentsEncoder {
             bytes: Vec::new(),
             work_done: 0,
             folder_bytes: 0,
+            borrow_assets: false,
             document_cursor: None,
             phase: 26,
             sheet_cursor: 0,
@@ -3547,7 +3581,7 @@ impl DocumentsEncoder {
             membership_index: 0,
             use_compact_memberships,
             size_limit_exceeded: false,
-            pair_capacity_only: false,
+            registry_check: RegistryCheck::Full,
             header: ProjectHeaderFacts::default(),
             sheet_has_parent_pin: false,
             sheet_wire_index: BTreeMap::new(),
@@ -3565,6 +3599,10 @@ impl DocumentsEncoder {
         }
     }
 
+    fn size_preflight(project: Arc<Project>) -> Self {
+        Self { registry_check: RegistryCheck::ReuseProof, borrow_assets: true, ..Self::new(project) }
+    }
+
     /// Advance at most `records` row, nested-row or phase-transition units. The board header
     /// includes its independently bounded stackup; large accepted nets and history lists yield
     /// between their members rather than counting their entire collection as a single unit.
@@ -3575,11 +3613,13 @@ impl DocumentsEncoder {
         match self.step_records(records, MAX_DOCUMENT_BYTES) {
             Err(_) if self.size_limit_exceeded && !self.use_compact_memberships && !self.project.part_group_memberships.is_empty() => {
                 let project = self.project.clone();
-                let pair_capacity_only = self.pair_capacity_only;
+                let registry_check = self.registry_check;
+                let borrow_assets = self.borrow_assets;
                 let work_done = self.work_done;
                 *self = Self::new(project);
                 self.work_done = work_done;
-                self.pair_capacity_only = pair_capacity_only;
+                self.registry_check = registry_check;
+                self.borrow_assets = borrow_assets;
                 self.use_compact_memberships = true;
                 Ok(None)
             }
@@ -3730,7 +3770,11 @@ impl DocumentsEncoder {
                 36 => {
                     let p = &self.project;
                     if self.profile_validation.step(&p.assembly_profiles, &p.board.assembly_profiles)? {
-                        if !self.pair_capacity_only && p.has_sheet_occurrences() && !p.net_registry.records.is_empty() {
+                        if self.registry_check != RegistryCheck::RequireProof
+                            && !self.registry_check.reuses_proof(p)
+                            && p.has_sheet_occurrences()
+                            && !p.net_registry.records.is_empty()
+                        {
                             let records = p.occurrence_instances();
                             Project::clone(p).install_sheet_instances(records.clone())?;
                             self.instance_records = Some(records);
@@ -3759,11 +3803,11 @@ impl DocumentsEncoder {
                         let records = p.occurrence_instances();
                         Project::clone(p).install_sheet_instances(records.clone())?;
                         self.instance_records = Some(records);
-                        if self.pair_capacity_only {
+                        if self.registry_check == RegistryCheck::RequireProof {
                             // The pair job already checked its relationship rows and registry size in batches.
                             // The immutable records proof replaces a second topology/intent validation.
                             p.net_registry.require_records_proof(p)?;
-                        } else if !p.net_registry.records.is_empty() || p.net_registry.has_pairs() {
+                        } else if !self.registry_check.reuses_proof(p) && (!p.net_registry.records.is_empty() || p.net_registry.has_pairs()) {
                             // Validate a registry adopted by this save in metered steps; phase 39 returns here.
                             self.phase = 39;
                             continue;
@@ -3848,8 +3892,7 @@ impl DocumentsEncoder {
                     writeln!(self.bytes, "  \"boards\": {},", json(&records)?).map_err(|e| e.to_string())?;
                     if has_classes {
                         // At most 256 bounded definitions, each on its own line for Git diffs.
-                        // The oldest catalog format that expresses the classes: format 2 only
-                        // when a class carries thermal settings.
+                        // The oldest catalog format that expresses the clearances and thermal settings.
                         let format = p.net_classes.content_format();
                         writeln!(self.bytes, "  \"net_classes\": {{\n    \"format\": \"{format}\",\n    \"definitions\": [")
                             .map_err(|e| e.to_string())?;
@@ -4440,7 +4483,8 @@ impl DocumentsEncoder {
                             || self.footprint_steps.contains(path)
                             || embedded.contains(&(path.clone(), bytes.len()))
                         {
-                            self.documents.insert(path.clone(), bytes.to_vec());
+                            let payload = if self.borrow_assets { Vec::new() } else { bytes.to_vec() };
+                            self.documents.insert(path.clone(), payload);
                         }
                         self.document_cursor = Some(path.clone());
                     } else {
@@ -4454,6 +4498,8 @@ impl DocumentsEncoder {
                         |path| self.documents.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
                     );
                     if let Some((path, bytes)) = next {
+                        // Resolve placeholders for both the folder total and per-entry validation.
+                        let bytes = if self.borrow_assets && bytes.is_empty() { self.project.asset_payload(path).unwrap_or(bytes) } else { bytes };
                         if self.phase == 32 {
                             if !super::assets::is_model_asset_path(path) {
                                 self.folder_bytes += bytes.len();
@@ -6032,6 +6078,41 @@ mod tests {
     use super::DocumentsEncoder;
     use crate::{Session, board::update::INITIALIZE_BASELINE};
     use serde_json::json;
+
+    #[test]
+    fn size_preflight_borrows_retained_assets_and_counts_their_actual_sizes() {
+        use std::sync::Arc;
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let mut snapshot = session.snapshot().unwrap();
+        let assets = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).asset_payloads);
+        let (ordinary, _) = crate::persistence::assets::store(assets, vec![1, 2, 3]).unwrap();
+        let model = |digit: &str| format!("assets/{}.step", digit.repeat(64));
+        for digit in ["a", "b", "c"] {
+            assets.insert(model(digit), Arc::from([4, 5]));
+        }
+        let at_assets = |mut encoder: DocumentsEncoder| {
+            encoder.phase = super::ASSET_PAYLOADS;
+            encoder.footprint_steps.insert(model("a"));
+            encoder.embedded_models = Some([(model("b"), 2)].into());
+            encoder
+        };
+        let mut save = at_assets(DocumentsEncoder::new(snapshot.clone()));
+        let saved = save.step(32).unwrap().unwrap();
+        let mut probe = at_assets(DocumentsEncoder::size_preflight(snapshot.clone()));
+        let counted = probe.step(32).unwrap().unwrap();
+        assert!(counted.keys().eq(saved.keys()));
+        assert_eq!(counted.len(), 3);
+        assert!(!counted.contains_key(&model("c")));
+        assert!(counted.values().all(Vec::is_empty));
+        assert_eq!(probe.folder_bytes, saved[&ordinary].len());
+        assert_eq!(probe.folder_bytes, save.folder_bytes);
+
+        let mut over = at_assets(DocumentsEncoder::size_preflight(snapshot));
+        over.folder_bytes = super::MAX_DOCUMENTS_BYTES - 2;
+        assert_eq!(over.step(32).unwrap_err(), "project exceeds the document count or total size limit");
+    }
 
     /// The first embedded write counts against the board limit before phase 34 finishes.
     #[test]

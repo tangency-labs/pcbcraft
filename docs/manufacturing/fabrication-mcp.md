@@ -131,6 +131,53 @@ support byte checks. Source identity and design-check freshness are reported in
 `fabrication.run` for saved `recipe` runs and remain unavailable on default or
 inline-`configuration` runs. See [desktop/browser publication limits](../editor-guide.md).
 
+## Inspect a pad's openings
+
+Call `pcb.inspect_pad_openings` with `target: {"footprint":"footprint-1","pad":"1"}`
+(using the IDs from board inspection), `side: "front"` or `"back"`, and `board`
+when needed. The command requires a board setup but does not require a
+manufacturable outline or generate files. It works in read-only sessions without
+changing the revision or undo history, and uses the same opening resolver as
+Gerber fabrication output.
+
+`openings.mask` and `openings.paste` each report:
+
+- `mode`: `"windows"` (2–64 separate paste openings), `"shape"` (explicit single
+  shape override), `"omitted"` (explicitly omitted or closed to empty by a negative
+  process margin/ratio), `"expansion"` (derived from nonzero process mask/paste
+  margin or paste ratio), `"default"` (unexpanded copper-derived default), or
+  `null` when not applicable on that side or for that output kind.
+- `source`: `"board_override"` (from `Footprint.pad_overrides`), `"pad_stack"`
+  (from `RectPad.pad_stack`), `"pad_process"` (from `RectPad.process`),
+  `"footprint_process"` (inherited from `FootprintDefinition.process`), `"default"`
+  (0 nm copper-derived default), or `null` when not applicable. Removing a
+  library omission, shape or window pattern on the board also counts as
+  `"board_override"`, even when the resulting mode is `"default"`.
+- `openings`: an ordered array of resolved opening objects (`[]` when omitted,
+  closed, or not applicable; 1 element for single openings; 2–64 elements for
+  windowed paste), each with `shape` (including variant metadata for polygon and
+  analytic shapes), `center`, `width_nm`, `height_nm`, `corner_radius_nm`, and
+  `bounds` in board nanometers. Analytic openings also include `boundaries`
+  in placed board coordinates, one `outer` loop and an array of `holes` per
+  region. Each edge runs from its `[x,y]` `start_nm` to the next start (wrapping
+  to the first). Arcs also give `center_nm`, `radius_nm` and signed `sweep_rad`
+  (positive counterclockwise).
+- `area_nm2`: integer total opening area in square nanometers (`0` when `openings`
+  is empty; sum of window areas for `"windows"`).
+
+`openings.paste_coverage_ppm` reports paste opening area as integer parts per
+million of the resolved copper land area on that side (`1_000_000` is 100%,
+uncapped for positive expansion, `0` when paste is omitted or closed, and `null`
+when paste does not apply or no copper land exists on that side). Connected
+pad-owned copper artwork counts toward the land area without enlarging inherited
+openings. Ratios above the unsigned 64-bit range use an exact decimal string
+in an object, e.g. `{"status":"overflow","decimal":"25000000000000000000"}`.
+On a copperless side, explicit openings retain their mode and source; empty
+outputs (including explicit omissions) have both fields `null`. Areas use exact
+analytic contours across all pad shapes before rounding, and reflect pad-derived
+openings before Gerber grid quantization; separate authored mask/paste artwork is
+not included.
+
 ## Review a fabrication ZIP
 
 [![Manufacturing workspace showing the LED flasher archive's verified layers, preflight, and drill counts.](../book/images/manufacturing-review.png)](../book/images/manufacturing-review.png)

@@ -392,8 +392,9 @@ impl PcbApp {
             target: Some(target),
             active_layer: view.board.active_layer.clone(),
             hidden_layers: view.board.hidden_layers.clone(),
-            // Previews draw the same airwires the view does, per-net filter included.
+            // Previews draw the same airwires the view does, per-net and per-class filters included.
             ratsnest_nets: view.board.ratsnest_nets.clone(),
+            ratsnest_classes: view.board.ratsnest_classes.clone(),
             selection: items.footprints,
             ..Default::default()
         };
