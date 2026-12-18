@@ -343,6 +343,111 @@ fn selective_apply_skips_blocked_connection_group_and_keeps_pending_intent() {
     assert_eq!(residual["changes"]["added_nets"].as_array().unwrap().len(), 1);
 }
 
+/// A blocked preview applies only its unblocked changes when Preview or Apply names
+/// `exclude_changes`, even as `[]`. Omitted on both calls, Apply refuses and changes nothing.
+/// Apply reports whether the board is complete and how many changes remain.
+#[test]
+fn blocked_preview_needs_exclude_changes_on_preview_or_apply_for_a_partial_update() {
+    let package = crate::board::definition::basic_components("resistor-0402").unwrap();
+    for (on_preview, on_apply) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut session = initialized();
+        let blocked = stage_parts(&mut session, 1, false)[0];
+        let ready = stage_parts(&mut session, 2, true);
+        let revision = session.revision();
+        let mut params = json!({"expected_revision":revision});
+        if on_preview {
+            params["exclude_changes"] = json!([]);
+        }
+        let report = session.execute(PREVIEW_UPDATE, &params).unwrap()["board_update_preview"].clone();
+        assert_eq!(report["can_apply"], false);
+        assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":blocked}]));
+        let choices = report["change_choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0]["blocked_by"], blocked);
+        assert!(choices[1]["blocked_by"].is_null() && choices[2]["blocked_by"].is_null());
+
+        let mut apply = json!({"plan_token":report["plan_token"],"expected_revision":revision});
+        if on_apply {
+            apply["exclude_changes"] = json!([]);
+        }
+        if !on_preview && !on_apply {
+            let before = encode_documents(session.snapshot().unwrap()).unwrap();
+            let snapshot = session.snapshot().unwrap();
+            for inspect in [true, false] {
+                let refusal = if inspect {
+                    session.execute(APPLY_UPDATE, &apply).unwrap_err()
+                } else {
+                    session.execute_without_inspection(APPLY_UPDATE, &apply).unwrap_err()
+                };
+                assert!(matches!(refusal, CommandError::Unavailable(_)), "{refusal:?}");
+                let message = refusal.to_string();
+                assert!(message.contains("package blockers") && message.contains("exclude_changes"), "{message}");
+                assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+                assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+                assert_eq!(session.revision(), revision);
+                assert_eq!(session.board_update_report().unwrap(), report);
+            }
+            // The refusal keeps the token, so the caller can still opt in with an empty list.
+            apply["exclude_changes"] = json!([]);
+        }
+        let reply = session.execute(APPLY_UPDATE, &apply).unwrap();
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(reply["revision"], revision + 1);
+        assert_eq!(reply["board_update_result"], json!({"complete":false,"remaining_changes":1}));
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert!(!baseline.components.contains_key(&blocked));
+        assert!(ready.iter().all(|id| baseline.components.contains_key(id)));
+        let residual = plan(&mut session);
+        assert_eq!(residual["changes"]["components"], json!([{"kind":"added","component":blocked}]));
+        assert_eq!(residual["change_choices"].as_array().unwrap().len(), 1);
+
+        // Once the blocker is resolved, a token-only Apply completes the update.
+        edit(
+            &mut session,
+            ASSIGN_FOOTPRINT,
+            json!({"component":format!("component-{blocked}"),"library":package.library,
+                "definition":package.id,"definition_revision":package.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        let ready = plan(&mut session);
+        assert_eq!(ready["can_apply"], true);
+        let params = json!({"plan_token":ready["plan_token"],"expected_revision":session.revision()});
+        let reply = session.execute_without_inspection(APPLY_UPDATE, &params).unwrap();
+        assert_eq!(reply["revision"], session.revision());
+        assert_eq!(reply["board_update_result"], json!({"complete":true,"remaining_changes":0}));
+        assert!(plan(&mut session)["change_choices"].as_array().unwrap().is_empty());
+    }
+}
+
+/// Exclusions bound to the preview token stay deferred whether Apply omits the list,
+/// passes `[]` or defers more; the reply counts every change left pending.
+#[test]
+fn blocked_preview_keeps_token_exclusions_and_reports_remaining_changes() {
+    for apply_list in [None, Some(false), Some(true)] {
+        let mut session = initialized();
+        let blocked = stage_parts(&mut session, 1, false)[0];
+        let ready = stage_parts(&mut session, 3, true);
+        let full = plan(&mut session);
+        let (deferred, more) = (full["change_choices"][1]["id"].clone(), full["change_choices"][2]["id"].clone());
+        let revision = session.revision();
+        let subset = session.execute(PREVIEW_UPDATE, &json!({"expected_revision":revision,"exclude_changes":[deferred]})).unwrap();
+        let mut apply = json!({"plan_token":subset["board_update_preview"]["plan_token"],"expected_revision":revision});
+        if let Some(narrow) = apply_list {
+            apply["exclude_changes"] = if narrow { json!([more]) } else { json!([]) };
+        }
+        let reply = session.execute_without_inspection(APPLY_UPDATE, &apply).unwrap();
+        let narrowed = apply_list == Some(true);
+        let remaining = if narrowed { 3 } else { 2 };
+        assert_eq!(reply["revision"], revision + 1);
+        assert_eq!(reply["board_update_result"], json!({"complete":false,"remaining_changes":remaining}));
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        assert!(!baseline.components.contains_key(&blocked));
+        assert!(!baseline.components.contains_key(&ready[0]));
+        assert_eq!(baseline.components.contains_key(&ready[1]), !narrowed);
+        assert!(baseline.components.contains_key(&ready[2]));
+        assert_eq!(plan(&mut session)["change_choices"].as_array().unwrap().len(), remaining);
+    }
+}
+
 /// Build a large, valid board input without incurring thousands of fixture-only edit heals.
 fn large_board(component_count: usize) -> Session {
     let mut session = super::super::tests::fixture();
@@ -509,10 +614,14 @@ fn selective_apply_protects_locked_footprint_and_accepts_independent_change() {
     let report = plan(&mut session);
     assert_eq!(report["changes"]["blockers"], json!([{"kind":"missing_package","component":missing}]));
     let revision = session.revision();
-    let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
-    assert!(matches!(&refusal, CommandError::InvalidParams(message) if message.contains(&format!("footprint-{id}"))), "{refusal}");
-    assert_eq!(session.revision(), revision);
     let before = session.snapshot().unwrap();
+    // Without exclude_changes on either call, the missing package keeps the update all-or-nothing.
+    let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
+    assert!(matches!(refusal, CommandError::Unavailable(_)), "{refusal:?}");
+    let message = refusal.to_string();
+    assert!(message.contains("package blockers") && message.contains("exclude_changes"), "{message}");
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
     let params = json!({"plan_token":report["plan_token"],"expected_revision":revision,"exclude_changes":[]});
     let refusal = session.apply(APPLY_UPDATE, &params).unwrap_err();
     assert!(matches!(&refusal, CommandError::InvalidParams(message) if message.contains(&format!("footprint-{id}"))), "{refusal}");
@@ -630,7 +739,19 @@ fn selective_apply_respects_pad_overrides_on_package_replacement() {
     assert_eq!(report["change_choices"][replacement]["blocked_by"], target_component);
 
     let revision = session.revision();
-    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"]}));
+    let footprint = format!("footprint-{target_id}");
+    let pad = format!("pad {pad_number}");
+    // A token-only Apply of a blocked preview keeps the existing all-or-nothing refusal.
+    let unchanged = session.snapshot().unwrap();
+    let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
+    assert!(matches!(refusal, CommandError::Unavailable(_)), "{refusal:?}");
+    let message = refusal.to_string();
+    assert!(message.contains(&footprint) && message.contains(&pad) && message.contains("exclude_changes"), "{message}");
+    assert!(Arc::ptr_eq(&unchanged, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(session.board_update_report().unwrap(), report);
+    // An explicit empty list opts in to the unblocked addition with the same token.
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":report["plan_token"],"exclude_changes":[]}));
     assert_eq!(session.revision(), revision + 1);
 
     let project = session.project().unwrap();
@@ -643,8 +764,6 @@ fn selective_apply_respects_pad_overrides_on_package_replacement() {
     let before = session.snapshot().unwrap();
     let params = json!({"plan_token":remaining["plan_token"],"expected_revision":session.revision(),"exclude_changes":[]});
     let refusal = session.apply(APPLY_UPDATE, &params).unwrap_err();
-    let footprint = format!("footprint-{target_id}");
-    let pad = format!("pad {pad_number}");
     assert!(matches!(&refusal, CommandError::Unavailable(message) if message.contains(&footprint) && message.contains(&pad)), "{refusal}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision + 1);
@@ -743,22 +862,35 @@ fn deferred_promotion_keeps_historical_reference_across_package_change() {
     }
 }
 
-/// Both spellings accept the rename but leave an unrelated missing package pending.
+/// `exclude_changes` on Preview or Apply accepts the rename but leaves an unrelated missing
+/// package pending; omitted on both calls, the blocked update is refused and nothing changes.
 #[test]
 fn promotion_with_independent_blocker_uses_checked_rows_by_default() {
-    for explicit in [false, true] {
+    for (on_preview, on_apply) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut session = legacy_connections(false);
         let missing = stage_parts(&mut session, 1, false)[0];
         let revision = session.revision();
         let mut params = json!({"expected_revision":revision});
-        if explicit {
+        if on_preview {
             params["exclude_changes"] = json!([]);
         }
         let preview = session.execute(PREVIEW_UPDATE, &params).unwrap();
         let report = &preview["board_update_preview"];
         assert_eq!(report["change_choices"][0]["blocked_by"], missing);
         assert_eq!(report["changes"]["promoted_nets"].as_array().unwrap().len(), 1);
-        params["plan_token"] = report["plan_token"].clone();
+        let mut params = json!({"plan_token":report["plan_token"]});
+        if on_apply {
+            params["exclude_changes"] = json!([]);
+        }
+        if !on_preview && !on_apply {
+            let before = session.snapshot().unwrap();
+            let refusal = session.apply(APPLY_UPDATE, &json!({"plan_token":report["plan_token"],"expected_revision":revision})).unwrap_err();
+            assert!(matches!(&refusal, CommandError::Unavailable(message) if message.contains("exclude_changes")), "{refusal}");
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!(session.revision(), revision);
+            assert!(session.project().unwrap().board.baseline.as_ref().unwrap().nets[0].display_name.is_none());
+            params["exclude_changes"] = json!([]);
+        }
         edit(&mut session, APPLY_UPDATE, params);
         assert_eq!(session.revision(), revision + 1);
         let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();

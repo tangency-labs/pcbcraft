@@ -35,6 +35,10 @@ pub(crate) struct CachedPlan {
     changes: Preview,
     selection: Selection,
     excluded: BTreeSet<u32>,
+    /// Whether Preview received `exclude_changes` at all, even `[]`. Kept apart from the
+    /// parsed set: naming the field on Preview or Apply is the caller's consent to apply
+    /// only the unblocked changes of a blocked preview.
+    partial_consent: bool,
     target: PlanTarget,
     remap_choices: Vec<Choice>,
     payload: Payload,
@@ -246,7 +250,9 @@ impl Session {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
         let choices = relations::choices(params.get("remap_choices"))?;
-        let excluded = params.get("exclude_changes").map(parse_exclude_changes).transpose()?.unwrap_or_default();
+        let requested = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
+        let partial_consent = requested.is_some();
+        let excluded = requested.unwrap_or_default();
         let source = super::capture_source(&snapshot)?;
         let accepted = if let Some(baseline) = &snapshot.board.baseline {
             Arc::clone(baseline)
@@ -330,7 +336,18 @@ impl Session {
             let prepared = self.prepare_with(next, &RelationInput { review: true, choices: choices.clone(), ..RelationInput::default() })?;
             (PlanTarget::Full, Payload::Checked { prepared, intent_digest: format!("{:x}", Sha256::digest(intent)) })
         };
-        let plan = CachedPlan { base, accepted, proposed, changes, selection, excluded, target: plan_target, remap_choices: choices, payload };
+        let plan = CachedPlan {
+            base,
+            accepted,
+            proposed,
+            changes,
+            selection,
+            excluded,
+            partial_consent,
+            target: plan_target,
+            remap_choices: choices,
+            payload,
+        };
         if matches!(&plan.payload, Payload::Checked { .. }) {
             #[cfg(test)]
             relations::probes::hit(relations::probes::Op::CheckedReportBound);
@@ -344,7 +361,9 @@ impl Session {
 
     /// Validate the exact review, consent sets and optional exclusion list. Checked Apply
     /// publishes only its retained candidate; selective subsets and LegacyLazy derive a physical
-    /// candidate on Apply.
+    /// candidate on Apply. A preview with blockers applies only part of the update, so it
+    /// needs `exclude_changes` (even `[]`) on Preview or Apply; without it Apply refuses and
+    /// changes nothing, as an all-or-nothing update would.
     pub(crate) fn apply_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let token = plan_token(params)?;
@@ -358,7 +377,9 @@ impl Session {
         if !plan.matches(self) || plan.base.target != target {
             return Err(CommandError::Unavailable("board update preview is stale; preview again".into()));
         }
-        if let Some(mut excluded) = params.get("exclude_changes").map(parse_exclude_changes).transpose()?.filter(|ids| !ids.is_empty()) {
+        let requested = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
+        let partial_consent = plan.partial_consent || requested.is_some();
+        if let Some(mut excluded) = requested.filter(|ids| !ids.is_empty()) {
             // Apply may narrow the reviewed selection, never restore a row deferred by this token.
             excluded.extend(&plan.excluded);
             let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, &excluded).map_err(CommandError::InvalidParams)?;
@@ -397,6 +418,10 @@ impl Session {
         }
         match &plan.payload {
             Payload::Blocked(reason) => return Err(CommandError::Unavailable(reason.clone())),
+            // Only the blocked rows would stay pending, but the caller never asked for a subset.
+            _ if !partial_consent && !plan.changes.blockers.is_empty() => {
+                return Err(CommandError::Unavailable(partial_refusal(&plan.changes)));
+            }
             Payload::Checked { prepared, .. } => {
                 let Some(target) = plan.target_baseline() else {
                     return Err(relations::commands::stale());
@@ -446,6 +471,22 @@ impl Session {
         Ok(())
     }
 
+    /// Report, before Apply runs with `params`, whether it would bring the board fully in line
+    /// with the schematic and how many preview rows it would leave pending: the blocked rows
+    /// and those excluded by Preview or by these params. `None` when `params` do not name the
+    /// current preview or carry an invalid exclusion list; Apply then refuses anyway.
+    pub(crate) fn board_update_apply_outcome(&self, params: &Value) -> Option<Value> {
+        let plan = self.eco_plan().filter(|plan| plan_token(params).is_ok_and(|token| token == plan.base.token))?;
+        let excluded = params.get("exclude_changes").map(parse_exclude_changes).transpose().ok()?.unwrap_or_default();
+        let remaining = plan
+            .selection
+            .choices
+            .iter()
+            .filter(|choice| choice.blocked_by.is_some() || plan.excluded.contains(&choice.id) || excluded.contains(&choice.id))
+            .count();
+        Some(json!({"complete":remaining == 0,"remaining_changes":remaining}))
+    }
+
     /// Revoke only the named current capability. Cancel cannot delete another
     /// client's newer preview or make an authored edit appear undone.
     pub(crate) fn cancel_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -465,6 +506,14 @@ fn plan_token(params: &Value) -> Result<Uuid, CommandError> {
         .and_then(|token| Uuid::parse_str(token).ok())
         .filter(|token| !token.is_nil())
         .ok_or_else(|| CommandError::InvalidParams("invalid board update plan token".into()))
+}
+
+/// Explain why Apply without `exclude_changes` on either call refuses a blocked preview, and
+/// how to accept its unblocked changes instead.
+fn partial_refusal(changes: &Preview) -> String {
+    let message = "Resolve the preview's package blockers and preview again.";
+    let reason = changes.blockers.first().map_or_else(|| message.to_owned(), |blocker| blocker.refusal(message));
+    format!("{reason} Pass exclude_changes to Preview or Apply (an empty list is enough) to apply only the unblocked changes.")
 }
 
 /// Validate an explicit list of unique positive preview-local choice IDs.

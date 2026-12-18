@@ -121,13 +121,27 @@ preview's `plan_token`. It revalidates the immutable input, constructs the compl
 physical candidate, checks native document budgets and publishes the candidate
 with its matching baseline in one undo step. Unchanged footprint IDs, positions,
 rotations, setup and board graphics survive. Added parts remain unplaced with
-accepted assignments. Omitting `exclude_changes` and passing `[]` are equivalent.
+accepted assignments.
 Preview selects all unblocked choices by default and discloses their relation
 effects when available. If a blocker exists and the default subset fails relation
 checks, the report stays available so you can defer more rows. Apply accepts
 the previewed selection when valid, including any subset already
-bound to the token. If every change is blocked, default Apply refuses and
-keeps the report open. Pass unique choice IDs to exclude more rows. Apply adds
+bound to the token.
+
+When the preview has no blockers, omitting `exclude_changes` and passing `[]`
+are equivalent. When it has blockers, Apply would leave the blocked rows
+pending, so it applies only with your consent: name `exclude_changes` on
+`pcb.preview_update` or on `pcb.apply_update`. An empty list is enough; it
+defers only the blocked rows. If both calls omit it, Apply refuses with the
+blocker's message, changes neither the board nor the revision, and keeps the
+token, so you can apply again with `exclude_changes`. The **Update PCB** dialog
+always sends its checkboxes, so it applies the checked unblocked rows. If every
+change is blocked, Apply refuses and keeps the report open.
+
+The Apply reply includes `board_update_result`, for example
+`{"complete": false, "remaining_changes": 1}`. `complete` is true when no
+preview row was left pending. `remaining_changes` counts the rows Apply left
+blocked or excluded; a fresh preview lists them. Pass unique choice IDs to exclude more rows. Apply adds
 these exclusions to the preview's exclusions; repeating an ID from the preview
 is harmless. To restore a deferred row, request a new preview. Explicitly
 excluding all remaining choices succeeds as a no-op: it consumes the token
@@ -157,7 +171,8 @@ origin updates and new unnamed singleton nets. Independent footprint changes
 can still be applied separately. To upgrade everything at once, resolve
 blockers, check all changes and apply the whole update once to record
 net names or origins before selecting individual changes again. For MCP, omit
-`exclude_changes` to apply the whole update.
+`exclude_changes` to apply the whole update; a blocked update is then refused
+instead of being applied in part.
 
 A partial preview or Apply is also refused without changing the board if keeping
 deferred removals alongside accepted additions would exceed the board baseline's
