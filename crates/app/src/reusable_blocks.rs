@@ -192,10 +192,18 @@ impl Drop for CancelJobOnDrop {
     }
 }
 
+struct InsertCommit {
+    sheet: SheetTarget,
+    sheet_name: String,
+    block_name: String,
+    before: Selection,
+    before_blocks: BTreeSet<u64>,
+}
+
 enum PendingJobKind {
     SaveCapture { name: String },
     InsertPreview,
-    InsertCommit { sheet: SheetTarget, sheet_name: String, block_name: String, before: Selection, before_blocks: BTreeSet<u64> },
+    InsertCommit(Box<InsertCommit>),
 }
 
 struct PendingBlockJob {
@@ -902,7 +910,8 @@ impl PcbApp {
                     }
                 }
             }
-            PendingJobKind::InsertCommit { sheet, sheet_name, block_name, before, before_blocks } => {
+            PendingJobKind::InsertCommit(commit) => {
+                let InsertCommit { sheet, sheet_name, block_name, before, before_blocks } = *commit;
                 let mut committed = false;
                 if let Dialog::InsertBlock(draft) = &mut self.dialog
                     && draft.insert_job == Some(generation)
@@ -1265,8 +1274,13 @@ impl PcbApp {
         });
         match self.session.prepare_insert_block(&params) {
             Ok(job) => {
-                let kind =
-                    PendingJobKind::InsertCommit { sheet: draft.sheet, sheet_name: draft.sheet_name.clone(), block_name, before, before_blocks };
+                let kind = PendingJobKind::InsertCommit(Box::new(InsertCommit {
+                    sheet: draft.sheet,
+                    sheet_name: draft.sheet_name.clone(),
+                    block_name,
+                    before,
+                    before_blocks,
+                }));
                 match self.reusable_block_files.start_job(ctx, kind, job) {
                     Ok(generation) => {
                         draft.insert_job = Some(generation);
