@@ -678,6 +678,57 @@ impl EditorViews {
         }
     }
 
+    /// Explicit component navigation addresses all open documents, including parked board tabs.
+    pub(super) fn reveal_component(&mut self, key: &str, session: &Session) {
+        let Some(project) = session.project() else { return };
+        let mut all = Selection::default();
+        all.symbols.extend(project.all_symbols().filter(|unit| unit.component_id() == key).map(|unit| unit.id()));
+        self.selection_source = None;
+        self.report_probe = None;
+        self.pending_reveal.clear();
+        let visible: Vec<_> = self.hosts.values().flat_map(|host| host.layout.visible_views()).collect();
+        for id in visible {
+            let Some(view) = self.view(id) else { continue };
+            if view.workspace == Workspace::Schematic
+                && let Some(current) = view.snapshot(session)
+            {
+                let mut local = all.clone();
+                local.retain(&current);
+                if local.is_empty()
+                    && let Some(sheet) = project.first_sheet_for_symbols(&all)
+                {
+                    self.show_sheet_in_pane(id, sheet, session);
+                }
+            }
+        }
+        for view in std::iter::once(self.active.as_mut()).chain(self.rest.values_mut().map(Box::as_mut)) {
+            match view.target() {
+                Some(DocumentTarget::Sheet(_)) => {
+                    let Some(current) = view.snapshot(session) else { continue };
+                    let mut local = all.clone();
+                    local.retain(&current);
+                    view.inspection.clear();
+                    view.schematic.selected_hierarchy = None;
+                    view.schematic.selected_bus = None;
+                    view.schematic.selected_leg = None;
+                    view.camera.reveal_selection(&current, &local, &[]);
+                    view.schematic.selection = local;
+                }
+                Some(DocumentTarget::Board(target)) => {
+                    let Some(board) = project.board_view(target) else { continue };
+                    view.inspection.clear();
+                    view.board.reference = Default::default();
+                    view.board.tracks.selected.clear();
+                    view.board.zones.select(None);
+                    view.board.drawing.select(None);
+                    view.board.selection = board.footprints_for_selection(&all);
+                    view.camera.reveal_board(board, &view.board.selection, &[], &view.board.hidden_layers);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Set a schematic selection, then broadcast correspondence without editing recipients.
     fn select(&mut self, mut selection: Selection, session: &Session, policy: SelectionFollow) {
         self.active.filters.retain(&mut selection, self.active.snapshot(session).as_deref());
