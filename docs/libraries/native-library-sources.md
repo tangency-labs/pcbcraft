@@ -455,14 +455,22 @@ source`, false for `Update available`, and null when the loaded catalog cannot
 establish either status. This is not a compatibility or adoption decision.
 The open-project query does not address future model and reusable module records.
 
-### Search explicitly selected saved projects
+### Search saved projects
 
 On desktop, select an item revision and choose **Where used in saved projects…**
-in Preview. Choose up to eight project files (`project.json`, `.pc` or `.zip`)
-or up to eight project folders. Expand a searched project to see matching
-references and board names. The selection and report are temporary; they do not
-change the open project or include unsaved changes. This picker is not available
-in the browser.
+in Preview. **Count uses in all Recent Projects** searches the workspace's
+registered paths: up to twelve successful opens or saves, newest first, as shown
+on Home. Removing a project from that list removes it from the next search.
+The result shows a count for each readable project, including zero, and notes
+unreadable or duplicate paths separately. This summary does not load the projects
+into the editor or return individual references. Missing or unsupported paths
+(including direct Windows network shares) do not prevent other counts.
+
+For individual references and board names, choose up to eight project files
+(`project.json`, `.pc` or `.zip`) or up to eight project folders instead, then
+expand a project with matches. Both modes read saved data, not unsaved changes.
+The report is temporary; neither mode changes project history or Recent Projects.
+These actions are not available in the browser.
 
 In headless or opted-in external live MCP, add `project_paths` to the same
 `library.where_used` parameters, with one to eight explicit absolute paths on
@@ -485,7 +493,7 @@ IDs. Distinct copies are separate even if they share a UUID. A valid project
 with zero uses is still reported as searched. Saved-mode results do not compare
 with loaded sources, which may differ from host to host.
 
-On Windows, a direct UNC (network share) path refuses the whole selection
+On Windows, a direct UNC (network share) path refuses the whole explicit selection
 before any filesystem access. Resolving the parent of a drive-letter path may
 itself contact a network share. If the parent resolves to UNC, that input is
 reported `unreadable` without opening the project; if resolution fails, the
@@ -499,8 +507,9 @@ files, and does not create locks or recover an incomplete save. A project
 being saved can be unreadable; retry once the save finishes. Results are not an
 atomic snapshot of the set. Relative paths, parent traversal, control
 characters, paths over 4096 UTF-8 bytes and lists outside the input limit are
-refused before reads. Results above 4096 matching instances are refused rather
-than truncated. If a search is already running, wait before starting another.
+refused before reads for explicit selections. Detailed results above 4096 matching
+instances are refused rather than truncated. Recent Projects counts do not have
+this detail limit. If a search is already running, wait before starting another.
 
 ## Check library items
 

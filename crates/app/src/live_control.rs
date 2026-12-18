@@ -4486,7 +4486,7 @@ mod saved_where_used_tests {
         let (reply, receive) = mpsc::sync_channel(1);
         let authority = Arc::new(RequestAuthority::default());
         let body = json!({"method":"engine.execute","params":params});
-        (Request { body, deadline, reply, generation: 0, authority: authority.clone() }, receive, authority)
+        (Request { body, deadline, reply, generation: 0, authority: authority.clone(), timing: None, warnings: Vec::new() }, receive, authority)
     }
 
     /// The opted-in external endpoint routes saved mode from the socket worker through the
