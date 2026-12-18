@@ -66,8 +66,9 @@ fn runs_on_one_revision_are_byte_identical() {
 fn erc_budget_counts_escaped_strings_and_retains_totals_across_detail_lists() {
     let s = stub();
     let mut report = run(s.project().unwrap(), s.revision());
-    let RuleResult::NoConnectCheck(check) = &mut report.rules[0].result else { unreachable!() };
-    check.findings[0].key = "\n".repeat(budget::MAX_FRAME_BYTES / 2);
+    if let RuleResult::NoConnectCheck(check) = &mut report.rules[0].result {
+        check.findings[0].key = "\n".repeat(budget::MAX_FRAME_BYTES / 2);
+    }
     budget::fit(&mut report, budget::MAX_FRAME_BYTES);
     let check = report.no_connect().unwrap();
     assert!(check.truncated && report.rules[0].truncated);
