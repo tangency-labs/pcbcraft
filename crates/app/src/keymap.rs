@@ -313,6 +313,19 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 }
 
 /// Static catalog of every shortcut registered in PCBCraft.
+/// Actions whose default shortcut came after users could save their own, with the scope it applies
+/// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
+/// action starts unbound until the chord is free again.
+const NEWER_DEFAULTS: [(&str, Scope); 7] = [
+    (BOARD_ROUTE_PAIR, Scope::Board),
+    (BOARD_ROUTE_GROUP, Scope::Board),
+    (BOARD_ROUTE_OFFSET, Scope::Board),
+    (BOARD_RADIUS_UP, Scope::Board),
+    (BOARD_RADIUS_DOWN, Scope::Board),
+    (BOARD_ROUTE_CORNERS, Scope::Board),
+    (SCHEMATIC_FIND_REPLACE, Scope::Schematic),
+];
+
 pub const SHORTCUTS: &[ShortcutSpec] = &[
     // File
     desktop(FILE_NEW, "File", "New project", &["Ctrl+N"], Scope::Everywhere),
@@ -516,14 +529,13 @@ impl Keymap {
             };
             keymap.set_keys(spec, keys);
         }
-        // Saved shortcuts take priority over newly introduced routing defaults.
+        // Saved shortcuts take priority over newly introduced defaults, in the new action's scope.
         let mut suppressed = Vec::new();
-        for id in [BOARD_ROUTE_PAIR, BOARD_ROUTE_GROUP, BOARD_ROUTE_OFFSET, BOARD_RADIUS_UP, BOARD_RADIUS_DOWN, BOARD_ROUTE_CORNERS] {
+        for (id, scope) in NEWER_DEFAULTS {
             let defaults = keymap.keys(id);
             if !keymap.custom.contains_key(id)
                 && SHORTCUTS.iter().any(|spec| {
-                    scopes_clash(spec.scope, Scope::Board)
-                        && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| defaults.contains(key)))
+                    scopes_clash(spec.scope, scope) && keymap.custom.get(spec.id).is_some_and(|keys| keys.iter().any(|key| defaults.contains(key)))
                 })
             {
                 suppressed.push(id);
@@ -1846,6 +1858,17 @@ mod tests {
         let mut km = Keymap::default();
         assert_eq!(km.bind(BOARD_FLIP, "R", true), Ok(()));
         assert_eq!(Keymap::parse(&km.to_text()), km);
+    }
+
+    /// A shortcut saved before Find and replace had a default keeps its chord: Save on Ctrl+Alt+F
+    /// stays, and Find and replace starts unbound; without that clash it gets its default.
+    #[test]
+    fn a_saved_shortcut_keeps_the_find_and_replace_chord() {
+        let saved = Keymap::load(&json!({ FILE_SAVE: "Ctrl+Alt+F" }));
+        assert_eq!(saved.keys(FILE_SAVE), ["Ctrl+Alt+F"]);
+        assert!(saved.keys(SCHEMATIC_FIND_REPLACE).is_empty());
+        assert_eq!(Keymap::load(&json!({})).keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
+        assert_eq!(Keymap::load(&json!({ FILE_SAVE: "Ctrl+Alt+S" })).keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
     }
 
     #[test]
