@@ -3346,6 +3346,46 @@ mod tests {
     }
 
     #[test]
+    fn polyline_click_frame_hatches_only_unaccepted_legs() {
+        use egui_kittest::kittest::Queryable;
+        for (closing, stale) in [(false, false), (true, false), (true, true)] {
+            let mut app = crate::PcbApp::default();
+            app.new_library_item(Kind::Symbol);
+            app.preferences.hatch_unconfirmed_previews = true;
+            let id = app.library_editors.active.unwrap();
+            let mut h =
+                egui_kittest::Harness::builder().with_size(egui::vec2(1200., 800.)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+            h.run();
+            let area = h.get_by_label("Library canvas").rect();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            let revision = doc.session.revision();
+            let p = |x: i64, y: i64| Point { x_nm: x * 1_270_000, y_nm: y * 1_270_000 };
+            let (a, b, c) = (p(-2, -2), p(2, -2), p(2, 2));
+            let points = if closing { vec![a, b, c] } else { vec![a, b] };
+            let to = doc.camera.screen(if closing { a } else { c }, area);
+            let from = doc.camera.screen(*points.last().unwrap(), area);
+            let region = Rect::from_center_size(from.lerp(to, 0.5), vec2(30., 30.));
+            doc.tool = Tool::Polyline { kind: Place::Polyline, points, revision: revision + u64::from(stale) };
+            let hatched = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
+                painted(h).iter().any(|s| matches!(s, egui::Shape::LineSegment { points, stroke } if stroke.width == pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH && region.contains(points[0]) && region.contains(points[1])))
+            };
+            h.hover_at(to);
+            h.run();
+            assert!(hatched(&h));
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                h.step();
+            }
+            let doc = &h.state().library_editors.documents[&id];
+            assert_eq!(doc.session.revision(), revision + u64::from(closing && !stale));
+            if !closing {
+                assert!(matches!(&doc.tool, Tool::Polyline { points, .. } if points == &[a,b,c]));
+            }
+            assert_eq!(hatched(&h), stale, "closing={closing}, stale={stale}");
+        }
+    }
+
+    #[test]
     fn filled_artwork_hatched_preview_preserves_physical_stroke() {
         use pcbcraft_chrome::preview_style::{self, PreviewState};
         use pcbcraft_engine::{
