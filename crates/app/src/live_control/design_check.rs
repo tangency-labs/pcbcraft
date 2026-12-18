@@ -123,8 +123,9 @@ impl PcbApp {
         stale.retain(|entry| !revoked(&entry.ticket, &entry.owner));
         if let Some(check) = &self.remote_check.ticketed {
             let discard = revoked(&check.ticket, &check.owner);
-            if discard || !check.source.is_current(&self.session) {
-                let check = self.remote_check.ticketed.take().unwrap();
+            if (discard || !check.source.is_current(&self.session))
+                && let Some(check) = self.remote_check.ticketed.take()
+            {
                 self.remote_check.queue.cancel();
                 if !discard {
                     if stale.len() == 64 {
