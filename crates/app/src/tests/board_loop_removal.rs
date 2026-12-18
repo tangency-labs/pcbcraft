@@ -62,6 +62,15 @@ fn click_menu_item(h: &mut Harness<'_, PcbApp>, label: &str) {
     h.run_steps(6);
 }
 
+fn drop_shaped_track(h: &mut Harness<'_, PcbApp>, point: Point) {
+    let revision = h.state().session.revision();
+    let pos = at(h, point);
+    h.drag_at(pos);
+    h.run_steps(1);
+    h.drop_at(pos);
+    super::board_tracks::settle_copper_release(h, revision);
+}
+
 fn wait_for_loop_preview(h: &mut Harness<'_, PcbApp>) {
     for _ in 0..300 {
         h.step();
@@ -958,7 +967,7 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     h.run_steps(6);
     h.hover_at(at(&h, target_mid));
     wait_for_loop_preview(&mut h);
-    click_route(&mut h, target_mid);
+    drop_shaped_track(&mut h, target_mid);
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), rev0 + 1);
     let after_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
@@ -977,7 +986,7 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     h.run_steps(6);
     h.hover_at(at(&h, target_mid));
     h.run_steps(40);
-    click_route(&mut h, target_mid);
+    drop_shaped_track(&mut h, target_mid);
     assert_eq!(h.state().message, None);
     let kept_ids: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
     for id in &upper_ids {
@@ -1002,7 +1011,7 @@ fn shaping_track_auto_cleanup_preview_menu_commit_undo_and_protections() {
     h.run_steps(6);
     h.hover_at(at(&h, target_mid));
     h.run_steps(60);
-    click_route(&mut h, target_mid);
+    drop_shaped_track(&mut h, target_mid);
     assert_eq!(h.state().message, None);
     let locked_after: std::collections::BTreeSet<_> = tracks(&h).into_iter().map(|t| t.id).collect();
     for id in &upper_ids {

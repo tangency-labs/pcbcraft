@@ -3167,6 +3167,15 @@ pub(super) fn paint_loop_removal_preview(
             );
         }
     }
+    let arcs = view.arc_tracks();
+    for id in &preview.removed_arcs {
+        if let Ok(index) = arcs.binary_search_by_key(id, |arc| arc.id)
+            && !hidden.contains(&arcs[index].layer.to_string())
+        {
+            let color = pcbcraft_chrome::canvas_scheme::active().collision;
+            paint_arc(painter, camera, rect, &arcs[index], color, &mut pcbcraft_chrome::board::TrackLabels::new(painter.clone()));
+        }
+    }
     let vias = view.vias();
     for id in &preview.removed_vias {
         if let Ok(index) = vias.binary_search_by_key(id, |via| via.id) {

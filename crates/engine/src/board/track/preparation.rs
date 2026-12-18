@@ -138,6 +138,8 @@ pub struct RemovedSegment {
 pub struct LoopRemovalPreview {
     /// Source track UUIDs deleted whole (not split).
     pub removed_tracks: BTreeSet<Uuid>,
+    /// Circular tracks removed whole by the same plan.
+    pub removed_arcs: BTreeSet<Uuid>,
     /// Source track UUIDs split at interior loop contacts, mapped to their surviving tail legs.
     pub split_tails: BTreeMap<Uuid, Vec<(Point, Point)>>,
     /// Exact straight spans to highlight as pending removal (whole tracks + cut spans of splits).
@@ -149,7 +151,7 @@ pub struct LoopRemovalPreview {
 impl LoopRemovalPreview {
     /// Whether this preview marks at least one segment or via for removal.
     pub fn has_removals(&self) -> bool {
-        !self.removed_segments.is_empty() || !self.removed_vias.is_empty()
+        !self.removed_segments.is_empty() || !self.removed_arcs.is_empty() || !self.removed_vias.is_empty()
     }
 }
 
@@ -286,14 +288,18 @@ impl PreparedCopperEdit {
     /// committing this prepared edit would remove. Returns `None` when nothing would be removed.
     pub fn loop_removal_preview(&self) -> Option<LoopRemovalPreview> {
         let report = self.loop_removal.as_ref()?;
-        if report.removed_tracks.is_empty() && report.removed_vias.is_empty() {
+        if report.removed_tracks.is_empty() && report.removed_arcs.is_empty() && report.removed_vias.is_empty() {
             return None;
         }
         let source_view = self.source.snapshot.board_view(self.source.target)?;
         let source_tracks = source_view.tracks();
         let cand_tracks = self.candidate.as_ref().and_then(|c| c.board_view(self.source.target)).map(|v| v.tracks()).unwrap_or(&[]);
         let split_map: BTreeMap<Uuid, &[Uuid]> = report.split_tracks.iter().map(|s| (s.original, s.kept_tracks.as_slice())).collect();
-        let mut preview = LoopRemovalPreview { removed_vias: report.removed_vias.iter().copied().collect(), ..LoopRemovalPreview::default() };
+        let mut preview = LoopRemovalPreview {
+            removed_arcs: report.removed_arcs.iter().copied().collect(),
+            removed_vias: report.removed_vias.iter().copied().collect(),
+            ..LoopRemovalPreview::default()
+        };
         for &orig_id in &report.removed_tracks {
             let Ok(index) = source_tracks.binary_search_by_key(&orig_id, |t| t.id) else {
                 continue;
