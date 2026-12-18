@@ -3288,6 +3288,38 @@ mod tests {
         assert_eq!(Keymap::load(&json!({ FILE_SAVE: "Ctrl+Alt+S" })).keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
     }
 
+    /// Simulate desktop and web scope rules for saved overrides on Find and replace's Ctrl+Alt+F.
+    #[test]
+    fn saved_find_and_replace_override_respects_target_scopes() {
+        let mut desktop = Keymap::load_for_target(&json!({ FILE_SAVE: "Ctrl+Alt+F" }), false, false);
+        assert_eq!(desktop.keys(FILE_SAVE), ["Ctrl+Alt+F"]);
+        assert!(desktop.keys(SCHEMATIC_FIND_REPLACE).is_empty());
+        assert_eq!(Keymap::load_for_target(&desktop.prefs(), false, false), desktop);
+        assert_eq!(desktop.reset(SCHEMATIC_FIND_REPLACE), Err(BindError::Conflict { key: "Ctrl+Alt+F".to_owned(), holders: vec![FILE_SAVE] }));
+        let ctrl_alt = egui::Modifiers { alt: true, ..CTRL };
+        let mut input = input_with(vec![pressed(egui::Key::F, ctrl_alt)]);
+        assert!(!desktop.consume_in_input_on(&mut input, SCHEMATIC_FIND_REPLACE, false, false, &[]));
+        assert!(desktop.consume_in_input_on(&mut input, FILE_SAVE, false, false, &[]));
+        assert!(input.events.is_empty());
+
+        // On web, Save is scoped to library editors and does not clash with Schematic.
+        let web_save = Keymap::load_for_target(&json!({ FILE_SAVE: "Ctrl+Alt+F" }), false, true);
+        assert_eq!(web_save.keys(FILE_SAVE), ["Ctrl+Alt+F"]);
+        assert_eq!(web_save.keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
+
+        // Clashing web-available overrides still win over Find and replace's default.
+        for holder in [EDIT_UNDO, SCHEMATIC_DRAW_WIRE] {
+            let web_clash = Keymap::load_for_target(&json!({ holder: "Ctrl+Alt+F" }), false, true);
+            assert_eq!(web_clash.keys(holder), ["Ctrl+Alt+F"]);
+            assert!(web_clash.keys(SCHEMATIC_FIND_REPLACE).is_empty());
+        }
+
+        // Desktop-only saved overrides are ignored on web and leave Find and replace intact.
+        let web_desktop_only = Keymap::load_for_target(&json!({ FILE_NEW: "Ctrl+Alt+F" }), false, true);
+        assert!(web_desktop_only.custom.is_empty());
+        assert_eq!(web_desktop_only.keys(SCHEMATIC_FIND_REPLACE), ["Ctrl+Alt+F"]);
+    }
+
     #[test]
     fn reset_refuses_a_default_now_held_by_another_action() {
         let mut km = Keymap::default();
