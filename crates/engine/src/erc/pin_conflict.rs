@@ -126,8 +126,7 @@ pub struct Report {
     pub nets_checked: usize,
     /// Number of conflict-table cell evaluations performed across all nets.
     pub cell_checks: usize,
-    /// Whether `findings` omits findings counted in `total_findings`, or any finding truncated
-    /// its `members` list.
+    /// Whether any findings, members or additional pin appearances were omitted.
     pub truncated: bool,
 }
 

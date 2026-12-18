@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+mod budget;
 pub mod conflict_table;
 pub mod hierarchy_pairing;
 pub mod multiply_driven;
@@ -288,7 +289,9 @@ pub fn run(project: &Project, revision: u64) -> Report {
         })
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
-    Report { project: project.id(), revision, rules, total_findings }
+    let mut report = Report { project: project.id(), revision, rules, total_findings };
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    report
 }
 
 impl Session {
@@ -322,7 +325,7 @@ impl Session {
             Some((report, Status::Stale)) => {
                 json!({"revision": self.revision(), "status": Status::Stale, "report_revision": report.revision, "rerun": RUN})
             }
-            Some((report, Status::Current)) => json!({"revision": self.revision(), "status": Status::Current, "erc_report": report}),
+            Some((report, Status::Current)) => json!(budget::current(&report)),
         })
     }
 }
