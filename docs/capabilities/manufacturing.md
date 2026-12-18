@@ -61,8 +61,12 @@
   pending removals and package or pad-map changes.
 - **Assembly variants** from **Analyze → Reports → Variants** and the `project.*_variant`
   commands: up to 128 named builds per project, no board needed, each choosing fitted or not
-  fitted per part over Base, picked as the build in the BOM table. See
-  [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants).
+  fitted per part over Base, picked as the build in the BOM table and supported in
+  `pcb.export_assembly` and `pcb.export_fabrication`. Fabrication records the variant UUID
+  in the manifest and omits unfitted parts only from X3 assembly layers. Silkscreen,
+  paste and other bare-board files are unchanged. See
+  [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants) and
+  [fabrication through MCP](../manufacturing/fabrication-mcp.md#generate-fabrication-files).
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
