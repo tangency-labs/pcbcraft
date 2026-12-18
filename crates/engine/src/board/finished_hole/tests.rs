@@ -67,7 +67,7 @@ fn castellated_and_finished_hole_round_trip() {
     definition.pads[0].finished_hole = Some(requirements);
     let unmarked = saved(&mut definition).unwrap();
     assert_eq!(definition.format, "pcbcraft-footprint/25");
-    let original = Item::from_footprint(&definition).unwrap();
+    let original = Item::edit_footprint(&definition).unwrap();
     assert_eq!(original.format(), "pcbcraft-library-item/18");
 
     definition.pads[0].castellated = true;
@@ -75,7 +75,7 @@ fn castellated_and_finished_hole_round_trip() {
     let mut reopened = (*read_saved(&native).unwrap()).clone();
     assert_eq!(reopened.format, "pcbcraft-footprint/26");
     assert_eq!(write_saved(&reopened).unwrap(), native);
-    let draft = Item::from_footprint(&reopened).unwrap().encode().unwrap();
+    let draft = Item::edit_footprint(&reopened).unwrap().encode().unwrap();
     let item = Item::decode(&draft).unwrap();
     assert_eq!(item.format(), "pcbcraft-library-item/19");
     assert_eq!(item.encode().unwrap(), draft);
@@ -91,7 +91,7 @@ fn castellated_and_finished_hole_round_trip() {
     assert!(write_saved(&reopened).unwrap_err().contains("castellated"));
     reopened.pads[0].castellated = false;
     assert_eq!(saved(&mut reopened).unwrap(), unmarked);
-    assert_eq!(Item::from_footprint(&reopened).unwrap().encode().unwrap(), original.encode().unwrap());
+    assert_eq!(Item::edit_footprint(&reopened).unwrap().encode().unwrap(), original.encode().unwrap());
 }
 
 /// Without castellations, format 25 holds a tolerance or press-fit and needs one on a pad or a hole. A
