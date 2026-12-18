@@ -423,7 +423,7 @@ pub(crate) const COMMANDS: [Command; 24] = [
     Command {
         id: PREVIEW_PIN_TABLE,
         title: "Preview symbol pin table",
-        summary: "Parse and validate a CSV or TSV pin table and report per-row findings and unit layout estimates. Creates no pins and changes no document.",
+        summary: "Preview a CSV or TSV pin table. Report per-row findings, unit layout estimates and an optional re-import diff against an existing symbol. Creates no pins and changes no document.",
         params: &[
             Param {
                 name: "text",
@@ -448,6 +448,12 @@ pub(crate) const COMMANDS: [Command; 24] = [
                 summary: "Optional complete column mapping replacing header auto-detection: zero-based indices for number (single index or list of 1-8 indices with optional number_separator), name, electrical_type, unit and side; omitted or out-of-range fields stay unmapped, and the reply echoes mapping and guessed_columns",
                 required: false,
                 kind: ParamKind::PinTableMapping,
+            },
+            Param {
+                name: "item",
+                summary: "Optional captured native symbol authoring envelope to diff the validated pin table against",
+                required: false,
+                kind: ParamKind::AuthoringItem,
             },
         ],
     },
