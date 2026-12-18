@@ -133,7 +133,9 @@ impl Regions {
         guard("planar ray contact", || {
             let unit = delta / norm(delta);
             let mut cuts = Vec::new();
-            line_contacts(self.boundary_edges()?, origin, unit, &mut cuts);
+            let edges = self.boundary_edges()?;
+            let tolerance = roundoff(edges, &[BoundaryEdge::Line(origin, origin)]);
+            line_contacts(edges, origin, unit, tolerance, &mut cuts);
             Ok(cuts.into_iter().filter(|&t| t >= 0.0).max_by(f64::total_cmp).map(|t| t * NM_PER_MM as f64))
         })
     }
@@ -152,7 +154,7 @@ impl Regions {
             let length = norm(delta);
             let unit = delta / length;
             let mut cuts = vec![0.0, length];
-            line_contacts(edges, a, unit, &mut cuts);
+            line_contacts(edges, a, unit, 0.0, &mut cuts);
             cuts.retain(|t| (0.0..=length).contains(t));
             cuts.sort_unstable_by(f64::total_cmp);
             Ok(cuts.windows(2).any(|pair| {
@@ -458,7 +460,8 @@ fn edge_gap(left: BoundaryEdge, right: BoundaryEdge, tolerance: f64) -> f64 {
 }
 
 /// Append signed distances along a supporting line to each boundary intersection.
-fn line_contacts(edges: &[BoundaryEdge], a: Vec2, unit: Vec2, cuts: &mut Vec<f64>) {
+/// Only ray queries allow rounding near arc tangencies; penetration needs distinct cuts.
+fn line_contacts(edges: &[BoundaryEdge], a: Vec2, unit: Vec2, tangent_tolerance: f64, cuts: &mut Vec<f64>) {
     for &edge in edges {
         match edge {
             BoundaryEdge::Line(c, d) => {
@@ -470,7 +473,13 @@ fn line_contacts(edges: &[BoundaryEdge], a: Vec2, unit: Vec2, cuts: &mut Vec<f64
             }
             BoundaryEdge::Arc(arc) => {
                 let offset = arc.center - a;
-                cuts.extend(line_arc_contacts(unit, dot(offset, unit), cross(unit, offset), arc, 0.0).into_iter().flatten());
+                let mut side = cross(unit, offset);
+                // Snap both signs of cancellation error before the chord's square root
+                // can turn a translated tangent into a miss or two separate contacts.
+                if (side.abs() - arc.radius).abs() <= tangent_tolerance {
+                    side = arc.radius.copysign(side);
+                }
+                cuts.extend(line_arc_contacts(unit, dot(offset, unit), side, arc, 0.0).into_iter().flatten());
             }
         }
     }
