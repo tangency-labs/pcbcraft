@@ -3343,6 +3343,31 @@ pub(super) fn refuse_newer_format(path: &str, format: &str, newest: &str) -> Res
     }
 }
 
+/// The exact `design_rules` entry the native writer adds to `project.json`; empty without rules.
+/// Encoding does not check scopes against the project's catalogs.
+pub(crate) fn design_rules_entry(rules: &[Arc<crate::design_rules::Rule>]) -> Result<String, String> {
+    if rules.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("  \"design_rules\": {},\n", crate::design_rules::encode(rules)?))
+}
+
+/// Apply the native writer's project-document and folder-total limits to `documents` plus
+/// `omitted` bytes that a disposable encoding left out of `project.json` but the saved folder
+/// writes there. Model assets count against their own total, as in [`check_documents`].
+pub(crate) fn check_omitted_entry_bytes(documents: &Documents, omitted: usize) -> Result<(), String> {
+    let entry = documents.get(ENTRY_POINT).map_or(0, Vec::len);
+    if entry.saturating_add(omitted) > MAX_DOCUMENT_BYTES {
+        return Err(format!("{ENTRY_POINT}: document exceeds its size limit"));
+    }
+    let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
+    let total = documents.values().map(Vec::len).sum::<usize>() - models;
+    if total.saturating_add(omitted) > MAX_DOCUMENTS_BYTES {
+        return Err("project exceeds the document count or total size limit".to_owned());
+    }
+    Ok(())
+}
+
 /// Encode the folder's complete logical contents; filesystem publication is a separate operation.
 pub fn encode_documents(project: Arc<Project>) -> Result<Documents, String> {
     let mut encoder = DocumentsEncoder::new(project);
@@ -3918,7 +3943,7 @@ impl DocumentsEncoder {
                     }
                     if has_rules {
                         // One rule per line in identity order, like the class catalog.
-                        writeln!(self.bytes, "  \"design_rules\": {},", crate::design_rules::encode(&p.design_rules)?).map_err(|e| e.to_string())?;
+                        self.bytes.extend_from_slice(design_rules_entry(&p.design_rules)?.as_bytes());
                     }
                     if has_part_groups {
                         // Same bounded one-entry-per-line layout as the net-class catalog.

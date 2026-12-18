@@ -823,9 +823,13 @@ impl Session {
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
 /// Matching groups and design rules can also name registry nets, so omit both from the geometry check.
+/// The rules' exact saved bytes still count against the document limits; their scopes are not
+/// checked against the temporary registry. Like the writer, an expanded membership encoding that
+/// exceeds a limit with those bytes is retried once with compact memberships.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
+    let rule_bytes = crate::persistence::design_rules_entry(&project.design_rules).map_err(invalid)?.len();
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
     geometry.design_rules = Arc::default();
@@ -835,7 +839,17 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     board.matching_groups = Arc::default();
     // The outer transaction validates the retained relations after reconciliation.
     board.relations = None;
-    let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
+    let geometry = Arc::new(geometry);
+    let mut documents = crate::persistence::encode_documents(geometry.clone()).map_err(invalid)?;
+    if let Err(error) = crate::persistence::check_omitted_entry_bytes(&documents, rule_bytes) {
+        if geometry.prefer_compact_part_groups || geometry.part_group_memberships.is_empty() {
+            return Err(invalid(error));
+        }
+        let mut compact = Project::clone(&geometry);
+        compact.prefer_compact_part_groups = true;
+        documents = crate::persistence::encode_documents(Arc::new(compact)).map_err(invalid)?;
+        crate::persistence::check_omitted_entry_bytes(&documents, rule_bytes).map_err(invalid)?;
+    }
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)
 }

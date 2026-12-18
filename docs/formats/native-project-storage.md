@@ -1503,8 +1503,10 @@ recipes; project/47 and /57 refuse pin functions.
 
 `pcbcraft-project/68` and its supported extensions (including `/69` for assembly
 variants) may carry an optional `design_rules` record in `project.json`, after
-the net-class catalog, with format
-`pcbcraft-design-rules/1` and at least one rule. It adds no project format
+the net-class catalog, with at least one rule. Its format is
+`pcbcraft-design-rules/2` when a rule scope has a `nets` term, and
+`pcbcraft-design-rules/1` otherwise; decoding refuses a label that does not
+match the content. It adds no project format
 number. Each rule stores its UUID, revision, name, kind, scope,
 integer-nanometre value, priority and live/full enabling, one rule per line in
 ascending UUID order. Decoding refuses unknown fields, repeated or unsorted
@@ -1512,7 +1514,9 @@ identities, out-of-range values, and scopes that name boards, classes or persist
 from the project. Earlier project headers refuse the record, and builds that do
 not know it refuse it as an unknown field. A project without rules writes no
 record, so its bytes do not change. The legacy single-document encoder refuses
-to discard rules. See [design rules](../pcb/design-rules.md).
+to discard rules. See [design rules](../pcb/design-rules.md), including how to
+[make a copy](../pcb/design-rules.md#opening-a-project-in-a-build-that-reads-only-1)
+that a build reading only `/1` can open.
 
 ### Intentional no-connect records
 
