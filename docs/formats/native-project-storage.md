@@ -1256,12 +1256,14 @@ locks and the other optional project records combine with it under their
 existing validation rules, and its presence does not change where instance
 records are stored.
 
-A policy state may carry `on_place: "warn"` (see the
-[lifecycle schema](../schemas/lifecycle-v1.schema.json)); `allow` is the default
-and is not written, so policies without a placement action keep their bytes.
-Any other value is refused. Builds that predate the field refuse a lifecycle
-document that contains it as an unknown field instead of dropping it; the field
-adds no format number.
+A policy state may carry `on_place: "allow"` or `"warn"` (see the
+[lifecycle schema](../schemas/lifecycle-v1.schema.json)). When omitted, `draft`
+and `released` default to `allow`, while `deprecated` and `obsolete` default to
+`warn`. A state's default placement action is not written, so policies using
+only default placement actions keep their bytes. Any other value is refused.
+Builds that predate the field refuse a lifecycle document that carries a
+non-default `on_place` value as an unknown field instead of dropping it; the
+field adds no format number.
 
 The [lifecycle schema](../schemas/lifecycle-v1.schema.json) defines the required
 `assertions` and `policies` arrays (never null). Assertions contain the complete

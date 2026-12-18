@@ -1016,19 +1016,150 @@ fn standard_lifecycle_placement_and_offline_inspection() {
     }
 }
 
-/// `on_place` round trips through the policy and the saved project; absent reads as `allow` and
-/// is not written, and any value but `allow` or `warn`, including `refuse`, is refused unchanged.
+/// Reopening a project saved by an earlier build whose stored `pcbcraft/lifecycle` r1 policy has
+/// no `on_place` fields treats `deprecated` and `obsolete` as `warn` by default, while keeping
+/// `draft` informational and `released` silent. Re-adopting without a policy keeps `warn`, and an
+/// explicit `allow` override persists across reopen and suppresses warnings.
+#[test]
+fn reopened_legacy_standard_policy_without_on_place_warns_by_default() {
+    let legacy_policy = json!({
+        "scheme": {"library": "pcbcraft", "id": "lifecycle", "revision": 1},
+        "states": [
+            {"id": "draft", "label": "Draft", "disposition": "draft"},
+            {"id": "released", "label": "Released", "disposition": "released"},
+            {"id": "deprecated", "label": "Deprecated", "disposition": "deprecated"},
+            {"id": "obsolete", "label": "Obsolete", "disposition": "obsolete"},
+        ]
+    });
+    assert!(legacy_policy["states"].as_array().unwrap().iter().all(|state| !state.as_object().unwrap().contains_key("on_place")));
+
+    for (state, expected_on_place, expected_severity) in [
+        ("released", OnPlace::Allow, None),
+        ("draft", OnPlace::Allow, Some("info")),
+        ("deprecated", OnPlace::Warn, Some("warning")),
+        ("obsolete", OnPlace::Warn, Some("warning")),
+    ] {
+        let (mut documents, draft, _) = source();
+        let mut assertion = draft;
+        assertion.address.revision = 3;
+        assertion.state = state.into();
+        assertion.reason = format!("Legacy {state} assessment");
+        documents.insert("lifecycle-assertions/drawing-assessment.r3.json".into(), assertion.encode().unwrap());
+
+        // Build a project with one placed symbol and a main-shaped library/lifecycle.json that has
+        // no `on_place` field anywhere in its stored standard policy.
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        session.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
+        place(&mut session, &assertion.target, 0);
+        let mut saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        let mut legacy_bytes = serde_json::to_vec_pretty(&json!({"assertions": [&assertion], "policies": [&legacy_policy]})).unwrap();
+        legacy_bytes.push(b'\n');
+        saved.insert("library/lifecycle.json".into(), legacy_bytes.clone());
+
+        // Reopen offline (no source loaded): findings and on_place reflect the standard defaults,
+        // and re-encoding preserves the exact legacy bytes without injecting `on_place`.
+        let mut offline = Session::default();
+        offline.open_snapshot(decode_documents(&saved).unwrap());
+        assert!(offline.libraries().lifecycle_assertion(&assertion.address).is_err());
+        let project = offline.snapshot().unwrap();
+        assert_eq!(project.lifecycle().on_place(&assertion.target).map(|(_, action)| action), Some(expected_on_place));
+        let first_instance = project.components().next().unwrap().id();
+        let offline_findings = offline.execute(FINDINGS, &json!({})).unwrap()["findings"].clone();
+        assert_eq!(offline_findings.as_array().unwrap().len(), usize::from(expected_severity.is_some()), "{state}");
+        if let Some(level) = expected_severity {
+            assert_eq!(offline_findings[0]["instance"], first_instance);
+            assert_eq!(offline_findings[0]["revision"], json!(assertion.target));
+            assert_eq!(offline_findings[0]["assertion"], json!(assertion.address));
+            assert_eq!(offline_findings[0]["state"], state);
+            assert_eq!(offline_findings[0]["severity"], level);
+        }
+        let resaved = encode_documents(project).unwrap();
+        assert_eq!(resaved["library/lifecycle.json"], legacy_bytes, "{state}");
+
+        // Load the source into the reopened session: placing another copy emits an inline warning
+        // for deprecated/obsolete only, and re-adopting without a policy preserves `warn`.
+        offline.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
+        let before = offline.revision();
+        let reply = place(&mut offline, &assertion.target, 20_000_000);
+        assert_eq!(offline.revision(), before + 1);
+        let second_instance = offline.project().unwrap().components().last().unwrap().id();
+        if expected_severity == Some("warning") {
+            let inline = reply["findings"].as_array().unwrap();
+            assert_eq!(inline.len(), 1, "{state}");
+            assert_eq!(inline[0]["instance"], second_instance);
+            assert_eq!(inline[0]["revision"], json!(assertion.target));
+            assert_eq!(inline[0]["assertion"], json!(assertion.address));
+            assert_eq!(inline[0]["state"], state);
+            assert_eq!(inline[0]["severity"], "warning");
+        } else {
+            assert!(reply.get("findings").is_none(), "{state}");
+        }
+        let both_findings = offline.execute(FINDINGS, &json!({})).unwrap()["findings"].clone();
+        assert_eq!(both_findings.as_array().unwrap().len(), if expected_severity.is_some() { 2 } else { 0 }, "{state}");
+
+        let readopt = offline.execute(ADOPT, &params(&offline, &assertion)).unwrap();
+        assert_eq!(readopt["changed"], false);
+        assert_eq!(offline.snapshot().unwrap().lifecycle().on_place(&assertion.target).map(|(_, action)| action), Some(expected_on_place));
+
+        // Explicitly overriding deprecated/obsolete to `allow` persists `"on_place": "allow"`,
+        // survives offline reopen, suppresses warnings, and stays `allow` across re-adoption.
+        if expected_severity == Some("warning") {
+            let mut allow_req = params(&offline, &assertion);
+            allow_req["policy"] = json!(allow_all());
+            assert_eq!(offline.execute(ADOPT, &allow_req).unwrap()["policy_changed"], true);
+            assert_eq!(offline.execute(FINDINGS, &json!({})).unwrap()["findings"], json!([]));
+            assert!(place(&mut offline, &assertion.target, 40_000_000).get("findings").is_none());
+
+            let overridden = encode_documents(offline.snapshot().unwrap()).unwrap();
+            let stored_doc: Value = serde_json::from_slice(&overridden["library/lifecycle.json"]).unwrap();
+            let stored_state = stored_doc["policies"][0]["states"].as_array().unwrap().iter().find(|s| s["id"] == state).unwrap();
+            assert_eq!(stored_state["on_place"], "allow");
+
+            let mut reopened_allow = Session::default();
+            reopened_allow.open_snapshot(decode_documents(&overridden).unwrap());
+            assert_eq!(reopened_allow.snapshot().unwrap().lifecycle().on_place(&assertion.target).map(|(_, action)| action), Some(OnPlace::Allow));
+            assert_eq!(reopened_allow.execute(FINDINGS, &json!({})).unwrap()["findings"], json!([]));
+            reopened_allow.execute(LOAD, &json!({"source":"fixture","documents":documents})).unwrap();
+            assert!(place(&mut reopened_allow, &assertion.target, 60_000_000).get("findings").is_none());
+            assert_eq!(reopened_allow.execute(ADOPT, &params(&reopened_allow, &assertion)).unwrap()["changed"], false);
+            assert_eq!(reopened_allow.snapshot().unwrap().lifecycle().on_place(&assertion.target).map(|(_, action)| action), Some(OnPlace::Allow));
+        }
+    }
+}
+
+/// `on_place` round trips through the policy and the saved project; omitted reads as `allow` for
+/// `draft`/`released` and `warn` for `deprecated`/`obsolete` (defaults are not written), and any
+/// value but `allow` or `warn`, including `refuse` and `null`, is refused unchanged.
 #[test]
 fn policy_on_place_round_trips() {
+    let standard = Policy::standard();
+    let standard_value = json!(standard);
+    assert_eq!(Policy::from_value(standard_value.clone()).unwrap(), standard);
+    assert!(standard_value["states"].as_array().unwrap().iter().all(|state| state.get("on_place").is_none()));
+    assert_eq!(standard.on_place("draft"), Some(OnPlace::Allow));
+    assert_eq!(standard.on_place("released"), Some(OnPlace::Allow));
+    assert_eq!(standard.on_place("deprecated"), Some(OnPlace::Warn));
+    assert_eq!(standard.on_place("obsolete"), Some(OnPlace::Warn));
+
     let policy = warn_on_obsolete();
     let value = json!(policy);
     assert_eq!(Policy::from_value(value.clone()).unwrap(), policy);
-    assert_eq!(value["states"][3], json!({"id":"obsolete","label":"Obsolete","disposition":"obsolete","on_place":"warn"}));
     assert!(value["states"][0].get("on_place").is_none());
+    assert!(value["states"][1].get("on_place").is_none());
+    assert_eq!(value["states"][2], json!({"id":"deprecated","label":"Deprecated","disposition":"deprecated","on_place":"allow"}));
+    assert_eq!(value["states"][3], json!({"id":"obsolete","label":"Obsolete","disposition":"obsolete"}));
     assert_eq!(policy.on_place("draft"), Some(OnPlace::Allow));
+    assert_eq!(policy.on_place("deprecated"), Some(OnPlace::Allow));
     assert_eq!(policy.on_place("obsolete"), Some(OnPlace::Warn));
     assert_eq!(policy.on_place("unmapped"), None);
-    assert!(json!(allow_all())["states"].as_array().unwrap().iter().all(|state| state.get("on_place").is_none()));
+
+    let allowed_value = json!(allow_all());
+    assert!(allowed_value["states"][0].get("on_place").is_none());
+    assert!(allowed_value["states"][1].get("on_place").is_none());
+    assert_eq!(allowed_value["states"][2]["on_place"], "allow");
+    assert_eq!(allowed_value["states"][3]["on_place"], "allow");
+    assert_eq!(Policy::from_value(allowed_value).unwrap(), allow_all());
 
     let (mut session, obsolete) = adopted_obsolete(Some(policy.clone()));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -1044,6 +1175,16 @@ fn policy_on_place_round_trips() {
     let mut explicit = json!(policy);
     explicit["states"][3]["on_place"] = json!("allow");
     assert_eq!(Policy::from_value(explicit).unwrap(), allow_all());
+
+    let mut explicit_warn = json!(standard);
+    explicit_warn["states"][0]["on_place"] = json!("warn");
+    explicit_warn["states"][3]["on_place"] = json!("warn");
+    let decoded_warn = Policy::from_value(explicit_warn).unwrap();
+    assert_eq!(decoded_warn.on_place("draft"), Some(OnPlace::Warn));
+    assert_eq!(decoded_warn.on_place("obsolete"), Some(OnPlace::Warn));
+    let reencoded_warn = json!(decoded_warn);
+    assert_eq!(reencoded_warn["states"][0]["on_place"], "warn");
+    assert!(reencoded_warn["states"][3].get("on_place").is_none());
 
     let before = history_state(&session);
     let mut stored: Value = serde_json::from_slice(&saved["library/lifecycle.json"]).unwrap();
