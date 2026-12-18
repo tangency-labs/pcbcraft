@@ -79,7 +79,11 @@ fn unloaded_inner_stub_preserves_parallel_share_but_a_load_splits_the_transition
         reasons: vec![],
     };
     let flow = |tap| voltage_drop::Flow { edge_currents_a: vec![tap, 1. + tap, 1., 2.], load_drops_v: vec![], has_cycle: true };
-    let (rows, _) = build_via_current_table(&graph, &flow(0.), &flow(0.), 10., [0, 2]);
+    let table = |tap| {
+        let loads = [voltage_drop::Load { node: 2, current_a: 3. }, voltage_drop::Load { node: 3, current_a: tap }];
+        build_via_current_table(&graph, &flow(tap), &flow(tap), 10., share_terminals(0, &loads))
+    };
+    let (rows, _) = table(0.);
     assert_eq!(rows.len(), 2);
     for row in rows {
         assert_eq!(row["parallel_vias"], 2);
@@ -90,7 +94,7 @@ fn unloaded_inner_stub_preserves_parallel_share_but_a_load_splits_the_transition
             assert!(close(row["share"][run].as_f64().unwrap(), expected));
         }
     }
-    let (rows, _) = build_via_current_table(&graph, &flow(9.), &flow(9.), 10., [0, 2, 3]);
+    let (rows, _) = table(9.);
     let tapped = rows.iter().find(|row| row["object"] == json!(via)).unwrap();
     assert_eq!(tapped["parallel_vias"], 1);
     assert_eq!(tapped["to_layer"], json!(inner));
