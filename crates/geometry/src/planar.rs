@@ -22,6 +22,7 @@ mod kernel;
 mod land;
 mod material_offset;
 mod overlay;
+mod rolling;
 mod separation;
 mod stroke;
 
@@ -713,40 +714,44 @@ impl Regions {
     /// promoted to physical connectivity. Invalid coordinates are refused before the kernel.
     pub fn contains(&self, point_nm: [i64; 2]) -> Result<Option<bool>> {
         let point = point_mm(point_nm)?;
-        guard("planar containment", || {
-            let mut boundary = false;
-            let query = [point.x, point.y, point.x, point.y];
-            for (region, region_bounds) in self.regions.iter().zip(self.profile_bounds()) {
-                if !bounds::near(query, region_bounds[0], TOLERANCE_MM) {
+        guard("planar containment", || Ok(self.contains_mm(point)))
+    }
+
+    /// Classify a point without rounding offset coordinates to nanometres.
+    /// A point on the boundary alone has no definite classification.
+    fn contains_mm(&self, point: Vec2) -> Option<bool> {
+        let mut boundary = false;
+        let query = [point.x, point.y, point.x, point.y];
+        for (region, region_bounds) in self.regions.iter().zip(self.profile_bounds()) {
+            if !bounds::near(query, region_bounds[0], TOLERANCE_MM) {
+                continue;
+            }
+            match solidcore_convert::loop2(&region.outer).holds(solidcore_convert::vec2(point)) {
+                Some(false) => continue,
+                None => {
+                    boundary = true;
                     continue;
                 }
-                match solidcore_convert::loop2(&region.outer).holds(solidcore_convert::vec2(point)) {
-                    Some(false) => continue,
-                    None => {
-                        boundary = true;
-                        continue;
-                    }
-                    Some(true) => {}
-                }
-                let mut in_hole = false;
-                let mut hole_boundary = false;
-                for (hole, envelope) in region.holes.iter().zip(&region_bounds[1..]) {
-                    if !bounds::near(query, *envelope, TOLERANCE_MM) {
-                        continue;
-                    }
-                    match solidcore_convert::loop2(hole).holds(solidcore_convert::vec2(point)) {
-                        Some(true) => in_hole = true,
-                        None => hole_boundary = true,
-                        Some(false) => {}
-                    }
-                }
-                if !in_hole && !hole_boundary {
-                    return Ok(Some(true));
-                }
-                boundary |= hole_boundary;
+                Some(true) => {}
             }
-            Ok(if boundary { None } else { Some(false) })
-        })
+            let mut in_hole = false;
+            let mut hole_boundary = false;
+            for (hole, envelope) in region.holes.iter().zip(&region_bounds[1..]) {
+                if !bounds::near(query, *envelope, TOLERANCE_MM) {
+                    continue;
+                }
+                match solidcore_convert::loop2(hole).holds(solidcore_convert::vec2(point)) {
+                    Some(true) => in_hole = true,
+                    None => hole_boundary = true,
+                    Some(false) => {}
+                }
+            }
+            if !in_hole && !hole_boundary {
+                return Some(true);
+            }
+            boundary |= hole_boundary;
+        }
+        if boundary { None } else { Some(false) }
     }
 }
 

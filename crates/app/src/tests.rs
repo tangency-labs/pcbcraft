@@ -2229,6 +2229,12 @@ fn cancelling_catalog_and_placement_leaves_the_project_unchanged() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+fn capacitor_drag_start(harness: &mut Harness<'_, PcbApp>) -> egui::Pos2 {
+    harness.get_by_label("Capacitor").scroll_to_me();
+    harness.run();
+    harness.get_by_label("Capacitor").rect().center()
+}
+
 /// Dragging a part previews it on the snapped grid before release, places it through the shared
 /// command, and leaves the browser open for the next one.
 #[test]
@@ -2237,7 +2243,7 @@ fn dragging_a_part_onto_the_sheet_places_it() {
     new_project(&mut harness);
     harness.key_press(Key::A);
     harness.run();
-    let from = harness.get_by_label("Capacitor").rect().center();
+    let from = capacitor_drag_start(&mut harness);
     let to = canvas_center(&harness) + egui::vec2(306.0, 3.0);
     harness.event(egui::Event::PointerMoved(from));
     harness.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
@@ -2279,7 +2285,7 @@ fn an_intervening_edit_cancels_a_browser_drag() {
     resistor_at_origin(&mut harness);
     harness.key_press(Key::A);
     harness.run();
-    let from = harness.get_by_label("Capacitor").rect().center();
+    let from = capacitor_drag_start(&mut harness);
     let to = canvas_center(&harness) + egui::vec2(304.8, 0.0);
     harness.drag_at(from);
     harness.run();
