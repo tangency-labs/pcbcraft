@@ -804,6 +804,7 @@ mod tests {
                 name: format!("Class{index}"),
                 rules: Default::default(),
                 authored_intent: Default::default(),
+                clearance_to: Default::default(),
                 thermal: Default::default(),
             })
             .collect();
