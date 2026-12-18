@@ -960,7 +960,10 @@ fn tied_plane_persists_in_board_format_95_and_reverts_when_broken() {
     });
     let readable_tied_docs = encode_documents(std::sync::Arc::new(readable_tied)).unwrap();
     assert_eq!(format_of(&readable_tied_docs), TIED_PLANE_BOARD_FORMAT);
-    assert!(relabel(&readable_tied_docs, TIED_PLANE_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT).contains("outline_tie requires board format pcbcraft-board/95"));
+    assert!(
+        relabel(&readable_tied_docs, TIED_PLANE_BOARD_FORMAT, READABLE_TEXT_BOARD_FORMAT)
+            .contains("outline_tie requires board format pcbcraft-board/95")
+    );
     let mut reopened_readable = decode_documents(&readable_tied_docs).unwrap();
     assert_eq!(encode_documents(reopened_readable.clone()).unwrap(), readable_tied_docs);
     std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut reopened_readable).board).zones[0].outline_tie = None;
@@ -1432,12 +1435,13 @@ fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
     let tied_id = accept(&mut s, args, &review).zone;
 
     // Split by line is refused while tied.
+    let rev = s.revision();
     let split_err = refuses(
         &mut s,
         SPLIT_ZONE,
         &json!({
             "board": board,
-            "expected_revision": s.revision(),
+            "expected_revision": rev,
             "zone": tied_id,
             "line": [{"x_nm": 10_000_000, "y_nm": -10_000_000}, {"x_nm": 10_000_000, "y_nm": 40_000_000}],
         }),
@@ -1446,12 +1450,13 @@ fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
     assert!(split_err.contains("tied to the Board Outline"), "{split_err}");
 
     // Subtract shape is refused while tied.
+    let rev = s.revision();
     let sub_err = refuses(
         &mut s,
         SUBTRACT_FROM_ZONE,
         &json!({
             "board": board,
-            "expected_revision": s.revision(),
+            "expected_revision": rev,
             "zone": tied_id,
             "points": [
                 {"x_nm": 5_000_000, "y_nm": 5_000_000},
@@ -1465,12 +1470,13 @@ fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
     assert!(sub_err.contains("tied to the Board Outline"), "{sub_err}");
 
     // Merging a tied zone with an overlapping untied zone on the same net and layer is refused.
+    let rev = s.revision();
     let untied_res = s
         .execute(
             ADD_ZONE,
             &json!({
                 "board": board,
-                "expected_revision": s.revision(),
+                "expected_revision": rev,
                 "layer": front,
                 "net": net,
                 "points": [
@@ -1484,12 +1490,13 @@ fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
         )
         .unwrap();
     let untied_id: Uuid = serde_json::from_value(untied_res["zone_id"].clone()).unwrap();
+    let rev = s.revision();
     let merge_err = refuses(
         &mut s,
         MERGE_ZONES,
         &json!({
             "board": board,
-            "expected_revision": s.revision(),
+            "expected_revision": rev,
             "zones": [tied_id, untied_id],
         }),
     )
@@ -1497,12 +1504,13 @@ fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
     assert!(merge_err.contains("tied to the Board Outline"), "{merge_err}");
 
     // Copy zone to another layer keeps the valid outline tie and round-trips in format 95.
+    let rev = s.revision();
     let copied = s
         .execute(
             COPY_ZONE,
             &json!({
                 "board": board,
-                "expected_revision": s.revision(),
+                "expected_revision": rev,
                 "zone": tied_id,
                 "layers": [back],
             }),
@@ -1516,21 +1524,23 @@ fn tied_plane_refuses_outline_reshaping_and_keeps_tie_on_layer_copies() {
 
     // Put a tied zone on both layers, then split by layer: both resulting zones keep the tie.
     let multi_layers = if front < back { vec![front, back] } else { vec![back, front] };
+    let rev = s.revision();
     s.apply(
         SET_ZONE,
         &json!({
             "board": board,
-            "expected_revision": s.revision(),
+            "expected_revision": rev,
             "zone": tied_id,
             "layers": multi_layers,
         }),
     )
     .unwrap();
+    let rev = s.revision();
     s.apply(
         SPLIT_ZONE,
         &json!({
             "board": board,
-            "expected_revision": s.revision(),
+            "expected_revision": rev,
             "zone": tied_id,
             "by_layer": true,
         }),
@@ -1560,12 +1570,13 @@ fn tied_plane_refuses_rounded_board_outline_corners() {
     let before_points = view(&s).zones()[0].points.clone();
 
     for dry_run in [true, false] {
+        let rev = s.revision();
         let err = refuses(
             &mut s,
             EDIT_OUTLINE_CORNERS,
             &json!({
                 "board": board,
-                "expected_revision": s.revision(),
+                "expected_revision": rev,
                 "drawing": outline_id,
                 "style": "round",
                 "size_nm": 2_000_000,
@@ -1579,11 +1590,12 @@ fn tied_plane_refuses_rounded_board_outline_corners() {
     }
 
     // Chamfering produces straight edges and regenerates the tied plane in one undo step.
+    let rev = s.revision();
     s.apply(
         EDIT_OUTLINE_CORNERS,
         &json!({
             "board": board,
-            "expected_revision": s.revision(),
+            "expected_revision": rev,
             "drawing": outline_id,
             "style": "chamfer",
             "size_nm": 2_000_000,
@@ -1617,7 +1629,8 @@ fn tied_plane_changes_census_zone_digest_when_tie_breaks() {
     let tied_digest = s.execute(CENSUS, &json!({"board": board})).unwrap()["census"]["digests"]["zones"].clone();
     assert!(tied_digest.is_string(), "{tied_digest}");
 
-    s.apply(SET_ZONE, &json!({"board": board, "expected_revision": s.revision(), "zone": zone_id, "outline_tie": null})).unwrap();
+    let rev = s.revision();
+    s.apply(SET_ZONE, &json!({"board": board, "expected_revision": rev, "zone": zone_id, "outline_tie": null})).unwrap();
     assert_eq!(view(&s).zones()[0].points, before_points);
     let broken_digest = s.execute(CENSUS, &json!({"board": board})).unwrap()["census"]["digests"]["zones"].clone();
     assert!(broken_digest.is_string(), "{broken_digest}");
