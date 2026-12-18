@@ -44,6 +44,34 @@ fn specificity_beats_priority_for_each_pair_and_uses_current_bindings() {
 }
 
 #[test]
+fn unrelated_paste_preserves_net_rule_and_winner_after_reopen() {
+    let (mut s, pins) = circuit(3, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    let net = promote(&mut s, &pins[0]);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    add(&mut s, &json!({"nets":[net]}), 1, true, true);
+    let query = json!({"resolve":{"board":board,"net":net,"kind":"clearance_nm","mode":"live"}});
+    let before = s.snapshot().unwrap();
+    let items = Selection { symbols: [before.symbols()[2].id()].into(), ..Default::default() };
+    let copied = s.execute(crate::clipboard::COPY, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    apply(&mut s, crate::clipboard::PASTE, json!({"text":copied["clipboard"],"x_nm":0,"y_nm":25_400_000}));
+
+    let check = |session: &mut Session| {
+        let project = session.project().unwrap();
+        assert_eq!(project.symbols().len(), 4);
+        assert_eq!(project.design_rules(), before.design_rules());
+        let result = session.execute(INSPECT, &query).unwrap();
+        assert_eq!(result["level"], "net");
+        assert_eq!(result["winner"], json!(before.design_rules()[0]));
+    };
+    check(&mut s);
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    check(&mut reopened);
+}
+
+#[test]
 fn inspection_filters_modes_and_kinds_and_breaks_ties_by_id() {
     let (mut s, _) = circuit(1, true);
     let board = s.project().unwrap().board_target().unwrap().board;
