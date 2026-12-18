@@ -828,6 +828,7 @@ fn symbol_properties_attaches_bom_only_parts_shown_in_live_bom_and_removed_with_
     let component = h.state().session.project().unwrap().components().next().unwrap().id();
     edit(&mut h, pcbcraft_engine::part_instances::SET_FIELDS, json!({"edits":[{"component":component,"reference":"J1","value":"Conn_4P"}]}));
     h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(symbol.clone()));
+    h.state_mut().properties_open = true;
     h.run();
 
     let scope = format!("properties:{}:symbol:{symbol}", h.state().views.active.id().0);
@@ -840,7 +841,8 @@ fn symbol_properties_attaches_bom_only_parts_shown_in_live_bom_and_removed_with_
     h.event(egui::Event::Text("M3 screw".into()));
     h.run();
     live_click(&mut h, &format!("{scope}:bom_part:0:quantity"));
-    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.key_press(egui::Key::Backspace);
+    h.key_press(egui::Key::Delete);
     h.event(egui::Event::Text("4".into()));
     h.run();
     live_click(&mut h, &format!("{scope}:bom_part:0:mpn"));
