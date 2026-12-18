@@ -954,6 +954,7 @@ impl Document {
         // below returns the tool to Select, but this frame still paints the pre-commit snapshot.
         let mut replaced = std::collections::BTreeSet::new();
         let mut replacement_committed = false;
+        let inserting = matches!(self.tool, Tool::Draw { .. } | Tool::Polyline { .. } | Tool::Courtyard { .. } | Tool::Paste { .. });
         let mut resizing = None;
         // Pins a rectangle resize moves along with a side, painted in their own slots.
         let mut moved_pins = BTreeMap::new();
@@ -1207,11 +1208,6 @@ impl Document {
                         if closed || response.double_clicked() {
                             match self.finish_polyline(kind, points.clone(), closed, revision) {
                                 Ok(()) => {
-                                    if hatch_unconfirmed_previews {
-                                        preview.clear();
-                                        fixed_polyline_preview = None;
-                                        item = self.session.snapshot();
-                                    }
                                     self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() };
                                     Ok(())
                                 }
@@ -1276,6 +1272,13 @@ impl Document {
                 CanvasKeyContext { show_courtyard, tool_before_escape, selecting_at_start },
                 cfg!(target_os = "windows"),
             );
+        }
+        // Both clicks and Enter can insert after the preview was computed. Paint the
+        // accepted objects instead of either draft overlay on the commit frame.
+        if hatch_unconfirmed_previews && inserting && self.session.revision() != revision {
+            item = self.session.snapshot();
+            preview.clear();
+            fixed_polyline_preview = None;
         }
         // Resize previews occupy their original slot. Other previews replace hidden objects
         // and paint above committed fills, before any lettering.
@@ -3348,7 +3351,7 @@ mod tests {
     #[test]
     fn polyline_click_frame_hatches_only_unaccepted_legs() {
         use egui_kittest::kittest::Queryable;
-        for (closing, stale) in [(false, false), (true, false), (true, true)] {
+        for (closing, stale, enter) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
             let mut app = crate::PcbApp::default();
             app.new_library_item(Kind::Symbol);
             app.preferences.hatch_unconfirmed_previews = true;
@@ -3372,16 +3375,60 @@ mod tests {
             h.hover_at(to);
             h.run();
             assert!(hatched(&h));
+            if enter {
+                h.key_press(egui::Key::Enter);
+                h.step();
+            } else {
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                    h.step();
+                }
+            }
+            let doc = &h.state().library_editors.documents[&id];
+            assert_eq!(doc.session.revision(), revision + u64::from((closing || enter) && !stale));
+            if !closing && !enter {
+                assert!(matches!(&doc.tool, Tool::Polyline { points, .. } if points == &[a,b,c]));
+            }
+            assert_eq!(hatched(&h), stale, "closing={closing}, stale={stale}");
+        }
+    }
+
+    #[test]
+    fn rectangle_insert_and_paste_stop_hatching_on_release() {
+        use egui_kittest::kittest::Queryable;
+        for paste in [false, true] {
+            let mut app = crate::PcbApp::default();
+            app.new_library_item(Kind::Symbol);
+            app.preferences.hatch_unconfirmed_previews = true;
+            let id = app.library_editors.active.unwrap();
+            let mut h =
+                egui_kittest::Harness::builder().with_size(egui::vec2(1200., 800.)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+            h.run();
+            let area = h.get_by_label("Library canvas").rect();
+            let doc = h.state_mut().library_editors.documents.get_mut(&id).unwrap();
+            let revision = doc.session.revision();
+            let a = Point { x_nm: -2_540_000, y_nm: -2_540_000 };
+            let b = Point { x_nm: 2_540_000, y_nm: 2_540_000 };
+            let to = doc.camera.screen(b, area);
+            let region = Rect::from_two_pos(doc.camera.screen(a, area), to).expand(10.);
+            doc.tool = if paste {
+                let rect = doc.placement_primitive(&doc.session.snapshot(), Place::Rectangle, a, b).unwrap();
+                Tool::Paste { primitives: vec![rect], anchor: b, revision }
+            } else {
+                Tool::Draw { kind: Place::Rectangle, start: Some(a), revision }
+            };
+            let hatched = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
+                painted(h).iter().any(|s| matches!(s, egui::Shape::LineSegment { points, stroke } if stroke.width == pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH && region.contains(points[0]) && region.contains(points[1])))
+            };
+            h.hover_at(to);
+            h.run();
+            assert!(hatched(&h));
             for pressed in [true, false] {
                 h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
                 h.step();
             }
-            let doc = &h.state().library_editors.documents[&id];
-            assert_eq!(doc.session.revision(), revision + u64::from(closing && !stale));
-            if !closing {
-                assert!(matches!(&doc.tool, Tool::Polyline { points, .. } if points == &[a,b,c]));
-            }
-            assert_eq!(hatched(&h), stale, "closing={closing}, stale={stale}");
+            assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision + 1);
+            assert!(!hatched(&h), "paste={paste}");
         }
     }
 

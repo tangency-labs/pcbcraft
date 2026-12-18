@@ -1457,12 +1457,13 @@ pub fn hatched_artwork(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], wid
         if ring.first() == ring.last() {
             ring.pop();
         }
-        if ring.len() >= 3
-            && let Some(outer) =
-                offset_loops(&ring, -width * 0.5).into_iter().max_by(|a, b| ring_signed_area2(a).abs().total_cmp(&ring_signed_area2(b).abs()))
-        {
-            p.add(Shape::mesh(contour_mesh(&outer, &[], color.gamma_multiply(HATCH_FILL_OPACITY))));
-            hatched_polygon_with_stroke(p, &outer, &[], None, outline);
+        // A stroke that seals a narrow mouth can leave an enclosed cavity.
+        let mut loops = if ring.len() >= 3 { offset_loops(&ring, -width * 0.5) } else { Vec::new() };
+        let area = |i: usize| ring_signed_area2(&loops[i]).abs();
+        if let Some(index) = (0..loops.len()).max_by(|&a, &b| area(a).total_cmp(&area(b))) {
+            let outer = loops.swap_remove(index);
+            p.add(Shape::mesh(contour_mesh(&outer, &loops, color.gamma_multiply(HATCH_FILL_OPACITY))));
+            hatched_polygon_with_stroke(p, &outer, &loops, None, outline);
             return;
         }
     }
@@ -1816,6 +1817,51 @@ mod tests {
             }
         }
         assert!(crossing);
+    }
+
+    #[test]
+    fn filled_artwork_keeps_the_cavity_when_the_stroke_seals_its_mouth() {
+        for (half_gap, outlines) in [(8., 2), (15., 1)] {
+            let points = [
+                pos2(0., 0.),
+                pos2(100., 0.),
+                pos2(100., 50. - half_gap),
+                pos2(80., 50. - half_gap),
+                pos2(80., 20.),
+                pos2(20., 20.),
+                pos2(20., 80.),
+                pos2(80., 80.),
+                pos2(80., 50. + half_gap),
+                pos2(100., 50. + half_gap),
+                pos2(100., 100.),
+                pos2(0., 100.),
+            ];
+            let ctx = egui::Context::default();
+            let out = ctx.run_ui(Default::default(), |ui| {
+                hatched_artwork(ui.painter(), &points, &[], 24., Color32::WHITE);
+            });
+            let center = pos2(50., 50.);
+            let (mut paths, mut stripes, mut meshes) = (0, 0, 0);
+            for s in out.shapes {
+                match s.shape {
+                    Shape::Mesh(mesh) => {
+                        meshes += 1;
+                        for triangle in mesh.indices.as_chunks::<3>().0 {
+                            let vertices = triangle.map(|i| mesh.vertices[i as usize].pos);
+                            assert!(!Rect::from_points(&vertices).contains(center));
+                        }
+                    }
+                    Shape::LineSegment { points: [a, b], .. } => {
+                        stripes += 1;
+                        assert!(point_segment_distance_sq(center, a, b) > 16_f32.powi(2));
+                    }
+                    Shape::Path(path) if path.closed => paths += 1,
+                    _ => (),
+                }
+            }
+            assert_eq!((meshes, paths), (1, outlines));
+            assert!((1..=MAX_HATCH_STROKES_PER_PRIMITIVE).contains(&stripes));
+        }
     }
 
     #[test]
