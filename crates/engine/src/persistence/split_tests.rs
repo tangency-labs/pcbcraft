@@ -97,6 +97,26 @@ fn bare_board_migrates_to_current_folder_and_archive_bytes() {
     assert_eq!(encode_documents(decode_documents(&first_save).unwrap()).unwrap(), first_save);
 }
 
+/// The split and packed readers accept exactly the byte limit and refuse the first extra
+/// byte. Padding a valid document with whitespace does not change its canonical encoding.
+#[test]
+fn split_document_byte_boundary_is_inclusive() {
+    let canonical = documents(&session());
+    let mut documents = canonical.clone();
+    documents.get_mut(ENTRY_POINT).unwrap().resize(MAX_DOCUMENT_BYTES, b' ');
+    assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), canonical);
+    for prefix in ["", "wrapped/"] {
+        let archive = zip_files(&documents, prefix, false);
+        assert_eq!(encode_documents(decode_packed(&archive).unwrap().project).unwrap(), canonical);
+    }
+    documents.get_mut(ENTRY_POINT).unwrap().push(b' ');
+    assert_eq!(decode_documents(&documents).unwrap_err(), "project.json: document exceeds its size limit");
+    for prefix in ["", "wrapped/"] {
+        let archive = zip_files(&documents, prefix, false);
+        assert_eq!(decode_packed(&archive).err().unwrap(), format!("{prefix}project.json: ZIP payload exceeds its size limit"));
+    }
+}
+
 /// Split and legacy forms retain identities, pin mappings, wire geometry and sheet names.
 /// The oldest split fixture opens; its entry point with the preceding format is refused.
 #[test]
@@ -1473,6 +1493,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
             opposite_copper: None,
             pad_stack: None,
             process: None,
+            finished_hole: None,
         })
         .collect();
     let ordinary_def = Arc::new(FootprintDefinition {
@@ -1550,6 +1571,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                     ..PadStack::default()
                 })),
                 process: None,
+                finished_hole: None,
             },
             RectPad {
                 number: "2".into(),
@@ -1566,6 +1588,7 @@ fn shared_definition_padstack_scan_runs_once_per_board_pass() {
                 opposite_copper: None,
                 pad_stack: None,
                 process: None,
+                finished_hole: None,
             },
         ],
         non_plated_holes: Vec::new(),

@@ -109,8 +109,8 @@ membership omits its field and keeps the current project and instance headers.
 ### Dense membership
 
 Every supported part instance may belong to all 256 groups: up to 4,096 instances
-and 1,048,576 memberships. If the expanded representation exceeds the existing
-16 MiB document or 48 MiB total-document bound, the disposable encoder restarts
+and 1,048,576 memberships. If the expanded representation exceeds the
+18 MiB document or 48 MiB total-document bound, the disposable encoder restarts
 once with compact memberships while keeping the same headers. The model
 capacity and file-size limits apply to both representations.
 
