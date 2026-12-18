@@ -638,10 +638,27 @@ fn pin_name(project: &Project, terminal: Terminal) -> String {
     }
 }
 
+/// The group index of each member, and each group's name.
+type Membership = (BTreeMap<WireEndpoint, usize>, Vec<String>);
+
+/// The members of every named net in the project, whichever sheet they are on.
+fn named_membership(project: &Project) -> Membership {
+    let connectivity = project.borrowed_electrical_connectivity();
+    let mut of = BTreeMap::new();
+    let mut names = Vec::new();
+    for index in 0..connectivity.nets.len() {
+        if let Some(name) = connectivity.borrowed_net_name(index) {
+            of.extend(connectivity.endpoints(index).filter(|end| !matches!(end, WireEndpoint::Junction(_))).map(|end| (end, names.len())));
+            names.push(name.to_owned());
+        }
+    }
+    (of, names)
+}
+
 /// Every pin and named anchor of the sheet with the index of its connected group, and each
 /// group's name. An unconnected pin forms its own group named after its symbol and pin; an
 /// unnamed group is named after its first pin. Junctions are geometry and are left out.
-fn membership(project: &Project) -> (BTreeMap<WireEndpoint, usize>, Vec<String>) {
+fn membership(project: &Project) -> Membership {
     let connectivity = project.connectivity();
     let mut of = BTreeMap::new();
     let mut names = Vec::new();
@@ -708,8 +725,11 @@ pub(crate) struct ConnectivityDiff {
 impl ConnectivityDiff {
     /// Compare the addressed sheets of `before` and `after` by shared pins and named anchors.
     pub(crate) fn new(before: &Project, after: &Project) -> Self {
-        let (old_of, old_names) = membership(before);
-        let (new_of, new_names) = membership(after);
+        Self::between(membership(before), membership(after))
+    }
+
+    /// Match the groups of two memberships by the members they share.
+    fn between((old_of, old_names): Membership, (new_of, new_names): Membership) -> Self {
         let mut sources: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         let mut targets: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for (member, &old) in &old_of {
@@ -719,6 +739,12 @@ impl ConnectivityDiff {
             }
         }
         Self { old_names, new_names, sources, targets }
+    }
+
+    /// Compare the named nets of two whole projects by the pins and named anchors on every
+    /// sheet. Unnamed nets and lone pins are left out, as only an edit of names is compared.
+    pub(crate) fn named(before: &Project, after: &Project) -> Self {
+        Self::between(named_membership(before), named_membership(after))
     }
 
     /// Every join in new-group order, then every split and rename in old-group order.
