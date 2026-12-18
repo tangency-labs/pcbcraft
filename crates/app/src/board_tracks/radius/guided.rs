@@ -525,9 +525,10 @@ mod tests {
                 output.textures_delta.clear();
                 assert!(!state.preparation.committing());
                 let expected = ["blocked", "150000", "400000", "200000"];
-                output.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Text(text) if expected.iter().all(|s| text.galley.text().contains(*s)))
-                })
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if expected.iter().all(|s| text.galley.text().contains(*s))))
             };
             state.width_nm = 400_000;
             hover(&mut state); // Establish the canvas hit target.
