@@ -50,6 +50,8 @@ fn headless_and_live_mcp_expose_matching_preroute_check() {
     assert_ne!(result["isError"], true, "{result}");
     let headless_reply = body(&result);
     assert_eq!(headless_reply, expected);
+    let omitted = call(&mut headless, "execute", json!({"command": PREROUTE_CHECK, "inspect": false}));
+    assert_eq!(body(&omitted), expected);
     assert_eq!(headless_reply["preroute_check"]["counts"], json!({"error": 1, "warning": 0, "info": 0, "total": 1}));
     assert_eq!(headless_reply["preroute_check"]["findings"][0]["rule_id"], "board.no_outline");
     assert_eq!(body(&call(&mut headless, "inspect_project", json!({}))), before);

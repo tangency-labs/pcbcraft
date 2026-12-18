@@ -70,13 +70,42 @@ fn edge(source: &Contour, radius: f64, a: &Contour, b: &Contour, clearance: i64)
     Some((parity, middle))
 }
 
+#[derive(Clone, Copy)]
+struct TreeEdge {
+    parent: usize,
+    middle: Point,
+    depth: usize,
+}
+
+/// Follow the two tree paths only as far as their common ancestor. The shared path
+/// above it is not part of the cycle closed by the conflicting edge.
+fn cycle_bounds(neighbors: &[&Land<'_>], tree: &[TreeEdge], mut i: usize, mut j: usize, middle: Point) -> [i64; 4] {
+    let mut bounds = [middle.x_nm, middle.y_nm, middle.x_nm, middle.y_nm];
+    let mut include = |point: Point| {
+        bounds[0] = bounds[0].min(point.x_nm);
+        bounds[1] = bounds[1].min(point.y_nm);
+        bounds[2] = bounds[2].max(point.x_nm);
+        bounds[3] = bounds[3].max(point.y_nm);
+    };
+    while i != j {
+        if tree[i].depth < tree[j].depth {
+            std::mem::swap(&mut i, &mut j);
+        }
+        include(neighbors[i].shape.core[0]);
+        include(tree[i].middle);
+        i = tree[i].parent;
+    }
+    include(neighbors[i].shape.core[0]);
+    bounds
+}
+
 fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], steps: &mut usize) -> Result<Option<Barrier<'a>>, CommandError> {
     let radius = pad.width_nm as f64 / 2.;
     // A consistent assignment of ray-crossing parity to each reachable vertex exists
     // exactly when all cycles in the component cross the ray an even number of times.
     let mut parity = vec![None; neighbors.len()];
     let mut stack = Vec::new();
-    let mut bounds = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+    let mut tree = vec![TreeEdge { parent: 0, middle: source.core[0], depth: 0 }; neighbors.len()];
     for root in 0..neighbors.len() {
         if parity[root].is_some() {
             continue;
@@ -97,16 +126,11 @@ fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], step
                     continue;
                 }
                 let Some((crossing, middle)) = edge(source, radius, a.shape, b.shape, clearance) else { continue };
-                for point in [a.shape.core[0], middle, b.shape.core[0]] {
-                    bounds[0] = bounds[0].min(point.x_nm);
-                    bounds[1] = bounds[1].min(point.y_nm);
-                    bounds[2] = bounds[2].max(point.x_nm);
-                    bounds[3] = bounds[3].max(point.y_nm);
-                }
                 let next = odd ^ crossing;
                 match parity[j] {
                     None => {
                         parity[j] = Some(next);
+                        tree[j] = TreeEdge { parent: i, middle, depth: tree[i].depth + 1 };
                         stack.push((j, next));
                     }
                     Some(previous) if previous != next => {
@@ -116,7 +140,7 @@ fn barrier<'a>(pad: &CheckedPad, source: &Contour, neighbors: &[&Land<'a>], step
                             measured: gap.floor() as i64,
                             clearance,
                             layer: a.layer,
-                            bounds,
+                            bounds: cycle_bounds(neighbors, &tree, i, j, middle),
                         }));
                     }
                     _ => {}

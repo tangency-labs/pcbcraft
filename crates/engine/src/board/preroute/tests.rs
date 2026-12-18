@@ -31,7 +31,7 @@ fn preroute_fixture(with_outline: bool, assign_wide_class: bool) -> PrerouteFixt
     package_fixture(with_outline, assign_wide_class, "soic8", "resistor-0805", 8)
 }
 
-fn package_fixture(with_outline: bool, assign_wide_class: bool, first: &str, second: &str, pins: usize) -> PrerouteFixture {
+fn unconfigured_packages(first: &str, second: &str, pins: usize) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name":"Preroute fixture","create_board":true})).unwrap();
     for index in 0..2 {
@@ -109,11 +109,25 @@ fn package_fixture(with_outline: bool, assign_wide_class: bool, first: &str, sec
     }
 
     session
+}
+
+#[test]
+fn grid_checks_physical_centres_before_setup() {
+    let session = unconfigured_packages("soic8", "resistor-0805", 8);
+    let report = session.preroute_check(None, None, Some(1_000_000)).unwrap();
+    assert_eq!(report.findings[0].rule_id, "board.no_outline");
+    assert!(report.findings.iter().any(|finding| finding.rule_id == "pad.off_grid" && finding.measured_nm.is_some_and(|nm| nm > 0)));
+}
+
+fn package_fixture(with_outline: bool, assign_wide_class: bool, first: &str, second: &str, pins: usize) -> PrerouteFixture {
+    let mut session = unconfigured_packages(first, second, pins);
+    session
         .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
         .unwrap();
     session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
 
     let project = session.project().unwrap();
+    let component = project.symbols[0].component;
     let target = project.board_target().unwrap();
     let view = project.board_view(target).unwrap();
     let layers = view.layers();
@@ -164,7 +178,7 @@ fn package_fixture(with_outline: bool, assign_wide_class: bool, first: &str, sec
             project: project.id,
             scope: project.net_scope(),
             occurrence: Uuid::nil(),
-            object: symbols[0].1,
+            object: component,
             terminal: "1".into(),
         };
         session
@@ -342,6 +356,40 @@ fn only_closed_foreign_barriers_on_every_layer_block_escape() {
     let shape = pads[4].lands[0].1.clone();
     pads[4].lands.push((Uuid::from_u128(1), shape));
     assert!(check(&pads).is_empty());
+}
+
+#[test]
+fn unrelated_edges_do_not_expand_the_via_exclusion_box() {
+    let obstacle = |x_nm, y_nm| {
+        let center = Point { x_nm, y_nm };
+        CheckedPad {
+            object_id: format!("{x_nm}:{y_nm}"),
+            center,
+            lands: vec![(Uuid::nil(), Contour::capsule(center, center, 100_000.))],
+            net: None,
+            membership: None,
+            width_nm: 150_000,
+            clearance_nm: 120_000,
+            min_via_nm: 400_000,
+        }
+    };
+    let mut remote = obstacle(5_000_000, 0);
+    remote.clearance_nm = 400_000; // Widen the broad query without touching the ring.
+    let mut source = obstacle(0, 0);
+    source.membership = Some(1);
+    let mut pads = vec![remote, source, obstacle(-400_000, 0), obstacle(400_000, 0), obstacle(0, -400_000), obstacle(0, 400_000)];
+    let check = |pads: &[CheckedPad]| {
+        let mut findings = Vec::new();
+        enclosure::check(pads, 2, &mut findings).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule_id, "pad.unreachable");
+    };
+    check(&pads);
+    pads.insert(0, obstacle(-1_500_000, -200_000));
+    pads.insert(0, obstacle(-1_500_000, 200_000));
+    check(&pads);
+    pads.insert(0, obstacle(-950_000, 0)); // Attached branch, still outside the cycle.
+    check(&pads);
 }
 
 #[test]
@@ -665,6 +713,19 @@ fn precheck_no_outline() {
     assert_eq!(report["counts"], json!({"error": 1, "warning": 0, "info": 0, "total": 1}));
     assert_eq!(report["findings"][0]["rule_id"], "board.no_outline");
     assert_eq!(report["findings"][0]["severity"], "error");
+    assert!(report["findings"][0].get("measured_nm").is_none());
+    assert!(report["findings"][0].get("required_nm").is_none());
+}
+
+#[test]
+fn omitted_preroute_params_match_empty_object_in_both_dispatch_paths() {
+    let mut fixture = preroute_fixture(true, false);
+    let session = &mut fixture.session;
+    let expected = session.execute(PREROUTE_CHECK, &json!({})).unwrap();
+    assert_eq!(session.execute(PREROUTE_CHECK, &Value::Null).unwrap(), expected);
+    let revision = session.revision();
+    assert_eq!(session.apply(PREROUTE_CHECK, &Value::Null).unwrap(), revision);
+    assert!(session.execute(PREROUTE_CHECK, &json!({"grid_nm":"bad"})).is_err());
 }
 
 /// A clean board with closed outline and reachable pads returns zero findings and zero counts.

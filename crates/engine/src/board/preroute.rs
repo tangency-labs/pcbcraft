@@ -148,13 +148,14 @@ fn collect_checked_pads(view: BoardView<'_>) -> Result<Vec<CheckedPad>, CommandE
             return Err(CommandError::Unavailable(reason));
         }
         for pad in footprint.pads {
-            let lands = resolved_lands(&pad);
-            if lands.is_empty() {
-                continue;
+            if pad.copper_layers.is_none() {
+                continue; // Legacy centre-only marker, not a physical pad.
             }
+            let lands = resolved_lands(&pad);
+            // A physical centre without configured copper still takes one slot for the grid check.
             remaining = remaining
-                .checked_sub(lands.len())
-                .ok_or_else(|| CommandError::Unavailable(format!("pre-route check exceeds {MAX_LANDS} copper lands")))?;
+                .checked_sub(lands.len().max(1))
+                .ok_or_else(|| CommandError::Unavailable(format!("pre-route check exceeds {MAX_LANDS} copper lands or unconfigured pads")))?;
             let applied = match (&net_rules, pad.net_membership) {
                 (Some(resolver), Some(member)) => resolver.resolve(view.project(), &[member])?,
                 _ => None,
@@ -214,20 +215,21 @@ pub fn evaluate_preroute(view: BoardView<'_>, revision: u64, grid_nm: Option<i64
             severity: Severity::Error,
             object_ids: vec![format!("board-{}", view.target.board)],
             net: None,
-            measured_nm: Some(0),
-            required_nm: Some(1),
+            measured_nm: None,
+            required_nm: None,
             width_nm: None,
             clearance_nm: None,
             message: "Board has no closed Board Outline or routing keep-in.".to_owned(),
         });
     }
 
-    let pads = collect_checked_pads(view)?;
-    let copper_layers = view.layers().iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).count();
-    enclosure::check(&pads, copper_layers, &mut findings)?;
+    let mut pads = collect_checked_pads(view)?;
     if let Some(grid) = grid_nm {
         check_off_grid_pads(&pads, grid, &mut findings);
     }
+    pads.retain(|pad| !pad.lands.is_empty());
+    let copper_layers = view.layers().iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).count();
+    enclosure::check(&pads, copper_layers, &mut findings)?;
 
     Ok(finish_report(view.target, revision, findings))
 }
@@ -278,8 +280,9 @@ impl Session {
 
     /// Execute read-only `pcb.preroute_check` command for engine and MCP callers.
     pub(crate) fn board_preroute_check(&self, params: &Value) -> Result<Value, CommandError> {
-        let parsed: CommandParams = serde_json::from_value(params.clone())
-            .map_err(|error| CommandError::InvalidParams(format!("invalid preroute check parameters: {error}")))?;
+        let params = if params.is_null() { json!({}) } else { params.clone() };
+        let parsed: CommandParams =
+            serde_json::from_value(params).map_err(|error| CommandError::InvalidParams(format!("invalid preroute check parameters: {error}")))?;
         let report = self.preroute_check(parsed.board.as_deref(), parsed.expected_revision, parsed.grid_nm)?;
         Ok(json!({
             "revision": self.revision(),

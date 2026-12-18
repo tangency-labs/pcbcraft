@@ -1010,11 +1010,19 @@ fn execute_preroute_check(options: &[OsString]) -> (ExitCode, Result<String, Str
 /// Print the `preroute-check` JSON report or error and return its process exit code.
 fn run_preroute_check_cli(options: &[OsString]) -> ExitCode {
     let (code, output) = execute_preroute_check(options);
-    match output {
-        Ok(text) => println!("{text}"),
-        Err(error) => eprintln!("pcbcraft-cli: {error}"),
-    }
-    code
+    write_preroute_output(code, output, io::stdout().lock(), io::stderr().lock())
+}
+
+fn write_preroute_output(code: ExitCode, output: Result<String, String>, mut stdout: impl Write, mut stderr: impl Write) -> ExitCode {
+    let error = match output {
+        Ok(text) => match writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
+            Ok(()) => return code,
+            Err(error) => format!("failed to write pre-route report: {error}"),
+        },
+        Err(error) => error,
+    };
+    let _ = writeln!(stderr, "pcbcraft-cli: {error}");
+    ExitCode::from(2)
 }
 
 #[cfg(test)]
@@ -1562,6 +1570,17 @@ mod tests {
         for flags in [["--token-file", "another.token"], ["--connection-file", "another.json"], ["--connect", "12345"]] {
             assert_eq!(connect_options(&options(&flags), false), None);
         }
+    }
+
+    #[test]
+    fn preroute_output_preserves_verdict_or_returns_io_error() {
+        for code in [ExitCode::SUCCESS, ExitCode::FAILURE] {
+            let mut bytes = Vec::new();
+            assert_eq!(write_preroute_output(code, Ok("{}".into()), &mut bytes, io::sink()), code);
+            assert_eq!(bytes, b"{}\n");
+            assert_eq!(write_preroute_output(code, Ok("{}".into()), &mut [][..], &mut [][..]), ExitCode::from(2));
+        }
+        assert_eq!(write_preroute_output(ExitCode::from(2), Err("error".into()), io::sink(), &mut [][..]), ExitCode::from(2));
     }
 
     #[test]
