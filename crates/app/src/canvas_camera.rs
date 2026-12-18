@@ -1393,6 +1393,21 @@ fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> i
         .chain(footprint.mechanical_slots.into_iter().flat_map(|slot| slot.extents()))
 }
 
+/// The low and high corners of the box around a placed footprint's copper, artwork and holes;
+/// its position twice when it has none.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn footprint_box(footprint: &pcbcraft_engine::board::view::FootprintView<'_>) -> [Point; 2] {
+    let mut bounds: Option<[Point; 2]> = None;
+    extend_footprint_points(footprint, &mut |point| {
+        let [low, high] = bounds.unwrap_or([point; 2]);
+        bounds = Some([
+            Point { x_nm: low.x_nm.min(point.x_nm), y_nm: low.y_nm.min(point.y_nm) },
+            Point { x_nm: high.x_nm.max(point.x_nm), y_nm: high.y_nm.max(point.y_nm) },
+        ]);
+    });
+    bounds.unwrap_or([footprint.position; 2])
+}
+
 /// Opposite corners of a square enclosing a round opening or stroke cap.
 fn extents(p: Point, half: i64) -> [Point; 2] {
     [Point { x_nm: p.x_nm - half, y_nm: p.y_nm - half }, Point { x_nm: p.x_nm + half, y_nm: p.y_nm + half }]

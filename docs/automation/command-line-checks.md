@@ -33,8 +33,9 @@ ERC findings are errors or warnings; an unconnected pin, for example, is a
 warning. Every DRC finding is an error, including one saying that part of the
 check could not run.
 
-A project without a board is checked by ERC alone, and the summary says so.
-Asking for `--drc` by itself on such a project fails with status 1.
+Without either option, a project without a board is checked by ERC alone, and
+the summary says so. Asking for `--drc` on such a project fails with status 1,
+alone or with `--erc`.
 
 The summary prints the first 50 findings of each check. The JSON report has:
 

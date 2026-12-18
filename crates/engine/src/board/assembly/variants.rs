@@ -239,7 +239,9 @@ impl Variant {
             id: Uuid,
             name: String,
             population: Vec<Choice>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
             overrides: Option<Vec<Overrides>>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
             substitutions: Option<Vec<Substitution>>,
         }
         let document: Document = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
@@ -720,7 +722,8 @@ impl Session {
 
     /// Build, prepare and natively validate the project after the edit, or return None when it
     /// changes nothing. Checking native encoding here refuses colliding pinned library records
-    /// and document limits before publishing or approving a dry run.
+    /// and document limit violations, and checks packaged artwork on every substitute package
+    /// (including unselected footprints) before publishing or approving a dry run.
     fn prepare_variant(&self, command: &str, params: &Value) -> Result<Option<crate::board::relations::Prepared>, CommandError> {
         let Some(candidate) = self.variant_candidate(command, params)? else { return Ok(None) };
         let prepared = self.prepare_change(candidate)?;

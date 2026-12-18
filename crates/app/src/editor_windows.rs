@@ -592,10 +592,19 @@ impl PcbApp {
                     self.views.bind(view);
                 }
             }
+            Dialog::LabelPins(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::DetachBranch(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::OutlineCorners(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::StraightenTracks(edit) => {
                 self.views.bind(edit.source.view());
             }
             Dialog::SelectMatching(edit) => {
@@ -606,6 +615,12 @@ impl PcbApp {
             }
             Dialog::ArtworkImport(edit) => {
                 self.views.bind(edit.view);
+            }
+            Dialog::SchematicPdf(edit) => {
+                self.views.bind(edit.view);
+            }
+            Dialog::ArrangeCircle(edit) => {
+                self.views.bind(edit.view());
             }
             Dialog::ViaZoneNet(choice) => {
                 self.views.bind(choice.source().view());

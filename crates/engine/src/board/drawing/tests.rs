@@ -799,8 +799,24 @@ fn a_code_survives_storage_and_reaches_the_silkscreen_gerber() {
         documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
         decode_documents(&documents).unwrap_err()
     };
-    assert!(relabelled(&saved, "pcbcraft-board/85").contains("code drawings require board format pcbcraft-board/91"));
-    assert!(relabelled(&empty, "pcbcraft-board/91").contains("code drawings require board format pcbcraft-board/91"));
+    assert!(
+        relabelled(&saved, "pcbcraft-board/85")
+            .contains("code drawings require board format pcbcraft-board/91, pcbcraft-board/92 or pcbcraft-board/93")
+    );
+    let mut limited = Session::default();
+    limited.open_snapshot(s.snapshot().unwrap());
+    let runs = json!([{"classes":[null, null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000}]);
+    let limited_board = limited.project().unwrap().board_target().unwrap().board;
+    let rules =
+        json!({"board":limited_board,"rules":crate::board::rules::Values::default(),"parallel_runs":runs,"expected_revision":limited.revision()});
+    limited.apply(crate::SET_RULES, &rules).unwrap();
+    let both = encode_documents(limited.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&both[&path]).unwrap()["format"], "pcbcraft-board/92", "a limit carries the code");
+    assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
+    assert!(
+        relabelled(&empty, "pcbcraft-board/91")
+            .contains("code drawings require board format pcbcraft-board/91, pcbcraft-board/92 or pcbcraft-board/93")
+    );
     // A saved centre at the end of the integer range is refused before the bounds are added to it.
     for (axis, value) in [("x_nm", i64::MIN), ("y_nm", i64::MAX)] {
         let mut documents = saved.clone();
