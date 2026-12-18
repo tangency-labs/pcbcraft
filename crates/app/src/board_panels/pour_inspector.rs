@@ -111,8 +111,16 @@ fn build_overview_cache(view: BoardView<'_>, fill: Option<&Fill>) -> OverviewCac
         }
     }
 
+    struct OverviewEntry {
+        stack_index: usize,
+        priority: Reverse<u16>,
+        key: PourKey,
+        outer: Vec<Pos2>,
+        holes: Vec<Vec<Pos2>>,
+    }
+
     let copper_layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
-    let mut entries: Vec<(usize, Reverse<u16>, PourKey, Vec<Pos2>, Vec<Vec<Pos2>>)> = Vec::new();
+    let mut entries: Vec<OverviewEntry> = Vec::new();
     for zone in view.zones() {
         let outer: Vec<Pos2> = zone.points.iter().copied().map(nm_point_to_mm).collect();
         let holes: Vec<Vec<Pos2>> = zone.holes.iter().map(|ring| ring.iter().copied().map(nm_point_to_mm).collect()).collect();
@@ -123,16 +131,22 @@ fn build_overview_cache(view: BoardView<'_>, fill: Option<&Fill>) -> OverviewCac
             if !zone.on_layer(layer.id) {
                 continue;
             }
-            entries.push((stack_index, Reverse(zone.options.priority), PourKey { zone: zone.id, layer: layer.id }, outer.clone(), holes.clone()));
+            entries.push(OverviewEntry {
+                stack_index,
+                priority: Reverse(zone.options.priority),
+                key: PourKey { zone: zone.id, layer: layer.id },
+                outer: outer.clone(),
+                holes: holes.clone(),
+            });
         }
     }
-    entries.sort_by_key(|(stack_index, priority, key, _, _)| (*stack_index, *priority, key.zone));
+    entries.sort_by_key(|entry| (entry.stack_index, entry.priority, entry.key.zone));
 
     let fill_map: BTreeMap<PourKey, &ZoneFill> =
         fill.map(|f| f.zones.iter().map(|z| (PourKey { zone: z.id, layer: z.layer }, z)).collect()).unwrap_or_default();
     let total_fill_vertices: usize = entries
         .iter()
-        .filter_map(|(_, _, key, _, _)| fill_map.get(key))
+        .filter_map(|entry| fill_map.get(&entry.key))
         .flat_map(|zone| zone.islands.iter())
         .map(|island| island.mesh.vertices_nm.len())
         .sum();
@@ -144,9 +158,9 @@ fn build_overview_cache(view: BoardView<'_>, fill: Option<&Fill>) -> OverviewCac
 
     let mut pour_keys = Vec::with_capacity(entries.len());
     let mut pours = Vec::with_capacity(entries.len());
-    for (_, _, key, outer, holes) in entries {
+    for entry in entries {
         let mut islands = Vec::new();
-        if let Some(filled_zone) = fill_map.get(&key) {
+        if let Some(filled_zone) = fill_map.get(&entry.key) {
             let zone_vertices: usize = filled_zone.islands.iter().map(|i| i.mesh.vertices_nm.len()).sum();
             if zone_vertices <= per_pour_cap {
                 for island in &filled_zone.islands {
@@ -158,8 +172,8 @@ fn build_overview_cache(view: BoardView<'_>, fill: Option<&Fill>) -> OverviewCac
                 }
             }
         }
-        pour_keys.push(key);
-        pours.push(chrome::OverviewPour { outer, holes, islands });
+        pour_keys.push(entry.key);
+        pours.push(chrome::OverviewPour { outer: entry.outer, holes: entry.holes, islands });
     }
 
     OverviewCache { bounds, outlines, pour_keys, pours }
