@@ -830,20 +830,50 @@ Linux native CPU replay, power not measured, 20 iterations) on decompressed
 - `artifact_sha256`: `8f527890cdf073cb877a6d950b60bd98703348c5e33c27ea14af8d9d0729d8cc`
 - `project_sha256`: `6d92f758f7bf5c5144abc1ae1cf1b6092e63061694c685cb0a5aa3431d006d39`
 - `geometry`: `sheets = 64`, `symbols = 4096`, `components = 4096`, `nets = 1`, `max_net_pins = 4096`
-- `erc_summary`: 4,096 findings, zero errors. All findings came from `no_connect` (256 details retained, no markers); `bus` and `hierarchy_pairing` reported none.
-- Revision `6e17edcc75d482ec881967cd2c14b4518984519f` borrows symbol placements, combines placement and connectivity checks for unmarked pins, skips target allocation for unconnected pins past the detail cap, and skips sheets without junctions when checking wire ends.
+- Both revisions reported 4,096 findings and zero errors. All findings came from `no_connect` (256 details retained, truncated, no markers); `bus` and `hierarchy_pairing` reported none.
 
-| Metric | p50 (ms) | p95 (ms) | p99 / max (ms) |
-| --- | ---: | ---: | ---: |
-| `erc.decode_cold` | 77.145 | 79.981 | 80.208 |
-| `erc.run_cold` | 2.934 | 3.012 | 3.060 |
-| `erc.run_warm` | 2.803 | 2.928 | 2.928 |
+**Before** (`cb92a6d3f3d92229957c4e2548dd100a3ababe43`) includes the harness
+but still clones symbol placements. **After** (`7497fad4cde1685441b7f41aca8dbbbbb5ef2282`)
+borrows them, combines placement and connectivity checks for unmarked pins,
+skips target allocation past the detail cap and skips sheets without junctions
+when checking wire ends. Only the no-connect code and documentation differ.
 
-Samples (ms, 20 iterations in run order, rounded to three decimals):
+The same harness and saved input ran on separate Linux runners. The timings
+compare whole-project ERC, not the no-connect rule in isolation. Differences
+can also reflect the runners, so these samples do not establish a speedup on
+one machine.
 
-- `erc.decode_cold`: `80.208, 77.308, 77.039, 77.807, 77.145, 77.111, 76.892, 76.897, 77.308, 77.047, 76.998, 77.189, 79.981, 77.158, 77.306, 77.133, 77.345, 76.181, 76.946, 77.324`
-- `erc.run_cold`: `2.907, 2.907, 2.962, 3.012, 2.928, 2.967, 2.952, 2.911, 2.924, 2.935, 2.930, 3.010, 3.060, 2.966, 2.934, 2.963, 2.956, 2.868, 2.926, 2.933`
-- `erc.run_warm`: `2.757, 2.770, 2.820, 2.928, 2.804, 2.928, 2.812, 2.803, 2.840, 2.800, 2.799, 2.893, 2.863, 2.820, 2.778, 2.816, 2.793, 2.768, 2.791, 2.802`
+| Metric (ms) | p50 before | p50 after | p95 before | p95 after | p99 / max before | p99 / max after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `erc.decode_cold` | 66.055 | 65.916 | 69.145 | 66.933 | 69.630 | 69.877 |
+| `erc.run_cold` | 5.812 | 3.623 | 6.466 | 3.652 | 6.608 | 3.665 |
+| `erc.run_warm` | 5.648 | 3.470 | 5.756 | 3.490 | 6.074 | 3.525 |
+
+Samples in milliseconds, aligned by iteration within each run and rounded to
+three decimals. First and repeat refer to ERC calls on the same decoded snapshot.
+
+| Iteration | Decode before | Decode after | First before | First after | Repeat before | Repeat after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 69.630 | 69.877 | 5.852 | 3.665 | 5.627 | 3.525 |
+| 2 | 67.103 | 66.933 | 5.810 | 3.621 | 5.646 | 3.462 |
+| 3 | 66.225 | 66.021 | 5.782 | 3.622 | 5.644 | 3.475 |
+| 4 | 67.095 | 65.847 | 5.903 | 3.645 | 5.756 | 3.477 |
+| 5 | 66.567 | 66.001 | 6.608 | 3.628 | 5.648 | 3.483 |
+| 6 | 65.955 | 65.817 | 5.785 | 3.641 | 5.610 | 3.447 |
+| 7 | 65.928 | 65.873 | 5.770 | 3.636 | 5.652 | 3.459 |
+| 8 | 65.888 | 65.916 | 5.787 | 3.629 | 5.657 | 3.449 |
+| 9 | 65.753 | 65.754 | 5.765 | 3.582 | 5.635 | 3.473 |
+| 10 | 66.048 | 66.060 | 5.812 | 3.618 | 5.641 | 3.444 |
+| 11 | 66.058 | 65.808 | 5.813 | 3.599 | 5.637 | 3.468 |
+| 12 | 65.925 | 65.963 | 5.830 | 3.617 | 5.667 | 3.473 |
+| 13 | 66.055 | 65.890 | 5.763 | 3.613 | 5.613 | 3.449 |
+| 14 | 65.966 | 66.143 | 5.779 | 3.639 | 5.629 | 3.462 |
+| 15 | 65.867 | 65.894 | 5.797 | 3.644 | 5.657 | 3.479 |
+| 16 | 65.904 | 66.014 | 5.858 | 3.626 | 5.677 | 3.488 |
+| 17 | 66.813 | 66.026 | 5.835 | 3.604 | 5.720 | 3.470 |
+| 18 | 67.590 | 65.834 | 5.900 | 3.652 | 5.706 | 3.490 |
+| 19 | 66.578 | 65.549 | 5.847 | 3.623 | 5.664 | 3.479 |
+| 20 | 69.145 | 65.970 | 6.466 | 3.607 | 6.074 | 3.462 |
 
 Interactive ERC navigator rendering, compositor presentation and per-operation
 allocator counts remain unmeasured by this CPU diagnostic.
