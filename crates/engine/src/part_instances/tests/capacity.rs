@@ -762,6 +762,8 @@ fn escape_pads_inner_and_outer_bga_rows_share_one_review_and_undo() {
     let applied = session.execute(ESCAPE_PADS, &params).unwrap();
     let board = session.project().unwrap().board_view(target).unwrap();
     assert_eq!((board.tracks().len(), board.vias().len()), (3, 1));
+    let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let query = session.clearance_query(target, 200_000).unwrap();
     for i in 0..2 {
         let row = &applied["escape"]["escaped"][i];

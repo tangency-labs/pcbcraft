@@ -628,7 +628,7 @@ impl<'q> Planner<'q> {
                     return block("conflicting_contact", other, Some(decision.clearance_nm), Some(decision.gap_nm));
                 }
                 // Signal escapes must leave their own free endpoint, not land on existing copper.
-                if planes.is_none() && decision.touches {
+                if planes.is_none() && decision.touches && !self.overlay.object(decision.obstacle).is_some_and(|object| object.mechanical) {
                     return block("occupied", other, Some(0), Some(decision.gap_nm));
                 }
                 if decision.clearance_violation && spacing.is_none() {

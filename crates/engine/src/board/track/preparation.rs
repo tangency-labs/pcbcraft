@@ -1050,7 +1050,7 @@ impl CopperEditJob {
             removed_teardrops.sort_unstable();
             report.removed_teardrops = removed_teardrops;
         }
-        (loop_removal, dry_run)
+        (loop_removal, dry_run || self.is_replacement_dry_run())
     }
 
     /// Finish the existing path immediately after its own checks. Compound routes reach this

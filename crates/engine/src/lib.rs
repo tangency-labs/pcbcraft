@@ -6953,7 +6953,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         title: "Escape Signal Pads",
         summary: "Escape selected signal pads in order. Reach a free channel or another routing layer via a through via. Preview with dry_run, then apply at the reviewed revision in one Undo. Returns an exit_layer and endpoint per escape or a refusal reason per blocked pad.",
         params: &[
-            Param { required: true, ..BOARD },
+            Param { required: true, summary: "Required board UUID from inspection", ..BOARD },
             EXPECTED_REVISION,
             Param { name: "pads", required: true, summary: "Signal pads to escape in order", kind: ParamKind::EscapePads },
             Param {

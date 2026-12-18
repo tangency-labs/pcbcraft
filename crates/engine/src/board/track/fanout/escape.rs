@@ -73,7 +73,7 @@ impl Planner<'_> {
             directions(Direction::Auto, endpoint, endpoint).into_iter().filter(|&d| d != forward && d[0] * forward[0] + d[1] * forward[1] >= 0),
         ) {
             yield_unit().await;
-            let next = offset(endpoint, unit(direction), width_nm as f64);
+            let next = channel_end(endpoint, direction, width_nm);
             let Some(channel) = segment(endpoint, next, width_nm, first_block) else { continue };
             if let Some(block) = self.check(view, None, index, layer, next, None, &channel, edge_nm, false)? {
                 first_block.get_or_insert(block);
@@ -120,6 +120,9 @@ impl Planner<'_> {
         if !assigned {
             return refuse("unassigned", format!("{name} has no assigned signal; assign a board net before escaping it"));
         }
+        if self.query.geometry().shorted_pads.contains(&index) {
+            return refuse("shorted_island", format!("{name} already joins multiple nets; repair the short before escaping it"));
+        }
         let pad_layer = pad.layers[0];
         let routing_layers: Vec<_> = self
             .copper
@@ -154,14 +157,15 @@ impl Planner<'_> {
             return refuse("no_direction", format!("{name} is at the footprint origin; choose a direction"));
         }
         let mut first_block = None;
+        let mut capacity = None;
         // Phase 1: Try direct surface escape on pad_layer (if it is a usable routing layer)
         // to an open endpoint outside the footprint's pad array.
         if routing_layers.contains(&pad_layer) {
             let mut minimum_reach = f64::INFINITY;
             for &direction in &candidate_dirs {
                 let unit = unit(direction);
-                let pad_extent = extent_along(bounds, center, unit);
-                let array_extent = extent_along(fp_bounds, center, unit);
+                let pad_extent = ray_exit(bounds, center, unit);
+                let array_extent = ray_exit(fp_bounds, center, unit);
                 let required = array_extent - pad_extent;
                 minimum_reach = minimum_reach.min(required);
                 if required > request.reach_nm as f64 {
@@ -184,7 +188,8 @@ impl Planner<'_> {
                 };
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: endpoint };
                 if let Err(message) = size.reserve_route((tracks, vias), std::slice::from_ref(&stub), None) {
-                    return refuse("capacity", message);
+                    capacity = Some(message);
+                    continue;
                 }
                 self.add_escape_obstacle(index, "reserved continuation", channel, vec![pad_layer])?;
                 self.add_escape_obstacle(index, "planned track", stub_contour, vec![pad_layer])?;
@@ -252,6 +257,9 @@ impl Planner<'_> {
                     let via_at = offset(center, unit, distance);
                     extra += STEP_NM;
                     yield_unit().await;
+                    if !within_reach(center, via_at, start + request.reach_nm as f64) {
+                        continue;
+                    }
                     let Some(stub_contour) = segment(center, via_at, width_nm, &mut first_block) else { continue };
                     let via_contour = Contour::capsule(via_at, via_at, diameter_nm as f64 / 2.);
                     if let Some(block) =
@@ -283,7 +291,17 @@ impl Planner<'_> {
                                     else {
                                         continue;
                                     };
-                                    chosen_exit = Some((exit_layer, endpoint, exit_contour, channel));
+                                    let via = through_via(via_at, diameter_nm, drill_nm)?;
+                                    let stub =
+                                        Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: via_at };
+                                    let exit =
+                                        Track { id: crate::fresh_id()?, locked: false, layer: exit_layer, width_nm, start: via_at, end: endpoint };
+                                    let route = vec![stub, exit];
+                                    if let Err(message) = size.reserve_route((tracks, vias), &route, Some(&via)) {
+                                        capacity = Some(message);
+                                        continue;
+                                    }
+                                    chosen_exit = Some((exit_layer, endpoint, exit_contour, channel, via, route));
                                     break 'layers;
                                 }
                                 Some(block) => {
@@ -292,16 +310,9 @@ impl Planner<'_> {
                             }
                         }
                     }
-                    let Some((exit_layer, endpoint, exit_contour, channel)) = chosen_exit else {
+                    let Some((exit_layer, endpoint, exit_contour, channel, via, route)) = chosen_exit else {
                         continue;
                     };
-                    let via = through_via(via_at, diameter_nm, drill_nm)?;
-                    let stub = Track { id: crate::fresh_id()?, locked: false, layer: pad_layer, width_nm, start: center, end: via_at };
-                    let exit_track = Track { id: crate::fresh_id()?, locked: false, layer: exit_layer, width_nm, start: via_at, end: endpoint };
-                    let route = vec![stub, exit_track];
-                    if let Err(message) = size.reserve_route((tracks, vias), &route, Some(&via)) {
-                        return refuse("capacity", message);
-                    }
                     self.add_escape_obstacle(index, "reserved continuation", channel, vec![exit_layer])?;
                     if let Some(drills) = &mut self.drills {
                         drills.stage(index, drill, &name);
@@ -322,6 +333,9 @@ impl Planner<'_> {
                 }
             }
         }
+        if let Some(message) = capacity {
+            return refuse("capacity", message);
+        }
         let mut refusal =
             json!({"reason":"no_free_spot","message":format!("no escape path within reach of {name} clears copper, rule areas and the board edge")});
         if let Some(block) = first_block {
@@ -341,9 +355,47 @@ fn segment(start: Point, end: Point, width_nm: i64, first_block: &mut Option<Blo
     Some(Contour::capsule(start, end, width_nm as f64 / 2.))
 }
 
+/// The probe is not authored copper. Round outward to whole nanometres, not the routing grid.
+fn channel_end(endpoint: Point, direction: [i64; 2], width_nm: i64) -> Point {
+    let step = unit(direction).map(|component| (component.abs() * width_nm as f64).ceil().copysign(component) as i64);
+    Point { x_nm: endpoint.x_nm + step[0], y_nm: endpoint.y_nm + step[1] }
+}
+
+/// Compare the actual snapped via center with the inclusive radial limit.
+fn within_reach(center: Point, via: Point, limit: f64) -> bool {
+    ((via.x_nm - center.x_nm) as f64).hypot((via.y_nm - center.y_nm) as f64) <= limit
+}
+
+#[test]
+fn escape_pads_measures_the_crossed_edge_and_actual_travel() {
+    let center = Point { x_nm: 600, y_nm: 0 };
+    let right = unit([1, 0]);
+    assert!(!within_reach(center, offset(center, right, 500_000.), 500_000.));
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    assert!(within_reach(origin, offset(origin, right, 500_000.), 500_000.));
+    assert_eq!(channel_end(origin, [1, 0], 100_200).x_nm, 100_200);
+    assert!(!within_reach(origin, channel_end(origin, [-1, 1], 100_200), 100_199.));
+    let diagonal = unit([1, 1]);
+    let array = ray_exit([-4e6, -1e6, 4e6, 1e6], origin, diagonal);
+    let pad = ray_exit([-1e5, -1e5, 1e5, 1e5], origin, diagonal);
+    assert_eq!((array - pad).round(), 1_272_792.);
+}
+
 /// Project a candidate onto the same grid as plane fan-out.
 fn offset(origin: Point, unit: [f64; 2], distance: f64) -> Point {
     Point { x_nm: grid(origin.x_nm as f64 + unit[0] * distance), y_nm: grid(origin.y_nm as f64 + unit[1] * distance) }
+}
+
+/// Distance to the first side crossed by a ray starting inside the bounds.
+fn ray_exit(bounds: [f64; 4], center: Point, unit: [f64; 2]) -> f64 {
+    let origin = [center.x_nm as f64, center.y_nm as f64];
+    (0..2)
+        .filter(|&axis| unit[axis] != 0.)
+        .map(|axis| {
+            let side = if unit[axis] > 0. { axis + 2 } else { axis };
+            (bounds[side] - origin[axis]) / unit[axis]
+        })
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// Furthest projection of bounds from center along unit.

@@ -560,6 +560,36 @@ fn escape_pads_reports_blocker_and_preserves_atomicity() {
     assert_eq!(view(&s).tracks().len(), 1);
 }
 
+/// A short on the opposite side of the source land is not a direct stub collision.
+#[test]
+fn escape_pads_skips_a_shorted_island_in_preview_and_apply() {
+    let (mut s, footprints) = decoupling_board();
+    let mut project = s.project().unwrap().clone();
+    std::sync::Arc::make_mut(&mut project.board).tracks.push(Track {
+        id: crate::fresh_id().unwrap(),
+        layer: copper(&s)[0],
+        width_nm: 100_000,
+        locked: false,
+        start: pad_center(&s, &footprints[0], "1"),
+        end: pad_center(&s, &footprints[0], "2"),
+    });
+    s.change(project).unwrap();
+    let pads = json!([{"footprint":footprints[0],"pad":"2"},{"footprint":footprints[1],"pad":"2"}]);
+    for dry_run in [true, false] {
+        let params =
+            json!({"board":board(&s),"expected_revision":s.revision(),"pads":pads,"direction":"right","dry_run":dry_run,"all_or_nothing":false});
+        let mut job = s.prepare_copper_edit(ESCAPE_PADS, &params).unwrap();
+        while !job.step(16) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        assert_eq!(prepared.dry_run(), dry_run);
+        let (_, report) = s.commit_copper_edit_with_report(prepared).unwrap();
+        let report = report.unwrap();
+        assert_eq!(report["escape"]["refused"][0]["reason"], "shorted_island", "{report}");
+        assert_eq!(report["escape"]["escaped"][0]["pad"], pads[1]);
+        assert_eq!(view(&s).tracks().len(), if dry_run { 1 } else { 2 });
+    }
+}
+
 /// A stub fits at exactly 0.2 mm spacing but every non-reversing step hits the U.
 #[test]
 fn escape_pads_rejects_a_closed_channel() {
