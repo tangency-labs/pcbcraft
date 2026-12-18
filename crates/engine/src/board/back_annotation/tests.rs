@@ -318,6 +318,38 @@ fn board_batch_review_history_reopen_and_forward_baseline() {
 }
 
 #[test]
+fn board_batch_refuses_resolved_net_split_with_or_without_baseline() {
+    for accept in [false, true] {
+        let (mut session, board, _, _) = fixture();
+        let symbol = session.project().unwrap().symbols()[0].id();
+        run(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R9","value":"V5"}));
+        let pins = session.project().unwrap().symbols()[0].terminals();
+        for (pin, name) in pins.iter().zip(["${R9:VALUE}", "V5"]) {
+            let at = session.project().unwrap().terminal_position(*pin).unwrap();
+            run(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        }
+        if accept {
+            run(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+        }
+        let before = session.snapshot().unwrap();
+        assert_eq!(before.board.baseline.is_some(), accept);
+        assert!(before.net_registry.records.is_empty());
+        assert_eq!(before.electrical_connectivity().net_for(pins[0]).unwrap().len(), 2);
+        let revision = session.revision();
+        let mut params = json!({"board":board,"expected_revision":revision});
+        for command in [PREVIEW_REFERENCE_RENUMBER, APPLY_REFERENCE_RENAME] {
+            if command == APPLY_REFERENCE_RENAME {
+                params["token"] = json!("0".repeat(64));
+            }
+            let error = session.execute(command, &params).unwrap_err();
+            assert!(matches!(error, CommandError::Unavailable(detail) if detail.contains("schematic connectivity")));
+            assert_eq!(session.revision(), revision);
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        }
+    }
+}
+
+#[test]
 fn board_batch_refuses_stale_edits_and_intervening_forward_update() {
     let (mut session, board, _, _) = fixture();
     run(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));

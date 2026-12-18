@@ -77,6 +77,18 @@ impl Session {
         digest.update(report.to_string());
         report["back_annotation_preview"]["token"] = json!(format!("{:x}", digest.finalize()));
         Self::invalidate_derived(Some(project), &mut next);
+        if !changes.is_empty() {
+            // Cross-references in labels can change even without a board baseline or net registry.
+            // Compare authored names and all endpoints, not reference-derived display names.
+            let before = project.electrical_connectivity();
+            let after = next.electrical_connectivity();
+            if before.unconnected != after.unconnected
+                || before.nets.len() != after.nets.len()
+                || (0..before.nets.len()).any(|i| before.net_names(i) != after.net_names(i) || !before.endpoints(i).eq(after.endpoints(i)))
+            {
+                return Err(CommandError::Unavailable("Renumbering would change schematic connectivity".into()));
+            }
+        }
         if let Some(accepted) = &project.board.baseline {
             // Do not accidentally accept an outstanding package, mapping or connectivity edit.
             let current = update::Baseline::proposed(project, &choices, source.clone()).map_err(CommandError::InvalidParams)?;
@@ -90,6 +102,9 @@ impl Session {
                 let mut baseline = (**accepted).clone();
                 for (id, state) in &mut baseline.components {
                     state.reference.clone_from(&renamed.components[id].reference);
+                }
+                if baseline.nets.len() != renamed.nets.len() {
+                    return Err(CommandError::Unavailable("Renumbering would change accepted connectivity".into()));
                 }
                 for (old, new) in baseline.nets.iter_mut().zip(&renamed.nets) {
                     if old.terminals != new.terminals || old.names != new.names || old.origin != new.origin {
