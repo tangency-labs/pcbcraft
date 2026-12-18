@@ -1017,7 +1017,10 @@ impl PcbApp {
                     && doc.session.snapshot().kind == Kind::Footprint
                     && doc.local_target.as_ref().is_some_and(|target| {
                         target.opening == self.session.history_root_revision()
-                            && self.session.project().is_some_and(|project| project.id() == target.project && live_instance(project, &target.part_instance))
+                            && self
+                                .session
+                                .project()
+                                .is_some_and(|project| project.id() == target.project && live_instance(project, &target.part_instance))
                     })
             })
     }
