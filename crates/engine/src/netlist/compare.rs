@@ -1079,10 +1079,11 @@ fn net_tree_refs<'a>(
         budget.entry(&row)?;
         rows.push(row);
     }
-    // Group unmatched peer nets that share a persistent ID into one row, preserving first-seen
-    // order. Nets without a persistent ID stay separate so ambiguous names are never conflated.
+    // Preserve first-seen order. Without a persistent ID, only an exact nonempty terminal
+    // set identifies a shared addition: names and empty sets can be ambiguous.
     let mut extra: Vec<(&'a str, Vec<Option<usize>>)> = Vec::new();
     let mut by_id: BTreeMap<Uuid, usize> = BTreeMap::new();
+    let mut by_members = BTreeMap::new();
     for (position, (&other, pairs)) in others.iter().zip(pairs).enumerate() {
         if is_cancelled(cancelled) {
             return Ok(None);
@@ -1097,18 +1098,21 @@ fn net_tree_refs<'a>(
             if is_cancelled(cancelled) {
                 return Ok(None);
             }
-            if let Some(id) = net.id
-                && let Some(&group) = by_id.get(&id)
-                && extra[group].1[position + 1].is_none()
+            let group = if let Some(id) = net.id {
+                *by_id.entry(id).or_insert(extra.len())
+            } else if !net.terminals.is_empty() {
+                *by_members.entry(members(net)).or_insert(extra.len())
+            } else {
+                extra.len()
+            };
+            if let Some((_, indices)) = extra.get_mut(group)
+                && indices[position + 1].is_none()
             {
-                extra[group].1[position + 1] = Some(index);
+                indices[position + 1] = Some(index);
                 continue;
             }
             let mut indices = vec![None; netlists.len()];
             indices[position + 1] = Some(index);
-            if let Some(id) = net.id {
-                by_id.entry(id).or_insert(extra.len());
-            }
             extra.push((&net.name, indices));
         }
     }

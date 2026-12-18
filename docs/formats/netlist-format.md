@@ -263,7 +263,10 @@ and that input the found side.
 can show as a tree, one row per net with its terminals. It is accepted with
 `netlist` as well, where the open project is the first input and the file the
 second. The reference's nets come first, in its order, then each other input's
-nets with no counterpart in the reference. Each row has the `name` of the net in
+nets with no counterpart in the reference. These additions share a row if they
+have the same persistent ID or if both lack IDs and have exactly the same
+nonempty set of `(part, terminal)` pairs. A name alone never groups additions.
+Each row has the `name` of the net in
 the first input that has it, `indices` (the net's index in each input's `nets`,
 or null), `status` and `terminals`. Each terminal row has `part`, `terminal` and
 `status`. Every `status` list has one entry per input, in input order:

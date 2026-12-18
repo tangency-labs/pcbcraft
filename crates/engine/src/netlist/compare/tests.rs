@@ -860,15 +860,27 @@ fn full_report_lists_nets_only_some_inputs_have() {
     assert_eq!(statuses(&shared_nets[5]), vec!["missing", "differs", "differs"]);
     assert_eq!(statuses(terminal_row(&shared_nets[5], "component-1", "7")), vec!["missing", "differs", "differs"]);
 
-    // Unmatched peer nets without a persistent ID stay separate so ambiguous names are not conflated.
-    let mut null_id = added.clone();
-    null_id["nets"][5]["id"] = Value::Null;
-    let separate =
-        run_inputs(&mut s, json!({"inputs":[{"netlist":reference},{"netlist":null_id.to_string()},{"netlist":null_id.to_string()}],"report":"full"}));
-    let separate_nets = separate["nets"].as_array().unwrap();
-    assert_eq!(separate_nets.len(), 7);
-    assert_eq!(separate_nets[5]["indices"], json!([null, 5, null]));
-    assert_eq!(separate_nets[6]["indices"], json!([null, null, 5]));
+    // Without an ID, identical nonempty membership still identifies the shared addition.
+    added["nets"][5]["id"] = Value::Null;
+    let mut full = |a: &Value, b: &Value| {
+        let inputs = json!([{"netlist":reference},{"netlist":a.to_string()},{"netlist":b.to_string()}]);
+        run_inputs(&mut s, json!({"inputs":inputs,"report":"full"}))
+    };
+    let grouped = full(&added, &added);
+    assert_eq!(grouped["nets"], shared["nets"]);
+
+    // The same name and a partial overlap are insufficient, as are two empty sets.
+    let mut wider = added.clone();
+    let pin = wider["nets"][4]["terminals"].as_array_mut().unwrap().pop().unwrap();
+    wider["nets"][5]["terminals"].as_array_mut().unwrap().push(pin);
+    let mut empty = added.clone();
+    empty["nets"][5]["terminals"] = json!([]);
+    for separate in [full(&added, &wider), full(&empty, &empty)] {
+        let nets = separate["nets"].as_array().unwrap();
+        assert_eq!(nets.len(), 7);
+        assert_eq!(nets[5]["indices"], json!([null, 5, null]));
+        assert_eq!(nets[6]["indices"], json!([null, null, 5]));
+    }
 }
 
 /// Absence from the reference is not the same as a reference net with no terminals.
