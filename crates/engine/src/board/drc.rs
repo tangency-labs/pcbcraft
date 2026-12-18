@@ -1915,7 +1915,9 @@ fn tighten_minimums(effective: &mut super::rules::Effective, profile: &super::fa
             && limit > *minimum
         {
             *minimum = limit;
-            effective.sources.insert(field.into(), super::rules::Source::FabricationProfile { profile: profile.id, revision: profile.revision, entry });
+            effective
+                .sources
+                .insert(field.into(), super::rules::Source::FabricationProfile { profile: profile.id, revision: profile.revision, entry });
         }
     }
 }
