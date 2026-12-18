@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 use pcbcraft_board_solid::assembly::AssemblyError;
 use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_SYMBOL_FIELDS, Session, board::view::BoardView};
@@ -22,7 +22,7 @@ fn board_view(session: &Session) -> BoardView<'_> {
 fn example() -> Session {
     let project = crate::example_projects::find(EXAMPLE).unwrap().decode().unwrap();
     let mut session = Session::default();
-    session.open_snapshot(Arc::new(project));
+    session.open_snapshot(project);
     let mut setup = session.inspect()["project"]["board"]["setup"].clone();
     setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
     apply(&mut session, SET_BOARD_SETUP, json!({"setup": setup}));
@@ -31,7 +31,7 @@ fn example() -> Session {
 
 fn run(session: &Session, options: Options) -> Result<Export, AssemblyError> {
     let catalog = session.model_catalog();
-    export(session.project().unwrap(), board_view(session), Some(&catalog), options)
+    export(session.project().unwrap(), board_view(session), Some(&*catalog), options)
 }
 
 fn text(export: &Export) -> String {
@@ -157,6 +157,6 @@ fn a_board_without_an_outline_is_refused() {
 fn an_undeclared_thickness_is_refused() {
     let project = crate::example_projects::find(EXAMPLE).unwrap().decode().unwrap();
     let mut session = Session::default();
-    session.open_snapshot(Arc::new(project));
+    session.open_snapshot(project);
     assert_eq!(run(&session, Options::default()).unwrap_err(), AssemblyError::NoFinishedThickness);
 }

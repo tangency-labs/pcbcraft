@@ -549,6 +549,11 @@ impl Headless {
         self.session.snapshot()
     }
 
+    /// The session's installed library sources, for reading library-bound 3D models.
+    pub fn model_catalog(&self) -> std::sync::Arc<pcbcraft_engine::library::sources::Catalog> {
+        self.session.model_catalog()
+    }
+
     /// Offer `file.save_as` through the host's storage writer. Discovery then lists it; an
     /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
     /// this, `file.save_as` is refused like every other window command.
