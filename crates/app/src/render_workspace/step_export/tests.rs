@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 use super::{Export, Options, export};
 
-const EXAMPLE: &str = "stm32-led-controller";
+/// The bundled dual-LED board: straight-edged (chamfered) outline, 14 placed parts on two copper
+/// layers, every one with an embedded model.
+const EXAMPLE: &str = "dual-led";
 
 fn apply(session: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(session.revision());
@@ -56,7 +58,7 @@ fn example_board_exports_every_placed_part() {
     let session = example();
     let board = board_view(&session);
     let footprints: Vec<_> = board.footprints().map(|footprint| (footprint.id.clone(), footprint.reference.into_owned())).collect();
-    assert_eq!(footprints.len(), 15);
+    assert_eq!(footprints.len(), 14);
     let export = run(&session, Options::default()).unwrap();
     assert!(export.unbound.is_empty(), "{:?}", export.unbound);
     assert!(export.excluded.is_empty());
@@ -69,7 +71,7 @@ fn example_board_exports_every_placed_part() {
     assert_eq!(occurrences(&export), names);
     let distinct: BTreeSet<_> = footprints.iter().map(|(_, reference)| reference).collect();
     assert_eq!(distinct.len(), footprints.len(), "the example's references are unique");
-    assert_eq!(export.summary()["components"].as_array().unwrap().len(), 15);
+    assert_eq!(export.summary()["components"].as_array().unwrap().len(), 14);
 }
 
 /// The same snapshot and options give the same bytes, from a fresh session too.
@@ -101,16 +103,16 @@ fn exclude_dnp_removes_do_not_populate_parts() {
     apply(&mut session, SET_SYMBOL_FIELDS, params);
 
     let kept = run(&session, Options::default()).unwrap();
-    assert_eq!(kept.components.len(), 15, "without the option a DNP part is still exported");
+    assert_eq!(kept.components.len(), 14, "without the option a DNP part is still exported");
     let export = run(&session, Options { exclude_dnp: true, ..Options::default() }).unwrap();
     assert_eq!(export.excluded.len(), 1);
     assert_eq!(export.excluded[0].footprint, footprint);
     assert_eq!(export.excluded[0].reference, reference);
     assert_eq!(export.excluded[0].reason.as_deref(), Some("do_not_populate"));
-    assert_eq!(export.components.len(), 14);
+    assert_eq!(export.components.len(), 13);
     assert!(export.unbound.is_empty(), "{:?}", export.unbound);
     let names = occurrences(&export);
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 14);
     assert!(!names.contains(&reference), "{reference} is still in the assembly");
 }
 

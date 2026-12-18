@@ -51,6 +51,9 @@ model with a refused solid is left out whole rather than written in part.
 
 - A board without a Board Outline: *the board has no outline; draw a closed
   Board Outline before exporting the assembly*.
+- A Board Outline drawn with arcs or curved corners: the exact board solid
+  supports straight-edged outlines only for now, so the export is refused
+  rather than approximated.
 - A board whose Board Setup declares no finished thickness; bottom parts sit on
   the bottom surface, so no nominal value stands in for it.
 - An existing output file is never replaced. The CLI and MCP also refuse a
