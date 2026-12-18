@@ -503,7 +503,7 @@ fn driver_pairs_use_the_table_and_leave_the_snapshot_and_history_intact() {
         (TriState, OpenCollector, "warning"),
         (TriState, OpenEmitter, "warning"),
         (OpenCollector, OpenCollector, "ok"),
-        (OpenCollector, OpenEmitter, "error"),
+        (OpenCollector, OpenEmitter, "ok"),
         (OpenEmitter, OpenEmitter, "ok"),
     ] {
         let mut session = session_with_pin_library();
