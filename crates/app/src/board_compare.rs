@@ -105,8 +105,16 @@ pub(crate) struct Overlay {
 
 impl Overlay {
     /// Both versions, without a selected row, for a single offscreen frame.
-    pub(crate) fn picture(before: &Project, after: &Project, target: BoardTarget) -> Result<Self, String> {
-        Ok(Self { report: Arc::new(compare(before, after, (target, 0))?), shown: Shown::Both, chosen: None })
+    pub(crate) fn picture(before: &Project, after: &Project, target: BoardTarget, layers: Option<&[uuid::Uuid]>) -> Result<Self, String> {
+        let mut report = compare(before, after, (target, 0))?;
+        // The canvas's hidden layers cannot include layers missing from the current board.
+        if let Some(shown) = layers {
+            for row in &mut report.rows {
+                row.before.retain(|mark| mark.on_layers(shown));
+                row.after.retain(|mark| mark.on_layers(shown));
+            }
+        }
+        Ok(Self { report: Arc::new(report), shown: Shown::Both, chosen: None })
     }
 
     /// Draw the marks that belong to the version on the canvas, the chosen change last.

@@ -179,11 +179,14 @@ pub(crate) fn paint(painter: &Painter, camera: &Camera, canvas: Rect, hidden: &B
     let screen = |points: &[Point]| -> Vec<egui::Pos2> { points.iter().map(|&point| camera.screen(point, canvas)).collect() };
     let line = |points: Vec<egui::Pos2>| {
         let bounds = Rect::from_points(&points);
-        if !canvas.intersects(bounds.expand(stroke.width)) {
+        // A hollow subpixel marker reaches beyond the path by its radius plus half a stroke.
+        let collapsed = !points.is_empty() && bounds.width().max(bounds.height()) < 1.;
+        let margin = if collapsed && tone.dashed() { 2.5 * stroke.width } else { stroke.width };
+        if !canvas.intersects(bounds.expand(margin)) {
             return;
         }
         // A collapsed path has no room for dashes. Keep old places hollow and new ones solid.
-        if bounds.width().max(bounds.height()) < 1. {
+        if collapsed {
             if tone.dashed() {
                 painter.circle_stroke(bounds.center(), 2. * stroke.width, stroke);
             } else {
@@ -228,6 +231,11 @@ pub(crate) fn paint(painter: &Painter, camera: &Camera, canvas: Rect, hidden: &B
 }
 
 impl Mark {
+    /// Layer-independent marks remain visible even with an empty selection.
+    pub(super) fn on_layers(&self, shown: &[Uuid]) -> bool {
+        self.layers.is_empty() || self.layers.iter().any(|layer| shown.contains(layer))
+    }
+
     /// Whether every layer the mark is on is hidden.
     pub(super) fn hidden(&self, hidden: &BTreeSet<String>) -> bool {
         !self.layers.is_empty() && self.layers.iter().all(|layer| hidden.contains(&layer.to_string()))

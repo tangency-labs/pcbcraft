@@ -68,7 +68,7 @@ pub fn render_comparison(
     size: [u32; 2],
 ) -> Result<LayoutSnapshot, String> {
     let board = after.board_view(target).ok_or("The addressed board is unavailable.")?;
-    let overlay = crate::board_compare::Overlay::picture(before, after, target)?;
+    let overlay = crate::board_compare::Overlay::picture(before, after, target, view.layers.as_deref())?;
     render(board, view, size, Some(overlay))
 }
 
