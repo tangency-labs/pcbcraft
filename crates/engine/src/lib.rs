@@ -75,7 +75,7 @@ pub use board::origin::SET_PLACEMENT_ORIGIN;
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
 pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
-pub use board::test_points::SET_TEST_POINT;
+pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, ROUTE_BUNDLE,
     ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
@@ -343,6 +343,8 @@ enum ParamKind {
     LabelPinLength,
     /// Net names that select a footprint's pads for fan-out.
     FanoutNets,
+    /// Net names that get test points, as many as a large selection of parts has.
+    TestPointNets,
     /// How far past the minimum gap a fan-out via may move from its pad.
     FanoutReach,
     Coordinate,
@@ -521,6 +523,10 @@ enum ParamKind {
     PhysicalPadId,
     TestPointPurpose,
     TestPointSides,
+    /// One board face probed for test: top or bottom.
+    TestPointFace,
+    /// Test points wanted on each net.
+    TestPointCount,
     /// A via protection name, or null to follow the board default.
     ViaProtection,
     /// An assembly profile UUID from inspection.
@@ -953,6 +959,8 @@ impl ParamKind {
             Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
+            Self::TestPointFace => json!({"type":"string","enum":["top","bottom"]}),
+            Self::TestPointCount => json!({"type":"integer","minimum":1,"maximum":board::test_points::choose::MAX_PER_NET,"default":1}),
             Self::ViaProtection => board::via_protection::schema(),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
@@ -1136,10 +1144,11 @@ impl ParamKind {
             Self::PadAddress => board::track::pad_address_schema(),
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
+            Self::FanoutNets => board::track::fanout::nets_schema(board::track::fanout::MAX_NET_FILTER),
+            Self::TestPointNets => board::track::fanout::nets_schema(board::test_points::choose::MAX_NETS),
             Self::LabelPins => schematic::label_pins::pins_schema(),
             Self::LabelPinStyle => json!({"type":"string","enum":["local","global","hierarchical"]}),
             Self::LabelPinLength => schematic::label_pins::length_schema(),
-            Self::FanoutNets => board::track::fanout::nets_schema(),
             Self::FanoutReach => board::track::fanout::reach_schema(),
             Self::SymbolDefinition => json!({"type":"string","minLength":1,"maxLength":64}),
             Self::Displacement => json!({"type": "integer", "minimum": -2 * MAX_CENTER_NM, "maximum": 2 * MAX_CENTER_NM}),
@@ -1799,6 +1808,10 @@ impl ParamKind {
             Self::TestPointPurpose => Err("must be assembly or fabrication"),
             Self::TestPointSides if serde_json::from_value::<Option<board::test_points::Sides>>(value.clone()).is_ok() => Ok(()),
             Self::TestPointSides => Err("must be top, bottom, both or null"),
+            Self::TestPointFace if matches!(value.as_str(), Some("top" | "bottom")) => Ok(()),
+            Self::TestPointFace => Err("must be top or bottom"),
+            Self::TestPointCount if value.as_u64().is_some_and(|count| (1..=board::test_points::choose::MAX_PER_NET).contains(&count)) => Ok(()),
+            Self::TestPointCount => Err("must be a whole number from 1 to 100"),
             Self::ViaProtection if value.is_null() || value.as_str().and_then(board::via_protection::ViaProtection::parse).is_some() => Ok(()),
             Self::ViaProtection => Err("must be open, tented_top, tented_bottom, tented, plugged, filled, filled_capped or null"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -2129,6 +2142,8 @@ impl ParamKind {
             Self::LabelPinStyle => Err("must be local, global or hierarchical"),
             Self::LabelPinLength => schematic::label_pins::validate_length(value),
             Self::FanoutNets => board::track::fanout::validate_nets(value),
+            Self::TestPointNets if board::track::fanout::distinct_nets(value, board::test_points::choose::MAX_NETS) => Ok(()),
+            Self::TestPointNets => Err("must list 1 to 4096 distinct net names"),
             Self::FanoutReach => board::track::fanout::validate_reach(value),
             Self::NetLabelStyle if serde_json::from_value::<net_labels::Style>(value.clone()).is_ok() => Ok(()),
             Self::PasteLabelStyle if matches!(value.as_str(), Some("local" | "global")) => Ok(()),
@@ -6686,6 +6701,59 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: CHOOSE_TEST_POINTS,
+        title: "Choose Test Points",
+        summary: "Mark existing pads and vias as test points so that each net has enough of them, in one undo step. Marks that exist are kept and count on either face. A chosen pad or via is open in the solder mask on the probed side and keeps the given distances. Returns test_points with the added points and, for each net left short, why its pads and vias were refused.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "purpose",
+                required: true,
+                summary: "assembly probes the assembled board, so parts on the probed side block access; fabrication probes the bare board",
+                kind: ParamKind::TestPointPurpose,
+            },
+            Param { name: "side", required: true, summary: "Board face the probes reach: top or bottom", kind: ParamKind::TestPointFace },
+            Param {
+                name: "spacing_nm",
+                required: true,
+                summary: "Smallest center-to-center distance between two test points on the probed side",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "land_nm",
+                required: true,
+                summary: "Smallest open copper a probe needs: the diameter of a circle round the center of the pad or via",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "part_clearance_nm",
+                required: false,
+                summary: "Distance from the copper to the courtyards on the probed side, for assembly; default 0 only keeps it out from under parts",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "edge_clearance_nm",
+                required: false,
+                summary: "Distance from the copper to the board edge; default 0",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "per_net",
+                required: false,
+                summary: "Test points wanted on each net, 1 to 100; default 1",
+                kind: ParamKind::TestPointCount,
+            },
+            Param {
+                name: "nets",
+                required: false,
+                summary: "Names of the nets to cover; omitted covers every net with two or more pads",
+                kind: ParamKind::TestPointNets,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the choice without changing the project or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: SET_COPPER_LOCKED,
         title: "Set Copper Lock",
         summary: "Lock or unlock selected tracks and vias atomically. Locked copper stays selectable; edits to geometry, sizes or deletion fail as a whole. Copies preserve locks.",
@@ -8399,6 +8467,7 @@ impl Session {
             | FANOUT_PADS
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
+            | CHOOSE_TEST_POINTS
             | SET_VIA_STITCH_GROUP
             | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
@@ -9001,6 +9070,15 @@ impl Session {
             self.validate_project_command(id, params)?;
             let before = self.revision;
             let report = self.set_outline_dimension(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
+        }
+        if id == CHOOSE_TEST_POINTS {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.choose_test_points(params)?;
             if self.revision != before {
                 self.report_committed(id, params);
             }
@@ -9743,6 +9821,7 @@ impl Session {
                 | FANOUT_PADS
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
+                | CHOOSE_TEST_POINTS
                 | SET_VIA_STITCH_GROUP
                 | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
@@ -10359,6 +10438,9 @@ impl Session {
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => self.validate_fabrication_connectivity(params)?,
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
             SET_TEST_POINT => self.set_test_point(params)?,
+            CHOOSE_TEST_POINTS => {
+                self.choose_test_points(params)?;
+            }
             SET_VIA_PROTECTION => self.set_via_protection(params)?,
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
