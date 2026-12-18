@@ -19,8 +19,7 @@ mod tests;
 
 use crate::{
     Project, SheetTarget,
-    library_graphics::Geometry,
-    net_labels::Label,
+    library_graphics::{Fill, Geometry},
     schematic::{ElectricalType, PinOrientation, Point, Shape, SymbolPlacement, TextAlign, place},
 };
 use serde_json::{Value, json};
@@ -103,11 +102,16 @@ fn uid(seed: &str) -> String {
 struct Rows {
     text: String,
     ticket: u64,
+    /// Set once the text reached [`MAX_EXPORT_BYTES`]; later records are dropped, not built.
+    full: bool,
 }
 
 impl Rows {
     /// Start a document; `uuid` is its identifier.
     fn head(&mut self, doc_type: &str, uuid: &str) {
+        if self.full {
+            return;
+        }
         self.ticket += 1;
         let body = json!({"docType":doc_type,"client":uid("client"),"uuid":uuid,"updateTime":0,"version":"1","editVersion":EDITOR_VERSION});
         let _ = writeln!(self.text, "{}||{body}|", json!({"type":"DOCHEAD","ticket":self.ticket}));
@@ -115,8 +119,12 @@ impl Rows {
 
     /// Append one record of the current document.
     fn row(&mut self, kind: &str, id: &str, body: Value) {
+        if self.full {
+            return;
+        }
         self.ticket += 1;
         let _ = writeln!(self.text, "{}||{body}|", json!({"type":kind,"ticket":self.ticket,"id":id}));
+        self.full = self.text.len() > MAX_EXPORT_BYTES;
     }
 }
 
@@ -125,6 +133,8 @@ impl Rows {
 struct SymbolKey {
     library: String,
     id: String,
+    /// The pinned library revision: two placements of one id can carry different drawings.
+    revision: u32,
     unit: String,
     turns: u8,
     mirrored: bool,
@@ -156,6 +166,7 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
             refusals.push(format!("sheet `{name}` has hierarchical sheets or ports"));
         }
     }
+    refusals.extend(label_scope_refusals(&sheets));
     if !refusals.is_empty() {
         return Err(ExportError::Refused(refusals));
     }
@@ -174,7 +185,7 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
     let schematic = uid(&format!("sch:{title}"));
     let net_port = uid("net-port-symbol");
     let net_device = uid("net-port-device");
-    let mut rows = Rows { text: String::new(), ticket: 0 };
+    let mut rows = Rows { text: String::new(), ticket: 0, full: false };
     rows.head("SCH", &schematic);
     rows.row("META", "META", json!({"title":title,"source":"","board":"","zIndex":null}));
     for (index, (sheet, name)) in sheets.iter().enumerate() {
@@ -184,7 +195,7 @@ pub fn export_schematic(project: &Project, title: &str) -> Result<Exported, Expo
         write_symbol(&mut rows, doc);
     }
     write_net_port(&mut rows, &net_port, &net_device);
-    if rows.text.len() > MAX_EXPORT_BYTES {
+    if rows.full {
         return Err(ExportError::Archive(format!("EasyEDA export exceeds {} MiB", MAX_EXPORT_BYTES >> 20)));
     }
     Ok(Exported { epru: rows.text, report })
@@ -195,6 +206,7 @@ fn symbol_key(symbol: &SymbolPlacement) -> SymbolKey {
     SymbolKey {
         library: symbol.definition.library.clone(),
         id: symbol.definition.id.clone(),
+        revision: symbol.definition.revision,
         unit: symbol.unit_definition().unit_id().to_owned(),
         turns: symbol.turns(),
         mirrored: symbol.is_mirrored(),
@@ -310,7 +322,28 @@ fn write_page(
         rows.row("ATTR", &attr, page_attr(&group, "NET", "", start, bump(&mut z), false));
     }
     for (n, label) in sheet.net_labels().iter().enumerate() {
-        write_label(rows, sheet, label, &doc, n, origin, (net_port, net_device), bump(&mut z));
+        let name = sheet.resolved_net_name(&label.name).into_owned();
+        write_net_port_component(
+            rows,
+            &format!("{doc}:label:{n}"),
+            on_page(origin, label.at),
+            label.rotation,
+            &name,
+            (net_port, net_device),
+            bump(&mut z),
+        );
+        if !label.style.global() {
+            report.note("local net labels (exported as project-wide net ports; names are unique to their sheet)");
+        }
+    }
+    for (n, symbol) in sheet.symbols().iter().enumerate() {
+        // A power symbol joins its net by name everywhere: say so with a net port at its terminal.
+        let Some(terminal) = symbol.definition.power_terminal() else { continue };
+        let (Some(part), Some(index)) = (sheet.component(symbol), symbol.unit_definition().pin_index(terminal)) else { continue };
+        let name = sheet.resolved_net_name(&part.display_value()).into_owned();
+        let at = on_page(origin, symbol.pins()[index]);
+        write_net_port_component(rows, &format!("{doc}:power:{n}"), at, 0, &name, (net_port, net_device), bump(&mut z));
+        report.note("power symbols (a net port with the power net's name is added at the terminal)");
     }
     for (n, text) in sheet.texts().iter().enumerate() {
         let text = text.resolved(sheet);
@@ -332,25 +365,47 @@ fn write_page(
     report.note("sheet frame and title block");
 }
 
-/// Write one net label as a placed net-port component.
+/// Write one placed net-port component that joins every net port of the same name.
 #[allow(clippy::too_many_arguments)]
-fn write_label(rows: &mut Rows, sheet: &Project, label: &Label, doc: &str, n: usize, origin: [i64; 2], (net_port, net_device): (&str, &str), z: u32) {
-    let id = uid(&format!("{doc}:label:{n}"));
-    let (x, y) = on_page(origin, label.at);
+fn write_net_port_component(rows: &mut Rows, seed: &str, at: (f64, f64), rotation: u16, name: &str, (net_port, net_device): (&str, &str), z: u32) {
+    let id = uid(seed);
+    let (x, y) = at;
     rows.row(
         "COMPONENT",
         &id,
-        json!({"partId":"NetPort.1","x":x,"y":y,"rotation":label.rotation % 360,"isMirror":false,"attrs":{},"zIndex":z,"locked":false}),
+        json!({"partId":"NetPort.1","x":x,"y":y,"rotation":rotation % 360,"isMirror":false,"attrs":{},"zIndex":z,"locked":false}),
     );
-    let name = sheet.resolved_net_name(&label.name).into_owned();
     for (k, (key, value, at)) in
-        [("Symbol", net_port.to_owned(), None), ("Device", net_device.to_owned(), None), ("Global Net Name", name, Some((x, y)))]
+        [("Symbol", net_port.to_owned(), None), ("Device", net_device.to_owned(), None), ("Global Net Name", name.to_owned(), Some((x, y)))]
             .into_iter()
             .enumerate()
     {
         let attr = uid(&format!("{id}:attr:{k}"));
         rows.row("ATTR", &attr, page_attr(&id, key, &value, at, z + 1 + k as u32, at.is_some()));
     }
+}
+
+/// Refuse a local label whose name is also used on another sheet: EasyEDA net ports join by name
+/// across the whole project, so exporting it would silently merge nets that are separate here.
+fn label_scope_refusals(sheets: &[(Project, String)]) -> Vec<String> {
+    let mut by_name: BTreeMap<String, Vec<(usize, bool)>> = BTreeMap::new();
+    for (index, (sheet, _)) in sheets.iter().enumerate() {
+        for label in sheet.net_labels() {
+            by_name.entry(sheet.resolved_net_name(&label.name).into_owned()).or_default().push((index, !label.style.global()));
+        }
+    }
+    let mut out = Vec::new();
+    for (name, uses) in by_name {
+        for &(index, local) in &uses {
+            if local && uses.iter().any(|&(other, _)| other != index) {
+                let reason = format!("local label `{name}` on sheet `{}` has the same name as a label on another sheet", sheets[index].1);
+                if !out.contains(&reason) {
+                    out.push(reason);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// EasyEDA `Pin Type` text for a native electrical type.
@@ -396,22 +451,22 @@ fn write_symbol(rows: &mut Rows, doc: &SymbolDoc<'_>) {
         format!("e{n}")
     };
     let mut shapes: Vec<(&'static str, Value)> = Vec::new();
-    let line = |part: &str, z: u32, pts: &[Point]| {
+    let line = |part: &str, z: u32, pts: &[Point], closed: bool| {
         json!({"partId":part,"groupId":"","locked":false,"zIndex":z,
             "points":pts.iter().map(|p| json!({"x":units(p.x_nm),"y":units(p.y_nm)})).collect::<Vec<_>>(),
-            "closed":false,"strokeColor":null,"strokeStyle":null,"fillColor":null,"strokeWidth":null,"fillStyle":null})
+            "closed":closed,"strokeColor":null,"strokeStyle":null,"fillColor":null,"strokeWidth":null,"fillStyle":null})
     };
     for shape in &unit.drawing {
         match shape {
             Shape::Line(a, b) => {
                 let pts = [posed(symbol, *a), posed(symbol, *b)];
                 points.extend(pts);
-                shapes.push(("POLY", line(&part, n + 1, &pts)));
+                shapes.push(("POLY", line(&part, n + 1, &pts, false)));
             }
             Shape::Polyline(path) => {
                 let pts: Vec<Point> = path.iter().map(|p| posed(symbol, *p)).collect();
                 points.extend(pts.iter().copied());
-                shapes.push(("POLY", line(&part, n + 1, &pts)));
+                shapes.push(("POLY", line(&part, n + 1, &pts, false)));
             }
             Shape::Rect(a, b) => {
                 let (a, b) = (posed(symbol, *a), posed(symbol, *b));
@@ -441,13 +496,28 @@ fn write_symbol(rows: &mut Rows, doc: &SymbolDoc<'_>) {
                 ));
             }
             Shape::Graphic(graphic) => {
-                if matches!(graphic.geometry, Geometry::Text { .. }) {
+                if let Geometry::Text { at, text, height_nm, align: anchor, .. } = &graphic.geometry {
+                    let at = posed(symbol, *at);
+                    points.push(at);
+                    shapes.push((
+                        "TEXT",
+                        json!({"partId":part,"groupId":"","locked":false,"zIndex":n + 1,"x":units(at.x_nm),"y":units(at.y_nm),"rotation":0,"value":text,"color":null,
+                            "fillColor":null,"fontFamily":null,"fontSize":units(*height_nm),"strikeout":null,"underline":null,"italic":null,"fontWeight":null,
+                            "align":align(*anchor),"version":"2.0"}),
+                    ));
                     continue;
                 }
+                // Rectangles, circles and closed polylines are projected as open point lists.
+                let closed = graphic.closed();
                 for path in graphic.paths() {
                     let pts: Vec<Point> = path.iter().map(|p| posed(symbol, *p)).collect();
                     points.extend(pts.iter().copied());
-                    shapes.push(("POLY", line(&part, n + 1, &pts)));
+                    let mut body = line(&part, n + 1, &pts, closed);
+                    body["strokeWidth"] = json!(units(graphic.stroke_nm));
+                    if graphic.fill == Fill::Solid {
+                        body["fillStyle"] = json!("SOLID");
+                    }
+                    shapes.push(("POLY", body));
                 }
             }
         }

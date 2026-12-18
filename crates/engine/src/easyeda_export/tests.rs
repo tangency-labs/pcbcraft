@@ -136,3 +136,58 @@ fn pin_rotation_matches_the_observed_convention() {
     assert_eq!(pin_rotation(PinOrientation::Right, 1, false), 90);
     assert_eq!(pin_rotation(PinOrientation::Right, 0, true), 180);
 }
+
+/// Names of every `Global Net Name` attribute on the first page.
+fn net_port_names(exported: &Exported) -> Vec<String> {
+    let doc = read(exported);
+    let page = doc.documents.iter().find(|d| d.doc_type == "SCH_PAGE").unwrap();
+    page.rows
+        .iter()
+        .filter(|r| r.kind == "ATTR" && r.body["key"] == "Global Net Name")
+        .map(|r| r.body["value"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A power symbol joins its net by name, so it gets a net port with the power net's name.
+#[test]
+fn power_symbols_export_a_named_net_port_at_their_terminal() {
+    let mut session = fixture();
+    let library = session.libraries().latest_symbol("power", "gnd").unwrap();
+    let params = json!({"library":"power","definition":"gnd","definition_revision":library.revision(),"definition_digest":crate::library::sources::symbol_digest(&library).unwrap(),
+        "value":"GND","x_nm":60*GRID_NM,"y_nm":20*GRID_NM});
+    apply(&mut session, crate::PLACE_SYMBOL, params);
+    let project = session.project().unwrap();
+    let exported = export_schematic(&project, "Demo").unwrap();
+    assert!(net_port_names(&exported).iter().any(|name| name == "GND"));
+    assert!(exported.report.notes().any(|(note, _)| note.contains("power symbols")));
+}
+
+/// A local label name reused on another sheet is refused, because net ports join across sheets.
+#[test]
+fn local_label_names_shared_between_sheets_are_refused() {
+    let mut session = fixture();
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let second = session.project().unwrap().sheets().last().unwrap().target;
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":second.id(),"name":"CLOCK_IN","style":"local","x_nm":0,"y_nm":0}));
+    let project = session.project().unwrap();
+    let error = export_schematic(&project, "Demo").unwrap_err();
+    assert!(matches!(&error, ExportError::Refused(reasons) if reasons.iter().any(|r| r.contains("local label `CLOCK_IN`"))), "{error}");
+    // The same name as a global label on both sheets is one project-wide net and exports.
+    let mut ok = fixture();
+    apply(&mut ok, crate::sheets::CREATE_SHEET, json!({"name":"Second"}));
+    let second = ok.project().unwrap().sheets().last().unwrap().target;
+    apply(&mut ok, crate::net_labels::ADD, json!({"sheet":second.id(),"name":"POWER_OUT","style":"global","x_nm":0,"y_nm":0}));
+    assert!(export_schematic(&ok.project().unwrap(), "Demo").is_ok());
+}
+
+/// Rows stop growing once the size cap is reached instead of building the whole export first.
+#[test]
+fn rows_stop_at_the_size_cap() {
+    let mut rows = Rows { text: "x".repeat(MAX_EXPORT_BYTES), ticket: 0, full: false };
+    rows.row("ATTR", "a", json!({}));
+    assert!(rows.full);
+    let length = rows.text.len();
+    rows.row("ATTR", "b", json!({}));
+    rows.head("SYMBOL", "c");
+    assert_eq!(rows.text.len(), length);
+}
