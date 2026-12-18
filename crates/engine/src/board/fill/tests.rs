@@ -2594,3 +2594,41 @@ fn clearance_cuts_tangent_to_another_boundary_subtract() {
         }
     }
 }
+
+/// A pair-only edit changes the actual pour, without changing either net's unary minimum.
+#[test]
+fn class_pair_spacing_refills_after_removal_undo_and_reopen() {
+    use crate::{
+        net_classes,
+        nets::{ClassTarget, SET_CLASSES},
+    };
+    let (mut s, via) = foreign_via_in_a_zone(None);
+    let foreign = s.project().unwrap().net_classes().definitions.iter().find(|class| class.name == "Wide").unwrap().id;
+    s.apply(
+        net_classes::CREATE,
+        &json!({"name":"Plane","rules":{},"clearance_to":{(foreign.to_string()):1_200_000},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let project = s.project().unwrap();
+    let plane = project.net_classes().definitions.iter().find(|class| class.name == "Plane").unwrap().id;
+    let target = ClassTarget::Persistent { project: project.id(), scope: project.net_scope(), net: view(&s).zones()[0].net };
+    s.apply(SET_CLASSES, &json!({"target":target,"classes":[plane],"expected_revision":s.revision()})).unwrap();
+    let verify = |s: &mut Session, minimum| {
+        assert!(view(s).filled_zones().is_none());
+        s.execute(REFILL_ZONES, &json!({})).unwrap();
+        let v = view(s);
+        let fill = v.filled_zones().unwrap().unwrap();
+        let item = obstacles(v, &BoardGeometry::new(v)).unwrap().into_iter().find(|o| o.object.name == via.to_string()).unwrap();
+        let within = |gap| fill.zones[0].islands.iter().any(|island| intersects_copper(&island.region, &item.object.contour, gap).unwrap());
+        assert!(!within(minimum));
+        assert!(within(minimum + 50_000));
+    };
+    verify(&mut s, 1_200_000);
+    s.apply(net_classes::UPDATE, &json!({"class":plane,"name":"Plane","rules":{},"clearance_to":{},"expected_revision":s.revision()})).unwrap();
+    verify(&mut s, 600_000);
+    s.apply("edit.undo", &json!(null)).unwrap();
+    verify(&mut s, 1_200_000);
+    let docs = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    s.open_snapshot(crate::persistence::decode_documents(&docs).unwrap());
+    verify(&mut s, 1_200_000);
+}

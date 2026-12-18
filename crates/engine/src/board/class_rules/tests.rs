@@ -606,3 +606,80 @@ fn pending_board_split_refuses_selection_assignment() {
     assert!(view(&s).net_class_target_for_copper(&name).is_err());
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
+
+/// Two isolated, explicitly assigned vias give exact integer gaps independently of pad shapes.
+#[test]
+fn class_pair_spacing_agrees_for_routes_queries_and_checks() {
+    use crate::board::route::{DEFAULT_BUDGET, Mode, Outcome, Posture, Request};
+    for gap in [5_999_999, 6_000_000] {
+        let mut s = routed_fixture();
+        drc::tests::outline(&mut s);
+        let a = class(&mut s, "A", json!({"clearance_nm":1_500_000}));
+        let b = class(&mut s, "B", json!({"clearance_nm":200_000}));
+        let head = Point { x_nm: 3_000_000, y_nm: 30_000_000 };
+        for (component, terminal, id, at) in [(0, "1", a, head), (1, "2", b, Point { x_nm: head.x_nm + gap + 600_000, ..head })] {
+            assign(&mut s, component, terminal, &[id]);
+            let target = view(&s).net_class_target_for_copper(&pad(&s, component, terminal).0).unwrap().unwrap();
+            apply(&mut s, crate::ADD_VIA, json!({"target":target,"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+        }
+        let board = view(&s).target;
+        let query = |s: &Session| s.clearance_query_with_rules(board, &json!({})).unwrap();
+        let mut check = drc::CopperCheck::new(query(&s)).unwrap();
+        let mut names: Vec<_> = view(&s).vias().iter().map(|via| via.id.to_string()).collect();
+        names.sort();
+        let violates = |report: &Report| report.violations.iter().any(|v| v.kind == Kind::Clearance && v.items == names);
+        assert!(!violates(check.report()));
+        let route = |s: &Session, mode| {
+            let request = Request {
+                mode,
+                merge_same_net: false,
+                fixed: Vec::new(),
+                head,
+                target: Point { x_nm: head.x_nm + 1_000_000, ..head },
+                layer: copper_layers(s)[0],
+                origin: None,
+                width_nm: 250_000,
+                posture: Posture::Diagonal,
+                flipped: false,
+                previous: Vec::new(),
+            };
+            s.plan_route(&query(s), &request, DEFAULT_BUDGET, &|| false).unwrap().outcome
+        };
+        assert_eq!(route(&s, Mode::Walkaround), Outcome::Reached);
+        apply(
+            &mut s,
+            net_classes::UPDATE,
+            json!({"class":a,"name":"A","rules":{"clearance_nm":1_500_000},"clearance_to":{(b.to_string()):6_000_000}}),
+        );
+        let q = query(&s);
+        let nets = |id| {
+            q.objects()
+                .iter()
+                .find(|o| q.authority().class_rules().unwrap().rules_for(&o.name).is_some_and(|policy| policy.resolution.classes == [id]))
+                .unwrap()
+                .intended_nets
+                .as_slice()
+        };
+        let (left, right) = (nets(a), nets(b));
+        assert_eq!(q.membership_clearance(left, right), 6_000_000);
+        assert_eq!(q.membership_clearance(right, left), 6_000_000);
+        assert_eq!(q.membership_clearance(left, left), 1_500_000);
+        assert_eq!(q.membership_clearance(right, right), 200_000);
+        assert_eq!(s.clearance_query(board, 7_000_000).unwrap().membership_clearance(left, right), 7_000_000);
+        let decision = q
+            .pairs()
+            .decisions
+            .into_iter()
+            .find(|d| names.contains(&q.objects()[d.first.unwrap()].name) && names.contains(&q.objects()[d.second].name))
+            .unwrap();
+        assert_eq!(decision.gap_nm, gap as f64);
+        assert_eq!(decision.clearance_nm, 6_000_000);
+        assert_eq!(decision.clearance_violation, gap < 6_000_000);
+        assert_eq!(violates(&reports(&s)), decision.clearance_violation);
+        check.update(q).unwrap();
+        assert_eq!(violates(check.report()), decision.clearance_violation);
+        for mode in [Mode::Walkaround, Mode::Shove] {
+            assert!(matches!(route(&s, mode), Outcome::Blocked { .. }));
+        }
+    }
+}

@@ -163,6 +163,7 @@ struct Obstacle {
     pad: bool,
     process: Process,
     through_hole: bool,
+    classes: Vec<Uuid>,
     clearance_nm: i64,
 }
 
@@ -310,7 +311,8 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
             let spacing_nets = geometry.spacing_memberships(node);
             let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(spacing_nets)).max(object.local_clearance_nm);
             let (process, through_hole) = process.get(&object.name).copied().unwrap_or_default();
-            Obstacle { object, net, pad, process, through_hole, clearance_nm }
+            let classes = class_rules.as_ref().map_or_else(Vec::new, |rules| rules.classes(spacing_nets));
+            Obstacle { object, net, pad, process, through_hole, classes, clearance_nm }
         })
         .collect())
 }
@@ -346,6 +348,8 @@ fn layer_message(view: BoardView<'_>, zone: &Zone, layer: Uuid, message: String)
 
 struct ZoneSources<'a> {
     objects: &'a [Obstacle],
+    pairs: &'a super::class_rules::PairRules,
+    zone_rules: &'a BTreeMap<Uuid, (i64, Vec<Uuid>)>,
     /// Pour exclusions on placed footprints, each with the nets it lets through.
     footprint_keepouts: &'a [(PourKeepout, BTreeSet<Uuid>)],
 }
@@ -366,9 +370,14 @@ fn zone_fill(
     canceled: Option<&AtomicBool>,
 ) -> Result<(ZoneFill, Vec<Problem>), String> {
     let mut problems = Vec::new();
-    let ZoneSources { objects, footprint_keepouts } = *sources;
+    let ZoneSources { objects, footprint_keepouts, pairs, zone_rules } = *sources;
     let rules = view.effective_rules().values;
-    let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
+    let (minimum, classes) = &zone_rules[&zone.net];
+    let clearance = zone.options.clearance_nm.unwrap_or_default().max(*minimum) + CLEARANCE_RESERVE_NM;
+    let zone_margin = |net: Uuid, local: i64| {
+        let (other, theirs) = &zone_rules[&net];
+        clearance.max(pairs.between(classes, theirs, *other) + CLEARANCE_RESERVE_NM).max(local)
+    };
     let outline = zone_material(zone)?;
     let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
@@ -383,7 +392,7 @@ fn zone_fill(
     }
     for other in objects.iter().filter(|o| o.object.layers.contains(&layer) && o.net != Some(zone.net)) {
         check_cancel(canceled)?;
-        let margin = clearance.max(other.clearance_nm + CLEARANCE_RESERVE_NM);
+        let margin = clearance.max(pairs.between(classes, &other.classes, other.clearance_nm) + CLEARANCE_RESERVE_NM);
         if bounds.is_some_and(|b| near(b, other.object.contour.bounds(), margin as f64 + cuts::BOUND_RESERVE_NM)) {
             cuts.push(Keepout::physical(&other.object.contour, margin, memo)?);
         }
@@ -405,7 +414,7 @@ fn zone_fill(
     for other in prior.iter().filter(|other| other.layer == layer && other.net != zone.net && !peer_ids.contains(&other.id)) {
         for island in &other.islands {
             check_cancel(canceled)?;
-            let margin = clearance.max(other.clearance_nm);
+            let margin = zone_margin(other.net, other.clearance_nm);
             if let (Some(base), Some(foreign)) = (bounds, island.region.bounds_nm())
                 && !near(base, foreign, margin as f64 + cuts::BOUND_RESERVE_NM)
             {
@@ -428,7 +437,7 @@ fn zone_fill(
     for other in peers {
         check_cancel(canceled)?;
         let polygon = zone_material(other)?;
-        let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
+        let pair_clearance = zone_margin(other.net, other.options.clearance_nm.unwrap_or_default() + CLEARANCE_RESERVE_NM);
         cuts.push(Keepout::plane(keep_away(&polygon, pair_clearance)?));
     }
     check_cancel(canceled)?;
@@ -744,7 +753,22 @@ pub(in crate::board) fn compute_cancellable(
             (placed.area, allowed)
         })
         .collect();
-    let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts };
+    // Zones address persistent nets directly, even when no pad or via projects that net.
+    let project = view.project();
+    let pairs = super::class_rules::PairRules::new(project);
+    let mut zone_rules = BTreeMap::new();
+    for zone in view.zones() {
+        if zone_rules.contains_key(&zone.net) || project.zone_net_state(zone.net) != "active" {
+            continue;
+        }
+        let classes: BTreeSet<_> =
+            project.net_registry.record(zone.net).into_iter().flat_map(|record| record.class_bindings.iter().map(|binding| binding.class)).collect();
+        let classes: Vec<_> = classes.into_iter().collect();
+        let resolved = project.resolve_net_classes(&classes, Some(view.target)).map_err(|error| error.to_string())?;
+        let minimum = resolved.values[&crate::net_classes::Property::ClearanceNm].unwrap_or(view.effective_rules().values.clearance_nm);
+        zone_rules.insert(zone.net, (minimum, classes));
+    }
+    let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts, pairs: &pairs, zone_rules: &zone_rules };
     let board = board_region(view)?;
     let inset = std::sync::OnceLock::new();
     let memo = view.project().zone_geometry_memo();

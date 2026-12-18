@@ -274,6 +274,12 @@ impl<'a> RouteObstacles<'a> {
             for &net in spacing {
                 batch.visit().await;
                 clearance = clearance.max(self.base.membership_clearance(&[], &[net]));
+                if self.base.net_rules.is_some() {
+                    for &source in &members {
+                        batch.visit().await;
+                        clearance = clearance.max(self.base.membership_clearance(&[source], &[net]));
+                    }
+                }
             }
             decisions.push(self.base.probe_decision(&probe, index, item, gap, clearance));
         }

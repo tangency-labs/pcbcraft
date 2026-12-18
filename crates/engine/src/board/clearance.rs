@@ -510,9 +510,7 @@ impl ClearanceQuery {
     }
     /// Probe and obstacle keep separate class preferences; only their spacing requirements combine.
     pub(super) fn membership_clearance(&self, left: &[usize], right: &[usize]) -> i64 {
-        self.net_rules.as_ref().map_or(self.authority.rules.values.clearance_nm, |rules| {
-            crate::net_classes::pair_clearance(rules.clearance(left), rules.clearance(right))
-        })
+        self.net_rules.as_ref().map_or(self.authority.rules.values.clearance_nm, |rules| rules.between(left, right))
     }
     /// Combine the probe's class rule with the addressed pad or copper obstacle's request.
     pub(super) fn obstacle_clearance(&self, probe: &[usize], obstacle: &Object) -> i64 {
