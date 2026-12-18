@@ -26,6 +26,11 @@ fn apply(session: &mut Session, command: &str, mut params: Value) {
 /// parallel phase threshold (islands, clearance, ratsnest, outline, courtyards) and includes
 /// real violations across multiple kinds.
 fn parallel_fixture() -> Session {
+    parallel_fixture_with_pins(&["1", "2"])
+}
+
+/// Connecting only pin 2 leaves pin 1 available as an auxiliary jumper land.
+fn parallel_fixture_with_pins(pins: &[&str]) -> Session {
     let mut session = Session::default();
     session.apply("project.new", &json!({"name": "parallel-drc-fixture", "create_board": true})).unwrap();
     let sheet = session.project().unwrap().sheet_target();
@@ -60,9 +65,9 @@ fn parallel_fixture() -> Session {
         symbols.push(symbol);
     }
 
-    // 65 pairs x 2 pins = 130 accepted nets (exercises parallel ratsnest).
+    // 65 pairs per connected pin, enough for parallel ratsnest even with one pin.
     for [a, b] in symbols.as_chunks::<2>().0 {
-        for terminal in ["1", "2"] {
+        for &terminal in pins {
             apply(
                 &mut session,
                 CONNECT_PINS,
@@ -183,6 +188,23 @@ fn parallel_drc_and_connectivity_match_single_thread_byte_for_byte() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!(before_revision, session.revision());
     assert_eq!(before_bytes, encode_documents(session.snapshot().unwrap()).unwrap());
+}
+
+/// Both chunks must resolve accepted jumper groups against the complete baseline.
+#[test]
+fn parallel_ratsnest_matches_serial_with_accepted_jumpers() {
+    let session = parallel_fixture_with_pins(&["2"]);
+    let mut project = session.project().unwrap().clone();
+    let board = Arc::make_mut(&mut project.board);
+    let key = board.footprints[0].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.jumper_groups = vec![crate::board::pad_groups::Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    let view = project.board_view(project.board_target().unwrap()).unwrap();
+    let groups = crate::board::pad_groups::accepted_jumpers(view);
+    assert_eq!(groups.values().map(Vec::len).sum::<usize>(), 130);
+    let serial = view.ratsnest_with_workers(1).unwrap();
+    assert_eq!(serial.net_count, 65);
+    assert_eq!(view.ratsnest_with_workers(usize::MAX).unwrap(), serial);
 }
 
 /// When total findings exceed `MAX_LISTED`, worker-local bounded retention and merging must

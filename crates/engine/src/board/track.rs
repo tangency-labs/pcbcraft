@@ -509,7 +509,7 @@ impl<'a> BoardView<'a> {
         self.copper_with_workers(super::parallel::default_worker_count())
     }
 
-    /// Resolve copper with at most `workers` native workers (`0` selects all available cores).
+    /// Resolve copper with at most `workers` native workers (`0` requests available cores, capped at 16).
     /// WebAssembly runs serially and an existing zone fill retains the same authority.
     pub fn copper_with_workers(self, workers: usize) -> Result<Copper, String> {
         self.require_no_teardrops()?;
@@ -1016,7 +1016,7 @@ fn build_islands_with_geoms(
     let mut builder = IslandBuilder::with_arcs_and_pads(items, &pad_contours, arc_geoms);
     let first = builder.node;
     let total = builder.parent.len() - first;
-    let active = super::parallel::effective_workers(workers, total, 256).min(MAX_CONTACT_WORKERS);
+    let active = super::parallel::effective_workers(workers, total, 256);
     if active > 1
         && let Some(index) = &builder.index
     {
@@ -1607,8 +1607,6 @@ fn merge_contact_forests(parent: &mut [usize], forests: Vec<Vec<usize>>) {
     }
 }
 
-// Cap linear scratch even for unbounded public worker requests or very large hosts.
-const MAX_CONTACT_WORKERS: usize = 16;
 const PAD_CONTACTS_PER_WORKER: usize = 256;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1669,7 +1667,7 @@ fn join_pad_contacts(
             }
         });
     };
-    let active = super::parallel::effective_workers(workers, order.len(), PAD_CONTACTS_PER_WORKER).min(MAX_CONTACT_WORKERS);
+    let active = super::parallel::effective_workers(workers, order.len(), PAD_CONTACTS_PER_WORKER);
     #[cfg(test)]
     PAD_CONTACT_WORKERS.with(|actual| actual.set(active));
     if active > 1 {

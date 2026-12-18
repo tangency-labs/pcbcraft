@@ -954,8 +954,8 @@ impl BoardGeometry {
         Self::new_with_workers(view, super::parallel::default_worker_count())
     }
 
-    /// Resolve board geometry using at most `workers` native threads (`0` selects all logical
-    /// cores; WebAssembly targets always run single-threaded).
+    /// Resolve board geometry using at most `workers` native threads (`0` requests available
+    /// cores, capped at 16; WebAssembly targets always run single-threaded).
     pub(crate) fn new_with_workers(view: BoardView<'_>, workers: usize) -> Self {
         Self::from_linear_lands(view, || lands(view), workers)
     }
@@ -1018,7 +1018,7 @@ impl BoardGeometry {
     }
 
     /// Return shared clearance contours plus their original routed islands using at most `workers`
-    /// native threads (`0` selects all logical cores; WebAssembly always runs single-threaded).
+    /// native threads (`0` requests available cores, capped at 16; WebAssembly runs single-threaded).
     pub(super) fn try_with_physical_islands_with_workers(view: BoardView<'_>, workers: usize) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
         #[cfg(test)]
         assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");

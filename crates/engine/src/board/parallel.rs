@@ -8,8 +8,12 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Default worker count for parallel board passes: all logical cores on native targets,
-/// and `1` on WebAssembly targets.
+/// Bound thread fan-out and per-worker scratch even for oversized public requests.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_WORKERS: usize = 16;
+
+/// Default worker request: available parallelism on native targets, `1` on WebAssembly.
+/// Each pass further limits this request to at most 16 workers.
 pub fn default_worker_count() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -37,7 +41,7 @@ pub(crate) fn effective_workers(requested: usize, item_count: usize, min_items_p
         if requested <= 1 || item_count < floor.saturating_mul(2) {
             return 1;
         }
-        requested.min(item_count / floor).max(1)
+        requested.min(item_count / floor).clamp(1, MAX_WORKERS)
     }
 }
 
@@ -52,7 +56,7 @@ pub(crate) fn map_chunks<T: Send>(workers: usize, total: usize, chunk_size: usiz
     let num_chunks = total.div_ceil(chunk_size);
     #[cfg(not(target_arch = "wasm32"))]
     if workers > 1 && num_chunks > 1 {
-        let worker_count = workers.min(num_chunks);
+        let worker_count = workers.min(num_chunks).min(MAX_WORKERS);
         let next_chunk = AtomicUsize::new(0);
         let mut per_worker: Vec<Vec<(usize, T)>> = (0..worker_count).map(|_| Vec::new()).collect();
         std::thread::scope(|scope| {
@@ -98,7 +102,7 @@ pub(crate) fn fold_workers<T: Send + Default>(workers: usize, total: usize, chun
         let chunk_size = chunk_size.max(1);
         let num_chunks = total.div_ceil(chunk_size);
         if workers > 1 && num_chunks > 1 {
-            let worker_count = workers.min(num_chunks);
+            let worker_count = workers.min(num_chunks).min(MAX_WORKERS);
             let next_chunk = AtomicUsize::new(0);
             let mut per_worker: Vec<T> = (0..worker_count).map(|_| T::default()).collect();
             std::thread::scope(|scope| {
@@ -148,6 +152,8 @@ mod tests {
         {
             assert_eq!(effective_workers(8, 10_000, 64), 8);
             assert_eq!(effective_workers(8, 200, 64), 3);
+            assert_eq!(effective_workers(10_000, 10_000_000, 1), MAX_WORKERS);
+            assert!(effective_workers(0, usize::MAX, 1) <= MAX_WORKERS);
         }
     }
 

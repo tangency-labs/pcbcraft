@@ -384,8 +384,10 @@ pub struct Report {
 type Key = (Kind, i64, i64, Vec<String>, usize);
 
 /// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
-/// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
-/// bounded by [`MAX_RETAINED`] whatever the board's finding count or the requested position.
+/// or in cursor mode the smallest keys after the cursor. Each accumulator retains at most
+/// [`MAX_RETAINED`] entries after insertion and trimming. Parallel phases run in sequence,
+/// with at most one chunk per active worker plus the caller's accumulator: at most
+/// `(16 + 1) * MAX_RETAINED` retained entries, plus one transient insertion per accumulator.
 #[derive(Default)]
 struct Findings {
     listed: BTreeMap<Key, Violation>,
@@ -829,8 +831,8 @@ impl BoardView<'_> {
         self.check_design_with_workers(rules, super::parallel::default_worker_count())
     }
 
-    /// Check this board against `rules` using at most `workers` native threads (`0` selects all
-    /// logical cores; WebAssembly targets always run single-threaded). Results are deterministic
+    /// Check this board against `rules` using at most `workers` native threads (`0` requests available
+    /// cores, capped at 16; WebAssembly runs single-threaded). Results are deterministic
     /// and identical across worker counts.
     pub fn check_design_with_workers(self, rules: Rules, workers: usize) -> Report {
         let mut effective = self.effective_rules();
@@ -2030,7 +2032,7 @@ impl Session {
     }
 
     /// Validate the board address, rules and optional `offset`/`limit` page, then run the design
-    /// check using at most `workers` native threads (`0` selects all logical cores; WebAssembly
+    /// check using at most `workers` native threads (`0` requests available cores, capped at 16; WebAssembly
     /// always runs single-threaded). Read-only: changes nothing and leaves undo untouched.
     pub fn check_design_with_workers(&self, params: &Value, workers: usize) -> Result<Value, CommandError> {
         let (view, effective, page) = self.design_check_inputs(params)?;
