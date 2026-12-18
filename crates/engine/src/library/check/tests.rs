@@ -3064,7 +3064,7 @@ fn silkscreen_checks_only_copper_exposed_by_the_mounting_mask() {
         let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
         let path = SilkPath { points: vec![Point { x_nm, y_nm: -100_000 }, Point { x_nm, y_nm: 100_000 }], closed: false };
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Silkscreen { path } }).unwrap();
-        let mut item = editor.snapshot();
+        let mut item = (*editor.snapshot()).clone();
         item.process = Some(margin(-500_000));
         let Some(Primitive::Pad { pad }) = item.objects.get_mut(&1) else { panic!("pad expected") };
         pad.center = Point { x_nm: -1_000_000, y_nm: 0 };
