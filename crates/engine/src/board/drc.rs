@@ -436,11 +436,7 @@ impl Findings {
         let end = offset.saturating_add(listed.len());
         let more = end < self.total;
         let next = listed.last().filter(|_| more).map(|(key, violation)| {
-            if key.0 == Kind::SolderMaskBridge {
-                Cursor((key.0, key.1, key.2, Cursor::bridge_tag(violation), key.4))
-            } else {
-                Cursor(key.clone())
-            }
+            if key.0 == Kind::SolderMaskBridge { Cursor((key.0, key.1, key.2, Cursor::bridge_tag(violation), key.4)) } else { Cursor(key.clone()) }
         });
         Report {
             rules: effective.values,
