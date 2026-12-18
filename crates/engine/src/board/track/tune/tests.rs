@@ -223,6 +223,125 @@ fn same_net_copper_inside_the_spacing_is_refused_beyond_the_clearance() {
     assert!(error.contains(&format!("same-net track {hanging}")) && error.contains("inside the 600000 nm spacing"), "{error}");
 }
 
+/// A bump that would reach into a pad or via the segment already joins is refused: the route
+/// would join the bump through that copper and bypass part of the meander, so the length would
+/// not grow by the planned amount. Here a wide same-net via sits on the segment's start and the
+/// range puts the only bump's first leg inside its land.
+#[test]
+fn a_bump_inside_a_pad_or_via_the_segment_joins_is_refused() {
+    let (mut s, target, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    s.apply(
+        crate::ADD_VIA,
+        &json!({"at":segment.start,"via_diameter_nm":2_400_000,"via_drill_nm":1_000_000,"target":target,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let via = view(&s).vias()[0].id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    // One bump spans exactly the 1 mm lead-in to 4 mm, so its first leg starts 1 mm from the
+    // via's centre, inside its 1.2 mm radius.
+    let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
+        "from_nm":0,"to_nm":4_000_000});
+    let error = tune(&mut s, request.clone()).unwrap_err();
+    assert!(error.contains(&format!("reach into via {via}")) && error.contains("which the segment already joins"), "{error}");
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+
+    // Clear of the via, the same addition is planned.
+    let mut clear = request;
+    (clear["from_nm"], clear["to_nm"], clear["dry_run"]) = (json!(1_500_000), json!(4_500_000), json!(true));
+    tune(&mut s, clear).unwrap();
+}
+
+/// A bump may meet a same-net track the segment already joins only where it joins now:
+/// touching it farther along would add a second route between the two junctions, and the
+/// member's route would measure as ambiguous. Here a shallow spur leaves the segment's start
+/// toward the bump side, and the first bump, 2 mm along, crosses it.
+#[test]
+fn a_bump_crossing_a_joined_spur_away_from_its_joint_is_refused() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let direction = (segment.end.x_nm - segment.start.x_nm).signum();
+    let spur_end = Point { x_nm: segment.start.x_nm + direction * 6_000_000, y_nm: segment.start.y_nm + 1_200_000 };
+    route(&mut s, segment.layer, &[segment.start, spur_end]).unwrap();
+    let spur = view(&s).tracks().iter().find(|t| (t.start, t.end) == (segment.start, spur_end)).unwrap().id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
+        "from_nm":2_000_000,"to_nm":6_000_000});
+    let error = tune(&mut s, request).unwrap_err();
+    assert!(error.contains(&format!("track {spur}")) && error.contains("away from where the segment joins it"), "{error}");
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+}
+
+/// The same refusal for a joined arc track: a quarter circle of 3 mm radius leaves the segment's
+/// start toward the bump side, and the first bump, 2 mm along and over 2 mm tall, crosses it.
+#[test]
+fn a_bump_crossing_a_joined_arc_away_from_its_joint_is_refused() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let direction = (segment.end.x_nm - segment.start.x_nm).signum();
+    let center = Point { x_nm: segment.start.x_nm, y_nm: segment.start.y_nm + 3_000_000 };
+    let end = Point { x_nm: segment.start.x_nm + direction * 3_000_000, y_nm: center.y_nm };
+    let arc = [Direction::Clockwise, Direction::Counterclockwise]
+        .map(|turn| ArcTrack {
+            id: Uuid::from_u128(0xa2c),
+            layer: segment.layer,
+            width_nm: segment.width_nm,
+            center,
+            start: segment.start,
+            end,
+            direction: turn,
+        })
+        .into_iter()
+        .min_by_key(|arc| arc.length_nm().unwrap_or(i64::MAX))
+        .unwrap();
+    s.execute(SET_ARCS, &json!({"board":view(&s).target.board,"expected_revision":s.revision(),"arcs":[arc]})).unwrap();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let request = json!({"track":middle,"add_length_nm":4_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
+        "from_nm":2_000_000,"to_nm":6_000_000});
+    let error = tune(&mut s, request).unwrap_err();
+    assert!(error.contains("away from where the segment joins it"), "{error}");
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+    // Bumps past the arc's reach leave its contact at the joint, and are planned.
+    let length = (segment.end.x_nm - segment.start.x_nm).abs();
+    assert!(length > 6_000_000, "the fixture's segment is {length} nm");
+    let clear = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":2_000_000,"layout":"packed","side":away,
+        "from_nm":3_800_000,"to_nm":length - 1_000_000,"dry_run":true});
+    tune(&mut s, clear).unwrap();
+}
+
+/// A contact with a circular track is measured on the arc, so it moves along the arc with the
+/// track that meets it. The segment meets a quarter circle at its start; a bump leg 2 mm along
+/// crosses the arc there, well away from that joint, which the plain gap midpoint (the arc's
+/// fixed sweep midpoint for both) could not tell apart.
+#[test]
+fn a_contact_with_an_arc_is_measured_on_the_arc() {
+    use crate::board::arc::{ArcTrack, Direction};
+    let quarter = [Direction::Clockwise, Direction::Counterclockwise]
+        .map(|direction| ArcTrack {
+            id: Uuid::from_u128(0xa2c),
+            layer: Uuid::from_u128(1),
+            width_nm: 250_000,
+            center: Point { x_nm: 0, y_nm: 3_000_000 },
+            start: Point { x_nm: 0, y_nm: 0 },
+            end: Point { x_nm: 3_000_000, y_nm: 3_000_000 },
+            direction,
+        })
+        .into_iter()
+        .min_by_key(|arc| arc.length_nm().unwrap_or(i64::MAX))
+        .unwrap();
+    let arc = PadContour::circular(&quarter).unwrap();
+    let segment = PadContour::capsule(Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 8_000_000, y_nm: 0 }, 125_000.);
+    let leg = PadContour::capsule(Point { x_nm: 2_000_000, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 2_000_000 }, 125_000.);
+    let (joint, crossing) = (contact(&segment, &arc), contact(&leg, &arc));
+    assert!(joint.x_nm.abs() <= 250_000 && joint.y_nm.abs() <= 250_000, "the joint is at the arc's start: {joint:?}");
+    // The arc passes x = 2 mm at y = 3 - sqrt(5) mm.
+    assert!((crossing.x_nm - 2_000_000).abs() <= 250_000 && (crossing.y_nm - 763_932).abs() <= 250_000, "{crossing:?}");
+}
+
 /// Left and right are seen looking from the segment's start point to its end point on screen,
 /// y down: on the fixture's horizontal segment, the side named `away` puts every new vertex
 /// below the line (larger y), away from the pads above it.

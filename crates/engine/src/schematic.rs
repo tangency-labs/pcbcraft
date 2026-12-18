@@ -7,6 +7,7 @@ mod designator_tests;
 pub(crate) mod wiring;
 
 pub mod align;
+mod connections;
 pub mod fields;
 pub mod label_pins;
 pub mod net_changes;

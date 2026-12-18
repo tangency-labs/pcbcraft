@@ -37,6 +37,22 @@ edit, the usual unsaved-changes question applies. The copy has no location: the 
 browser, **Download Project…** saves it as a `.pc`), and the bundled example is
 never changed. Opening the same example again starts from the original.
 
+## New project from a template
+
+Any saved project can be a template. On desktop, choose **New from Template…** on Home and pick its
+`project.json` or `.pc` file. Enter a name for the new project and the **Revision**, **Date**,
+**Company** and **Drawn by** shown in the title block, then choose **Create**. Company and Drawn by
+start as in the template; the other two start empty.
+
+The new project has the template's sheets, parts, board, rules, net classes and output recipes, and
+its own project ID. It is not linked to the template, whose files are only read. Its references to
+its own nets and board use the new ID, while text such as a parameter value that records the
+template's project ID is copied as written. Like any new project it has no location until the first
+**Save**.
+
+The file picker starts in the folder the last template came from, so a team can keep its templates
+together in one folder, for example in Git.
+
 ## Net labels and power symbols
 
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
@@ -141,6 +157,11 @@ keeps it; **Close** or Escape discards it. A project open that finishes while th
 draft and updates the generated details, and a held project action such as a delayed close waits until the
 form is closed. Neither action changes the open project.
 
+On desktop, expand **Local diagnostics** in the report form and set **Log file** to **INFO** before
+reproducing an issue. **Review / refresh** loads recent events, including the previous logged session.
+You can copy, export or clear the local logs. They stay separate from the report draft.
+See [desktop diagnostic logs](mcp.md#desktop-diagnostic-logs) for launch settings and retention.
+
 The **Search commands** control at the right end of the ribbon, **File → Search
 Commands…** or, on the desktop, **Ctrl+K** (also in the Parts Library and the definition editors)
 expands the control in place into a field that finds any command by its name, ID, summary or EDA synonyms
@@ -161,6 +182,8 @@ stays open and says why. The window fills in what its own controls would: the cu
 revision, the focused view and sheet, and the wire auto-heal preference. A match marked
 **{ }** needs other values, typed as JSON after its ID: **Enter** on **Rename Project** fills
 in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames the project.
+For example, enter `schematic.export_pdf {}` to save the schematic. PDF and BOM files,
+fabrication ZIPs and assembly ZIPs open a save dialog on desktop or download in the browser.
 
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
@@ -290,7 +313,10 @@ holes, airwires, the footprint origin, selection, hover, route clearance markers
 and design rule markers. Each card pictures a
 small board in its colours. The first card, **Follow interface theme**, uses the
 scheme made for the interface theme in use, or **Classic** with a dark interface
-and **Light** with a light one when the theme has none. The built-in schemes are
+and **Light** with a light one when the theme has none. An imported theme that
+sets its own 3D viewport colour, directly or through an option it turns on by
+default, gets a scheme drawn from its colours the same
+way; a colour the file leaves out comes from its light or dark base. The built-in schemes are
 Classic, Dark, Light, Realistic and Colour-blind safe, then one for each of the
 interface themes 1-bit, 1-bit Dark, Akari, Amber Phosphor, Blueprint,
 Catppuccin Mocha, CGA, Clay, Clay Dark, Cupertino, Graphite, Green Phosphor,
@@ -346,8 +372,7 @@ placement and hierarchical labels together. Analyze contains checks, annotation
 and reports; Libraries contains editors and source management; View contains
 panels, navigation and editor layout. Unavailable tools are disabled and appear
 in caption menus on compact windows. **Fit** and **Net Inspector** also have
-quick actions beside the tabs. **Analyze → Annotate** reviews and applies designators for placeholders or
-unlocked parts (excluding duplicate references, which are left unchanged), following Browser page order for sheets with selectable within-sheet traversal, anchor and per-sheet numbering; see
+quick actions beside the tabs. **Analyze → Annotate** reviews and applies designators for placeholders, unlocked parts, or duplicate references (**Reset duplicates only**), following Browser page order for sheets with selectable within-sheet traversal, anchor and per-sheet numbering. When an opened project contains duplicate references (for example after a Git merge), a notice lists them and points to **Reset duplicates only** until they are repaired; see
 [schematic annotation](schematic/annotation.md#review-in-the-editor).
 
 Choose **Capture → Symbol** or press **A** to open the **Parts Catalog** and
@@ -559,6 +584,33 @@ geometry as the canvas preview and commits one undo step. Optional `connect_ends
 up to two of that wire’s degree-one junction IDs to join to exact stationary pin or wire contacts;
 ordinary geometry-only commands omit it. These commands are available in
 headless MCP and through the live desktop connection.
+
+Right-click a junction dot, or a wire leg that ends at a junction where two or more wire
+ends meet, for **Detach Branch…** (if both ends of the leg qualify, the nearer junction is
+used). If an overlapping wire opens a different menu at the dot, right-click an exposed
+leg of the junction instead. Hovering the row highlights the leg and marks the end that will come free. The
+dialog lists every branch at that junction by direction and far end, such as “Down to R1
+pin 1”, with the wire you clicked chosen. If the split cannot be previewed, the dialog
+explains why, clears the free-end mark and disables **Detach**. You can still choose
+another branch. A valid preview marks the end that will come free and shows what stays
+connected at the junction and what separates with the branch. If another route keeps
+the branch connected, the dialog says so. Long pin and label lists show the first five
+names and a count of the rest. **Detach** gives only that wire end its own free end at the same point:
+nothing moves, the wire keeps its far-end connection and the junction keeps its other
+branches. It is one undoable edit. If a connected net loses its last name, the editor
+warns you and shows the generated name.
+
+Up and Down choose a branch. Enter cannot confirm a new choice before its preview
+has appeared, even if you hold Enter down while changing branches. After checking
+the preview, press Enter again to detach. Enter on Cancel or Close cancels instead,
+as does Esc.
+If the project changes or the view you started from closes, the dialog explains why
+Detach is disabled. Cancel and reopen **Detach Branch…** from an open schematic view
+to inspect the current branches. Agents use the read-only
+`schematic.inspect_junction` with `junction` (and optionally `wire`) for the same branch
+list and preview, then `schematic.detach_junction_branch` with `junction`, `wire` and
+`expected_revision` set to the inspection's `revision_exact` string. In multi-sheet
+projects, pass the junction's sheet ID as `sheet` to both commands.
 
 Selecting a segment also shows square handles on its wire’s corners and free ends. Drag a handle
 to reshape it in place: a straight segment slides across its direction, a corner drags the
@@ -1104,6 +1156,10 @@ board placements. **Layout → Modify menu → Delete** provides the same action
 package assignments are retained for re-placement, and undo restores the original
 placements. Active drawing tools and movement previews keep keyboard ownership.
 
+The **Layers** panel groups board setup and layer actions above the visibility
+checkboxes. In narrow panes the controls stack in one column. If the panel is
+short, scroll up in the layer list to reach the checkboxes.
+
 **Layers → Net names** shows readable pad, via and track names when they fit the
 copper. Each view keeps its own overlay choice; document history is unchanged.
 Accepted PCB names wait for reviewed Update PCB when the schematic has changed.
@@ -1164,13 +1220,15 @@ Board drawings also support exact circular-arc edges (such as rounded corners or
 two-arc circular cut-outs), authored through MCP or command calls. DRC measures
 edge clearance against the circular arcs, not their chords. For containment it
 uses the same sweeps and closes quantized joins with a radial step of at most
-1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
-currently displays, hit-tests and fits curved drawings using their straight
-chords and moves them as whole shapes, preserving and translating their arc
-centers. Fabrication export refuses curved drawings on any layer. Exact and
-display 3D substrate generation refuse curved **Board Outline** drawings only;
-curved artwork elsewhere does not block a valid straight substrate, and 3D
-solder-mask and silkscreen surfaces render curved strokes along their circular arcs.
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas displays and picks standalone circular arcs
+and circles along their curves. Compound paths with arcs still use straight
+chords on the canvas. Moving a curved drawing translates its arc centers.
+The 3D viewer samples curved board outlines for the substrate and clips mask
+and silkscreen to the same profile. A circle inside a larger outline leaves
+a through cutout. Boards that combine footprint-owned outline paths and
+curved board outlines still require a straight profile. Exact STEP substrate
+generation refuses curved board outlines, and fabrication export refuses
+curved drawings on any layer.
 Copper zone fill is unavailable with a curved closed **Board Outline**, including
 curved cut-outs; curved artwork on other layers does not block pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
@@ -1184,17 +1242,16 @@ remain cut-outs.
 Board Outline is also available without a copper setup. Fit and layer visibility
 include these graphics, while DRC reports a missing closed outline and copper
 outside it, inside a cut-out or too close to an edge. Routing and teardrops treat a
-cut-out edge like the outer board edge. To bevel corners on an outer contour or
-cut-out, use **Draw → Corners → Chamfer**, **Properties → Chamfer corners…**, or
-right-click a selected corner or edge. Each chosen corner is replaced by a straight
-segment at the entered distance in the board's display units (remembered locally
-for the next use), with live preview before commit and one undo step; invalid
-distances, overlapping chamfers on one edge, non-straight corners and open chains
-are refused without editing the board. To size an outline numerically, select it: the
-canvas shows its width, height and edge lengths, and **Properties** edits them
-and each corner position, one undo step per entry. Edits that would make the
-outline cross itself or another outline are refused, keeping the last accepted
-outline.
+cut-out edge like the outer board edge. To edit a closed outer contour
+or cutout, choose **Draw → Corners → Round** or **Chamfer**. You can also
+right-click a corner to edit just that join. In the dialog, **Fillet** fits a
+tangent arc of the entered radius between two straight edges. **Chamfer** cuts
+back both edges by the entered distance. Preview the selected corners before applying them in
+one undo step. Leave some straight length between adjacent edits.
+
+Click a rounded corner and edit its radius on the canvas to move both tangent
+points along the adjoining edges. The board stores the resulting arc. Curved
+outlines currently prevent fabrication export and whole-board pours.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1219,8 +1276,18 @@ left-click without **Shift** still places all previewed sections. Because route
 previews stay on the active copper layer and vias are added only on **V** / **PgUp** /
 **PgDn**, **Place next section** never places a via or layer change after the first
 section. Use **/**
-to flip whether the diagonal comes first. Click a copper connection, double-click
+to flip whether the diagonal comes first. **Ctrl+/** switches between 45° and 90° corners for the
+sections that follow, also within a route; at 90°, **/** flips whether the vertical leg comes
+first. The routing menu has the same switch as **90° corners**, and **Router Settings** as **Track
+corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
+
+**Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
+**.** and **,** make it larger and smaller, and so does the wheel over the canvas with
+**Alt** held. Every corner of
+the route gets the radius, also those already placed. A corner without room or clearance for it gets
+the largest radius that fits, or stays sharp. On boards with teardrops, set the radius to zero before routing bends
+([how it is chosen](pcb/route-planning.md#rounded-corners)).
 
 The route preview uses a lighter shade of each segment's copper layer color. A
 halo shows the default copper clearance (0.2 mm) around the draft tracks and vias.
@@ -1233,7 +1300,7 @@ width field sets the pad diameter and drill (0.6 mm and 0.3 mm by default).
 **Backspace** removes the last via, returning to the previous layer, or else the
 last vertex. Right-click a point on the board and choose **Finish track** to
 validate and finish the route at that target. The menu also offers Place next
-section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, and Cancel. **Esc** or **Cancel**
+section (**Shift+Click**), Remove last vertex, Place through via, Flip track posture, 90° corners, the two corner radius steps, and Cancel. **Esc** or **Cancel**
 drops the unfinished route, and a second **Esc** exits the tool. The whole route
 is one Undo step. When copper
 joins two terminals of a net, their airwire disappears. A route that would connect
@@ -1443,6 +1510,16 @@ empty canvas to clear the probe. An edit, Undo or Redo also clears it so a probe
 Starting a route temporarily emphasizes its contact's net or copper island. The net
 probe returns when the route draft ends.
 
+To route both tracks of a saved differential pair together, choose **Layout → Route → Pair**
+or press **6**. Click a pad of the pair, click centerline vertices, and click a pad of the pair
+at the far end to finish there, or press **Enter**, **End** or double-click to finish at the last
+vertex. **Pair width**, **Pair gap** and **Corner radius** sit in the ribbon while the tool is
+armed. A radius of at least half the track width bends both tracks about one centre if it fits. If a bend is too tight, reduce the radius or lengthen the legs. A radius of 0
+keeps the corners sharp. **.** and **,**, or the wheel over the canvas with **Alt** held, change the radius while
+you route. **O** shifts the route sideways without changing its direction, and back. The preview is
+the command's dry run, and a refusal is explained in the status bar; see
+[Interactive pair routing](pcb/route-planning.md#interactive-pair-routing).
+
 **Analyze → Measure** (**Ctrl+Shift+M**) is a ruler that never edits the board.
 Click a start point, then an end point; both snap to a nearby pad center, track end or
 via, otherwise to the grid. The ruler shows the length and its horizontal and vertical
@@ -1506,22 +1583,54 @@ width into one segment per run, in one undo step. Two segments join only at an
 end where no other track ends and no via or pad touches, so junctions and
 connections stay where they are; locked segments are left alone.
 
+When parts have moved, a route can keep corners and detours it no longer needs.
+Select its tracks (**U** extends the selection along the route) and choose
+**Layout → Modify → Straighten Tracks…**. The dialog lists the length and the
+corners of each net before and after, and the canvas shows the new routes.
+**Straighten** applies them in one undo step; **Cancel** changes nothing. Widths,
+layers and 45° corners stay, and so does every connection to a pad, via, branch
+or zone. Other nets and parts never move. Locked tracks, differential pairs and
+length-matched nets are left alone, and the dialog says so. A net that you tuned
+by hand without a matching group is straightened like any other, so lock its
+tracks first. See [Straighten tracks](pcb/straighten-tracks.md).
+
 When re-routing an existing connection through `pcb.add_tracks`, passing
-`remove_loops: true` deletes the redundant old segments (and any now-redundant
-internal vias, reporting any removed authored teardrops in `removed_teardrops`)
-of the cycle closed by the new route in the same undo step, leaving pad
-connectivity and copper outside the cycle unchanged; a ring that already had two
-old paths keeps both. Loop removal keeps and reports old paths that are wider
-than the new route, contain locked copper, or contain an internal via with an
-explicit net assignment (including board-local net assignments) or a test-point
-mark, or a segment whose board-local net no pad, via or new copper on the same
-island also carries (every such old segment is kept, so the island never loses
-that net), or copper that touches a copper pour of the same net (or of a net
-that cannot be confirmed), since the pour may connect it to other pads. Locked
-copper is reported in place of the wider-path reason when a path has both.
-Previewing loop removals without changing the board requires both
-`remove_loops: true` and `dry_run: true`, with `replacements` and `via_moves`
-omitted.
+`remove_loops: true` deletes the redundant old span (and any now-redundant
+internal vias unless `remove_vias: false` is set, reporting any removed authored
+teardrops in `removed_teardrops`) of the cycle closed by the new route in the
+same undo step, splitting straight segments at interior contact points so
+surviving outer tails stay intact (a teardrop on a split segment moves to the
+tail that still ends at its via) while pad connectivity and copper outside the
+cycle remain unchanged; a ring that already had two old paths keeps both. Loop
+removal works alongside `replacements` and `via_moves` (excluding displaced
+copper from loop removal) and keeps and reports old paths that are wider than
+the new route, contain locked copper, contain an internal via with an explicit
+net assignment (including board-local net assignments) or a test-point mark,
+contain a segment whose board-local net no pad, via or new copper on the same
+island also carries (such a segment is kept whenever it would be deleted whole,
+so the island never loses that net; a segment that is only split keeps the
+assignment on its surviving tails), touch a copper pour of the same net (or
+of a net that cannot be confirmed), since the pour may connect them to other
+pads, or (when `remove_vias: false`) contain an internal old via. Locked copper is
+reported in place of the wider-path reason when a path has both. If removing the
+planned paths would disconnect surviving copper, if a materialized split tail
+would touch copper outside the island, or if that split-tail external-copper
+check reaches its narrow-phase pair cap, the island keeps all of its old copper
+instead of failing with `cap_exceeded`. If the split tails would put the board
+above 65,536 tracks, the new route stays and the island keeps all its old
+tracks and vias. Circular tracks can be removed whole (`removed_arcs`), but
+only straight segments can be split.
+
+A split tail that newly violates a footprint rule area rejects the **entire
+route** in preview and on apply, even if the new route itself misses the area.
+This can happen if rounding moves the tail into the area or the tail loses a
+pad-net exception. An exact subsegment can keep an existing violation.
+
+To preview loop removal without changing the board, set both `remove_loops: true`
+and `dry_run: true`. The preview returns the same `loop_removal` diff fields
+(including `split_tracks` and `kept_vias`), but newly allocated IDs are
+provisional. Use `split_tracks[].kept_tracks` from the applied response for
+the actual tail IDs.
 
 The **Tracks** and **Vias**
 selection filters turn picking of each off, by click, drag, U or box, and drop that kind
@@ -1564,10 +1673,12 @@ Use the Footprint Editor's **Courtyard** controls for courtyard outlines.
 Open `project.json`, its project folder, or a `.pc` archive from **File → Open…**.
 On desktop, `pcbcraft <path>` opens one such target as the app starts, including
 through a symlink to a project folder or archive; a failed
-open reports in the status bar and leaves Home usable. `pcbcraft` takes no
-options and at most one path, and a usage error exits before the window opens.
+open reports in the status bar and leaves Home usable. Use `pcbcraft --help` to see the launch
+options. For example, `pcbcraft --log-level debug --log-file info board.pc` opens one project
+with [desktop diagnostics](mcp.md#desktop-diagnostic-logs). Invalid options or multiple
+project paths cause the launcher to exit before opening a window.
 Quote paths containing spaces, for example `pcbcraft "C:\boards\my board\project.json"`
-on Windows. Startup errors also go to stderr when a handle is available. Windows
+on Windows. The desktop logs startup failures to stderr by default and keeps the full error in the app. Windows
 release builds use the GUI subsystem and do not attach to the launching console;
 redirect stderr with `2>startup-error.txt` to capture diagnostics. A failed open
 still appears in the status bar.
@@ -1579,6 +1690,11 @@ board and saved symbol documents. **Save** keeps the opened form, and
 Commit the folder to Git; use the archive to share the complete project.
 
 [![Save Project As offers Project folder and Packed project (.pc).](book/images/save-as.png)](book/images/save-as.png)
+
+**File → Export Schematic PDF…** saves a [PDF](manufacturing/schematic-pdf.md)
+in black and white or colour. To export one sheet from a multi-sheet project,
+open it in the Schematic workspace first, then choose it under **Sheets**.
+From PCB Layout, the dialog omits **Sheets** and exports all sheets.
 
 To archive an open working folder to a compressed `.pc`, use
 **File → Archive Project Folder…**. Choose a path outside the working folder.

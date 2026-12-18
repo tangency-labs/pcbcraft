@@ -1131,9 +1131,9 @@ fn a_preview_first_eco_requires_both_decisions() {
     assert_eq!(transaction::certify(s.snapshot().unwrap()).unwrap(), r["candidate_digest"].as_str().unwrap());
 }
 
-/// Reference rows compose with native arc-bearing reads/saves, but do not broaden edit eligibility.
+/// Reference rows compose with native arc-bearing reads/saves and stay editable beside the arc.
 #[test]
-fn a_format_arc_read_save_and_edit_refusal() {
+fn a_format_arc_read_save_and_edit() {
     let mut s = board::track::tests::routed_fixture();
     let a = pick(&mut s, 0, "fp.origin", None);
     let row = add(&mut s, "horizontal", origin(), a);
@@ -1149,16 +1149,18 @@ fn a_format_arc_read_save_and_edit_refusal() {
     let saved = bytes(&s);
     s.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(bytes(&s), saved);
-    let err = unchanged(&mut s, |s| run(s, EDIT, json!({"id":row,"edit":{"suppressed":true}})));
-    assert_eq!(err.details()["reason"], "arc_board");
-    assert_eq!(err.to_string(), board::arc::UNSUPPORTED);
+    let arcs = s.project().unwrap().board.arcs.clone();
+    run(&mut s, EDIT, json!({"id":row,"edit":{"suppressed":true}})).unwrap();
+    assert_eq!(run(&mut s, LIST, json!({})).unwrap()["relations"][0]["status"], "suppressed");
+    assert_eq!(s.project().unwrap().board.arcs, arcs);
+    s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(bytes(&s), saved);
 }
 
-/// Relation-bearing arc boards allow validated unchanged-arc move/delete/cut/paste edits,
+/// Relation-bearing arc boards allow move, delete, cut, paste, transform and relation edits,
 /// surface `would_lose` (rather than masking it as `arc_board`) when deleting or cutting a
-/// relation-referenced footprint without changing arcs, and keep `arc_board` refusal for
-/// non-arc-aware commands and `allow_unchanged_arcs = false` relation finalization.
+/// relation-referenced footprint without changing arcs, and keep the `arc_board` refusal for
+/// commands without arc support.
 #[test]
 fn a_format_arc_relations_allow_unchanged_arc_edits_and_disclose_loss() {
     let mut s = board::track::tests::routed_fixture();
@@ -1230,27 +1232,15 @@ fn a_format_arc_relations_allow_unchanged_arc_edits_and_disclose_loss() {
         assert_eq!(err.details()["rows"][0]["id"], row);
     }
 
-    // Non-arc-aware commands still refuse with `arc_board`.
+    // Other board and relation edits run too, and leave the arcs alone.
     let fp1 = format!("footprint-{}", s.project().unwrap().board.footprints()[1].id);
-    let err = unchanged(&mut s, |s| run(s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":fp1,"x_nm":9_000_000,"y_nm":2_000_000,"rotation":0})));
-    assert_eq!(err.details()["reason"], "arc_board");
-    let err = unchanged(&mut s, |s| run(s, EDIT, json!({"id":row,"edit":{"suppressed":true}})));
-    assert_eq!(err.details()["reason"], "arc_board");
+    run(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":fp1,"x_nm":9_000_000,"y_nm":2_000_000,"rotation":0})).unwrap();
+    run(&mut s, EDIT, json!({"id":row,"edit":{"suppressed":true}})).unwrap();
+    assert_eq!(s.project().unwrap().board.arcs, arcs_before);
 
-    // Direct relation finalization with `allow_unchanged_arcs = false` still refuses with `arc_board`.
-    let previous = s.snapshot().unwrap();
-    let mut mutated = previous.as_ref().clone();
-    Arc::make_mut(&mut mutated.board).tracks[0].start.x_nm += 100_000;
-    let err = Session::finalize_relations_with_contacts(
-        Some(previous.as_ref()),
-        &mut mutated,
-        s.revision() + 1,
-        &RelationInput::default(),
-        None,
-        false,
-        false,
-    )
-    .unwrap_err();
+    // A command without arc support still refuses with `arc_board`.
+    let merge = json!({"board":target.board,"tracks":[track1, Uuid::from_u128(24)]});
+    let err = unchanged(&mut s, |s| run(s, crate::MERGE_TRACKS, merge));
     assert_eq!(err.details()["reason"], "arc_board");
 }
 
@@ -1858,8 +1848,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Check that existing contracts differ from the retained base only in the compatibility
-/// cases below, including the additive `segment_widths_nm` guard on `pcb.add_tracks`. The
-/// fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
+/// cases below. For `pcb.add_tracks`, allow the `segment_widths_nm` guard and the optional
+/// `remove_loops`, `remove_vias` and `dry_run` booleans, but no other parameter drift.
+/// The fixture starts at the `076617f63e8d` pre-relations snapshot and includes the API version 2
 /// update and `annotate.preview.options`. The zone layer selectors (#1062) raise the version to 3.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
@@ -1898,6 +1889,11 @@ fn a_eco_compat_exact_base_command_contracts() {
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
         match name.as_str() {
+            // Final pose is optional for single assigned placement (#841).
+            crate::PLACE_ASSIGNED_FOOTPRINT => {
+                assert_eq!(props.remove("rotation"), Some(json!({"type":"integer","minimum":0,"maximum":359})));
+                assert_eq!(props.remove("side"), Some(json!({"type":"string","enum":["front","back"]})));
+            }
             // Composed pin-number column list and optional separator (#916).
             crate::library::sources::PREVIEW_PIN_TABLE => {
                 let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
@@ -1924,14 +1920,23 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("confirm_remaps").is_some());
             }
             board::track::ADD_TRACKS => {
-                assert!(props.remove("remove_loops").is_some());
-                assert!(props.remove("dry_run").is_some());
+                for flag in ["remove_loops", "remove_vias", "dry_run"] {
+                    assert_eq!(props.remove(flag), Some(json!({"type": "boolean"})), "{flag}");
+                }
+                // The optional corner radius of a new route (#910).
+                assert_eq!(props.remove("corner_radius_nm"), Some(json!({"type": "integer", "minimum": 1, "maximum": 100_000_000})));
             }
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
             }
             crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
                 assert!(props.remove("dry_run").is_some());
+            }
+            // The placement catalog now includes both larger bundled chip capacitors.
+            crate::PLACE_FOOTPRINT => {
+                let definitions = props["definition"]["enum"].as_array_mut().unwrap();
+                assert_eq!(definitions.pop(), Some(json!("capacitor-1206")));
+                assert_eq!(definitions.pop(), Some(json!("capacitor-0805")));
             }
             // Optional report paging (#276), drill-spacing (#906) and solder mask sliver (#1217)
             // inputs; every other check field is unchanged.
@@ -1946,6 +1951,7 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(props.remove("parallel_runs").is_some());
             }
             board::fabrication::EXPORT_FABRICATION => {
+                assert!(props.remove("variant").is_some());
                 assert!(props.remove("recipe").is_some());
                 // The optional bare-board test netlist (#1425) adds one switch to the export settings.
                 let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
@@ -2024,10 +2030,12 @@ fn a_eco_compat_exact_base_command_contracts() {
                 let shape = json!({"enum": ["input", "output", "bidirectional", "tri_state", "passive", null]});
                 assert_eq!(props.remove("shape"), Some(shape), "{name}");
             }
-            // Optional part-instance scope (#45): a unique list of part IDs; nothing else changes.
+            // Optional part-instance scope and duplicate-repair mode (#45): nothing else changes.
             crate::annotation::PREVIEW => {
                 let parts = json!({"type":"array","minItems":1,"maxItems":4096,"uniqueItems":true,"items":{"type":"string","pattern":"^component-[1-9][0-9]*$"}});
                 assert_eq!(props.remove("part_instances"), Some(parts), "{name}");
+                let options = props["options"]["properties"].as_object_mut().unwrap();
+                assert_eq!(options.remove("reset_duplicates"), Some(json!({"type":"boolean","default":false})), "{name}");
             }
             // Independent Simulation source settings are optional (#1265). Compare every
             // pre-existing field and the original required list below.
