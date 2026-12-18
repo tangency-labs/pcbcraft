@@ -329,7 +329,7 @@ fn curved_open_outline_and_technical_layer_drawings_use_own_layer_and_function()
         ADD_DRAWING,
         &json!({
             "layer": silk_top,
-            "points": [pt_json(10_000_000, 5_000_000), pt_json(13_000_000, 8_000_000)],
+            "points": [pt_json(10_000_000, 5_000_000), pt_json(13_000_000, 8_000_000), pt_json(13_000_000, 9_000_000)],
             "arcs": [{"edge": 0, "center": pt_json(10_000_000, 8_000_000), "direction": "clockwise"}],
             "closed": false,
             "stroke_nm": 150_000,
@@ -353,6 +353,18 @@ fn curved_open_outline_and_technical_layer_drawings_use_own_layer_and_function()
         }]
     );
     assert_eq!(silk.objects[0].0, Some("Material"));
+
+    // IPC-2581 consumes the same two edges, not a chord or the copper track aperture function.
+    let mut plots = Vec::new();
+    view(&s).plotted_fabrication(Selection::default(), Some(&mut plots)).unwrap();
+    let top = plots.iter().find(|plot| plot.surface == plot::Surface::Silkscreen(Side::Front)).unwrap();
+    assert_eq!(top.items.len(), 2);
+    assert!(top.items.iter().all(|item| item.function == Some(ApertureFunction::Material)));
+    let arc = &silk.arcs[0];
+    let expected = plot::Ink::Arc { ends: [arc.start, arc.end], center: arc.center, clockwise: arc.clockwise, width_nm: arc.width };
+    assert!(top.items[0].ink == expected);
+    let line = plot::Ink::Stroke { points: vec![arc.end, pt(13_000_000, -9_000_000)], width_nm: arc.width };
+    assert!(top.items[1].ink == line);
 
     // Open curved outline artwork is not a physical edge and must not affect any output.
     s.apply(

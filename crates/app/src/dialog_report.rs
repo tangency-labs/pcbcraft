@@ -215,6 +215,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Zone(_) => ("zone", Some("New Zone"), fixed(dialog_target!("zone", "cancel"))),
         Dialog::CopperPour(_) => ("copper_pour", Some("Pouring copper"), fixed(dialog_target!("copper_pour", "cancel"))),
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), fixed("via_net_picker:cancel")),
+        Dialog::DetachBranch(_) => ("detach_junction_branch", Some("Detach Branch"), fixed("detach_junction_branch:cancel")),
         Dialog::RoutingSize(edit) => ("routing_size", None, owned(edit.dismiss_target())),
         Dialog::ViewPreset(edit) => ("view_preset", None, owned(edit.dismiss_target())),
         #[cfg(not(target_arch = "wasm32"))]
@@ -418,6 +419,7 @@ mod tests {
             | Dialog::SplitSheet(_)
             | Dialog::MergeSheet(_)
             | Dialog::WireCleanup(_)
+            | Dialog::DetachBranch(_)
             | Dialog::LabelPins(_)
             | Dialog::Footprint(_)
             | Dialog::BoardColor(_)
