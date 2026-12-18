@@ -1857,11 +1857,32 @@ impl ClosedRegion {
         }
     }
 
-    /// One point on or inside this positive-area closed region.
+    /// A boundary vertex cannot distinguish coincident fills from mere edge contact.
     fn sample_point(&self) -> Option<(f64, f64)> {
         match self {
             Self::Rect { center, .. } | Self::Circle { center, .. } => Some(*center),
-            Self::Polygon(vertices) => vertices.first().copied(),
+            Self::Polygon(vertices) => {
+                // Between the two lowest distinct vertex heights a simple polygon has no
+                // horizontal edges or vertices. Its first two crossings bracket interior,
+                // even for concave outlines whose centroid lies outside the fill.
+                let low = vertices.iter().map(|p| p.1).reduce(f64::min)?;
+                let next = vertices.iter().map(|p| p.1).filter(|&y| y > low).reduce(f64::min)?;
+                let y = (low + next) / 2.;
+                let (mut left, mut right) = (f64::INFINITY, f64::INFINITY);
+                for (a, b) in polygon_edges(vertices) {
+                    if (a.1 > y) != (b.1 > y) {
+                        let x = a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1);
+                        if x < left {
+                            right = left;
+                            left = x;
+                        } else {
+                            right = right.min(x);
+                        }
+                    }
+                }
+                let sample = ((left + right) / 2., y);
+                (right.is_finite() && self.signed_margin(sample) > 0.).then_some(sample)
+            }
         }
     }
 
@@ -2109,6 +2130,10 @@ fn graphic_work(geometry: &Geometry) -> usize {
 /// Boundary sample points of a measurable land in footprint coordinates, used for non-rectangular
 /// or multi-shape courtyards and filled silkscreen regions.
 fn pad_boundary_points(pad: &MeasuredLand) -> Vec<(f64, f64)> {
+    boundary_samples(pad, false)
+}
+
+fn boundary_samples(pad: &MeasuredLand, include_holes: bool) -> Vec<(f64, f64)> {
     match pad {
         MeasuredLand::RoundedRect { center, width_nm, height_nm, rotation, radius_nm } => {
             let (cx, cy) = (center.x_nm as f64, center.y_nm as f64);
@@ -2157,9 +2182,10 @@ fn pad_boundary_points(pad: &MeasuredLand) -> Vec<(f64, f64)> {
             }
             points
         }
-        MeasuredLand::Analytic { outer_edges, .. } => {
-            let mut points = Vec::with_capacity(outer_edges.len().saturating_mul(4));
-            for &edge in outer_edges {
+        MeasuredLand::Analytic { outer_edges, all_edges, .. } => {
+            let edges = if include_holes { all_edges } else { outer_edges };
+            let mut points = Vec::with_capacity(edges.len().saturating_mul(4));
+            for &edge in edges {
                 points.push(edge.endpoints()[0]);
                 points.push(edge.midpoint());
                 if let LandBoundaryEdge::Arc { center, radius, start_angle, sweep } = edge
@@ -2813,7 +2839,7 @@ fn exposed_mounting_land(pad: &RectPad, footprint_process: Option<Process>, work
 fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut Listing<'_>) -> Result<(), CheckError> {
     let default_half = DEFAULT_SILK_STROKE_NM as f64 / 2.;
     let mut segments: Vec<SilkSegment> = Vec::new();
-    let mut filled_regions: Vec<ClosedRegion> = Vec::new();
+    let mut filled_regions = Vec::new();
     for path in &footprint.silkscreen {
         work.charge(path.points.len())?;
         push_polyline_segments(&path.points, path.closed, default_half, &mut segments);
@@ -2841,7 +2867,9 @@ fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing:
             if artwork.graphic.fill != Fill::None
                 && let Some(region) = ClosedRegion::from_geometry(&artwork.graphic.geometry)
             {
-                filled_regions.push(region);
+                work.charge(region.scan_units().saturating_mul(4))?;
+                let sample = region.sample_point();
+                filled_regions.push((region, sample));
             }
         }
     }
@@ -2860,9 +2888,10 @@ fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing:
         }
         if !filled_regions.is_empty() {
             let anchors = land.anchor_points();
-            let points = pad_boundary_points(&land);
+            // A coincident fill can cover a frame with its own sample inside the void.
+            let points = boundary_samples(&land, true);
             let sample_count = anchors.len().saturating_add(points.len()).max(17);
-            for region in &filled_regions {
+            for (region, sample) in &filled_regions {
                 work.charge(region.scan_units().saturating_mul(sample_count).saturating_add(pad_units))?;
                 let inside_margin =
                     anchors.iter().copied().chain(points.iter().copied()).map(|pt| region.signed_margin(pt)).fold(f64::NEG_INFINITY, f64::max);
@@ -2870,7 +2899,7 @@ fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing:
                     let clearance = -inside_margin;
                     worst = Some(worst.map_or(clearance, |current| current.min(clearance)));
                 }
-                if let Some(sample) = region.sample_point() {
+                if let Some(sample) = *sample {
                     let dist = signed_dist_point_to_pad(sample, &land);
                     if dist < 0. {
                         worst = Some(worst.map_or(dist, |current| current.min(dist)));

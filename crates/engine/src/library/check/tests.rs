@@ -3288,6 +3288,52 @@ fn filled_silkscreen_artwork_covering_pad_is_flagged() {
     assert_eq!(measured(&filled, RuleId::PadSilkscreenOverlap), [("1".into(), -450_000)]);
 }
 
+#[test]
+fn filled_silkscreen_distinguishes_coincident_lands_from_shared_edges() {
+    use crate::board::compound_pad::{Anchor, CompoundPad, Primitive as CompoundPrim};
+    use crate::board::padstack::PadStack;
+
+    let overlaps = |pad: RectPad, geometry| {
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.objects.clear();
+        item.objects.insert(1, Primitive::Pad { pad });
+        let artwork = Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Silkscreen,
+            graphic: Graphic { geometry, stroke_nm: 0, fill: Fill::Solid },
+        };
+        item.objects.insert(2, Primitive::Artwork { artwork });
+        measured(&check(&Capture::from_item(&item).unwrap()), RuleId::PadSilkscreenOverlap).len()
+    };
+    let pt = |x: i64, y: i64| Point { x_nm: x * 100_000, y_nm: y * 100_000 };
+    let corners = |x0, y0, x1, y1| vec![pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)];
+    let solid = |points| Geometry::Polyline { points, closed: true };
+    let square = || solid(corners(-5, -5, 5, 5));
+    let mut masked = land("1", 0, (1_200_000, 1_200_000), PadShape::Rectangle, None);
+    let opening = land("1", 0, (1_000_000, 1_000_000), PadShape::Rectangle, None).mounting_land().unwrap();
+    masked.pad_stack = Some(Box::new(PadStack { mounting_mask: Some(LayerFeature::Shape { land: opening }), ..PadStack::default() }));
+    assert_eq!(overlaps(masked.clone(), square()), 1);
+    assert_eq!(overlaps(masked, solid(corners(5, -5, 15, 5))), 0);
+
+    // The bounding-box center is outside this concave polygon.
+    let points = vec![pt(-5, -5), pt(5, -5), pt(5, -2), pt(-2, -2), pt(-2, 5), pt(-5, 5)];
+    let polygon = PadShape::Polygon { points: points.clone().into(), stroke_nm: 0 };
+    assert_eq!(overlaps(land("1", 0, (1_000_000, 1_000_000), polygon, None), solid(points)), 1);
+
+    // The left rail is the anchor. The other three rails enclose a void at the fill center.
+    let rail = |points| CompoundPrim::Polygon { points, stroke_nm: 0, filled: true };
+    let geometry = CompoundPad {
+        anchor: Anchor::Rectangle,
+        primitives: vec![rail(corners(0, -5, 9, -3)), rail(corners(7, -5, 9, 5)), rail(corners(0, 3, 9, 5))],
+    };
+    let shape = PadShape::Compound { geometry: Arc::new(geometry), offset_nm: 0, paste_anchor_height_nm: None };
+    let frame = land("1", -400_000, (200_000, 1_000_000), shape, None);
+    assert_eq!(overlaps(frame.clone(), Geometry::Rectangle { min: pt(-5, -5), max: pt(5, 5) }), 1);
+    assert_eq!(overlaps(frame.clone(), square()), 1);
+    assert_eq!(overlaps(frame, solid(corners(-3, -3, 3, 3))), 0);
+}
+
 /// Non-rectangular and multi-shape courtyards catch protrusions that corner or angular sampling
 /// would miss: a gap between two courtyard rectangles under a pad, an L-shaped concave polyline
 /// whose inner reflex vertex enters a pad whose four corners stay inside, and a circular pad
