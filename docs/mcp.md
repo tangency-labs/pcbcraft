@@ -37,6 +37,16 @@ trip (up to 64 IDs per call; keep batches small — around 8–10 commands, or f
 for large schemas — in clients that cap tool output, such as the built-in API
 Assistant's 20,000-character limit); keep `describe_command` for single-ID
 lookups.
+
+For all summaries, collect entries with both `id` and `summary`. While
+`structuredContent.next_cursor` is present, pass it back as
+`{"detail":false,"cursor":"..."}`. Each page stays within the same text
+budget. Continuations expand title-only previews before folded commands.
+On `catalog_changed` (revision, scope or eligible command order changed),
+omit both `cursor` and `if_none_match` to restart from the first page.
+Otherwise, a matching revision can give `unchanged` instead of commands.
+A malformed cursor gives `invalid_params`.
+
 A client that already holds the catalog passes its `catalog_revision` to
 `list_commands` as `if_none_match`; while the catalog is unchanged the reply
 is only `{"unchanged": true, "catalog_revision": "..."}` (with `scope` in a
@@ -680,6 +690,12 @@ flipped up. Existing copper, zones, holes and pads it cannot write are listed in
 the same board, and keeps its reply with `inspect: false`; see
 [Specctra DSN export](formats/specctra-dsn-export.md).
 
+`pcb.export_ipc2581` writes the board as one IPC-2581 revision C file with its
+layers, stackup, copper, mask, paste, legend, holes, nets, placements and BOM,
+for Base or the assembly variant `variant` names. It is refused where the Gerber
+or BOM export is, edits nothing and lists what the file renames or leaves out in
+`findings`. Save the returned `contents` under its `name`; see [IPC-2581 export](manufacturing/ipc-2581.md).
+
 `pcb.check_capability` checks the board against the limits of a fabrication profile, without
 using or changing the board's rules; see
 [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md).
@@ -893,6 +909,7 @@ pcbcraft-cli timing-summary mcp-timing.jsonl
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
 - [Check a fabrication package's connectivity against the schematic](manufacturing/fabrication-mcp.md#check-connectivity-against-the-schematic)
 - [Generate BOM and placement files](manufacturing/bom-and-placement.md)
+- [Export a board as IPC-2581](manufacturing/ipc-2581.md)
 - [Export a Specctra design for an external autorouter](formats/specctra-dsn-export.md)
 - [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md)
 

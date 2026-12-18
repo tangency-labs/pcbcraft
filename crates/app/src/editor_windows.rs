@@ -595,6 +595,9 @@ impl PcbApp {
             Dialog::InsertBlock(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::DetachBranch(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::OutlineCorners(edit) => {
                 self.views.bind(edit.source.view());
             }

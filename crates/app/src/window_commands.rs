@@ -2013,7 +2013,7 @@ mod live {
                 .filter(|choice| choice.source != pcbcraft_chrome::canvas_scheme_picker::Source::Follow)
                 .map(|choice| json!({"id": choice.id, "name": choice.name, "dark": choice.dark, "saved": choice.source == pcbcraft_chrome::canvas_scheme_picker::Source::Saved}))
                 .collect::<Vec<_>>(),
-            "canvas_scheme_file": pcbcraft_chrome::canvas_scheme::to_value(preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark())),
+            "canvas_scheme_file": pcbcraft_chrome::canvas_scheme::to_value(&preferences.resolved_canvas_scheme(pcbcraft_chrome::theme::is_dark())),
             "themes": pcbcraft_chrome::theme_picker::choices(&preferences.custom_themes, true)
                 .into_iter()
                 .filter(|choice| choice.source != pcbcraft_chrome::theme_picker::Source::Mode)

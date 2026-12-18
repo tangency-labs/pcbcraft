@@ -1511,6 +1511,35 @@ impl Outline {
         Some(components)
     }
 
+    /// The pieces of a board with a contour too long for [`Self::closed_material`], which takes up
+    /// to 256 vertices. Joined footprint outline paths can be longer. `None` when every contour is
+    /// short enough or one is curved; `closed_material` then gives the result or the reason.
+    ///
+    /// # Errors
+    /// Refuses an outline whose cut-outs do not fit it, and contours that cross or touch.
+    pub(super) fn long_boundaries(&self) -> Result<Option<Vec<pcbcraft_geometry::planar::Boundary>>, String> {
+        use pcbcraft_geometry::{
+            planar::{Boundary, Edge},
+            substrate::{self, BoardPoint, OutlinePath},
+        };
+        let contours: Vec<_> = self.closed_components().into_iter().flatten().flatten().collect();
+        if contours.iter().all(|points| points.len() <= 256) {
+            return Ok(None);
+        }
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
+        let paths: Vec<_> = contours
+            .iter()
+            .map(|points| OutlinePath { points: points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect(), closed: true })
+            .collect();
+        let edges = |points: &[BoardPoint]| points.iter().map(|BoardPoint(at)| Edge::Line { start_nm: at.map(|nm| nm as f64) }).collect::<Vec<_>>();
+        let pieces = substrate::outline_pieces(&paths).map_err(|error| error.to_string())?;
+        Ok(Some(
+            pieces.iter().map(|piece| Boundary { outer: edges(&piece.outer), holes: piece.holes.iter().map(|hole| edges(hole)).collect() }).collect(),
+        ))
+    }
+
     /// Resolve closed material and enclosed voids using the same even-odd rule as copper checks.
     pub(super) fn closed_material(&self) -> Result<(Regions, Regions), String> {
         use pcbcraft_geometry::planar::Operation;

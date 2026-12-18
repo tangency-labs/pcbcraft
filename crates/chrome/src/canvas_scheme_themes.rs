@@ -180,9 +180,29 @@ pub(crate) fn legible(color: Color32, background: Color32, ratio: f64) -> Color3
 /// the recipe needs.
 fn derive(id: &str, text: &str) -> Option<CanvasScheme> {
     let theme: Value = serde_json::from_str(text).ok()?;
+    derive_from(id, &theme, false)
+}
+
+/// For a theme without an icon palette, the theme colour that stands in for each icon palette
+/// entry [`GENERIC`] uses: one of a distinct hue, so the layers that take them stay apart.
+const ICON_STAND_INS: &[(&str, &str)] = &[
+    ("icon_palette.surface.1", "agent_ok"),
+    ("icon_palette.solid.1", "bend_up"),
+    ("icon_palette.mesh.0", "body"),
+    ("icon_palette.mesh.1", "body_edge"),
+    ("icon_palette.form.1", "bend_down"),
+    ("icon_palette.constraint.1", "agent_busy"),
+];
+
+/// The canvas scheme for theme `id` from its parsed file `theme`, with the [`GENERIC`] recipe or
+/// SolidCraft 95's. With `stand_ins`, an icon palette entry the theme lacks takes the colour
+/// [`ICON_STAND_INS`] names; otherwise, and for any other colour, a missing colour gives `None`.
+fn derive_from(id: &str, theme: &Value, stand_ins: bool) -> Option<CanvasScheme> {
     let recipe = if id == "solidcraft-95" { &SOLIDCRAFT_95 } else { &GENERIC };
-    let get = |key: &str| pick(&theme, key);
-    let background = get(recipe.background)?;
+    let stand_in = |key: &str| ICON_STAND_INS.iter().find(|(entry, _)| *entry == key).and_then(|(_, color)| pick(theme, color));
+    let get = |key: &str| pick(theme, key).or_else(|| stand_ins.then(|| stand_in(key)).flatten());
+    // The canvas itself never falls back to another colour.
+    let background = pick(theme, recipe.background)?;
     let mark = |key: &str, ratio: f64| -> Option<Color32> {
         let color = get(key)?;
         Some(if recipe.adjust { legible(color, background, ratio) } else { color })
@@ -252,6 +272,70 @@ fn one_bit(mut scheme: CanvasScheme) -> CanvasScheme {
     scheme
 }
 
+std::thread_local! {
+    /// Schemes derived for imported themes (or `None` when a theme keeps its base's canvas), with
+    /// the whole theme definition they came from, so a canvas drawn every frame derives each one
+    /// once and a changed colour, option default or overlay derives it again.
+    static IMPORTED: std::cell::RefCell<Vec<(crate::theme::ThemeFile, Option<CanvasScheme>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// At most this many imported theme schemes are kept; the oldest goes first.
+const IMPORTED_KEPT: usize = 16;
+
+/// The canvas scheme matching an imported interface theme, derived with the [`GENERIC`] recipe
+/// as the built-in themes' schemes are, its ID and name the theme's. A colour the theme leaves out
+/// is its base's (dark or light), as the interface resolves it; an icon colour, without an icon
+/// palette, is a theme colour of its own hue (see [`ICON_STAND_INS`]). `None` when the theme sets
+/// no 3D viewport colour of its own to use as the canvas (see [`sets_viewport`]), so the stock
+/// canvas of its base stays.
+pub fn imported(theme: &crate::theme::ThemeFile) -> Option<CanvasScheme> {
+    IMPORTED.with_borrow_mut(|kept| {
+        if let Some((_, scheme)) = kept.iter().find(|(from, _)| from == theme) {
+            return scheme.clone();
+        }
+        let scheme = derive_imported(theme);
+        if kept.len() >= IMPORTED_KEPT {
+            kept.remove(0);
+        }
+        kept.push((theme.clone(), scheme.clone()));
+        scheme
+    })
+}
+
+/// [`imported`] without the cache: the theme resolved as the interface resolves it, with its
+/// option defaults and the overlays they turn on, then derived. `None` when [`sets_viewport`] is
+/// false or the resolved theme lacks a colour the recipe needs.
+fn derive_imported(theme: &crate::theme::ThemeFile) -> Option<CanvasScheme> {
+    if !sets_viewport(theme) {
+        return None;
+    }
+    let resolved = crate::theme::theme_files::resolve(theme);
+    let icons = crate::theme::theme_files::resolve_icon_palette(theme, &std::collections::BTreeMap::new());
+    let full = crate::theme::theme_files::export(&theme.name, theme.base, &resolved, icons);
+    derive_from(&theme.id, &full, true)
+}
+
+/// Whether `theme` sets a 3D viewport colour of its own: in its colour table, or in an overlay
+/// its option defaults turn on. The base's stock colour does not count. Since an active overlay
+/// replaces the table's entry, resolving the theme with two different probe colours in its table
+/// gives the same viewport colour both times only when an overlay supplies it.
+fn sets_viewport(theme: &crate::theme::ThemeFile) -> bool {
+    if theme.colors.contains_key(GENERIC.background) {
+        return true;
+    }
+    if theme.overlays.is_empty() {
+        return false;
+    }
+    let probe = |color: &str| {
+        let mut probe = theme.clone();
+        probe.colors.insert(GENERIC.background.into(), Value::from(color));
+        let resolved = crate::theme::theme_files::resolve(&probe);
+        pick(&crate::theme::theme_files::export(&probe.name, probe.base, &resolved, None), GENERIC.background)
+    };
+    let first = probe("#010203");
+    first.is_some() && first == probe("#fdfcfb")
+}
+
 /// The theme-matched schemes in [`THEMES`] that the pinned toolkit ships, sorted by name. A theme
 /// the toolkit lacks, or whose file lacks a colour, is left out.
 pub fn schemes() -> Vec<CanvasScheme> {
@@ -262,4 +346,38 @@ pub fn schemes() -> Vec<CanvasScheme> {
         .collect();
     schemes.sort_by(|a, b| a.name.cmp(&b.name));
     schemes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A theme whose only viewport colour comes from an overlay its option default turns on.
+    const OVERLAY_ONLY: &str = r##"{"format":"solidcraft-theme/1","name":"Overlay only","base":"dark","colors":{},"options":[{"id":"accent","type":"none"},{"id":"variant","type":"bool","default":true}],"overlays":[{"when":{"opt":"variant","eq":true},"colors":{"viewport_bottom":"#304050"}}]}"##;
+
+    /// The same theme with a base viewport colour and the overlay's option `on` by default.
+    fn overlay_bench(on: bool) -> crate::theme::ThemeFile {
+        let text = format!(
+            r##"{{"format":"solidcraft-theme/1","name":"Overlay bench","base":"dark","colors":{{"viewport_bottom":"#102030"}},"options":[{{"id":"accent","type":"none"}},{{"id":"variant","type":"bool","default":{on}}}],"overlays":[{{"when":{{"opt":"variant","eq":true}},"colors":{{"viewport_bottom":"#304050"}}}}]}}"##
+        );
+        crate::theme::theme_files::parse(&text).expect("the bench theme reads")
+    }
+
+    /// A viewport colour set only by an active overlay still gives a derived canvas, and one an
+    /// inactive overlay or the base alone would give does not.
+    #[test]
+    fn an_active_overlay_viewport_colour_gives_a_canvas() {
+        let theme = crate::theme::theme_files::parse(OVERLAY_ONLY).expect("the theme reads");
+        let scheme = imported(&theme).expect("the overlay's viewport colour is the canvas");
+        assert_eq!(scheme.background, Color32::from_rgb(0x30, 0x40, 0x50));
+        let off = crate::theme::theme_files::parse(&OVERLAY_ONLY.replace(r#""default":true"#, r#""default":false"#)).expect("the theme reads");
+        assert_eq!(imported(&off), None, "an inactive overlay leaves the stock canvas");
+    }
+
+    /// Changing an option default re-derives the scheme instead of reusing the cached one.
+    #[test]
+    fn a_changed_option_default_derives_the_scheme_again() {
+        assert_eq!(imported(&overlay_bench(false)).map(|scheme| scheme.background), Some(Color32::from_rgb(0x10, 0x20, 0x30)));
+        assert_eq!(imported(&overlay_bench(true)).map(|scheme| scheme.background), Some(Color32::from_rgb(0x30, 0x40, 0x50)));
+    }
 }

@@ -3,7 +3,7 @@ use super::{COMPARE_BOM, Column, Grid, MAX_TEXT_BYTES, Part, Side, TOO_LARGE, co
 use crate::{
     CommandError, EXPORT_BOM, PLACE_RESISTOR, Session,
     board::assembly::{
-        tests::{apply, component_of},
+        tests::{apply, component_of, metadata, reopen_with_rewritten_references},
         variants::{CREATE_VARIANT, SET_VARIANT_OVERRIDES, SET_VARIANT_POPULATION},
     },
 };
@@ -69,6 +69,38 @@ fn a_variant_differs_from_base_by_its_own_choices() {
         assert_eq!((&same["same"], &same["changes"]), (&json!(true), &json!([])));
     }
     assert_eq!(s.revision(), revision);
+}
+
+/// Only fitted BOM parts can block a comparison, on either project side. A saved per-part
+/// file still identifies a renamed fitted part even when two DNP parts now share a reference.
+#[test]
+fn comparison_checks_fitted_references_on_each_project_side() {
+    let Schematic { mut s, parts: [r1, _, _] } = schematic();
+    for index in 0..2 {
+        let symbol = s.project().unwrap().symbols()[index].id();
+        metadata(&mut s, &symbol, json!({}), &["do_not_populate"]);
+    }
+    apply(&mut s, CREATE_VARIANT, json!({"variant":LITE,"name":"Lite"}));
+    apply(&mut s, SET_VARIANT_POPULATION, json!({"variant":LITE,"population":{r1:true}}));
+    let before = saved(&mut s, "csv", false);
+    let mut s = reopen_with_rewritten_references(&s, &[(0, "R5"), (1, "R5"), (2, "R9")]);
+
+    let same = changes(&mut s, json!({"format":"csv"}));
+    assert_eq!(same["same"], true);
+    assert_eq!(same["changes"], json!([]));
+    let csv = same["file"]["contents"].as_str().unwrap();
+    assert_eq!(csv.lines().count(), 1);
+    assert_eq!(s.export_bom_changes(&json!({"format":"csv"})).unwrap().bytes, csv.as_bytes());
+    let renamed = changes(&mut s, json!({"before_bom":before}));
+    assert_eq!(brief(&renamed), own(&[("renumbered", "R3", "R9")]));
+
+    // Lite fits just one R5, enough to make its reference ambiguous.
+    for mut params in [json!({"before_variant":LITE}), json!({"variant":LITE}), json!({"before_bom":before,"variant":LITE})] {
+        params["format"] = json!("csv");
+        for error in [s.execute(COMPARE_BOM, &params).unwrap_err(), s.export_bom_changes(&params).unwrap_err()] {
+            assert!(matches!(&error, CommandError::Unavailable(message) if message.contains("R5")), "{params}: {error:?}");
+        }
+    }
 }
 
 /// The exported list names the later build and holds one row per difference, with the quantities
