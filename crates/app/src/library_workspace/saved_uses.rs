@@ -13,12 +13,12 @@ enum Selection {
     Pick { folders: bool },
 }
 
-impl Selection {
-    /// Freeze the whole workspace list on click; never enumerate the user's directories.
-    fn registered(entries: &[crate::recent_projects::RecentProject]) -> Self {
-        Self::Registered(entries.iter().map(|entry| entry.path.to_string_lossy().into_owned()).collect())
-    }
+/// Freeze the whole workspace list on click; never enumerate the user's directories.
+fn registered_paths(entries: &[crate::recent_projects::RecentProject]) -> Vec<String> {
+    entries.iter().map(|entry| entry.path.to_string_lossy().into_owned()).collect()
+}
 
+impl Selection {
     /// Both modes run on a worker without opening a project in the editor.
     fn search(self, key: Key, cancelled: impl Fn() -> bool) -> Result<Option<Report>, String> {
         match self {
@@ -114,7 +114,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, key: &Key, recent: &[cr
         if menu::MenuItem::new("Count uses in all Recent Projects").enabled(!recent.is_empty() && !pending && human).show(ui)
             && pcbcraft_chrome::automation::human_input(ui.ctx())
         {
-            saved.start(ui.ctx(), key.clone(), Selection::registered(recent));
+            saved.start(ui.ctx(), key.clone(), Selection::Registered(registered_paths(recent)));
         }
         for (label, folders) in [("Choose project files…", false), ("Choose project folders…", true)] {
             if menu::MenuItem::new(label).enabled(!pending && human).show(ui) && pcbcraft_chrome::automation::human_input(ui.ctx()) {
@@ -241,7 +241,7 @@ mod tests {
         for index in 0..pcbcraft_storage::where_used::MAX_REGISTERED_PROJECTS {
             recent.remember("Saved", dir.path().join(format!("{index}.pc")));
         }
-        let Selection::Registered(paths) = Selection::registered(recent.entries()) else { unreachable!() };
+        let paths = registered_paths(recent.entries());
         assert_eq!(paths.len(), pcbcraft_storage::where_used::MAX_REGISTERED_PROJECTS);
         assert!(paths.len() > MAX_PROJECT_PATHS);
         for (path, entry) in paths.iter().zip(recent.entries()) {
