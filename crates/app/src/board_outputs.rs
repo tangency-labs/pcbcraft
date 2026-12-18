@@ -172,19 +172,18 @@ impl Exports {
     /// A failed sync invalidates the overwritten save but never schedules a new review.
     pub(super) fn poll(&mut self) -> Option<Completed> {
         let pending = self.pending.as_ref()?;
-        let kind = pending.kind;
-        let source = pending.source;
-        let review = pending.review.clone();
         let result = match pending.result.try_recv() {
-            Ok(result) => result.map_err(|error| {
-                if let Some(path) = error.replaced {
-                    self.invalidate_destination(&path);
-                }
-                error.message
-            }),
+            Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err(format!("The {} stopped before reporting its result.", kind.export())),
+            Err(TryRecvError::Disconnected) => Err(SaveError::from(format!("The {} stopped before reporting its result.", pending.kind.export()))),
         };
+        let Pending { kind, source, review, .. } = self.pending.take()?;
+        let result = result.map_err(|error| {
+            if let Some(path) = error.replaced {
+                self.invalidate_destination(&path);
+            }
+            error.message
+        });
         if let Ok(Outcome::Saved(path)) = &result {
             match (kind, source) {
                 (Kind::Fabrication, Some(source)) => {
@@ -193,7 +192,6 @@ impl Exports {
                 _ => self.invalidate_destination(path),
             }
         }
-        self.pending = None;
         Some(Completed { kind, result })
     }
 
