@@ -644,7 +644,12 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
 
     let first_revision = h.state().session.revision();
     let stem = h.state().session.project().unwrap().output_recipes()[0].content.file_stem.clone();
-    let destination = parent.path().join(&stem);
+    // The default stem is the project folder name. Publishing directly under its parent
+    // would target the project itself, so choose a separate sibling export directory.
+    let exports = parent.path().join("exports");
+    std::fs::create_dir(&exports).unwrap();
+    std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let destination = exports.join(&stem);
 
     let wait_idle = |h: &mut Harness<'_, PcbApp>| {
         for _ in 0..200 {
@@ -673,7 +678,7 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     click(&mut h, "Fabrication");
 
     // First publish uses PackageMode::Create into <chosen>/<file_stem>.
-    h.state_mut().fabrication_exports.next_package_parent = Some(Some(parent.path().to_path_buf()));
+    h.state_mut().fabrication_exports.next_package_parent = Some(Some(exports.clone()));
     click(&mut h, "Publish as folder…");
     assert!(matches!(h.state().dialog, Dialog::None), "starting folder publish closes Output Setup");
     wait_idle(&mut h);
@@ -701,7 +706,7 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     h.run();
     click(&mut h, "Fabrication");
     assert!(!h.get_by_label("Publish as folder…").accesskit_node().is_disabled());
-    h.state_mut().fabrication_exports.next_package_parent = Some(Some(parent.path().to_path_buf()));
+    h.state_mut().fabrication_exports.next_package_parent = Some(Some(exports));
     click(&mut h, "Publish as folder…");
     wait_idle(&mut h);
     assert!(matches!(h.state().dialog, Dialog::ReplacePackage(_)), "existing package opens the Replace prompt");
