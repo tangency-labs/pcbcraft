@@ -492,16 +492,17 @@ fn write_symbol(rows: &mut Rows, doc: &SymbolDoc<'_>) {
                 shapes.push((
                     "TEXT",
                     json!({"partId":part,"groupId":"","locked":false,"zIndex":n + 1,"x":units(at.x_nm),"y":units(at.y_nm),"rotation":0,"value":text,"color":null,
-                        "fillColor":null,"fontFamily":null,"fontSize":null,"strikeout":null,"underline":null,"italic":null,"fontWeight":null,"align":align(*anchor),"version":"2.0"}),
+                        "fillColor":null,"fontFamily":null,"fontSize":null,"strikeout":null,"underline":null,"italic":null,"fontWeight":null,"align":align(anchor.in_pose(symbol.turns(), symbol.is_mirrored())),"version":"2.0"}),
                 ));
             }
             Shape::Graphic(graphic) => {
-                if let Geometry::Text { at, text, height_nm, align: anchor, .. } = &graphic.geometry {
-                    let at = posed(symbol, *at);
-                    points.push(at);
+                // Lettering keeps the angle and alignment the placed symbol draws it with.
+                let upright = graphic.in_pose(symbol.turns(), symbol.is_mirrored());
+                if let Geometry::Text { at, text, height_nm, rotation, align: anchor } = &upright.geometry {
+                    points.push(*at);
                     shapes.push((
                         "TEXT",
-                        json!({"partId":part,"groupId":"","locked":false,"zIndex":n + 1,"x":units(at.x_nm),"y":units(at.y_nm),"rotation":0,"value":text,"color":null,
+                        json!({"partId":part,"groupId":"","locked":false,"zIndex":n + 1,"x":units(at.x_nm),"y":units(at.y_nm),"rotation":rotation,"value":text,"color":null,
                             "fillColor":null,"fontFamily":null,"fontSize":units(*height_nm),"strikeout":null,"underline":null,"italic":null,"fontWeight":null,
                             "align":align(*anchor),"version":"2.0"}),
                     ));
