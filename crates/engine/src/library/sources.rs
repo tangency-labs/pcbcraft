@@ -1966,8 +1966,32 @@ impl Session {
     /// Resolve mutually dependent offline registrations against one staged index. Discard invalid
     /// sources and rebuild until every remaining dependency resolves without the discarded ones.
     pub fn restore_git_sources(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>) -> BTreeMap<String, String> {
-        let mut pending = deferred.clone();
         let mut retry = BTreeSet::new();
+        let mut errors = self.restore_git_batch(deferred.clone(), &mut retry);
+        // Two provisional registrations can poison each other's validation. Probe each
+        // against the surviving catalog, then stage the viable subset together so a tie
+        // between incompatible revisions is never decided by registration order.
+        if retry.len() > 1 {
+            let viable: BTreeMap<_, _> = retry
+                .iter()
+                .filter(|id| {
+                    let source = &deferred[*id];
+                    let mut probe = (*self.libraries).clone();
+                    probe.install_inner(id, source.clone()).and_then(|()| probe.validate_git(source)).is_ok()
+                })
+                .map(|id| (id.clone(), deferred[id].clone()))
+                .collect();
+            for id in viable.keys() {
+                retry.remove(id);
+                errors.remove(id);
+            }
+            errors.extend(self.restore_git_batch(viable, &mut retry));
+        }
+        deferred.retain(|id, _| retry.contains(id));
+        errors
+    }
+
+    fn restore_git_batch(&mut self, mut pending: BTreeMap<String, Arc<NativeSource>>, retry: &mut BTreeSet<String>) -> BTreeMap<String, String> {
         let mut errors = BTreeMap::new();
         while !pending.is_empty() {
             let mut candidate = (*self.libraries).clone();
@@ -1987,22 +2011,25 @@ impl Session {
                 pending.retain(|id, _| !errors.contains_key(id));
                 continue;
             }
+            let mut failed = Vec::new();
             for (id, source) in &pending {
                 if let Err(error) = candidate.validate_git(source) {
+                    failed.push(id.clone());
                     if matches!(&error, CommandError::InvalidParams(reason) if reason.starts_with("Unavailable ")) {
                         retry.insert(id.clone());
                     }
                     errors.insert(id.clone(), error.to_string());
                 }
             }
-            let count = pending.len();
-            pending.retain(|id, _| !errors.contains_key(id));
-            if pending.len() == count {
+            if failed.is_empty() {
                 self.libraries = Arc::new(candidate);
                 break;
             }
+            if failed.len() > 1 {
+                retry.extend(failed);
+            }
+            pending.retain(|id, _| !errors.contains_key(id));
         }
-        deferred.retain(|id, _| retry.contains(id));
         errors
     }
 

@@ -18,29 +18,68 @@ fn documents() -> Documents {
     ])
 }
 
-#[test]
-fn offline_restore_isolates_a_peer_conflict_from_a_dependent_pair() {
-    let mut session = Session::default();
-    let folder = Documents::from([
+fn resistor_documents() -> Documents {
+    Documents::from([
         ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").into()),
         ("symbols/resistor.json".into(), include_str!("../../../../../examples/native-parts/symbols/resistor.json").into()),
         ("footprints/resistor-0603.json".into(), include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json").into()),
         ("categories/resistor.json".into(), include_str!("../../../../../examples/native-parts/categories/resistor.json").into()),
         ("parts/resistor.json".into(), include_str!("../../../../../examples/native-parts/parts/resistor.json").into()),
+    ])
+}
+
+fn git(docs: Documents) -> Arc<NativeSource> {
+    let mut source = NativeSource::load(&docs).unwrap();
+    source.set_git_origin(GitOrigin {
+        origin: "https://example.invalid/resistors.git".into(),
+        commit: "a".repeat(40),
+        folder: "native".into(),
+        snapshot_sha256: "b".repeat(64),
+    });
+    Arc::new(source)
+}
+
+#[test]
+fn offline_restore_rechecks_deferred_conflicts_after_provider_loads() {
+    let mut session = Session::default();
+    let mut good = resistor_documents();
+    let provider = Documents::from([
+        ("library.json".into(), good["library.json"].clone()),
+        ("symbols/resistor.json".into(), good.remove("symbols/resistor.json").unwrap()),
     ]);
+    let mut bad = good.clone();
+    let mut part: Value = serde_json::from_str(&bad["parts/resistor.json"]).unwrap();
+    part["name"] = json!("Conflicting resistor");
+    bad.insert("parts/resistor.json".into(), part.to_string());
+    // With both snapshots independently usable, do not pick a winner by source ID.
+    let mut tied = Session::default();
+    tied.install_library_source("provider", git(provider.clone())).unwrap();
+    let mut peers: BTreeMap<String, _> = BTreeMap::from([("a".into(), git(good.clone())), ("b".into(), git(bad.clone()))]);
+    let generation = tied.libraries().generation();
+    assert_eq!(tied.restore_git_sources(&mut peers).len(), 2);
+    assert_eq!(peers.len(), 2);
+    assert_eq!(tied.libraries().generation(), generation);
+
+    bad.remove("footprints/resistor-0603.json");
+    let mut deferred: BTreeMap<String, _> = BTreeMap::from([("bad".into(), git(bad)), ("good".into(), git(good))]);
+    assert_eq!(session.restore_git_sources(&mut deferred).len(), 2);
+    assert_eq!(deferred.len(), 2);
+    session.install_library_source("provider", git(provider)).unwrap();
+    let errors = session.restore_git_sources(&mut deferred);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors["bad"].contains("Conflicting"));
+    assert!(!deferred.contains_key("good"));
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    session.execute("library.resolve_part", &reference).unwrap();
+}
+
+#[test]
+fn offline_restore_isolates_a_peer_conflict_from_a_dependent_pair() {
+    let mut session = Session::default();
+    let folder = resistor_documents();
     session.install_library_source("folder", Arc::new(NativeSource::load(&folder).unwrap())).unwrap();
     let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
     let before = session.execute("library.resolve_part", &reference).unwrap();
-    let git = |docs: Documents| {
-        let mut source = NativeSource::load(&docs).unwrap();
-        source.set_git_origin(GitOrigin {
-            origin: "https://example.invalid/resistors.git".into(),
-            commit: "a".repeat(40),
-            folder: "native".into(),
-            snapshot_sha256: "b".repeat(64),
-        });
-        Arc::new(source)
-    };
     let mut category: Value = serde_json::from_str(&folder["categories/resistor.json"]).unwrap();
     category["id"] = json!("incompatible-field");
     category["fields"]["pcbcraft:resistance"]["value_type"] = json!({"type":"quantity","quantity":"voltage","unit":"V"});
