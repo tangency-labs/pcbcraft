@@ -1506,7 +1506,7 @@ recipes; project/47 and /57 refuse pin functions.
 number. Each rule stores its UUID, revision, name, kind, scope,
 integer-nanometre value, priority and live/full enabling, one rule per line in
 ascending UUID order. Decoding refuses unknown fields, repeated or unsorted
-identities, out-of-range values, and scopes that name boards or classes missing
+identities, out-of-range values, and scopes that name boards, classes or persistent nets missing
 from the project. Earlier project headers refuse the record, and builds that do
 not know it refuse it as an unknown field. A project without rules writes no
 record, so its bytes do not change. The legacy single-document encoder refuses

@@ -1,0 +1,87 @@
+//! Resolve a single dimension for one board object without editing the project.
+use super::{CommandError, Project, Property, Rule, Scope, Uuid, Value, json};
+use serde::Deserialize;
+use std::{cmp::Reverse, collections::BTreeSet};
+
+/// Which enable flag participates in the lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Interactive checks.
+    Live,
+    /// Full design checks.
+    Full,
+}
+
+impl Scope {
+    fn matches(&self, board: Uuid, net: Option<Uuid>, classes: &BTreeSet<Uuid>) -> bool {
+        self.boards.as_ref().is_none_or(|ids| ids.contains(&board))
+            && self.nets.as_ref().is_none_or(|ids| net.is_some_and(|id| ids.contains(&id)))
+            && self.net_classes.as_ref().is_none_or(|ids| ids.iter().any(|id| classes.contains(id)))
+    }
+}
+
+impl Project {
+    /// Select the most specific enabled rule for one kind. Class membership comes from the
+    /// current persistent net, never a caller-supplied class list. An object without a net
+    /// matches only board and project scopes. Equal priorities at one level favor the lowest UUID.
+    pub fn resolve_design_rule(&self, board: Uuid, net: Option<Uuid>, kind: Property, mode: Mode) -> Result<Option<&Rule>, CommandError> {
+        if !self.boards().any(|view| view.target.board == board) {
+            return Err(CommandError::NotFound(format!("Unknown board {board}.")));
+        }
+        let mut classes = BTreeSet::new();
+        if let Some(id) = net {
+            let record = self.net_registry.canonical_record(id).ok_or_else(|| CommandError::NotFound(format!("Unknown net {id}.")))?;
+            if !matches!(record.state, crate::nets::State::Active {}) {
+                return Err(CommandError::Unavailable("Design rule resolution needs an active net.".into()));
+            }
+            classes.extend(record.class_bindings.iter().map(|binding| binding.class));
+        }
+        Ok(self
+            .design_rules()
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|rule: &&Rule| {
+                let enabled = match mode {
+                    Mode::Live => rule.enabled.live,
+                    Mode::Full => rule.enabled.full,
+                };
+                enabled && rule.kind == kind && rule.scope.matches(board, net, &classes)
+            })
+            .max_by_key(|rule| (rule.scope.level(), rule.priority, Reverse(rule.id))))
+    }
+}
+
+pub(crate) struct Query {
+    pub(super) board: Uuid,
+    pub(super) net: Option<Uuid>,
+    pub(super) kind: Property,
+    pub(super) mode: Mode,
+}
+
+pub(crate) fn parse_query(value: &Value) -> Result<Query, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        board: Uuid,
+        #[serde(default, deserialize_with = "crate::persistence::present")]
+        net: Option<Uuid>,
+        #[serde(deserialize_with = "super::rule_kind")]
+        kind: Property,
+        mode: String,
+    }
+    let Raw { board, net, kind, mode } = super::object(value).map_err(|error| error.to_string())?;
+    let mode = match mode.as_str() {
+        "live" => Mode::Live,
+        "full" => Mode::Full,
+        _ => return Err("Expected live or full.".into()),
+    };
+    Ok(Query { board, net, kind, mode })
+}
+
+pub(crate) fn query_schema() -> Value {
+    let kinds: Vec<_> = Property::ALL.iter().map(|kind| kind.as_str()).collect();
+    json!({"type":"object","additionalProperties":false,"required":["board","kind","mode"],"properties":{
+        "board":{"type":"string","format":"uuid"},"net":{"type":"string","format":"uuid"},
+        "kind":{"type":"string","enum":kinds},"mode":{"type":"string","enum":["live","full"]}
+    }})
+}

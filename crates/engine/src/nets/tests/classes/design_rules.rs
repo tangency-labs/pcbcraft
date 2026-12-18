@@ -1,0 +1,73 @@
+//! Exercise unary rule selection with real promoted nets and class bindings.
+use super::*;
+use crate::design_rules::{CREATE, INSPECT};
+
+fn add(s: &mut Session, scope: &Value, priority: u32, live: bool, full: bool) {
+    apply(
+        s,
+        CREATE,
+        json!({"definition":{"name":"Gap","kind":"clearance_nm","value_nm":300000,"scope":scope,
+        "priority":priority,"enabled":{"live":live,"full":full}}}),
+    );
+}
+
+#[test]
+fn specificity_beats_priority_for_each_pair_and_uses_current_bindings() {
+    let (mut s, pins) = circuit(4, true);
+    connect(&mut s, &pins[0], &pins[1]);
+    connect(&mut s, &pins[2], &pins[3]);
+    let power = class(&mut s, "Power", json!({"clearance_nm":500000}));
+    let signal = class(&mut s, "Signal", json!({"clearance_nm":200000}));
+    let net = assign(&mut s, &pins[0], &[power]);
+    let other = assign(&mut s, &pins[2], &[signal]);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let scopes = [json!({}), json!({"boards":[board]}), json!({"net_classes":[signal,power]}), json!({"nets":[other,net]})];
+    let levels = ["project", "board", "class", "net"];
+    let query = json!({"resolve":{"board":board,"net":net,"kind":"clearance_nm","mode":"live"}});
+    for high in 1..scopes.len() {
+        for low in &scopes[..high] {
+            add(&mut s, low, u32::MAX, true, true);
+            add(&mut s, &scopes[high], 0, true, true);
+            let result = s.execute(INSPECT, &query).unwrap();
+            assert_eq!(result["level"], levels[high]);
+            assert_eq!(result["winner"]["priority"], 0);
+            apply(&mut s, "edit.undo", json!({}));
+            apply(&mut s, "edit.undo", json!({}));
+        }
+    }
+    add(&mut s, &json!({"boards":[board],"nets":[net],"net_classes":[signal]}), 9, true, true);
+    add(&mut s, &json!({"nets":[other]}), 10, true, true);
+    assert!(s.execute(INSPECT, &query).unwrap()["winner"].is_null());
+    assign(&mut s, &pins[0], &[signal]);
+    assert_eq!(s.execute(INSPECT, &query).unwrap()["winner"]["priority"], 9);
+    round_trip(&s);
+}
+
+#[test]
+fn inspection_filters_modes_and_kinds_and_breaks_ties_by_id() {
+    let (mut s, _) = circuit(1, true);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let query = |mode: &str| json!({"resolve":{"board":board,"kind":"clearance_nm","mode":mode}});
+    add(&mut s, &json!({}), 1, true, true);
+    add(&mut s, &json!({}), 2, true, false);
+    add(&mut s, &json!({}), 2, true, false);
+    add(&mut s, &json!({}), 3, false, true);
+    add(&mut s, &json!({}), 4, false, false);
+    let revision = s.revision();
+    let expected = s.project().unwrap().design_rules().iter().filter(|r| r.priority == 2).map(|r| r.id).min().unwrap();
+    let live = s.execute(INSPECT, &query("live")).unwrap();
+    assert_eq!(live["winner"]["id"], json!(expected));
+    assert_eq!(live["level"], "project");
+    assert_eq!(s.execute(INSPECT, &query("full")).unwrap()["winner"]["priority"], 3);
+    let mut different = query("full");
+    different["resolve"]["kind"] = json!("min_track_width_nm");
+    let empty = s.execute(INSPECT, &different).unwrap();
+    assert_eq!(empty, json!({"revision":revision,"level":null,"winner":null}));
+    assert!(s.execute(INSPECT, &query("invalid")).is_err());
+    for (key, value) in [("net", Value::Null), ("net", json!(Uuid::from_u128(9))), ("board", json!(Uuid::from_u128(9))), ("extra", json!(true))] {
+        let mut bad = query("live");
+        bad["resolve"][key] = value;
+        assert!(s.execute(INSPECT, &bad).is_err());
+    }
+    assert_eq!(s.revision(), revision);
+}
