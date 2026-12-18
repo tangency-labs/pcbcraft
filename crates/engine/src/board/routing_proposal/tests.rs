@@ -671,6 +671,66 @@ fn segment(layer: Uuid, start: Point, end: Point) -> Track {
 }
 
 #[test]
+fn dense_preview_refuses_instead_of_returning_a_partial_clean_report() {
+    let fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = RoutingProposal::new(&query);
+    let start = Point { x_nm: 4_000_000, y_nm: 5_000_000 };
+    let end = Point { x_nm: 6_000_000, ..start };
+    for i in 1..=257 {
+        let track = Track { id: Uuid::from_u128(i), locked: false, layer: fixture.front, width_nm: DEFAULT_WIDTH_NM, start, end };
+        proposal.add_track(track, None, None).unwrap();
+        if i == 256 {
+            let report = proposal.check_overlay(&query).unwrap();
+            assert_eq!(report.results.len(), 256);
+            assert!(report.results.iter().all(|(_, result)| result.decisions.len() == 255));
+        }
+    }
+    assert!(matches!(proposal.check_overlay(&query), Err(CommandError::CapExceeded(message)) if message.contains("decision")));
+}
+
+#[test]
+fn naming_a_floating_stub_preserves_its_existing_clearance_finding() {
+    let mut f = build_routing_fixture(true);
+    let target = f.session.project().unwrap().board_target().unwrap();
+    let initial = f.session.clearance_query(target, 200_000).unwrap();
+    let pad = &initial.objects()[RoutingProposal::source_index_at(&initial, f.front, f.pad_a_other).unwrap()];
+    let x_nm = pad.contour.bounds()[2] as i64 + DEFAULT_WIDTH_NM / 2 + 150_000;
+    let start = Point { x_nm, y_nm: f.pad_a_other.y_nm };
+    let end = Point { x_nm, y_nm: 3_000_000 };
+    let mut project = f.session.project().unwrap().clone();
+    let stub = segment(f.front, start, end);
+    Arc::make_mut(&mut project.board).tracks.push(stub);
+    f.session.open_snapshot(Arc::new(project));
+    let query = f.session.clearance_query(target, 200_000).unwrap();
+    let mut proposal = RoutingProposal::new(&query);
+    let corner = Point { x_nm: f.pad_a.x_nm, ..end };
+    for (start, end) in [(f.pad_a, corner), (corner, end)] {
+        proposal.add_track(segment(f.front, start, end), None, None).unwrap();
+    }
+    let report = proposal.check_drc().unwrap();
+    let before = report.baseline.violations.iter().find(|v| v.kind == Kind::Clearance).unwrap();
+    let after = report.candidate.violations.iter().find(|v| v.kind == Kind::Clearance).unwrap();
+    assert!(!before.message.contains("between nets"));
+    assert!(after.message.contains("between nets"));
+    assert!(report.introduces_no_new_findings());
+    f.session.apply_routing_proposal(&proposal).unwrap();
+
+    // Even differences too small to affect the formatted message must count.
+    let mut changed_pair = after.clone();
+    changed_pair.items[0] = fresh_id().unwrap().to_string();
+    let mut smaller_gap = after.clone();
+    let gap = &mut smaller_gap.clearance.as_mut().unwrap().gap_nm_bits;
+    *gap = (f64::from_bits(*gap) - 1.0).to_bits();
+    let mut stricter = after.clone();
+    stricter.clearance.as_mut().unwrap().required_nm += 1;
+    for changed in [changed_pair, smaller_gap, stricter] {
+        assert_eq!(diff_new_violations(std::slice::from_ref(before), std::slice::from_ref(&changed)), vec![changed]);
+    }
+}
+
+#[test]
 fn proposal_shares_the_overlay_limit_across_tracks_and_vias() {
     let mut fixture = routing_fixture();
     let target = fixture.session.project().unwrap().board_target().unwrap();
@@ -1254,6 +1314,7 @@ fn recovery_observes_only_committed_proposals_and_history() {
         assert_eq!(events.len(), 1);
         let edit = &events[0];
         assert_eq!(edit.command, "pcb.apply_routing_proposal");
+        assert!(crate::command(&edit.command).is_none());
         assert_eq!(edit.revision, revision);
         assert!(Arc::ptr_eq(&edit.project, &session.snapshot().unwrap()));
         assert_eq!(edit.params["target"], json!(target));
@@ -1267,6 +1328,7 @@ fn recovery_observes_only_committed_proposals_and_history() {
         assert_eq!(events.len(), index + 2);
         let edit = events.last().unwrap();
         assert_eq!(edit.command, command);
+        assert!(crate::command(&edit.command).is_some());
         assert_eq!(edit.revision, session.revision());
         assert!(Arc::ptr_eq(&edit.project, &session.snapshot().unwrap()));
     }

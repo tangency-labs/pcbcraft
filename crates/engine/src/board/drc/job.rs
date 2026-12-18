@@ -367,6 +367,7 @@ impl CheckJob {
                                 message,
                                 at: super::clearance_marker(a, b),
                                 items: names,
+                                clearance: None,
                                 nets: Vec::new(),
                             });
                         }
@@ -665,6 +666,7 @@ mod tests {
                 message: format!("{x}"),
                 at: Point { x_nm: x, y_nm: 0 },
                 items: Vec::new(),
+                clearance: None,
                 nets: Vec::new(),
             });
             assert!(findings.listed.len() <= MAX_LISTED);
@@ -693,6 +695,7 @@ mod tests {
                 message: format!("{index}"),
                 at: Point { x_nm: (index % 7) as i64, y_nm: 0 },
                 items: Vec::new(),
+                clearance: None,
                 nets: Vec::new(),
             });
             assert!(findings.listed.len() <= bound);

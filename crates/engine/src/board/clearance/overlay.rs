@@ -216,9 +216,12 @@ impl Overlay<'_> {
         ids: impl Iterator<Item = Uuid>,
     ) -> Result<Vec<(Uuid, OverlayResults)>, CommandError> {
         let routes = self.include_contacts(geometry)?;
+        let mut remaining = 65_536;
         ids.map(|id| {
             let route = *routes.get(&id).ok_or_else(|| CommandError::NotFound("missing candidate route".into()))?;
-            let probe = self.probe_inner(&route.contour, &route.layers, Some(ObstacleId::Added(id)), Some((&geometry.tie_clearance, route)))?;
+            let completed = Some((geometry.tie_clearance.as_ref(), route));
+            let probe = self.probe_inner(&route.contour, &route.layers, Some(ObstacleId::Added(id)), completed, remaining)?;
+            remaining -= probe.decisions.len();
             Ok((id, probe))
         })
         .collect()
@@ -309,7 +312,7 @@ impl Overlay<'_> {
     /// Apply the shared exact predicates after candidate lookup, combining all contacted intent.
     /// An inherited object is replaced by the probe and excluded, including its old location.
     pub fn probe(&self, contour: &Contour, layers: &[Uuid], intended_from: Option<ObstacleId>) -> Result<OverlayResults, CommandError> {
-        self.probe_inner(contour, layers, intended_from, None)
+        self.probe_inner(contour, layers, intended_from, None, usize::MAX)
     }
 
     fn probe_inner(
@@ -318,6 +321,7 @@ impl Overlay<'_> {
         layers: &[Uuid],
         intended_from: Option<ObstacleId>,
         completed: Option<(&TieClearance, &Object)>,
+        remaining: usize,
     ) -> Result<OverlayResults, CommandError> {
         let unchanged = |id| matches!(id, ObstacleId::Source(index) if !self.changed.contains_key(&index));
         // A changed overlay can sever a source route's original path to its net even when
@@ -349,12 +353,14 @@ impl Overlay<'_> {
             })
             .transpose()?;
         let nets = incoming.map_or(&[][..], |(item, _)| self.query.probe_contact_nets(item));
-        let gaps: Vec<_> = self
-            .candidates(contour, layers)?
-            .into_iter()
-            .filter(|id| Some(*id) != intended_from)
-            .filter_map(|id| self.object(id).map(|item| (id, item, contour.gap(&item.contour))))
-            .collect();
+        // Each candidate except the replaced object contributes one decision. Refuse before
+        // computing gaps or capturing per-obstacle rules, never truncating a successful probe.
+        let mut candidates = self.candidates(contour, layers)?;
+        candidates.retain(|id| Some(*id) != intended_from);
+        if candidates.len() > remaining {
+            return Err(CommandError::CapExceeded("Routing preview exceeds the overlay decision limit.".into()));
+        }
+        let gaps: Vec<_> = candidates.into_iter().filter_map(|id| self.object(id).map(|item| (id, item, contour.gap(&item.contour)))).collect();
         let connected: Vec<_> = nets
             .iter()
             .copied()
