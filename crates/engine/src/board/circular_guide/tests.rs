@@ -654,8 +654,18 @@ fn circular_guide_blocks_radius_smaller_than_half_width() {
     assert_eq!(odd_error.details()["width_nm"], json!(250_001));
     assert_eq!(odd_error.details()["radius_nm"], json!(124_999.5));
     assert_eq!(odd_error.details()["min_radius_nm"], json!(125_000.5));
-    let exact_boundary = Spec { clearance_nm: (graphic.radius_nm as i64) - 400_000, ..tight_spec };
+    let exact_boundary = Spec {
+        from: point(graphic.center.x_nm + 200_000, graphic.center.y_nm),
+        to: point(graphic.center.x_nm - 200_000, graphic.center.y_nm),
+        clearance_nm: (graphic.radius_nm as i64) - 400_000,
+        ..tight_spec
+    };
     assert!(plan(&graphic, &exact_boundary).is_ok());
-    let odd_boundary = Spec { clearance_nm: (graphic.radius_nm as i64) - 250_001, ..odd_blocked };
+    let odd_boundary = Spec {
+        from: point(graphic.center.x_nm + 125_000, graphic.center.y_nm),
+        to: point(graphic.center.x_nm - 125_000, graphic.center.y_nm),
+        clearance_nm: (graphic.radius_nm as i64) - 250_001,
+        ..odd_blocked
+    };
     assert!(plan(&graphic, &odd_boundary).is_ok());
 }
