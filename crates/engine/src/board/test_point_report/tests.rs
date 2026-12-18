@@ -280,8 +280,8 @@ fn marks_for_copper_guard() -> (Session, Uuid, Point) {
     (session, via, at)
 }
 
-/// Only a report that would walk unsupported copper is refused. Mark edits remain blocked.
-fn assert_report_copper_guard(session: &mut Session, via: Uuid, unsupported: &str) {
+/// Only a report that would walk unsupported copper is refused.
+fn assert_report_copper_guard(session: &mut Session, unsupported: &str) {
     let board = view(session).target.board;
     let before = session.snapshot().unwrap();
     let revision = session.revision();
@@ -307,8 +307,6 @@ fn assert_report_copper_guard(session: &mut Session, via: Uuid, unsupported: &st
         }
         assert_eq!(session.apply(EXPORT_TEST_POINTS, &fabrication).unwrap(), revision);
     }
-    let edit = json!({"board":board,"purpose":"fabrication","target":{"kind":"via","via":via},"sides":"top","expected_revision":revision});
-    assert!(matches!(session.apply(SET_TEST_POINT, &edit), Err(CommandError::Unavailable(reason)) if reason == unsupported));
     assert_eq!(session.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
@@ -328,7 +326,9 @@ fn test_point_report_refuses_marked_vias_on_a_board_with_arcs() {
         direction: Direction::Clockwise,
     };
     apply(&mut session, SET_ARCS, json!({"board":board,"arcs":[arc]}));
-    assert_report_copper_guard(&mut session, via, UNSUPPORTED);
+    assert_report_copper_guard(&mut session, UNSUPPORTED);
+    // Marking a via does not walk copper and is supported on boards with arcs.
+    mark(&mut session, json!({"kind":"via","via":via}), "fabrication", "top");
 }
 
 /// Marked vias on a board with teardrops are refused rather than misattributed.
@@ -344,7 +344,13 @@ fn test_point_report_refuses_marked_vias_on_a_board_with_teardrops() {
     let add = json!({"id":Uuid::from_u128(0x7ea),"via":via,"track":track,"parameters":{"length":{"percent":20},"width_pct":80}});
     apply(&mut session, EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[add],"remove":[]}}));
     assert_eq!(view(&session).teardrops().len(), 1);
-    assert_report_copper_guard(&mut session, via, teardrop::UNSUPPORTED);
+    assert_report_copper_guard(&mut session, teardrop::UNSUPPORTED);
+    let revision = session.revision();
+    let before = session.snapshot().unwrap();
+    let edit = json!({"board":board,"purpose":"fabrication","target":{"kind":"via","via":via},"sides":"top","expected_revision":revision});
+    assert!(matches!(session.apply(SET_TEST_POINT, &edit), Err(CommandError::Unavailable(reason)) if reason == teardrop::UNSUPPORTED));
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
 /// Bad addresses, purposes and unavailable origins never return an apparently successful dry run.
