@@ -726,7 +726,8 @@ impl EditorViews {
                     view.board.zones.select(None);
                     view.board.drawing.select(None);
                     view.board.selection = board.footprints_for_selection(&all);
-                    let bounds = view.camera.board_selection_bounds(board, &view.board.selection);
+                    let selection = crate::board_clipboard::selection_in(&view.board, board);
+                    let bounds = view.camera.board_selection_bounds(board, &selection);
                     view.camera.request_frame(bounds);
                 }
                 _ => {}

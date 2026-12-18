@@ -253,7 +253,8 @@ fn variant_matrix_navigation_and_preview_are_read_only() {
     let view = h.state().views.view(board).unwrap();
     assert!(view.board.selection.contains("footprint-3"));
     let layout = h.state().session.project().unwrap().board_view(view.board.target.unwrap()).unwrap();
-    assert!(view.camera.shows(view.camera.board_selection_bounds(layout, &view.board.selection)));
+    let selection = crate::board_clipboard::selection_in(&view.board, layout);
+    assert!(view.camera.shows(view.camera.board_selection_bounds(layout, &selection)));
     click(&mut h, "Export matrix CSV");
     let (name, bytes) = h.state().fabrication_exports.captured_file.as_ref().unwrap();
     assert_eq!(name, "Variants.csv");
