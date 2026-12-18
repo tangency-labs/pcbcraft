@@ -182,7 +182,7 @@ impl Drc {
             1 => kinds.iter().copied().map(label).collect(),
             n => format!("{n} kinds"),
         };
-        properties::select(ui, "Kind", ui.id().with("drc_filter_kind"), &selected, |ui| {
+        properties::select(ui, "Kind", ui.scope_id().with("drc_filter_kind"), &selected, |ui| {
             if ui.selectable_label(kinds.is_empty(), "All kinds").clicked() {
                 kinds.clear();
             }
